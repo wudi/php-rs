@@ -159,6 +159,7 @@ thread_local! {
 }
 
 pub fn register_map(o: &ZObj) {
+    crate::object::SPECIAL_OBJECTS.store(true, std::sync::atomic::Ordering::Relaxed);
     WEAKMAPS.with(|m| {
         let mut m = m.borrow_mut();
         m.retain(|w| w.strong_count() > 0);

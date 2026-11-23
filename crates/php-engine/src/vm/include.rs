@@ -1355,8 +1355,8 @@ impl Vm {
     /// points the symbol table entry at that slot (INDIRECT); a shared
     /// reference cell is the equivalent, but the cell must keep UNDEF so that
     /// reading an undefined variable still warns.
-    fn attach_slots(&mut self, caller: usize, oa: &OpArray) -> Vec<Zval> {
-        let mut slots = vec![Zval::Undef; oa.num_slots as usize];
+    fn attach_slots(&mut self, caller: usize, oa: &OpArray) -> smallvec::SmallVec<[Zval; 8]> {
+        let mut slots = smallvec::smallvec![Zval::Undef; oa.num_slots as usize];
         for (i, name) in oa.vars.iter().enumerate() {
             if name.as_bytes() == b"this" {
                 continue;
@@ -1397,7 +1397,11 @@ impl Vm {
             if slot.is_some() {
                 continue;
             }
-            let Some(sym) = self.frames[owner].sym.as_mut() else {
+            let Some(sym) = self.frames[owner]
+                .cold
+                .as_mut()
+                .and_then(|c| c.sym.as_mut())
+            else {
                 continue;
             };
             let undef = match sym.get_str(name.as_bytes()) {
@@ -1493,7 +1497,7 @@ impl Vm {
         self.execute(base);
         // the snippet frame is gone; its variables must not stay references
         // in the shell scope (Zend's symbol table holds plain values)
-        if let Some(sym) = self.frames[0].sym.as_mut() {
+        if let Some(sym) = self.frames[0].cold.as_mut().and_then(|c| c.sym.as_mut()) {
             for v in sym.values_mut() {
                 if let Zval::Ref(r) = v {
                     if r.refcount() == 1 && !r.has_sources() {

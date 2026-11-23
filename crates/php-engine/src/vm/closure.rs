@@ -321,7 +321,7 @@ impl Vm {
                 f.called_scope = d.called_scope.clone();
             }
         }
-        f.closure = Some(c);
+        f.cold_mut().closure = Some(c);
     }
 
     /// BIND_LEXICAL: copy (or reference) a variable into the closure.
@@ -386,7 +386,7 @@ impl Vm {
         // The frame already owns this closure. The clone is only a read, so
         // releasing it must not buffer a GC root (a rooted closure is a black
         // hole and reorders destructor collection).
-        let closure = self.frames[fi].closure.clone();
+        let closure = self.frames[fi].closure().cloned();
         let is_closure = closure.is_some();
         let st_ptr: *const RefCell<Vec<Zval>> = match closure {
             Some(c) => {

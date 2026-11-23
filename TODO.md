@@ -1041,3 +1041,13 @@ up silently. Say so up front if a task needs one.
 - **`curl_multi_select()` timeout message** truncates the seconds: ours prints
   `… between 0 and 2147483.647`, the reference `… 2147483.647000`
   (`ext/curl/tests/gh15547.phpt`).
+- **`gc_status()['roots']` differs from the reference** (found 2026-11-21 while
+  profiling the GC). On binarytrees 16 the reference reports 65535 and php-rs
+  131072; a two-array probe reports 2 vs 1. `zend_gc.c`'s `gc_possible_root`
+  dereferences a `ZEND_REFERENCE` to its value and only buffers
+  `IS_ARRAY`/`IS_OBJECT` (it asserts this); php-rs's `vm/gc.rs` buffers
+  `Root::Ref` for reference cycles instead, and never buffers arrays that only
+  a reference holds. The collector is otherwise correct for both, but the
+  extra roots roughly double root scanning and change the observable counter.
+  Fix by mirroring Zend: have the reference's value be the buffered owner
+  (and teach array drop to call `possible_root`).

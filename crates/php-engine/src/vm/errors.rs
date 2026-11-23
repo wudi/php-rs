@@ -1007,7 +1007,7 @@ impl Vm {
         // debug trace shows them, and only for a variadic function.
         let f = &self.frames[idx];
         if f.func.is_variadic() {
-            if let Some(named) = &f.named_extra {
+            if let Some(named) = f.named_extra() {
                 for (k, v) in named.iter() {
                     a.set(k.clone(), v.deref());
                 }

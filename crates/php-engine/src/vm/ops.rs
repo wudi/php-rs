@@ -1099,12 +1099,21 @@ impl Vm {
                 smart_strcmp(x, y) == 0
             }
             (Double(x), Double(y)) => x == y,
+            // `zend_compare`'s null arms: no deref/lazy work can apply
+            (Null | Undef, Null | Undef)
+            | (Null | Undef, Bool(false))
+            | (Bool(false), Null | Undef) => true,
             _ => self.compare(a, b) == 0,
         }
     }
 
     /// `zend_compare`.
     pub fn compare(&mut self, a: &Zval, b: &Zval) -> i32 {
+        // Only an object can be a lazy object; every other pair (the common
+        // scalar/array case) needs neither the clones nor the init call.
+        if !matches!(a.deref(), Zval::Obj(_)) && !matches!(b.deref(), Zval::Obj(_)) {
+            return self.compare_inner(a, b);
+        }
         // ZEND_COMPARE_OBJECTS triggers lazy initialization
         // (zend_std_get_properties_ex); do it before either side is compared
         let a = self.deferred_lazy_value(a, b);

@@ -391,7 +391,7 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: Vec<Zval>, gc_dtor: bool)
                         with_fiber(&f, |d| std::mem::take(&mut d.callable)).unwrap_or(Zval::Null);
                     drop(cb);
                 }
-                if crate::object::dtors_pending() {
+                if vm.dtors_pending() {
                     vm.run_dtors();
                 }
                 r
@@ -850,7 +850,7 @@ pub fn gc_values(d: &FiberData, f: &mut dyn FnMut(&Zval, Option<&ZObj>)) {
         if let Some(t) = &fr.this {
             f(&Zval::Null, Some(t));
         }
-        if let Some(c) = &fr.closure {
+        if let Some(c) = fr.closure() {
             f(&Zval::Null, Some(c));
         }
         for c in &fr.calls {
@@ -864,7 +864,7 @@ pub fn gc_values(d: &FiberData, f: &mut dyn FnMut(&Zval, Option<&ZObj>)) {
                 f(v, None);
             }
         }
-        if let Some(s) = &fr.sym {
+        if let Some(s) = fr.sym() {
             for (_, v) in s.iter() {
                 f(v, None);
             }

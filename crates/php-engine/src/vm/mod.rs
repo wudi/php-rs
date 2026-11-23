@@ -88,7 +88,7 @@ pub struct Call {
     pub this: Option<ZObj>,
     pub called_scope: Option<Rc<ClassEntry>>,
     pub closure: Option<ZObj>,
-    pub args: Vec<Zval>,
+    pub args: smallvec::SmallVec<[Zval; 8]>,
     /// named args not matching a parameter (collected by variadics)
     pub named: Option<Box<ZArray>>,
     pub has_named: bool,
@@ -110,7 +110,7 @@ impl Call {
             this: None,
             called_scope: None,
             closure: None,
-            args: Vec::new(),
+            args: smallvec::SmallVec::new(),
             named: None,
             has_named: false,
             magic_name: None,
@@ -130,7 +130,9 @@ pub enum Seg {
     /// an undefined-variable handler must not see a container that was
     /// fetched only after it ran (`zend_fetch_dimension_address_read`).
     DimCv(u32),
-    Obj(Zval),
+    /// `->name`; the index is the `PathObj` op, so a read can use that op's
+    /// property cache (`prop_slot_hit`).
+    Obj(Zval, u32),
 }
 
 #[derive(Default, Clone)]
@@ -175,7 +177,7 @@ pub struct Frame {
     pub func: Rc<Func>,
     pub oa: Option<Rc<OpArray>>,
     pub ip: u32,
-    pub slots: Vec<Zval>,
+    pub slots: smallvec::SmallVec<[Zval; 8]>,
     pub this: Option<ZObj>,
     /// class scope for visibility checks (`EG(fake_scope)`/func scope)
     pub scope: Option<Rc<ClassEntry>>,
@@ -187,67 +189,211 @@ pub struct Frame {
     pub num_args: u32,
     pub ret_op: Operand,
     pub flags: u32,
+    /// line of the op that called into this frame (for internal frames)
+    pub call_line: u32,
+    /// State an ordinary call never touches, allocated on first use. Last so
+    /// the hot fields stay in the frame's first cache lines; the drop order it
+    /// preserves is the one the fields had when they lived inline here.
+    pub cold: Option<Box<FrameCold>>,
+}
+
+thread_local! {
+    /// Recycled `calls` buffers. Every frame that makes a call grows one from
+    /// empty, which is a malloc/free per invocation on a call-heavy script.
+    /// The buffer only holds pending `INIT_FCALL`s, which are gone when the
+    /// frame drops, so an empty one is interchangeable with a fresh `Vec`.
+    static CALL_BUFS: std::cell::RefCell<Vec<Vec<Call>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_call_buf() -> Vec<Call> {
+    CALL_BUFS
+        .try_with(|p| p.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        // A frame can drop with calls still pending (exception, bailout);
+        // those must still release their arguments now.
+        if self.calls.is_empty() && self.calls.capacity() != 0 {
+            let buf = std::mem::take(&mut self.calls);
+            let _ = CALL_BUFS.try_with(|p| {
+                let mut p = p.borrow_mut();
+                if p.len() < 64 && buf.capacity() <= 64 {
+                    p.push(buf);
+                }
+            });
+        }
+    }
+}
+
+/// Frame state only a few opcodes touch: by-ref argument paths, foreach
+/// iterators, dynamic symbols, closures, generators and `@` ranges.
+#[derive(Clone, Default)]
+pub struct FrameCold {
+    /// active `@` operators: (BEGIN_SILENCE op, saved error_reporting),
+    /// like Zend's ZEND_LIVE_SILENCE live ranges
+    pub silence: Vec<(u32, i64)>,
     pub path: Path,
     /// variables not in CVs (dynamic `$$x`, extract())
     pub sym: Option<Box<ZArray>>,
     /// `sym` bucket count after the main frame's autoglobals exist and before
     /// its compiled variables. `get_defined_vars` emits that prefix, then the
     /// CVs, then symbols created later (`$GLOBALS` insertion order).
-    sym_before_cvs: usize,
+    pub sym_before_cvs: usize,
     pub closure: Option<ZObj>,
     pub generator: Option<std::rc::Weak<crate::object::ZObject>>,
-    /// foreach iterators by TMP slot
-    pub iters: Vec<(u32, iter::FeIter)>,
-    pub named_extra: Option<Box<ZArray>>,
-    /// line of the op that called into this frame (for internal frames)
-    pub call_line: u32,
-    /// `$this` of a constructor frame: if the ctor throws, Zend calls
-    /// `zend_object_store_ctor_failed` so the destructor is skipped.
-    pub ctor_this: Option<ZObj>,
     /// `execute_data->prev_execute_data` of a synthetic frame: the caller the
     /// backtrace continues with (ReflectionGenerator splices a saved stack in
     /// after the current generator's frame).
     pub prev: Option<Box<Frame>>,
-    /// active `@` operators: (BEGIN_SILENCE op, saved error_reporting),
-    /// like Zend's ZEND_LIVE_SILENCE live ranges
-    pub silence: Vec<(u32, i64)>,
+    /// foreach iterators by TMP slot
+    pub iters: Vec<(u32, iter::FeIter)>,
+    pub named_extra: Option<Box<ZArray>>,
+    /// `$this` of a constructor frame: if the ctor throws, Zend calls
+    /// `zend_object_store_ctor_failed` so the destructor is skipped.
+    pub ctor_this: Option<ZObj>,
 }
 
 impl Frame {
     pub fn new(func: Rc<Func>, oa: Option<Rc<OpArray>>) -> Frame {
         let n = oa.as_ref().map(|o| o.num_slots as usize).unwrap_or(0);
-        Self::with_slots(func, oa, vec![Zval::Undef; n])
+        Self::with_slots(func, oa, smallvec::smallvec![Zval::Undef; n])
     }
 
     /// Construct a frame around already initialized, exclusively owned slots.
-    pub(crate) fn with_slots(func: Rc<Func>, oa: Option<Rc<OpArray>>, slots: Vec<Zval>) -> Frame {
+    pub(crate) fn with_slots(
+        func: Rc<Func>,
+        oa: Option<Rc<OpArray>>,
+        slots: smallvec::SmallVec<[Zval; 8]>,
+    ) -> Frame {
+        let mut f = std::mem::MaybeUninit::<Frame>::uninit();
+        // SAFETY: `f` is uninitialized and only assumed after `write_at`
+        // initialized every field.
+        unsafe {
+            Frame::write_at(f.as_mut_ptr(), func, oa, slots);
+            f.assume_init()
+        }
+    }
+
+    /// Write a fully initialized frame to `out`. This is the single definition
+    /// of a frame's initial field values: `with_slots` (stack temp, then one
+    /// `Vec::push` copy) and `Vm::push_frame_with_slots` (direct into spare
+    /// capacity) both use it, so the two cannot drift apart.
+    ///
+    /// # Safety
+    /// `out` must point to uninitialized or dead memory, and must not be read
+    /// as a `Frame` before this returns (every field is initialized).
+    pub(crate) unsafe fn write_at(
+        out: *mut Frame,
+        func: Rc<Func>,
+        oa: Option<Rc<OpArray>>,
+        slots: smallvec::SmallVec<[Zval; 8]>,
+    ) {
         debug_assert_eq!(slots.len(), oa.as_ref().map_or(0, |o| o.num_slots as usize));
         let scope = func.scope.map(crate::class::class_by_id);
-        Frame {
-            func,
-            oa,
-            ip: 0,
-            slots,
-            this: None,
-            scope,
-            called_scope: None,
-            calls: Vec::new(),
-            silence: Vec::new(),
-            args: Vec::new(),
-            num_args: 0,
-            ret_op: Operand::Unused,
-            flags: 0,
-            path: Path::default(),
-            sym: None,
-            sym_before_cvs: 0,
-            closure: None,
-            generator: None,
-            prev: None,
-            iters: Vec::new(),
-            named_extra: None,
-            call_line: 0,
-            ctor_this: None,
+        // SAFETY: caller guarantees `out` is uninitialized; each field is
+        // written exactly once and none is read before its write.
+        unsafe {
+            std::ptr::addr_of_mut!((*out).func).write(func);
+            std::ptr::addr_of_mut!((*out).oa).write(oa);
+            std::ptr::addr_of_mut!((*out).ip).write(0);
+            std::ptr::addr_of_mut!((*out).slots).write(slots);
+            std::ptr::addr_of_mut!((*out).this).write(None);
+            std::ptr::addr_of_mut!((*out).scope).write(scope);
+            std::ptr::addr_of_mut!((*out).called_scope).write(None);
+            std::ptr::addr_of_mut!((*out).calls).write(Vec::new());
+            std::ptr::addr_of_mut!((*out).args).write(Vec::new());
+            std::ptr::addr_of_mut!((*out).num_args).write(0);
+            std::ptr::addr_of_mut!((*out).ret_op).write(Operand::Unused);
+            std::ptr::addr_of_mut!((*out).flags).write(0);
+            std::ptr::addr_of_mut!((*out).call_line).write(0);
+            std::ptr::addr_of_mut!((*out).cold).write(None);
         }
+    }
+
+    /// Queue a pending call. The first call on a frame takes a recycled
+    /// buffer, so a call-heavy script does not malloc one per invocation.
+    #[inline]
+    pub(crate) fn push_call(&mut self, call: Call) {
+        if self.calls.capacity() == 0 {
+            self.calls = take_call_buf();
+        }
+        self.calls.push(call);
+    }
+
+    /// Cold frame state, when this frame ever needed it.
+    #[inline]
+    pub(crate) fn cold(&self) -> Option<&FrameCold> {
+        self.cold.as_deref()
+    }
+
+    /// Cold frame state, allocating it on first use.
+    #[inline]
+    pub(crate) fn cold_mut(&mut self) -> &mut FrameCold {
+        self.cold
+            .get_or_insert_with(|| Box::new(FrameCold::default()))
+    }
+
+    #[inline]
+    pub(crate) fn named_extra(&self) -> Option<&ZArray> {
+        self.cold().and_then(|c| c.named_extra.as_deref())
+    }
+
+    /// Store the named extras without allocating cold state just to keep `None`.
+    #[inline]
+    pub(crate) fn set_named_extra(&mut self, v: Option<Box<ZArray>>) {
+        match v {
+            Some(v) => self.cold_mut().named_extra = Some(v),
+            None => {
+                if let Some(c) = self.cold.as_mut() {
+                    c.named_extra = None;
+                }
+            }
+        }
+    }
+
+    /// Remember the `$this` an internal constructor was called on, without
+    /// allocating cold state when the constructor had no object.
+    #[inline]
+    pub(crate) fn set_ctor_this(&mut self, v: Option<ZObj>) {
+        match v {
+            Some(v) => self.cold_mut().ctor_this = Some(v),
+            None => {
+                if let Some(c) = self.cold.as_mut() {
+                    c.ctor_this = None;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sym(&self) -> Option<&ZArray> {
+        self.cold().and_then(|c| c.sym.as_deref())
+    }
+
+    #[inline]
+    pub(crate) fn ctor_this(&self) -> Option<&ZObj> {
+        self.cold().and_then(|c| c.ctor_this.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn closure(&self) -> Option<&ZObj> {
+        self.cold().and_then(|c| c.closure.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn generator(&self) -> Option<&std::rc::Weak<crate::object::ZObject>> {
+        self.cold().and_then(|c| c.generator.as_ref())
+    }
+
+    /// Live `foreach` iterators; empty when this frame ran none.
+    #[inline]
+    pub(crate) fn iters(&self) -> &[(u32, iter::FeIter)] {
+        self.cold().map_or(&[], |c| &c.iters)
     }
 
     pub fn is_user(&self) -> bool {
@@ -520,6 +666,9 @@ pub struct Vm {
     pub include_path: ZStr,
     /// depth of nested native->VM calls (stack overflow guard)
     pub depth: u32,
+    /// the safepoint request counter this VM has already drained; the
+    /// per-opcode destructor/GC check compares against it
+    pub safepoint_seen: u64,
     /// `EG(stack_limit)`: address below which the stack counts as exhausted
     pub stack_limit: usize,
     pub assertions: i64,
@@ -767,6 +916,7 @@ impl Vm {
             // ini_get("include_path") reports until a php.ini overrides it
             include_path: ZStr::from(".:"),
             depth: 0,
+            safepoint_seen: 0,
             stack_limit: 0,
             assertions: 1,
             page_stat: None,
@@ -1102,6 +1252,28 @@ impl Vm {
         self.frames.last_mut().unwrap()
     }
 
+    /// Push a frame built directly in the vector's spare capacity; pushing a
+    /// stack `Frame` would move all of it a second time on every user call.
+    /// Returns a borrow so the caller can fill in the remaining fields.
+    pub(crate) fn push_frame_with_slots(
+        &mut self,
+        func: Rc<Func>,
+        oa: Option<Rc<OpArray>>,
+        slots: smallvec::SmallVec<[Zval; 8]>,
+    ) -> &mut Frame {
+        self.frames.reserve(1);
+        let len = self.frames.len();
+        // SAFETY: capacity is reserved, and `write_at` initializes the slot
+        // completely before `set_len` publishes it. Nothing between the two
+        // calls can panic, so no element is left uninitialized.
+        unsafe {
+            let p = self.frames.as_mut_ptr().add(len);
+            Frame::write_at(p, func, oa, slots);
+            self.frames.set_len(len + 1);
+            &mut *p
+        }
+    }
+
     /// The innermost frame running user code.
     pub fn user_frame_idx(&self) -> Option<usize> {
         self.frames.iter().rposition(|f| f.is_user())
@@ -1293,7 +1465,9 @@ impl Vm {
             let v = &f.slots[i as usize];
             return (!v.is_undef()).then_some(v);
         }
-        f.sym.as_ref().and_then(|s| s.get_str(name))
+        f.cold()
+            .and_then(|c| c.sym.as_ref())
+            .and_then(|s| s.get_str(name))
     }
 
     /// Pointer to a variable slot of frame `fi`, creating it if needed.
@@ -1303,7 +1477,10 @@ impl Vm {
         if let Some(i) = slot {
             return &mut f.slots[i as usize];
         }
-        let sym = f.sym.get_or_insert_with(|| Box::new(ZArray::new()));
+        let sym = f
+            .cold_mut()
+            .sym
+            .get_or_insert_with(|| Box::new(ZArray::new()));
         let k = crate::array::Key::Str(ZStr::from_slice(name));
         let (p, _) = sym.lookup_or_insert(k, Zval::Undef);
         sym.entry_at_pos_mut(p)
@@ -1316,7 +1493,7 @@ impl Vm {
             f.slots[i as usize] = Zval::Undef;
             return;
         }
-        if let Some(s) = &mut f.sym {
+        if let Some(s) = f.cold.as_mut().and_then(|c| c.sym.as_mut()) {
             s.remove(&crate::array::Key::Str(ZStr::from_slice(name)));
         }
     }
@@ -1335,8 +1512,9 @@ impl Vm {
         // Zend's main symbol table is one hash: CVs and dynamic names share
         // its insertion order, so sort the merged entries by slot position
         // (CVs first, then `sym`) is what the frames do here.
-        let (early, late) = match &f.sym {
-            Some(s) => s.split_at_bucket(f.sym_before_cvs),
+        let cold = f.cold();
+        let (early, late) = match cold.and_then(|c| c.sym.as_ref()) {
+            Some(s) => s.split_at_bucket(cold.map_or(0, |c| c.sym_before_cvs)),
             None => (Vec::new(), Vec::new()),
         };
         let mut seen = Vec::new();
@@ -1720,10 +1898,11 @@ impl Vm {
         let n = self
             .frames
             .last()
-            .and_then(|f| f.sym.as_ref().map(|s| s.used()))
+            .and_then(|f| f.cold().and_then(|c| c.sym.as_ref()).map(|s| s.used()))
             .unwrap_or(0);
-        if let Some(f) = self.frames.last_mut() {
-            f.sym_before_cvs = n;
+        // a frame without dynamic symbols has no watermark to record
+        if let Some(c) = self.frames.last_mut().and_then(|f| f.cold.as_mut()) {
+            c.sym_before_cvs = n;
         }
     }
 
@@ -2309,7 +2488,7 @@ impl Vm {
                 let old = std::mem::take(&mut self.frames[0].slots[i]);
                 drop(old);
             }
-            if crate::object::dtors_pending() {
+            if self.dtors_pending() {
                 self.run_dtors();
                 if self.bailout {
                     return;
@@ -2318,17 +2497,26 @@ impl Vm {
             loop {
                 let mut changed = false;
                 // dynamic symbols
-                let keys: Vec<crate::array::Key> = match &self.frames[0].sym {
-                    Some(sym) => sym.iter().map(|(k, _)| k.clone()).collect(),
-                    None => Vec::new(),
-                };
+                let keys: Vec<crate::array::Key> =
+                    match self.frames[0].cold().and_then(|c| c.sym.as_ref()) {
+                        Some(sym) => sym.iter().map(|(k, _)| k.clone()).collect(),
+                        None => Vec::new(),
+                    };
                 for k in keys.into_iter().rev() {
-                    let sole = match self.frames[0].sym.as_ref().and_then(|s| s.get(&k)) {
+                    let sole = match self.frames[0]
+                        .cold()
+                        .and_then(|c| c.sym.as_ref())
+                        .and_then(|s| s.get(&k))
+                    {
                         Some(Zval::Obj(o)) => o.refcount() == 1,
                         _ => false,
                     };
                     if sole {
-                        let removed = self.frames[0].sym.as_mut().and_then(|s| s.remove(&k));
+                        let removed = self.frames[0]
+                            .cold
+                            .as_mut()
+                            .and_then(|c| c.sym.as_mut())
+                            .and_then(|s| s.remove(&k));
                         drop(removed);
                         changed = true;
                         self.run_dtors();

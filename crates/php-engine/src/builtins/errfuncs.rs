@@ -3445,7 +3445,7 @@ fn headers_sent(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             // a throwing destructor observes null, not the incoming string
             let old = r.set(Zval::Null);
             drop(old);
-            if crate::object::dtors_pending() {
+            if vm.dtors_pending() {
                 vm.run_dtors();
             }
             if vm.exception.is_none() && !vm.bailout {

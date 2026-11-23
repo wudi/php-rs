@@ -160,15 +160,16 @@ pub struct ZObject {
     pub(crate) handle: u32,
     pub ce: Rc<ClassEntry>,
     /// declared property slots (`properties_table`); Undef = uninitialized/unset
-    pub props: RefCell<Vec<Zval>>,
+    pub props: RefCell<smallvec::SmallVec<[Zval; 4]>>,
     /// dynamic properties (and the order they were added)
     pub dyn_props: RefCell<Option<Box<ZArray>>>,
     pub flags: Cell<u32>,
     pub extra: RefCell<Extra>,
     /// active __get/__set/__isset/__unset guards: (prop name, kind bits)
     pub guards: RefCell<Vec<(ZStr, u8)>>,
-    /// per-slot flags (`SLOT_*`)
-    pub slot_flags: RefCell<Vec<u8>>,
+    /// per-slot flags (`SLOT_*`); inline up to 16 slots, the usual case,
+    /// so a plain object needs no second allocation
+    pub slot_flags: RefCell<smallvec::SmallVec<[u8; 16]>>,
     /// property-table order after a sort reordered it (`zend_array_sort` moves
     /// the HashTable entries, not the values); `None` = slot order then dynamics
     pub prop_order: RefCell<Option<Vec<Key>>>,
@@ -177,6 +178,11 @@ pub struct ZObject {
     /// 1-based slot in the GC root buffer, 0 when not buffered
     pub gc_idx: Cell<u32>,
 }
+
+/// Set once an object whose free needs extra cleanup (a WeakMap key or a lazy
+/// object) is created anywhere in the process.
+pub static SPECIAL_OBJECTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 // `EG_FLAGS_OBJECT_STORE_NO_REUSE`: during `zend_objects_store_call_destructors`
 // a freed handle is NOT put back on the free list, so an object a destructor
@@ -193,7 +199,8 @@ pub fn set_no_reuse(v: bool) {
 }
 
 pub fn no_reuse() -> bool {
-    NO_REUSE.with(|n| n.get())
+    // asked from a drop that can run during thread teardown
+    NO_REUSE.try_with(|n| n.get()).unwrap_or(false)
 }
 
 struct Store {
@@ -268,6 +275,7 @@ impl Drop for ZObj {
             let rc = self.0.clone();
             if DTOR_QUEUE.try_with(|q| q.borrow_mut().push(rc)).is_ok() {
                 let _ = DTOR_PENDING.try_with(|p| p.set(true));
+                bump_safepoint();
             }
         } else if Rc::strong_count(&self.0) > 1 {
             crate::vm::gc::possible_root(&self.0);
@@ -301,10 +309,15 @@ impl Drop for ZObject {
         // class statics outlive the request and are dropped with the class
         // registry; the destructor queue may already be gone by then
         let queued = DTOR_QUEUE.try_with(|q| q.borrow().len()).unwrap_or(0);
-        crate::builtins::classobj::notify_freed(self);
-        // `zend_object_std_dtor` -> zend_lazy_object_del_info: the handle is
-        // about to be reused, so its lazy state must not linger
-        crate::builtins::lazy::del_handle(self.handle);
+        // A process that never created a WeakMap or a lazy object has neither
+        // store populated, so freeing skips both thread-local lookups. The
+        // flag is only ever raised; after that these checks run as before.
+        if SPECIAL_OBJECTS.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::builtins::classobj::notify_freed(self);
+            // `zend_object_std_dtor` -> zend_lazy_object_del_info: the handle
+            // is about to be reused, so its lazy state must not linger
+            crate::builtins::lazy::del_handle(self.handle);
+        }
         // `zend_objects_store_del` removes the object from the GC root buffer
         crate::vm::gc::remove_root(&self.gc_idx);
         // `zend_objects_store_del`: free_obj (releasing the properties, and
@@ -375,7 +388,12 @@ impl Drop for ZObject {
 }
 
 impl ZObj {
-    pub fn new(ce: Rc<ClassEntry>, props: Vec<Zval>, extra: Extra) -> ZObj {
+    pub fn new(
+        ce: Rc<ClassEntry>,
+        props: impl Into<smallvec::SmallVec<[Zval; 4]>>,
+        extra: Extra,
+    ) -> ZObj {
+        let props = props.into();
         let n = props.len();
         let obj = Rc::new_cyclic(|weak: &Weak<ZObject>| {
             let handle = STORE.with(|s| {
@@ -402,7 +420,7 @@ impl ZObj {
                 flags: Cell::new(0),
                 extra: RefCell::new(extra),
                 guards: RefCell::new(Vec::new()),
-                slot_flags: RefCell::new(vec![0; n]),
+                slot_flags: RefCell::new(smallvec::smallvec![0; n]),
                 prop_order: RefCell::new(None),
                 pos: Cell::new(0),
                 gc_idx: Cell::new(0),
@@ -513,15 +531,38 @@ thread_local! {
     static DTOR_PENDING: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Bumped whenever any thread has work for a VM safepoint (a queued
+/// destructor or a requested collection). The VM remembers the last value it
+/// drained, so its per-opcode check is one atomic load; the thread-local flag
+/// is only consulted when the value moved, and a foreign worker's bump costs
+/// that lookup without starting a drain of another thread's queue.
+static SAFEPOINT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn bump_safepoint() {
+    SAFEPOINT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Ask the VM to stop at the next safepoint (destructors / GC).
 #[inline]
 pub fn request_safepoint() {
-    DTOR_PENDING.with(|p| p.set(true));
+    // reachable from a drop during thread teardown, when the flag is gone
+    let _ = DTOR_PENDING.try_with(|p| p.set(true));
+    bump_safepoint();
 }
 
-#[inline]
-pub fn dtors_pending() -> bool {
-    DTOR_PENDING.with(|p| p.get())
+impl crate::vm::Vm {
+    /// This thread queued a destructor or requested a collection since the
+    /// last drain.
+    #[inline]
+    pub(crate) fn dtors_pending(&mut self) -> bool {
+        let seq = SAFEPOINT_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+        if seq == self.safepoint_seen {
+            return false;
+        }
+        self.safepoint_seen = seq;
+        DTOR_PENDING.with(|p| p.get())
+    }
 }
 
 pub fn take_dtor_queue() -> Vec<Rc<ZObject>> {

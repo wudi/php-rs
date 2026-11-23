@@ -8,7 +8,7 @@ use super::paths::{FetchMode, Keep, Loc, follow};
 use crate::array::{Key, ZArray};
 use crate::class::{ClassEntry, PropInfo, cflags};
 use crate::func::{Func, acc};
-use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj};
+use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj, oflags};
 use crate::zval::{ZRef, ZStr, Zval};
 
 const GUARD_GET: u8 = 1;
@@ -471,6 +471,77 @@ impl Vm {
                 Zval::Null
             }
         }
+    }
+
+    /// `ZEND_FETCH_OBJ_R`'s runtime cache (`zend_property_runtime_cache`): a
+    /// plain public property of a class always resolves to the same slot.
+    /// Fills the op's cache entry on a miss; `None` means "not cacheable".
+    /// The cache half of [`Self::cached_prop_slot`]: a hit needs no property
+    /// name, so `FetchObjR` checks this before materializing its literal.
+    #[inline]
+    pub(crate) fn prop_slot_hit(&self, fi: usize, ip: usize, o: &ZObj) -> Option<usize> {
+        let oa = self.frames[fi].oa.as_ref()?;
+        let cell = oa.prop_cache.get(ip)?;
+        // a lazy object swaps handlers and initializes slots behind the cache
+        if o.flags() & (oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT) != 0 {
+            return None;
+        }
+        let e = cell.borrow();
+        let e = e.as_ref()?;
+        Rc::ptr_eq(&e.ce, o.ce()).then_some(e.slot as usize)
+    }
+
+    pub(crate) fn cached_prop_slot(
+        &mut self,
+        fi: usize,
+        ip: usize,
+        o: &ZObj,
+        name: &ZStr,
+    ) -> Option<usize> {
+        if let Some(slot) = self.prop_slot_hit(fi, ip, o) {
+            return Some(slot);
+        }
+        let oa = self.frames[fi].oa.as_ref()?;
+        let cell = oa.prop_cache.get(ip)?;
+        // a lazy object swaps handlers and initializes slots behind the cache
+        if o.flags() & (oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT) != 0 {
+            return None;
+        }
+        let ce = o.ce();
+        if ce.has_internal_handlers || ce.magic.get.is_some() || ce.magic.set.is_some() {
+            return None;
+        }
+        let info = ce.props.get(name.as_bytes())?;
+        if info.ty.is_some()
+            || info.has_hooks()
+            || info.is_readonly()
+            || info.flags
+                & (acc::STATIC | acc::CHANGED | acc::PRIVATE | acc::PROTECTED | acc::PPP_SET_MASK)
+                != 0
+        {
+            return None;
+        }
+        let slot = info.slot;
+        *cell.borrow_mut() = Some(crate::opcode::PropSlot {
+            ce: ce.clone(),
+            slot,
+        });
+        Some(slot as usize)
+    }
+
+    /// `ZEND_ASSIGN_OBJ` at a slot resolved by [`Self::cached_prop_slot`]: the
+    /// property is plain and public, so none of `write_property_scoped`'s
+    /// magic/visibility/type/hook/lazy handling applies (XSL's validated
+    /// properties belong to an internal class, which never caches).
+    pub(crate) fn assign_cached_slot(&mut self, o: &ZObj, slot: usize, v: Zval) -> Zval {
+        o.slot_flags.borrow_mut()[slot] &= !(SLOT_UNSET | SLOT_REINIT);
+        self.assign_to_slot(&mut o.props.borrow_mut()[slot], v)
+    }
+
+    /// [`Self::assign_cached_slot`] for an assignment whose result is unused.
+    pub(crate) fn assign_cached_slot_move(&mut self, o: &ZObj, slot: usize, v: Zval) {
+        o.slot_flags.borrow_mut()[slot] &= !(SLOT_UNSET | SLOT_REINIT);
+        self.assign_to_slot_move(&mut o.props.borrow_mut()[slot], v)
     }
 
     /// `zend_std_read_property`.
@@ -2255,7 +2326,7 @@ impl Vm {
                 // must run before that, while the empty slot still counts
                 drop(old);
                 if defined && o.flags() & crate::object::oflags::PROPS_REBUILT != 0 {
-                    if crate::object::dtors_pending() {
+                    if self.dtors_pending() {
                         self.run_dtors();
                     }
                     o.set_flag(crate::object::oflags::PROPS_EMPTY_IND);
@@ -2764,7 +2835,7 @@ impl Vm {
         if self
             .frames
             .iter()
-            .any(|f| f.iters.iter().any(|(_, i)| is_it(i)))
+            .any(|f| f.iters().iter().any(|(_, i)| is_it(i)))
         {
             return true;
         }
@@ -2783,7 +2854,10 @@ impl Vm {
         if !ce.defaults_ready.get() {
             self.init_class_defaults(ce);
         }
-        let props = ce.defaults.borrow().clone();
+        // inline up to 4 slots so a typical object's property table is not a
+        // second allocation
+        let props: smallvec::SmallVec<[crate::zval::Zval; 4]> =
+            ce.defaults.borrow().iter().cloned().collect();
         let extra = match ce.builtin.and_then(|b| b.create) {
             Some(create) => create(self, ce),
             None => Extra::None,

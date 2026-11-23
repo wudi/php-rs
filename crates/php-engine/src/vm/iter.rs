@@ -121,7 +121,7 @@ pub enum FeIter {
 
 impl Vm {
     fn set_iter(&mut self, fi: usize, slot: u32, it: FeIter) {
-        let iters = &mut self.frames[fi].iters;
+        let iters = &mut self.frames[fi].cold_mut().iters;
         iters.retain(|(s, _)| *s != slot);
         iters.push((slot, it));
     }
@@ -615,12 +615,12 @@ impl Vm {
 
     pub(crate) fn op_fe_fetch(&mut self, fi: usize, op: &Op) {
         let Operand::Tmp(slot) = op.op1 else { return };
-        let Some(pos) = self.frames[fi].iters.iter().position(|(s, _)| *s == slot) else {
+        let Some(pos) = self.frames[fi].iters().iter().position(|(s, _)| *s == slot) else {
             self.frames[fi].ip = op.jmp;
             return;
         };
         let mut it = std::mem::replace(
-            &mut self.frames[fi].iters[pos].1,
+            &mut self.frames[fi].cold_mut().iters[pos].1,
             FeIter::Arr {
                 arr: Rc::new(ZArray::new()),
                 pos: 0,
@@ -648,7 +648,7 @@ impl Vm {
                             *c = true;
                         }
                     }
-                    let iters = &mut self.frames[fi].iters;
+                    let iters = &mut self.frames[fi].cold_mut().iters;
                     match iters.iter().position(|(s, _)| *s == slot) {
                         Some(p) => iters[p].1 = it,
                         None => iters.push((slot, it)),
@@ -660,7 +660,7 @@ impl Vm {
         }
         let item = self.fe_next(fi, &mut it, op.result.is_unused());
         // the iterator may have been freed by user code (rare): reinsert by slot
-        let iters = &mut self.frames[fi].iters;
+        let iters = &mut self.frames[fi].cold_mut().iters;
         match iters.iter().position(|(s, _)| *s == slot) {
             Some(p) => iters[p].1 = it,
             None => iters.push((slot, it)),

@@ -73,7 +73,7 @@ impl UserStream {
             }
             None if obj.ce().magic.call.is_some() => {
                 let fi = vm.caller_frame_idx();
-                let Some(call) = vm.method_call_for(fi, &obj, method.as_bytes()) else {
+                let Some(call) = vm.method_call_for(fi, &obj, method.as_bytes(), None) else {
                     return if vm.exception.is_some() {
                         Called::Threw
                     } else {

@@ -50,6 +50,7 @@ thread_local! {
 }
 
 fn store_set(handle: u32, info: Rc<RefCell<LazyInfo>>) {
+    crate::object::SPECIAL_OBJECTS.store(true, std::sync::atomic::Ordering::Relaxed);
     INFOS.with(|s| {
         let mut s = s.borrow_mut();
         match s.iter_mut().find(|(h, _)| *h == handle) {
@@ -515,8 +516,8 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
     // prevent reentrant initialization
     o.clear_flag(oflags::LAZY_UNINIT);
     // snapshot declared properties; initialize lazy ones to their defaults
-    let snapshot: Vec<Zval> = o.props.borrow().clone();
-    let sflags_snapshot: Vec<u8> = o.slot_flags.borrow().clone();
+    let snapshot = o.props.borrow().clone();
+    let sflags_snapshot = o.slot_flags.borrow().clone();
     let dyn_snapshot = o.dyn_props.borrow().clone();
     let defaults = ce.defaults.borrow().clone();
     {

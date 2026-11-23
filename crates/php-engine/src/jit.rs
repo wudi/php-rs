@@ -1890,6 +1890,12 @@ const STATIC_CALL_MARK: u8 = 1;
 /// The function or method a call site names. A method site's name is
 /// "class::method" (both lowercased): the whole program has one class, so the
 /// method is the one that class declares.
+fn trace_reject(name: &[u8], why: &str) {
+    if std::env::var_os("PHPRS_JIT_TRACE").is_some() {
+        eprintln!("JIT callee {}: {}", String::from_utf8_lossy(name), why);
+    }
+}
+
 fn lookup_callable(vm: &mut crate::vm::Vm, name: &[u8]) -> Option<Rc<Func>> {
     let (static_call, name) = match name.split_first() {
         Some((&STATIC_CALL_MARK, rest)) => (true, rest),
@@ -1941,6 +1947,7 @@ fn resolve_callee(
 ) -> Option<JitDesc> {
     let f = lookup_callable(vm, name)?;
     let crate::func::FuncBody::User(oa) = &f.body else {
+        trace_reject(name, "builtin");
         return Some(JitDesc::EMPTY);
     };
     // `#[\Deprecated]`/`#[\NoDiscard]` report at every call in `do_call`; a
@@ -1951,11 +1958,13 @@ fn resolve_callee(
     // the compiled call stores each argument at its parameter slot, so the
     // site has to pass exactly one value per parameter
     if f.params.len() > MAX_ARGS || mask != (1u64 << f.params.len()) - 1 {
+        trace_reject(name, "args");
         return Some(JitDesc::EMPTY);
     }
     // a declared parameter type the argument tag does not satisfy would be
     // coerced by the frame path, so this call stays in the interpreter
     if !sig_ok(&f, sig) {
+        trace_reject(name, "sig");
         return Some(JitDesc::EMPTY);
     }
     // the caller's tag analysis was built for this return tag; a variant that
@@ -1970,6 +1979,7 @@ fn resolve_callee(
         return Some(JitDesc::EMPTY);
     };
     if ret != RET_ANY && actual_ret != ret {
+        trace_reject(name, "ret");
         return Some(JitDesc::EMPTY);
     }
     Some(JitDesc {

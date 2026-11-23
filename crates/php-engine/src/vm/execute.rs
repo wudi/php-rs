@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use super::{E, PathBase, Seg, Vm, fflags};
+use super::{E, Frame, PathBase, Seg, Vm, fflags};
 use crate::compile::expr::{SC_EMPTY, SC_EXPR, SC_ISSET};
 use crate::opcode::{Op, OpArray, Opcode, Operand, fetch_class, path_base};
 use crate::zval::{ZStr, Zval};
@@ -12,7 +12,7 @@ impl Vm {
 
     #[inline(always)]
     pub(crate) fn lit(&self, fi: usize, i: u32) -> Zval {
-        self.frames[fi].oa.as_ref().unwrap().literals[i as usize].clone()
+        self.frame_at(fi).oa.as_ref().unwrap().literals[i as usize].clone()
     }
 
     pub(crate) fn undefined_cv(&mut self, fi: usize, i: u32) {
@@ -35,8 +35,8 @@ impl Vm {
         match o {
             Operand::Const(i) => self.lit(fi, i),
             Operand::Cv(i) => {
-                let attached = self.frames[fi].flags & fflags::ATTACHED != 0;
-                let (v, undef) = match &self.frames[fi].slots[i as usize] {
+                let attached = self.frame_at(fi).flags & fflags::ATTACHED != 0;
+                let (v, undef) = match self.slot_at(fi, i) {
                     Zval::Undef => (Zval::Null, true),
                     // an attached CV aliases the caller's storage; while that
                     // cell is UNDEF the variable is still undefined
@@ -53,7 +53,7 @@ impl Vm {
                 }
                 v
             }
-            Operand::Tmp(i) => std::mem::take(&mut self.frames[fi].slots[i as usize]).unref(),
+            Operand::Tmp(i) => std::mem::take(self.slot_at_mut(fi, i)).unref(),
             Operand::Unused | Operand::Path => Zval::Null,
         }
     }
@@ -62,7 +62,7 @@ impl Vm {
     #[inline]
     pub(crate) fn rd_is(&mut self, fi: usize, o: Operand) -> Zval {
         match o {
-            Operand::Cv(i) => self.frames[fi].slots[i as usize].deref(),
+            Operand::Cv(i) => self.slot_at(fi, i).deref(),
             o => self.rd(fi, o),
         }
     }
@@ -72,10 +72,29 @@ impl Vm {
     pub(crate) fn rd_raw(&mut self, fi: usize, o: Operand) -> Zval {
         match o {
             Operand::Const(i) => self.lit(fi, i),
-            Operand::Cv(i) => self.frames[fi].slots[i as usize].clone(),
-            Operand::Tmp(i) => std::mem::take(&mut self.frames[fi].slots[i as usize]),
+            Operand::Cv(i) => self.slot_at(fi, i).clone(),
+            Operand::Tmp(i) => std::mem::take(self.slot_at_mut(fi, i)),
             _ => Zval::Null,
         }
+    }
+
+    /// CV/TMP slot by operand index. The compiler only emits in-range slot
+    /// operands (cover, casts, include and eval all run through it).
+    #[inline(always)]
+    pub(crate) fn slot_at(&self, fi: usize, i: u32) -> &Zval {
+        let slots = &self.frame_at(fi).slots;
+        debug_assert!((i as usize) < slots.len());
+        // SAFETY: guarded by the debug assertion; release relies on the
+        // compiler's slot allocation.
+        unsafe { slots.get_unchecked(i as usize) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot_at_mut(&mut self, fi: usize, i: u32) -> &mut Zval {
+        let slots = &mut self.frame_at_mut(fi).slots;
+        debug_assert!((i as usize) < slots.len());
+        // SAFETY: as `slot_at`.
+        unsafe { slots.get_unchecked_mut(i as usize) }
     }
 
     /// Read without consuming a TMP.
@@ -83,7 +102,7 @@ impl Vm {
     pub(crate) fn peek(&mut self, fi: usize, o: Operand) -> Zval {
         match o {
             Operand::Const(i) => self.lit(fi, i),
-            Operand::Cv(i) | Operand::Tmp(i) => self.frames[fi].slots[i as usize].deref(),
+            Operand::Cv(i) | Operand::Tmp(i) => self.slot_at(fi, i).deref(),
             _ => Zval::Null,
         }
     }
@@ -93,7 +112,7 @@ impl Vm {
     fn slot(&self, fi: usize, o: Operand) -> &Zval {
         match o {
             Operand::Cv(i) | Operand::Tmp(i) => unsafe {
-                self.frames[fi].slots.get_unchecked(i as usize)
+                self.frame_at(fi).slots.get_unchecked(i as usize)
             },
             _ => &Zval::Undef,
         }
@@ -105,7 +124,7 @@ impl Vm {
     fn int_operand(&self, fi: usize, operand: Operand) -> Option<i64> {
         let value = match operand {
             Operand::Cv(_) | Operand::Tmp(_) => self.slot(fi, operand),
-            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            Operand::Const(i) => &self.frame_at(fi).oa.as_ref().unwrap().literals[i as usize],
             _ => return None,
         };
         match value {
@@ -118,7 +137,7 @@ impl Vm {
     fn borrowed_string(&self, fi: usize, operand: Operand) -> Option<&ZStr> {
         let value = match operand {
             Operand::Cv(_) => self.slot(fi, operand),
-            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            Operand::Const(i) => &self.frame_at(fi).oa.as_ref().unwrap().literals[i as usize],
             _ => return None,
         };
         match value {
@@ -130,7 +149,7 @@ impl Vm {
     #[inline(always)]
     pub(crate) fn set(&mut self, fi: usize, o: Operand, v: Zval) {
         match o {
-            Operand::Tmp(i) | Operand::Cv(i) => self.frames[fi].slots[i as usize] = v,
+            Operand::Tmp(i) | Operand::Cv(i) => *self.slot_at_mut(fi, i) = v,
             _ => {}
         }
     }
@@ -159,6 +178,29 @@ impl Vm {
         }
     }
 
+    /// [`Self::assign_to_slot`] for a caller that discards the assigned value
+    /// (an op whose result is unused): the value moves into the slot instead of
+    /// being cloned for a result nobody reads.
+    #[inline]
+    pub(crate) fn assign_to_slot_move(&mut self, slot: *mut Zval, v: Zval) {
+        let v = v.unref();
+        unsafe {
+            match &*slot {
+                Zval::Ref(r) => {
+                    let r = r.clone();
+                    if r.has_sources() {
+                        drop(self.assign_to_typed_ref(&r, v));
+                    } else {
+                        drop(r.set(v));
+                    }
+                }
+                _ => {
+                    drop(std::mem::replace(&mut *slot, v));
+                }
+            }
+        }
+    }
+
     pub(crate) fn this_or_error(&mut self, fi: usize) -> Option<crate::object::ZObj> {
         match &self.frames[fi].this {
             Some(t) => Some(t.clone()),
@@ -171,10 +213,26 @@ impl Vm {
 
     // ---- the loop -----------------------------------------------------------------------------
 
+    /// The frame at `fi`, without the bounds check the hot loop would repeat
+    /// for an index it knows is on the stack. Debug builds still check.
+    #[inline(always)]
+    pub(crate) fn frame_at(&self, fi: usize) -> &Frame {
+        debug_assert!(fi < self.frames.len());
+        // SAFETY: callers pass the index of a frame they know is on the stack.
+        unsafe { self.frames.get_unchecked(fi) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn frame_at_mut(&mut self, fi: usize) -> &mut Frame {
+        debug_assert!(fi < self.frames.len());
+        // SAFETY: as `frame_at`.
+        unsafe { self.frames.get_unchecked_mut(fi) }
+    }
+
     /// Run until the frame stack shrinks to `base` frames.
     pub fn execute(&mut self, base: usize) {
         self.depth += 1;
-        while self.frames.len() > base {
+        'frames: while self.frames.len() > base {
             if self.main_finished
                 && self
                     .frames
@@ -206,129 +264,130 @@ impl Vm {
                 Some(o) => o.clone(),
                 None => break,
             };
-            self.run_ops(fi, &oa);
+            let ops = &oa.ops;
+            // `ZEND_VM_LOOP_INTERRUPT_CHECK` for the execution timer: counting
+            // down a local keeps the per-op cost to one predictable branch
+            let mut timeout_countdown = crate::timer::POLL_INTERVAL;
+            loop {
+                let ip = self.frame_at(fi).ip as usize;
+                // the compiler only emits in-range jump targets, and a handler
+                // that pops this frame exits the loop before the next read
+                debug_assert!(ip < ops.len());
+                // SAFETY: guarded by the debug assertion above; `ops` is the
+                // array this frame was entered with.
+                let op = unsafe { ops.get_unchecked(ip) };
+                // Usually the current location is just this op array and the
+                // previous ip. Save only exceptional overrides before dispatch;
+                // materialize the filename/line on the rare OOM path. Walking the
+                // frame stack and cloning a filename on every opcode is needless.
+                let location_override = if self.const_expr_loc.is_some()
+                    || (self.main_finished && self.frame_at(fi).flags & fflags::MAIN != 0)
+                {
+                    Some(self.current_location())
+                } else {
+                    None
+                };
+                self.frame_at_mut(fi).ip = ip as u32 + 1;
+                // `ZEND_VM_FCALL_INTERRUPT_CHECK` / `ZEND_VM_ENTER_EX`: a PHP
+                // call is the next safepoint for an OOM queued by an earlier op
+                self.dispatch(fi, op, ip);
+                // the cli-server can run a second script in the same request, so
+                // the main frame is not necessarily frame 0
+                if self.main_finished
+                    && self
+                        .frames
+                        .get(fi)
+                        .is_some_and(|f| f.flags & fflags::MAIN != 0)
+                {
+                    continue 'frames;
+                }
+                if self.frames.len() != fi + 1 {
+                    continue 'frames;
+                }
+                // zval_ptr_dtor runs a destructor synchronously at the op that
+                // frees the zval, even with an exception pending (it is chained);
+                // ours is queued, so drain it before the pending check
+                if self.dtors_pending() {
+                    self.run_dtors();
+                    if self.exception.is_some()
+                        || self.exiting
+                        || self.bailout
+                        || self.frames.len() != fi + 1
+                    {
+                        continue 'frames;
+                    }
+                }
+                if self.exception.is_some() {
+                    if op.code == Opcode::Catch && op.ext & 1 == 0 {
+                        continue;
+                    }
+                    continue 'frames;
+                }
+                if self.exiting || self.bailout {
+                    continue 'frames;
+                }
+                // `ZEND_VM_ENTER_EX`: the interrupt check runs after every opcode
+                // handler; pcntl's dispatcher delivers what its C handler queued
+                // (only asynchronous handling sets EG(vm_interrupt))
+                if crate::builtins::pcntl::interrupt_pending() {
+                    crate::builtins::pcntl::dispatch_interrupt(self);
+                    if self.exception.is_some()
+                        || self.exiting
+                        || self.bailout
+                        || self.frames.len() != fi + 1
+                    {
+                        continue 'frames;
+                    }
+                }
+                if crate::mem::overflow_pending() {
+                    self.memory_overflow();
+                    // Zend's hybrid VM has no interrupt check between ordinary
+                    // opcodes: a VM allocation's OOM stays pending until a PHP
+                    // call, a taken jump or the end of the main script.
+                    // SAVE_OPLINE handlers report their own line. Ordinary ops
+                    // preserve the pre-dispatch EX(opline), including overrides.
+                    let before = if matches!(
+                        op.code,
+                        Opcode::AssignDim
+                            | Opcode::AssignDimOp
+                            | Opcode::Clone
+                            | Opcode::DoFcall
+                            | Opcode::New
+                            | Opcode::AssignOp
+                    ) {
+                        (oa.filename.clone(), op.line)
+                    } else {
+                        location_override.unwrap_or_else(|| {
+                            let line = oa
+                                .ops
+                                .get(ip.saturating_sub(1))
+                                .map_or(oa.line_start, |previous| previous.line);
+                            (oa.filename.clone(), line)
+                        })
+                    };
+                    self.queue_delayed_oom_at(before);
+                }
+                // `ZEND_VM_SET_OPCODE`: every taken jump checks the interrupt,
+                // so a queued OOM is reported before the jump's target runs. A
+                // `JMP` to the very next opcode still goes through SET_OPCODE.
+                if self.delayed_oom.is_some()
+                    && (self.frame_at(fi).ip != ip as u32 + 1
+                        || matches!(op.code, Opcode::Jmp | Opcode::FastCall))
+                {
+                    self.handle_delayed_oom();
+                    continue 'frames;
+                }
+                // a fired deadline is reported here, at the op about to run
+                timeout_countdown -= 1;
+                if timeout_countdown == 0 {
+                    timeout_countdown = crate::timer::POLL_INTERVAL;
+                    if !self.timer_tick() {
+                        continue 'frames;
+                    }
+                }
+            }
         }
         self.depth -= 1;
-    }
-
-    fn run_ops(&mut self, fi: usize, oa: &Rc<OpArray>) {
-        let ops = &oa.ops;
-        // `ZEND_VM_LOOP_INTERRUPT_CHECK` for the execution timer: counting
-        // down a local keeps the per-op cost to one predictable branch
-        let mut timeout_countdown = crate::timer::POLL_INTERVAL;
-        loop {
-            let ip = self.frames[fi].ip as usize;
-            let op = &ops[ip];
-            // Usually the current location is just this op array and the
-            // previous ip. Save only exceptional overrides before dispatch;
-            // materialize the filename/line on the rare OOM path. Walking the
-            // frame stack and cloning a filename on every opcode is needless.
-            let location_override = if self.const_expr_loc.is_some()
-                || (self.main_finished && self.frames[fi].flags & fflags::MAIN != 0)
-            {
-                Some(self.current_location())
-            } else {
-                None
-            };
-            self.frames[fi].ip = ip as u32 + 1;
-            // `ZEND_VM_FCALL_INTERRUPT_CHECK` / `ZEND_VM_ENTER_EX`: a PHP
-            // call is the next safepoint for an OOM queued by an earlier op
-            self.dispatch(fi, op, ip);
-            // the cli-server can run a second script in the same request, so
-            // the main frame is not necessarily frame 0
-            if self.main_finished
-                && self
-                    .frames
-                    .get(fi)
-                    .is_some_and(|f| f.flags & fflags::MAIN != 0)
-            {
-                return;
-            }
-            if self.frames.len() != fi + 1 {
-                return;
-            }
-            // zval_ptr_dtor runs a destructor synchronously at the op that
-            // frees the zval, even with an exception pending (it is chained);
-            // ours is queued, so drain it before the pending check
-            if crate::object::dtors_pending() {
-                self.run_dtors();
-                if self.exception.is_some()
-                    || self.exiting
-                    || self.bailout
-                    || self.frames.len() != fi + 1
-                {
-                    return;
-                }
-            }
-            if self.exception.is_some() {
-                if op.code == Opcode::Catch && op.ext & 1 == 0 {
-                    continue;
-                }
-                return;
-            }
-            if self.exiting || self.bailout {
-                return;
-            }
-            // `ZEND_VM_ENTER_EX`: the interrupt check runs after every opcode
-            // handler; pcntl's dispatcher delivers what its C handler queued
-            // (only asynchronous handling sets EG(vm_interrupt))
-            if crate::builtins::pcntl::interrupt_pending() {
-                crate::builtins::pcntl::dispatch_interrupt(self);
-                if self.exception.is_some()
-                    || self.exiting
-                    || self.bailout
-                    || self.frames.len() != fi + 1
-                {
-                    return;
-                }
-            }
-            if crate::mem::overflow_pending() {
-                self.memory_overflow();
-                // Zend's hybrid VM has no interrupt check between ordinary
-                // opcodes: a VM allocation's OOM stays pending until a PHP
-                // call, a taken jump or the end of the main script.
-                // SAVE_OPLINE handlers report their own line. Ordinary ops
-                // preserve the pre-dispatch EX(opline), including overrides.
-                let before = if matches!(
-                    op.code,
-                    Opcode::AssignDim
-                        | Opcode::AssignDimOp
-                        | Opcode::Clone
-                        | Opcode::DoFcall
-                        | Opcode::New
-                        | Opcode::AssignOp
-                ) {
-                    (oa.filename.clone(), op.line)
-                } else {
-                    location_override.unwrap_or_else(|| {
-                        let line = oa
-                            .ops
-                            .get(ip.saturating_sub(1))
-                            .map_or(oa.line_start, |previous| previous.line);
-                        (oa.filename.clone(), line)
-                    })
-                };
-                self.queue_delayed_oom_at(before);
-            }
-            // `ZEND_VM_SET_OPCODE`: every taken jump checks the interrupt,
-            // so a queued OOM is reported before the jump's target runs. A
-            // `JMP` to the very next opcode still goes through SET_OPCODE.
-            if self.delayed_oom.is_some()
-                && (self.frames[fi].ip != ip as u32 + 1
-                    || matches!(op.code, Opcode::Jmp | Opcode::FastCall))
-            {
-                self.handle_delayed_oom();
-                return;
-            }
-            // a fired deadline is reported here, at the op about to run
-            timeout_countdown -= 1;
-            if timeout_countdown == 0 {
-                timeout_countdown = crate::timer::POLL_INTERVAL;
-                if !self.timer_tick() {
-                    return;
-                }
-            }
-        }
     }
 
     /// Pop the top frame without running anything (exit/fatal unwinding).
@@ -400,7 +459,7 @@ impl Vm {
             self.unwind_silence(fi, 0);
             let f = self.frames.pop().unwrap();
             let nested = f.flags & fflags::NESTED != 0;
-            if let Some(o) = &f.ctor_this {
+            if let Some(o) = f.cold().and_then(|c| c.ctor_this.as_ref()) {
                 // zend_object_store_ctor_failed: skip the destructor
                 o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
                 // the NEW result temp is released with the unwound frame, so
@@ -528,7 +587,7 @@ impl Vm {
             } else if op_num < tc.finally_end {
                 let fc = oa.ops[tc.finally_end as usize].op1;
                 let pending = match fc {
-                    Operand::Tmp(t) => std::mem::take(&mut self.frames[fi].slots[t as usize]),
+                    Operand::Tmp(t) => std::mem::take(self.slot_at_mut(fi, t)),
                     _ => Zval::Undef,
                 };
                 if let Zval::Obj(prev) = pending {
@@ -552,7 +611,8 @@ impl Vm {
     /// loop whose body contains the throwing op.
     fn cleanup_uncaught_loops(&mut self, fi: usize, oa: &Rc<OpArray>, throw_op: u32) {
         let live: Vec<u32> = self.frames[fi]
-            .iters
+            .cold()
+            .map_or(&[][..], |c| &c.iters)
             .iter()
             .filter(|(t, _)| {
                 let reset = oa.ops.iter().position(|op| {
@@ -573,8 +633,10 @@ impl Vm {
             return;
         }
         for t in live {
-            self.frames[fi].iters.retain(|(s, _)| *s != t);
-            self.frames[fi].slots[t as usize] = Zval::Undef;
+            if let Some(c) = self.frames[fi].cold.as_mut() {
+                c.iters.retain(|(s, _)| *s != t);
+            }
+            *self.slot_at_mut(fi, t) = Zval::Undef;
         }
         self.run_dtors_keep_exception();
     }
@@ -587,7 +649,8 @@ impl Vm {
         // a loop started inside the try whose FE_FREE lies past the throwing
         // op is the one being jumped out of
         let live: Vec<u32> = self.frames[fi]
-            .iters
+            .cold()
+            .map_or(&[][..], |c| &c.iters)
             .iter()
             .filter(|(t, _)| {
                 let reset = oa.ops.iter().position(|op| {
@@ -606,8 +669,10 @@ impl Vm {
             return;
         }
         for t in live {
-            self.frames[fi].iters.retain(|(s, _)| *s != t);
-            self.frames[fi].slots[t as usize] = Zval::Undef;
+            if let Some(c) = self.frames[fi].cold.as_mut() {
+                c.iters.retain(|(s, _)| *s != t);
+            }
+            *self.slot_at_mut(fi, t) = Zval::Undef;
         }
         self.run_dtors_keep_exception();
     }
@@ -621,11 +686,16 @@ impl Vm {
             | E::USER_ERROR
             | E::RECOVERABLE_ERROR
             | E::PARSE;
-        while let Some(&(at, old)) = self.frames[fi].silence.last() {
+        loop {
+            let Some(&(at, old)) = self.frames[fi].cold().and_then(|c| c.silence.last()) else {
+                break;
+            };
             if at < from {
                 break;
             }
-            self.frames[fi].silence.pop();
+            if let Some(c) = self.frames[fi].cold.as_mut() {
+                c.silence.pop();
+            }
             if self.error_reporting & !fatal_only == 0 && old & !fatal_only != 0 {
                 self.error_reporting = old;
             }
@@ -633,7 +703,7 @@ impl Vm {
     }
 
     pub(crate) fn run_dtors_keep_exception(&mut self) {
-        if crate::object::dtors_pending() {
+        if self.dtors_pending() {
             let saved = self.exception.take();
             self.run_dtors();
             if let Some(prev) = saved {
@@ -656,6 +726,20 @@ impl Vm {
             Add | Sub | Mul | Div | Mod | Sl | Sr | Concat | BwOr | BwAnd | BwXor | Pow
             | BoolXor | IsIdentical | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller
             | IsSmallerOrEqual | Spaceship => {
+                // `$x === null` is Zend's TYPE_CHECK: only the operand's tag
+                // matters, so the conversions and the reference-aware compare
+                // below are not needed. The literal side cannot be a reference.
+                if matches!(op.code, IsIdentical | IsNotIdentical) {
+                    let literals = &self.frame_at(fi).oa.as_ref().unwrap().literals;
+                    let null_of = |o: Operand| matches!(o, Operand::Const(i) if matches!(&literals[i as usize], Zval::Null));
+                    if null_of(op.op1) || null_of(op.op2) {
+                        let other = if null_of(op.op2) { op.op1 } else { op.op2 };
+                        let a = self.rd(fi, other);
+                        let same = crate::vm::ops::is_identical(self, &a, &Zval::Null);
+                        self.set(fi, op.result, Zval::Bool(same == (op.code == IsIdentical)));
+                        return;
+                    }
+                }
                 // Zend's integer-specialized handlers need no conversion or
                 // refcount work, including when an operand is a literal.
                 if let (Some(x), Some(y)) =
@@ -753,14 +837,14 @@ impl Vm {
                 // so a later dim/prop write still goes through it
                 let a = match op.op1 {
                     Operand::Const(i) => self.lit(fi, i),
-                    Operand::Cv(i) | Operand::Tmp(i) => self.frames[fi].slots[i as usize].clone(),
+                    Operand::Cv(i) | Operand::Tmp(i) => self.slot_at(fi, i).clone(),
                     _ => Zval::Null,
                 };
                 self.set(fi, op.result, a);
             }
             Free => {
                 if let Operand::Tmp(t) = op.op1 {
-                    let v = std::mem::take(&mut self.frames[fi].slots[t as usize]);
+                    let v = std::mem::take(self.slot_at_mut(fi, t));
                     drop(v);
                 }
             }
@@ -769,14 +853,13 @@ impl Vm {
                 // shape; `assign_to_slot` would clone `v` only to return it.
                 if op.result.is_unused() && op.op2 != Operand::Path {
                     if let Operand::Cv(i) = op.op1 {
-                        let plain = !matches!(self.frames[fi].slots[i as usize], Zval::Ref(_));
+                        let plain = !matches!(self.slot_at(fi, i), Zval::Ref(_));
                         if plain {
                             let v = self.rd(fi, op.op2);
                             if self.exception.is_some() {
                                 return;
                             }
-                            let slot =
-                                unsafe { self.frames[fi].slots.get_unchecked_mut(i as usize) };
+                            let slot = self.slot_at_mut(fi, i);
                             drop(std::mem::replace(slot, v.unref()));
                             return;
                         }
@@ -796,20 +879,18 @@ impl Vm {
                 let fast = match op.op1 {
                     // a post-inc whose result *is* the CV would need the old
                     // value left in place; leave that to the generic path
-                    Operand::Cv(i) if op.result != op.op1 => {
-                        match unsafe { self.frames[fi].slots.get_unchecked_mut(i as usize) } {
-                            Zval::Long(l) => {
-                                let inc = matches!(op.code, PreInc | PostInc);
-                                let n = if inc {
-                                    l.checked_add(1)
-                                } else {
-                                    l.checked_sub(1)
-                                };
-                                n.map(|n| (*l, n))
-                            }
-                            _ => None,
+                    Operand::Cv(i) if op.result != op.op1 => match self.slot_at_mut(fi, i) {
+                        Zval::Long(l) => {
+                            let inc = matches!(op.code, PreInc | PostInc);
+                            let n = if inc {
+                                l.checked_add(1)
+                            } else {
+                                l.checked_sub(1)
+                            };
+                            n.map(|n| (*l, n))
                         }
-                    }
+                        _ => None,
+                    },
                     _ => None,
                 };
                 match fast {
@@ -834,14 +915,14 @@ impl Vm {
             }
             IncDecDim => self.op_incdec_dim(fi, op),
 
-            Jmp => self.frames[fi].ip = op.jmp,
+            Jmp => self.frame_at_mut(fi).ip = op.jmp,
             JmpZ | JmpNz => {
                 let nz = op.code == JmpNz;
                 // `JMPNZ` on a TMP is the loop back-edge; a bool/long needs no
                 // `is_true` (NaN warning) call and no Zval clone.
                 let taken = match op.op1 {
                     Operand::Tmp(i) => {
-                        match unsafe { self.frames[fi].slots.get_unchecked(i as usize) } {
+                        match unsafe { self.frame_at(fi).slots.get_unchecked(i as usize) } {
                             Zval::Bool(b) => Some(*b == nz),
                             Zval::Long(l) => Some((*l != 0) == nz),
                             _ => None,
@@ -857,7 +938,7 @@ impl Vm {
                     }
                 };
                 if taken {
-                    self.frames[fi].ip = op.jmp;
+                    self.frame_at_mut(fi).ip = op.jmp;
                 }
             }
             JmpZEx | JmpNzEx => {
@@ -865,27 +946,27 @@ impl Vm {
                 let t = self.is_true(&a);
                 self.set(fi, op.result, Zval::Bool(t));
                 if t == (op.code == JmpNzEx) {
-                    self.frames[fi].ip = op.jmp;
+                    self.frame_at_mut(fi).ip = op.jmp;
                 }
             }
             JmpSet => {
                 let a = self.rd(fi, op.op1);
                 if self.is_true(&a) {
                     self.set(fi, op.result, a);
-                    self.frames[fi].ip = op.jmp;
+                    self.frame_at_mut(fi).ip = op.jmp;
                 }
             }
             Coalesce => {
                 let a = self.rd_is(fi, op.op1);
                 if !a.is_null() {
                     self.set(fi, op.result, a);
-                    self.frames[fi].ip = op.jmp;
+                    self.frame_at_mut(fi).ip = op.jmp;
                 }
             }
             JmpNull => {
                 let v = match op.op1 {
                     Operand::Cv(i) => {
-                        let v = self.frames[fi].slots[i as usize].deref();
+                        let v = self.frame_at(fi).slots[i as usize].deref();
                         if v.is_undef() && op.ext == SC_EXPR {
                             self.undefined_cv(fi, i);
                         }
@@ -896,7 +977,7 @@ impl Vm {
                 };
                 if v.is_null() {
                     if let Operand::Tmp(t) = op.op1 {
-                        self.frames[fi].slots[t as usize] = Zval::Undef;
+                        self.frame_at_mut(fi).slots[t as usize] = Zval::Undef;
                     }
                     let r = match op.ext & 3 {
                         SC_ISSET => Zval::Bool(false),
@@ -904,7 +985,7 @@ impl Vm {
                         _ => Zval::Null,
                     };
                     self.set(fi, op.result, r);
-                    self.frames[fi].ip = op.jmp;
+                    self.frame_at_mut(fi).ip = op.jmp;
                 }
             }
             Case => {
@@ -983,20 +1064,53 @@ impl Vm {
                 let is = op.code == FetchObjIs;
                 // Zend's SPEC_CV/SPEC_CONST FETCH_OBJ_R borrows the receiver.
                 // A Rust handle pins it across hooks that can replace the CV.
-                if !is {
-                    if let (Operand::Cv(i), Operand::Const(li)) = (op.op1, op.op2) {
-                        let scope = self.frames[fi].scope.clone();
-                        let obj = self.frames[fi].slots[i as usize].clone();
-                        if let Zval::Obj(o) = obj {
-                            let name = self.lit(fi, li);
-                            if let Zval::Str(name) = name {
-                                let r = self.read_property(&o, &name, scope.as_ref(), false);
-                                if self.exception.is_none() {
-                                    self.set(fi, op.result, r);
-                                }
+                if !is && let Operand::Const(li) = op.op2 {
+                    let recv = match op.op1 {
+                        Operand::Cv(i) => match self.slot_at(fi, i).clone() {
+                            Zval::Obj(o) => Some(o),
+                            _ => None,
+                        },
+                        Operand::Unused => match self.this_or_error(fi) {
+                            Some(o) => Some(o),
+                            None => return,
+                        },
+                        _ => None,
+                    };
+                    if let Some(o) = recv {
+                        // a cache hit needs no name, so the literal is only
+                        // materialized on the slow path below
+                        if let Some(slot) = self.prop_slot_hit(fi, ip, &o) {
+                            let v = {
+                                let props = o.props.borrow();
+                                (!props[slot].is_undef()).then(|| props[slot].deref())
+                            };
+                            if let Some(v) = v {
+                                self.set(fi, op.result, v);
                                 o.drop_borrow();
                                 return;
                             }
+                        }
+                        if let Zval::Str(name) = self.lit(fi, li) {
+                            // the per-op cache skips the class lookup, the
+                            // magic method checks and the hook dispatch
+                            if let Some(slot) = self.cached_prop_slot(fi, ip, &o, &name) {
+                                let v = {
+                                    let props = o.props.borrow();
+                                    (!props[slot].is_undef()).then(|| props[slot].deref())
+                                };
+                                if let Some(v) = v {
+                                    self.set(fi, op.result, v);
+                                    o.drop_borrow();
+                                    return;
+                                }
+                            }
+                            let scope = self.frame_at(fi).scope.clone();
+                            let r = self.read_property(&o, &name, scope.as_ref(), false);
+                            if self.exception.is_none() {
+                                self.set(fi, op.result, r);
+                            }
+                            o.drop_borrow();
+                            return;
                         }
                     }
                 }
@@ -1013,8 +1127,39 @@ impl Vm {
                         }
                     }
                 };
+                // `$a->b->c`: the receiver here is a temporary, but the name is
+                // still the op's literal, so the same cache applies (and a hit
+                // needs no name)
+                if !is
+                    && matches!(op.op2, Operand::Const(_))
+                    && let Zval::Obj(o) = &obj
+                    && let Some(slot) = self.prop_slot_hit(fi, ip, o)
+                {
+                    let v = {
+                        let props = o.props.borrow();
+                        (!props[slot].is_undef()).then(|| props[slot].deref())
+                    };
+                    if let Some(v) = v {
+                        self.set(fi, op.result, v);
+                        return;
+                    }
+                }
                 let n = self.rd(fi, op.op2);
                 if let Some(name) = self.to_zstr(&n) {
+                    if !is
+                        && matches!(op.op2, Operand::Const(_))
+                        && let Zval::Obj(o) = &obj
+                        && let Some(slot) = self.cached_prop_slot(fi, ip, o, &name)
+                    {
+                        let v = {
+                            let props = o.props.borrow();
+                            (!props[slot].is_undef()).then(|| props[slot].deref())
+                        };
+                        if let Some(v) = v {
+                            self.set(fi, op.result, v);
+                            return;
+                        }
+                    }
                     let r = self.fetch_obj_read(fi, &obj, &name, is);
                     if self.exception.is_none() {
                         // ZEND_FETCH_OBJ_R always dereferences its result: only
@@ -1046,7 +1191,7 @@ impl Vm {
             }
             FetchListR => self.op_fetch_list(fi, op),
             FetchConstant => self.op_fetch_constant(fi, op),
-            FetchClassConstant => self.op_fetch_class_constant(fi, op),
+            FetchClassConstant => self.op_fetch_class_constant(fi, op, ip),
             FetchClassName => self.op_fetch_class_name(fi, op),
             FetchThis => {
                 if let Some(t) = self.this_or_error(fi) {
@@ -1060,17 +1205,37 @@ impl Vm {
                 // A CV offset is read when the path is resolved, after the
                 // container value is known. Anything else has already run.
                 match op.op2 {
-                    Operand::Unused => self.frames[fi].path.segs.push(Seg::Dim(None)),
-                    Operand::Cv(i) => self.frames[fi].path.segs.push(Seg::DimCv(i)),
+                    Operand::Unused => {
+                        self.frame_at_mut(fi)
+                            .cold_mut()
+                            .path
+                            .segs
+                            .push(Seg::Dim(None));
+                    }
+                    Operand::Cv(i) => {
+                        self.frame_at_mut(fi)
+                            .cold_mut()
+                            .path
+                            .segs
+                            .push(Seg::DimCv(i));
+                    }
                     o => {
                         let k = self.rd(fi, o);
-                        self.frames[fi].path.segs.push(Seg::Dim(Some(k)));
+                        self.frame_at_mut(fi)
+                            .cold_mut()
+                            .path
+                            .segs
+                            .push(Seg::Dim(Some(k)));
                     }
                 }
             }
             PathObj => {
                 let n = self.rd(fi, op.op2);
-                self.frames[fi].path.segs.push(Seg::Obj(n));
+                self.frame_at_mut(fi)
+                    .cold_mut()
+                    .path
+                    .segs
+                    .push(Seg::Obj(n, ip as u32));
             }
 
             UnsetCv => {
@@ -1089,10 +1254,10 @@ impl Vm {
                             self.var_unset(fi - 1, n.as_bytes());
                             // the frame's own alias must go too, or a later
                             // read in the same include still sees the value
-                            self.frames[fi].slots[i as usize] = Zval::Undef;
+                            *self.slot_at_mut(fi, i) = Zval::Undef;
                         }
                     } else {
-                        let old = std::mem::take(&mut self.frames[fi].slots[i as usize]);
+                        let old = std::mem::take(self.slot_at_mut(fi, i));
                         drop(old);
                     }
                 }
@@ -1219,7 +1384,7 @@ impl Vm {
             InitUserCall => self.op_init_user_call(fi, op),
             InitDynamicCall => self.op_init_dynamic_call(fi, op),
             InitMethodCall => self.op_init_method_call(fi, op),
-            InitStaticMethodCall => self.op_init_static_method_call(fi, op),
+            InitStaticMethodCall => self.op_init_static_method_call(fi, op, ip),
             New => self.op_new(fi, op, ip),
             SendVal | SendVarEx => {
                 if !self.try_send_value(fi, op) {
@@ -1265,11 +1430,11 @@ impl Vm {
             Catch => self.op_catch(fi, op, ip),
             FastCall => {
                 self.set(fi, op.result, Zval::Long(ip as i64));
-                self.frames[fi].ip = op.jmp;
+                self.frame_at_mut(fi).ip = op.jmp;
             }
             FastRet => {
                 let fc = match op.op1 {
-                    Operand::Tmp(t) => std::mem::take(&mut self.frames[fi].slots[t as usize]),
+                    Operand::Tmp(t) => std::mem::take(self.slot_at_mut(fi, t)),
                     _ => Zval::Undef,
                 };
                 match fc {
@@ -1296,7 +1461,7 @@ impl Vm {
             }
             DiscardException => {
                 if let Operand::Tmp(t) = op.op1 {
-                    self.frames[fi].slots[t as usize] = Zval::Undef;
+                    *self.slot_at_mut(fi, t) = Zval::Undef;
                 }
             }
 
@@ -1304,8 +1469,10 @@ impl Vm {
             FeFetchR | FeFetchRw => self.op_fe_fetch(fi, op),
             FeFree => {
                 if let Operand::Tmp(t) = op.op1 {
-                    self.frames[fi].iters.retain(|(s, _)| *s != t);
-                    self.frames[fi].slots[t as usize] = Zval::Undef;
+                    if let Some(c) = self.frames[fi].cold.as_mut() {
+                        c.iters.retain(|(s, _)| *s != t);
+                    }
+                    *self.slot_at_mut(fi, t) = Zval::Undef;
                 }
             }
 
@@ -1390,7 +1557,7 @@ impl Vm {
                 let name = self.rd(fi, op.op1);
                 let oa = self.frames[fi].oa.clone().unwrap();
                 let e = oa.cexprs[op.ext as usize].clone();
-                let scope = self.frames[fi].scope.clone();
+                let scope = self.frame_at(fi).scope.clone();
                 let Some(v) = self.eval_const_expr(&e, scope.as_ref(), None) else {
                     return;
                 };
@@ -1420,7 +1587,7 @@ impl Vm {
                                     && matches!(value, Zval::Ref(r) if r.borrow().is_undef()))
                         } =>
                     {
-                        type_check(&self.frames[fi].slots[i as usize], op.ext)
+                        type_check(self.slot_at(fi, i), op.ext)
                     }
                     Operand::Const(i) => type_check(
                         &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
@@ -1446,7 +1613,7 @@ impl Vm {
                 // frame. Object counting may reenter PHP, so transfer an owned
                 // receiver handle while retaining TMP/VAR operands until FREE_OP1.
                 let size = match op.op1 {
-                    Operand::Cv(i) => array_count(&self.frames[fi].slots[i as usize]),
+                    Operand::Cv(i) => array_count(self.slot_at(fi, i)),
                     Operand::Const(i) => {
                         array_count(&self.frames[fi].oa.as_ref().unwrap().literals[i as usize])
                     }
@@ -1509,7 +1676,10 @@ impl Vm {
             BeginSilence => {
                 let old = self.error_reporting;
                 self.set(fi, op.result, Zval::Long(old));
-                self.frames[fi].silence.push((ip as u32, old));
+                self.frame_at_mut(fi)
+                    .cold_mut()
+                    .silence
+                    .push((ip as u32, old));
                 self.error_reporting &= E::ERROR
                     | E::CORE_ERROR
                     | E::COMPILE_ERROR
@@ -1519,7 +1689,9 @@ impl Vm {
             }
             EndSilence => {
                 let old = super::ops::to_long(&self.peek(fi, op.op1));
-                self.frames[fi].silence.pop();
+                if let Some(c) = self.frame_at_mut(fi).cold.as_mut() {
+                    c.silence.pop();
+                }
                 let fatal_only = E::ERROR
                     | E::CORE_ERROR
                     | E::COMPILE_ERROR
@@ -1533,7 +1705,7 @@ impl Vm {
             MakeRef => self.op_make_ref(fi, op),
             AssertCheck => {
                 if self.assertions != 1 {
-                    self.frames[fi].ip = op.jmp;
+                    self.frame_at_mut(fi).ip = op.jmp;
                 }
             }
         }
@@ -1564,7 +1736,7 @@ impl Vm {
         if !matches {
             if op.ext & 1 == 0 {
                 // try the next catch clause
-                self.frames[fi].ip = op.jmp;
+                self.frame_at_mut(fi).ip = op.jmp;
             }
             // last catch: the exception stays pending; HANDLE_EXCEPTION
             // continues from this op (catches of this try are skipped)
@@ -1573,7 +1745,7 @@ impl Vm {
         }
         self.exception = None;
         if let Operand::Cv(i) = op.result {
-            let slot: *mut Zval = &mut self.frames[fi].slots[i as usize];
+            let slot: *mut Zval = self.slot_at_mut(fi, i);
             // ZEND_CATCH assigns strictly: no coercion is allowed here
             let typed = unsafe {
                 match &*slot {
@@ -1662,7 +1834,7 @@ impl Vm {
             None => None,
         };
         let Operand::Tmp(t) = op.result else { return };
-        let mut arr = std::mem::take(&mut self.frames[fi].slots[t as usize]);
+        let mut arr = std::mem::take(self.slot_at_mut(fi, t));
         if let Zval::Arr(a) = &mut arr {
             let a = Rc::make_mut(a);
             match key {
@@ -1676,7 +1848,7 @@ impl Vm {
                 }
             }
         }
-        self.frames[fi].slots[t as usize] = arr;
+        *self.slot_at_mut(fi, t) = arr;
     }
 
     fn op_add_array_unpack(&mut self, fi: usize, op: &Op) {
@@ -1728,7 +1900,7 @@ impl Vm {
                 return;
             }
         }
-        let mut arr = std::mem::take(&mut self.frames[fi].slots[t as usize]);
+        let mut arr = std::mem::take(self.slot_at_mut(fi, t));
         if let Zval::Arr(a) = &mut arr {
             let a = Rc::make_mut(a);
             for (k, v) in items {
@@ -1745,7 +1917,7 @@ impl Vm {
                 }
             }
         }
-        self.frames[fi].slots[t as usize] = arr;
+        *self.slot_at_mut(fi, t) = arr;
     }
 
     fn op_fetch_list(&mut self, fi: usize, op: &Op) {
@@ -1759,7 +1931,7 @@ impl Vm {
                 return;
             };
             let container = match op.op1 {
-                Operand::Tmp(i) | Operand::Cv(i) => self.frames[fi].slots[i as usize].clone(),
+                Operand::Tmp(i) | Operand::Cv(i) => self.frame_at(fi).slots[i as usize].clone(),
                 o => self.peek(fi, o),
             };
             if let Zval::Obj(o) = container.deref() {
@@ -1862,8 +2034,8 @@ impl Vm {
         }
     }
 
-    fn op_fetch_class_constant(&mut self, fi: usize, op: &Op) {
-        let Some(ce) = self.resolve_class_operand(fi, op.op1, op.ext & 0xff) else {
+    fn op_fetch_class_constant(&mut self, fi: usize, op: &Op, ip: usize) {
+        let Some(ce) = self.resolve_class_at(fi, op.op1, op.ext & 0xff, ip) else {
             return;
         };
         let n = self.rd(fi, op.op2);
@@ -1933,7 +2105,7 @@ impl Vm {
             path_base::VAR => match op.op1 {
                 Operand::Cv(i) => PathBase::Slot(i),
                 Operand::Tmp(i) => {
-                    let v = std::mem::take(&mut self.frames[fi].slots[i as usize]);
+                    let v = std::mem::take(self.slot_at_mut(fi, i));
                     PathBase::Value(v)
                 }
                 o => PathBase::Value(self.rd(fi, o)),
@@ -1961,7 +2133,7 @@ impl Vm {
             }
             _ => PathBase::None,
         };
-        let p = &mut self.frames[fi].path;
+        let p = &mut self.frame_at_mut(fi).cold_mut().path;
         p.base = base;
         p.segs.clear();
     }
@@ -2065,7 +2237,7 @@ impl Vm {
     fn op_make_ref(&mut self, fi: usize, op: &Op) {
         match op.op1 {
             Operand::Cv(i) => {
-                let r = super::make_ref(&mut self.frames[fi].slots[i as usize]);
+                let r = super::make_ref(self.slot_at_mut(fi, i));
                 self.set(fi, op.result, Zval::Ref(r));
             }
             Operand::Path => {

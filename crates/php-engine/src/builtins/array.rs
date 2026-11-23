@@ -692,7 +692,7 @@ pub(crate) fn clone_call(c: &crate::vm::Call) -> crate::vm::Call {
         this: c.this.clone(),
         called_scope: c.called_scope.clone(),
         closure: c.closure.clone(),
-        args: Vec::new(),
+        args: smallvec::SmallVec::new(),
         named: None,
         has_named: false,
         magic_name: c.magic_name.clone(),

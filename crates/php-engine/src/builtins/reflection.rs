@@ -676,7 +676,7 @@ fn rc_new_instance_impl(vm: &mut Vm, params: Vec<Zval>) -> Zval {
             if vm
                 .frames
                 .last()
-                .and_then(|fr| fr.named_extra.as_ref())
+                .and_then(|fr| fr.named_extra())
                 .is_some_and(|n| !n.is_empty())
             {
                 let packed = vm.with_extra_named(&params);
@@ -1882,7 +1882,7 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut [Zval], variadic: bool) -> Z
             && vm
                 .frames
                 .last()
-                .and_then(|fr| fr.named_extra.as_ref())
+                .and_then(|fr| fr.named_extra())
                 .is_some_and(|n| !n.is_empty())
         {
             let packed = vm.with_extra_named(&call_args);
@@ -1913,7 +1913,7 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut [Zval], variadic: bool) -> Z
         && vm
             .frames
             .last()
-            .and_then(|fr| fr.named_extra.as_ref())
+            .and_then(|fr| fr.named_extra())
             .is_some_and(|n| !n.is_empty())
     {
         let packed = vm.with_extra_named(&call_args);
@@ -2077,7 +2077,7 @@ fn rf_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 if vm
                     .frames
                     .last()
-                    .and_then(|fr| fr.named_extra.as_ref())
+                    .and_then(|fr| fr.named_extra())
                     .is_some_and(|n| !n.is_empty())
                 {
                     let packed = vm.with_extra_named(args);
@@ -2092,7 +2092,7 @@ fn rf_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             if vm
                 .frames
                 .last()
-                .and_then(|fr| fr.named_extra.as_ref())
+                .and_then(|fr| fr.named_extra())
                 .is_some_and(|n| !n.is_empty())
             {
                 let packed = vm.with_extra_named(args);

@@ -132,7 +132,10 @@ impl Vm {
     /// `container_is_object` is set when this path is the object of
     /// ASSIGN_OBJ / UNSET_OBJ, so its last dim is `ZEND_FETCH_DIM_OBJ`.
     fn resolve_path_in(&mut self, fi: usize, mode: FetchMode, container_is_object: bool) -> WLoc {
-        let path = std::mem::take(&mut self.frames[fi].path);
+        let path = match self.frame_at_mut(fi).cold.as_mut() {
+            Some(c) => std::mem::take(&mut c.path),
+            None => super::Path::default(),
+        };
         let mut keep: Vec<Keep> = Vec::new();
         let mut loc = match path.base {
             PathBase::None => return WLoc::err(),
@@ -233,7 +236,7 @@ impl Vm {
         while let Some(seg) = segs.next() {
             let last = segs.as_slice().is_empty();
             // `ZEND_FETCH_DIM_OBJ`: a dim whose result is fetched as a property
-            let as_object = matches!(segs.as_slice().first(), Some(Seg::Obj(_)))
+            let as_object = matches!(segs.as_slice().first(), Some(Seg::Obj(..)))
                 || (last && container_is_object);
             // Zend frees an IS_VAR temporary as soon as the next fetch consumed
             // it (FREE_OP1), not at the end of the whole chain. The difference
@@ -253,7 +256,7 @@ impl Vm {
                         self.step_dim(loc, Some(k), mode, &mut keep, last, as_object)
                     }
                 }
-                Seg::Obj(name) => self.step_obj(fi, loc, name, mode, &mut keep),
+                Seg::Obj(name, _) => self.step_obj(fi, loc, name, mode, &mut keep),
             };
             if was_temp && !matches!(loc, Loc::Ptr(_)) {
                 drop(keep.drain(mark..).collect::<Vec<_>>());
@@ -1025,7 +1028,10 @@ impl Vm {
     /// (the reference itself is replaced).
     fn resolve_path_for_ref_target(&mut self, fi: usize, mode: FetchMode) -> WLoc {
         // split off the last segment so we can address the slot itself
-        let mut path = std::mem::take(&mut self.frames[fi].path);
+        let mut path = match self.frame_at_mut(fi).cold.as_mut() {
+            Some(c) => std::mem::take(&mut c.path),
+            None => super::Path::default(),
+        };
         let last = path.segs.pop();
         match last {
             None => {
@@ -1077,16 +1083,16 @@ impl Vm {
                         }
                     }
                     other => {
-                        self.frames[fi].path.base = other;
+                        self.frame_at_mut(fi).cold_mut().path.base = other;
                         self.resolve_path(fi, FetchMode::W)
                     }
                 }
             }
             Some(seg) => {
-                self.frames[fi].path = path;
+                self.frame_at_mut(fi).cold_mut().path = path;
                 // the popped segment is the write; a property means the
                 // prefix was fetched as an object (`ZEND_FETCH_DIM_OBJ`)
-                let as_obj = matches!(seg, Seg::Obj(_));
+                let as_obj = matches!(seg, Seg::Obj(..));
                 let mut w = self.resolve_path_in(fi, FetchMode::W, as_obj);
                 let loc = std::mem::replace(&mut w.loc, Loc::Stop);
                 let loc = match seg {
@@ -1125,7 +1131,7 @@ impl Vm {
                             }
                         }
                     }
-                    Seg::Obj(name) => {
+                    Seg::Obj(name, _) => {
                         // an `$a->p =& $r` target holds the property in the
                         // path alone, so property_slot_for_ref's refusal never
                         // runs; the assign stores into a value, not a slot
@@ -1942,14 +1948,45 @@ impl Vm {
         if self.exception.is_some() {
             return;
         }
-        let n = self.rd(fi, op.op2);
         let c_mode = if compound {
             FetchMode::Rw
         } else {
             FetchMode::W
         };
+        // A constant name cannot warn or run code, so it may be read after the
+        // container; a CV/TMP name keeps Zend's OP_DATA, OP2, OP1 order.
+        let n = if matches!(op.op2, Operand::Const(_)) {
+            None
+        } else {
+            Some(self.rd(fi, op.op2))
+        };
         let Some(obj) = self.obj_container(fi, op.op1, c_mode) else {
             return;
+        };
+        // `$o->prop = $v` with a literal name: OP2 is a constant, so it cannot
+        // warn or run code, and the cached slot needs no `to_zstr` copy.
+        if !compound
+            && !by_ref
+            && let Operand::Const(li) = op.op2
+            && let Zval::Obj(o) = &obj
+            && let Zval::Str(name) = self.lit(fi, li)
+            && let Some(slot) = self.cached_prop_slot(fi, ip, o, &name)
+        {
+            let Zval::Obj(o) = obj else { unreachable!() };
+            if matches!(op.result, Operand::Unused) {
+                self.assign_cached_slot_move(&o, slot, v);
+            } else {
+                let r = self.assign_cached_slot(&o, slot, v);
+                if self.exception.is_none() {
+                    self.set(fi, op.result, r);
+                }
+            }
+            o.drop_borrow();
+            return;
+        }
+        let n = match n {
+            Some(n) => n,
+            None => self.rd(fi, op.op2),
         };
         let Some(name) = self.to_zstr(&n) else { return };
         if self.exception.is_some() {
@@ -1985,6 +2022,10 @@ impl Vm {
                 v => ZRef::new(v),
             };
             self.write_property_ref(fi, &o, &name, r)
+        } else if matches!(op.op2, Operand::Const(_))
+            && let Some(slot) = self.cached_prop_slot(fi, ip, &o, &name)
+        {
+            Some(self.assign_cached_slot(&o, slot, v))
         } else {
             self.write_property(fi, &o, &name, v)
         };

@@ -891,6 +891,9 @@ impl<'e> Compiler<'e> {
         Ok(OpArray {
             auto_globals,
             fn_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
+            prop_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
+            class_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
+            method_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
             new_live: {
                 // `zend_add_live_range`: an exception at op N releases the
                 // NEW results whose range covers N

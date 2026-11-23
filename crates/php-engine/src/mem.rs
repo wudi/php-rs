@@ -7,9 +7,10 @@
 //! and the fatal error's "(tried to allocate N bytes)" land in the reference's
 //! units.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use mimalloc::MiMalloc as Backend;
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
-use std::sync::atomic::{Ordering, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering, Ordering::Relaxed};
 
 /// Zend's heap is per process; php-rs's FPM uses threads, so each worker needs
 /// its own set of counters. A `static Counter` keeps the existing call syntax
@@ -242,7 +243,14 @@ fn raise_peaks(c: Ct<'_>) {
     }
 }
 
+/// Raised (never lowered) by the first trip of the limit on any thread, so the
+/// per-opcode `overflow_pending` check is one atomic load instead of a
+/// thread-local lookup. Once raised, the check falls back to the caller's own
+/// counters, so a foreign trip only costs that lookup until its report.
+static OVERFLOW_EVER: AtomicBool = AtomicBool::new(false);
+
 fn record_overflow(c: Ct<'_>, tried: usize) {
+    OVERFLOW_EVER.store(true, Relaxed);
     if INFALLIBLE.with(|depth| depth.get() != 0) {
         record_hard(c, tried);
     }
@@ -592,7 +600,7 @@ pub fn take_overflow() -> Option<usize> {
 
 #[inline]
 pub fn overflow_pending() -> bool {
-    OVERFLOW.load(Relaxed) != 0
+    OVERFLOW_EVER.load(Relaxed) && OVERFLOW.load(Relaxed) != 0
 }
 
 /// The first soft trip, with the file/line and limit captured when it
@@ -795,10 +803,13 @@ fn measure_untracked_delta(delta: isize) {
 }
 
 /// Offset from an allocation's base to the pointer handed out: the tracked
-/// flag lives in the first word. One alignment unit keeps `l.align()`.
+/// flag lives in the first word, and the header is a multiple of `l.align()`
+/// so the payload keeps the alignment the caller asked for.
 #[inline]
 fn header(align: usize) -> usize {
-    align.max(16)
+    // Eight bytes preserves every alignment up to 8; only wider types need a
+    // wider header. Keeps a 248-byte ZObject in mimalloc's 256-byte class.
+    if align <= 8 { 8 } else { align }
 }
 
 /// Count every allocation so the VM can enforce `memory_limit`.
@@ -808,7 +819,7 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let h = header(l.align());
         let layout = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
-        let p = unsafe { System.alloc(layout) };
+        let p = unsafe { Backend.alloc(layout) };
         if p.is_null() {
             return p;
         }
@@ -831,7 +842,7 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         let h = header(l.align());
         let layout = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
-        let p = unsafe { System.alloc_zeroed(layout) };
+        let p = unsafe { Backend.alloc_zeroed(layout) };
         if p.is_null() {
             return p;
         }
@@ -856,7 +867,7 @@ unsafe impl GlobalAlloc for Counting {
         let base = unsafe { p.sub(h) };
         let tag = unsafe { (base as *const usize).read() };
         let layout = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
-        unsafe { System.dealloc(base, layout) };
+        unsafe { Backend.dealloc(base, layout) };
         if tag != TAG_NONE {
             COUNTERS.with(|c| note_free_kind(c, l.size(), tag == TAG_RAW, p as usize));
         } else {
@@ -870,12 +881,12 @@ unsafe impl GlobalAlloc for Counting {
         let tag = unsafe { (base as *const usize).read() };
         let old = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
         let layout = unsafe { Layout::from_size_align_unchecked(new_size.max(1) + h, h) };
-        let q = unsafe { System.alloc(layout) };
+        let q = unsafe { Backend.alloc(layout) };
         if q.is_null() {
             return q;
         }
         unsafe { std::ptr::copy_nonoverlapping(p, q.add(h), l.size().min(new_size)) };
-        unsafe { System.dealloc(base, old) };
+        unsafe { Backend.dealloc(base, old) };
         if tag != TAG_NONE {
             let raw = tag == TAG_RAW;
             let qu = q as usize + h;

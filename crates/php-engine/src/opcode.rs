@@ -354,6 +354,20 @@ pub struct StaticVarDecl {
     pub bound: bool,
 }
 
+/// A resolved plain-property slot, valid while the receiver's class is `ce`.
+pub struct PropSlot {
+    pub ce: Rc<crate::class::ClassEntry>,
+    pub slot: u32,
+}
+
+impl std::fmt::Debug for PropSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PropSlot")
+            .field("slot", &self.slot)
+            .finish()
+    }
+}
+
 /// Compiled code for a function, method, closure or file.
 #[derive(Debug, Default)]
 pub struct OpArray {
@@ -382,6 +396,19 @@ pub struct OpArray {
     pub auto_globals: Vec<u32>,
     /// `ZEND_INIT_FCALL` runtime cache, per op index
     pub fn_cache: Vec<std::cell::RefCell<Option<Rc<crate::func::Func>>>>,
+    /// `ZEND_FETCH_OBJ_R` runtime cache (`zend_property_runtime_cache`), per op
+    /// index: the class the slot was resolved for and the slot itself
+    pub prop_cache: Vec<std::cell::RefCell<Option<PropSlot>>>,
+    /// `ZEND_FETCH_CLASS` runtime cache, per op index: the class a constant
+    /// class operand resolved to (`new Node`, `Foo::bar()`), so a repeat does
+    /// not lowercase the name and look it up in the class table again. Weak:
+    /// the entry owns this op array through its methods, so a strong ref would
+    /// form a cycle.
+    pub class_cache: Vec<std::cell::RefCell<Option<std::rc::Weak<crate::class::ClassEntry>>>>,
+    /// `ZEND_INIT_METHOD_CALL`'s runtime cache (`ZEND_CACHE_SLOT`), per op
+    /// index: the receiver class it was resolved for and the public method
+    /// found. Weak for the same reason as `class_cache`.
+    pub method_cache: Vec<std::cell::RefCell<Option<MethodSlot>>>,
     /// The op that last writes each TMP slot. Zend's `live_range` is derived
     /// from the last write the same way.
     pub tmp_def: std::collections::HashMap<u32, usize>,
@@ -389,6 +416,15 @@ pub struct OpArray {
     /// half-constructed object. `start` is the op after the `NEW`, `call` the
     /// `DO_FCALL` that finishes it, `end` the op after the temp's last read.
     pub new_live: Vec<NewLive>,
+}
+
+/// One `INIT_METHOD_CALL` resolution (see `OpArray::method_cache`). Only a
+/// public method is cached: a closure's frame scope can be re-bound, so a
+/// visibility-dependent result would not be valid for every invocation.
+#[derive(Debug)]
+pub struct MethodSlot {
+    pub ce: std::rc::Weak<crate::class::ClassEntry>,
+    pub func: std::rc::Weak<crate::func::Func>,
 }
 
 /// One `NEW` result's live range (see `OpArray::new_live`).

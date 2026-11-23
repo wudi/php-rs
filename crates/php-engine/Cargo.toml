@@ -11,6 +11,7 @@ php-lexer = { path = "../php-lexer" }
 php-parser = { path = "../php-parser" }
 hashbrown = "0.17"
 smallvec = "1"
+mimalloc = "0.1"
 libc = "0.2"
 errno = "0.3"
 glob = "0.3.4"

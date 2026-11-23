@@ -551,7 +551,11 @@ impl Freeze {
         finish_node!(self, functions, ptr, value)
     }
     fn code(&mut self, o: &Rc<OpArray>) -> Option<Id> {
-        if o.fn_cache.iter().any(|c| c.borrow().is_some()) {
+        if o.fn_cache.iter().any(|c| c.borrow().is_some())
+            || o.prop_cache.iter().any(|c| c.borrow().is_some())
+            || o.class_cache.iter().any(|c| c.borrow().is_some())
+            || o.method_cache.iter().any(|c| c.borrow().is_some())
+        {
             return None;
         }
         let ptr = begin_node!(self, code, o);
@@ -962,6 +966,9 @@ impl Thaw<'_> {
             halt_offset: o.halt_offset,
             auto_globals: o.auto_globals.clone(),
             fn_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
+            prop_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
+            class_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
+            method_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
             tmp_def: o.tmp_def.clone(),
             new_live: o
                 .new_live
