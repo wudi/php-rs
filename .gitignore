@@ -10,5 +10,7 @@ __pycache__/
 .scratch_dir
 .scratchdir
 
+connect.inc
+
 # local WordPress parity rig (macOS/OrbStack only, kept out of the repo)
 /docker/wordpress/
