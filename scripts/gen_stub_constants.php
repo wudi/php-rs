@@ -6,6 +6,10 @@
  *   php scripts/gen_stub_constants.php /opt/homebrew/bin/php > /tmp/stub_consts.rs
  *   php scripts/gen_stub_constants.php /opt/homebrew/bin/php crates/php-engine/src/builtins/stub_consts.rs
  *
+ * The table is platform-specific (AF_INET6, SO_*, CURLOPT_* come from the
+ * reference build's headers). Linux builds use the sibling table generated
+ * with a Linux PHP 8.5; see docs/linux-testing.md.
+ *
  * The stubs in crates/php-engine/stubs/ declare their constants as
  * `@cvalue C_NAME` + `= UNKNOWN`; this script reads every such declaration and
  * asks the reference PHP binary for the value of the constant under its
@@ -233,6 +237,12 @@ function cvalue_class_constant(?string $cvalue): mixed
 
 foreach (stub_constants($STUBS) as $row) {
     $full = $row['full'];
+    // The reference build's `__DATE__ " " __TIME__`: rebuilding the same
+    // php-src changes it, which would make the committed table unreproducible.
+    // The engine defines the build-identity constants in builtins/constants.rs.
+    if ($full === 'PHP_BUILD_DATE') {
+        continue;
+    }
     if (str_contains($full, '::')) {
         if ($row['cvalue'] === null || !$row['unknown']) {
             continue; // literal class constants are compiled from the stub as they are
@@ -327,8 +337,8 @@ $rust .= "//!\n";
 $rust .= "//! Regenerate with:\n";
 $rust .= "//!\n";
 $rust .= "//! ```text\n";
-$rust .= "//! php scripts/gen_stub_constants.php /opt/homebrew/bin/php \\\n";
-$rust .= "//!     > crates/php-engine/src/builtins/stub_consts.rs\n";
+$rust .= "//! php scripts/gen_stub_constants.php " . $REF . " \\\n";
+$rust .= "//!     > " . ($argv[2] ?? 'crates/php-engine/src/builtins/stub_consts.rs') . "\n";
 $rust .= "//! ```\n";
 $rust .= "//!\n";
 $rust .= "//! Do not edit by hand.\n\n";

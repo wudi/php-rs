@@ -95,6 +95,12 @@ pub mod spl_storage;
 pub mod sqlite3;
 pub mod streams;
 pub mod string;
+// The table holds the reference build's C header values, which differ by OS
+// (AF_INET6, SO_*, errno, ...); see scripts/gen_stub_constants.php.
+#[cfg(not(target_os = "linux"))]
+pub mod stub_consts;
+#[cfg(target_os = "linux")]
+#[path = "stub_consts_linux.rs"]
 pub mod stub_consts;
 pub mod stubs;
 pub mod timelib_ffi;

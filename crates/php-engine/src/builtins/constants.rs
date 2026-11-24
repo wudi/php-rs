@@ -294,7 +294,8 @@ pub fn register(vm: &mut Vm) {
         ("STREAM_SHUT_WR", 1),
         ("STREAM_SHUT_RDWR", 2),
         ("STREAM_PF_INET", 2),
-        ("STREAM_PF_INET6", 30),
+        // STREAM_PF_INET6 comes from the platform stub table (30 on macOS,
+        // 10 on Linux)
         ("STREAM_PF_UNIX", 1),
         ("STREAM_IPPROTO_IP", 0),
         ("STREAM_IPPROTO_TCP", 6),
@@ -404,9 +405,9 @@ pub fn register(vm: &mut Vm) {
         ("PHP_MANDIR", "/opt/homebrew/Cellar/php/8.5.12_1/share/man"),
         ("PHP_BUILD_DATE", "Oct 19 2026 17:02:46"),
         // PCRE_* is live-queried from the linked pcre2 in pcre::register, which
-        // runs after this table (constants are first-wins)
-        ("ICONV_IMPL", "libiconv"),
-        ("ICONV_VERSION", "1.11"),
+        // runs after this table (constants are first-wins). ICONV_IMPL and
+        // ICONV_VERSION likewise come from the platform stub table (libiconv
+        // on macOS, glibc on Linux).
     ];
     for (n, v) in strs {
         def(vm, n, Zval::from(*v));

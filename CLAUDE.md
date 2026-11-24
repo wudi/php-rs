@@ -195,8 +195,22 @@ the reference PHP binary for the value under the declared name (`constant()` for
 `ReflectionClass::getConstant()` for class constants), so no values are copied into the
 script. Constants the reference build does not define are reported to stderr and left out
 (they stay undefined, as in that build), so regenerating with the same reference binary
-reproduces the file byte for byte. Run it with the same `/opt/homebrew/bin/php` the
+reproduces the file byte for byte. Build-time values (`PHP_BUILD_DATE`) are skipped so a
+rebuild of the same php-src still reproduces the table. Run it with the same `/opt/homebrew/bin/php` the
 differential suite uses: a different build changes paths, versions and platform flag values.
+
+`stub_consts_linux.rs` is the Linux sibling, selected by `builtins/mod.rs` for
+`target_os = "linux"`. Its values come from a Linux build of the same pinned php-src with
+the engine's extension set (`docker/linux-test/reference.Dockerfile`), because the C
+header values differ per platform (`AF_INET6` is 30 on macOS, 10 on Linux). Regenerate it
+in that image:
+
+```bash
+docker build -t php-rs-linux-ref -f docker/linux-test/reference.Dockerfile docker/linux-test
+docker run --rm -v "$PWD:/src" -w /src php-rs-linux-ref \
+  php scripts/gen_stub_constants.php /opt/php-reference/bin/php \
+  crates/php-engine/src/builtins/stub_consts_linux.rs
+```
 
 `GLOBAL_CONSTANTS` is registered after the hand-written table in
 `builtins/constants.rs`, which keeps the values that belong to the running build (install

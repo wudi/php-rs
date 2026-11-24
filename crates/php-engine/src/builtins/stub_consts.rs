@@ -1895,7 +1895,6 @@ pub static GLOBAL_CONSTANTS: &[(&str, ConstVal)] = &[
         "PHP_BINDIR",
         ConstVal::Str("/opt/homebrew/Cellar/php/8.5.12_1/bin"),
     ),
-    ("PHP_BUILD_DATE", ConstVal::Str("Oct 19 2026 17:02:46")),
     ("PHP_BUILD_PROVIDER", ConstVal::Str("Homebrew")),
     (
         "PHP_CONFIG_FILE_PATH",

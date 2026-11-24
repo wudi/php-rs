@@ -492,6 +492,12 @@ pub(crate) fn sockaddr_un(path: &[u8]) -> (libc::sockaddr_un, libc::socklen_t) {
     (sa, (base + path.len()) as libc::socklen_t)
 }
 
+/// `sizeof(sockaddr_un.sun_path)`: the AF_UNIX path limit php reports (104 on
+/// macOS, 108 on Linux).
+fn sun_path_limit() -> usize {
+    std::mem::size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path)
+}
+
 fn un_path(sa: &libc::sockaddr_un) -> Vec<u8> {
     let bytes: Vec<u8> = sa
         .sun_path
@@ -609,8 +615,9 @@ fn socket_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     with_sock(&o, |st| {
         let r = match st.domain {
             libc::AF_UNIX => {
-                if addr.len() >= 104 {
-                    vm.arg_value_error(2, "must be less than 104");
+                let max = sun_path_limit();
+                if addr.len() >= max {
+                    vm.arg_value_error(2, &format!("must be less than {max}"));
                     return Zval::Null;
                 }
                 let (sa, len) = sockaddr_un(&addr);
@@ -732,8 +739,9 @@ fn socket_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 }
             }
             libc::AF_UNIX => {
-                if addr.len() >= 104 {
-                    vm.arg_value_error(2, "must be less than 104");
+                let max = sun_path_limit();
+                if addr.len() >= max {
+                    vm.arg_value_error(2, &format!("must be less than {max}"));
                     return Zval::Null;
                 }
                 let (sa, len) = sockaddr_un(&addr);
@@ -1155,8 +1163,9 @@ fn socket_sendto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     with_sock(&o, |st| {
         let (sa, slen): (*const libc::sockaddr, libc::socklen_t) = match st.domain {
             libc::AF_UNIX => {
-                if addr.len() >= 104 {
-                    vm.arg_value_error(5, "must be less than 104");
+                let max = sun_path_limit();
+                if addr.len() >= max {
+                    vm.arg_value_error(5, &format!("must be less than {max}"));
                     return Zval::Null;
                 }
                 let (sa, _) = sockaddr_un(&addr);
@@ -3151,8 +3160,11 @@ fn conv_sun_path(c: &mut Conv, vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
         c.fail("the path is must not be empty");
         return None;
     }
-    if b.len() >= 104 {
-        c.fail("the path is too long, the maximum permitted length is 103");
+    if b.len() >= sun_path_limit() {
+        c.fail(format!(
+            "the path is too long, the maximum permitted length is {}",
+            sun_path_limit() - 1
+        ));
         return None;
     }
     Some(b.to_vec())
