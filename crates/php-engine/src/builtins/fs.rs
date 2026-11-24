@@ -86,11 +86,11 @@ pub(crate) fn open_basedir_violation(vm: &Vm, path: &[u8]) -> Option<String> {
         .filter(|value| !value.is_empty())
         .or_else(|| vm.ini.get(b"open_basedir".as_slice()).map(ZStr::as_bytes))
         .filter(|value| !value.is_empty())?;
-    const MAXPATHLEN: usize = 1024;
+    let maxpathlen = libc::PATH_MAX as usize;
     let f = vm.current_function_name();
-    if path.len() > MAXPATHLEN - 1 {
+    if path.len() > maxpathlen - 1 {
         return Some(format!(
-            "{f}(): File name is longer than the maximum allowed path length on this platform ({MAXPATHLEN}): {}",
+            "{f}(): File name is longer than the maximum allowed path length on this platform ({maxpathlen}): {}",
             String::from_utf8_lossy(path)
         ));
     }
@@ -3476,12 +3476,17 @@ fn fnmatch_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     // file.c:2254: both are checked against MAXPATHLEN, filename first
-    if name.len() >= 1024 {
-        vm.warn("fnmatch(): Filename exceeds the maximum allowed length of 1024 characters");
+    let maxpathlen = libc::PATH_MAX as usize;
+    if name.len() >= maxpathlen {
+        vm.warn(format!(
+            "fnmatch(): Filename exceeds the maximum allowed length of {maxpathlen} characters"
+        ));
         return Zval::Bool(false);
     }
-    if pat.len() >= 1024 {
-        vm.warn("fnmatch(): Pattern exceeds the maximum allowed length of 1024 characters");
+    if pat.len() >= maxpathlen {
+        vm.warn(format!(
+            "fnmatch(): Pattern exceeds the maximum allowed length of {maxpathlen} characters"
+        ));
         return Zval::Bool(false);
     }
     let flags = if has_arg(args, 2) {
@@ -3621,7 +3626,7 @@ fn set_buffer(vm: &mut Vm, args: &mut [Zval], option: i64) -> Zval {
         let size = crate::vm::ops::to_long(&arg(args, 1));
         // BUFFER_NONE still passes BUFSIZ as ptrparam (userspace.c:1006)
         let (value, arg2) = if size == 0 {
-            (0, Some(1024))
+            (0, Some(libc::BUFSIZ as i64))
         } else {
             (2, Some(size))
         };

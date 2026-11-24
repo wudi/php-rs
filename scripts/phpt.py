@@ -420,6 +420,10 @@ def _check_locked(secs, path, d, timeout, verbose):
                 _write(skip_file, skip)
                 run([REF, "-n"] + _DEFAULT_INI + [skip_file], d, timeout, bin_env)
                 os.unlink(skip_file)
+        # A CLEAN section may unlink the script itself (it lives at
+        # __DIR__/<base>.php here); recreate it for php-rs's run
+        if not os.path.exists(test_file):
+            _write(test_file, secs[b"FILE"])
         got = run([BIN, "-n"] + _DEFAULT_INI + ini + ["--run", test_file] + args, d, timeout, bin_env)
         if clean is not None:
             run([REF, "-n"] + _DEFAULT_INI + [clean_file], d, timeout, env)

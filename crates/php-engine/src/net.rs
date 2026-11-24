@@ -420,6 +420,34 @@ impl Sock {
     }
 }
 
+/// `PHP_STREAM_OPTION_CHECK_LIVENESS` with a zero timeout (xp_socket.c:342):
+/// with `MSG_DONTWAIT` available PHP skips the poll and peeks one byte. A
+/// closed peer or a queued socket error means the persistent stream is dead.
+pub fn check_liveness(sock: &Sock) -> bool {
+    let fd = sock.fd();
+    if fd == -1 {
+        return false;
+    }
+    let mut buf = 0u8;
+    let ret = unsafe {
+        libc::recv(
+            fd,
+            &mut buf as *mut u8 as *mut libc::c_void,
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if ret == 0 {
+        return false;
+    }
+    if ret < 0 {
+        // EWOULDBLOCK is EAGAIN on every Unix target PHP supports
+        let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        return err == libc::EAGAIN || err == libc::EMSGSIZE;
+    }
+    true
+}
+
 /// `poll(2)` the fd.  `None` timeout waits forever — that is PHP's `tv_sec ==
 /// -1`, not "no wait".  Returns whether it became ready.
 pub fn poll_ready(

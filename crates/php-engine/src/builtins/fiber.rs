@@ -20,16 +20,16 @@ use crate::vm::{Call, Frame, Vm, fflags};
 use crate::zval::{ZStr, Zval};
 
 const FIBER_STACK_SIZE: usize = 8 << 20;
-/// Zend's `zend_get_page_size()` on this platform, and its
-/// `ZEND_FIBER_GUARD_PAGES`.
-const PAGE_SIZE: usize = 4096;
-/// `EG(vm_stack_page_size)`: the VM stack grows a page at a time, and Zend
-/// charges one of those to the fiber's guard region as well.
-const VM_STACK_PAGE_SIZE: usize = 7 * PAGE_SIZE;
 /// A stack that only just passes Zend's minimum cannot hold our deeper Rust
 /// frames; the VM's own overflow check reports the overflow, not the guard
 /// page.
 const FIBER_STACK_MIN: usize = 256 << 10;
+
+/// `zend_get_page_size()`.
+fn os_page_size() -> usize {
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if size <= 0 { 4096 } else { size as usize }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Status {
@@ -327,10 +327,10 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// `zend_fiber_init_context` + `zend_fiber_resume_internal`, shared by
 /// `Fiber::start()` and the collector's destructor fiber (`gc_dtor_fiber`).
 fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: Vec<Zval>, gc_dtor: bool) -> Zval {
-    // zend_fiber_stack_allocate (zend_fibers.c:207): a guard page plus the VM
-    // stack page size at minimum. The stack runs Rust frames, so a stack that
-    // passes Zend's check still keeps our own floor (`FIBER_STACK_MIN`).
-    let min = PAGE_SIZE + VM_STACK_PAGE_SIZE;
+    // zend_fiber_stack_allocate (zend_fibers.c:210): one guard page plus one
+    // page of stack. The stack runs Rust frames, so a stack that passes Zend's
+    // check still keeps our own floor (`FIBER_STACK_MIN`).
+    let min = os_page_size() * 2;
     let wanted = vm.ext.fiber_stack_size.unwrap_or(FIBER_STACK_SIZE);
     if wanted < min {
         vm.throw_error(

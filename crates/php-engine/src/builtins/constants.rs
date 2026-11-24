@@ -422,6 +422,13 @@ pub fn register(vm: &mut Vm) {
         "PHP_CLI_PROCESS_TITLE",
         Zval::Bool(crate::ps_title::is_ps_title_available()),
     );
+    // ext/dba/dba.c registers these only when built with LMDB; the macOS
+    // reference build has no LMDB backend.
+    #[cfg(not(target_os = "macos"))]
+    {
+        def(vm, "DBA_LMDB_USE_SUB_DIR", Zval::Long(0));
+        def(vm, "DBA_LMDB_NO_SUB_DIR", Zval::Long(16384));
+    }
     register_stub_constants(vm);
 }
 

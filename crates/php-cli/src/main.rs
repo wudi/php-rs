@@ -8,6 +8,26 @@ use php_cli::worker;
 
 mod composer;
 
+/// These replace `println!`/`print!` in the CLI: those panic when the reader
+/// closed the pipe; the reference's write fails the same way but its CLI exits
+/// 255 without a message.
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if writeln!(std::io::stdout(), $($arg)*).is_err() {
+            std::process::exit(255);
+        }
+    }};
+}
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if write!(std::io::stdout(), $($arg)*).is_err() {
+            std::process::exit(255);
+        }
+    }};
+}
+
 /// Escape control characters so one token is exactly one line of output.
 fn escape(text: &[u8]) -> String {
     let mut out = String::new();
@@ -49,7 +69,7 @@ fn main() -> ExitCode {
     // php_cli.c's do_cli() option table: mode conflicts keep their messages
     let scan = direct::scan(&seq);
     if let Some(msg) = scan.param_error {
-        println!("{msg}");
+        outln!("{msg}");
         return ExitCode::from(1);
     }
 
@@ -86,7 +106,7 @@ fn main() -> ExitCode {
     }
     if let Some(path) = &cli.opcodes {
         let mut vm = php_engine::Vm::new();
-        print!("{}", vm.dump_file(path));
+        out!("{}", vm.dump_file(path));
         return ExitCode::SUCCESS;
     }
     if let Some(path) = &cli.check {
@@ -102,7 +122,7 @@ fn main() -> ExitCode {
     if scan.interactive {
         // php_cli.c:869 prints the banner before do_repeat, so every mode that
         // reaches it prints one
-        print!("Interactive shell\n\n");
+        out!("Interactive shell\n\n");
         if scan.mode == Mode::Standard {
             return direct::run_shell(&scan, &cli.args);
         }
@@ -167,7 +187,7 @@ fn run_file(path: &str, rest: &[String], ini: &[(String, String)]) -> ExitCode {
 
 /// `-v`: the version, as `php_print_version` reports the CLI.
 fn version() -> ExitCode {
-    println!(
+    outln!(
         "PHP {} (cli) (php-rs)",
         php_engine::builtins::constants::PHP_VERSION
     );
@@ -176,22 +196,22 @@ fn version() -> ExitCode {
 
 /// `-m`: `[PHP Modules]` then `[Zend Modules]`, sorted like `print_modules`.
 fn modules() -> ExitCode {
-    println!("[PHP Modules]");
+    outln!("[PHP Modules]");
     print_module_names();
     // php-rs has no Zend extensions (the reference with -n has OPcache)
-    println!("\n[Zend Modules]\n");
+    outln!("\n[Zend Modules]\n");
     ExitCode::SUCCESS
 }
 
 /// `-i`: `phpinfo()`. php-rs has no phpinfo(), so this is its opening block:
 /// the version, then the module list `-m` prints.
 fn info() -> ExitCode {
-    println!(
+    outln!(
         "phpinfo()\nPHP Version => {}\n\n[PHP Modules]",
         php_engine::builtins::constants::PHP_VERSION
     );
     print_module_names();
-    println!("\n[Zend Modules]\n");
+    outln!("\n[Zend Modules]\n");
     ExitCode::SUCCESS
 }
 
@@ -200,7 +220,7 @@ fn print_module_names() {
     // print_modules() sorts case-insensitively
     names.sort_by_key(|n| n.to_ascii_lowercase());
     for name in names {
-        println!("{name}");
+        outln!("{name}");
     }
 }
 
@@ -210,7 +230,7 @@ fn tokens(path: &str) -> ExitCode {
         Ok(src) => {
             // short_open_tag=1 is PHP's built-in default (what `php -n` uses)
             for t in tokenize_with(&src, true) {
-                println!("{}\t{}\t{}", t.line, t.kind.name(), escape(t.text(&src)));
+                outln!("{}\t{}\t{}", t.line, t.kind.name(), escape(t.text(&src)));
             }
             ExitCode::SUCCESS
         }
@@ -259,10 +279,10 @@ fn check(path: &str, ini: &[(String, String)]) -> ExitCode {
             let status = vm.lint_file(path);
             vm.shutdown();
             if status == 0 {
-                println!("No syntax errors detected in {path}");
+                outln!("No syntax errors detected in {path}");
                 ExitCode::SUCCESS
             } else {
-                println!("Errors parsing {path}");
+                outln!("Errors parsing {path}");
                 ExitCode::from(255)
             }
         }
@@ -274,11 +294,11 @@ fn ast(path: &str) -> ExitCode {
     match std::fs::read(path) {
         Ok(src) => match php_parser::parse(&src) {
             Ok(prog) => {
-                println!("{prog:#?}");
+                outln!("{prog:#?}");
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                println!("Parse error: {} in {path} on line {}", e.message, e.line);
+                outln!("Parse error: {} in {path} on line {}", e.message, e.line);
                 ExitCode::from(255)
             }
         },
@@ -302,15 +322,15 @@ fn parse_all(paths: &[String]) -> ExitCode {
             Ok(Some(_)) => ok += 1,
             Ok(None) => {
                 bad += 1;
-                println!("FAIL {path}");
+                outln!("FAIL {path}");
             }
             Err(_) => {
                 bad += 1;
-                println!("PANIC {path}");
+                outln!("PANIC {path}");
             }
         }
     }
-    println!("accepted {ok}, rejected {bad}");
+    outln!("accepted {ok}, rejected {bad}");
     ExitCode::SUCCESS
 }
 

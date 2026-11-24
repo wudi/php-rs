@@ -29,7 +29,7 @@ const URES_INT_VECTOR: i32 = 14;
 const ULOC_ACTUAL_LOCALE: i32 = 0;
 
 /// `MAXPATHLEN`, the cap php checks bundle names against.
-const MAXPATHLEN: usize = 1024;
+const MAXPATHLEN: usize = libc::PATH_MAX as usize;
 
 /// The `ResourceBundle_object`: the ICU bundle, the last fetched child, and
 /// the object's own error.

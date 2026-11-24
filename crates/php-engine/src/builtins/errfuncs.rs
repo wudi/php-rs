@@ -1340,6 +1340,11 @@ pub fn startup_ini_finish(vm: &mut Vm) {
                 ZStr::from("Unknown"),
                 0,
             );
+            // main.c's zend_try catches this startup bailout: module startup
+            // fails, the CLI exits 1 and the script never runs.
+            vm.exit_status = 1;
+            vm.bailout = true;
+            vm.exiting = true;
             return;
         }
     }
@@ -2102,9 +2107,11 @@ fn dl(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.warn("dl(): Dynamically loaded extensions aren't enabled");
         return Zval::Bool(false);
     }
-    // MAXPATHLEN
-    if f.len() >= 1024 {
-        vm.warn("dl(): Filename exceeds the maximum allowed length of 1024 characters");
+    let maxpathlen = libc::PATH_MAX as usize;
+    if f.len() >= maxpathlen {
+        vm.warn(format!(
+            "dl(): Filename exceeds the maximum allowed length of {maxpathlen} characters"
+        ));
         return Zval::Bool(false);
     }
     if f.contains(&b'/') {
@@ -2157,6 +2164,37 @@ fn chdir(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 fn chdir_error(vm: &mut Vm, errno: libc::c_int) -> Zval {
     let msg = crate::builtins::streams::os_error_text(errno);
     vm.warn(format!("chdir(): {msg} (errno {errno})"));
+    Zval::Bool(false)
+}
+
+/// `chroot()` (ext/standard/dir.c:316). The macOS reference build has no
+/// `HAVE_CHROOT`, so the function exists only on Linux.
+#[cfg(not(target_os = "macos"))]
+fn chroot(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let raw = vm.zval_to_bytes_silent(&arg(a, 0));
+    if raw.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
+    }
+    let path = std::ffi::CString::new(raw).expect("null bytes checked above");
+    if unsafe { libc::chroot(path.as_ptr()) } != 0 {
+        return chroot_error(vm);
+    }
+    vm.ext.stat_cache.clear();
+    // dir.c:334 runs a plain chdir("/"), but the engine resolves relative
+    // paths against `cwd`, so track it the way getcwd() would report it.
+    if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
+        return chroot_error(vm);
+    }
+    vm.cwd = ZStr::from("/");
+    Zval::Bool(true)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn chroot_error(vm: &mut Vm) -> Zval {
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let msg = crate::builtins::streams::os_error_text(errno);
+    vm.warn(format!("chroot(): {msg} (errno {errno})"));
     Zval::Bool(false)
 }
 
@@ -3224,9 +3262,23 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         }
     };
     // Platform-gated declarations the stubs carry but the reference build
-    // (macOS, non-ZTS) does not register.
+    // does not register: Windows-only, ZTS-only, and `chroot` on macOS, whose
+    // build lacks `HAVE_CHROOT`.
+    #[cfg(target_os = "macos")]
     const ABSENT: [&str; 10] = [
         "chroot",
+        "config_get_hash",
+        "sapi_windows_cp_conv",
+        "sapi_windows_cp_get",
+        "sapi_windows_cp_is_utf8",
+        "sapi_windows_cp_set",
+        "sapi_windows_generate_ctrl_event",
+        "sapi_windows_set_ctrl_handler",
+        "sapi_windows_vt100_support",
+        "zend_thread_id",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    const ABSENT: [&str; 9] = [
         "config_get_hash",
         "sapi_windows_cp_conv",
         "sapi_windows_cp_get",
@@ -3704,6 +3756,8 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("get_cfg_var", get_cfg_var),
     ("getcwd", getcwd),
     ("chdir", chdir),
+    #[cfg(not(target_os = "macos"))]
+    ("chroot", chroot),
     ("sys_get_temp_dir", sys_get_temp_dir),
     ("headers_sent", headers_sent),
     ("header_register_callback", header_register_callback),

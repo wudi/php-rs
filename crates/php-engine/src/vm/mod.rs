@@ -2545,6 +2545,16 @@ pub fn set_reserved_stack(size: usize) {
     RESERVED.with(|r| r.set(size));
 }
 
+/// `OnUpdateReservedStackSize` default: 32K, plus the alloca limit on
+/// platforms where php-src defines `ZEND_ALLOCA_MAX_SIZE` (all but Apple).
+fn default_reserved_stack() -> usize {
+    if cfg!(target_os = "macos") {
+        32 * 1024
+    } else {
+        48 * 1024
+    }
+}
+
 pub fn max_allowed_stack() -> i64 {
     MAX_ALLOWED.with(|m| m.get())
 }
@@ -2561,9 +2571,8 @@ pub fn stack_position() -> usize {
 /// check is a single comparison.
 pub fn stack_limit(size: i64) -> usize {
     MAX_ALLOWED.with(|m| m.set(size));
-    // 0 means the 32K default minimum (OnUpdateReservedStackSize)
     let reserved = RESERVED.with(|r| match r.get() {
-        0 => 32 * 1024,
+        0 => default_reserved_stack(),
         n => n,
     });
     if size == -1 {
@@ -2603,7 +2612,7 @@ pub fn stack_limit(size: i64) -> usize {
 /// above its bottom (`zend_fibers.c:338`).
 pub fn fiber_stack_limit(size: usize) -> usize {
     let reserved = RESERVED.with(|r| match r.get() {
-        0 => 32 * 1024,
+        0 => default_reserved_stack(),
         n => n,
     });
     // the caller sits at the top of the fiber stack

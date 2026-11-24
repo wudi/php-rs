@@ -180,7 +180,6 @@ pub const CLASSES: &[&str] = &[
     "mysqli_stmt",
     "Odbc\\Connection",
     "Odbc\\Result",
-    #[cfg(target_os = "macos")]
     "Pcntl\\QosClass",
     "PDOException",
     "PDO",

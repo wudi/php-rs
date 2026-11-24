@@ -3281,12 +3281,6 @@ fn curl_pause(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(code as i64)
 }
 
-pub fn register(vm: &mut Vm) {
-    for (name, value) in consts::CURL_CONSTANTS {
-        vm.define_constant(ZStr::from(*name), Zval::Long(*value), true);
-    }
-}
-
 pub static CURL_HANDLE: BuiltinClass = BuiltinClass {
     name: "curlhandle",
     methods: &[],

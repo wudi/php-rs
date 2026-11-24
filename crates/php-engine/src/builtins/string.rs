@@ -739,6 +739,7 @@ fn rtrim(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn str_replace_one(
+    vm: &mut Vm,
     subject: &[u8],
     search: &[u8],
     replace: &[u8],
@@ -757,15 +758,40 @@ fn str_replace_one(
     }
     let hay = normalized(subject, ci);
     let needle = normalized(search, ci);
-    let mut matches = memchr::memmem::find_iter(hay.as_ref(), needle.as_ref());
-    let first = matches.next()?;
-    let mut out = Vec::with_capacity(subject.len());
+    // php_str_to_str_ex counts the matches first, then asks for the whole
+    // result at once: `zend_string_safe_falloc` (fallible) when it grows,
+    // `zend_string_alloc` (the length can only shrink) otherwise.
+    let n = memchr::memmem::find_iter(hay.as_ref(), needle.as_ref()).count();
+    if n == 0 {
+        return None;
+    }
+    *count += n as i64;
+    if replace.len() == search.len() {
+        let mut out = subject.to_vec();
+        for start in memchr::memmem::find_iter(hay.as_ref(), needle.as_ref()) {
+            out[start..start + replace.len()].copy_from_slice(replace);
+        }
+        return Some(out);
+    }
+    let newlen = if replace.len() > search.len() {
+        let extra = (replace.len() - search.len()) as u64;
+        let Some(request) = string_request(n as u64, extra, subject.len() as u64) else {
+            string_overflow(vm, n as u64, extra, subject.len() as u64);
+            return None;
+        };
+        if crate::mem::demand_string(request) {
+            return None;
+        }
+        subject.len() + n * extra as usize
+    } else {
+        subject.len() - n * (search.len() - replace.len())
+    };
+    let mut out = Vec::with_capacity(newlen);
     let mut end = 0;
-    for start in std::iter::once(first).chain(matches) {
+    for start in memchr::memmem::find_iter(hay.as_ref(), needle.as_ref()) {
         out.extend_from_slice(&subject[end..start]);
         out.extend_from_slice(replace);
         end = start + needle.len();
-        *count += 1;
     }
     out.extend_from_slice(&subject[end..]);
     Some(out)
@@ -800,7 +826,7 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
                             .map(|s| s.to_vec())
                             .unwrap_or_default(),
                     };
-                    if let Some(next) = str_replace_one(&cur, &sb, &rb, ci, count) {
+                    if let Some(next) = str_replace_one(vm, &cur, &sb, &rb, ci, count) {
                         cur = next;
                     }
                 }
@@ -815,7 +841,7 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
                     .to_zstr(&replace.deref())
                     .map(|s| s.to_vec())
                     .unwrap_or_default();
-                str_replace_one(&subj, &sb, &rb, ci, count).unwrap_or(subj)
+                str_replace_one(vm, &subj, &sb, &rb, ci, count).unwrap_or(subj)
             }
         }
     };
@@ -1255,21 +1281,24 @@ fn strrev(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(v)
 }
 
-/// `zend_binary_strncmp`: the raw memcmp difference of the common prefix, then
-/// a three-way length compare. strcmp() (not `<=>`) returns this unnormalized.
+/// `zend_binary_strncmp`: `memcmp` over the common prefix, so the sign *and
+/// magnitude* match the C library's, then a three-way length compare —
+/// strcmp() (not `<=>`) returns this unnormalized.
 fn bin_ncmp(a: &[u8], b: &[u8], n: usize) -> i64 {
     let common = n.min(a.len()).min(b.len());
-    for i in 0..common {
-        let d = a[i] as i64 - b[i] as i64;
-        if d != 0 {
-            return d;
-        }
+    let ret = unsafe {
+        libc::memcmp(
+            a.as_ptr() as *const libc::c_void,
+            b.as_ptr() as *const libc::c_void,
+            common,
+        )
+    };
+    if ret != 0 {
+        return ret as i64;
     }
-    match n.min(a.len()).cmp(&n.min(b.len())) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }
+    // ZEND_THREEWAY_COMPARE: a length difference yields -1/1, not its magnitude
+    let (l1, l2) = (n.min(a.len()), n.min(b.len()));
+    (l1 > l2) as i64 - (l1 < l2) as i64
 }
 
 fn strcmp(_vm: &mut Vm, args: &mut [Zval]) -> Zval {

@@ -260,6 +260,9 @@ pub struct ExtState {
     pub in_user_include: bool,
     /// `PG(have_called_openlog)`
     pub have_called_openlog: bool,
+    /// `BG(syslog_device)`: openlog()'s ident. libc keeps the pointer, so the
+    /// C string must outlive the call.
+    pub syslog_device: Option<std::ffi::CString>,
     /// `BG(last_http_headers)`: the array the last http wrapper call filled
     pub last_http_headers: Option<Zval>,
     /// `BG(user_filter_map)`: the filter names stream_filter_register() added,
@@ -372,6 +375,7 @@ impl Default for ExtState {
             user_wrappers: Vec::new(),
             in_user_include: false,
             have_called_openlog: false,
+            syslog_device: None,
             last_http_headers: None,
             registered_filters: Vec::new(),
             browscap: None,
@@ -521,7 +525,6 @@ pub fn register(vm: &mut Vm) {
     vm.builtin_fns.insert(b"die", errfuncs::exit_fn);
     constants::register(vm);
     datetime::register(vm);
-    curl::register(vm);
     streams::register_stdio(vm);
     pcre::register(vm);
     mbregex::register(vm);

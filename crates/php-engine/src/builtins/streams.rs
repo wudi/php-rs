@@ -1270,7 +1270,7 @@ pub(crate) fn open_wrapper_ex(
     // virtual cwd expansion and its error handling.
     let direct = if mode == b"rb"
         && given.starts_with(b"/")
-        && given.len() < 1023
+        && given.len() < libc::PATH_MAX as usize - 1
         && vm.open_basedir_expanded.is_none()
         && vm
             .ini
@@ -1303,8 +1303,9 @@ pub(crate) fn open_wrapper_ex(
             ))
         }
         Err(e) => {
-            let text = if given.len() >= 1023 {
-                // expand_filepath rejects MAXPATHLEN-1 with EINVAL (zend_virtual_cwd.c:1022)
+            let text = if given.len() >= libc::PATH_MAX as usize - 1 {
+                // virtual_file_ex rejects MAXPATHLEN-1 with EINVAL (zend_virtual_cwd.c:1018);
+                // shorter over-long paths reach open(2) and report its errno
                 os_error_text(libc::EINVAL)
             } else {
                 e.raw_os_error().map(os_error_text).unwrap_or(e.to_string())

@@ -30,7 +30,7 @@ const PS_BIN_MAX: usize = 127;
 /// `hexconvtab` (session.c) — base64's `/` and `+` are unusable in URLs.
 const HEXCONV: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ,-";
 /// `MAXPATHLEN` as the path-length checks of mod_files.c see it.
-const MAXPATHLEN: usize = 1024;
+const MAXPATHLEN: usize = libc::PATH_MAX as usize;
 
 /// `php_session_status`.
 #[derive(Clone, Copy, PartialEq, Eq)]

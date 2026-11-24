@@ -143,7 +143,8 @@ fn open_magic(
                 return None;
             }
 
-            if file_bytes.len() >= 1024 {
+            let maxpathlen = libc::PATH_MAX as usize;
+            if file_bytes.len() >= maxpathlen {
                 let basedir_set = vm
                     .ini
                     .get(b"open_basedir".as_slice())
@@ -154,12 +155,12 @@ fn open_magic(
                         vm.throw_error(
                             "Exception",
                             format!(
-                                "finfo::__construct(): File name is longer than the maximum allowed path length on this platform (1024): {shown}"
+                                "finfo::__construct(): File name is longer than the maximum allowed path length on this platform ({maxpathlen}): {shown}"
                             ),
                         );
                     } else {
                         vm.warn(format!(
-                            "finfo_open(): File name is longer than the maximum allowed path length on this platform (1024): {shown}"
+                            "finfo_open(): File name is longer than the maximum allowed path length on this platform ({maxpathlen}): {shown}"
                         ));
                     }
                 } else if is_ctor {

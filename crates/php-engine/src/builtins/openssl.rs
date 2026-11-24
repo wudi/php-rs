@@ -1465,9 +1465,9 @@ fn parse_config(vm: &mut Vm, opts: Option<&Rc<ZArray>>) -> Option<Req> {
     // else about a bad file is silent.
     if let Some(oid_file) = conf_get_string(conf, None, "oid_file") {
         if !oid_file.is_empty() {
-            // the C resolves into a char[MAXPATHLEN] (sys/param.h: 1024 on darwin)
+            // the C resolves into a char[MAXPATHLEN] (main/php.h: PATH_MAX)
             match crate::builtins::fs::expand_filepath(vm, &oid_file, None) {
-                Some(path) if path.len() < 1024 => {
+                Some(path) if path.len() < libc::PATH_MAX as usize => {
                     if let Ok(bytes) = std::fs::read(crate::builtins::fs::os_path(&path)) {
                         let bio = unsafe {
                             sys::BIO_new_mem_buf(
@@ -3584,7 +3584,7 @@ fn write_openssl_file_arg(
     // php_openssl_check_path: expand_filepath returns NULL when the resolved path does
     // not fit MAXPATHLEN — that refusal is not a failed open.
     let real = match crate::builtins::fs::expand_filepath(vm, filename, None) {
-        Some(p) if p.len() >= 1024 => {
+        Some(p) if p.len() >= libc::PATH_MAX as usize => {
             // php_verror formatting: "func(arg_name): msg", no "func(): " prefix
             let name = vm.current_function_name();
             vm.warn(format!(

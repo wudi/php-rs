@@ -305,8 +305,23 @@ fn localeconv(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 /// The items Zend's `nl_langinfo()` accepts. macOS `_langinfo.h` defines them
 /// contiguously CODESET(0)..CRNCYSTR(56), and PHP's `#ifdef` whitelist covers
 /// every one of those.
+#[cfg(target_os = "macos")]
 fn langinfo_item(item: i64) -> bool {
     (0..=56).contains(&item)
+}
+
+/// glibc spreads the categories over non-contiguous bases; these are the
+/// values of the macros PHP's `#ifdef` whitelist covers in that build.
+#[cfg(not(target_os = "macos"))]
+fn langinfo_item(item: i64) -> bool {
+    matches!(
+        item,
+        14 | 65_536..=65_538
+            | 131_072..=131_116
+            | 131_118..=131_121
+            | 262_144..=262_159
+            | 327_680..=327_683
+    )
 }
 
 fn nl_langinfo(vm: &mut Vm, a: &mut [Zval]) -> Zval {

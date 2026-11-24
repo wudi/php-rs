@@ -151,11 +151,34 @@ fn persistent_stream(vm: &mut Vm, id: &str) -> Option<Zval> {
     let v = vm.ext.net_persistent[key].1.clone();
     // a handle whose zval is gone has already been closed
     match &v {
-        Zval::Resource(r) if !r.is_closed() => Some(v),
+        Zval::Resource(r) if !r.is_closed() => {
+            // transports.c:81: a cached socket is checked for liveness; a dead
+            // one is pclosed (its handles become closed resources) and replaced
+            if net_alive(r) {
+                return Some(v);
+            }
+            *r.kind.borrow_mut() = ResourceKind::Closed;
+            vm.ext.net_persistent.remove(key);
+            None
+        }
         _ => {
             vm.ext.net_persistent.remove(key);
             None
         }
+    }
+}
+
+/// `PHP_STREAM_OPTION_CHECK_LIVENESS` on a stream resource.
+fn net_alive(r: &crate::resource::Resource) -> bool {
+    let Ok(kind) = r.kind.try_borrow() else {
+        return true;
+    };
+    match &*kind {
+        ResourceKind::Stream(s) => match &s.data {
+            StreamData::Net(n) => net::check_liveness(&n.sock),
+            _ => true,
+        },
+        _ => true,
     }
 }
 
@@ -592,7 +615,8 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     // a persistent id that is still alive is handed back as-is (transports.c
     // caches it before the protocol is even parsed)
-    let pid = (flags & XPORT_PERSISTENT != 0).then(|| format!("stream_socket_client__{shown}"));
+    let pid = (flags & XPORT_PERSISTENT != 0)
+        .then(|| format!("stream_socket_client__{}", persistent_key(&addr)));
     if let Some(id) = &pid
         && let Some(v) = persistent_stream(vm, id)
     {
@@ -974,6 +998,20 @@ fn shown_name(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
+/// `php_stream_escape_persistent_key` (streams.c:141): NUL and backslash are
+/// escaped, so hosts that differ only after a NUL get distinct persistent keys.
+fn persistent_key(b: &[u8]) -> String {
+    let mut out = Vec::with_capacity(b.len() * 2);
+    for &c in b {
+        match c {
+            0 => out.extend_from_slice(b"\\0"),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            _ => out.push(c),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// `php_addslashes(host)` (streamsfuncs.c:166): the whole address, NULs
 /// escaped as `\0`.
 fn quoted_name(b: &[u8]) -> String {
@@ -1022,7 +1060,7 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
     };
     let shown = shown_name(&host);
     // a live persistent id is handed back before the address is even parsed
-    let pid = persistent.then(|| format!("pfsockopen__{shown}:{port}"));
+    let pid = persistent.then(|| format!("pfsockopen__{}:{port}", persistent_key(&host)));
     if let Some(id) = &pid
         && let Some(v) = persistent_stream(vm, id)
     {

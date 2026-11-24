@@ -207,24 +207,37 @@ fn openlog(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let option = crate::vm::ops::to_long(&arg(args, 1)) as libc::c_int;
     let facility = crate::vm::ops::to_long(&arg(args, 2)) as libc::c_int;
-    unsafe { libc::openlog(cstr(&ident).as_ptr(), option, facility) };
-    vm.ext.have_called_openlog = true;
+    php_openlog(vm, &ident, option, facility);
     Zval::Bool(true)
+}
+
+/// `php_openlog`: libc keeps the ident pointer, so the C string lives on the
+/// VM (`BG(syslog_device)`).
+fn php_openlog(vm: &mut Vm, ident: &[u8], option: libc::c_int, facility: libc::c_int) {
+    vm.ext.syslog_device = Some(cstr(ident));
+    let ptr = vm
+        .ext
+        .syslog_device
+        .as_ref()
+        .map_or(std::ptr::null(), |c| c.as_ptr());
+    unsafe { libc::openlog(ptr, option, facility) };
+    vm.ext.have_called_openlog = true;
 }
 
 fn closelog(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     unsafe { libc::closelog() };
     vm.ext.have_called_openlog = false;
+    vm.ext.syslog_device = None;
     Zval::Bool(true)
 }
 
 fn syslog_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let priority = crate::vm::ops::to_long(&arg(args, 0)) as libc::c_int;
     let message = vm.zval_to_bytes_silent(&arg(args, 1));
-    // php_syslog(): call openlog() ourselves when PHP never did
+    // the reference's default ident is its binary name; ours differs, so open
+    // it explicitly the way glibc would for `php`
     if !vm.ext.have_called_openlog {
-        unsafe { libc::openlog(cstr(b"php").as_ptr(), 0, libc::LOG_USER) };
-        vm.ext.have_called_openlog = true;
+        php_openlog(vm, b"php", 0, libc::LOG_USER);
     }
     // php_syslog_str with the default syslog.filter=no-ctrl
     if ini_get_str(vm, "syslog.filter") == "raw" {

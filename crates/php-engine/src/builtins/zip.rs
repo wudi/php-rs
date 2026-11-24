@@ -20,7 +20,7 @@ use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
 /// `MAXPATHLEN` (main/php.h: PATH_MAX).
-const MAXPATHLEN: usize = 1024;
+const MAXPATHLEN: usize = libc::PATH_MAX as usize;
 
 /// libzip 1.12 bindings (`<zip.h>`). Only what php_zip.c calls.
 mod ffi {

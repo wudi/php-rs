@@ -9,6 +9,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::OnceLock;
 use std::sync::atomic::{Ordering, Ordering::Relaxed};
 
 /// Zend's heap is per process; php-rs's FPM uses threads, so each worker needs
@@ -86,8 +87,15 @@ const CHUNK_PAGES: usize = CHUNK / PAGE - 1;
 const MAX_SMALL: usize = 3072;
 /// `ZEND_MM_MAX_LARGE_SIZE`: bigger requests are mapped outside the chunks.
 const MAX_LARGE: usize = CHUNK - PAGE;
-/// `REAL_PAGE_SIZE`, the granularity of a huge mapping.
-const REAL_PAGE: usize = 16384;
+/// `REAL_PAGE_SIZE`, the granularity of a huge mapping. `start_memory_manager`
+/// sets it from the system page size, which is 16 KiB on Apple Silicon.
+fn real_page() -> usize {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if n > 0 { n as usize } else { PAGE }
+    })
+}
 /// The `zend_string` header plus its NUL: overhead PHP pays per allocation and
 /// a Rust `Vec` does not. Keeps the reported allocation sizes aligned with the
 /// reference.
@@ -289,12 +297,9 @@ fn note_alloc_kind(n: usize, raw: bool, ptr: usize) {
     let req = zend_size_kind(n, raw);
     if req > MAX_LARGE {
         // huge: a page-aligned mapping, checked against the whole limit
-        let mapped = align(req, REAL_PAGE);
+        let mapped = align(req, real_page());
         if mapped > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
-            // an exactly power-of-two request is a growing raw buffer (the
-            // object/hash store); Zend hands that size to emalloc unchanged,
-            // so only string payloads carry the zend_string overhead
-            record_overflow(if n.is_power_of_two() { n } else { mapped });
+            record_overflow(mapped);
         }
         HUGE_BYTES.fetch_add(mapped, Relaxed);
         TAIL_PTR.store(0, Relaxed);
@@ -354,7 +359,7 @@ fn demand_impl(request: usize, infallible: bool) -> bool {
     // Zend checks the page-aligned mapping for a huge request and the whole
     // chunk for a large one (zend_mm_alloc_huge / zend_mm_chunk_alloc)
     if request > MAX_LARGE {
-        let Some(tried) = align_checked(request, REAL_PAGE) else {
+        let Some(tried) = align_checked(request, real_page()) else {
             // zend_mm_alloc_huge: size_t overflow is a delayed fatal with
             // the unrounded request, not a mapping attempt
             if infallible {
@@ -387,7 +392,7 @@ fn demand_impl(request: usize, infallible: bool) -> bool {
 /// allocator), so the limit error quotes the rounded mapping for huge blocks.
 pub fn demand_raw(request: usize) -> bool {
     if request > MAX_LARGE {
-        return match align_checked(align(request, 8), REAL_PAGE) {
+        return match align_checked(align(request, 8), real_page()) {
             Some(mapped) if mapped <= LIMIT.load(Relaxed).saturating_sub(real_usage()) => false,
             Some(mapped) => {
                 record_overflow(mapped);
@@ -425,7 +430,7 @@ pub fn note_free(n: usize) {
 fn note_free_kind(n: usize, raw: bool, ptr: usize) {
     let req = zend_size_kind(n, raw);
     if req > MAX_LARGE {
-        sub(&HUGE_BYTES, align(req, REAL_PAGE));
+        sub(&HUGE_BYTES, align(req, real_page()));
     } else if req > MAX_SMALL {
         let pages = pages_for(req);
         sub(&LARGE_PAGES, pages);
@@ -454,8 +459,8 @@ fn note_grow(old_ptr: usize, old_n: usize, new_n: usize, raw: bool, new_ptr: usi
     let free_budget = || LIMIT.load(Relaxed).saturating_sub(real_usage());
     if old_req > MAX_LARGE {
         // huge -> huge: the delta is what the limit is checked against
-        let old_mapped = align(old_req, REAL_PAGE);
-        let new_mapped = align(new_req, REAL_PAGE);
+        let old_mapped = align(old_req, real_page());
+        let new_mapped = align(new_req, real_page());
         if new_mapped <= old_mapped {
             // The payload grew within the existing mapping. Falling through
             // would charge a second complete mapping before freeing this one.
@@ -473,7 +478,7 @@ fn note_grow(old_ptr: usize, old_n: usize, new_n: usize, raw: bool, new_ptr: usi
         // large -> huge: zend_mm_realloc_slow allocates the new huge block
         // before freeing the old run, so the whole mapping is checked
         let old_pages = pages_for(old_req);
-        let new_mapped = align(new_req, REAL_PAGE);
+        let new_mapped = align(new_req, real_page());
         if new_mapped > free_budget() {
             record_overflow(new_mapped);
         } else {
