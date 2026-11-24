@@ -389,6 +389,10 @@ pub struct Vm {
     pub ob: Vec<ObBuffer>,
     /// OG(running): an output handler is executing, so ob_* is locked
     pub ob_running: bool,
+    /// The frame `ob_apply_handler` pushed for the running handler. Its
+    /// closure is what `php_output_handler_free` drops (gh20906); the frame
+    /// above it is the builtin the handler called into.
+    ob_handler_frame: Option<usize>,
     /// PHP_OUTPUT_HANDLER_PRODUCED_OUTPUT: the running handler echoed
     pub ob_produced_output: bool,
     pub out: std::io::BufWriter<output::Out>,
@@ -630,19 +634,6 @@ fn array_is_const(a: &ZArray, checks: &mut u32) -> bool {
     })
 }
 
-/// The object an output handler callback method runs on: `$obj` or
-/// `[$obj, 'method']`.
-fn callback_object(cb: &Zval) -> Option<&ZObj> {
-    match cb {
-        Zval::Obj(o) => Some(o),
-        Zval::Arr(a) => match a.get_int(0)? {
-            Zval::Obj(o) => Some(o),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// Compile environment for builtin stubs: nothing is "already declared".
 pub struct StubEnv;
 
@@ -696,6 +687,7 @@ impl Vm {
             oom_unwind: false,
             ob: Vec::new(),
             ob_running: false,
+            ob_handler_frame: None,
             ob_produced_output: false,
             out: std::io::BufWriter::with_capacity(1 << 16, output::Out::Stdout(std::io::stdout())),
             headers_sent: false,
@@ -1111,28 +1103,33 @@ impl Vm {
         // php_output_deactivate() drops every buffer, clears OG(running) and
         // OG(ACTIVATED), so the handler's own output goes straight out and a
         // later ob_start() cannot create a buffer any more
-        self.output_activated = false;
-        let running_cb = self.ob.last_mut().and_then(|b| b.callback.take());
-        self.ob.clear();
+        // Clear the lock before freeing. `php_output_deactivate` drops
+        // OG(running) first (main/output.c:185), so a destructor that calls
+        // back into output throws "Unable to start output handler" instead of
+        // taking this path again (gh20906).
         self.ob_running = false;
-        // Freeing the running handler drops the last real reference to its
-        // callback. Zend's executing frame only borrows `$this`, so when the
-        // handler was that object's sole owner its destructor runs here,
-        // before the fatal (main/output.c:185, gh20352). This engine's frame
-        // holds a clone, so the object survives at refcount 3 (the frame, the
-        // callback clone `ob_apply_handler` keeps for the call, `running_cb`)
-        // and the destructor must be forced.
-        if let Some(o) = running_cb.as_ref().and_then(callback_object)
-            && o.refcount() <= 3
-            && o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0
-            && o.ce().magic.dtor.is_some()
-            && self
-                .frames
-                .iter()
-                .any(|f| f.this.as_ref().is_some_and(|t| t.as_ptr() == o.as_ptr()))
-        {
-            o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
-            self.call_destructor_now(&o);
+        self.output_activated = false;
+        self.ob.clear();
+        // The handler frame holds the callback Zend only borrows. Dropping it
+        // frees captured variables (gh20906) and an invokable object's last
+        // reference (gh20352). `$this` stays so the fatal's trace still prints
+        // `->`. Destructors are only queued by Drop, and the fatal below sets
+        // bailout, so they have to run now.
+        if let Some(idx) = self.ob_handler_frame {
+            let closure = self.frames.get_mut(idx).and_then(|f| f.closure.take());
+            drop(closure);
+            let this = self.frames.get(idx).and_then(|f| f.this.clone());
+            if let Some(o) = &this
+                && o.refcount() <= 3
+                && o.flags() & crate::object::oflags::DESTRUCTOR_CALLED == 0
+                && o.ce().magic.dtor.is_some()
+            {
+                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
+                self.call_destructor_now(o);
+            }
+            if !self.bailout {
+                self.run_dtors();
+            }
         }
         self.fatal_at(
             &format!("{fname}(): Cannot use output buffering in output buffering display handlers"),

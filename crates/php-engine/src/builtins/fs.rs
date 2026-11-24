@@ -638,17 +638,26 @@ fn read_body(vm: &mut Vm, s: &mut Stream, offset: i64, length: Option<u64>) -> R
             .min(max)
     };
     let mut buf = Vec::new();
+    // streams.c copy_to_mem: a failed read ends the copy. The notice quotes
+    // the size of that one request, so a short success must not shrink it.
+    let mut asked = (capacity - buf.len() as u64).min(usize::MAX as u64) as usize;
     while (buf.len() as u64) < max && (!small_limit || !s.eof(vm)) {
-        let used = buf.len() as u64;
-        let room = (capacity - used).min(usize::MAX as u64) as usize;
-        match s.read_some(room, vm) {
+        match s.read_some(asked, vm) {
             Some(b) if b.is_empty() => break,
-            Some(b) if buf.is_empty() => buf = b,
-            Some(b) => buf.extend_from_slice(&b),
+            Some(b) => {
+                let n = b.len();
+                if buf.is_empty() {
+                    buf = b;
+                } else {
+                    buf.extend_from_slice(&b);
+                }
+                asked = asked.saturating_sub(n);
+            }
             None => break, // copy_to_mem treats a failed read as end of data
         }
         if !small_limit && capacity.saturating_sub(buf.len() as u64) <= CHUNK_SIZE / 4 {
             capacity = capacity.saturating_add(CHUNK_SIZE).min(max);
+            asked = (capacity - buf.len() as u64).min(usize::MAX as u64) as usize;
         }
     }
     Ok(buf)

@@ -630,6 +630,9 @@ impl Stream {
                 // chunk leaves eof set (streams.c:770)
                 let greedy = matches!(self.stream_type, "TEMP" | "RFC2397");
                 let mut chunk = Vec::new();
+                // plain_wrapper.c prints the count it was asked for. A greedy
+                // refill shrinks that count, so remember the original request.
+                let asked = self.chunk_size;
                 let mut want = self.chunk_size;
                 loop {
                     match self.ops_read(want, vm) {
@@ -651,7 +654,7 @@ impl Stream {
                             if code != libc::EINTR && !suppress_read_notice(&self.data) {
                                 let fname = vm.current_function_name();
                                 vm.notice(format!(
-                                    "{fname}(): Read of {want} bytes failed with errno={code} {}",
+                                    "{fname}(): Read of {asked} bytes failed with errno={code} {}",
                                     super::builtins::streams::os_error_text(code)
                                 ));
                             }

@@ -107,7 +107,27 @@ fn get_message(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     ex_prop(&this(vm), EX_MESSAGE)
 }
 fn get_code(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    ex_prop(&this(vm), EX_CODE)
+    // `Exception::getCode` is `zend_read_property_ex` scoped to the exception
+    // base (`i_get_exception_base`), not to the object's own class. A subclass
+    // scope misses the protected `code` and reads a dynamic property instead,
+    // which is how a rejected unserialize of an array into `code` came back as
+    // that array (gh25299). An uninitialized slot warns and returns null.
+    let o = this(vm);
+    let base = exception_base(vm, &o);
+    let name = ZStr::from("code");
+    vm.read_property(&o, &name, Some(&base), false)
+}
+
+/// `i_get_exception_base`: Error's hierarchy reads against `Error`, everything
+/// else against `Exception`.
+fn exception_base(vm: &mut Vm, o: &crate::object::ZObj) -> std::rc::Rc<crate::class::ClassEntry> {
+    let ce = o.ce();
+    let name: &[u8] = if ce.lcname.as_bytes() == b"error" || ce.is_subclass_of_name(b"error") {
+        b"error"
+    } else {
+        b"exception"
+    };
+    vm.find_class_noload(name).unwrap_or_else(|| ce.clone())
 }
 fn get_file(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     ex_prop(&this(vm), EX_FILE)
@@ -136,8 +156,34 @@ fn get_trace_as_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn wakeup(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn wakeup(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    // `Exception::__wakeup`'s CHECK_EXC_TYPE (zend_exceptions.c:397): `message`
+    // must be a string and `code` a long or a string. Anything else is unset,
+    // so a later read warns instead of returning the bad value (gh25299).
+    // The other properties are typed and rejected while unserializing.
+    let o = this(vm);
+    let code = ex_prop(&o, EX_CODE);
+    if !code.is_null() && !matches!(code, Zval::Long(_) | Zval::Str(_)) {
+        unset_ex_prop(&o, EX_CODE);
+    }
+    let message = ex_prop(&o, EX_MESSAGE);
+    if !message.is_null() && !matches!(message, Zval::Str(_)) {
+        unset_ex_prop(&o, EX_MESSAGE);
+    }
     Zval::Null
+}
+
+/// Drop a declared exception slot back to uninitialized, the way
+/// `zend_unset_property` does for a bad `__wakeup` value.
+fn unset_ex_prop(o: &crate::object::ZObj, slot: usize) {
+    let mut props = o.props.borrow_mut();
+    if slot < props.len() {
+        props[slot] = Zval::Undef;
+    }
+    drop(props);
+    if slot < o.slot_flags.borrow().len() {
+        o.slot_flags.borrow_mut()[slot] |= crate::object::SLOT_UNSET;
+    }
 }
 
 /// Exception::__toString: the chain from the innermost previous outwards.

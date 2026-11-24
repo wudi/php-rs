@@ -594,6 +594,7 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("serialize_precision", "-1"),
     ("unserialize_max_depth", "4096"),
     ("unserialize_callback_func", ""),
+    ("memory_hard_limit_percent", ""),
     ("memory_limit", "128M"),
     ("sys_temp_dir", ""),
     ("max_memory_limit", "-1"),
@@ -617,10 +618,7 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     // DEFAULT_INCLUDE_PATH of the pinned reference (--without-pear).
     ("include_path", ".:"),
     // the reference build's extension_dir (PHP_EXTENSION_DIR)
-    (
-        "extension_dir",
-        "/opt/homebrew/Cellar/php/8.5.12_1/lib/php/20250925",
-    ),
+    ("extension_dir", super::build_identity::PHP_EXTENSION_DIR),
     ("enable_dl", "1"),
     ("date.timezone", "UTC"),
     ("date.default_latitude", "31.7667"),
@@ -685,7 +683,9 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("mbstring.encoding_translation", "0"),
     ("mbstring.http_input", ""),
     ("mbstring.http_output", ""),
-    ("mbstring.substitute_character", "?"),
+    // mbstring.c registers NULL. The handler still substitutes '?' when
+    // the value is absent; only ini_get / phpinfo see the empty string.
+    ("mbstring.substitute_character", ""),
     ("mbstring.strict_detection", "0"),
     (
         "mbstring.http_output_conv_mimetypes",
@@ -2167,9 +2167,9 @@ fn chdir_error(vm: &mut Vm, errno: libc::c_int) -> Zval {
     Zval::Bool(false)
 }
 
-/// `chroot()` (ext/standard/dir.c:316). The macOS reference build has no
-/// `HAVE_CHROOT`, so the function exists only on Linux.
-#[cfg(not(target_os = "macos"))]
+/// `chroot()` (ext/standard/dir.c:316). The pinned macOS reference is built
+/// with `HAVE_CHROOT` (macOS has the syscall); an unprivileged call warns and
+/// returns false, the same as on Linux.
 fn chroot(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let raw = vm.zval_to_bytes_silent(&arg(a, 0));
     if raw.contains(&0) {
@@ -2190,7 +2190,6 @@ fn chroot(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-#[cfg(not(target_os = "macos"))]
 fn chroot_error(vm: &mut Vm) -> Zval {
     let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     let msg = crate::builtins::streams::os_error_text(errno);
@@ -3262,11 +3261,10 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         }
     };
     // Platform-gated declarations the stubs carry but the reference build
-    // does not register: Windows-only, ZTS-only, and `chroot` on macOS, whose
-    // build lacks `HAVE_CHROOT`.
+    // does not register: Windows-only and ZTS-only. `chroot` is present in
+    // the pinned macOS reference (HAVE_CHROOT).
     #[cfg(target_os = "macos")]
-    const ABSENT: [&str; 10] = [
-        "chroot",
+    const ABSENT: [&str; 9] = [
         "config_get_hash",
         "sapi_windows_cp_conv",
         "sapi_windows_cp_get",
@@ -3756,7 +3754,6 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("get_cfg_var", get_cfg_var),
     ("getcwd", getcwd),
     ("chdir", chdir),
-    #[cfg(not(target_os = "macos"))]
     ("chroot", chroot),
     ("sys_get_temp_dir", sys_get_temp_dir),
     ("headers_sent", headers_sent),

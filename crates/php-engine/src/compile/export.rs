@@ -871,17 +871,32 @@ fn class_decl(s: &mut Vec<u8>, c: &ClassDecl, ind: usize, anon: bool) {
         push(s, ": ");
         export_type(s, t);
     }
-    if let Some(e) = c.extends.first() {
-        push(s, " extends ");
-        ns_name(s, e);
-    }
-    if !c.implements.is_empty() {
-        push(s, " implements ");
-        for (i, n) in c.implements.iter().enumerate() {
-            if i > 0 {
-                push(s, ", ");
+    // `zend_ast_export_class_no_header`: an interface's parent list is
+    // child[1] and prints after "extends", the same word child[0] uses. A
+    // class or enum prints child[1] after "implements".
+    if c.kind == ClassKind::Interface {
+        if !c.extends.is_empty() {
+            push(s, " extends ");
+            for (i, n) in c.extends.iter().enumerate() {
+                if i > 0 {
+                    push(s, ", ");
+                }
+                ns_name(s, n);
             }
-            ns_name(s, n);
+        }
+    } else {
+        if let Some(e) = c.extends.first() {
+            push(s, " extends ");
+            ns_name(s, e);
+        }
+        if !c.implements.is_empty() {
+            push(s, " implements ");
+            for (i, n) in c.implements.iter().enumerate() {
+                if i > 0 {
+                    push(s, ", ");
+                }
+                ns_name(s, n);
+            }
         }
     }
     push(s, " {\n");
@@ -1177,13 +1192,21 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
         ExprKind::ClassConst(c, n) => {
             class_ref(s, c, ind);
             push(s, "::");
+            // `zend_ast_export_class_const_name`: a string that is a valid
+            // variable name (and not "class") prints bare, so `C::{'foo'}`
+            // comes back as `C::foo`. Anything else stays in braces.
             match n {
                 MemberName::Ident(i) => s.extend_from_slice(i),
-                MemberName::Expr(x) => {
-                    s.push(b'{');
-                    ex(s, x, 0, ind);
-                    s.push(b'}');
-                }
+                MemberName::Expr(x) => match &x.kind {
+                    ExprKind::Str(b) if valid_var_name(b) && !b.eq_ignore_ascii_case(b"class") => {
+                        s.extend_from_slice(b);
+                    }
+                    _ => {
+                        s.push(b'{');
+                        ex(s, x, 0, ind);
+                        s.push(b'}');
+                    }
+                },
             }
         }
         ExprKind::Call(c, a) => {

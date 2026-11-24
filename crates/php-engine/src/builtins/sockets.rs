@@ -56,9 +56,9 @@ fn split_tls(addr: &[u8]) -> Result<(Family, Tls, &[u8]), String> {
             b"udp" => Family::Udp,
             b"unix" => Family::Unix,
             b"udg" => Family::UnixDgram,
-            b"ssl" | b"sslv3" | b"tls" | b"tlsv1.0" | b"tlsv1.1" | b"tlsv1.2" | b"tlsv1.3" => {
-                Family::Tcp
-            }
+            // OpenSSL 3 dropped SSLv3, so the reference never registers the
+            // sslv3 transport (HAVE_SSL3 is off). An unknown name is the error.
+            b"ssl" | b"tls" | b"tlsv1.0" | b"tlsv1.1" | b"tlsv1.2" | b"tlsv1.3" => Family::Tcp,
             _ => {
                 let name = String::from_utf8_lossy(&addr[..n.min(31)]).into_owned();
                 return Err(format!(
@@ -69,9 +69,7 @@ fn split_tls(addr: &[u8]) -> Result<(Family, Tls, &[u8]), String> {
         // xp_ssl's transports: a named version pins min == max, ssl/tls leave
         // the method to the context (STREAM_CRYPTO_METHOD_ANY by default).
         let tls = match &addr[..n] {
-            // OpenSSL 3 (the reference's build) has no SSLv3 method, so its
-            // stream negotiates like plain ssl:// there
-            b"ssl" | b"sslv3" | b"tls" => Tls::On(None),
+            b"ssl" | b"tls" => Tls::On(None),
             b"tlsv1.0" => Tls::On(Some(CRYPTO_TLS10)),
             b"tlsv1.1" => Tls::On(Some(CRYPTO_TLS11)),
             b"tlsv1.2" => Tls::On(Some(CRYPTO_TLS12)),
@@ -1219,8 +1217,7 @@ fn stream_set_timeout(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn stream_get_transports(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let mut a = crate::array::ZArray::new();
     for t in [
-        "tcp", "udp", "unix", "udg", "ssl", "sslv3", "tls", "tlsv1.0", "tlsv1.1", "tlsv1.2",
-        "tlsv1.3",
+        "tcp", "udp", "unix", "udg", "ssl", "tls", "tlsv1.0", "tlsv1.1", "tlsv1.2", "tlsv1.3",
     ] {
         a.push(Zval::Str(ZStr::from(t)));
     }

@@ -376,40 +376,18 @@ pub fn register(vm: &mut Vm) {
         ("PHP_SHLIB_SUFFIX", "so"),
         ("PHP_SAPI", vm.sapi_name),
         ("PHP_BINARY", php_binary()),
-        // the install paths of the reference build; phpinfo's CONFIGURE_COMMAND
-        // records the same --prefix/--localstatedir/--sysconfdir/--with-pear
+        // The reference build's install paths and build date. The generated
+        // table is per platform; see scripts/gen_build_identity.php.
         ("DEFAULT_INCLUDE_PATH", ".:"),
-        (
-            "PEAR_INSTALL_DIR",
-            "/opt/homebrew/Cellar/php/8.5.12_1/share/php/pear",
-        ),
-        (
-            "PEAR_EXTENSION_DIR",
-            "/opt/homebrew/Cellar/php/8.5.12_1/lib/php/20250925",
-        ),
-        (
-            "PHP_EXTENSION_DIR",
-            "/opt/homebrew/Cellar/php/8.5.12_1/lib/php/20250925",
-        ),
-        ("PHP_PREFIX", "/opt/homebrew/Cellar/php/8.5.12_1"),
-        ("PHP_BINDIR", "/opt/homebrew/Cellar/php/8.5.12_1/bin"),
-        ("PHP_LIBDIR", "/opt/homebrew/Cellar/php/8.5.12_1/lib/php"),
-        ("PHP_DATADIR", "/opt/homebrew/Cellar/php/8.5.12_1/share/php"),
-        ("PHP_SYSCONFDIR", "/opt/homebrew/etc/php/8.5"),
-        ("PHP_LOCALSTATEDIR", "/opt/homebrew/var"),
-        ("PHP_CONFIG_FILE_PATH", "/opt/homebrew/etc/php/8.5"),
-        (
-            "PHP_CONFIG_FILE_SCAN_DIR",
-            "/opt/homebrew/etc/php/8.5/conf.d",
-        ),
-        ("PHP_MANDIR", "/opt/homebrew/Cellar/php/8.5.12_1/share/man"),
-        ("PHP_BUILD_DATE", "Oct 19 2026 17:02:46"),
         // PCRE_* is live-queried from the linked pcre2 in pcre::register, which
         // runs after this table (constants are first-wins). ICONV_IMPL and
         // ICONV_VERSION likewise come from the platform stub table (libiconv
         // on macOS, glibc on Linux).
     ];
     for (n, v) in strs {
+        def(vm, n, Zval::from(*v));
+    }
+    for (n, v) in super::build_identity::STRINGS {
         def(vm, n, Zval::from(*v));
     }
     def(vm, "PCRE_JIT_SUPPORT", Zval::Bool(true));

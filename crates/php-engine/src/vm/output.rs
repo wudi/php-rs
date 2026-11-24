@@ -492,6 +492,12 @@ impl Vm {
         // buffer) and the handler is disabled afterwards (main/output.c:982)
         let saved_len = self.ob.len();
         let was_running = std::mem::replace(&mut self.ob_running, true);
+        // The handler frame is the one call_value is about to push. A lock
+        // error inside it runs with that frame below the builtin's frame, so
+        // remember it: freeing the handler drops this closure, not the top
+        // frame's `$this` (gh20906).
+        let handler_base = self.frames.len();
+        let prev_handler = self.ob_handler_frame.replace(handler_base);
         let r = self.call_value(
             &cb,
             vec![Zval::Str(ZStr::new(data.to_vec())), Zval::Long(flags)],
@@ -500,6 +506,7 @@ impl Vm {
         // one raised by the deprecation below still uses the handler's return
         // value (main/output.c:986 keeps `retval`)
         let threw = r.is_none();
+        self.ob_handler_frame = prev_handler;
         if self.bailout {
             // a fatal in the handler deactivates output (php_output_deactivate
             // runs before the error): its input never reaches the SAPI

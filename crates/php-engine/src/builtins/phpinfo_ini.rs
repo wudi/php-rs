@@ -55,6 +55,7 @@
     ("max_input_vars", "Core", IniKind::Raw),
     ("max_memory_limit", "Core", IniKind::Raw),
     ("max_multipart_body_parts", "Core", IniKind::Raw),
+    ("memory_hard_limit_percent", "Core", IniKind::Raw),
     ("memory_limit", "Core", IniKind::Raw),
     ("open_basedir", "Core", IniKind::Raw),
     ("output_buffering", "Core", IniKind::Raw),

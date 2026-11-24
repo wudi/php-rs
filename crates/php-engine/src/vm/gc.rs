@@ -43,7 +43,7 @@ fn hrtime() -> u64 {
 }
 
 thread_local! {
-    static ROOTS: RefCell<Vec<Root>> = const { RefCell::new(Vec::new()) };
+    static ROOTS: RefCell<Vec<Option<Root>>> = const { RefCell::new(Vec::new()) };
     static THRESHOLD: Cell<usize> = const { Cell::new(THRESHOLD_DEFAULT) };
     /// `GC_G(buf_size)`: the root buffer's capacity (it only reports, except
     /// that gc_adjust_threshold cannot raise the threshold past it)
@@ -66,22 +66,11 @@ thread_local! {
 /// A buffer entry. Zend keeps the bare `zend_refcounted*`, and the owner
 /// removes its slot when it is freed (`GC_REMOVE_FROM_BUFFER`), so the buffer
 /// never outlives what it points at — and never keeps it alive either.
+/// `None` is an unused slot (`GC_UNUSED`): removal leaves a hole, it does not
+/// swap the last entry in, because `gc_compact` walks holes from both ends.
 enum Root {
     Obj(*const ZObject),
     Ref(*const Reference),
-}
-
-impl Root {
-    fn set_idx(&self, idx: u32) {
-        // SAFETY: an entry still in the buffer points at a live owner, and
-        // `remove_root` fixes the moved entry's index when it swaps.
-        unsafe {
-            match self {
-                Root::Obj(p) => (**p).gc_idx.set(idx),
-                Root::Ref(p) => (**p).gc_idx.set(idx),
-            }
-        }
-    }
 }
 
 /// A root deferred by `gc_possible_root_when_full`. The handle is the ADDREF
@@ -92,20 +81,28 @@ enum Overflow {
 }
 
 /// The next root would be the one past the threshold (`first_unused >= gc_threshold`).
+/// Holes count: `first_unused` is the buffer's high-water mark, not the number
+/// of live roots.
 fn buffer_full() -> bool {
     let n = ROOTS.with(|r| r.borrow().len());
     let t = THRESHOLD.with(|t| t.get());
     t > 0 && n >= t - 1
 }
 
-/// Append `r` and return its 1-based index (`0` means "not buffered").
+/// Take an unused slot, or append one, and return its 1-based index (`0`
+/// means "not buffered"). A hole left by `GC_REMOVE_FROM_BUFFER` is reused
+/// before the buffer grows, matching `gc_fetch_unused`.
 fn push_root(r: Root) -> u32 {
     // Zend allocates the persistent root buffer with pemalloc(..., 1),
     // outside the request heap reported by memory_get_usage().
     let _untracked = crate::mem::pause();
     ROOTS.with(|v| {
         let mut v = v.borrow_mut();
-        v.push(r);
+        if let Some(i) = v.iter().position(Option::is_none) {
+            v[i] = Some(r);
+            return (i + 1) as u32;
+        }
+        v.push(Some(r));
         v.len() as u32
     })
 }
@@ -215,8 +212,9 @@ fn drain_overflow() {
     }
 }
 
-/// `GC_REMOVE_FROM_BUFFER`: the owner is being freed, so its slot goes too.
-/// The last entry moves into the hole and takes over its index.
+/// `GC_REMOVE_FROM_BUFFER`: the owner is being freed, so its slot becomes
+/// unused. The hole stays where it is (`gc_link_unused`); compaction, not
+/// removal, is what slides a later root into it.
 pub fn remove_root(idx: &Cell<u32>) {
     let i = idx.replace(0) as usize;
     if i == 0 {
@@ -231,9 +229,9 @@ pub fn remove_root(idx: &Cell<u32>) {
         if i >= v.len() {
             return;
         }
-        v.swap_remove(i);
-        if let Some(moved) = v.get(i) {
-            moved.set_idx(i as u32 + 1);
+        v[i] = None;
+        while v.last().is_some_and(Option::is_none) {
+            v.pop();
         }
     });
 }
@@ -290,6 +288,7 @@ pub(crate) fn release_request_references() {
         roots
             .borrow()
             .iter()
+            .flatten()
             .filter_map(|root| match root {
                 Root::Ref(p) => {
                     // SAFETY: a registered root is live until its owner's Drop
@@ -325,7 +324,7 @@ pub fn status() -> (i64, i64, usize, usize) {
         let s = s.borrow();
         (s.runs, s.collected)
     });
-    let roots = ROOTS.with(|r| r.borrow().len());
+    let roots = ROOTS.with(|r| r.borrow().iter().flatten().count());
     (runs, collected, THRESHOLD.with(|t| t.get()), roots)
 }
 
@@ -847,15 +846,16 @@ impl Collector {
 }
 
 /// Two-finger compaction (`gc_compact`) of the roots that scanned white.
-/// `keys` is the buffer in slot order; black roots are holes. The result is
-/// the buffer PHP walks when it calls destructors.
-fn compact_white_roots(keys: &[Key], c: &Collector) -> Vec<Key> {
+/// `keys` is the buffer in slot order, including the unused holes removal
+/// left behind; black roots are holes too. The result is the buffer PHP walks
+/// when it calls destructors.
+fn compact_white_roots(keys: &[Option<Key>], c: &Collector) -> Vec<Key> {
     // index 0 is unused, matching `GC_FIRST_ROOT == 1`
     let mut buf = Vec::with_capacity(keys.len() + 1);
     buf.push(None);
-    for &k in keys {
-        let white = c.nodes.get(&k).is_some_and(|n| n.color == Color::White);
-        buf.push(if white { Some(k) } else { None });
+    for k in keys {
+        let white = k.is_some_and(|k| c.nodes.get(&k).is_some_and(|n| n.color == Color::White));
+        buf.push(if white { *k } else { None });
     }
     let first_unused = buf.len();
     let whites = buf.iter().filter(|s| s.is_some()).count();
@@ -895,7 +895,7 @@ fn needs_dtor(o: &ZObject) -> bool {
 /// `gc_adjust_threshold`: the buffer grows with it, so a larger threshold
 /// needs a larger buffer.
 fn adjust_threshold(count: i64) {
-    let roots_now = ROOTS.with(|r| r.borrow().len());
+    let roots_now = ROOTS.with(|r| r.borrow().iter().flatten().count());
     THRESHOLD.with(|t| {
         let cur = t.get();
         if count < THRESHOLD_TRIGGER as i64 || roots_now >= cur {
@@ -967,11 +967,15 @@ impl Vm {
         // possible roots, in buffer order
         let mut roots: Vec<Rc<ZObject>> = Vec::new();
         let mut refs: Vec<Rc<Reference>> = Vec::new();
+        // slot order, holes included: `gc_compact` needs them to decide
+        // which end of the buffer a white root moves to
+        let mut slots: Vec<Option<Key>> = Vec::new();
         let mut keys: Vec<Key> = Vec::new();
         let mut seen: std::collections::HashSet<Key> = Default::default();
         for o in &carry {
             o.gc_idx.set(0);
             if seen.insert(Key::Obj(o.as_ptr())) {
+                slots.push(Some(Key::Obj(o.as_ptr())));
                 keys.push(Key::Obj(o.as_ptr()));
                 roots.push(o.rc().clone());
             }
@@ -979,6 +983,10 @@ impl Vm {
         // the buffer holds raw pointers; a strong handle keeps each one alive
         // for the duration of the pass
         for r in ROOTS.with(|r| std::mem::take(&mut *r.borrow_mut())) {
+            let Some(r) = r else {
+                slots.push(None);
+                continue;
+            };
             match r {
                 Root::Obj(p) => {
                     // SAFETY: the owner removes its entry before it is freed
@@ -987,8 +995,10 @@ impl Vm {
                         Rc::from_raw(p)
                     };
                     rc.gc_idx.set(0);
-                    if seen.insert(Key::Obj(p)) {
-                        keys.push(Key::Obj(p));
+                    let k = Key::Obj(p);
+                    slots.push(Some(k));
+                    if seen.insert(k) {
+                        keys.push(k);
                         roots.push(rc);
                     } else {
                         drop(rc);
@@ -1001,7 +1011,9 @@ impl Vm {
                         Rc::from_raw(p)
                     };
                     rc.gc_idx.set(0);
-                    keys.push(Key::Ref(p));
+                    let k = Key::Ref(p);
+                    slots.push(Some(k));
+                    keys.push(k);
                     refs.push(rc);
                 }
             }
@@ -1043,7 +1055,7 @@ impl Vm {
         // `gc_collect_roots`: black roots come out of the buffer and
         // `gc_compact` slides the white ones into the holes from the end, so
         // destructor order is not insertion order.
-        let mut starts = compact_white_roots(&keys, &c);
+        let mut starts = compact_white_roots(&slots, &c);
         for k in &c.extra {
             if c.nodes.get(k).is_some_and(|n| n.color == Color::White) && !starts.contains(k) {
                 starts.push(*k);

@@ -140,8 +140,9 @@ fn strip(src: &[u8]) -> Vec<u8> {
 
 fn php_strip_whitespace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
-    // `php_output_start_default()`: a deactivated output system fails before
-    // `php_output_handler_start` reaches its lock check
+    // `php_output_start_default` → `php_output_handler_start` (main/output.c:541):
+    // a deactivated output system returns FAILURE, and a start from inside a
+    // running handler is the lock fatal. Deactivated is checked first.
     if !vm.output_activated {
         vm.throw_error("Error", "Unable to start output handler");
         return Zval::Null;
