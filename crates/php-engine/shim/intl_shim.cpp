@@ -459,7 +459,12 @@ int32_t phprs_msgfmt_val_str(void *h, int32_t i, UChar *out, int32_t cap) {
 int32_t phprs_tz_iana_id(const UChar *id, int32_t len, UChar *out, int32_t cap,
                          UErrorCode *status) {
     UnicodeString result;
+#if U_ICU_VERSION_MAJOR_NUM >= 74
     TimeZone::getIanaID(UnicodeString(id, len), result, *status);
+#else
+    // ICU < 74 has no getIanaID; the CLDR id is already IANA-shaped.
+    result = UnicodeString(id, len);
+#endif
     return copy_u(result, out, cap);
 }
 
