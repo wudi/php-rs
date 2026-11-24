@@ -202,7 +202,13 @@ impl ExecutionTimer {
     /// timer thread outlives the request.
     pub fn shutdown(&mut self) {
         self.clear();
-        self.shared.stop.store(true, Ordering::Relaxed);
+        // under the deadline lock the waiting thread re-checks `stop` before it
+        // parks again; storing it outside can lose the wakeup and deadlock
+        // the join below
+        if let Ok(mut d) = self.shared.deadline.lock() {
+            *d = None;
+            self.shared.stop.store(true, Ordering::Relaxed);
+        }
         self.shared.wake.notify_all();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
