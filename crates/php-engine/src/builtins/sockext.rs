@@ -611,12 +611,17 @@ fn socket_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let addr = vm.zval_to_bytes_silent(&arg(args, 1));
-    let has_port = has_arg(args, 2);
-    let port = if has_port { to_i64(&arg(args, 2)) } else { 0 };
+    // Z_PARAM_LONG_OR_NULL: a default-filled null is "not passed"
+    let port_is_null = !has_arg(args, 2) || matches!(arg(args, 2), Zval::Null);
+    let port = if port_is_null {
+        0
+    } else {
+        to_i64(&arg(args, 2))
+    };
     with_sock(&o, |st| {
         let r = match st.domain {
             libc::AF_INET => {
-                if !has_port {
+                if port_is_null {
                     vm.arg_value_error(3, "cannot be null when the socket type is AF_INET");
                     return Zval::Null;
                 }
@@ -633,7 +638,7 @@ fn socket_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 }
             }
             libc::AF_INET6 => {
-                if !has_port {
+                if port_is_null {
                     vm.arg_value_error(3, "cannot be null when the socket type is AF_INET6");
                     return Zval::Null;
                 }
@@ -887,8 +892,10 @@ fn socket_write(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let data = vm.zval_to_bytes_silent(&arg(args, 1));
+    // Z_PARAM_LONG_OR_NULL: an omitted or null length means the whole string.
+    // The VM fills a defaulted param with its null default, so test the value.
     let mut len = data.len();
-    if has_arg(args, 2) {
+    if has_arg(args, 2) && !matches!(arg(args, 2), Zval::Null) {
         let l = to_i64(&arg(args, 2));
         if l < 0 {
             vm.arg_value_error(3, "must be greater than or equal to 0");
@@ -1056,7 +1063,8 @@ fn socket_sendto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let len = to_i64(&arg(args, 2));
     let flags = to_i64(&arg(args, 3)) as libc::c_int;
     let addr = vm.zval_to_bytes_silent(&arg(args, 4));
-    let has_port = has_arg(args, 5);
+    // Z_PARAM_LONG_OR_NULL: a default-filled null is "not passed"
+    let has_port = has_arg(args, 5) && !matches!(arg(args, 5), Zval::Null);
     let port = if has_port { to_i64(&arg(args, 5)) } else { 0 };
     if !(0..=65535).contains(&port) {
         vm.arg_value_error(6, "must be between 0 and 65535");
