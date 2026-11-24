@@ -32,8 +32,39 @@ unsafe extern "C" {
 }
 
 const INET6_ADDRSTRLEN: usize = 46;
-/// `SOCK_CLOEXEC | SOCK_NONBLOCK` (not in libc for macOS)
+/// `SOCK_CLOEXEC | SOCK_NONBLOCK`; php-src masks these bits out of the type
+/// check only where the constants exist (`#ifdef SOCK_NONBLOCK`).
+#[cfg(target_os = "linux")]
+const SOCK_CLOEXEC_NONBLOCK: libc::c_int = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+#[cfg(not(target_os = "linux"))]
 const SOCK_CLOEXEC_NONBLOCK: libc::c_int = 0;
+/// The `#ifdef SOCK_NONBLOCK` tail of the socket type ValueError.
+#[cfg(target_os = "linux")]
+const SOCK_TYPE_SUFFIX: &str = " optionally OR'ed with SOCK_CLOEXEC, SOCK_NONBLOCK";
+#[cfg(not(target_os = "linux"))]
+const SOCK_TYPE_SUFFIX: &str = "";
+
+/// `SO_BINDTODEVICE`, which the libc crate does not bind on either platform.
+#[cfg(target_os = "linux")]
+const SO_BINDTODEVICE_OPT: libc::c_int = 25;
+#[cfg(not(target_os = "linux"))]
+const SO_BINDTODEVICE_OPT: libc::c_int = 4404;
+
+/// Linux-only options the libc crate does not bind.
+#[cfg(target_os = "linux")]
+const SO_MEMINFO_OPT: libc::c_int = 55;
+#[cfg(target_os = "linux")]
+const SO_ATTACH_REUSEPORT_CBPF_OPT: libc::c_int = 51;
+#[cfg(target_os = "linux")]
+const SO_DETACH_BPF_OPT: libc::c_int = 27;
+#[cfg(target_os = "linux")]
+const UDP_SEGMENT_OPT: libc::c_int = 103;
+#[cfg(target_os = "linux")]
+const SKF_AD_OFF: libc::c_int = -0x1000;
+#[cfg(target_os = "linux")]
+const SKF_AD_W_ABS_CODE: libc::c_ushort = 0x20; // BPF_LD | BPF_W | BPF_ABS
+#[cfg(target_os = "linux")]
+const SKF_RET_A_CODE: libc::c_ushort = 0x16; // BPF_RET | BPF_A
 
 /// `php_socket` (ext/sockets/php_sockets.h).
 struct SockState {
@@ -496,19 +527,39 @@ fn ntop(family: i32, addr: &[u8]) -> String {
 fn socket_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let domain = to_i64(&arg(args, 0)) as libc::c_int;
     let ty = to_i64(&arg(args, 1)) as libc::c_int;
-    let protocol = to_i64(&arg(args, 2)) as libc::c_int;
+    let protocol = to_i64(&arg(args, 2));
 
-    if domain != libc::AF_UNIX && domain != libc::AF_INET6 && domain != libc::AF_INET {
+    #[cfg(target_os = "linux")]
+    let af_packet = libc::AF_PACKET;
+    #[cfg(not(target_os = "linux"))]
+    let af_packet = -1;
+    if domain != libc::AF_UNIX
+        && domain != af_packet
+        && domain != libc::AF_INET6
+        && domain != libc::AF_INET
+    {
         vm.arg_value_error(1, "must be one of AF_UNIX, AF_PACKET, AF_INET6, or AF_INET");
         return Zval::Null;
     }
     if ty & !SOCK_CLOEXEC_NONBLOCK > 10 {
         vm.arg_value_error(
             2,
-            "must be one of SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_RAW, or SOCK_RDM",
+            &format!(
+                "must be one of SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_RAW, \
+                 or SOCK_RDM{SOCK_TYPE_SUFFIX}"
+            ),
         );
         return Zval::Null;
     }
+    // PHP_ETH_PROTO_CHECK: an AF_PACKET ethertype goes to socket() in network order.
+    #[cfg(target_os = "linux")]
+    let protocol = if domain == libc::AF_PACKET && protocol <= u16::MAX as i64 {
+        (protocol as u16).to_be() as libc::c_int
+    } else {
+        protocol as libc::c_int
+    };
+    #[cfg(not(target_os = "linux"))]
+    let protocol = protocol as libc::c_int;
     let fd = unsafe { libc::socket(domain, ty, protocol) };
     if fd < 0 {
         let e = errno();
@@ -588,6 +639,32 @@ fn socket_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                         st.fd,
                         &sa as *const _ as *const libc::sockaddr,
                         std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                    )
+                }
+            }
+            // Raw packet sockets bind to an interface name; only the
+            // family/protocol/ifindex prefix of sockaddr_ll is read back.
+            #[cfg(target_os = "linux")]
+            libc::AF_PACKET => {
+                let mut sa: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+                // sockets.c passes sizeof(sa), the pointer, not the struct
+                let mut len = std::mem::size_of::<*const libc::sockaddr_ll>() as libc::socklen_t;
+                let rc = unsafe {
+                    libc::getsockname(st.fd, &mut sa as *mut _ as *mut libc::sockaddr, &mut len)
+                };
+                if rc < 0 {
+                    vm.value_error("invalid AF_PACKET socket");
+                    return Zval::Null;
+                }
+                sa.sll_ifindex = match std::ffi::CString::new(&addr[..]) {
+                    Ok(c) => unsafe { libc::if_nametoindex(c.as_ptr()) as libc::c_int },
+                    Err(_) => 0,
+                };
+                unsafe {
+                    libc::bind(
+                        st.fd,
+                        &sa as *const _ as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
                     )
                 }
             }
@@ -1268,6 +1345,26 @@ fn sock_name(vm: &mut Vm, args: &mut [Zval], peer: bool) -> Zval {
                 set_ref(args, 1, Zval::Str(ZStr::new(un_path(un))));
                 Zval::Bool(true)
             }
+            // A packet socket names its interface instead of an address.
+            #[cfg(target_os = "linux")]
+            libc::AF_PACKET => {
+                let sll = unsafe { &*(&sa as *const _ as *const libc::sockaddr_ll) };
+                let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::if_indextoname(sll.sll_ifindex as libc::c_uint, req.ifr_name.as_mut_ptr())
+                }
+                .is_null()
+                {
+                    vm.throw_error("Error", "invalid interface index");
+                    return Zval::Null;
+                }
+                let name = unsafe { std::ffi::CStr::from_ptr(req.ifr_name.as_ptr()) };
+                set_ref(args, 1, Zval::Str(ZStr::from_slice(name.to_bytes())));
+                if has_port {
+                    set_ref(args, 2, Zval::Long(sll.sll_ifindex as i64));
+                }
+                Zval::Bool(true)
+            }
             _ => {
                 vm.arg_value_error(1, "must be one of AF_UNIX, AF_PACKET, AF_INET, or AF_INET6");
                 Zval::Null
@@ -1275,6 +1372,161 @@ fn sock_name(vm: &mut Vm, args: &mut [Zval], peer: bool) -> Zval {
         }
     })
     .unwrap_or(Zval::Null)
+}
+
+/// `php_get_address_from_array`: resolve one `group`/`source` key against the
+/// socket's family, returning the address bytes and their length.
+fn mcast_get_addr(
+    vm: &mut Vm,
+    st: &mut SockState,
+    ht: &ZArray,
+    key: &str,
+) -> Result<(libc::sockaddr_storage, libc::socklen_t), ()> {
+    let Some(val) = ht.get_str(key.as_bytes()).map(|v| v.deref()) else {
+        vm.value_error(format!("No key \"{key}\" passed in optval"));
+        return Err(());
+    };
+    let s = vm.to_zstr(&val).ok_or(())?;
+    let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let len = match st.domain {
+        libc::AF_INET => {
+            let Some(a) = set_inet_addr(vm, st, s.as_bytes()) else {
+                return Err(());
+            };
+            let sa = sockaddr_in(a, 0);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    &sa as *const _ as *const u8,
+                    &mut ss as *mut _ as *mut u8,
+                    std::mem::size_of::<libc::sockaddr_in>(),
+                )
+            };
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+        }
+        libc::AF_INET6 => {
+            let Some((a, scope)) = set_inet6_addr(vm, st, s.as_bytes()) else {
+                return Err(());
+            };
+            let sa = sockaddr_in6(a, 0, scope);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    &sa as *const _ as *const u8,
+                    &mut ss as *mut _ as *mut u8,
+                    std::mem::size_of::<libc::sockaddr_in6>(),
+                )
+            };
+            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+        }
+        _ => {
+            vm.value_error("IP address used in the context of an unexpected type of socket");
+            return Err(());
+        }
+    };
+    Ok((ss, len))
+}
+
+/// Linux `_php_mcast_join_leave` / `_php_mcast_source_op`: RFC 3678 passes a
+/// `group_req`/`group_source_req` (the BSD path aliases IP_ADD/DROP instead).
+// the fields are written for the kernel to read, never read back here
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[repr(C)]
+struct GroupReq {
+    gr_interface: libc::c_uint,
+    gr_group: libc::sockaddr_storage,
+}
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[repr(C)]
+struct GroupSourceReq {
+    gsr_interface: libc::c_uint,
+    gsr_group: libc::sockaddr_storage,
+    gsr_source: libc::sockaddr_storage,
+}
+
+#[cfg(target_os = "linux")]
+fn mcast_rfc3678(
+    vm: &mut Vm,
+    st: &mut SockState,
+    level: libc::c_int,
+    optname: libc::c_int,
+    v: &Zval,
+) -> Result<(), ()> {
+    let source_op = matches!(
+        optname,
+        libc::MCAST_BLOCK_SOURCE
+            | libc::MCAST_UNBLOCK_SOURCE
+            | libc::MCAST_JOIN_SOURCE_GROUP
+            | libc::MCAST_LEAVE_SOURCE_GROUP
+    );
+    let ht = match v {
+        Zval::Arr(a) => (**a).clone(),
+        Zval::Obj(o) => props_of(o),
+        other => {
+            // php hardcodes the LEAVE spelling for both group directions
+            let opt = if source_op {
+                "MCAST_LEAVE_SOURCE_GROUP"
+            } else {
+                "MCAST_LEAVE_GROUP"
+            };
+            vm.arg_type_error(
+                4,
+                &format!(
+                    "must be of type array when argument #3 ($option) is {opt}, {} given",
+                    other.value_name()
+                ),
+            );
+            return Err(());
+        }
+    };
+    let (group, _glen) = mcast_get_addr(vm, st, &ht, "group")?;
+    let if_index = |vm: &mut Vm, ht: &ZArray| -> Result<libc::c_uint, ()> {
+        match ht.get_str(b"interface").map(|v| v.deref()) {
+            Some(iv) => get_if_index(vm, &iv).ok_or(()),
+            None => Ok(0),
+        }
+    };
+    let ret = if source_op {
+        let (source, _slen) = mcast_get_addr(vm, st, &ht, "source")?;
+        // php reads group, source, then interface
+        let if_index = if_index(vm, &ht)?;
+        let req = GroupSourceReq {
+            gsr_interface: if_index,
+            gsr_group: group,
+            gsr_source: source,
+        };
+        unsafe {
+            libc::setsockopt(
+                st.fd,
+                level,
+                optname,
+                &req as *const _ as *const libc::c_void,
+                std::mem::size_of::<GroupSourceReq>() as libc::socklen_t,
+            )
+        }
+    } else {
+        let if_index = if_index(vm, &ht)?;
+        let req = GroupReq {
+            gr_interface: if_index,
+            gr_group: group,
+        };
+        unsafe {
+            libc::setsockopt(
+                st.fd,
+                level,
+                optname,
+                &req as *const _ as *const libc::c_void,
+                std::mem::size_of::<GroupReq>() as libc::socklen_t,
+            )
+        }
+    };
+    if ret != 0 {
+        let e = errno();
+        socket_error(vm, st, "Unable to set socket option", e);
+        return Err(());
+    }
+    Ok(())
 }
 
 /// One `php_do_mcast_opt` group/source request.
@@ -1289,64 +1541,19 @@ fn mcast_req(
         Zval::Arr(a) => (**a).clone(),
         Zval::Obj(o) => props_of(o),
         other => {
-            let opt = mcast_opt_name(optname);
+            // php names MCAST_LEAVE_GROUP even for a join
             vm.arg_type_error(
                 4,
                 &format!(
-                    "must be of type array when argument #3 ($option) is {opt}, {} given",
+                    "must be of type array when argument #3 ($option) is \
+                     MCAST_LEAVE_GROUP, {} given",
                     other.value_name()
                 ),
             );
             return Err(());
         }
     };
-    // php_get_address_from_array
-    let mut get_addr = |vm: &mut Vm,
-                        key: &str|
-     -> Result<(libc::sockaddr_storage, libc::socklen_t), ()> {
-        let Some(val) = ht.get_str(key.as_bytes()).map(|v| v.deref()) else {
-            vm.value_error(format!("No key \"{key}\" passed in optval"));
-            return Err(());
-        };
-        let s = vm.to_zstr(&val).ok_or(())?;
-        let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        let len = match st.domain {
-            libc::AF_INET => {
-                let Some(a) = set_inet_addr(vm, st, s.as_bytes()) else {
-                    return Err(());
-                };
-                let sa = sockaddr_in(a, 0);
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        &sa as *const _ as *const u8,
-                        &mut ss as *mut _ as *mut u8,
-                        std::mem::size_of::<libc::sockaddr_in>(),
-                    )
-                };
-                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
-            }
-            libc::AF_INET6 => {
-                let Some((a, scope)) = set_inet6_addr(vm, st, s.as_bytes()) else {
-                    return Err(());
-                };
-                let sa = sockaddr_in6(a, 0, scope);
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        &sa as *const _ as *const u8,
-                        &mut ss as *mut _ as *mut u8,
-                        std::mem::size_of::<libc::sockaddr_in6>(),
-                    )
-                };
-                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
-            }
-            _ => {
-                vm.value_error("IP address used in the context of an unexpected type of socket");
-                return Err(());
-            }
-        };
-        Ok((ss, len))
-    };
-    let (group, _glen) = get_addr(vm, "group")?;
+    let (group, _glen) = mcast_get_addr(vm, st, &ht, "group")?;
     // php_get_if_index_from_array: absent means interface 0
     let if_index = match ht.get_str(b"interface").map(|v| v.deref()) {
         Some(iv) => get_if_index(vm, &iv).ok_or(())?,
@@ -1437,14 +1644,6 @@ fn conv_warn(vm: &mut Vm, path: &str, msg: &str) {
     vm.warn(format!(
         "{fname}(): error converting user data (path: {path}): {msg}"
     ));
-}
-
-fn mcast_opt_name(optname: libc::c_int) -> &'static str {
-    if optname == libc::IP_ADD_MEMBERSHIP {
-        "MCAST_JOIN_GROUP"
-    } else {
-        "MCAST_LEAVE_GROUP"
-    }
 }
 
 fn socket_get_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
@@ -1554,6 +1753,70 @@ fn socket_get_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             a.set(Key::from("ifindex"), Zval::Long(pi.ipi6_ifindex as i64));
             return Zval::arr(a);
         }
+        #[cfg(target_os = "linux")]
+        {
+            if level == libc::IPPROTO_TCP && optname == libc::TCP_CONGESTION {
+                let mut name = [0 as libc::c_char; 16];
+                let mut len = name.len() as libc::socklen_t;
+                if unsafe {
+                    libc::getsockopt(
+                        st.fd,
+                        level,
+                        optname,
+                        name.as_mut_ptr() as *mut libc::c_void,
+                        &mut len,
+                    )
+                } != 0
+                {
+                    let e = errno();
+                    socket_error(vm, st, "Unable to retrieve socket option", e);
+                    return Zval::Bool(false);
+                }
+                let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                let bytes: Vec<u8> = name[..n].iter().map(|&c| c as u8).collect();
+                let mut a = ZArray::new();
+                a.set(Key::from("name"), Zval::Str(ZStr::from_slice(&bytes)));
+                return Zval::arr(a);
+            }
+            if level == libc::SOL_SOCKET && optname == SO_MEMINFO_OPT {
+                let mut minfo = [0 as libc::c_uint; 9];
+                let mut len = std::mem::size_of_val(&minfo) as libc::socklen_t;
+                if unsafe {
+                    libc::getsockopt(
+                        st.fd,
+                        level,
+                        optname,
+                        minfo.as_mut_ptr() as *mut libc::c_void,
+                        &mut len,
+                    )
+                } != 0
+                {
+                    let e = errno();
+                    socket_error(vm, st, "Unable to retrieve socket option", e);
+                    return Zval::Bool(false);
+                }
+                if len as usize != std::mem::size_of_val(&minfo) {
+                    vm.warn("Unable to retrieve all socket meminfo data");
+                    return Zval::Bool(false);
+                }
+                let keys = [
+                    "rmem_alloc",
+                    "rcvbuf",
+                    "wmem_alloc",
+                    "sndbuf",
+                    "fwd_alloc",
+                    "wmem_queued",
+                    "optmem",
+                    "backlog",
+                    "drops",
+                ];
+                let mut a = ZArray::new();
+                for (k, v) in keys.iter().zip(minfo.iter()) {
+                    a.set(Key::from(*k), Zval::Long(*v as i64));
+                }
+                return Zval::arr(a);
+            }
+        }
         let mut val: libc::c_int = 0;
         let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
         if unsafe {
@@ -1597,6 +1860,29 @@ fn socket_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             socket_error(vm, st, "Unable to set socket option", e);
             Zval::Bool(false)
         };
+        #[cfg(target_os = "linux")]
+        if (level == libc::IPPROTO_IP || level == libc::IPPROTO_IPV6)
+            && matches!(
+                optname,
+                libc::MCAST_JOIN_GROUP
+                    | libc::MCAST_LEAVE_GROUP
+                    | libc::MCAST_BLOCK_SOURCE
+                    | libc::MCAST_UNBLOCK_SOURCE
+                    | libc::MCAST_JOIN_SOURCE_GROUP
+                    | libc::MCAST_LEAVE_SOURCE_GROUP
+            )
+        {
+            return match mcast_rfc3678(vm, st, level, optname, &val) {
+                Ok(()) => Zval::Bool(true),
+                Err(()) => {
+                    if vm.exception.is_some() {
+                        Zval::Null
+                    } else {
+                        Zval::Bool(false)
+                    }
+                }
+            };
+        }
         if level == libc::IPPROTO_IP
             && (optname == libc::IP_ADD_MEMBERSHIP || optname == libc::IP_DROP_MEMBERSHIP)
         {
@@ -1723,7 +2009,70 @@ fn socket_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 Err(e) => failed(vm, st, e),
             };
         }
-        if optname == 4404 {
+        #[cfg(target_os = "linux")]
+        {
+            if level == libc::IPPROTO_TCP && optname == libc::TCP_CONGESTION {
+                let Zval::Str(s) = &val else {
+                    vm.arg_type_error(
+                        4,
+                        &format!(
+                            "must be of type string when argument #3 ($option) is \
+                             TCP_CONGESTION, {} given",
+                            val.value_name()
+                        ),
+                    );
+                    return Zval::Null;
+                };
+                return match set(
+                    st,
+                    s.as_bytes().as_ptr() as *const libc::c_void,
+                    s.as_bytes().len() as libc::socklen_t,
+                ) {
+                    Ok(()) => Zval::Bool(true),
+                    Err(e) => failed(vm, st, e),
+                };
+            }
+            if level == libc::SOL_SOCKET && optname == SO_ATTACH_REUSEPORT_CBPF_OPT {
+                let cbpf_val = vm.to_long_cast(&val);
+                if cbpf_val == 0 {
+                    let ov: libc::c_int = 1;
+                    return match unsafe {
+                        libc::setsockopt(
+                            st.fd,
+                            level,
+                            SO_DETACH_BPF_OPT,
+                            &ov as *const _ as *const libc::c_void,
+                            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                        )
+                    } {
+                        0 => Zval::Bool(true),
+                        _ => failed(vm, st, errno()),
+                    };
+                }
+                let k = cbpf_val as u32;
+                if k != libc::SKF_AD_CPU as u32 && k != libc::SKF_AD_QUEUE as u32 {
+                    vm.warn("Unsupported CBPF filter");
+                    return Zval::Bool(false);
+                }
+                let mut cbpf: [libc::sock_filter; 2] = unsafe { std::mem::zeroed() };
+                cbpf[0].code = SKF_AD_W_ABS_CODE;
+                cbpf[0].k = (SKF_AD_OFF + k as libc::c_int) as libc::c_uint;
+                cbpf[1].code = SKF_RET_A_CODE;
+                let prog = libc::sock_fprog {
+                    len: 2,
+                    filter: cbpf.as_mut_ptr(),
+                };
+                return match set(
+                    st,
+                    &prog as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::sock_fprog>() as libc::socklen_t,
+                ) {
+                    Ok(()) => Zval::Bool(true),
+                    Err(e) => failed(vm, st, e),
+                };
+            }
+        }
+        if optname == SO_BINDTODEVICE_OPT {
             // SO_BINDTODEVICE (sockets.c:2257); libc has no constant for it
             let Zval::Str(s) = &val else {
                 vm.arg_type_error(
@@ -1740,6 +2089,25 @@ fn socket_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 st,
                 s.as_bytes().as_ptr() as *const libc::c_void,
                 s.as_bytes().len() as libc::socklen_t,
+            ) {
+                Ok(()) => Zval::Bool(true),
+                Err(e) => failed(vm, st, e),
+            };
+        }
+        // UDP segmentation offload size, 0 disables it. php passes a
+        // zend_long, so optlen is sizeof(long) even though the kernel reads an
+        // int (sockets.c:2342).
+        #[cfg(target_os = "linux")]
+        if optname == UDP_SEGMENT_OPT {
+            let ov = vm.to_long_cast(&val);
+            if !(0..=65535).contains(&ov) {
+                vm.arg_value_error(4, "must be between 0 and 65535");
+                return Zval::Null;
+            }
+            return match set(
+                st,
+                &ov as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_long>() as libc::socklen_t,
             ) {
                 Ok(()) => Zval::Bool(true),
                 Err(e) => failed(vm, st, e),
@@ -1869,7 +2237,10 @@ fn socket_create_pair(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if ty & !SOCK_CLOEXEC_NONBLOCK > 10 {
         vm.arg_value_error(
             2,
-            "must be one of SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_RAW, or SOCK_RDM",
+            &format!(
+                "must be one of SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_RAW, \
+                 or SOCK_RDM{SOCK_TYPE_SUFFIX}"
+            ),
         );
         return Zval::Null;
     }
@@ -2476,6 +2847,9 @@ enum AncData {
     Int,
     /// SCM_RIGHTS: `var` is the size of one fd
     FdArray,
+    /// `struct ucred` (SCM_CREDENTIALS)
+    #[cfg(target_os = "linux")]
+    Ucred,
 }
 
 #[derive(Clone, Copy)]
@@ -2506,6 +2880,12 @@ fn anc_entry(level: libc::c_int, ty: libc::c_int) -> Option<AncEntry> {
             size: 0,
             var: std::mem::size_of::<libc::c_int>(),
             data: AncData::FdArray,
+        },
+        #[cfg(target_os = "linux")]
+        (libc::SOL_SOCKET, libc::SCM_CREDENTIALS) => AncEntry {
+            size: std::mem::size_of::<libc::ucred>(),
+            var: 0,
+            data: AncData::Ucred,
         },
         _ => return None,
     };
@@ -3078,6 +3458,43 @@ fn conv_control(
             }
             out
         }
+        #[cfg(target_os = "linux")]
+        AncData::Ucred => {
+            let Some(data) = data else {
+                c.fail("cmsghdr should have a 'data' element here");
+                return None;
+            };
+            let Zval::Arr(da) = &data else {
+                return in_key(c, "data", |c| {
+                    c.fail("expected an array here");
+                    None
+                });
+            };
+            let mut u: libc::ucred = unsafe { std::mem::zeroed() };
+            let mut e = None;
+            c.keys.push("data".to_string());
+            agg_walk(
+                c,
+                da,
+                &[("pid", true), ("uid", true), ("gid", true)],
+                |c, key, v| match conv_int_field(c, vm, v) {
+                    Some(n) => match key {
+                        "pid" => u.pid = n as libc::pid_t,
+                        "uid" => u.uid = n as libc::uid_t,
+                        _ => u.gid = n as libc::gid_t,
+                    },
+                    None => e = Some(()),
+                },
+            );
+            c.keys.pop();
+            if e.is_some() || c.err.is_some() {
+                return None;
+            }
+            unsafe {
+                std::slice::from_raw_parts(&u as *const _ as *const u8, std::mem::size_of_val(&u))
+            }
+            .to_vec()
+        }
     };
     // note: the "data" key must be visible to errors raised above
     let req = cmsg_space(payload.len());
@@ -3522,6 +3939,18 @@ fn read_control(vm: &mut Vm, hdr: &libc::msghdr) -> Zval {
                     data: AncData::FdArray,
                     ..
                 }) => Zval::arr(read_fds(vm, data, data_len)),
+                #[cfg(target_os = "linux")]
+                Some(AncEntry {
+                    data: AncData::Ucred,
+                    ..
+                }) if data_len >= std::mem::size_of::<libc::ucred>() => {
+                    let u = unsafe { &*(data as *const libc::ucred) };
+                    let mut a = ZArray::new();
+                    a.set(Key::from("pid"), Zval::Long(u.pid as i64));
+                    a.set(Key::from("uid"), Zval::Long(u.uid as i64));
+                    a.set(Key::from("gid"), Zval::Long(u.gid as i64));
+                    Zval::arr(a)
+                }
                 _ => Zval::Null,
             },
         );
