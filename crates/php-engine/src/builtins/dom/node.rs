@@ -75,7 +75,9 @@ pub fn throw_dom_err_msg(vm: &mut Vm, err: DomErr, msg: &str, strict: bool) {
             crate::vm::errors::set_ex_prop(&e, crate::vm::errors::EX_CODE, Zval::Long(err.code()));
         }
     } else {
-        vm.warn(msg);
+        // `php_error_docref(NULL, E_WARNING, ...)` names the running method
+        let fname = vm.current_function_name();
+        vm.docref_warning(&fname, msg.as_bytes());
     }
 }
 
@@ -337,6 +339,7 @@ pub enum Handler {
     ClassList,
     InnerHtml,
     OuterHtml,
+    SubstitutedNodeValue,
     Body,
     Head,
     Title,
@@ -493,6 +496,7 @@ pub fn prop_handler(kind: NodeKind, name: &[u8]) -> Option<Handler> {
                 (ClassList, b"classList"),
                 (InnerHtml, b"innerHTML"),
                 (OuterHtml, b"outerHTML"),
+                (SubstitutedNodeValue, b"substitutedNodeValue"),
             ],
             ModernKind::Attr => &[
                 (NamespaceUri, b"namespaceURI"),
@@ -619,6 +623,7 @@ pub fn prop_writable(h: Handler) -> bool {
             | StrictErrorChecking
             | InnerHtml
             | OuterHtml
+            | SubstitutedNodeValue
             | Title
             | Body
     )
@@ -629,6 +634,16 @@ pub fn prop_writable(h: Handler) -> bool {
 /// `dom_read_property`. Returns `None` when the name is not a dom handler
 /// property (the std handler then runs).
 pub fn read_property(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
+    read_property_inner(vm, o, name, true)
+}
+
+/// `dom_get_debug_info` sets `DOM_G(suppress_warnings)`, so the dump skips the
+/// deprecation notices the handlers would raise.
+pub fn read_property_quiet(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
+    read_property_inner(vm, o, name, false)
+}
+
+fn read_property_inner(vm: &mut Vm, o: &ZObj, name: &[u8], deprecate: bool) -> Option<Zval> {
     let kind = kind_of(o);
     let h = prop_handler(kind, name)?;
     // `dom_read_property`: a handler on an object with no node returns
@@ -640,11 +655,26 @@ pub fn read_property(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
         throw_err(vm, o, DomErr::InvalidState);
         return Some(Zval::Null);
     }
+    // `PHP_DOM_DEPRECATED_PROPERTY`
+    if deprecate {
+        match (kind, name) {
+            (NodeKind::Legacy(LegacyKind::Document), b"config") => {
+                vm.deprecated("Property DOMDocument::$config is deprecated")
+            }
+            (NodeKind::Legacy(LegacyKind::Document), b"actualEncoding") => {
+                vm.deprecated("Property DOMDocument::$actualEncoding is deprecated")
+            }
+            (
+                NodeKind::Legacy(LegacyKind::Entity),
+                b"actualEncoding" | b"encoding" | b"version",
+            ) => vm.deprecated(format!(
+                "Property DOMEntity::${} is deprecated",
+                String::from_utf8_lossy(name)
+            )),
+            _ => {}
+        }
+    }
     Some(read_handler(vm, o, kind, h, name))
-}
-
-pub fn read_property_quiet(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
-    read_property(vm, o, name)
 }
 
 fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8]) -> Zval {
@@ -652,6 +682,12 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
     let Some(nodep) = node_of(o) else {
         return Zval::Null;
     };
+    // the entity accessors are deprecated and always NULL
+    if kind == NodeKind::Legacy(LegacyKind::Entity)
+        && matches!(h, ActualEncoding | Encoding | Version)
+    {
+        return Zval::Null;
+    }
     if kind == NodeKind::Legacy(LegacyKind::NamespaceNode)
         && matches!(h, ParentNode | ParentElement | IsConnected)
     {
@@ -675,7 +711,12 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
             kind => kind,
         })),
         NodeValue => node_value(vm, o, nodep, kind),
-        TextContent => text_content(vm, o, nodep),
+        TextContent => {
+            // `dom_entity_reference_text_content_read` refreshes the borrowed
+            // declaration but still reads the reference's own content.
+            sync_entity_ref(nodep);
+            text_content(vm, o, nodep)
+        }
         ParentNode => {
             let p = node_parent(nodep);
             if p.is_null() {
@@ -690,7 +731,17 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
             }
             create_related(vm, p, o)
         }
-        ChildNodes => super::nodelist::new_child_list(vm, o, nodep),
+        ChildNodes => {
+            // `dom_entity_reference_child_nodes_read` syncs the declaration
+            // but lists the reference's own children.
+            sync_entity_ref(nodep);
+            super::nodelist::new_child_list(vm, o, nodep)
+        }
+        // `dom_entity_reference_child_read`: the declaration itself is the
+        // child; the reference only borrows it.
+        FirstChild | LastChild if node_type(nodep) == XML_ENTITY_REF_NODE => {
+            create_related_opt(vm, sync_entity_ref(nodep), o)
+        }
         FirstChild => {
             if !children_valid(nodep) {
                 Zval::Null
@@ -793,6 +844,8 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
             bstr(&qualified_name(nodep, upper))
         }
         Name => match node_type(nodep) {
+            // `dom_attr_name_read`: legacy returns the local name
+            XML_ATTRIBUTE_NODE if !follows_spec(o) => bstr(&node_name_bytes(nodep)),
             XML_ELEMENT_NODE | XML_ATTRIBUTE_NODE => bstr(&qualified_name(nodep, false)),
             _ => bstr(&node_name_bytes(nodep)),
         },
@@ -815,10 +868,31 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
         ),
         SchemaTypeInfo => Zval::Null,
         ClassName => Zval::Str(ZStr::from_slice(
-            &super::nodelist::element_attribute(nodep, b"class").unwrap_or_default(),
+            &super::nodelist::element_attribute_no_ns(nodep, b"class").unwrap_or_default(),
         )),
         Id => super::nodelist::element_string_attr(nodep, b"id"),
-        WholeText => Zval::Str(ZStr::from_slice(&node_content_bytes(nodep))),
+        WholeText => {
+            // `dom_text_whole_text_read` concatenates the adjacent text and
+            // CDATA run containing this node
+            let mut first = nodep;
+            loop {
+                let prev = unsafe { ffi::php_dom_shim_node_prev(first) };
+                if prev.is_null()
+                    || !matches!(node_type(prev), XML_TEXT_NODE | XML_CDATA_SECTION_NODE)
+                {
+                    break;
+                }
+                first = prev;
+            }
+            let mut text = Vec::new();
+            let mut cur = first;
+            while !cur.is_null() && matches!(node_type(cur), XML_TEXT_NODE | XML_CDATA_SECTION_NODE)
+            {
+                text.extend_from_slice(&node_content_bytes(cur));
+                cur = unsafe { ffi::php_dom_shim_node_next(cur) };
+            }
+            Zval::Str(ZStr::from_slice(&text))
+        }
         PublicId => public_id_zval(nodep),
         SystemId => system_id_zval(nodep),
         InternalSubset => internal_subset(vm, o, nodep),
@@ -840,6 +914,16 @@ fn read_handler(vm: &mut Vm, o: &ZObj, kind: NodeKind, h: Handler, _name: &[u8])
         ClassList => super::nodelist::new_token_list(vm, o, nodep),
         InnerHtml => super::nodelist::inner_html(vm, o, nodep),
         OuterHtml => super::nodelist::outer_html(vm, o, nodep),
+        SubstitutedNodeValue => {
+            let content = unsafe { ffi::xmlNodeGetContent(nodep) };
+            if content.is_null() {
+                throw_err(vm, o, DomErr::InvalidState);
+                return Zval::Null;
+            }
+            let bytes = xmlbytes(content).unwrap_or_default();
+            unsafe { ffi::php_dom_shim_xml_free(content as *mut _) };
+            bstr(&bytes)
+        }
         Body => super::nodelist::html_body_head(vm, o, nodep, true),
         Head => super::nodelist::html_body_head(vm, o, nodep, false),
         Title => super::nodelist::html_title(vm, o, nodep),
@@ -1077,12 +1161,23 @@ fn doc_uri(o: &ZObj) -> Zval {
 fn v_document_implementation(vm: &mut Vm, o: &ZObj) -> Zval {
     let modern = follows_spec(o);
     let name = if modern {
+        // the modern reader caches its object on the document
+        if let Some(doc) = docref_of(o)
+            && let Some(i) = doc.implementation.borrow().clone()
+        {
+            return Zval::Obj(i);
+        }
         b"Dom\\Implementation".as_slice()
     } else {
         b"DOMImplementation".as_slice()
     };
     match vm.find_class(name).and_then(|ce| vm.instantiate(&ce)) {
-        Some(i) => Zval::Obj(i),
+        Some(i) => {
+            if modern && let Some(doc) = docref_of(o) {
+                *doc.implementation.borrow_mut() = Some(i.clone());
+            }
+            Zval::Obj(i)
+        }
         None => Zval::Null,
     }
 }
@@ -1376,21 +1471,21 @@ pub fn handler_names(kind: NodeKind) -> Vec<&'static [u8]> {
                 b"title",
             ],
             M::HTMLDocument => &[
-                b"doctype",
                 b"implementation",
-                b"documentElement",
                 b"URL",
                 b"documentURI",
                 b"characterSet",
                 b"charset",
                 b"inputEncoding",
+                b"doctype",
+                b"documentElement",
                 b"children",
-                b"body",
-                b"head",
-                b"title",
                 b"firstElementChild",
                 b"lastElementChild",
                 b"childElementCount",
+                b"body",
+                b"head",
+                b"title",
             ],
             M::DocumentFragment => &[
                 b"children",
@@ -1415,6 +1510,7 @@ pub fn handler_names(kind: NodeKind) -> Vec<&'static [u8]> {
                 b"nextElementSibling",
                 b"innerHTML",
                 b"outerHTML",
+                b"substitutedNodeValue",
             ],
             M::Attr => &[
                 b"namespaceURI",

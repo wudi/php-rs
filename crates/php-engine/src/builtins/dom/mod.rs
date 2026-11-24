@@ -94,6 +94,10 @@ pub struct DocRef {
     pub classmap: RefCell<Vec<(Vec<u8>, Vec<u8>)>>,
     /// `cache_tag.modification_nr`, bumped by every tree change
     pub modification_nr: Cell<u64>,
+    /// `php_libxml_ref_obj::quirks_mode`: only CSS selectors observe it
+    pub quirks: Cell<bool>,
+    /// the modern document's cached `$implementation` object
+    pub implementation: RefCell<Option<crate::object::ZObj>>,
 }
 
 impl DocRef {
@@ -105,6 +109,8 @@ impl DocRef {
             class_type: Cell::new(if modern { 2 } else { 0 }),
             classmap: RefCell::new(Vec::new()),
             modification_nr: Cell::new(1),
+            quirks: Cell::new(false),
+            implementation: RefCell::new(None),
         })
     }
     pub fn ptr(&self) -> *mut ffi::xmlDoc {
@@ -167,13 +173,19 @@ pub struct NodeData {
     /// which `dom_prop_handlers` table the object answers from
     pub kind: NodeKind,
     class_list: Option<Zval>,
+    children_list: Option<Zval>,
     pub(super) namespace_owner: Option<Zval>,
 }
 
 impl NodeData {
     fn set_doc(&mut self, doc: Rc<DocRef>) {
-        if let Some(Zval::Obj(list)) = &self.class_list {
-            nodelist::list_data(list, |data| data.doc = doc.clone());
+        for list in [&self.class_list, &self.children_list]
+            .into_iter()
+            .flatten()
+        {
+            if let Zval::Obj(list) = list {
+                nodelist::list_data(list, |data| data.doc = doc.clone());
+            }
         }
         self.doc = doc;
     }
@@ -187,43 +199,33 @@ impl Drop for NodeData {
             unsafe { ffi::php_dom_shim_free_fake_ns_decl(n) };
             return;
         }
-        // A document owns its tree (`DocRef::drop`), and a document node's
-        // `doc` is itself, so both shapes must be left alone here. Only a
-        // document-less node (a standalone DTD or XMLReader::expand() without
-        // a base node) is owned by its wrapper.
-        if n.is_null() || !unsafe { ffi::php_dom_shim_node_doc(n) }.is_null() {
+        if n.is_null() {
             return;
         }
         unsafe {
+            if !ffi::php_dom_shim_node_doc(n).is_null() {
+                // `php_libxml_node_free_resource`: a node still attached to its
+                // tree belongs to the document; a detached one is owned by this
+                // wrapper and dies with it. Documents free their tree in
+                // `DocRef::drop`.
+                let kind = ffi::php_dom_shim_node_type(n);
+                if ffi::php_dom_shim_node_parent(n).is_null()
+                    && kind != XML_DOCUMENT_NODE
+                    && kind != XML_HTML_DOCUMENT_NODE
+                {
+                    free_detached(n, kind);
+                } else {
+                    forget_object(n);
+                }
+                return;
+            }
             if ffi::php_dom_shim_is_predefined_entity(n) != 0 {
                 // libxml owns predefined declarations even without a document.
                 forget_object(n);
                 return;
             }
             if ffi::php_dom_shim_node_parent(n).is_null() {
-                let kind = ffi::php_dom_shim_node_type(n);
-                if kind == XML_DTD_NODE {
-                    // Declaration lists and hash tables share entries. The
-                    // DTD destructor alone owns their traversal and release.
-                    forget_object(n);
-                    ffi::xmlFreeDtd(n.cast());
-                    return;
-                }
-                if kind == XML_NOTATION_NODE {
-                    forget_object(n);
-                    ffi::php_dom_shim_free_notation(n);
-                    return;
-                }
-                // Entity reference children point to shared declarations,
-                // including libxml's static predefined entities.
-                if kind != XML_ENTITY_REF_NODE {
-                    free_docless_list(ffi::php_dom_shim_node_children(n));
-                }
-                if kind == XML_ELEMENT_NODE {
-                    free_docless_list(ffi::php_dom_shim_node_properties(n));
-                }
-                forget_object(n);
-                ffi::xmlFreeNode(n);
+                free_detached(n, ffi::php_dom_shim_node_type(n));
             } else {
                 forget_object(n);
             }
@@ -231,43 +233,94 @@ impl Drop for NodeData {
     }
 }
 
+/// The last wrapper of an unlinked node owns its subtree; a child that another
+/// wrapper still points at is unlinked instead of freed.
+unsafe fn free_detached(n: *mut ffi::xmlNode, kind: c_int) {
+    unsafe {
+        // Entity reference children point to shared declarations, including
+        // libxml's static predefined entities.
+        if kind != XML_ENTITY_REF_NODE {
+            free_node_list(ffi::php_dom_shim_node_children(n));
+        }
+        if kind == XML_ELEMENT_NODE {
+            free_node_list(ffi::php_dom_shim_node_properties(n));
+        }
+        forget_object(n);
+        free_node(n, kind);
+    }
+}
+
 /// `php_libxml_node_free_list`: a child with a live wrapper is unlinked
 /// instead of freed, and its namespaces are re-declared on itself.
-unsafe fn free_docless_list(mut cur: *mut ffi::xmlNode) {
+unsafe fn free_node_list(mut cur: *mut ffi::xmlNode) {
     while !cur.is_null() {
         unsafe {
             let next = ffi::php_dom_shim_node_next(cur);
-            if cached_object(cur).is_some() {
+            if let Some(wrapper) = cached_object(cur) {
                 ffi::xmlUnlinkNode(cur);
+                // Only legacy documents need the declarations on the node
+                // itself; modern bindings live on the namespace mapper.
                 if ffi::php_dom_shim_node_type(cur) == XML_ELEMENT_NODE
-                    && ffi::php_dom_shim_node_doc(cur).is_null()
+                    && !wrapper
+                        .native(|d: &mut NodeData| d.doc.modern.get())
+                        .unwrap_or(false)
                 {
-                    ffi::php_dom_shim_reconcile_docless(cur);
+                    let doc = ffi::php_dom_shim_node_doc(cur);
+                    if doc.is_null() {
+                        ffi::php_dom_shim_reconcile_docless(cur);
+                    } else {
+                        ffi::xmlReconciliateNs(doc, cur);
+                    }
                 }
             } else {
                 match ffi::php_dom_shim_node_type(cur) {
-                    // entity references share their children with the decl
-                    XML_ENTITY_REF_NODE | XML_NOTATION_NODE => {}
+                    // Declaration nodes own their parsed content; an entity
+                    // reference's children belong to the shared declaration.
+                    XML_ENTITY_REF_NODE | XML_ENTITY_DECL | XML_NOTATION_NODE => {}
                     XML_ATTRIBUTE_NODE
                     | XML_ATTRIBUTE_DECL
                     | XML_DTD_NODE
                     | XML_DOCUMENT_TYPE_NODE
                     | XML_NAMESPACE_DECL
-                    | XML_TEXT_NODE => free_docless_list(ffi::php_dom_shim_node_children(cur)),
+                    | XML_TEXT_NODE => free_node_list(ffi::php_dom_shim_node_children(cur)),
                     _ => {
-                        free_docless_list(ffi::php_dom_shim_node_children(cur));
-                        free_docless_list(ffi::php_dom_shim_node_properties(cur));
+                        free_node_list(ffi::php_dom_shim_node_children(cur));
+                        free_node_list(ffi::php_dom_shim_node_properties(cur));
                     }
                 }
                 forget_object(cur);
                 ffi::xmlUnlinkNode(cur);
-                if ffi::php_dom_shim_node_type(cur) == XML_ATTRIBUTE_NODE {
-                    ffi::xmlFreeProp(cur as ffi::xmlAttrPtr);
-                } else {
-                    ffi::xmlFreeNode(cur);
-                }
+                free_node(cur, ffi::php_dom_shim_node_type(cur));
             }
             cur = next;
+        }
+    }
+}
+
+/// `php_libxml_node_free`: release one already-unlinked node.
+unsafe fn free_node(n: *mut ffi::xmlNode, kind: c_int) {
+    unsafe {
+        match kind {
+            XML_ATTRIBUTE_NODE => ffi::xmlFreeProp(n as ffi::xmlAttrPtr),
+            XML_ENTITY_DECL => {
+                // Predefined declarations belong to libxml itself.
+                if ffi::php_dom_shim_is_predefined_entity(n) == 0 {
+                    ffi::php_dom_shim_free_entity(n);
+                }
+            }
+            // Owned by the DTD's declaration hash tables.
+            XML_ELEMENT_DECL | XML_ATTRIBUTE_DECL => {}
+            // The declarations must outlive the element for wrapper safety.
+            XML_ELEMENT_NODE => {
+                ffi::php_dom_shim_retain_node_namespaces(n);
+                ffi::xmlFreeNode(n);
+            }
+            XML_DTD_NODE => {
+                ffi::php_dom_shim_dtd_unlink_entities(n.cast());
+                ffi::xmlFreeDtd(n.cast());
+            }
+            XML_NOTATION_NODE => ffi::php_dom_shim_free_notation(n),
+            _ => ffi::xmlFreeNode(n),
         }
     }
 }
@@ -400,8 +453,10 @@ fn invalidate_node_wrapper(node: *mut ffi::xmlNode) {
     if let Some(o) = cached_object(node) {
         o.native(|d: &mut NodeData| {
             d.node.set(std::ptr::null_mut());
-            if let Some(Zval::Obj(list)) = &d.class_list {
-                nodelist::list_data(list, |data| data.base.set(std::ptr::null_mut()));
+            for list in [&d.class_list, &d.children_list].into_iter().flatten() {
+                if let Zval::Obj(list) = list {
+                    nodelist::list_data(list, |data| data.base.set(std::ptr::null_mut()));
+                }
             }
         });
         forget_object(node);
@@ -437,6 +492,17 @@ unsafe extern "C" fn forget_freed_node(node: *mut ffi::xmlNode) {
             c.remove(&(node as usize));
         }
     });
+    // `php_dom_libxml_private_data_ns_hook`: a template's detached content
+    // dies with the template element. The borrow must be released first,
+    // because freeing the fragment re-enters this hook for its children.
+    let content = TEMPLATE_FRAGMENTS.with(|m| {
+        m.try_borrow_mut()
+            .ok()
+            .and_then(|mut m| m.remove(&(node as usize)))
+    });
+    if let Some(content) = content {
+        unsafe { ffi::xmlFreeNode(content) };
+    }
 }
 
 // ---- helpers --------------------------------------------------------------------------------
@@ -488,6 +554,16 @@ pub fn node_last(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
 
 pub fn node_next(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
     unsafe { ffi::php_dom_shim_node_next(n) }
+}
+
+/// `dom_entity_reference_fetch_and_sync_declaration`: entity references borrow
+/// the DTD's declaration, so it is re-resolved on every read and the node's
+/// children/children last/content are refreshed from it.
+pub fn sync_entity_ref(n: *mut ffi::xmlNode) -> *mut ffi::xmlNode {
+    if node_type(n) != XML_ENTITY_REF_NODE {
+        return n;
+    }
+    unsafe { ffi::php_dom_shim_sync_entity_ref(n) }
 }
 
 /// Advance in document order without leaving the subtree or following entity
@@ -548,6 +624,60 @@ pub fn node_ns_href(n: *const ffi::xmlNode) -> Option<Vec<u8>> {
 /// The prefix a node's `ns` carries.
 pub fn node_prefix(n: *const ffi::xmlNode) -> Option<Vec<u8>> {
     ns_prefix(node_ns(n))
+}
+
+thread_local! {
+    /// `php_dom_private_data.template_fragments`: an HTML `<template>`'s
+    /// children live in a detached fragment so the tree never sees them.
+    /// Keyed by the template element; entries are removed by the libxml free
+    /// hook, which is the one path every freed node goes through.
+    static TEMPLATE_FRAGMENTS: RefCell<HashMap<usize, *mut ffi::xmlNode>> =
+        RefCell::new(HashMap::new());
+}
+
+/// `php_dom_ns_is_fast(node, php_dom_ns_is_html_magic_token) &&
+/// xmlStrEqual(node->name, "template")`.
+pub fn is_html_template(n: *const ffi::xmlNode) -> bool {
+    node_type(n) == XML_ELEMENT_NODE
+        && unsafe { ffi::php_dom_shim_ns_is_html(n) } != 0
+        && node_name_bytes(n) == b"template"
+}
+
+/// `php_dom_retrieve_templated_content`: the detached content fragment.
+pub fn templated_content(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
+    TEMPLATE_FRAGMENTS.with(|m| {
+        m.borrow()
+            .get(&(n as usize))
+            .copied()
+            .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+/// `php_dom_ensure_templated_content`.
+pub fn ensure_templated_content(n: *mut ffi::xmlNode) -> *mut ffi::xmlNode {
+    let existing = templated_content(n);
+    if !existing.is_null() {
+        return existing;
+    }
+    let fragment = unsafe { ffi::xmlNewDocFragment(ffi::php_dom_shim_node_doc(n)) };
+    if fragment.is_null() {
+        return fragment;
+    }
+    unsafe { ffi::php_dom_shim_node_set_parent(fragment, n) };
+    TEMPLATE_FRAGMENTS.with(|m| m.borrow_mut().insert(n as usize, fragment));
+    fragment
+}
+
+/// The children serialized for a template element, or null when it has no
+/// content fragment. Direct children are *not* a fallback: php-src's HTML
+/// walker overwrites `node->children` with the retrieved fragment.
+pub fn templated_children(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
+    let content = templated_content(n);
+    if content.is_null() {
+        content
+    } else {
+        node_children(content)
+    }
 }
 
 /// `php_dom_is_node_connected`: is the node inside a document?
@@ -677,6 +807,15 @@ pub fn zstr_bytes(vm: &crate::vm::Vm, v: &Zval) -> Vec<u8> {
     }
 }
 
+/// ZPP string conversion for a write: an object goes through `__toString`, and
+/// a throwing `__toString` aborts the write instead of applying a partial one.
+fn zstr_bytes_try(vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
+    match v.deref() {
+        Zval::Obj(_) => vm.to_zstr(v).map(|s| s.as_bytes().to_vec()),
+        _ => Some(zstr_bytes(vm, v)),
+    }
+}
+
 pub fn bstr(b: &[u8]) -> Zval {
     Zval::Str(ZStr::from_slice(b))
 }
@@ -705,19 +844,36 @@ pub fn clone_node_value(vm: &mut Vm, o: &ZObj, n: *mut ffi::xmlNode, deep: bool)
         if deep {
             copy_document(n.cast(), doc.modern.get()).cast()
         } else {
-            let empty = cstr(b"1.0");
-            unsafe { ffi::xmlNewDoc(empty.as_ptr()) as *mut ffi::xmlNode }
+            // `xmlCopyDoc(doc, 0)` keeps the version, encoding and URL of a shallow clone
+            unsafe { ffi::xmlCopyDoc(n.cast(), 0) }.cast()
         }
+    } else if t == XML_DTD_NODE {
+        // `dom_clone_node`: a DTD copy is not a normal tree copy
+        let dtd = unsafe { ffi::xmlCopyDtd(n.cast()) };
+        if !dtd.is_null() {
+            unsafe { ffi::xmlSetTreeDoc(dtd.cast(), doc.ptr()) };
+        }
+        dtd.cast()
     } else if doc.modern.get() && !doc.ptr().is_null() {
         copy_modern_node(n, doc.ptr(), deep)
     } else {
-        unsafe { ffi::xmlDocCopyNode(n, doc.ptr(), deep as i32) }
+        // `dom_clone_node`: a shallow element clone still keeps its attributes
+        let extended = if deep || t != XML_ELEMENT_NODE {
+            deep as i32
+        } else {
+            2
+        };
+        unsafe { ffi::xmlDocCopyNode(n, doc.ptr(), extended) }
     };
     if cloned.is_null() {
         return Zval::Bool(false);
     }
     let newdoc = if is_doc {
-        DocRef::new(cloned as *mut ffi::xmlDoc, doc.modern.get())
+        let d = DocRef::new(cloned as *mut ffi::xmlDoc, doc.modern.get());
+        // `dom_copy_document_ref`: the clone keeps the document's switches
+        *d.props.borrow_mut() = doc.props.borrow().clone();
+        *d.classmap.borrow_mut() = doc.classmap.borrow().clone();
+        d
     } else {
         doc.clone()
     };
@@ -731,28 +887,36 @@ pub fn clone_node_value(vm: &mut Vm, o: &ZObj, n: *mut ffi::xmlNode, deep: bool)
 }
 
 pub(super) fn copy_document(source: ffi::xmlDocPtr, modern: bool) -> ffi::xmlDocPtr {
-    let copy = unsafe { ffi::xmlCopyDoc(source, 1) };
+    let copy = unsafe { ffi::xmlCopyDoc(source, if modern { 0 } else { 1 }) };
     if !modern || copy.is_null() {
         return copy;
     }
-    let mut original = node_children(source.cast());
-    let mut cloned = node_children(copy.cast());
-    while !original.is_null() && !cloned.is_null() {
-        if node_type(original) == XML_ELEMENT_NODE && node_type(cloned) == XML_ELEMENT_NODE {
-            // xmlCopyDoc cannot resolve the document-owned xmlns namespace
-            // of modern DOM attributes against the element's nsDef list.
-            let mut attr = unsafe { ffi::php_dom_shim_node_properties(original) };
-            let mut copied_attr = unsafe { ffi::php_dom_shim_node_properties(cloned) };
-            while !attr.is_null() && !copied_attr.is_null() {
-                if node_ns_href(attr).as_deref() == Some(b"http://www.w3.org/2000/xmlns/") {
-                    copy_modern_namespace(attr, copied_attr, copy);
-                }
-                attr = node_next(attr);
-                copied_attr = node_next(copied_attr);
+    // `dom_clone_helper`: libxml2's recursive copy cannot resolve the modern
+    // document-owned namespaces and reconciles the HTML root into a
+    // `default` prefix, so the tree is cloned node by node instead.
+    let dtd = unsafe { ffi::php_dom_shim_doc_int_subset(source) };
+    if !dtd.is_null() {
+        let cloned = unsafe { ffi::xmlCopyDtd(dtd) };
+        if cloned.is_null() {
+            unsafe { ffi::xmlFreeDoc(copy) };
+            return std::ptr::null_mut();
+        }
+        unsafe {
+            ffi::xmlSetTreeDoc(cloned.cast(), copy);
+            ffi::php_dom_shim_doc_attach_dtd(copy, cloned);
+        }
+    }
+    let mut child = node_children(source.cast());
+    while !child.is_null() {
+        if node_type(child) != XML_DTD_NODE {
+            let cloned = copy_modern_node(child, copy, true);
+            if !cloned.is_null() {
+                unsafe {
+                    ffi::php_dom_shim_pre_insert(copy.cast(), cloned, std::ptr::null_mut(), 1)
+                };
             }
         }
-        original = next_in_tree_order(original, source.cast());
-        cloned = next_in_tree_order(cloned, copy.cast());
+        child = node_next(child);
     }
     copy
 }
@@ -866,12 +1030,28 @@ pub fn save_html_value(vm: &mut Vm, o: &ZObj, node: Option<*mut ffi::xmlNode>) -
 /// `dom_write_property` for the properties with a `write_func`.
 pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
     let Some(nodep) = node_of(o) else {
+        // a wrapper without a node: the read side and every write handler throw
+        node::throw_err(vm, o, node::DomErr::InvalidState);
         return;
     };
     use node::Handler::*;
     match h {
+        // `dom_modern_element_substituted_node_value_write`: the value is
+        // parsed like `$nodeValue` but entity references are substituted
+        SubstitutedNodeValue => {
+            let Some(bytes) = zstr_bytes_try(vm, v) else {
+                return;
+            };
+            clear_node_children(nodep);
+            set_node_content_len(nodep, &bytes);
+            if let Some(doc) = docref_of(o) {
+                doc.bump();
+            }
+        }
         NodeValue | Value => {
-            let bytes = zstr_bytes(vm, v);
+            let Some(bytes) = zstr_bytes_try(vm, v) else {
+                return;
+            };
             match node_type(nodep) {
                 XML_ATTRIBUTE_NODE if follows_spec(o) => replace_node_children(nodep, &bytes),
                 XML_ATTRIBUTE_NODE | XML_ELEMENT_NODE => {
@@ -888,13 +1068,18 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
             }
         }
         Data => {
-            set_node_content_len(nodep, &zstr_bytes(vm, v));
+            let Some(bytes) = zstr_bytes_try(vm, v) else {
+                return;
+            };
+            set_node_content_len(nodep, &bytes);
             if let Some(doc) = docref_of(o) {
                 doc.bump();
             }
         }
         TextContent => {
-            let bytes = zstr_bytes(vm, v);
+            let Some(bytes) = zstr_bytes_try(vm, v) else {
+                return;
+            };
             match node_type(nodep) {
                 XML_DOCUMENT_FRAG_NODE | XML_ELEMENT_NODE | XML_ATTRIBUTE_NODE => {
                     replace_node_children(nodep, &bytes);
@@ -910,25 +1095,109 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
             }
         }
         Prefix => {
-            // a prefix needs a namespace in scope; assigning one re-points the
-            // node's ns to the declaration carrying that prefix
-            let bytes = zstr_bytes(vm, v);
-            if bytes.is_empty() {
-                unsafe { ffi::php_dom_shim_node_set_ns(nodep, std::ptr::null_mut()) };
+            // `dom_node_prefix_write`: re-point the node at the declaration
+            // carrying the requested prefix, creating it on the element when
+            // no matching one is in scope.
+            let Some(bytes) = zstr_bytes_try(vm, v) else {
+                return;
+            };
+            let is_attr = node_type(nodep) == XML_ATTRIBUTE_NODE;
+            let nsnode = match node_type(nodep) {
+                XML_ELEMENT_NODE => nodep,
+                XML_ATTRIBUTE_NODE => {
+                    let p = node_parent(nodep);
+                    if p.is_null() {
+                        let docp = doc_of(o);
+                        if docp.is_null() {
+                            std::ptr::null_mut()
+                        } else {
+                            unsafe { ffi::xmlDocGetRootElement(docp) }
+                        }
+                    } else {
+                        p
+                    }
+                }
+                _ => return,
+            };
+            let curns = unsafe { ffi::php_dom_shim_node_ns(nodep) };
+            if nsnode.is_null() || curns.is_null() {
                 return;
             }
-            let docp = doc_of(o);
-            if docp.is_null() {
+            // `*prefix == '\0'` in C: only the first byte decides; keep the
+            // C string alive for the duration of the arm
+            let pcstr = cstr(&bytes);
+            let prefix = if bytes.first().is_none_or(|b| *b == 0) {
+                std::ptr::null()
+            } else {
+                pcstr.as_ptr()
+            };
+            if unsafe { ffi::xmlStrEqual(ffi::php_dom_shim_ns_prefix(curns), prefix) } != 0 {
                 return;
             }
-            let p = cstr(&bytes);
-            let ns = unsafe { ffi::xmlSearchNs(docp, nodep, p.as_ptr()) };
-            if !ns.is_null() {
-                unsafe { ffi::php_dom_shim_node_set_ns(nodep, ns) };
+            let href = unsafe { ffi::php_dom_shim_ns_href(curns) };
+            let eq = |s: &[u8], p: *const u8| {
+                !p.is_null() && unsafe { ffi::xmlStrEqual(p, cstr(s).as_ptr()) } != 0
+            };
+            if href.is_null()
+                || (eq(b"xml", prefix) && !eq(b"http://www.w3.org/XML/1998/namespace", href))
+                || (is_attr && eq(b"xmlns", prefix) && !eq(b"http://www.w3.org/2000/xmlns/", href))
+                || (is_attr && eq(b"xmlns", unsafe { ffi::php_dom_shim_node_name(nodep) }))
+            {
+                node::throw_err(vm, o, node::DomErr::Namespace);
+                return;
             }
+            let mut ns = std::ptr::null_mut();
+            let mut c = unsafe { ffi::php_dom_shim_node_ns_def(nsnode) };
+            while !c.is_null() {
+                if unsafe { ffi::xmlStrEqual(prefix, ffi::php_dom_shim_ns_prefix(c)) } != 0
+                    && unsafe { ffi::xmlStrEqual(href, ffi::php_dom_shim_ns_href(c)) } != 0
+                {
+                    ns = c;
+                    break;
+                }
+                c = unsafe { ffi::php_dom_shim_ns_next(c) };
+            }
+            if ns.is_null() {
+                ns = unsafe { ffi::xmlNewNs(nsnode, href, prefix) };
+                if ns.is_null() {
+                    node::throw_dom_err(vm, node::DomErr::Namespace, true);
+                    return;
+                }
+            }
+            unsafe { ffi::xmlSetNs(nodep, ns) };
         }
         Encoding => {
-            let bytes = zstr_bytes(vm, v);
+            // `dom_document_encoding_write`: only a known libxml encoding can
+            // be assigned, and the property is nullable but null is rejected
+            if matches!(v.deref(), Zval::Null | Zval::Undef) {
+                vm.value_error("Invalid document encoding");
+                return;
+            }
+            let Some(bytes) = zstr_bytes_try(vm, v) else {
+                return;
+            };
+            // the modern classes use `dom_html_document_encoding_write`, which
+            // stores lexbor's canonical WHATWG name for the label
+            let canonical = if follows_spec(o) {
+                match encoding_rs::Encoding::for_label(&bytes) {
+                    Some(enc) => Some(enc.name().as_bytes().to_vec()),
+                    None => {
+                        vm.value_error("Invalid document encoding");
+                        return;
+                    }
+                }
+            } else {
+                let c = cstr(&bytes);
+                let handler = unsafe { ffi::xmlFindCharEncodingHandler(c.as_ptr().cast()) };
+                if handler.is_null() {
+                    vm.value_error("Invalid document encoding");
+                    return;
+                }
+                unsafe { ffi::xmlCharEncCloseFunc(handler) };
+                None
+            };
+            let bytes = canonical.as_deref().unwrap_or(&bytes);
+            let c = cstr(bytes);
             let docp = doc_of(o);
             if !docp.is_null() {
                 unsafe {
@@ -936,7 +1205,6 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
                     if !old.is_null() {
                         ffi::php_dom_shim_xml_free(old as *mut _);
                     }
-                    let c = cstr(&bytes);
                     ffi::php_dom_shim_doc_set_encoding(
                         docp,
                         ffi::php_dom_shim_xml_strdup(c.as_ptr() as *const _),
@@ -952,7 +1220,14 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
             }
         }
         Version => {
-            let bytes = zstr_bytes(vm, v);
+            let Some(bytes) = zstr_bytes_try(vm, v) else {
+                return;
+            };
+            // `dom_document_version_write`: the spec API only accepts 1.0/1.1
+            if follows_spec(o) && bytes != b"1.0" && bytes != b"1.1" {
+                vm.throw_error("ValueError", "Invalid XML version");
+                return;
+            }
             let docp = doc_of(o);
             if !docp.is_null() {
                 unsafe {
@@ -969,7 +1244,9 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
             }
         }
         DocumentUri => {
-            let bytes = zstr_bytes(vm, v);
+            let Some(bytes) = zstr_bytes_try(vm, v) else {
+                return;
+            };
             let docp = doc_of(o);
             if !docp.is_null() {
                 unsafe {
@@ -1012,27 +1289,8 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
             }
         }
         Title => {
-            // `Dom\HTMLDocument::$title` setter: replace the `<title>` text
-            let bytes = zstr_bytes(vm, v);
-            let docp = doc_of(o);
-            if !docp.is_null() {
-                let root = unsafe { ffi::xmlDocGetRootElement(docp) };
-                let head = nodelist::find_child_element(root, b"head");
-                if !head.is_null() {
-                    let title = nodelist::find_child_element(head, b"title");
-                    if !title.is_null() {
-                        let c = cstr(&bytes);
-                        unsafe { ffi::xmlNodeSetContent(title, c.as_ptr()) };
-                    }
-                }
-            }
-        }
-        Body => {
-            // `Dom\HTMLDocument::$body` setter: replace the `<body>` element
-            let Zval::Obj(newbody) = v.deref() else {
-                return;
-            };
-            let Some(nb) = node_of(&newbody) else {
+            // `Dom\Document::$title` setter (ext/dom/html_document.c)
+            let Some(bytes) = zstr_bytes_try(vm, v) else {
                 return;
             };
             let docp = doc_of(o);
@@ -1040,16 +1298,121 @@ pub fn write_dom_property(vm: &mut Vm, o: &ZObj, h: node::Handler, v: &Zval) {
                 return;
             }
             let root = unsafe { ffi::xmlDocGetRootElement(docp) };
-            let body = nodelist::find_child_element(root, b"body");
-            if body.is_null() {
-                unsafe { ffi::xmlAddChild(root, nb) };
-            } else {
-                unsafe { ffi::xmlReplaceNode(body, nb) };
+            if root.is_null() {
+                return;
             }
+            let element =
+                if node_name_bytes(root) == b"svg" && nodelist::in_ns(root, nodelist::SVG_NS) {
+                    let title = nodelist::svg_title_element(root);
+                    if title.is_null() {
+                        let ns = node_ns(root);
+                        let ns = if !ns.is_null() && ns_prefix(ns).is_some() {
+                            detached_ns(nodelist::SVG_NS)
+                        } else {
+                            ns
+                        };
+                        let name = cstr(b"title");
+                        let title = unsafe {
+                            ffi::xmlNewDocNode(docp, ns, name.as_ptr().cast(), std::ptr::null())
+                        };
+                        unsafe { ffi::php_dom_shim_insert_first_child(root, title) };
+                        title
+                    } else {
+                        title
+                    }
+                } else if nodelist::in_ns(root, nodelist::XHTML_NS) {
+                    let title = nodelist::first_title_element(docp);
+                    let head = nodelist::find_child_element(root, b"head");
+                    if title.is_null() && head.is_null() {
+                        return;
+                    }
+                    if !title.is_null() {
+                        title
+                    } else {
+                        let ns = document::get_ns(head, nodelist::XHTML_NS, None, false);
+                        let name = cstr(b"title");
+                        let title = unsafe {
+                            ffi::xmlNewDocNode(docp, ns, name.as_ptr().cast(), std::ptr::null())
+                        };
+                        unsafe { ffi::xmlAddChild(head, title) };
+                        title
+                    }
+                } else {
+                    return;
+                };
+            // `dom_string_replace_all`
+            clear_node_children(element);
+            let c = cstr(&bytes);
+            let text = unsafe { ffi::xmlNewDocText(docp, c.as_ptr().cast()) };
+            unsafe { ffi::xmlAddChild(element, text) };
+        }
+        Body => {
+            // `dom_html_document_body_write`
+            let docp = doc_of(o);
+            if docp.is_null() {
+                return;
+            }
+            let new_node = match v.deref() {
+                Zval::Obj(x) => node_of(&x).unwrap_or(std::ptr::null_mut()),
+                _ => std::ptr::null_mut(),
+            };
+            // the property type already guarantees the HTML namespace
+            let accepted = !new_node.is_null() && {
+                let name = node_name_bytes(new_node);
+                name == b"body" || name == b"frameset"
+            };
+            if !accepted {
+                node::throw_dom_err_msg(
+                    vm,
+                    node::DomErr::HierarchyRequest,
+                    "The new body must either be a body or a frameset tag",
+                    true,
+                );
+                return;
+            }
+            let root = unsafe { ffi::xmlDocGetRootElement(docp) };
+            let mut current = std::ptr::null_mut();
+            if !root.is_null()
+                && node_name_bytes(root) == b"html"
+                && unsafe { ffi::php_dom_shim_ns_is_html(root) } != 0
+            {
+                let mut c = node_children(root);
+                while !c.is_null() {
+                    if node_type(c) == XML_ELEMENT_NODE
+                        && unsafe { ffi::php_dom_shim_ns_is_html(c) } != 0
+                    {
+                        let name = node_name_bytes(c);
+                        if name == b"body" || name == b"frameset" {
+                            current = c;
+                            break;
+                        }
+                    }
+                    c = node_next(c);
+                }
+            }
+            if current == new_node {
+                return;
+            }
+            if !current.is_null() {
+                unsafe { ffi::xmlReplaceNode(current, new_node) };
+                return;
+            }
+            if root.is_null() {
+                node::throw_dom_err_msg(
+                    vm,
+                    node::DomErr::HierarchyRequest,
+                    "A body can only be set if there is a document element",
+                    true,
+                );
+                return;
+            }
+            unsafe { ffi::xmlAddChild(root, new_node) };
         }
         ClassName | Id => {
             // `className` / `id` write the class / id attribute
-            let bytes = zstr_bytes(vm, v);
+            let Some(bytes) = zstr_bytes_try(vm, v) else {
+                return;
+            };
             let attr = if matches!(h, ClassName) {
                 b"class".to_vec()
             } else {
@@ -1091,7 +1454,9 @@ fn replace_xml_fragment(
         node::throw_err(vm, owner, node::DomErr::InvalidModification);
         return;
     }
-    let bytes = zstr_bytes(vm, value);
+    let Some(bytes) = zstr_bytes_try(vm, value) else {
+        return;
+    };
     let Some(fragment) = parse_xml_fragment(doc, parent, &bytes) else {
         node::throw_err_msg(
             vm,
@@ -1208,10 +1573,24 @@ fn replace_html_fragment(
         node::throw_err(vm, owner, node::DomErr::InvalidModification);
         return;
     }
-    let bytes = zstr_bytes(vm, value);
+    let Some(bytes) = zstr_bytes_try(vm, value) else {
+        return;
+    };
     let Some(fragment) = html5::parse_fragment(doc, parent, &bytes) else {
         node::throw_err(vm, owner, node::DomErr::InvalidState);
         return;
+    };
+    // `dom_element_inner_html_write` step 4: a template's new children belong
+    // to its templated content, not the element.
+    let target = if !outer && is_html_template(node) {
+        let content = ensure_templated_content(node);
+        if content.is_null() {
+            unsafe { ffi::xmlFreeNode(fragment) };
+            return;
+        }
+        content
+    } else {
+        parent
     };
     let before = if outer {
         node_next(node)
@@ -1221,15 +1600,22 @@ fn replace_html_fragment(
     if outer {
         unsafe { ffi::xmlUnlinkNode(node) };
     } else {
-        clear_node_children(node);
+        clear_node_children(target);
     }
     unsafe {
-        ffi::php_dom_shim_pre_insert(parent, fragment, before, 1);
+        ffi::php_dom_shim_pre_insert(target, fragment, before, 1);
         ffi::xmlFreeNode(fragment);
     }
     if let Some(doc) = docref_of(owner) {
         doc.bump();
     }
+}
+
+/// A prefixless namespace for a created element, not declared in the tree.
+fn detached_ns(href: &[u8]) -> *mut ffi::xmlNs {
+    let h = cstr(href);
+    // shortcut: one small allocation per created node, not freed with the document
+    unsafe { ffi::xmlNewNs(std::ptr::null_mut(), h.as_ptr().cast(), std::ptr::null()) }
 }
 
 /// Detach wrapped descendants before libxml frees the remaining child list.
@@ -1435,6 +1821,9 @@ fn expose_namespace_attributes(doc: ffi::xmlDocPtr) {
 impl crate::object::NativeData for NodeData {
     fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
         if let Some(list) = &self.class_list {
+            visit(list);
+        }
+        if let Some(list) = &self.children_list {
             visit(list);
         }
         if let Some(owner) = &self.namespace_owner {

@@ -166,6 +166,61 @@ fn build_lexbor() {
     ] {
         sources.push(f.to_string());
     }
+    // The CSS parser is only used by Dom\'s querySelector() engine.
+    for f in [
+        "at_rule.c",
+        "at_rule/state.c",
+        "blank.c",
+        "css.c",
+        "declaration.c",
+        "log.c",
+        "parser.c",
+        "property.c",
+        "property/state.c",
+        "rule.c",
+        "selectors/pseudo_state.c",
+        "selectors/pseudo.c",
+        "selectors/selector.c",
+        "selectors/selectors.c",
+        "selectors/state.c",
+        "state.c",
+        "stylesheet.c",
+        "syntax/anb.c",
+        "syntax/parser.c",
+        "syntax/state.c",
+        "syntax/syntax.c",
+        "syntax/token.c",
+        "syntax/tokenizer.c",
+        "syntax/tokenizer/error.c",
+        "unit.c",
+        "value.c",
+    ] {
+        sources.push(format!("css/{f}"));
+    }
+    // The HTML parser and its DOM interfaces: every `.c` in these subtrees is
+    // on ext/lexbor's config.m4 list, so compile the whole directories.
+    let mut walk_dirs = vec![
+        dir.join("dom"),
+        dir.join("html"),
+        dir.join("ns"),
+        dir.join("tag"),
+    ];
+    while let Some(walk_dir) = walk_dirs.pop() {
+        for entry in std::fs::read_dir(&walk_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk_dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "c") {
+                sources.push(
+                    path.strip_prefix(dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    sources.sort();
     let mut b = cc::Build::new();
     // headers are included as `lexbor/core/base.h`, as in php-src's ext/lexbor
     b.include(dir.parent().unwrap())
@@ -209,13 +264,19 @@ fn build_dom() {
     let inc = xml_include_dir();
     let mut b = cc::Build::new();
     b.include(dir);
+    // `lexbor/...` headers (the CSS selector parser) live beside dom/.
+    b.include("third_party");
     b.include(&inc);
     b.flag_if_supported("-Wno-deprecated-declarations");
-    b.file(dir.join("dom_compat.c"));
-    println!(
-        "cargo:rerun-if-changed={}",
-        dir.join("dom_compat.c").display()
-    );
+    for f in [
+        "dom_compat.c",
+        "css_compat.c",
+        "css_selectors.c",
+        "html_diagnostics.c",
+    ] {
+        b.file(dir.join(f));
+        println!("cargo:rerun-if-changed={}", dir.join(f).display());
+    }
     b.warnings(false).opt_level(2).compile("php_dom");
 }
 

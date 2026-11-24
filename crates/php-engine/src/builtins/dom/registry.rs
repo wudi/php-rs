@@ -57,27 +57,6 @@ pub fn node_kind_for_class(lc: &[u8]) -> Option<NodeKind> {
     })
 }
 
-/// `is a base class registerNodeClass accepts`: one of the node classes.
-pub fn is_node_base_class(lc: &[u8]) -> bool {
-    matches!(
-        lc,
-        b"domnode"
-            | b"domdocument"
-            | b"domelement"
-            | b"domattr"
-            | b"domtext"
-            | b"domcdatasection"
-            | b"domcomment"
-            | b"domcharacterdata"
-            | b"domdocumentfragment"
-            | b"domdocumenttype"
-            | b"domentity"
-            | b"domentityreference"
-            | b"domnotation"
-            | b"domprocessinginstruction"
-    )
-}
-
 fn is_list_class(lc: &[u8]) -> bool {
     matches!(
         lc,
@@ -110,6 +89,7 @@ fn create(_vm: &mut Vm, ce: &Rc<ClassEntry>) -> Extra {
             doc: DocRef::new(std::ptr::null_mut(), kind.is_modern()),
             kind,
             class_list: None,
+            children_list: None,
             namespace_owner: None,
         }));
     }
@@ -150,7 +130,7 @@ pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<Op
                 vm.value_error("Value must not contain any null bytes");
                 return None;
             }
-            let elem = super::nodelist::list_data(o, |d| d.base.get())?;
+            let elem = super::nodelist::list_data(o, |d| d.live().0)?;
             if !elem.is_null() {
                 super::nodelist::set_token_value(o, elem, value.as_bytes());
             }
@@ -185,7 +165,12 @@ pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<Op
         ),
         _ => false,
     };
-    if !node::prop_writable(h) || readonly_content {
+    // `DOMEntity` registers only readers for these two, and the modern classes
+    // register no `prefix` writer
+    let entity_readonly = (matches!(kind, NodeKind::Legacy(LegacyKind::Entity))
+        && matches!(h, Encoding | Version))
+        || (kind.is_modern() && h == Prefix);
+    if !node::prop_writable(h) || entity_readonly || readonly_content {
         vm.plain_error(format!(
             "Cannot modify readonly property {}::${}",
             o.class_name().to_string_lossy(),
@@ -193,10 +178,9 @@ pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<Op
         ));
         return Some(None);
     }
-    if matches!(
-        h,
-        ClassName | Id | NodeValue | TextContent | Data | Value | Version
-    ) && let Some(info) = o.ce().props.get(name)
+    // `dom_write_property` verifies the declared type of every property
+    // handler before calling it (`zend_verify_property_type`)
+    if let Some(info) = o.ce().props.get(name)
         && let Some(ty) = &info.ty
     {
         return Some(vm.coerce_prop_value(info, ty, v.clone()).map(|value| {
@@ -266,6 +250,12 @@ pub fn prop_ptr_has_no_slot(o: &ZObj, name: &ZStr) -> bool {
     is_dom_node(o) && node::prop_handler(kind_of(o), name.as_bytes()).is_some()
 }
 
+/// Does `debug_props` answer for this object? Checked before snapshotting the
+/// std properties, because the handler reads may cache new ones.
+pub fn is_debug_target(o: &ZObj) -> bool {
+    super::xpath::is_xpath(o) || is_dom_node(o) || super::nodelist::is_list(o)
+}
+
 /// `dom_get_debug_info`.
 pub fn debug_props(
     vm: &mut Vm,
@@ -297,13 +287,18 @@ pub fn debug_props(
         if kind.is_unset() {
             return Some(Vec::new());
         }
+        // every node handler fails on an object without a node: the dump ends
+        // up empty and the pending Invalid State Error surfaces from var_dump
+        if node_of(o).is_none() {
+            node::throw_err(vm, o, node::DomErr::InvalidState);
+            return Some(Vec::new());
+        }
         let names = node::handler_names(kind);
         let mut out = Vec::new();
         for n in names {
-            // The legacy ownerDocument reader fails for document-less nodes,
-            // so dom_get_debug_info omits that virtual property.
-            if !kind.is_modern()
-                && n == b"ownerDocument"
+            // The ownerDocument reader fails for document-less nodes, so
+            // dom_get_debug_info omits that virtual property.
+            if n == b"ownerDocument"
                 && node_of(o).is_some_and(|node| {
                     !matches!(node_type(node), XML_DOCUMENT_NODE | XML_HTML_DOCUMENT_NODE)
                         && unsafe { ffi::php_dom_shim_node_doc(node) }.is_null()
@@ -311,7 +306,7 @@ pub fn debug_props(
             {
                 continue;
             }
-            let v = node::read_property(vm, o, n).unwrap_or(Zval::Null);
+            let v = node::read_property_quiet(vm, o, n).unwrap_or(Zval::Null);
             if vm.exception.is_some() {
                 vm.exception = None;
             }
@@ -364,6 +359,13 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         unsafe { ffi::php_dom_shim_fake_ns_decl(node_ns(nodep), doc.ptr()) }
     } else if is_doc {
         super::copy_document(nodep.cast(), doc.modern.get()).cast()
+    } else if t == XML_DTD_NODE {
+        // `dom_clone_node`: `xmlDocCopyNode` has no DTD case
+        let dtd = unsafe { ffi::xmlCopyDtd(nodep.cast()) };
+        if !dtd.is_null() {
+            unsafe { ffi::xmlSetTreeDoc(dtd.cast(), doc.ptr()) };
+        }
+        dtd.cast()
     } else if doc.modern.get() && !doc.ptr().is_null() {
         super::copy_modern_node(nodep, doc.ptr(), true)
     } else {
@@ -373,7 +375,12 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         return None;
     }
     let newdoc = if is_doc {
-        DocRef::new(cloned as *mut ffi::xmlDoc, doc.modern.get())
+        // `dom_copy_document_ref`: the clone keeps the document switches
+        let nd = DocRef::new(cloned as *mut ffi::xmlDoc, doc.modern.get());
+        *nd.props.borrow_mut() = doc.props.borrow().clone();
+        nd.classmap.borrow_mut().clone_from(&doc.classmap.borrow());
+        nd.class_type.set(doc.class_type.get());
+        nd
     } else {
         doc.clone()
     };
@@ -382,6 +389,7 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         doc: newdoc,
         kind,
         class_list: None,
+        children_list: None,
         namespace_owner,
     })))
 }
@@ -516,6 +524,10 @@ pub const ELEMENT_METHODS: &[(&str, BuiltinFn)] = &[
         "getelementsbytagnamens",
         methods::element_get_elements_by_tag_name_ns,
     ),
+    ("queryselector", methods::parent_node_query_selector),
+    ("queryselectorall", methods::parent_node_query_selector_all),
+    ("matches", methods::element_matches),
+    ("closest", methods::element_closest),
     ("toggleattribute", methods::element_toggle_attribute),
     ("setidattribute", methods::element_set_id_attribute),
     ("setidattributens", methods::element_set_id_attribute_ns),
@@ -614,6 +626,15 @@ pub static DOM_ELEMENT_MODERN: BuiltinClass = BuiltinClass {
         ),
         ("insertadjacenttext", methods::element_insert_adjacent_text),
         ("insertadjacenthtml", methods::element_insert_adjacent_html),
+        ("rename", methods::node_rename),
+        (
+            "getinscopenamespaces",
+            methods::element_get_in_scope_namespaces,
+        ),
+        (
+            "getdescendantnamespaces",
+            methods::element_get_descendant_namespaces,
+        ),
     ],
     create: Some(create),
     no_new: false,
@@ -656,7 +677,7 @@ pub static DOM_COMMENT: BuiltinClass =
 
 pub static DOM_CDATA: BuiltinClass = node_class!(
     "domcdatasection",
-    &[("__construct", methods::comment_construct)]
+    &[("__construct", methods::cdata_construct)]
 );
 
 pub static DOM_CHARACTERDATA: BuiltinClass = node_class!("domcharacterdata", CD_METHODS);
@@ -706,7 +727,10 @@ pub static DOM_NAMESPACE_NODE: BuiltinClass = node_class!(
 // The modern `Dom\` node classes share the legacy method tables and node
 // state; without their own registration a wrapper has no native node at all
 // and every property read reports an uninitialised typed property.
-pub static DOM_NODE_MODERN: BuiltinClass = node_class!("dom\\node", NODE_METHODS);
+pub static DOM_NODE_MODERN: BuiltinClass = node_class!(
+    "dom\\node",
+    &[("__construct", methods::modern_node_construct)]
+);
 
 pub static DOM_DOCUMENT_MODERN: BuiltinClass = node_class!(
     "dom\\document",
@@ -732,8 +756,13 @@ pub static DOM_COMMENT_MODERN: BuiltinClass = node_class!("dom\\comment", &[]);
 
 pub static DOM_PI_MODERN: BuiltinClass = node_class!("dom\\processinginstruction", &[]);
 
-pub static DOM_ATTR_MODERN: BuiltinClass =
-    node_class!("dom\\attr", &[("isid", methods::attr_is_id)]);
+pub static DOM_ATTR_MODERN: BuiltinClass = node_class!(
+    "dom\\attr",
+    &[
+        ("isid", methods::attr_is_id),
+        ("rename", methods::node_rename)
+    ]
+);
 
 pub static DOM_DOCUMENT_TYPE_MODERN: BuiltinClass = node_class!("dom\\documenttype", &[]);
 
@@ -756,7 +785,7 @@ pub static DOM_NODELIST: BuiltinClass = BuiltinClass {
     ],
     create: Some(list_create_hook),
     no_new: false,
-    no_clone: false,
+    no_clone: true,
     inherit_to_implementors: false,
     on_inherit: None,
     ctor_error: None,
@@ -787,7 +816,8 @@ pub static DOM_NODELIST_MODERN: BuiltinClass = list_class!(
         ("item", methods::list_item),
         ("count", methods::list_count),
         ("getiterator", methods::list_get_iterator),
-    ]
+    ],
+    true
 );
 
 pub static DOM_NAMEDNODEMAP_MODERN: BuiltinClass = list_class!(
@@ -798,7 +828,8 @@ pub static DOM_NAMEDNODEMAP_MODERN: BuiltinClass = list_class!(
         ("getiterator", methods::list_get_iterator),
         ("getnameditem", methods::map_get_named_item),
         ("getnameditemns", methods::map_get_named_item_ns),
-    ]
+    ],
+    true
 );
 
 pub static DOM_DTD_NAMEDNODEMAP: BuiltinClass = list_class!(
@@ -809,7 +840,8 @@ pub static DOM_DTD_NAMEDNODEMAP: BuiltinClass = list_class!(
         ("getiterator", methods::list_get_iterator),
         ("getnameditem", methods::map_get_named_item),
         ("getnameditemns", methods::map_get_named_item_ns),
-    ]
+    ],
+    true
 );
 
 pub static DOM_HTML_COLLECTION: BuiltinClass = list_class!(
@@ -819,7 +851,8 @@ pub static DOM_HTML_COLLECTION: BuiltinClass = list_class!(
         ("nameditem", methods::collection_named_item),
         ("count", methods::list_count),
         ("getiterator", methods::list_get_iterator),
-    ]
+    ],
+    true
 );
 
 pub static DOM_TOKEN_LIST: BuiltinClass = list_class!(
@@ -858,7 +891,7 @@ pub static DOM_IMPLEMENTATION_MODERN: BuiltinClass = BuiltinClass {
     ],
     create: None,
     no_new: false,
-    no_clone: false,
+    no_clone: true,
     inherit_to_implementors: false,
     on_inherit: None,
     ctor_error: None,
@@ -886,7 +919,7 @@ pub static DOM_NAMEDNODEMAP: BuiltinClass = BuiltinClass {
     ],
     create: Some(list_create_hook),
     no_new: false,
-    no_clone: false,
+    no_clone: true,
     inherit_to_implementors: false,
     on_inherit: None,
     ctor_error: None,
@@ -906,7 +939,7 @@ pub static DOM_LIST_ITERATOR: BuiltinClass = BuiltinClass {
     ],
     create: Some(list_create_hook),
     no_new: false,
-    no_clone: false,
+    no_clone: true,
     inherit_to_implementors: false,
     on_inherit: None,
     ctor_error: None,

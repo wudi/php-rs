@@ -75,6 +75,12 @@ pub fn dump_node(
     take_buf(p, len)
 }
 
+/// `php_new_dom_dump_node_to_str_ex`: the modern document handlers' serializer,
+/// which has no XML stack walk of its own.
+pub fn dump_modern(doc: *mut ffi::xmlDoc, node: Option<*mut ffi::xmlNode>) -> Option<Vec<u8>> {
+    html5::xml::save(doc, node, 0, false)
+}
+
 /// `php_libxml_default_dump_doc_to_str`.
 pub fn dump_doc(
     doc: *mut ffi::xmlDoc,

@@ -3883,8 +3883,19 @@ fn internal_iter_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         crate::builtins::classobj::weakmap_iter_rewind(&o);
         return Zval::Null;
     }
-    if crate::builtins::dom::nodelist::is_list_iter(&o) {
+    if crate::builtins::dom::nodelist::is_token_list_iter(&o) {
         crate::builtins::dom::nodelist::iter_rewind(vm, &o);
+        return Zval::Null;
+    }
+    if crate::builtins::dom::nodelist::is_list_iter(&o) {
+        // the DOM iterator has no rewind func: `InternalIterator::rewind` only
+        // allows it while no iteration has happened yet
+        let started = o
+            .native(|d: &mut crate::builtins::dom::nodelist::ListIterData| d.index != 0)
+            .unwrap_or(false);
+        if started {
+            vm.throw_error("Error", "Iterator does not support rewinding");
+        }
         return Zval::Null;
     }
     period_iter_rewind(vm, &o);

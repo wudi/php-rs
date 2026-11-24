@@ -175,9 +175,9 @@ fn as_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if node.is_null() {
         return Zval::Bool(false);
     }
-    let doc = docref_of(&o)
-        .map(|d| d.ptr())
-        .unwrap_or(std::ptr::null_mut());
+    let docref = docref_of(&o);
+    let modern = docref.as_ref().is_some_and(|d| d.modern.get());
+    let doc = docref.map(|d| d.ptr()).unwrap_or(std::ptr::null_mut());
     let is_root = {
         let parent = dom::node_parent(node);
         !parent.is_null() && dom::node_type(parent) == dom::XML_DOCUMENT_NODE
@@ -192,6 +192,20 @@ fn as_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             let who = crate::builtins::serialize::active_function_name(vm);
             vm.docref_warning(&who, b"URI must not contain percent-encoded NUL bytes");
             return Zval::Bool(false);
+        }
+        if modern {
+            // `php_new_dom_dump_node_to_file`: the modern serializer, not
+            // libxml's filename dump, so no trailing newline.
+            // shortcut: plain file write, no libxml compression by extension;
+            // upgrade if asXML() to a compressed filename is required.
+            use std::os::unix::ffi::OsStrExt;
+            let selected = (!is_root).then_some(node);
+            let path = std::ffi::OsStr::from_bytes(&name);
+            return match dom::serialize::dump_modern(doc, selected).map(|b| std::fs::write(path, b))
+            {
+                Some(Ok(())) => Zval::Bool(true),
+                _ => Zval::Bool(false),
+            };
         }
         let cname = cstr(&name);
         let cenc = encoding.as_deref().map(cstr);
@@ -223,7 +237,9 @@ fn as_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             Zval::Bool(true)
         };
     }
-    let out = if is_root {
+    let out = if modern {
+        dom::serialize::dump_modern(doc, (!is_root).then_some(node))
+    } else if is_root {
         dom::serialize::dump_doc(doc, 0, false, encoding.as_deref())
     } else {
         dom::serialize::dump_node(doc, node, false, encoding.as_deref())

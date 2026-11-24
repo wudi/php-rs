@@ -24,6 +24,7 @@
 
 #include <libxml/c14n.h>
 #include <libxml/dict.h>
+#include <libxml/entities.h>
 #include <libxml/parser.h>
 #include <libxml/parserInternals.h>
 #include <libxml/tree.h>
@@ -31,6 +32,7 @@
 #include <libxml/xmlsave.h>
 #include <libxml/globals.h>
 #include <libxml/hash.h>
+#include <libxml/HTMLtree.h>
 #include <libxml/uri.h>
 #include <libxml/HTMLparser.h>
 #include <libxml/HTMLtree.h>
@@ -125,8 +127,22 @@ void php_dom_shim_fix_adopted_node(xmlDocPtr source, xmlDocPtr target, xmlNodePt
 }
 xmlNodePtr php_dom_shim_node_last(const xmlNode *n) { return n ? n->last : NULL; }
 xmlNodePtr php_dom_shim_node_parent(const xmlNode *n) { return n ? n->parent : NULL; }
+void php_dom_shim_node_set_parent(xmlNodePtr n, xmlNodePtr parent) { if (n) n->parent = parent; }
 xmlNodePtr php_dom_shim_node_next(const xmlNode *n) { return n ? n->next : NULL; }
 xmlNodePtr php_dom_shim_node_prev(const xmlNode *n) { return n ? n->prev : NULL; }
+/* `dom_html_document_title_write`: insert a created node as the first child. */
+void php_dom_shim_insert_first_child(xmlNodePtr parent, xmlNodePtr child)
+{
+	if (parent == NULL || child == NULL) return;
+	child->parent = parent;
+	if (parent->children == NULL) {
+		parent->last = child;
+	} else {
+		child->next = parent->children;
+		parent->children->prev = child;
+	}
+	parent->children = child;
+}
 xmlDocPtr php_dom_shim_node_doc(const xmlNode *n) { return n ? n->doc : NULL; }
 /* Only the common prefix through `doc` is shared by all node structures.
  * In particular, a DTD's hash tables overlap these xmlNode-only fields. */
@@ -1297,6 +1313,21 @@ xmlNsPtr php_dom_shim_new_ns(xmlNodePtr node, const xmlChar *href, const xmlChar
 	return xmlNewNs(node, href, prefix);
 }
 
+/* A declaration not attached to a tree, like the namespace mapper's entries.
+ * `xmlNewNs` refuses the reserved `xml` prefix, which the modern API allows. */
+xmlNsPtr php_dom_shim_new_detached_ns(const xmlChar *href, const xmlChar *prefix)
+{
+	xmlNsPtr ns = xmlMalloc(sizeof(xmlNs));
+	if (ns == NULL) {
+		return NULL;
+	}
+	memset(ns, 0, sizeof(xmlNs));
+	ns->type = XML_LOCAL_NAMESPACE;
+	ns->prefix = prefix == NULL ? NULL : xmlStrdup(prefix);
+	ns->href = xmlStrdup(href);
+	return ns;
+}
+
 /* Remove the first namespace with this href+prefix from an element's nsDef
  * (used when an `xmlns:*` attribute is removed again). */
 void php_dom_shim_remove_ns_decl(xmlNodePtr node, const xmlChar *href, const xmlChar *prefix)
@@ -1320,6 +1351,213 @@ void php_dom_shim_remove_ns_decl(xmlNodePtr node, const xmlChar *href, const xml
 	}
 }
 
+/* `php_libxml_set_old_ns`: hand a detached declaration to the document so the
+ * memory survives and is released with the document. */
+static void php_dom_shim_set_old_ns(xmlDocPtr doc, xmlNsPtr ns)
+{
+	if (doc == NULL) {
+		return;
+	}
+	if (doc->oldNs == NULL) {
+		doc->oldNs = xmlMalloc(sizeof(xmlNs));
+		if (doc->oldNs == NULL) {
+			return;
+		}
+		memset(doc->oldNs, 0, sizeof(xmlNs));
+		doc->oldNs->type = XML_LOCAL_NAMESPACE;
+		doc->oldNs->href = xmlStrdup(BAD_CAST "http://www.w3.org/XML/1998/namespace");
+		doc->oldNs->prefix = xmlStrdup(BAD_CAST "xml");
+	}
+	ns->next = doc->oldNs->next;
+	doc->oldNs->next = ns;
+}
+
+/* `dom_deep_ns_redef`: a removed declaration used by this subtree has to be
+ * declared again on the highest element that still refers to it. */
+static void php_dom_shim_deep_ns_redef(xmlNodePtr node, xmlNsPtr ns_to_redefine)
+{
+	typedef struct {
+		xmlNodePtr node;
+		xmlNsPtr defined;
+	} item;
+	size_t cap = 128, size = 1;
+	item *work = malloc(sizeof(item) * cap);
+	if (work == NULL) {
+		return;
+	}
+	work[0].node = node;
+	work[0].defined = NULL;
+	while (size > 0) {
+		item *it = &work[--size];
+		xmlNsPtr defined = it->defined;
+		if (it->node->ns == ns_to_redefine) {
+			if (defined == NULL) {
+				defined = xmlNewNs(it->node, ns_to_redefine->href, ns_to_redefine->prefix);
+			}
+			it->node->ns = defined;
+		}
+		for (xmlAttrPtr attr = it->node->properties; attr != NULL; attr = attr->next) {
+			if (attr->ns == ns_to_redefine) {
+				if (defined == NULL) {
+					defined = xmlNewNs(it->node, ns_to_redefine->href, ns_to_redefine->prefix);
+				}
+				attr->ns = defined;
+			}
+		}
+		for (xmlNodePtr child = it->node->children; child != NULL; child = child->next) {
+			if (child->type != XML_ELEMENT_NODE) {
+				continue;
+			}
+			if (size == cap) {
+				item *grown = realloc(work, sizeof(item) * (cap * 3 / 2));
+				if (grown == NULL) {
+					free(work);
+					return;
+				}
+				work = grown;
+				cap = cap * 3 / 2;
+			}
+			work[size].node = child;
+			work[size].defined = defined;
+			size++;
+		}
+	}
+	free(work);
+}
+
+/* `dom_remove_attribute` for an XML_NAMESPACE_DECL: unlink it, then re-declare
+ * it deep enough that nodes still referring to it keep working. */
+void php_dom_shim_remove_ns_decl_node(xmlNodePtr thisp, xmlNsPtr ns)
+{
+	bool found = false;
+	if (thisp->nsDef == ns) {
+		thisp->nsDef = ns->next;
+		found = true;
+	} else {
+		xmlNsPtr prev = thisp->nsDef;
+		while (prev != NULL && prev->next != ns) {
+			prev = prev->next;
+		}
+		if (prev != NULL) {
+			prev->next = ns->next;
+			found = true;
+		}
+	}
+	if (!found) {
+		return;
+	}
+	ns->next = NULL;
+	php_dom_shim_set_old_ns(thisp->doc, ns);
+	php_dom_shim_deep_ns_redef(thisp, ns);
+}
+
+static void php_dom_shim_strip_eliminated_ns(xmlNodePtr node, xmlNsPtr eliminated)
+{
+	for (xmlAttrPtr attr = node->properties; attr != NULL; attr = attr->next) {
+		if (attr->ns == eliminated) {
+			attr->ns = NULL;
+		}
+	}
+	if (node->ns == eliminated) {
+		node->ns = NULL;
+	}
+}
+
+static void php_dom_shim_strip_eliminated_ns_subtree(xmlNodePtr node, xmlNsPtr eliminated)
+{
+	for (xmlNodePtr cur = node; cur != NULL; cur = cur->next) {
+		if (cur->type == XML_ELEMENT_NODE) {
+			php_dom_shim_strip_eliminated_ns(cur, eliminated);
+			php_dom_shim_strip_eliminated_ns_subtree(cur->children, eliminated);
+		}
+	}
+}
+
+/* `Dom\Element::rename` / `Dom\Attr::rename`: replace the local name with a
+ * dict-owned copy (libxml2 frees a non-dict name with xmlFree). */
+void php_dom_shim_rename_local(xmlNodePtr node, const xmlChar *local)
+{
+	if (node == NULL || local == NULL) {
+		return;
+	}
+	xmlDictPtr dict = node->doc != NULL ? node->doc->dict : NULL;
+	const xmlChar *copy = dict != NULL ? xmlDictLookup(dict, local, -1) : NULL;
+	if (copy == NULL) {
+		copy = xmlStrdup(local);
+		if (copy == NULL) {
+			return;
+		}
+	}
+	if (node->name != NULL && (dict == NULL || xmlDictOwns(dict, node->name) != 1)) {
+		xmlFree((xmlChar *) node->name);
+	}
+	node->name = copy;
+}
+
+/* `dom_eliminate_ns`: forget a declaration entirely and clear every reference
+ * to it, so the serialized tree no longer carries the namespace. */
+void php_dom_shim_eliminate_ns(xmlNodePtr nodep, xmlNsPtr nsptr)
+{
+	if (nsptr->href != NULL) {
+		xmlFree((char *) nsptr->href);
+		nsptr->href = NULL;
+	}
+	if (nsptr->prefix != NULL) {
+		xmlFree((char *) nsptr->prefix);
+		nsptr->prefix = NULL;
+	}
+
+	xmlNsPtr current_ns = nodep->nsDef;
+	if (current_ns == nsptr) {
+		nodep->nsDef = nsptr->next;
+	} else {
+		do {
+			if (current_ns->next == nsptr) {
+				current_ns->next = nsptr->next;
+				break;
+			}
+			current_ns = current_ns->next;
+		} while (current_ns != NULL);
+	}
+	nsptr->next = NULL;
+	php_dom_shim_set_old_ns(nodep->doc, nsptr);
+
+	php_dom_shim_strip_eliminated_ns(nodep, nsptr);
+	php_dom_shim_strip_eliminated_ns_subtree(nodep->children, nsptr);
+}
+
+/* `dom_get_attribute_or_nsdecl` for the legacy API: the name may address
+ * either an attribute or an `xmlns`/`xmlns:*` namespace declaration. */
+xmlNodePtr php_dom_shim_get_attribute_or_nsdecl(xmlNodePtr elem, const xmlChar *name)
+{
+	int len;
+	const xmlChar *local = xmlSplitQName3(name, &len);
+	if (local != NULL) {
+		if (strncmp((const char *) name, "xmlns:", (size_t) len + 1) == 0) {
+			for (xmlNsPtr ns = elem->nsDef; ns != NULL; ns = ns->next) {
+				if (xmlStrEqual(ns->prefix, local)) {
+					return (xmlNodePtr) ns;
+				}
+			}
+			return NULL;
+		}
+		xmlChar *prefix = xmlStrndup(name, len);
+		xmlNsPtr ns = xmlSearchNs(elem->doc, elem, prefix);
+		xmlFree(prefix);
+		if (ns != NULL) {
+			return (xmlNodePtr) xmlHasNsProp(elem, local, ns->href);
+		}
+	} else if (xmlStrEqual(name, BAD_CAST "xmlns")) {
+		for (xmlNsPtr ns = elem->nsDef; ns != NULL; ns = ns->next) {
+			if (ns->prefix == NULL) {
+				return (xmlNodePtr) ns;
+			}
+		}
+		return NULL;
+	}
+	return (xmlNodePtr) xmlHasNsProp(elem, name, NULL);
+}
+
 /* `DOMDocument::saveHTML()`: libxml2's HTML dumper into a PHP buffer.
  * `node` NULL dumps the whole document (`htmlDocDumpMemoryFormat`). */
 char *php_dom_shim_save_html(xmlDocPtr doc, xmlNodePtr node, int format, size_t *out_len)
@@ -1341,16 +1579,14 @@ char *php_dom_shim_save_html(xmlDocPtr doc, xmlNodePtr node, int format, size_t 
 		return (char *) mem;
 	}
 
-	{
-		xmlBufferPtr buf = xmlBufferCreate();
-		if (buf == NULL) {
-			return NULL;
-		}
-		out = xmlOutputBufferCreateBuffer(buf, NULL);
-		if (out == NULL) {
-			xmlBufferFree(buf);
-			return NULL;
-		}
+	xmlBufferPtr buf = xmlBufferCreate();
+	if (buf == NULL) {
+		return NULL;
+	}
+	out = xmlOutputBufferCreateBuffer(buf, NULL);
+	if (out == NULL) {
+		xmlBufferFree(buf);
+		return NULL;
 	}
 	if (node->type == XML_DOCUMENT_FRAG_NODE) {
 		xmlNodePtr cur;
@@ -1360,23 +1596,43 @@ char *php_dom_shim_save_html(xmlDocPtr doc, xmlNodePtr node, int format, size_t 
 	} else {
 		htmlNodeDumpFormatOutput(out, doc, node, NULL, format);
 	}
+	xmlOutputBufferFlush(out);
 	{
-		const xmlChar *mem = xmlOutputBufferGetContent(out);
-		size_t size = xmlOutputBufferGetSize(out);
-		if (mem == NULL || size == 0) {
-			xmlOutputBufferClose(out);
-			return NULL;
-		}
-		b.data = malloc(size + 1);
-		if (b.data != NULL) {
-			memcpy(b.data, mem, size);
-			b.data[size] = '\0';
-			b.len = size;
+		/* an empty fragment still yields "" (the buffer is allocated) */
+		const xmlChar *mem = xmlBufferContent(buf);
+		size_t size = (size_t) xmlBufferLength(buf);
+		if (mem != NULL) {
+			b.data = malloc(size + 1);
+			if (b.data != NULL) {
+				memcpy(b.data, mem, size);
+				b.data[size] = '\0';
+				b.len = size;
+			}
 		}
 	}
 	xmlOutputBufferClose(out);
+	xmlBufferFree(buf);
 	*out_len = b.len;
 	return b.data;
+}
+
+/* `DOMImplementation::createDocument`: the doctype must precede the root. */
+void php_dom_shim_doc_attach_dtd(xmlDocPtr d, xmlDtdPtr dtd)
+{
+	if (d == NULL || dtd == NULL) {
+		return;
+	}
+	d->intSubset = dtd;
+	dtd->parent = (xmlNodePtr) d;
+	dtd->doc = d;
+	d->children = (xmlNodePtr) dtd;
+	d->last = (xmlNodePtr) dtd;
+}
+
+int php_dom_shim_html_save_file(const char *filename, xmlDocPtr doc, int format)
+{
+	const char *encoding = (const char *) htmlGetMetaEncoding(doc);
+	return htmlSaveFileFormat(filename, doc, encoding, format);
 }
 
 xmlNodePtr php_dom_shim_text_entity(xmlDocPtr doc, const xmlChar *name)
@@ -1754,6 +2010,87 @@ void php_dom_shim_free_notation(xmlNodePtr node)
 	xmlFree(node);
 }
 
+/* `php_libxml_unlink_entity_decl`: libxml2 only unlinks an entity from its DTD
+ * when the DTD is attached to a document, so the removal is done here. */
+void php_dom_shim_unlink_entity_decl(xmlEntityPtr entity)
+{
+	xmlDtdPtr dtd = (xmlDtdPtr) entity->parent;
+	if (dtd == NULL) {
+		return;
+	}
+	if (xmlHashLookup(dtd->entities, entity->name) == entity) {
+		xmlHashRemoveEntry(dtd->entities, entity->name, NULL);
+	}
+	if (xmlHashLookup(dtd->pentities, entity->name) == entity) {
+		xmlHashRemoveEntry(dtd->pentities, entity->name, NULL);
+	}
+}
+
+/* `php_libxml_node_free`'s ENTITY_DECL arm. */
+void php_dom_shim_free_entity(xmlNodePtr node)
+{
+	xmlEntityPtr entity = (xmlEntityPtr) node;
+	php_dom_shim_unlink_entity_decl(entity);
+#if LIBXML_VERSION >= 21200
+	xmlFreeEntity(entity);
+#else
+	if (entity->children != NULL && entity->owner && entity == (xmlEntityPtr) entity->children->parent) {
+		xmlFreeNodeList(entity->children);
+	}
+	xmlDictPtr dict = entity->doc != NULL ? entity->doc->dict : NULL;
+	if (dict == NULL || !xmlDictOwns(dict, entity->name)) {
+		xmlFree((xmlChar *) entity->name);
+	}
+	if (dict == NULL || !xmlDictOwns(dict, entity->ExternalID)) {
+		xmlFree((xmlChar *) entity->ExternalID);
+	}
+	if (dict == NULL || !xmlDictOwns(dict, entity->SystemID)) {
+		xmlFree((xmlChar *) entity->SystemID);
+	}
+	if (dict == NULL || !xmlDictOwns(dict, entity->URI)) {
+		xmlFree((xmlChar *) entity->URI);
+	}
+	if (dict == NULL || !xmlDictOwns(dict, entity->content)) {
+		xmlFree((xmlChar *) entity->content);
+	}
+	if (dict == NULL || !xmlDictOwns(dict, entity->orig)) {
+		xmlFree((xmlChar *) entity->orig);
+	}
+	xmlFree(entity);
+#endif
+}
+
+/* `php_libxml_node_free`'s DTD arm: declarations a userland wrapper still
+ * points at are detached from the hash so `xmlFreeDtd` leaves them alive. */
+static void php_dom_shim_unlink_wrapped_entity(void *payload, void *table, const xmlChar *name)
+{
+	xmlEntityPtr entity = payload;
+	if (entity->_private != NULL) {
+		xmlHashRemoveEntry((xmlHashTablePtr) table, name, NULL);
+	}
+}
+
+void php_dom_shim_dtd_unlink_entities(xmlDtdPtr dtd)
+{
+	if (dtd->entities != NULL) {
+		xmlHashScan(dtd->entities, php_dom_shim_unlink_wrapped_entity, dtd->entities);
+	}
+	if (dtd->pentities != NULL) {
+		xmlHashScan(dtd->pentities, php_dom_shim_unlink_wrapped_entity, dtd->pentities);
+	}
+}
+
+/* `dom_entity_reference_fetch_and_sync_declaration`: an entity reference points
+ * at the DTD's declaration without owning it, so every read re-resolves it. */
+xmlNodePtr php_dom_shim_sync_entity_ref(xmlNodePtr reference)
+{
+	xmlEntityPtr entity = xmlGetDocEntity(reference->doc, reference->name);
+	reference->children = (xmlNodePtr) entity;
+	reference->last = (xmlNodePtr) entity;
+	reference->content = entity ? entity->content : NULL;
+	return (xmlNodePtr) entity;
+}
+
 /* `/usr/include/libxml2/libxml/globals.h` defines xmlFree, xmlMalloc and
  * xmlRealloc as macros over function-pointer globals. Binding those names from
  * Rust gives the *address of the pointer*, so every allocation helper goes
@@ -1915,6 +2252,51 @@ static void php_dom_shim_reconcile_ns_internal(xmlDocPtr doc, xmlNodePtr node, x
 	}
 }
 
+/* `dom_get_ns_unchecked` (php_dom.c): declare `uri` on `nodep`, falling back
+ * to a generated `defaultN` prefix when `prefix` is already taken. */
+xmlNsPtr php_dom_shim_dom_get_ns_unchecked(xmlNodePtr nodep, const xmlChar *uri, const xmlChar *prefix)
+{
+	xmlNsPtr nsptr = xmlNewNs(nodep, uri, prefix);
+	if (nsptr != NULL) {
+		return nsptr;
+	}
+	if (nodep == NULL || nodep->doc == NULL) {
+		return NULL;
+	}
+	char generated[50];
+	int counter = 1;
+	snprintf(generated, sizeof(generated), "default");
+	nsptr = xmlSearchNs(nodep->doc, nodep, BAD_CAST generated);
+	while (nsptr != NULL) {
+		if (counter > 1000) {
+			return NULL;
+		}
+		snprintf(generated, sizeof(generated), "default%d", counter++);
+		nsptr = xmlSearchNs(nodep->doc, nodep, BAD_CAST generated);
+	}
+	return xmlNewNs(nodep, uri, BAD_CAST generated);
+}
+
+/* `php_dom_reconcile_attribute_namespace_after_insertion`: link a just-attached
+ * attribute to an existing declaration, otherwise let libxml2 rename prefixes
+ * that conflict with the element's. */
+void php_dom_shim_reconcile_attribute_ns_after_insertion(xmlAttrPtr attrp)
+{
+	xmlNodePtr nodep;
+	xmlNsPtr matching_ns;
+
+	if (attrp == NULL || attrp->ns == NULL) {
+		return;
+	}
+	nodep = attrp->parent;
+	matching_ns = xmlSearchNs(nodep->doc, nodep, attrp->ns->prefix);
+	if (matching_ns != NULL && xmlStrEqual(matching_ns->href, attrp->ns->href)) {
+		attrp->ns = matching_ns;
+	} else if (attrp->ns->prefix != NULL) {
+		xmlReconciliateNs(nodep->doc, nodep);
+	}
+}
+
 /* `dom_reconcile_ns`: reconcile one element's declarations, then libxml2's
  * own fixup for the subtree. */
 void php_dom_shim_reconcile_ns(xmlDocPtr doc, xmlNodePtr node)
@@ -1928,30 +2310,15 @@ void php_dom_shim_reconcile_ns(xmlDocPtr doc, xmlNodePtr node)
 	}
 }
 
-/* `dom_reconcile_ns_list`: walk a just-inserted range. */
-void php_dom_shim_reconcile_ns_list(xmlDocPtr doc, xmlNodePtr node, xmlNodePtr last)
+/* `dom_reconcile_ns_list_internal`: walk a just-inserted range. */
+static void php_dom_shim_reconcile_ns_list_internal(xmlDocPtr doc, xmlNodePtr node, xmlNodePtr last,
+	xmlNodePtr search_parent)
 {
-	xmlNodePtr search_parent;
-
-	if (doc == NULL || node == NULL) {
-		return;
-	}
-	search_parent = node->parent;
 	for (;;) {
 		if (node->type == XML_ELEMENT_NODE) {
 			php_dom_shim_reconcile_ns_internal(doc, node, search_parent);
 			if (node->children != NULL) {
-				xmlNodePtr c = node->children;
-				xmlNodePtr stop = node->last;
-				for (;;) {
-					if (c->type == XML_ELEMENT_NODE) {
-						php_dom_shim_reconcile_ns_internal(doc, c, search_parent);
-					}
-					if (c == stop) {
-						break;
-					}
-					c = c->next;
-				}
+				php_dom_shim_reconcile_ns_list_internal(doc, node->children, node->last, search_parent);
 			}
 		}
 		if (node == last) {
@@ -1959,7 +2326,15 @@ void php_dom_shim_reconcile_ns_list(xmlDocPtr doc, xmlNodePtr node, xmlNodePtr l
 		}
 		node = node->next;
 	}
-	xmlReconciliateNs(doc, node == NULL ? last : node);
+}
+
+void php_dom_shim_reconcile_ns_list(xmlDocPtr doc, xmlNodePtr node, xmlNodePtr last)
+{
+	if (doc == NULL || node == NULL) {
+		return;
+	}
+	php_dom_shim_reconcile_ns_list_internal(doc, node, last, node->parent);
+	xmlReconciliateNs(doc, node);
 }
 
 /* `php_dom_pre_insert_helper` (ext/dom/parentnode/tree.c): splice `newchild`
@@ -1996,8 +2371,9 @@ static void php_dom_shim_splice(xmlNodePtr insertion_point, xmlNodePtr parent,
  * adjacent text nodes and free the absorbed one, which leaves a live PHP
  * wrapper pointing at freed storage, so the links are made by hand here.
  * The caller has already run the validity checks. */
-void php_dom_shim_pre_insert(xmlNodePtr parent, xmlNodePtr node, xmlNodePtr insertion_point, int modern)
+xmlNodePtr php_dom_shim_pre_insert(xmlNodePtr parent, xmlNodePtr node, xmlNodePtr insertion_point, int modern)
 {
+	xmlNodePtr inserted = node;
 	bool has_doc = parent->doc != NULL;
 	/* Modern DOM preserves the node's prefix and resolves conflicts during
 	 * serialization. Legacy DOM reconciles namespaces on insertion. */
@@ -2028,6 +2404,7 @@ void php_dom_shim_pre_insert(xmlNodePtr parent, xmlNodePtr node, xmlNodePtr inse
 		/* the fragment shell stays allocated: a PHP wrapper may hold it */
 		node->children = NULL;
 		node->last = NULL;
+		inserted = newchild;
 	} else {
 		if (insertion_point == node) {
 			insertion_point = node->next;
@@ -2042,6 +2419,8 @@ void php_dom_shim_pre_insert(xmlNodePtr parent, xmlNodePtr node, xmlNodePtr inse
 			php_dom_shim_reconcile_ns(parent->doc, node);
 		}
 	}
+
+	return inserted;
 }
 
 /* `dom_insert_node_list_cleanup` (ext/dom/parentnode/tree.c): a temporary
@@ -2065,14 +2444,18 @@ void php_dom_shim_free_temp_fragment(xmlNodePtr node)
 
 int php_dom_shim_doc_is_html(xmlDocPtr doc) { return doc ? doc->type == XML_HTML_DOCUMENT_NODE : 0; }
 
-/* The existing property `setAttributeNode` replaces: same local name, and
- * the same namespace when the new attribute carries one. */
-xmlAttrPtr php_dom_shim_find_existing_attr(xmlNodePtr elem, xmlNodePtr attr)
+/* The existing property `setAttributeNode` replaces. `use_ns` is
+ * `setAttributeNodeNS`: match the namespace too. Without it, a namespaced
+ * attribute replaces any attribute with the same local name. */
+xmlAttrPtr php_dom_shim_find_existing_attr(xmlNodePtr elem, xmlNodePtr attr, int use_ns)
 {
 	xmlAttrPtr a = (xmlAttrPtr) attr;
 
-	if (a->ns != NULL) {
+	if (use_ns && a->ns != NULL) {
 		return xmlHasNsProp(elem, a->name, a->ns->href);
+	}
+	if (a->ns == NULL) {
+		return xmlHasNsProp(elem, a->name, NULL);
 	}
 	return xmlHasProp(elem, a->name);
 }
@@ -2097,6 +2480,38 @@ xmlNsPtr php_dom_shim_get_nsdecl(xmlNodePtr node, const xmlChar *local_name)
 	return NULL;
 }
 
+/* `dom_get_ns_resolve_prefix_conflict`: a fresh `default[N]` prefix for a URI
+ * that cannot reuse an existing declaration. */
+static xmlNsPtr php_dom_shim_resolve_prefix_conflict(xmlNodePtr tree, const xmlChar *uri)
+{
+	if (tree->doc == NULL) {
+		return NULL;
+	}
+	char prefix[50];
+	int counter = 1;
+	snprintf(prefix, sizeof(prefix), "default");
+	xmlNsPtr nsptr = xmlSearchNs(tree->doc, tree, BAD_CAST prefix);
+	while (nsptr != NULL) {
+		if (counter > 1000) {
+			return NULL;
+		}
+		snprintf(prefix, sizeof(prefix), "default%d", counter++);
+		nsptr = xmlSearchNs(tree->doc, tree, BAD_CAST prefix);
+	}
+	return xmlNewNs(tree, uri, BAD_CAST prefix);
+}
+
+/* `dom_get_ns_unchecked`: libxml2's failure means a prefix conflict, which the
+ * legacy API resolves instead of reporting. */
+static xmlNsPtr php_dom_shim_get_ns(xmlNodePtr nodep, const xmlChar *uri, const xmlChar *prefix)
+{
+	xmlNsPtr nsptr = xmlNewNs(nodep, uri, prefix);
+	if (nsptr == NULL) {
+		nsptr = php_dom_shim_resolve_prefix_conflict(nodep, uri);
+	}
+	return nsptr;
+}
+
 /* `setAttributeNS` for the legacy API: a `xmlns`/`xmlns:*` name with the
  * xmlns namespace URI declares a namespace, not an attribute. Returns 0 on
  * success, NAMESPACE_ERR (14) when the declaration cannot be made. */
@@ -2114,32 +2529,55 @@ int php_dom_shim_set_attribute_ns_legacy(
 		}
 		is_xmlns = 1;
 	}
+	preserve_children(xmlHasNsProp(elem, local_name, uri));
 	if (is_xmlns) {
 		nsptr = php_dom_shim_get_nsdecl(elem, prefix == NULL ? NULL : local_name);
 		if (nsptr == NULL) {
 			xmlNewNs(elem, value, prefix == NULL ? NULL : local_name);
+			if (elem->doc != NULL) {
+				xmlReconciliateNs(elem->doc, elem);
+			}
 		} else if (nsptr->href != NULL) {
 			xmlFree(BAD_CAST nsptr->href);
 			nsptr->href = xmlStrdup(value);
 		}
+		return 0;
+	}
+	/* A default declaration for another URI cannot carry this attribute, so a
+	 * prefixed sibling with the same href is preferred, else a fresh prefix. */
+	nsptr = xmlSearchNsByHref(elem->doc, elem, uri);
+	if (nsptr != NULL && nsptr->prefix == NULL) {
+		xmlNsPtr tmp = nsptr->next;
+		while (tmp != NULL) {
+			if (tmp->prefix != NULL && tmp->href != NULL && xmlStrEqual(tmp->href, uri)) {
+				nsptr = tmp;
+				break;
+			}
+			tmp = tmp->next;
+		}
+		if (tmp == NULL) {
+			nsptr = php_dom_shim_resolve_prefix_conflict(elem, nsptr->href);
+		}
+	}
+	if (nsptr == NULL) {
+		if ((prefix != NULL && xmlStrEqual(prefix, BAD_CAST "xml")
+				&& !xmlStrEqual(uri, BAD_CAST "http://www.w3.org/XML/1998/namespace"))
+			|| (prefix != NULL && xmlStrEqual(prefix, BAD_CAST "xmlns")
+				&& !xmlStrEqual(uri, BAD_CAST "http://www.w3.org/2000/xmlns/"))
+			|| (prefix != NULL && xmlStrEqual(uri, BAD_CAST "http://www.w3.org/2000/xmlns/")
+				&& !xmlStrEqual(prefix, BAD_CAST "xmlns"))) {
+			return 14;
+		}
+		nsptr = php_dom_shim_get_ns(elem, uri, prefix);
 		if (elem->doc != NULL) {
 			xmlReconciliateNs(elem->doc, elem);
 		}
-		return 0;
-	}
-	nsptr = xmlSearchNsByHref(elem->doc, elem, uri);
-	if (nsptr == NULL) {
-		nsptr = xmlNewNs(elem, uri, prefix);
 	}
 	if (nsptr == NULL) {
 		return 14;
 	}
-	preserve_children(xmlHasNsProp(elem, local_name, nsptr->href));
 	if (xmlSetNsProp(elem, nsptr, local_name, value) == NULL) {
 		return 14;
-	}
-	if (elem->doc != NULL) {
-		xmlReconciliateNs(elem->doc, elem);
 	}
 	return 0;
 }

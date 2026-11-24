@@ -11,25 +11,42 @@ fn html_element(node: *mut ffi::xmlNode) -> bool {
     node_type(node) == XML_ELEMENT_NODE && node_ns_href(node).as_deref() == Some(HTML)
 }
 
-fn escape(out: &mut Vec<u8>, input: &[u8], attribute: bool) {
-    let mut input = input;
-    while let Some((&byte, tail)) = input.split_first() {
-        input = tail;
-        match byte {
-            b'&' => out.extend_from_slice(b"&amp;"),
-            b'<' if !attribute => out.extend_from_slice(b"&lt;"),
-            b'>' if !attribute => out.extend_from_slice(b"&gt;"),
-            b'"' if attribute => out.extend_from_slice(b"&quot;"),
-            0xc2 if input.first() == Some(&0xa0) => {
-                out.extend_from_slice(b"&nbsp;");
-                input = &input[1..];
-            }
-            _ => out.push(byte),
-        }
+/// A serialization destination. Each `write` is one `write_string[_len]` call
+/// in php-src's HTML serializer, so it maps to one stream write.
+pub(in crate::builtins::dom) trait Sink {
+    fn write(&mut self, bytes: &[u8]);
+}
+
+impl Sink for Vec<u8> {
+    fn write(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
     }
 }
 
-fn name(out: &mut Vec<u8>, node: *mut ffi::xmlNode, attribute: bool) {
+fn escape<S: Sink>(out: &mut S, input: &[u8], attribute: bool) {
+    let mut last = 0;
+    let mut i = 0;
+    while i < input.len() {
+        let replacement: &[u8] = match input[i] {
+            b'&' => b"&amp;",
+            b'<' if !attribute => b"&lt;",
+            b'>' if !attribute => b"&gt;",
+            b'"' if attribute => b"&quot;",
+            0xc2 if input.get(i + 1) == Some(&0xa0) => b"&nbsp;",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.write(&input[last..i]);
+        out.write(replacement);
+        i += if input[i] == 0xc2 { 2 } else { 1 };
+        last = i;
+    }
+    out.write(&input[last..]);
+}
+
+fn name<S: Sink>(out: &mut S, node: *mut ffi::xmlNode, attribute: bool) {
     let local = node_name_bytes(node);
     let uri = node_ns_href(node);
     let prefix = match (attribute, uri.as_deref()) {
@@ -43,37 +60,37 @@ fn name(out: &mut Vec<u8>, node: *mut ffi::xmlNode, attribute: bool) {
         _ => node_prefix(node),
     };
     if let Some(prefix) = prefix {
-        out.extend_from_slice(&prefix);
-        out.push(b':');
+        out.write(&prefix);
+        out.write(b":");
     }
-    out.extend_from_slice(&local);
+    out.write(&local);
 }
 
-fn element_start(out: &mut Vec<u8>, node: *mut ffi::xmlNode) {
-    out.push(b'<');
+fn element_start<S: Sink>(out: &mut S, node: *mut ffi::xmlNode) {
+    out.write(b"<");
     name(out, node, false);
     let mut attr = unsafe { ffi::php_dom_shim_node_properties(node) }.cast::<ffi::xmlAttr>();
     while !attr.is_null() {
-        out.push(b' ');
+        out.write(b" ");
         name(out, attr.cast(), true);
-        out.extend_from_slice(b"=\"");
+        out.write(b"=\"");
         let mut child = node_children(attr.cast());
         while !child.is_null() {
             match node_type(child) {
                 XML_TEXT_NODE => escape(out, &node::node_content_bytes(child), true),
                 XML_ENTITY_REF_NODE => {
-                    out.push(b'&');
+                    out.write(b"&");
                     escape(out, &node_name_bytes(child), true);
-                    out.push(b';');
+                    out.write(b";");
                 }
                 _ => {}
             }
             child = node_next(child);
         }
-        out.push(b'"');
+        out.write(b"\"");
         attr = unsafe { ffi::php_dom_shim_attr_next(attr) };
     }
-    out.push(b'>');
+    out.write(b">");
 }
 
 pub(super) fn encode(bytes: Vec<u8>, encoding: &'static Encoding) -> Vec<u8> {
@@ -140,11 +157,27 @@ pub(super) fn is_void(node: ffi::xmlNodePtr) -> bool {
 
 pub(in crate::builtins::dom) fn fragment(root: ffi::xmlNodePtr, children_only: bool) -> Vec<u8> {
     let mut out = Vec::new();
+    write_fragment(&mut out, root, children_only);
+    out
+}
+
+fn write_fragment<S: Sink>(out: &mut S, root: ffi::xmlNodePtr, children_only: bool) {
     if children_only && is_void(root) {
-        return out;
+        return;
     }
     let first = if children_only {
-        node_children(root)
+        // `dom_html5_serialize` step 3 falls back to direct children when no
+        // content fragment exists yet.
+        if is_html_template(root) {
+            let content = templated_content(root);
+            if content.is_null() {
+                node_children(root)
+            } else {
+                node_children(content)
+            }
+        } else {
+            node_children(root)
+        }
     } else {
         root
     };
@@ -154,9 +187,9 @@ pub(in crate::builtins::dom) fn fragment(root: ffi::xmlNodePtr, children_only: b
             continue;
         }
         if close {
-            out.extend_from_slice(b"</");
-            name(&mut out, node, false);
-            out.push(b'>');
+            out.write(b"</");
+            name(out, node, false);
+            out.write(b">");
             continue;
         }
         if siblings {
@@ -167,10 +200,25 @@ pub(in crate::builtins::dom) fn fragment(root: ffi::xmlNodePtr, children_only: b
                 stack.push((node_children(node), false, true));
             }
             XML_ELEMENT_NODE => {
-                element_start(&mut out, node);
+                element_start(out, node);
                 if !is_void(node) {
-                    stack.push((node, true, false));
-                    stack.push((node_children(node), false, true));
+                    if is_html_template(node) {
+                        // `dom_html5_serialize_node`: the retrieved fragment
+                        // replaces the element's children, so a template with
+                        // no fragment closes without looking at them.
+                        let children = templated_children(node);
+                        if children.is_null() {
+                            out.write(b"</");
+                            name(out, node, false);
+                            out.write(b">");
+                        } else {
+                            stack.push((node, true, false));
+                            stack.push((children, false, true));
+                        }
+                    } else {
+                        stack.push((node, true, false));
+                        stack.push((node_children(node), false, true));
+                    }
                 }
             }
             XML_TEXT_NODE | XML_CDATA_SECTION_NODE => {
@@ -188,37 +236,36 @@ pub(in crate::builtins::dom) fn fragment(root: ffi::xmlNodePtr, children_only: b
                             | b"plaintext"
                     )
                 {
-                    out.extend_from_slice(&content);
+                    out.write(&content);
                 } else {
-                    escape(&mut out, &content, false);
+                    escape(out, &content, false);
                 }
             }
             XML_COMMENT_NODE => {
-                out.extend_from_slice(b"<!--");
-                out.extend_from_slice(&node::node_content_bytes(node));
-                out.extend_from_slice(b"-->");
+                out.write(b"<!--");
+                out.write(&node::node_content_bytes(node));
+                out.write(b"-->");
             }
             XML_PI_NODE => {
-                out.extend_from_slice(b"<?");
-                out.extend_from_slice(&node_name_bytes(node));
-                out.push(b' ');
-                out.extend_from_slice(&node::node_content_bytes(node));
-                out.push(b'>');
+                out.write(b"<?");
+                out.write(&node_name_bytes(node));
+                out.write(b" ");
+                out.write(&node::node_content_bytes(node));
+                out.write(b">");
             }
             XML_DTD_NODE => {
-                out.extend_from_slice(b"<!DOCTYPE ");
-                out.extend_from_slice(&node_name_bytes(node));
-                out.push(b'>');
+                out.write(b"<!DOCTYPE ");
+                out.write(&node_name_bytes(node));
+                out.write(b">");
             }
             XML_ENTITY_REF_NODE => {
-                out.push(b'&');
-                out.extend_from_slice(&node_name_bytes(node));
-                out.push(b';');
+                out.write(b"&");
+                out.write(&node_name_bytes(node));
+                out.write(b";");
             }
             _ => {}
         }
     }
-    out
 }
 
 pub(crate) fn save(doc: ffi::xmlDocPtr, root: ffi::xmlNodePtr) -> Vec<u8> {
@@ -228,4 +275,52 @@ pub(crate) fn save(doc: ffi::xmlDocPtr, root: ffi::xmlNodePtr) -> Vec<u8> {
         .and_then(Encoding::for_label_no_replacement)
         .unwrap_or(UTF_8);
     encode(fragment(root, false), encoding)
+}
+
+/// `dom_common_save` writing to a PHP stream: php-src writes each serializer
+/// piece separately, so a failing stream aborts at that piece. Returns the
+/// number of bytes written, or None after a failed write.
+pub(crate) fn save_to_stream(
+    vm: &mut crate::vm::Vm,
+    doc: ffi::xmlDocPtr,
+    root: ffi::xmlNodePtr,
+    stream: &mut crate::resource::Stream,
+) -> Option<usize> {
+    let label = unsafe { xmlbytes(ffi::php_dom_shim_doc_encoding(doc)) };
+    let encoding = label
+        .as_deref()
+        .and_then(Encoding::for_label_no_replacement)
+        .unwrap_or(UTF_8);
+    if encoding != UTF_8 {
+        // shortcut: only UTF-8 output streams piecewise; other encodings take
+        // a buffered single write, upgrade if a wrapper observes chunking
+        return stream.write(&save(doc, root), vm);
+    }
+    struct StreamSink<'a> {
+        vm: &'a mut crate::vm::Vm,
+        stream: &'a mut crate::resource::Stream,
+        written: usize,
+        failed: bool,
+    }
+    impl Sink for StreamSink<'_> {
+        fn write(&mut self, bytes: &[u8]) {
+            // the UTF-8 fast path drops empty pieces and stops at the first
+            // failed write
+            if self.failed || bytes.is_empty() {
+                return;
+            }
+            match self.stream.write(bytes, self.vm) {
+                Some(n) => self.written += n,
+                None => self.failed = true,
+            }
+        }
+    }
+    let mut sink = StreamSink {
+        vm,
+        stream,
+        written: 0,
+        failed: false,
+    };
+    write_fragment(&mut sink, root, false);
+    (!sink.failed).then_some(sink.written)
 }

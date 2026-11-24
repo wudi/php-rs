@@ -7,7 +7,7 @@ use std::ptr::null_mut;
 use encoding_rs::{Encoding, UTF_8};
 use xmloxide::{Document, tree::NodeKind};
 
-use super::{XML_HTML_DOCUMENT_NODE, cstr, ffi};
+use super::{XML_HTML_DOCUMENT_NODE, c_int, cstr, ffi};
 
 mod prescan;
 pub(super) mod serialize;
@@ -20,36 +20,52 @@ pub const VALID_OPTIONS: i64 =
 
 const XHTML: &str = "http://www.w3.org/1999/xhtml";
 
+/// One parse error as php-src reports it: lexbor's message text with spaces
+/// replaced by dashes, and either a tokenizer position or a tree error range.
+pub(super) struct HtmlDiagnostic {
+    pub code: String,
+    pub tree: bool,
+    pub line: u32,
+    pub column: u32,
+    pub length: usize,
+}
+
 pub fn parse(
     source: &[u8],
     options: i64,
     encoding: Option<&'static Encoding>,
-) -> Option<ffi::xmlDocPtr> {
+) -> (Option<ffi::xmlDocPtr>, Vec<HtmlDiagnostic>) {
     let (encoding, source) = match (encoding, Encoding::for_bom(source)) {
         (None, Some((detected, skip))) => (detected, &source[skip..]),
         (Some(encoding), _) => (encoding, source),
         (None, None) => (prescan::encoding(source).unwrap_or(UTF_8), source),
     };
     let (source, _) = encoding.decode_without_bom_handling(source);
+    let (diagnostics, source_lines) =
+        lexbor_diagnostics(&source, options & NO_IMPLIED != 0, encoding == UTF_8);
     let parse_options = xmloxide::html5::Html5ParseOptions {
         scripting: false,
         fragment_context: None,
     };
-    let parsed = xmloxide::html5::parse_html5_with_options(&source, &parse_options).ok()?;
+    let result = xmloxide::html5::parse_html5_full_with_options(&source, &parse_options);
+    let parsed = &result.document;
 
-    let doc = new_document(encoding.name().as_bytes())?;
+    let Some(doc) = new_document(encoding.name().as_bytes()) else {
+        return (None, diagnostics);
+    };
     if materialize(
         doc,
         doc.cast(),
-        &parsed,
+        parsed,
         parsed.root(),
         Some(options & NO_DEFAULT_NS == 0),
     )
     .is_none()
     {
         unsafe { ffi::xmlFreeDoc(doc) };
-        return None;
+        return (None, diagnostics);
     }
+    assign_source_lines(doc, &source_lines);
     if options & NO_IMPLIED != 0 {
         let explicit = explicit_wrappers(&source);
         let root = unsafe { ffi::xmlDocGetRootElement(doc) };
@@ -65,7 +81,121 @@ pub fn parse(
             }
         }
     }
-    Some(doc)
+    (Some(doc), diagnostics)
+}
+
+/// Run lexbor over the decoded source: php-src reports its tokenizer and tree
+/// errors directly and takes source lines from its nodes, and xmloxide
+/// exposes neither. Returns the diagnostics and the document-order
+/// `(lexbor node type, 0-based line)` pairs.
+fn lexbor_diagnostics(
+    source: &str,
+    no_implied: bool,
+    utf8_input: bool,
+) -> (Vec<HtmlDiagnostic>, Vec<(c_int, usize)>) {
+    let (mut errors, mut lines) = (null_mut(), null_mut());
+    let (mut error_count, mut line_count) = (0, 0);
+    let ok = unsafe {
+        ffi::php_dom_shim_html_diagnostics(
+            source.as_ptr().cast(),
+            source.len(),
+            no_implied.into(),
+            utf8_input.into(),
+            &mut errors,
+            &mut error_count,
+            &mut lines,
+            &mut line_count,
+        )
+    };
+    if ok == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let diagnostics = if errors.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(errors, error_count) }
+            .iter()
+            .map(|error| HtmlDiagnostic {
+                code: unsafe { std::ffi::CStr::from_ptr(error.code) }
+                    .to_string_lossy()
+                    .replace(' ', "-"),
+                tree: error.tree != 0,
+                line: error.line as u32,
+                column: error.column as u32,
+                length: error.length,
+            })
+            .collect()
+    };
+    let source_lines = if lines.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(lines, line_count) }
+            .iter()
+            .map(|line| (line.kind, line.line))
+            .collect()
+    };
+    unsafe { ffi::php_dom_shim_html_diagnostics_free(errors, lines) };
+    (diagnostics, source_lines)
+}
+
+/// `lexbor_libxml2_bridge_convert` copies `node->line` while building the
+/// tree. Both trees are in document order, so walk them together and stop at
+/// the first shape mismatch instead of assigning wrong numbers.
+fn assign_source_lines(doc: ffi::xmlDocPtr, lines: &[(c_int, usize)]) {
+    let mut expected = lines.iter();
+    let mut stack = Vec::new();
+    push_reversed(&mut stack, unsafe {
+        ffi::php_dom_shim_node_last(doc.cast())
+    });
+    while let Some(node) = stack.pop() {
+        let kind = super::node_type(node);
+        let lexbor_kind = match kind {
+            super::XML_DTD_NODE => 10,
+            other => other,
+        };
+        match expected.next() {
+            Some(&(line_kind, line)) if line_kind == lexbor_kind => {
+                if matches!(
+                    kind,
+                    super::XML_ELEMENT_NODE | super::XML_TEXT_NODE | super::XML_COMMENT_NODE
+                ) {
+                    unsafe { ffi::php_dom_shim_node_set_source_line(node, line) };
+                }
+            }
+            _ => return,
+        }
+        // `php_dom_shim_html_walk` descends into a template's content, which
+        // is detached from the libxml2 tree.
+        let children = if super::is_html_template(node) {
+            let content = super::templated_content(node);
+            unsafe { ffi::php_dom_shim_node_last(content) }
+        } else {
+            unsafe { ffi::php_dom_shim_node_last(node) }
+        };
+        push_reversed(&mut stack, children);
+    }
+}
+
+fn push_reversed(stack: &mut Vec<ffi::xmlNodePtr>, mut node: ffi::xmlNodePtr) {
+    while !node.is_null() {
+        stack.push(node);
+        node = unsafe { ffi::php_dom_shim_node_prev(node) };
+    }
+}
+
+/// The document compat mode, as far as CSS selectors observe it: without a
+/// standards doctype the HTML parser puts the document in quirks mode.
+pub fn is_quirks(source: &[u8]) -> bool {
+    let lower = source.to_ascii_lowercase();
+    let Some(pos) = lower.windows(9).position(|w| w == b"<!doctype") else {
+        return true;
+    };
+    let rest = lower[pos + 9..].trim_ascii_start();
+    let end = rest
+        .iter()
+        .position(|&c| c.is_ascii_whitespace() || c == b'>')
+        .unwrap_or(rest.len());
+    &rest[..end] != b"html"
 }
 
 /// Allocate the backing tree with the metadata PHP gives modern HTML documents.
@@ -204,6 +334,51 @@ fn namespace<'a>(
     })
 }
 
+/// Tokenizer state a fragment-parsing context starts in; `None` keeps the
+/// normal tree builder.
+fn raw_text_state(name: &str) -> Option<xmloxide::html5::tokenizer::State> {
+    use xmloxide::html5::tokenizer::State;
+    Some(match name {
+        "title" | "textarea" => State::RcData,
+        "style" | "xmp" | "iframe" | "noembed" | "noframes" => State::RawText,
+        "script" => State::ScriptData,
+        "plaintext" => State::Plaintext,
+        _ => return None,
+    })
+}
+
+/// The raw-text fragment's only possible output: one text node.
+fn raw_text_fragment(
+    doc: ffi::xmlDocPtr,
+    state: xmloxide::html5::tokenizer::State,
+    source: &str,
+) -> Option<ffi::xmlNodePtr> {
+    use xmloxide::html5::tokenizer::{Token, Tokenizer};
+
+    let mut tokenizer = Tokenizer::new(source);
+    tokenizer.set_state(state);
+    let mut text = String::new();
+    loop {
+        match tokenizer.next_token() {
+            Token::Character(ch) => text.push(ch),
+            Token::Eof => break,
+            _ => {}
+        }
+    }
+    let fragment = unsafe { ffi::xmlNewDocFragment(doc) };
+    if fragment.is_null() {
+        return None;
+    }
+    if !text.is_empty() {
+        let node = unsafe { ffi::xmlNewDocTextLen(doc, text.as_ptr(), text.len() as c_int) };
+        if append(fragment, node).is_none() {
+            unsafe { ffi::xmlFreeNode(fragment) };
+            return None;
+        }
+    }
+    Some(fragment)
+}
+
 pub(super) fn parse_fragment(
     doc: ffi::xmlDocPtr,
     context: ffi::xmlNodePtr,
@@ -216,6 +391,15 @@ pub(super) fn parse_fragment(
         super::node_name_bytes(context)
     };
     let name = String::from_utf8_lossy(&name);
+    // xmloxide's fragment parser sets the context as the tokenizer's last
+    // start tag, so a matching `</textarea>` closes it. lexbor never sets it
+    // for a fragment: php-src treats such end tags as text. These contexts
+    // tokenize to a single text node, so feed the tokenizer directly.
+    if uri.as_deref() == Some(b"http://www.w3.org/1999/xhtml")
+        && let Some(state) = raw_text_state(&name)
+    {
+        return raw_text_fragment(doc, state, &String::from_utf8_lossy(bytes));
+    }
     let context = match uri.as_deref() {
         Some(b"http://www.w3.org/2000/svg") => format!("svg {name}"),
         Some(b"http://www.w3.org/1998/Math/MathML") => format!("math {name}"),
@@ -404,16 +588,39 @@ fn materialize(
                 attributes,
             } => {
                 let uri = uri.as_deref();
+                let html = html_default_namespace == Some(true);
+                // HTML parsing has no XML namespaces: a colon stays part of
+                // the name and the element keeps the HTML namespace. Only the
+                // foreign (SVG/MathML) subtrees keep their URI and prefix.
+                let foreign = html
+                    && matches!(
+                        uri,
+                        Some("http://www.w3.org/2000/svg")
+                            | Some("http://www.w3.org/1998/Math/MathML")
+                    );
+                let mut full_name = name.clone();
+                let mut ns_prefix = prefix.as_deref();
+                if html && !foreign {
+                    if let Some(prefix) = prefix {
+                        full_name = format!("{prefix}:{name}");
+                    }
+                    ns_prefix = None;
+                }
                 let ns = match html_default_namespace {
-                    Some(true) => Some(uri.unwrap_or(XHTML)),
+                    Some(true) => Some(if foreign { uri.unwrap_or(XHTML) } else { XHTML }),
                     Some(false) => None,
                     None => uri,
                 };
                 let ns = ns.map_or(null_mut(), |uri| {
-                    namespace(xml_namespace, &mut namespaces, uri, prefix.as_deref())
+                    namespace(xml_namespace, &mut namespaces, uri, ns_prefix)
                 });
                 let node = unsafe {
-                    ffi::xmlNewDocNode(doc, ns, cstr(name.as_bytes()).as_ptr(), std::ptr::null())
+                    ffi::xmlNewDocNode(
+                        doc,
+                        ns,
+                        cstr(full_name.as_bytes()).as_ptr(),
+                        std::ptr::null(),
+                    )
                 };
                 let node = append(*parent, node)?;
                 for attribute in attributes {
@@ -435,13 +642,32 @@ fn materialize(
                     });
                     let name = cstr(attribute.name.as_bytes());
                     let value = cstr(attribute.value.as_bytes());
-                    if unsafe { ffi::xmlNewNsProp(node, ns, name.as_ptr(), value.as_ptr()) }
-                        .is_null()
-                    {
+                    let attr =
+                        unsafe { ffi::xmlNewNsProp(node, ns, name.as_ptr(), value.as_ptr()) };
+                    if attr.is_null() {
                         return None;
                     }
+                    // `html5_parser.c`: a namespace-less `id` is registered in
+                    // the document's ID table; a duplicate keeps the marking.
+                    if ns.is_null()
+                        && attribute.name == "id"
+                        && unsafe { ffi::xmlAddID(std::ptr::null_mut(), doc, value.as_ptr(), attr) }
+                            .is_null()
+                    {
+                        unsafe { ffi::php_dom_shim_attr_set_atype(attr, 2) };
+                    }
                 }
-                node
+                // `html5_parser.c`: a template's children go into a detached
+                // fragment, not the element. XML fragments keep them direct.
+                if html && !foreign && full_name == "template" {
+                    let content = super::ensure_templated_content(node);
+                    if content.is_null() {
+                        return None;
+                    }
+                    content
+                } else {
+                    node
+                }
             }
             NodeKind::Text { content } => append(*parent, unsafe {
                 ffi::xmlNewDocTextLen(doc, content.as_ptr(), content.len().try_into().ok()?)

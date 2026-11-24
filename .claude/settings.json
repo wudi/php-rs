@@ -1,4 +1,7 @@
 {
+  "env": {
+    "TEST_PHP_SRCDIR": "/Users/eagle/Sourcecode/php-src"
+  },
   "hooks": {
     "PreToolUse": [
       {

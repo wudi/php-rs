@@ -28,11 +28,37 @@ pub struct xmlAttr {
 }
 pub type xmlAttrPtr = *mut xmlAttr;
 
+/// One lexbor parse error (`html_diagnostics.h`). `code` is lexbor's static
+/// message with spaces; `length` is 0 for tokenizer errors.
+#[repr(C)]
+pub struct PhpDomHtmlError {
+    pub code: *const c_char,
+    pub tree: c_int,
+    pub line: usize,
+    pub column: usize,
+    pub length: usize,
+}
+
+/// One lexbor node in document order, with its 0-based source line.
+#[repr(C)]
+pub struct PhpDomHtmlNodeLine {
+    pub kind: c_int,
+    pub line: usize,
+}
+
 #[repr(C)]
 pub struct xmlNs {
     _p: [u8; 0],
 }
 pub type xmlNsPtr = *mut xmlNs;
+
+/// `php_dom_css_nodes` in `third_party/dom/css_compat.h`.
+#[repr(C)]
+pub struct php_dom_css_nodes {
+    pub nodes: *mut xmlNodePtr,
+    pub count: usize,
+    pub capacity: usize,
+}
 
 #[repr(C)]
 pub struct xmlEnumeration {
@@ -265,6 +291,7 @@ unsafe extern "C" {
     pub fn xmlDocCopyNode(node: xmlNodePtr, doc: xmlDocPtr, extended: c_int) -> xmlNodePtr;
     pub fn xmlDocCopyNodeList(doc: xmlDocPtr, node: xmlNodePtr) -> xmlNodePtr;
     pub fn xmlCopyNode(node: xmlNodePtr, extended: c_int) -> xmlNodePtr;
+    pub fn xmlCopyDtd(dtd: xmlDtdPtr) -> xmlDtdPtr;
     pub fn xmlNewNode(ns: xmlNsPtr, name: *const xmlChar) -> xmlNodePtr;
     pub fn xmlNewDocNode(
         doc: xmlDocPtr,
@@ -722,6 +749,23 @@ unsafe extern "C" {
     pub fn xmlXPathCastToString(val: xmlXPathObjectPtr) -> *mut xmlChar;
     pub fn xmlXPathCompiledEval(comp: *mut c_void, ctx: xmlXPathContextPtr) -> xmlXPathObjectPtr;
 
+    // ---- lexbor diagnostics (third_party/dom/html_diagnostics.c) ----
+    pub fn php_dom_shim_html_diagnostics(
+        html: *const c_char,
+        length: usize,
+        no_implied: c_int,
+        utf8_input: c_int,
+        errors: *mut *mut PhpDomHtmlError,
+        error_count: *mut usize,
+        lines: *mut *mut PhpDomHtmlNodeLine,
+        line_count: *mut usize,
+    ) -> c_int;
+    pub fn php_dom_shim_html_diagnostics_free(
+        errors: *mut PhpDomHtmlError,
+        lines: *mut PhpDomHtmlNodeLine,
+    );
+    pub fn php_dom_shim_node_set_source_line(node: xmlNodePtr, line: usize);
+
     // ---- the shim (third_party/dom/dom_compat.c) ----
     pub fn php_dom_shim_set_deregister_hook(cb: Option<unsafe extern "C" fn(xmlNodePtr)>);
     pub fn php_dom_shim_node_type(n: *const xmlNode) -> c_int;
@@ -738,9 +782,11 @@ unsafe extern "C" {
     pub fn php_dom_shim_retain_node_namespaces(n: xmlNodePtr);
     pub fn php_dom_shim_node_last(n: *const xmlNode) -> xmlNodePtr;
     pub fn php_dom_shim_node_parent(n: *const xmlNode) -> xmlNodePtr;
+    pub fn php_dom_shim_node_set_parent(n: xmlNodePtr, parent: xmlNodePtr);
     pub fn php_dom_shim_node_next(n: *const xmlNode) -> xmlNodePtr;
     pub fn php_dom_shim_reconcile_docless(node: xmlNodePtr);
     pub fn php_dom_shim_node_prev(n: *const xmlNode) -> xmlNodePtr;
+    pub fn php_dom_shim_insert_first_child(parent: xmlNodePtr, child: xmlNodePtr);
     pub fn php_dom_shim_node_doc(n: *const xmlNode) -> xmlDocPtr;
     pub fn php_dom_shim_node_content(n: *const xmlNode) -> *mut xmlChar;
     pub fn php_dom_shim_node_properties(n: *const xmlNode) -> xmlNodePtr;
@@ -1002,27 +1048,56 @@ unsafe extern "C" {
         href: *const xmlChar,
         prefix: *const xmlChar,
     ) -> xmlNsPtr;
+    pub fn php_dom_shim_new_detached_ns(href: *const xmlChar, prefix: *const xmlChar) -> xmlNsPtr;
     pub fn php_dom_shim_remove_ns_decl(
         node: xmlNodePtr,
         href: *const xmlChar,
         prefix: *const xmlChar,
     );
+    pub fn php_dom_shim_remove_ns_decl_node(thisp: xmlNodePtr, ns: xmlNsPtr);
+    pub fn php_dom_shim_eliminate_ns(thisp: xmlNodePtr, ns: xmlNsPtr);
+    pub fn php_dom_shim_rename_local(n: xmlNodePtr, local: *const xmlChar);
+    pub fn php_dom_shim_get_attribute_or_nsdecl(
+        elem: xmlNodePtr,
+        name: *const xmlChar,
+    ) -> xmlNodePtr;
 
     pub fn php_dom_shim_is_html_doc(d: *const xmlDoc) -> c_int;
     pub fn php_dom_shim_init();
     pub fn php_dom_shim_ns_is_html(n: *const xmlNode) -> c_int;
     pub fn php_dom_shim_reconcile_ns(doc: xmlDocPtr, node: xmlNodePtr);
+    pub fn php_dom_shim_reconcile_attribute_ns_after_insertion(attr: xmlAttrPtr);
     pub fn php_dom_shim_reconcile_ns_list(doc: xmlDocPtr, node: xmlNodePtr, last: xmlNodePtr);
     pub fn php_dom_shim_pre_insert(
         parent: xmlNodePtr,
         node: xmlNodePtr,
         insertion_point: xmlNodePtr,
         modern: c_int,
-    );
+    ) -> xmlNodePtr;
     pub fn php_dom_shim_free_temp_fragment(node: xmlNodePtr);
     pub fn php_dom_shim_get_nsdecl(node: xmlNodePtr, local_name: *const xmlChar) -> xmlNsPtr;
     pub fn php_dom_shim_doc_is_html(doc: xmlDocPtr) -> c_int;
-    pub fn php_dom_shim_find_existing_attr(elem: xmlNodePtr, attr: xmlNodePtr) -> xmlAttrPtr;
+    pub fn php_dom_shim_find_existing_attr(
+        elem: xmlNodePtr,
+        attr: xmlNodePtr,
+        use_ns: c_int,
+    ) -> xmlAttrPtr;
+    pub fn php_dom_shim_dom_get_ns_unchecked(
+        node: xmlNodePtr,
+        uri: *const xmlChar,
+        prefix: *const xmlChar,
+    ) -> xmlNsPtr;
+    pub fn php_dom_shim_css_query(
+        root: xmlNodePtr,
+        sel: *const c_char,
+        len: usize,
+        quirks: c_int,
+        mode: c_int,
+        out: *mut php_dom_css_nodes,
+        errbuf: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    pub fn php_dom_shim_css_nodes_free(nodes: *mut php_dom_css_nodes);
     pub fn php_dom_shim_set_attribute_ns_legacy(
         elem: xmlNodePtr,
         uri: *const xmlChar,
@@ -1052,6 +1127,12 @@ unsafe extern "C" {
         format: c_int,
         out_len: *mut usize,
     ) -> *mut c_char;
+    pub fn php_dom_shim_html_save_file(
+        filename: *const c_char,
+        doc: xmlDocPtr,
+        format: c_int,
+    ) -> c_int;
+    pub fn php_dom_shim_doc_attach_dtd(doc: xmlDocPtr, dtd: xmlDtdPtr);
     pub fn php_dom_shim_dtd_internal_subset(
         doc: xmlDocPtr,
         dtd: xmlDtdPtr,
@@ -1081,4 +1162,7 @@ unsafe extern "C" {
         system_id: *const xmlChar,
     ) -> xmlNodePtr;
     pub fn php_dom_shim_free_notation(node: xmlNodePtr);
+    pub fn php_dom_shim_free_entity(node: xmlNodePtr);
+    pub fn php_dom_shim_dtd_unlink_entities(dtd: xmlDtdPtr);
+    pub fn php_dom_shim_sync_entity_ref(reference: xmlNodePtr) -> xmlNodePtr;
 }

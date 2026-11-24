@@ -530,13 +530,14 @@ pub(crate) fn property_location_hook(
     if let Some(l) = super::simplexml::properties::property_location(vm, o, name, mode) {
         return Some(l);
     }
-    // Reading classList through a reference fetch returns the cached object
-    // in a temporary. It cannot bind a reference to the readonly property.
-    if mode == crate::vm::paths::FetchMode::Ref
-        && name.as_bytes() == b"classList"
-        && super::dom::node::prop_handler(super::dom::kind_of(o), name.as_bytes())
-            == Some(super::dom::node::Handler::ClassList)
+    // `dom_get_property_ptr_ptr` returns NULL for every handler property, so
+    // chains like `$element->classList->value = ...` read into a temporary.
+    if super::dom::is_dom_node(o)
+        && super::dom::node::prop_handler(super::dom::kind_of(o), name.as_bytes()).is_some()
     {
+        if mode == crate::vm::paths::FetchMode::Unset {
+            return Some(crate::vm::paths::Loc::Stop);
+        }
         return super::dom::registry::read_property(vm, o, name).map(crate::vm::paths::Loc::Temp);
     }
     super::xsl::property_location(vm, o, name, mode)
@@ -1025,12 +1026,25 @@ pub fn object_properties_hook(
     if for_debug && let Some(a) = super::xmlreader::debug_props(vm, o) {
         return Some(a);
     }
-    if for_debug && let Some(v) = super::dom::registry::debug_props(vm, o) {
-        let mut a = ZArray::new();
-        for (k, val, _) in v {
-            a.set(k, val);
+    if for_debug && super::dom::registry::is_debug_target(o) {
+        // `dom_get_debug_info` duplicates the std properties before it reads
+        // the handlers, then appends the handler values (later reads cache
+        // wrappers such as `children` into the object, not into this array).
+        let std = super::var::debug_props_std(vm, o);
+        if let Some(v) = super::dom::registry::debug_props(vm, o) {
+            let mut a = ZArray::new();
+            for (k, val, _) in std {
+                // `zend_std_get_properties` lists initialized slots only
+                if val.is_undef() {
+                    continue;
+                }
+                a.set(k, val);
+            }
+            for (k, val, _) in v {
+                a.set(k, val);
+            }
+            return Some(a);
         }
-        return Some(a);
     }
     if super::classobj::is_weakmap(o) && for_debug {
         // zend_weakmap_get_properties_for: ["key" => obj, "value" => val] pairs
@@ -1120,6 +1134,84 @@ pub fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Zval
     None
 }
 
+/// `dom_modern_nodelist_read_dimension`, `dom_modern_nodemap_read_dimension`
+/// and `dom_html_collection_read_dimension`.
+fn modern_list_read(vm: &mut Vm, o: &ZObj, d: &Zval, quiet: bool) -> Zval {
+    use super::dom::nodelist as nl;
+    match nl::modern_offset(vm, o, d, quiet) {
+        None => Zval::Null,
+        Some(nl::ModernOffset::Index(index)) => nl::list_item(vm, o, index),
+        Some(nl::ModernOffset::Name(name)) => {
+            if nl::is_html_collection(o) {
+                super::dom::methods::collection_named_item_value(vm, o, d)
+            } else if nl::is_modern_named_map(o) {
+                nl::named_item(vm, o, name.as_bytes(), None)
+            } else {
+                // a NodeList has no named lookup
+                nl::illegal_offset(vm, o, d, quiet);
+                Zval::Null
+            }
+        }
+    }
+}
+
+/// `dom_nodelist_read_dimension` / `dom_nodemap_read_dimension`, shared by
+/// reads and write fetches.
+fn legacy_list_read(vm: &mut Vm, o: &ZObj, d: &Zval) -> Zval {
+    use super::dom::nodelist as nl;
+    let index = match d.deref() {
+        Zval::Long(l) => l,
+        Zval::Double(f) => crate::vm::ops::dval_to_lval_silent(f),
+        Zval::Bool(b) => b as i64,
+        Zval::Null | Zval::Undef => 0,
+        Zval::Str(st) => match crate::vm::ops::is_numeric_str(&st, true) {
+            Some(crate::vm::ops::NumInfo {
+                num: crate::vm::ops::Num::Long(l),
+                ..
+            }) => l,
+            Some(crate::vm::ops::NumInfo {
+                num: crate::vm::ops::Num::Double(f),
+                ..
+            }) => crate::vm::ops::dval_to_lval_cap(f),
+            None => {
+                // only a map supports named lookup
+                return if nl::is_legacy_named_map(o) {
+                    nl::named_item(vm, o, st.as_bytes(), None)
+                } else {
+                    Zval::Null
+                };
+            }
+        },
+        _ => return Zval::Null,
+    };
+    if nl::is_legacy_named_map(o) && !(0..=i32::MAX as i64).contains(&index) {
+        vm.value_error("must be between 0 and 2147483647");
+        return Zval::Null;
+    }
+    nl::list_item(vm, o, index)
+}
+
+/// `dom_modern_nodelist_has_dimension` and its map/collection siblings.
+fn modern_list_isset(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> bool {
+    use super::dom::nodelist as nl;
+    let exists = match nl::modern_offset(vm, o, d, true) {
+        None => return false,
+        Some(nl::ModernOffset::Index(index)) => index >= 0 && index < nl::list_length(vm, o),
+        Some(nl::ModernOffset::Name(name)) => {
+            if nl::is_html_collection(o) {
+                super::dom::methods::collection_named_item_exists(vm, o, d)
+            } else if nl::is_modern_named_map(o) {
+                !nl::named_item(vm, o, name.as_bytes(), None).is_null()
+            } else {
+                nl::illegal_offset(vm, o, d, true);
+                return false;
+            }
+        }
+    };
+    // nodes are never empty
+    if empty { !exists } else { exists }
+}
+
 pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> {
     if let Some(v) = super::ffi::dim_read(vm, o, d) {
         return Some(v);
@@ -1135,38 +1227,14 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
             }),
         );
     }
+    // dom_modern_nodelist / dom_modern_nodemap / dom_html_collection
+    // read_dimension: a rejected offset is a TypeError, not a null result
+    if super::dom::nodelist::is_modern_list(o) {
+        return Some(modern_list_read(vm, o, d, is));
+    }
     // dom_nodelist / dom_namednodemap read_dimension: `$list[0]`
     if super::dom::nodelist::is_list(o) {
-        // `dom_nodelist_read_dimension` turns a non-numeric string into a
-        // null result, while `dom_html_collection_read_dimension` asks
-        // namedItem; neither raises for an unexpected offset type
-        let index = match d.deref() {
-            Zval::Long(l) => Some(l),
-            Zval::Double(f) => Some(crate::vm::ops::dval_to_lval_silent(f)),
-            Zval::Bool(b) => Some(b as i64),
-            Zval::Null | Zval::Undef => Some(0),
-            Zval::Str(st) => match crate::vm::ops::is_numeric_str(&st, false) {
-                Some(crate::vm::ops::NumInfo {
-                    num: crate::vm::ops::Num::Long(l),
-                    ..
-                }) => Some(l),
-                _ => {
-                    if super::dom::nodelist::is_html_collection(o) {
-                        return Some(super::dom::methods::collection_named_item_value(vm, o, d));
-                    }
-                    if super::dom::nodelist::is_modern_named_map(o) {
-                        return Some(super::dom::nodelist::named_item(vm, o, st.as_bytes(), None));
-                    }
-                    None
-                }
-            },
-            _ => None,
-        };
-        let Some(i) = index else {
-            return Some(Zval::Null);
-        };
-        // a W fetch hands back a reference: the item itself, not a copy
-        return Some(super::dom::nodelist::list_item(vm, o, i));
+        return Some(legacy_list_read(vm, o, d));
     }
     if let Some(v) = super::pdo::dim_read(vm, o, d, is) {
         return Some(v);
@@ -1240,15 +1308,22 @@ pub fn dim_write_fetch_hook(
     }
     // `$list[0]->textContent = ...`: a write fetch must not reach the
     // "Cannot use object of type DOMNodeList as array" error
-    if super::dom::nodelist::is_list(o) {
+    if super::dom::nodelist::is_modern_list(o) {
         let Some(d) = d else {
-            vm.plain_error("Cannot access DOMNodeList without offset");
+            vm.plain_error(format!("Cannot append to {}", o.class_name().c_str()));
             return Some(Zval::Undef);
         };
-        let Some(crate::array::Key::Int(i)) = crate::vm::ops::zval_to_key_silent(d) else {
-            return Some(Zval::Null);
+        return Some(modern_list_read(vm, o, d, false));
+    }
+    if super::dom::nodelist::is_list(o) {
+        let Some(d) = d else {
+            vm.plain_error(format!(
+                "Cannot access {} without offset",
+                o.class_name().c_str()
+            ));
+            return Some(Zval::Undef);
         };
-        return Some(super::dom::nodelist::list_item(vm, o, i));
+        return Some(legacy_list_read(vm, o, d));
     }
     if super::classobj::is_weakmap(o) {
         // W/RW keeps a reference into the table (`$map[$k][] = ...`)
@@ -1380,30 +1455,31 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
             !item.is_null()
         });
     }
-    // `dom_nodelist_has_dimension` / `dom_html_collection_has_dimension`
+    if super::dom::nodelist::is_modern_list(o) {
+        return Some(modern_list_isset(vm, o, d, empty));
+    }
+    // `dom_nodelist_has_dimension` / `dom_nodemap_has_dimension`
     if super::dom::nodelist::is_list(o) {
         // a non-numeric string names nothing on a NodeList (and is ignored);
-        // on an HTMLCollection it asks namedItem
+        // on a NamedNodeMap it asks the named lookup
         let index = match d.deref() {
             Zval::Long(l) => Some(l),
             Zval::Double(f) => Some(crate::vm::ops::dval_to_lval_silent(f)),
             Zval::Bool(b) => Some(b as i64),
             Zval::Null | Zval::Undef => Some(0),
-            Zval::Str(st) => match crate::vm::ops::is_numeric_str(&st, false) {
+            Zval::Str(st) => match crate::vm::ops::is_numeric_str(&st, true) {
                 Some(crate::vm::ops::NumInfo {
                     num: crate::vm::ops::Num::Long(l),
                     ..
                 }) => Some(l),
-                _ => {
-                    if super::dom::nodelist::is_html_collection(o) {
-                        let found = super::dom::methods::collection_named_item_exists(vm, o, d);
-                        return Some(if empty { !found } else { found });
-                    }
-                    if super::dom::nodelist::is_modern_named_map(o) {
-                        let found = matches!(
-                            super::dom::nodelist::named_item(vm, o, st.as_bytes(), None),
-                            Zval::Obj(_)
-                        );
+                Some(crate::vm::ops::NumInfo {
+                    num: crate::vm::ops::Num::Double(f),
+                    ..
+                }) => Some(crate::vm::ops::dval_to_lval_cap(f)),
+                None => {
+                    if super::dom::nodelist::is_legacy_named_map(o) {
+                        let found =
+                            !super::dom::nodelist::named_item(vm, o, st.as_bytes(), None).is_null();
                         return Some(if empty { !found } else { found });
                     }
                     None

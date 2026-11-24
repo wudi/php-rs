@@ -97,6 +97,16 @@ pub enum FeIter {
         first: bool,
         h: IterHandle,
     },
+    /// DOM's own C iterator (`php_dom_get_iterator`): foreach uses the class's
+    /// get_iterator handler, so no visible InternalIterator is allocated.
+    DomList {
+        list: ZObj,
+        index: i64,
+        /// `iterator->curobj`
+        current: Option<Zval>,
+        first: bool,
+        h: IterHandle,
+    },
     /// Iterator object
     Iter {
         obj: ZObj,
@@ -318,6 +328,37 @@ impl Vm {
                         self.throw_error(
                             "Error",
                             "An iterator cannot be used with foreach by reference",
+                        );
+                        return;
+                    }
+                    // `php_dom_get_iterator`: DOM list classes hand the engine
+                    // their own iterator, so foreach never creates the visible
+                    // InternalIterator `getIterator()` would.
+                    if crate::builtins::dom::nodelist::is_list(&o)
+                        && !crate::builtins::dom::nodelist::is_token_list(&o)
+                    {
+                        if by_ref {
+                            self.plain_error(
+                                "An iterator cannot be used with foreach by reference",
+                            );
+                            return;
+                        }
+                        let h = IterHandle::take();
+                        let Some(first) = crate::builtins::dom::nodelist::iter_first_item(self, &o)
+                        else {
+                            self.frames[fi].ip = op.jmp;
+                            return;
+                        };
+                        self.set_iter(
+                            fi,
+                            slot,
+                            FeIter::DomList {
+                                list: o,
+                                index: 0,
+                                current: Some(first),
+                                first: true,
+                                h,
+                            },
                         );
                         return;
                     }
@@ -1103,6 +1144,34 @@ impl Vm {
                 }
                 *first = false;
                 ahead.clone().map(|v| (Zval::Long(*pos), v))
+            }
+            FeIter::DomList {
+                list,
+                index,
+                current,
+                first,
+                h: _,
+            } => {
+                if !*first {
+                    // `php_dom_iterator_move_forward`: build the next wrapper
+                    // while the previous one is still held, then release it.
+                    let prev = current.take();
+                    *index += 1;
+                    *current = crate::builtins::dom::nodelist::iter_advance(
+                        self,
+                        list,
+                        *index,
+                        prev.as_ref(),
+                    );
+                    drop(prev);
+                }
+                *first = false;
+                current.clone().map(|v| {
+                    (
+                        crate::builtins::dom::nodelist::current_key(list, *index, current.as_ref()),
+                        v,
+                    )
+                })
             }
             FeIter::Iter { obj, first, h: _ } => {
                 // a RecursiveIteratorIterator subclass with a C-level iterator

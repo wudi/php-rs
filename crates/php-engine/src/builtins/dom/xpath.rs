@@ -505,6 +505,11 @@ pub fn create_document_type(
     system_id: &[u8],
 ) -> Zval {
     let modern = impl_obj.ce().lcname.as_bytes() == b"dom\\implementation";
+    // `xmlValidateQName` (domimplementation.c): only the modern API rejects it
+    if modern && !crate::builtins::xml_names::qname(qname) {
+        super::node::throw_dom_err(vm, super::node::DomErr::Namespace, true);
+        return Zval::Null;
+    }
     let name = cstr(qname);
     let pid = cstr(public_id);
     let sid = cstr(system_id);
@@ -541,27 +546,76 @@ pub fn create_document_type(
 }
 
 /// `DOMImplementation::createDocument(?string $namespace, string $qualifiedName, ?DOMDocumentType $doctype = null)`.
-pub fn create_document(vm: &mut Vm, uri: Option<&[u8]>, qname: &[u8]) -> Zval {
+pub fn create_document(
+    vm: &mut Vm,
+    uri: Option<&[u8]>,
+    qname: &[u8],
+    doctype: Option<&ZObj>,
+    modern: bool,
+) -> Zval {
+    use super::node::{DomErr, throw_dom_err};
+    // the doctype must be an unowned DocumentType
+    let dtd = match doctype {
+        Some(obj) => {
+            let Some(node) = super::node_of(obj) else {
+                return Zval::Null;
+            };
+            if super::node_type(node) == super::XML_DOCUMENT_TYPE_NODE {
+                vm.arg_value_error(3, "is an invalid DocumentType object");
+                return Zval::Null;
+            }
+            if !unsafe { ffi::php_dom_shim_node_doc(node) }.is_null() {
+                throw_dom_err(vm, DomErr::WrongDocument, true);
+                return Zval::Null;
+            }
+            Some((obj, node))
+        }
+        None => None,
+    };
+    let mut parts = None;
+    if !qname.is_empty() {
+        // the modern API separates an invalid name from a namespace error
+        if modern && !crate::builtins::xml_names::qname(qname) {
+            throw_dom_err(vm, DomErr::InvalidCharacter, true);
+            return Zval::Null;
+        }
+        match document::check_qname(qname, uri) {
+            Ok(v) => parts = Some(v),
+            Err(_) => {
+                throw_dom_err(vm, DomErr::Namespace, true);
+                return Zval::Null;
+            }
+        }
+    }
     let version = cstr(b"1.0");
     let docp = unsafe { ffi::xmlNewDoc(version.as_ptr()) };
     if docp.is_null() {
         return Zval::Null;
     }
-    if !qname.is_empty() {
-        let (prefix, local) = match document::check_qname(qname, uri) {
-            Ok(v) => v,
-            Err(_) => {
-                unsafe { ffi::xmlFreeDoc(docp) };
-                return Zval::Null;
-            }
+    if modern {
+        let encoding = cstr(b"UTF-8");
+        unsafe {
+            ffi::php_dom_shim_doc_set_encoding(
+                docp,
+                ffi::php_dom_shim_xml_strdup(encoding.as_ptr().cast()),
+            )
         };
+    }
+    if let Some((_, node)) = dtd {
+        unsafe { ffi::php_dom_shim_doc_attach_dtd(docp, node.cast()) };
+    }
+    if let Some((prefix, local)) = parts {
         let ln = cstr(&local);
         let root = unsafe {
             ffi::xmlNewDocNode(docp, std::ptr::null_mut(), ln.as_ptr(), std::ptr::null())
         };
         if !root.is_null() {
-            if let Some(uri) = uri {
-                let ns = document::get_ns(root, uri, prefix.as_deref());
+            if let Some(uri) = uri.filter(|u| !u.is_empty()) {
+                let ns = if modern {
+                    super::methods::modern_mapper_ns(docp, uri, prefix.as_deref())
+                } else {
+                    document::get_ns(root, uri, prefix.as_deref(), false)
+                };
                 if !ns.is_null() {
                     unsafe { ffi::xmlSetNs(root, ns) };
                 }
@@ -569,7 +623,10 @@ pub fn create_document(vm: &mut Vm, uri: Option<&[u8]>, qname: &[u8]) -> Zval {
             unsafe { ffi::xmlDocSetRootElement(docp, root) };
         }
     }
-    let docref = DocRef::new(docp, false);
+    let docref = DocRef::new(docp, modern);
+    if let Some((obj, _)) = dtd {
+        obj.native(|d: &mut NodeData| d.doc = docref.clone());
+    }
     let Some((kind, ce)) = class_for_node_in_doc(vm, docp as *mut ffi::xmlNode, &docref) else {
         return Zval::Null;
     };

@@ -175,12 +175,13 @@ pub(super) fn parse_memory(
         opts |= ffi::XML_PARSE_RECOVER;
     }
     if as_html {
-        // `dom_load_html`: htmlCreate*ParserCtxt, then the same error bridge
-        let src = crate::zval::prefix_nul(source).to_vec();
+        // `dom_load_html`: htmlCreate*ParserCtxt, then the same error bridge.
+        // The full length is passed: an embedded NUL is data, not a terminator
+        // (libxml2's HTML parser turns it into a space).
         let ctxt = unsafe {
             ffi::php_dom_shim_html_create_ctxt(
-                src.as_ptr() as *const c_char,
-                src.len() as c_int,
+                source.as_ptr() as *const c_char,
+                source.len() as c_int,
                 std::ptr::null(),
             )
         };
@@ -257,7 +258,8 @@ pub fn parse_file(
     source: &[u8],
     options: i64,
 ) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
-    parse_file_with_encoding(vm, props, source, options, None, false)
+    let (doc, errors, _) = parse_file_with_encoding(vm, props, source, options, None, false);
+    (doc, errors)
 }
 
 pub fn parse_simplexml_file(
@@ -265,7 +267,9 @@ pub fn parse_simplexml_file(
     source: &[u8],
     options: i64,
 ) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
-    parse_file_with_encoding(vm, &DocProps::default(), source, options, None, true)
+    let (doc, errors, _) =
+        parse_file_with_encoding(vm, &DocProps::default(), source, options, None, true);
+    (doc, errors)
 }
 
 pub(super) fn parse_file_with_encoding(
@@ -275,7 +279,9 @@ pub(super) fn parse_file_with_encoding(
     options: i64,
     encoding: Option<*mut c_void>,
     simplexml: bool,
-) -> (Option<*mut ffi::xmlDoc>, ParseErrors) {
+) -> (Option<*mut ffi::xmlDoc>, ParseErrors, bool) {
+    // the third field distinguishes a malformed document (`DOM_DOCUMENT_MALFORMED`)
+    // from one that could not be opened at all
     let mut errors = ParseErrors::default();
     let validate = props.validateonparse;
     let resolve_externals = props.resolveexternals;
@@ -308,7 +314,7 @@ pub(super) fn parse_file_with_encoding(
     let input = if let Some(path) = file_uri {
         let decoded = crate::builtins::string::url_decode(path, false);
         if decoded.contains(&0) {
-            return (None, errors);
+            return (None, errors, false);
         }
         decoded
     } else if scheme.is_none() {
@@ -319,7 +325,7 @@ pub(super) fn parse_file_with_encoding(
     let src = cstr(&input);
     let resolved = unsafe { ffi::php_dom_shim_valid_file_path(src.as_ptr().cast()) };
     if resolved.is_null() {
-        return (None, errors);
+        return (None, errors, false);
     }
     let url = if simplexml {
         let uri = unsafe { ffi::xmlCanonicPath(cstr(source).as_ptr()) };
@@ -355,7 +361,7 @@ pub(super) fn parse_file_with_encoding(
     }
     unsafe { libc::free(resolved as *mut _) };
     if ctxt.is_null() {
-        return (None, errors);
+        return (None, errors, false);
     }
     unsafe {
         ffi::php_dom_shim_push_errors(
@@ -395,7 +401,7 @@ pub(super) fn parse_file_with_encoding(
         None
     };
     unsafe { ffi::xmlFreeParserCtxt(ctxt) };
-    (ret, errors)
+    (ret, errors, !well_formed && !recover)
 }
 
 /// `dom_load_html`'s file branch: `htmlCreateFileParserCtxt` plus the shared
@@ -586,9 +592,46 @@ pub fn check_qname(qname: &[u8], uri: Option<&[u8]>) -> Result<(Option<Vec<u8>>,
     Ok((prefix, local))
 }
 
+/// `dom_validate_and_extract`: the WHATWG qualified-name rules of the modern
+/// API. A malformed name is an Invalid Character Error here, and the reserved
+/// `xml`/`xmlns` prefixes are rejected up front.
+pub fn validate_and_extract(
+    qname: &[u8],
+    uri: Option<&[u8]>,
+) -> Result<(Option<Vec<u8>>, Vec<u8>), DomErr> {
+    let uri = uri.unwrap_or(b"");
+    let qname = crate::zval::prefix_nul(qname);
+    if !crate::builtins::xml_names::qname(qname) {
+        return Err(DomErr::InvalidCharacter);
+    }
+    let (prefix, local) = match qname.iter().position(|&b| b == b':') {
+        Some(i) => (Some(qname[..i].to_vec()), qname[i + 1..].to_vec()),
+        None => (None, qname.to_vec()),
+    };
+    if prefix.is_some() && uri.is_empty() {
+        return Err(DomErr::Namespace);
+    }
+    if uri != b"http://www.w3.org/XML/1998/namespace" && prefix.as_deref() == Some(b"xml") {
+        return Err(DomErr::Namespace);
+    }
+    let xmlns_uri = b"http://www.w3.org/2000/xmlns/";
+    if (qname == b"xmlns" || prefix.as_deref() == Some(b"xmlns")) && uri != xmlns_uri {
+        return Err(DomErr::Namespace);
+    }
+    if uri == xmlns_uri && qname != b"xmlns" && prefix.as_deref() != Some(b"xmlns") {
+        return Err(DomErr::Namespace);
+    }
+    Ok((prefix, local))
+}
+
 /// `dom_get_ns`: find or create a namespace declaration for `href` with
 /// `prefix` in `node`'s scope.
-pub fn get_ns(node: *mut ffi::xmlNode, href: &[u8], prefix: Option<&[u8]>) -> *mut ffi::xmlNs {
+pub fn get_ns(
+    node: *mut ffi::xmlNode,
+    href: &[u8],
+    prefix: Option<&[u8]>,
+    follow_spec: bool,
+) -> *mut ffi::xmlNs {
     if node.is_null() {
         return std::ptr::null_mut();
     }
@@ -606,6 +649,18 @@ pub fn get_ns(node: *mut ffi::xmlNode, href: &[u8], prefix: Option<&[u8]>) -> *m
         if have_prefix == want {
             return found;
         }
+    }
+    // `dom_get_ns` rejects the reserved prefixes unless the URI matches; the
+    // modern namespace mapper has no such rule (validate_and_extract already
+    // enforced the spec's reserved-prefix rules).
+    const XML_NS: &[u8] = b"http://www.w3.org/XML/1998/namespace";
+    const XMLNS_NS: &[u8] = b"http://www.w3.org/2000/xmlns/";
+    if !follow_spec
+        && ((prefix == Some(b"xml".as_slice()) && href != XML_NS)
+            || (prefix == Some(b"xmlns".as_slice()) && href != XMLNS_NS)
+            || (href == XMLNS_NS && prefix != Some(b"xmlns".as_slice())))
+    {
+        return std::ptr::null_mut();
     }
     unsafe { ffi::php_dom_shim_new_ns(node, h.as_ptr(), pp as *const u8) }
 }

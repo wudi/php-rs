@@ -21,6 +21,8 @@ const NO_CTORLESS: &[&[u8]] = &[
     b"closure",
     b"curlhandle",
     b"curlmultihandle",
+    b"dom\\htmldocument",
+    b"dom\\xmldocument",
     b"fiber",
     b"fibererror",
     b"generator",

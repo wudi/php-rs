@@ -437,6 +437,12 @@ fn frame_children(f: &crate::vm::Frame, out: &mut Vec<Key>) {
                     zval_key(v, out);
                 }
             }
+            crate::vm::iter::FeIter::DomList { list, current, .. } => {
+                out.push(Key::Obj(list.as_ptr()));
+                if let Some(v) = current {
+                    zval_key(v, out);
+                }
+            }
             crate::vm::iter::FeIter::Props { obj, .. }
             | crate::vm::iter::FeIter::Dll { obj, .. }
             | crate::vm::iter::FeIter::SplArr { obj, .. }

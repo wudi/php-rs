@@ -22,12 +22,14 @@ pub enum ListKind {
     Children,
     /// element children only (`children`, HTMLCollection)
     ElementChildren,
-    /// `getElementsByTagName`: descendants with this qualified name
-    TagName(Vec<u8>),
+    /// `getElementsByTagName`: descendants with this qualified name. The flag
+    /// selects the spec's qualified-name match; the legacy API compares the
+    /// local name only.
+    TagName(Vec<u8>, bool),
     /// `getElementsByTagNameNS`
     TagNameNs(Option<Vec<u8>>, Vec<u8>),
-    /// `getElementsByClassName`
-    ClassName(Vec<u8>),
+    /// `getElementsByClassName`; the flag is the document's quirks mode
+    ClassName(Vec<u8>, bool),
     /// an element's `attributes`
     Attributes,
     /// the DTD's entity or notation hash
@@ -42,7 +44,9 @@ pub enum ListKind {
 pub struct ListData {
     pub base: Cell<*mut ffi::xmlNode>,
     pub doc: Rc<DocRef>,
-    /// A document-less DTD is owned by its wrapper, not by DocRef.
+    /// `dom_nnodemap_object::baseobj`: the list looks its base node up
+    /// through this owner on every access, so re-loading a document swaps the
+    /// tree under lists taken from it before the reload.
     owner: Option<Zval>,
     pub kind: ListKind,
     /// `dom_nnodemap_object::cached_length`, only for the debug dump
@@ -50,60 +54,78 @@ pub struct ListData {
 }
 
 impl ListData {
-    pub fn items(&self, vm: &mut Vm, _owner: &ZObj) -> Vec<Zval> {
-        let base = self.base.get();
-        // an explicit node list (an XPath result) has no base node
-        if base.is_null() && !matches!(self.kind, ListKind::Nodes(_)) {
-            return Vec::new();
+    /// `dom_object_get_node(map->baseobj)` and that wrapper's current document.
+    pub(crate) fn live(&self) -> (*mut ffi::xmlNode, Rc<DocRef>) {
+        if let Some(Zval::Obj(o)) = &self.owner
+            && let Some(n) = node_of(o)
+        {
+            let d = docref_of(o).unwrap_or_else(|| self.doc.clone());
+            return (n, d);
         }
-        let mut out = Vec::new();
+        (self.base.get(), self.doc.clone())
+    }
+
+    /// Visit the node entries in order without creating wrappers, so `length`
+    /// and `item()` do not hand out handles for entries nobody looks at.
+    fn scan(&self, mut f: impl FnMut(*mut ffi::xmlNode, &Rc<DocRef>) -> bool) {
+        let (base, doc) = self.live();
+        // `dom_nodelist_iter_start_first_child` re-resolves an entity
+        // reference's borrowed declaration before walking it.
+        super::sync_entity_ref(base);
+        // an explicit node list (an XPath result) has no base node
+        if base.is_null() {
+            return;
+        }
         match &self.kind {
             ListKind::Children => {
                 let mut c = node_children(base);
                 while !c.is_null() {
-                    out.push(create_object_in(vm, c, self.doc.clone()));
+                    if !f(c, &doc) {
+                        return;
+                    }
                     c = node_next(c);
                 }
             }
             ListKind::ElementChildren => {
                 let mut c = node_children(base);
                 while !c.is_null() {
-                    if node_type(c) == XML_ELEMENT_NODE {
-                        out.push(create_object_in(vm, c, self.doc.clone()));
+                    if node_type(c) == XML_ELEMENT_NODE && !f(c, &doc) {
+                        return;
                     }
                     c = node_next(c);
                 }
             }
-            ListKind::TagName(want) => {
+            ListKind::TagName(want, match_qname) => {
                 for c in node::descendants(base) {
-                    if qname_eq(c, want) {
-                        out.push(create_object_in(vm, c, self.doc.clone()));
+                    if qname_eq(c, want, *match_qname) && !f(c, &doc) {
+                        return;
                     }
                 }
             }
             ListKind::TagNameNs(ns, local) => {
                 for c in node::descendants(base) {
-                    if local_name_eq(c, local) && ns_eq(c, ns.as_deref()) {
-                        out.push(create_object_in(vm, c, self.doc.clone()));
+                    if local_name_eq(c, local) && ns_eq(c, ns.as_deref()) && !f(c, &doc) {
+                        return;
                     }
                 }
             }
-            ListKind::ClassName(want) => {
+            ListKind::ClassName(want, quirks) => {
                 let classes = split_classes(want);
                 for c in node::descendants(base) {
-                    if !classes.is_empty() && element_has_classes(c, &classes) {
-                        out.push(create_object_in(vm, c, self.doc.clone()));
+                    if !classes.is_empty()
+                        && element_has_classes(c, &classes, *quirks)
+                        && !f(c, &doc)
+                    {
+                        return;
                     }
                 }
             }
             ListKind::Attributes => {
                 let mut a = unsafe { ffi::php_dom_shim_node_properties(base) } as *mut ffi::xmlAttr;
                 while !a.is_null() {
-                    out.push(create_object_in(
-                        vm,
-                        a as *mut ffi::xmlNode,
-                        self.doc.clone(),
-                    ));
+                    if !f(a as *mut ffi::xmlNode, &doc) {
+                        return;
+                    }
                     a = unsafe { ffi::php_dom_shim_attr_next(a) };
                 }
             }
@@ -111,34 +133,116 @@ impl ListData {
                 let dtd = base as *mut ffi::xmlDtd;
                 let ht = unsafe { ffi::php_dom_shim_dtd_entities(dtd) };
                 for n in hash_nodes(ht) {
-                    out.push(create_object_in(vm, n, self.doc.clone()));
-                }
-            }
-            ListKind::DtdNotations => {
-                // `dom_map_get_notation_item`: each entry is materialised as a
-                // stand-alone XML_NOTATION_DECL node (`create_notation`)
-                let dtd = base as *mut ffi::xmlDtd;
-                let ht = unsafe { ffi::php_dom_shim_dtd_notations(dtd) };
-                for n in hash_nodes(ht) {
-                    let notation = unsafe {
-                        ffi::php_dom_shim_create_notation(
-                            ffi::php_dom_shim_notation_name(n as *const _),
-                            ffi::php_dom_shim_notation_public_id(n as *const _),
-                            ffi::php_dom_shim_notation_system_id(n as *const _),
-                        )
-                    };
-                    if !notation.is_null() {
-                        out.push(create_object_in(vm, notation, self.doc.clone()));
+                    if !f(n, &doc) {
+                        return;
                     }
                 }
             }
+            _ => {}
+        }
+    }
+
+    fn count(&self) -> i64 {
+        match &self.kind {
+            ListKind::Nodes(nodes) => nodes.len() as i64,
             ListKind::ClassTokens(tokens) => {
+                let (base, _) = self.live();
                 let mut tokens = tokens.borrow_mut();
                 tokens.refresh(base);
-                out.extend(tokens.slots.iter().flatten().cloned().map(Zval::Str));
+                tokens.slots.iter().flatten().count() as i64
             }
-            ListKind::Nodes(nodes) => out.extend(nodes.iter().cloned()),
+            ListKind::DtdNotations => {
+                let (base, _) = self.live();
+                let dtd = base as *mut ffi::xmlDtd;
+                let ht = unsafe { ffi::php_dom_shim_dtd_notations(dtd) };
+                hash_nodes(ht).len() as i64
+            }
+            _ => {
+                let mut n = 0;
+                self.scan(|_, _| {
+                    n += 1;
+                    true
+                });
+                n
+            }
         }
+    }
+
+    fn item_at(&self, vm: &mut Vm, index: usize) -> Option<Zval> {
+        match &self.kind {
+            ListKind::Nodes(nodes) => nodes.get(index).cloned(),
+            ListKind::ClassTokens(tokens) => {
+                let (base, _) = self.live();
+                let mut tokens = tokens.borrow_mut();
+                tokens.refresh(base);
+                tokens
+                    .slots
+                    .iter()
+                    .flatten()
+                    .nth(index)
+                    .cloned()
+                    .map(Zval::Str)
+            }
+            // `dom_map_get_notation_item`: the entry is materialised as a
+            // stand-alone XML_NOTATION_DECL node (`create_notation`)
+            ListKind::DtdNotations => {
+                let (base, doc) = self.live();
+                if base.is_null() {
+                    return None;
+                }
+                let dtd = base as *mut ffi::xmlDtd;
+                let ht = unsafe { ffi::php_dom_shim_dtd_notations(dtd) };
+                let n = *hash_nodes(ht).get(index)?;
+                let notation = unsafe {
+                    ffi::php_dom_shim_create_notation(
+                        ffi::php_dom_shim_notation_name(n as *const _),
+                        ffi::php_dom_shim_notation_public_id(n as *const _),
+                        ffi::php_dom_shim_notation_system_id(n as *const _),
+                    )
+                };
+                (!notation.is_null()).then(|| create_object_in(vm, notation, doc))
+            }
+            _ => {
+                let mut i = 0;
+                let mut out = None;
+                self.scan(|n, doc| {
+                    if i == index {
+                        out = Some(create_object_in(vm, n, doc.clone()));
+                        false
+                    } else {
+                        i += 1;
+                        true
+                    }
+                });
+                out
+            }
+        }
+    }
+
+    pub fn items(&self, vm: &mut Vm, _owner: &ZObj) -> Vec<Zval> {
+        if let ListKind::Nodes(nodes) = &self.kind {
+            return nodes.clone();
+        }
+        let mut out = Vec::new();
+        if let ListKind::ClassTokens(tokens) = &self.kind {
+            let (base, _) = self.live();
+            let mut tokens = tokens.borrow_mut();
+            tokens.refresh(base);
+            out.extend(tokens.slots.iter().flatten().cloned().map(Zval::Str));
+            return out;
+        }
+        if matches!(self.kind, ListKind::DtdNotations) {
+            let mut i = 0;
+            while let Some(item) = self.item_at(vm, i) {
+                out.push(item);
+                i += 1;
+            }
+            return out;
+        }
+        self.scan(|n, doc| {
+            out.push(create_object_in(vm, n, doc.clone()));
+            true
+        });
         out
     }
 }
@@ -161,18 +265,36 @@ fn hash_nodes(ht: *mut std::os::raw::c_void) -> Vec<*mut ffi::xmlNode> {
     out
 }
 
-pub fn qname_eq(n: *mut ffi::xmlNode, want: &[u8]) -> bool {
+pub fn qname_eq(n: *mut ffi::xmlNode, want: &[u8], match_qname: bool) -> bool {
     if want == b"*" {
         return true;
     }
-    // a qualified name matches either name or prefix:name
-    let q = qualified_name(n, false);
-    if q == want {
-        return true;
+    if !match_qname {
+        return node_name_bytes(n) == want;
     }
-    // the C code compares local name + prefix separately; an unprefixed
-    // element matches its local name
-    node_name_bytes(n) == want && node_prefix(n).is_none()
+    // `dom_match_qualified_name_for_tag_name_equality`: in an HTML document an
+    // element in the HTML namespace is matched against the lowercased query.
+    let lower;
+    let want = if unsafe {
+        let doc = ffi::php_dom_shim_node_doc(n);
+        !doc.is_null()
+            && ffi::php_dom_shim_doc_type(doc) == XML_HTML_DOCUMENT_NODE
+            && ffi::php_dom_shim_ns_is_html(n) != 0
+    } {
+        lower = want.to_ascii_lowercase();
+        &lower[..]
+    } else {
+        want
+    };
+    // `dom_match_qualified_name_according_to_spec`: a prefixed element only
+    // matches `prefix:local`, an unprefixed one only its local name
+    match node_prefix(n) {
+        Some(prefix) if !prefix.is_empty() => want
+            .strip_prefix(prefix.as_slice())
+            .and_then(|rest| rest.strip_prefix(b":"))
+            .is_some_and(|local| local == node_name_bytes(n)),
+        _ => node_name_bytes(n) == want,
+    }
 }
 
 fn local_name_eq(n: *mut ffi::xmlNode, local: &[u8]) -> bool {
@@ -195,7 +317,8 @@ fn ns_eq(n: *mut ffi::xmlNode, ns: Option<&[u8]>) -> bool {
 /// An attribute read as a string (`dom_element_class_name_read` /
 /// `dom_element_id_read`): "" when absent.
 pub fn element_string_attr(n: *mut ffi::xmlNode, name: &[u8]) -> crate::zval::Zval {
-    match element_attribute(n, name) {
+    // `dom_element_reflected_attribute_read` uses `xmlGetNoNsProp`
+    match element_attribute_no_ns(n, name) {
         Some(v) => crate::zval::Zval::Str(crate::zval::ZStr::from_slice(&v)),
         None => crate::zval::Zval::Str(crate::zval::ZStr::empty()),
     }
@@ -315,12 +438,20 @@ fn split_classes(v: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn element_has_classes(n: *mut ffi::xmlNode, want: &[Vec<u8>]) -> bool {
+fn element_has_classes(n: *mut ffi::xmlNode, want: &[Vec<u8>], quirks: bool) -> bool {
     let Some(v) = element_attribute(n, b"class") else {
         return false;
     };
     let have = split_classes(&v);
-    want.iter().all(|w| have.iter().any(|h| h == w))
+    want.iter().all(|w| {
+        have.iter().any(|h| {
+            if quirks {
+                h.eq_ignore_ascii_case(w)
+            } else {
+                h == w
+            }
+        })
+    })
 }
 
 pub fn element_attribute(n: *mut ffi::xmlNode, name: &[u8]) -> Option<Vec<u8>> {
@@ -386,9 +517,7 @@ fn new_list_object(
         d.base.set(base);
         d.doc = doc.clone();
         d.kind = kind.clone();
-        if doc.ptr().is_null() && node_of(owner).is_some_and(|n| node_type(n) == XML_DTD_NODE) {
-            d.owner = Some(Zval::Obj(owner.clone()));
-        }
+        d.owner = Some(Zval::Obj(owner.clone()));
     });
     Zval::Obj(o)
 }
@@ -415,13 +544,24 @@ pub fn new_child_list(vm: &mut Vm, owner: &ZObj, base: *mut ffi::xmlNode) -> Zva
 /// `dom_parent_node_children_read`: an HTMLCollection of element children.
 pub fn new_element_list(vm: &mut Vm, owner: &ZObj, base: *mut ffi::xmlNode) -> Zval {
     if follows_spec(owner) {
-        new_list_object(
+        // the modern collection is cached in the node (`[SameObject]`)
+        if let Some(v) = owner
+            .native(|d: &mut NodeData| d.children_list.clone())
+            .flatten()
+        {
+            return v;
+        }
+        let v = new_list_object(
             vm,
             b"Dom\\HTMLCollection",
             owner,
             base,
             ListKind::ElementChildren,
-        )
+        );
+        if matches!(v, Zval::Obj(_)) {
+            owner.native(|d: &mut NodeData| d.children_list = Some(v.clone()));
+        }
+        v
     } else {
         let class = b"DOMNodeList";
         new_list_object(vm, class, owner, base, ListKind::ElementChildren)
@@ -527,6 +667,7 @@ pub fn iter_create_extra() -> crate::object::Extra {
     crate::object::Extra::Native(Box::new(ListIterData {
         list: None,
         index: 0,
+        current: None,
         _wrapper: Some(crate::object::IterHandle::take()),
     }))
 }
@@ -565,7 +706,14 @@ pub(crate) fn token_offset(vm: &mut Vm, o: &ZObj, offset: &Zval, quiet: bool) ->
         }
         _ => {}
     }
-    let ty = match &offset {
+    illegal_offset(vm, o, &offset, quiet);
+    None
+}
+
+/// `zend_illegal_container_offset`.
+pub(crate) fn illegal_offset(vm: &mut Vm, o: &ZObj, offset: &Zval, quiet: bool) {
+    let offset = offset.deref();
+    let ty = match offset {
         Zval::Obj(object) => object.class_name().c_str(),
         _ => offset.type_name().to_owned(),
     };
@@ -578,11 +726,10 @@ pub(crate) fn token_offset(vm: &mut Vm, o: &ZObj, offset: &Zval, quiet: bool) ->
         "TypeError",
         format!("Cannot access offset of type {ty} {context}"),
     );
-    None
 }
 
 pub(super) fn token_value(o: &ZObj) -> Zval {
-    let elem = list_data(o, |d| d.base.get()).unwrap_or(std::ptr::null_mut());
+    let elem = list_data(o, |d| d.live().0).unwrap_or(std::ptr::null_mut());
     let value = if elem.is_null() {
         Vec::new()
     } else {
@@ -601,7 +748,7 @@ pub(super) fn set_token_value(o: &ZObj, elem: *mut ffi::xmlNode, value: &[u8]) {
         preserve_attribute_children(ffi::xmlHasNsProp(elem, name.as_ptr(), std::ptr::null()));
         ffi::xmlSetNsProp(elem, std::ptr::null_mut(), name.as_ptr(), value.as_ptr());
     }
-    list_data(o, |d| d.doc.bump());
+    list_data(o, |d| d.live().1.bump());
 }
 
 /// `Dom\HTMLCollection`, whose dimension read also accepts a name.
@@ -616,15 +763,47 @@ pub fn is_modern_named_map(o: &ZObj) -> bool {
     )
 }
 
+pub fn is_legacy_named_map(o: &ZObj) -> bool {
+    o.ce().lcname.as_bytes() == b"domnamednodemap"
+}
+
+/// A `Dom\*` list: illegal offsets use Zend's generic container error.
+pub fn is_modern_list(o: &ZObj) -> bool {
+    is_modern_named_map(o) || is_html_collection(o) || o.ce().lcname.as_bytes() == b"dom\\nodelist"
+}
+
+pub(crate) enum ModernOffset {
+    Index(i64),
+    Name(crate::zval::ZStr),
+}
+
+/// `dom_modern_nodelist_get_index` shared by the modern list, map and
+/// collection dimension handlers. `None` means the offset was rejected and
+/// the TypeError already thrown.
+pub(crate) fn modern_offset(vm: &mut Vm, o: &ZObj, d: &Zval, quiet: bool) -> Option<ModernOffset> {
+    let value = d.deref();
+    match &value {
+        Zval::Long(value) => Some(ModernOffset::Index(*value)),
+        Zval::Double(value) => Some(ModernOffset::Index(vm.dval_to_lval_safe(*value))),
+        Zval::Str(value) => Some(match crate::array::Key::from_zstr(value) {
+            crate::array::Key::Int(index) => ModernOffset::Index(index),
+            crate::array::Key::Str(_) => ModernOffset::Name(value.clone()),
+        }),
+        _ => {
+            illegal_offset(vm, o, d, quiet);
+            None
+        }
+    }
+}
+
 /// `php_dom_get_nodelist_length` / `php_dom_get_namednodemap_length`.
-pub fn list_length(vm: &mut Vm, o: &ZObj) -> i64 {
-    let items = list_items(vm, o);
-    items.len() as i64
+pub fn list_length(_vm: &mut Vm, o: &ZObj) -> i64 {
+    list_probe(o).map_or(0, |probe| probe.with_data(|data| data.count()))
 }
 
 pub fn list_items(vm: &mut Vm, o: &ZObj) -> Vec<Zval> {
-    let base_and_kind = list_data(o, |d| (d.base.get(), d.kind.clone(), d.doc.clone()));
-    let Some((base, kind, doc)) = base_and_kind else {
+    let base_and_kind = list_data(o, |d| ((d.live()), d.kind.clone()));
+    let Some(((base, doc), kind)) = base_and_kind else {
         return Vec::new();
     };
     let probe = ListProbe { base, doc, kind };
@@ -638,7 +817,7 @@ struct ListProbe {
 }
 
 impl ListProbe {
-    fn items(&self, vm: &mut Vm, owner: &ZObj) -> Vec<Zval> {
+    fn with_data<R>(&self, f: impl FnOnce(&ListData) -> R) -> R {
         let data = ListData {
             base: Cell::new(self.base),
             doc: self.doc.clone(),
@@ -646,16 +825,52 @@ impl ListProbe {
             kind: self.kind.clone(),
             cached_length: Cell::new(-1),
         };
-        data.items(vm, owner)
+        f(&data)
     }
+
+    fn items(&self, vm: &mut Vm, owner: &ZObj) -> Vec<Zval> {
+        self.with_data(|data| data.items(vm, owner))
+    }
+}
+
+/// `php_dom_get_iterator`'s initial `get_item(0)`; `Dom\TokenList` iterates
+/// from its token slots instead.
+pub fn iter_first_item(vm: &mut Vm, list: &ZObj) -> Option<Zval> {
+    if is_token_list(list) {
+        return None;
+    }
+    list_probe(list)?.with_data(|data| data.item_at(vm, 0))
+}
+
+fn list_probe(o: &ZObj) -> Option<ListProbe> {
+    let ((base, doc), kind) = list_data(o, |d| (d.live(), d.kind.clone()))?;
+    Some(ListProbe { base, doc, kind })
+}
+
+/// The iterator's next item: `php_dom_iterator_move_forward` follows
+/// `curnode->next` for legacy childNodes/attributes, otherwise get_item(index).
+pub fn iter_advance(vm: &mut Vm, list: &ZObj, index: i64, prev: Option<&Zval>) -> Option<Zval> {
+    let Some(probe) = list_probe(list) else {
+        return None;
+    };
+    if !probe.doc.modern.get()
+        && matches!(probe.kind, ListKind::Children | ListKind::Attributes)
+        && let Some(Zval::Obj(prev)) = prev
+        && let Some(node) = node_of(prev)
+    {
+        let next = node_next(node);
+        return (!next.is_null()).then(|| create_object_in(vm, next, probe.doc.clone()));
+    }
+    probe.with_data(|data| data.item_at(vm, index.max(0) as usize))
 }
 
 pub fn list_item(vm: &mut Vm, o: &ZObj, index: i64) -> Zval {
     if index < 0 {
         return Zval::Null;
     }
-    let items = list_items(vm, o);
-    items.get(index as usize).cloned().unwrap_or(Zval::Null)
+    list_probe(o)
+        .and_then(|probe| probe.with_data(|data| data.item_at(vm, index as usize)))
+        .unwrap_or(Zval::Null)
 }
 
 /// `getNamedItem` / `getNamedItemNS` on an attribute map or DTD map.
@@ -692,6 +907,50 @@ pub fn named_item(vm: &mut Vm, o: &ZObj, name: &[u8], ns: Option<&[u8]>) -> Zval
                     ffi::php_dom_shim_notation_public_id(entry.cast()),
                     ffi::php_dom_shim_notation_system_id(entry.cast()),
                 )
+            }
+        };
+        return create_object_in(vm, node, doc);
+    }
+    // `DOMNamedNodeMap` over attributes (`php_dom_obj_map_attributes`): the NS
+    // form is libxml2's namespace lookup, the plain form is `xmlHasProp` for
+    // the legacy classes or the spec qualified-name match for the modern ones.
+    if let Some((base, doc)) = list_data(o, |d| {
+        matches!(d.kind, ListKind::Attributes).then(|| d.live())
+    })
+    .flatten()
+    {
+        // a modern empty namespace is the same as giving no namespace at all
+        let ns = ns.filter(|n| !(n.is_empty() && doc.modern.get()));
+        let node = unsafe {
+            match ns {
+                Some(ns) => {
+                    let a = ffi::xmlHasNsProp(base, cstr(name).as_ptr(), cstr(ns).as_ptr());
+                    if !a.is_null() && node_type(a.cast()) == XML_ATTRIBUTE_DECL {
+                        std::ptr::null_mut()
+                    } else {
+                        a.cast()
+                    }
+                }
+                None if doc.modern.get() => {
+                    // HTML-namespace element in an HTML document: fold first
+                    let raw = crate::zval::prefix_nul(name);
+                    let want = if ffi::php_dom_shim_doc_is_html(doc.ptr()) != 0
+                        && node_ns_href(base).as_deref() == Some(XHTML_NS)
+                    {
+                        raw.to_ascii_lowercase()
+                    } else {
+                        raw.to_vec()
+                    };
+                    let mut a = ffi::php_dom_shim_node_properties(base);
+                    while !a.is_null() {
+                        if qname_eq(a, &want, true) {
+                            return create_object_in(vm, a, doc);
+                        }
+                        a = ffi::php_dom_shim_attr_next(a as *const ffi::xmlAttr).cast();
+                    }
+                    std::ptr::null_mut()
+                }
+                None => ffi::xmlHasProp(base, cstr(name).as_ptr()).cast(),
             }
         };
         return create_object_in(vm, node, doc);
@@ -738,6 +997,9 @@ pub fn named_item(vm: &mut Vm, o: &ZObj, name: &[u8], ns: Option<&[u8]>) -> Zval
 pub struct ListIterData {
     pub list: Option<ZObj>,
     pub index: i64,
+    /// `iterator->curobj`: the object handed out last. Holding it keeps the
+    /// node alive once its declaration is detached from the DTD.
+    pub current: Option<Zval>,
     /// `zend_iterator_init` takes a store handle for the C wrapper
     pub _wrapper: Option<crate::object::IterHandle>,
 }
@@ -746,6 +1008,7 @@ pub fn iter_create(_vm: &mut Vm, _ce: &Rc<crate::class::ClassEntry>) -> Extra {
     Extra::Native(Box::new(ListIterData {
         list: None,
         index: 0,
+        current: None,
         _wrapper: Some(crate::object::IterHandle::take()),
     }))
 }
@@ -754,18 +1017,11 @@ pub fn is_list_iter(o: &ZObj) -> bool {
     o.native::<ListIterData, ()>(|_| ()).is_some()
 }
 
-fn item_count(vm: &mut Vm, it: &ZObj) -> i64 {
-    let Some(list) = it.native(|d: &mut ListIterData| d.list.clone()).flatten() else {
-        return 0;
-    };
-    list_items(vm, &list).len() as i64
-}
-
-fn current_item(vm: &mut Vm, it: &ZObj) -> Option<Zval> {
-    let (list, index) = it.native(|d: &mut ListIterData| (d.list.clone(), d.index))?;
-    let Some(list) = list else { return None };
-    let items = list_items(vm, &list);
-    items.get(index.max(0) as usize).cloned()
+/// `dom_token_list_it_funcs` has a rewind function; `php_dom_iterator_funcs`
+/// (node lists and maps) does not.
+pub fn is_token_list_iter(o: &ZObj) -> bool {
+    o.native(|d: &mut ListIterData| d.list.as_ref().is_some_and(is_token_list))
+        .unwrap_or(false)
 }
 
 pub fn iter_rewind(_vm: &mut Vm, o: &ZObj) -> bool {
@@ -781,17 +1037,18 @@ fn token_iterator<R>(o: &ZObj, f: impl FnOnce(&TokenSet, &mut i64) -> R) -> Opti
 }
 
 pub fn iter_valid(vm: &mut Vm, o: &ZObj) -> bool {
+    let _ = vm;
     if let Some(valid) = token_iterator(o, |tokens, index| {
         *index = tokens.valid_position(*index as usize) as i64;
         (*index as usize) < tokens.slots.len()
     }) {
         return valid;
     }
-    let index = o.native(|d: &mut ListIterData| d.index).unwrap_or(0);
-    index < item_count(vm, o)
+    o.native(|d: &mut ListIterData| d.current.is_some())
+        .unwrap_or(false)
 }
 
-pub fn iter_next(_vm: &mut Vm, o: &ZObj) {
+pub fn iter_next(vm: &mut Vm, o: &ZObj) {
     if token_iterator(o, |tokens, index| {
         let current = *index as usize;
         let valid = tokens.valid_position(current);
@@ -801,10 +1058,47 @@ pub fn iter_next(_vm: &mut Vm, o: &ZObj) {
             valid as i64
         };
     })
-    .is_none()
+    .is_some()
     {
-        o.native(|d: &mut ListIterData| d.index += 1);
+        return;
     }
+    // `php_dom_iterator_move_forward`: index moves first, then the next object
+    // is produced from the previous one.
+    o.native(|d: &mut ListIterData| {
+        let Some(prev) = d.current.take() else { return };
+        d.index += 1;
+        let Some(list) = d.list.clone() else { return };
+        d.current = iter_advance(vm, &list, d.index, Some(&prev));
+    });
+}
+
+/// `php_dom_iterator_current_key`: a named node map (attributes, DTD hash
+/// maps) is keyed by the node's name, everything else by the position.
+pub fn current_key(list: &ZObj, index: i64, current: Option<&Zval>) -> Zval {
+    let Some((named, modern)) = list_data(list, |l| {
+        (
+            matches!(
+                l.kind,
+                ListKind::Attributes | ListKind::DtdEntities | ListKind::DtdNotations
+            ),
+            l.doc.modern.get(),
+        )
+    }) else {
+        return Zval::Null;
+    };
+    if !named {
+        return Zval::Long(index);
+    }
+    if let Some(Zval::Obj(cur)) = current
+        && let Some(n) = node_of(cur)
+    {
+        return if modern && node_type(n) == XML_ATTRIBUTE_NODE {
+            bstr(&qualified_name(n, false))
+        } else {
+            bstr(&node_name_bytes(n))
+        };
+    }
+    Zval::Null
 }
 
 pub fn iter_key(o: &ZObj) -> Zval {
@@ -813,10 +1107,18 @@ pub fn iter_key(o: &ZObj) -> Zval {
     }) {
         return Zval::Long(key);
     }
-    Zval::Long(o.native(|d: &mut ListIterData| d.index).unwrap_or(0))
+    let Some((list, index, current)) =
+        o.native(|d: &mut ListIterData| (d.list.clone(), d.index, d.current.clone()))
+    else {
+        return Zval::Null;
+    };
+    match list {
+        Some(list) => current_key(&list, index, current.as_ref()),
+        None => Zval::Null,
+    }
 }
 
-pub fn iter_current(vm: &mut Vm, o: &ZObj) -> Zval {
+pub fn iter_current(_vm: &mut Vm, o: &ZObj) -> Zval {
     if let Some(item) = token_iterator(o, |tokens, index| {
         tokens
             .slots
@@ -826,10 +1128,9 @@ pub fn iter_current(vm: &mut Vm, o: &ZObj) -> Zval {
     }) {
         return item.map_or(Zval::Null, Zval::Str);
     }
-    if !iter_valid(vm, o) {
-        return Zval::Null;
-    }
-    current_item(vm, o).unwrap_or(Zval::Null)
+    o.native(|d: &mut ListIterData| d.current.clone())
+        .flatten()
+        .unwrap_or(Zval::Null)
 }
 
 /// Human-readable list for `var_dump` (the `(object value omitted)` entries).
@@ -960,28 +1261,119 @@ pub fn html_body_head(vm: &mut Vm, owner: &ZObj, _doc_node: *mut ffi::xmlNode, b
     Zval::Null
 }
 
-/// `Dom\HTMLDocument::$title`: the text of the first `<title>` under `<head>`.
+/// `Dom\Document::$title`: the first HTML-namespaced `<title>` in tree order,
+/// or the first SVG one under a `<svg>` root.
 pub fn html_title(vm: &mut Vm, owner: &ZObj, doc_node: *mut ffi::xmlNode) -> Zval {
     let _ = (vm, doc_node);
     let docp = doc_of(owner);
     if docp.is_null() {
         return Zval::Str(crate::zval::ZStr::empty());
     }
-    let root = unsafe { ffi::xmlDocGetRootElement(docp) };
-    if root.is_null() {
-        return Zval::Str(crate::zval::ZStr::empty());
-    }
-    let head = find_child_element(root, b"head");
-    if head.is_null() {
-        return Zval::Str(crate::zval::ZStr::empty());
-    }
-    let title = find_child_element(head, b"title");
+    let title = first_title_element(docp);
     if title.is_null() {
         return Zval::Str(crate::zval::ZStr::empty());
     }
-    Zval::Str(crate::zval::ZStr::from_slice(&node::node_content_bytes(
-        title,
-    )))
+    Zval::Str(crate::zval::ZStr::from_slice(
+        &strip_collapse_ascii_whitespace(&child_text_content(title)),
+    ))
+}
+
+pub const XHTML_NS: &[u8] = b"http://www.w3.org/1999/xhtml";
+pub const SVG_NS: &[u8] = b"http://www.w3.org/2000/svg";
+
+pub fn in_ns(n: *const ffi::xmlNode, href: &[u8]) -> bool {
+    node_ns_href(n).as_deref() == Some(href)
+}
+
+/// `php_dom_next_in_tree_order`: pre-order walk, descending into elements only.
+pub fn next_in_tree_order(mut n: *mut ffi::xmlNode) -> *mut ffi::xmlNode {
+    if node_type(n) == XML_ELEMENT_NODE {
+        let c = node_children(n);
+        if !c.is_null() {
+            return c;
+        }
+    }
+    loop {
+        let s = node_next(n);
+        if !s.is_null() {
+            return s;
+        }
+        n = node_parent(n);
+        if n.is_null() {
+            return n;
+        }
+    }
+}
+
+/// The first `<title>` in the SVG namespace under a `<svg>` root.
+pub fn svg_title_element(root: *mut ffi::xmlNode) -> *mut ffi::xmlNode {
+    let mut n = node_children(root);
+    while !n.is_null() {
+        if node_type(n) == XML_ELEMENT_NODE && in_ns(n, SVG_NS) && node_name_bytes(n) == b"title" {
+            return n;
+        }
+        n = node_next(n);
+    }
+    n
+}
+
+/// `dom_get_title_element` or `dom_get_svg_title_element`, depending on the root.
+pub fn first_title_element(docp: *mut ffi::xmlDoc) -> *mut ffi::xmlNode {
+    let root = unsafe { ffi::xmlDocGetRootElement(docp) };
+    if root.is_null() {
+        return root;
+    }
+    if node_name_bytes(root) == b"svg" && in_ns(root, SVG_NS) {
+        return svg_title_element(root);
+    }
+    let mut n = unsafe { ffi::php_dom_shim_doc_children(docp) };
+    while !n.is_null() {
+        if node_type(n) == XML_ELEMENT_NODE && in_ns(n, XHTML_NS) && node_name_bytes(n) == b"title"
+        {
+            return n;
+        }
+        n = next_in_tree_order(n);
+    }
+    n
+}
+
+/// `dom_get_child_text_content`: direct text and CDATA children only.
+pub fn child_text_content(n: *mut ffi::xmlNode) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut c = node_children(n);
+    while !c.is_null() {
+        let t = node_type(c);
+        if t == XML_TEXT_NODE || t == XML_CDATA_SECTION_NODE {
+            out.extend_from_slice(&node::node_content_bytes(c));
+        }
+        c = node_next(c);
+    }
+    out
+}
+
+/// `dom_strip_and_collapse_ascii_whitespace`.
+pub fn strip_collapse_ascii_whitespace(bytes: &[u8]) -> Vec<u8> {
+    fn is_ws(c: u8) -> bool {
+        matches!(c, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && is_ws(bytes[i]) {
+            i += 1;
+        }
+        if i == bytes.len() {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(b' ');
+        }
+        while i < bytes.len() && !is_ws(bytes[i]) {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 impl crate::object::NativeData for ListData {
@@ -1004,6 +1396,9 @@ impl crate::object::NativeData for ListIterData {
     fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
         if let Some(o) = &self.list {
             visit(&Zval::Obj(o.clone()));
+        }
+        if let Some(current) = &self.current {
+            visit(current);
         }
     }
 }

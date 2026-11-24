@@ -535,26 +535,43 @@ fn serialize(
             XML_ELEMENT_NODE => {
                 let inherited_bindings = bindings.clone();
 
+                // Step 11: when the default namespace in scope is already the
+                // element's namespace, its prefix is not used.
+                let inherited_default = bindings.get(b"".as_slice()).cloned().unwrap_or_default();
                 let original_prefix = node_prefix(node).unwrap_or_default();
                 let mut prefix = original_prefix.clone();
                 let namespace = node_ns_href(node).unwrap_or_default();
+                let inherited_ns_matches = !namespace.is_empty() && inherited_default == namespace;
+                if inherited_ns_matches {
+                    prefix = if namespace == XML {
+                        b"xml".to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                }
                 let html = namespace == b"http://www.w3.org/1999/xhtml";
                 let local = node_name_bytes(node);
-                if local.contains(&b':') || (namespace.is_empty() && !prefix.is_empty()) {
+                // `saveXML()` serializes without the well-formed flag, so a
+                // colon in the local name is emitted as-is; the innerHTML
+                // path is checked by `fragment_is_well_formed` beforehand.
+                if namespace.is_empty() && !prefix.is_empty() {
                     return None;
                 }
                 let first_attr = unsafe { ffi::php_dom_shim_node_properties(node) };
                 let mut attr = first_attr;
                 let mut default_declaration = None;
+                let mut default_value = None;
                 let mut explicit_element_binding = false;
+                // `dom_recording_the_namespace_information`: the element's own
+                // declarations constrain which prefixes it may use.
+                let mut local_decls = BTreeMap::new();
                 while !attr.is_null() {
                     if node_ns_href(attr).as_deref() == Some(XMLNS) {
                         let attr_prefix = node_prefix(attr);
                         let attr_name = node_name_bytes(attr);
                         let child = node_children(attr);
                         if attr_prefix.is_none() && attr_name == b"xmlns" {
-                            if !prefix.is_empty()
-                                || default_declaration.is_some()
+                            if default_declaration.is_some()
                                 || node_type(child) != XML_TEXT_NODE
                                 || !node_next(child).is_null()
                             {
@@ -562,11 +579,15 @@ fn serialize(
                             }
                             let uri = node::node_content_bytes(child);
                             default_declaration = Some(uri == namespace && uri != XML);
-                        } else if attr_prefix.as_deref() == Some(b"xmlns")
-                            && attr_name == prefix
-                            && node::node_content_bytes(child) == namespace
-                        {
-                            explicit_element_binding = true;
+                            default_value = Some(uri);
+                        } else if attr_prefix.as_deref() == Some(b"xmlns") {
+                            if node_type(child) == XML_TEXT_NODE && node_next(child).is_null() {
+                                let uri = node::node_content_bytes(child);
+                                local_decls.insert(attr_name.to_vec(), uri.clone());
+                                if attr_name == prefix && uri == namespace {
+                                    explicit_element_binding = true;
+                                }
+                            }
                         }
                     }
                     attr = node_next(attr);
@@ -585,7 +606,11 @@ fn serialize(
                     }
                     ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
                 }
-                if default_declaration != Some(true)
+                // A default declaration covers the element only when the
+                // element itself has no prefix.
+                let default_covers_element = prefix.is_empty() && default_declaration == Some(true);
+                let mut declared_here = false;
+                if !default_covers_element
                     && !explicit_element_binding
                     && bindings
                         .get(prefix.as_slice())
@@ -593,15 +618,49 @@ fn serialize(
                         .unwrap_or_default()
                         != namespace
                 {
-                    if let Some(candidate) = bindings
+                    let candidate = bindings
                         .iter()
                         .rev()
-                        .find_map(|(prefix, bound)| {
-                            (!prefix.is_empty() && *bound == namespace).then(|| prefix.clone())
+                        .find_map(|(bound_prefix, bound)| {
+                            (!bound_prefix.is_empty()
+                                && *bound == namespace
+                                && local_decls
+                                    .get(bound_prefix)
+                                    .is_none_or(|declared| *declared == namespace))
+                            .then(|| bound_prefix.clone())
                         })
                         .or(local_candidate)
-                    {
-                        prefix = candidate;
+                        // a declaration on this element names the namespace
+                        .or_else(|| {
+                            local_decls
+                                .iter()
+                                .find(|(_, declared)| declared.as_slice() == namespace.as_slice())
+                                .map(|(declared, _)| declared.clone())
+                        });
+                    match candidate {
+                        Some(candidate) => {
+                            if local_decls
+                                .get(&candidate)
+                                .is_some_and(|declared| *declared == namespace)
+                            {
+                                explicit_element_binding = true;
+                            }
+                            prefix = candidate;
+                        }
+                        // 12.5.1: a declaration on this element owns the prefix
+                        None if !prefix.is_empty() && local_decls.contains_key(&prefix) => {
+                            declared_here = true;
+                            loop {
+                                let generated = format!("ns{next_prefix}").into_bytes();
+                                next_prefix += 1;
+                                if !local_decls.contains_key(&generated) {
+                                    prefix = generated;
+                                    break;
+                                }
+                            }
+                        }
+                        // 12.5.2: the prefix gets declared on this element
+                        None => declared_here = true,
                     }
                 }
                 let mut name = prefix.clone();
@@ -653,12 +712,24 @@ fn serialize(
                     }
                     ns = unsafe { ffi::php_dom_shim_ns_next(ns) };
                 }
-                if default_declaration == Some(true) || explicit_element_binding {
+                if default_covers_element || explicit_element_binding {
                     record_binding(&mut bindings, &prefix, &namespace);
                 } else {
                     bind(&mut out, &mut bindings, &prefix, &namespace);
                 }
-                local_bindings.insert(prefix, namespace);
+                // Step 12.5.6: a prefixed element's default declaration is the
+                // default namespace inherited by its children.
+                if !prefix.is_empty()
+                    && let Some(value) = &default_value
+                {
+                    record_binding(&mut bindings, b"", value);
+                }
+                // A prefix fetched from an in-scope binding is not a declaration
+                // here, so attributes may still rebind it.
+                local_bindings.extend(local_decls);
+                if declared_here {
+                    local_bindings.insert(prefix.clone(), namespace.clone());
+                }
                 let mut attr = first_attr;
                 while !attr.is_null() {
                     if node_ns_href(attr).as_deref() == Some(XMLNS) {
@@ -692,13 +763,21 @@ fn serialize(
                     }
                     attr = node_next(attr);
                 }
+                let ignore_ns_decl = (inherited_ns_matches && default_value.is_some())
+                    || (prefix.is_empty()
+                        && default_value
+                            .as_deref()
+                            .is_some_and(|value| value != namespace.as_slice()));
                 attr = first_attr;
                 while !attr.is_null() {
                     if node_ns_href(attr).as_deref() == Some(XMLNS) {
                         let prefix = node_prefix(attr).unwrap_or_default();
                         let name = node_name_bytes(attr);
                         let emit = if prefix.is_empty() {
-                            default_declaration == Some(true)
+                            let uri = node::node_content_bytes(node_children(attr));
+                            default_value.is_some()
+                                && uri.as_slice() != XML
+                                && !(ignore_ns_decl && uri.as_slice() != namespace.as_slice())
                         } else {
                             let uri = node::node_content_bytes(node_children(attr));
                             uri != XML && inherited_bindings.get(&name) != Some(&uri)
@@ -711,9 +790,6 @@ fn serialize(
                         continue;
                     }
                     let name = node_name_bytes(attr);
-                    if name == b"xmlns" || name.contains(&b':') {
-                        return None;
-                    }
                     let mut prefix = node_prefix(attr).unwrap_or_default();
                     if let Some(uri) = node_ns_href(attr) {
                         if prefix == b"xmlns"
@@ -736,7 +812,13 @@ fn serialize(
                     attribute(&mut out, attr, &name, &prefix);
                     attr = node_next(attr);
                 }
-                let child = node_children(node);
+                // Step 18: a template's children come from its detached
+                // content fragment.
+                let child = if super::super::is_html_template(node) {
+                    super::super::templated_children(node)
+                } else {
+                    node_children(node)
+                };
                 if child.is_null() && options & serialize::LIBXML_NOEMPTYTAG == 0 {
                     if !html {
                         out.extend_from_slice(b"/>");
@@ -748,7 +830,9 @@ fn serialize(
                     }
                 }
                 out.push(b'>');
-                let formatted = depth.filter(|_| can_indent(child));
+                // `dom_xml_should_format_element` looks at `element->children`,
+                // not a template's detached content.
+                let formatted = depth.filter(|_| can_indent(node_children(node)));
                 events.push(Event::Close(name, formatted));
                 events.push(Event::Node(
                     child,

@@ -436,14 +436,24 @@ impl AsRef<[u8]> for StreamContents {
 
 /// `php_stream_open_wrapper_ex` as `file_get_contents` and friends use it.
 pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
-    read_all(vm, path, fname, false, false).map(StreamContents::into_vec)
+    read_all(vm, path, fname, false, false).map(|(c, _)| c.into_vec())
+}
+
+/// `open_for_read` plus the opened stream's `wrapperdata`, which the HTML
+/// loader sniffs for the HTTP Content-Type charset.
+pub(crate) fn open_for_read_meta(
+    vm: &mut Vm,
+    path: &[u8],
+    fname: &str,
+) -> Option<(Vec<u8>, Option<WrapperData>)> {
+    read_all(vm, path, fname, false, false).map(|(c, w)| (c.into_vec(), w))
 }
 
 /// `sha1_file`/`md5_file` fail when the read stops before EOF (a wrapper's
 /// `stream_read` returning "" with `stream_eof` false), which the copy
 /// helpers below do not care about.
 pub(crate) fn open_for_hash(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
-    read_all(vm, path, fname, false, true).map(StreamContents::into_vec)
+    read_all(vm, path, fname, false, true).map(|(c, _)| c.into_vec())
 }
 
 /// The same open with `STREAM_OPEN_FOR_INCLUDE` set, which is what makes a
@@ -453,7 +463,7 @@ pub(crate) fn open_for_read_include(
     path: &[u8],
     fname: &str,
 ) -> Option<StreamContents> {
-    read_all(vm, path, fname, true, false)
+    read_all(vm, path, fname, true, false).map(|(c, _)| c)
 }
 
 fn read_all(
@@ -462,7 +472,7 @@ fn read_all(
     fname: &str,
     for_include: bool,
     require_eof: bool,
-) -> Option<StreamContents> {
+) -> Option<(StreamContents, Option<WrapperData>)> {
     let o = open_wrapper_ex(
         vm,
         path,
@@ -475,6 +485,7 @@ fn read_all(
         for_include,
     )?;
     let mut s = o.into_stream(vm, path, true, false, fname);
+    let wrapper_data = s.wrapper_data.clone();
     let has_user_filter = s
         .read_filters
         .iter()
@@ -492,7 +503,7 @@ fn read_all(
         && s.rbuf.is_empty()
         && path_scheme(path).is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"phar"))
     {
-        return Some(phar.take_contents());
+        return Some((phar.take_contents(), wrapper_data));
     }
     if for_include && let StreamData::User(user) = &mut s.data {
         // zend_stream_fixup() disables read buffering and probes the stream
@@ -557,7 +568,7 @@ fn read_all(
             vm.include_streams.retain(|r| !Rc::ptr_eq(r, &resource));
             *resource.kind.borrow_mut() = ResourceKind::Closed;
         }
-        return ok.then_some(StreamContents::Owned(out));
+        return ok.then_some((StreamContents::Owned(out), wrapper_data));
     }
     let mut out = Vec::new();
     loop {
@@ -572,7 +583,7 @@ fn read_all(
             None => return None,
         }
     }
-    Some(StreamContents::Owned(out))
+    Some((StreamContents::Owned(out), wrapper_data))
 }
 
 /// `zend_stream_fixup` -> `php_stream_open_wrapper_ex` as the highlight and
