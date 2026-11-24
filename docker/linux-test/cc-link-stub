@@ -1,0 +1,6 @@
+#!/bin/sh
+# Compile commands pass through; link commands get the stub object appended so
+# symbols newer than bookworm's system libraries resolve. See link_stubs.c.
+case " $* " in *" -c "*) exec /usr/bin/cc "$@";; esac
+case "$*" in *" -o "*) exec /usr/bin/cc "$@" /opt/linkstub/link_stubs.o;; esac
+exec /usr/bin/cc "$@"

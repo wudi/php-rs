@@ -347,6 +347,7 @@ fn build_pdo_mysql() {
     let dir = Path::new("third_party/pdo_mysql");
     println!("cargo:rerun-if-env-changed=MYSQL_INCLUDE_DIR");
     println!("cargo:rerun-if-env-changed=MYSQL_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=PHPRS_MYSQL_SHIM_STUB");
     let linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
     let inc = std::env::var_os("MYSQL_INCLUDE_DIR")
         .map(PathBuf::from)
@@ -376,13 +377,16 @@ fn build_pdo_mysql() {
     {
         return;
     }
+    // PHPRS_MYSQL_SHIM_STUB selects a stand-in shim for builds whose system
+    // MySQL client lacks the API mysql_shim.c compiles against (the Debian
+    // test container; see docker/linux-test and docs/linux-testing.md).
+    let src = std::env::var_os("PHPRS_MYSQL_SHIM_STUB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.join("mysql_shim.c"));
     let mut b = cc::Build::new();
     b.include(&dir).include(inc);
-    b.file(dir.join("mysql_shim.c"));
-    println!(
-        "cargo:rerun-if-changed={}",
-        dir.join("mysql_shim.c").display()
-    );
+    b.file(&src);
+    println!("cargo:rerun-if-changed={}", src.display());
     println!(
         "cargo:rerun-if-changed={}",
         dir.join("mysql_shim.h").display()

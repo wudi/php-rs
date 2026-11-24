@@ -293,6 +293,15 @@ pkill -f 'tests/lang/045.php'      # afterwards, unconditionally
 
 `scripts/phpt.py` already kills its children on timeout, so it is safe.
 
+## Linux (Docker)
+
+The workspace only builds on macOS. To exercise `#[cfg(target_os = "linux")]`
+paths and php-src suites on Linux, use the container in
+[`docker/linux-test`](docker/linux-test) — the builder image, the Linux
+reference PHP image (which also supplies `stub_consts_linux.rs` and `REF_PHP`)
+and the link shims are described in
+[`docs/linux-testing.md`](docs/linux-testing.md).
+
 ## Adding behavior
 
 - One focused differential case per behavior under `tests/cases/<area>/`. No
