@@ -268,8 +268,12 @@ fn format(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Str(ZStr::empty());
     }
     let mut items: Vec<Vec<u16>> = Vec::with_capacity(arr.len());
-    for (_, v) in arr.iter() {
-        let s = vm.to_zstr(&v.deref()).unwrap_or_default();
+    for entry in arr.entry_cursors() {
+        let Some(value) = entry.query(|_, v| v.deref()) else {
+            continue;
+        };
+        let s = vm.to_zstr(&value).unwrap_or_default();
+        drop(value);
         match utf16_of(s.as_bytes()) {
             Some(u) => items.push(u),
             None => {

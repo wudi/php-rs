@@ -280,7 +280,8 @@ Ordinary queries do not promote storage. The actual integrated bucket remains
 32 bytes, each key/value slot 16 bytes, and the array header 160 bytes on 64-bit
 targets, enforced by compile-time assertions.
 
-The transitional `read_entry_at` requires `&mut ZArray` to install metadata.
+The versioned-bucket checkpoint's transitional `read_entry_at` required
+`&mut ZArray` to install metadata.
 Its `EntryRead` binds both immutable versions to that containing owner, and
 compile-fail examples prevent dropping or modifying the owner while reading.
 Private metadata handles alone are not additional PHP GC roots. This API does
@@ -291,14 +292,145 @@ payload. The next body/API migration must preserve owner lifetimes, detach
 storage before callback cleanup, and resolve native bucket positions anew;
 this representation change alone does not remove GC's shared-array unsafe.
 
-Complex borrowed loops still need immutable metadata views rather than an
-extra PHP owner. Examples include trace formatting across warnings, named
-argument validation, and array_map/filter/reduce/find callbacks. Merely cloning
-their PHP values can change callback-visible refcounts and COW. An additional
-layout-only model uses `KeySlot::Inline(Key) | Read(Rc<Key>)` beside the current
-16-byte ValueSlot shape; compile-time assertions retain 16 bytes for each slot
-and 32 bytes for the bucket. This is a layout proof, not an integrated storage
-implementation. Displaced inline values now move out without allocating a new
+### Shared-body array checkpoint
+
+`ArrayBody` is private, while `array_api.rs` exports owner-bound ArrayRead and
+EntryRead views. Pure queries/visitors retain short storage borrows and export
+owned results. Escaping reads promote immutable key/value versions without an
+extra PHP owner; Drop checking keeps the containing owner alive even when a
+read is only dropped. Public mutable element references and iterators have
+been removed. Short updates return displaced ownership, and recursive private
+result editors restore values during unwinding without holding a body borrow
+through recursion or PHP callbacks. Their filter/mbstring/unserialize callers
+were independently checked for unpublished-result ownership.
+
+An inline RefCell body is promoted once through a OnceCell into a shared Rust
+body only when a location escapes. BucketToken remains a weak buffer identity
+plus offset; its weak body source can be rebound across a genuine same-buffer
+rebuild. It never weakens or pins the PHP array header, preserving Rc COW and
+ArrayFetch's existing optional PHP pin. Slot::Array now addresses escaping
+main dimension fetches, dynamic frame symbols and SPL array dimensions through
+the original buffer, including after COW changes the parent variable. Growth,
+representation changes, header destruction and GC detach retire the buffer.
+Compaction/offset reuse can expose a different live value at the same position.
+Live temporary UNDEF slots are distinct from deleted buckets and packed gaps.
+
+Immediate ASSIGN_DIM already owns its separated header and RHS. Its short
+assignment helper captures an existing PHP reference before coercion, or
+replaces the element immediately; neither path needs a descriptor/shared-body
+allocation. Self-reference assignment likewise replaces immediately. This is
+important: an initial implementation promoted ordinary stores too, raising RSS
+for 200,000 one-element arrays from about 110 MB to 159 MB. The direct path
+removes that cost, with zero-allocation and cleanup-reentry regressions.
+
+Whole-slot replacement/removal moves the existing version into the shared
+16-byte DisplacedValue instead of copying a PHP payload merely to destroy it.
+Array/dynamic Slot replacement uses that path. Tests verify zero allocation,
+unchanged PHP owners and no false GC possible-root notification while an old
+reader remains. The collector visits arrays with pure closures and exchanges
+ownership before cleanup; `vm/gc.rs` now forbids unsafe code. Array storage,
+API and cursor modules also enforce `forbid(unsafe_code)`.
+
+Actual 64-bit layouts remain: body 136 bytes, storage 152, PHP header 160,
+bucket 32 and key/value slots 16 each. CursorMap boxes only its Vec wrapper
+under mem::pause; the original buffer stays charged and preserves Vec capacity
+and clone_from behavior. Its regression caught the different minimum capacities
+of Vec::clone and Vec::clone_from. Header reserve is eight bytes. The next-free
+value/presence split preserves an explicit i64::MIN. Native initialization is
+tracked separately from Rust Vec reservation in the unused high storage-flags
+bit. Empty COW copies reset data/index, initialization, internal pointer and
+capacity to the native minimum, preserving next-free and iterator linkage;
+a test checks growth retirement after eight subsequent inserts.
+
+Native rules were checked against php-src 50207d1f5ad:
+
+- SPL offset writes/unsets/appends/reference fetches mutate their actual backing
+  table. They no longer COW due to a temporary Rust Store Rc. getArrayCopy and
+  exchangeArray explicitly duplicate; __serialize shares its storage zval and
+  observes native writes. Constructor/exchange inputs duplicate when shared.
+  Replaced native-store cleanup occurs after the native-data borrow.
+- array_shift preserves its buffer: packed tables compact, mixed numeric-key
+  changes rehash, and string-only mixed tables retain holes. Cursor adjustment
+  occurs only when compaction moves positions. Deleted string keys release
+  immediately even if their bucket remains a hole. Focused probes caught and
+  fixed a repeated foreach element and an extra string-key owner.
+  array_unshift rebuilds and retires its original buffer.
+- Sort foreach identity and buffer identity are independent. Native value
+  sorts unpack an initialized packed buffer before comparisons. Non-renumbering
+  mixed sorts rebind the surviving buffer; renumbering and user sorts install
+  fresh storage. Empty/single-element key sorts return without conversion or
+  pointer reset; single-element native keep-key value sorts convert then return.
+  The focused pointer probe also fixes six pre-existing single-element results.
+
+Callbacks require native observation points, not arbitrary frozen payloads.
+Map/filter/reduce, PCRE subject/pattern loops, dump/export recursion, trace and
+named-argument diagnostics, list formatting and UConverter recursive results
+use cursors and explicit existing PHP copies. Encoding-list conversion moves
+a projected object directly into the method's existing this pin. The Fiber
+filter probe verifies an old callback argument but a post-callback selected
+value after another pending write completes. Array find retains a separate
+pre-existing gap: pinned C returns its pre-call args snapshot, while saved
+stage14 and this cursor path return the current bucket. It remains archived
+under stage15-fiber-find-*; it is not counted as a new pass or nondeterminism.
+Implementing its native argument-snapshot ownership contract remains separate.
+
+Validation on the final source:
+
+- 824 workspace Rust tests pass, 2 ignored; nine array compile-fail doctests
+  enforce owner/escape constraints. This includes 31 array-storage tests.
+- Default/reduced-provider checks and optimized builds have zero warnings;
+  all 17 optimized native ABI tests pass. Formatting and diff checks are clean.
+- All 1066 local cases match reference output and exit status. All 119 warm
+  cross-request HTTP status/body pairs match on each of macOS and Linux.
+- Linux rustc 1.100.0 passes all 31 optimized array tests and 8 location tests,
+  including actual integrated layouts and allocation accounting. Its eight
+  focused probes match complete reference output/exit 0. Temporary test
+  container removed; isolated Cargo/target volumes and saved binaries retained.
+- PHPT uses the same runner, 4 jobs and 60-second timeout for baseline/candidate.
+  Standard array (852): 826/17/9/0 to 827/16/9/0; only array_rand changes.
+  Zend (5436): 5268/35/130/3 to 5270/33/130/3; only the known random deprecated
+  class-constant and non-representable-float extra1 cases change. SPL (803)
+  stays 795/5/2/1. Linux sockets (122) stays 92/6/23/1. Counts are
+  pass/fail/skip/stale. No new deterministic suite failure was found.
+
+A final local run exposed a pre-existing OpenSSL test flake: random EC
+components can encode to 31 rather than 32 bytes. The captured pair differed
+only in scalar length, both exit 0. Over 2048 generated keys each, reference
+and saved stage14 both produce 31/32-byte components. Random generation still
+checks deterministic metadata; length assertions use a synthetic fixed P-256
+fixture with a 31-byte private scalar, preserving the encoding check. Reference,
+saved stage14 and candidate each reproduce identical output in three repeats.
+
+Same-path best-of-five CPU samples, stage14 to this checkpoint, ns/iteration:
+empty loop 16.90 to 17.62; calls 148.20 to 144.75; array reads 53.37 to 51.71;
+array writes 73.62 to 70.79; reference-array writes 111.84 to 112.58; property
+reads 55.08 to 53.62; property writes 68.27 to 67.92; property-dimension writes
+172.03 to 169.25; dynamic writes 91.18 to 93.62; static writes 115.54 to
+115.88; object-cycle GC 2807.00 to 2805.60; array-cycle GC 1434.05 to 1502.00.
+A second pair gives empty loop 16.83 to 16.04, array reads 53.53 to 52.16,
+array writes 72.82 to 70.88, dynamic writes 90.27 to 94.42, object GC 2743.70
+to 2754.70, and array GC 1402.30 to 1476.85. Dynamic writes and array GC retain
+roughly 3–5% regressions; the control loop changes direction on repeat, with
+no established cause. These samples do not establish performance neutrality.
+
+For the 200,000-array workload, all six runs report identical PHP live/peak
+usage (45,694,780 / 45,694,792 bytes). RSS samples are 110.23–110.28 MB baseline
+and 110.07–110.25 MB candidate. This workload does not establish general memory
+bounds. Measurements use the same executable path with candidate restoration
+hash-verified. Logs/binaries are under target/safe-kernel/stage16-*.
+
+Remaining work is active. Native SPL backing-object declared properties and
+WeakMap entries still produce Legacy locations. Source-object keepers do not
+necessarily pin the original backing object, and WeakMap entries move on
+remove/purge/growth. Their descriptors need original-owner/entry identities
+without another PHP owner. The existing object store's handles are reused and
+reset between requests; a generation validated against its existing Weak can
+prevent resurrection without adding a charged-object Weak. Then continue the
+remaining VM locations, explicit memory accounting, safe suspension ownership,
+C-style Rust ports including fileinfo, and narrow external-ABI exceptions.
+This checkpoint does not establish an unsafe-free kernel.
+
+Displaced inline values now move out without allocating a new
 immutable-read Rc merely to destroy them. `args::DisplacedValue` is a separate
 16-byte return value; `ValueRead` remains 8 bytes and ValueSlot remains 16.
 `Arguments::replace` returns `Option<DisplacedValue>` rather than an Argument

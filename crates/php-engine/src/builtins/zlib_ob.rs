@@ -69,11 +69,10 @@ fn find(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 fn server_var(vm: &mut Vm, name: &[u8]) -> Option<Zval> {
-    let slot = vm.var_slot(0, b"_SERVER");
-    let Zval::Arr(a) = &*slot else {
-        return None;
-    };
-    a.get_str(name).cloned()
+    vm.var_update(0, b"_SERVER", |slot| {
+        let Zval::Arr(a) = slot else { return None };
+        a.query_str(name, Zval::clone)
+    })
 }
 
 /// `php_zlib_output_encoding()`, for the handler path: it must also create

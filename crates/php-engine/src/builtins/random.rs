@@ -228,7 +228,8 @@ impl RandState {
             return false;
         }
         for i in 0..N {
-            let Some(Zval::Str(s)) = data.get_int(i as i64) else {
+            let s_entry = data.get_int(i as i64);
+            let Some(Zval::Str(s)) = s_entry.as_deref() else {
                 return false;
             };
             if s.len() != 8 {
@@ -239,11 +240,11 @@ impl RandState {
             };
             self.state[i] = u32::from_le_bytes(raw.try_into().unwrap());
         }
-        match data.get_int(N as i64) {
+        match data.get_int(N as i64).as_deref() {
             Some(Zval::Long(c)) if (0..=N as i64).contains(c) => self.count = *c as usize,
             _ => return false,
         }
-        match data.get_int(N as i64 + 1) {
+        match data.get_int(N as i64 + 1).as_deref() {
             Some(Zval::Long(0)) => self.php_mode = false,
             Some(Zval::Long(1)) => self.php_mode = true,
             _ => return false,
@@ -344,7 +345,8 @@ impl EngineState {
                 }
                 let mut w = [0u64; 2];
                 for (i, slot) in w.iter_mut().enumerate() {
-                    let Some(Zval::Str(s)) = data.get_int(i as i64) else {
+                    let s_entry = data.get_int(i as i64);
+                    let Some(Zval::Str(s)) = s_entry.as_deref() else {
                         return false;
                     };
                     if s.len() != 16 {
@@ -364,7 +366,8 @@ impl EngineState {
                 }
                 let mut raw = [0u8; 32];
                 for i in 0..4 {
-                    let Some(Zval::Str(s)) = data.get_int(i as i64) else {
+                    let s_entry = data.get_int(i as i64);
+                    let Some(Zval::Str(s)) = s_entry.as_deref() else {
                         return false;
                     };
                     if s.len() != 16 {
@@ -720,7 +723,10 @@ fn engine_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(Zval::Arr(d)) = args.first().map(|v| v.deref()) else {
         return Zval::Null;
     };
-    let (Some(Zval::Arr(members)), Some(Zval::Arr(state))) = (d.get_int(0), d.get_int(1)) else {
+    let (members_entry, state_entry) = (d.get_int(0), d.get_int(1));
+    let (Some(Zval::Arr(members)), Some(Zval::Arr(state))) =
+        (members_entry.as_deref(), state_entry.as_deref())
+    else {
         invalid_serial(vm, &ce);
         return Zval::Null;
     };
@@ -1149,7 +1155,7 @@ fn shuffle_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(Zval::Arr(a)) = args.first().map(|v| v.deref()) else {
         return Zval::Null;
     };
-    let mut vals: Vec<Zval> = a.values().cloned().collect();
+    let mut vals: Vec<Zval> = a.map_entries(|_, value| value.clone());
     let Some(e) = engine_of(vm) else {
         return Zval::Null;
     };
@@ -1290,7 +1296,8 @@ fn randomizer_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if d.len() != 1 {
         return fail(vm);
     }
-    let Some(Zval::Arr(members)) = d.get_int(0) else {
+    let members_entry = d.get_int(0);
+    let Some(Zval::Arr(members)) = members_entry.as_deref() else {
         return fail(vm);
     };
     let members = members.clone();

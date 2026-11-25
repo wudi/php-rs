@@ -164,7 +164,7 @@ fn want_storage(vm: &mut Vm, argno: usize, v: &Zval) -> Option<ZObj> {
 pub(crate) fn load_members(vm: &mut Vm, o: &ZObj, members: &Rc<ZArray>) {
     let ce = o.ce().clone();
     for (k, v) in members.iter() {
-        let Key::Str(s) = k else { continue };
+        let Key::Str(s) = &*k else { continue };
         let (_, plain) = crate::vm::objects::unmangle(s.as_bytes());
         match ce.slots.iter().find(|p| {
             crate::vm::objects::mangle_prop_name(p).as_bytes() == s.as_bytes()

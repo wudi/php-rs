@@ -1433,14 +1433,14 @@ impl Req {
 }
 
 fn opts_str(opts: Option<&Rc<ZArray>>, key: &str) -> Option<Vec<u8>> {
-    match opts?.get_str(key.as_bytes())? {
+    match &*opts?.get_str(key.as_bytes())? {
         Zval::Str(s) => Some(s.to_vec()),
         _ => None,
     }
 }
 
 fn opts_long(opts: Option<&Rc<ZArray>>, key: &str) -> Option<i64> {
-    match opts?.get_str(key.as_bytes())? {
+    match &*opts?.get_str(key.as_bytes())? {
         Zval::Long(l) => Some(*l),
         _ => None,
     }
@@ -1548,7 +1548,7 @@ fn parse_config(vm: &mut Vm, opts: Option<&Rc<ZArray>>) -> Option<Req> {
     };
 
     // encrypt_key, else the config's encrypt_rsa_key / encrypt_key ("no" disables)
-    req.priv_key_encrypt = match opts.and_then(|a| a.get_str(b"encrypt_key")) {
+    req.priv_key_encrypt = match opts.and_then(|a| a.get_str(b"encrypt_key")).as_deref() {
         Some(Zval::Bool(true)) => true,
         Some(_) => false,
         None => {
@@ -1748,7 +1748,7 @@ fn generate_private_key(vm: &mut Vm, req: &mut Req) -> Option<*mut sys::EVP_PKEY
 
 fn arr_bn(vm: &Vm, a: &ZArray, key: &str) -> *mut sys::BIGNUM {
     match a.get_str(key.as_bytes()) {
-        Some(v) => match v {
+        Some(v) => match &*v {
             Zval::Str(s) => unsafe {
                 sys::BN_bin2bn(
                     s.as_bytes().as_ptr(),
@@ -1757,7 +1757,7 @@ fn arr_bn(vm: &Vm, a: &ZArray, key: &str) -> *mut sys::BIGNUM {
                 )
             },
             other => {
-                let b = vm.zval_to_bytes_silent(other);
+                let b = vm.zval_to_bytes_silent(&other);
                 unsafe { sys::BN_bin2bn(b.as_ptr(), b.len() as c_int, std::ptr::null_mut()) }
             }
         },
@@ -2038,7 +2038,7 @@ fn pkey_init_ec(vm: &mut Vm, data: &ZArray) -> (*mut sys::EVP_PKEY, bool) {
                         bytes.len(),
                     ) > 0
                 };
-                match data.get_str(b"curve_name") {
+                match data.get_str(b"curve_name").as_deref() {
                     Some(Zval::Str(s)) if !s.is_empty() => {
                         nid = sys::OBJ_sn2nid(cstr(s).as_ptr());
                         if nid == NID_undef {
@@ -2118,7 +2118,7 @@ fn pkey_init_ec(vm: &mut Vm, data: &ZArray) -> (*mut sys::EVP_PKEY, bool) {
                             );
                             (n > 0).then_some(buf)
                         };
-                        match data.get_str(b"generator") {
+                        match data.get_str(b"generator").as_deref() {
                             Some(Zval::Str(s)) if !s.is_empty() => {
                                 if sys::EC_POINT_oct2point(
                                     group,
@@ -2149,7 +2149,8 @@ fn pkey_init_ec(vm: &mut Vm, data: &ZArray) -> (*mut sys::EVP_PKEY, bool) {
                                 }
                             }
                         }
-                        if let Some(Zval::Str(s)) = data.get_str(b"seed") {
+                        let s_entry = data.get_str(b"seed");
+                        if let Some(Zval::Str(s)) = s_entry.as_deref() {
                             if !s.is_empty()
                                 && (EC_GROUP_set_seed(group, s.as_ptr(), s.len()) == 0
                                     || !push_octet(c"seed", s))
@@ -2298,7 +2299,8 @@ fn pkey_curve_25519(name: &str, a: &ZArray) -> (*mut sys::EVP_PKEY, bool) {
         let has_priv = a.get_str(b"priv_key").is_some();
         let has_pub = a.get_str(b"pub_key").is_some();
         for key in ["priv_key", "pub_key"] {
-            if let Some(Zval::Str(s)) = a.get_str(key.as_bytes()) {
+            let s_entry = a.get_str(key.as_bytes());
+            if let Some(Zval::Str(s)) = s_entry.as_deref() {
                 if !s.is_empty() {
                     let n = if key == "priv_key" { c"priv" } else { c"pub" };
                     sys::OSSL_PARAM_BLD_push_octet_string(
@@ -2527,15 +2529,16 @@ fn pkey_from_zval(
             }
         };
         // zval_try_get_string: a throwing __toString aborts the conversion
-        passphrase = Some(match phrase {
+        passphrase = Some(match &*phrase {
             Zval::Str(s) => s.to_vec(),
             other => match vm.to_zstr(&other) {
                 Some(s) => s.to_vec(),
                 None => return None,
             },
         });
-        match a.get_int(0) {
-            Some(v) => val = v.clone(),
+        drop(phrase);
+        match a.query_int(0, Zval::clone) {
+            Some(v) => val = v,
             None => {
                 vm.value_error("Key array must be of the form array(0 => key, 1 => phrase)");
                 return None;
@@ -2639,7 +2642,8 @@ fn openssl_pkey_new(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             ("x448", true),
             ("ed448", true),
         ] {
-            let Some(Zval::Arr(sub)) = a.get_str(name.as_bytes()) else {
+            let sub_entry = a.get_str(name.as_bytes());
+            let Some(Zval::Arr(sub)) = sub_entry.as_deref() else {
                 continue;
             };
             if is_curve {
@@ -4139,7 +4143,7 @@ fn setup_verify(vm: &mut Vm, calist: Option<&Rc<ZArray>>) -> Option<*mut sys::X5
         for (_, item) in list.iter() {
             // zval_try_get_string: a throwing __toString aborts the whole call,
             // and the store is freed (this is what memory_leak_x509_store tests).
-            let Some(path) = string_data(vm, item) else {
+            let Some(path) = string_data(vm, &item) else {
                 unsafe { sys::X509_STORE_free(store) };
                 return None;
             };
@@ -4497,12 +4501,12 @@ fn x509_from_zval_arg(vm: &mut Vm, v: &Zval) -> Option<(*mut sys::X509, bool)> {
 fn write_headers(vm: &mut Vm, out: *mut sys::BIO, headers: Option<&Rc<ZArray>>) -> bool {
     let Some(h) = headers else { return true };
     for (k, v) in h.iter() {
-        let Some(s) = string_data(vm, v) else {
+        let Some(s) = string_data(vm, &v) else {
             return false;
         };
         let c = cstr(&s);
         let ret = unsafe {
-            match k {
+            match &*k {
                 Key::Str(name) => {
                     let kc = cstr(name.as_bytes());
                     BIO_printf(out, c"%s: %s\n".as_ptr(), kc.as_ptr(), c.as_ptr())
@@ -5686,7 +5690,7 @@ fn csr_make(
         }
         let subj = sys::X509_REQ_get_subject_name(csr);
         for (k, item) in dn.iter() {
-            let Key::Str(name) = k else { continue };
+            let Key::Str(name) = &*k else { continue };
             let nid = OBJ_txt2nid(cstr(name).as_ptr());
             if nid == NID_undef {
                 warn(
@@ -5698,16 +5702,16 @@ fn csr_make(
                 );
                 continue;
             }
-            match item {
+            match &*item {
                 Zval::Arr(list) => {
                     for (_, sub) in list.iter() {
-                        if !csr_add_subj_entry(vm, sub, subj, nid) {
+                        if !csr_add_subj_entry(vm, &sub, subj, nid) {
                             return false;
                         }
                     }
                 }
                 other => {
-                    if !csr_add_subj_entry(vm, other, subj, nid) {
+                    if !csr_add_subj_entry(vm, &other, subj, nid) {
                         return false;
                     }
                 }
@@ -5757,13 +5761,13 @@ fn csr_make(
         }
         if let Some(attribs) = attribs {
             for (k, item) in attribs.iter() {
-                let Key::Str(name) = k else {
+                let Key::Str(name) = &*k else {
                     warn(vm, "attributes: numeric fild names are not supported");
                     continue;
                 };
                 let nid = OBJ_txt2nid(cstr(name).as_ptr());
                 if nid != NID_undef {
-                    let val = vm.zval_to_bytes_silent(item);
+                    let val = vm.zval_to_bytes_silent(&item);
                     if sys::X509_REQ_add1_attr_by_NID(
                         csr,
                         nid,
@@ -6218,12 +6222,12 @@ fn pkcs12_bytes(
         return None;
     }
     unsafe {
-        let name = match opts.and_then(|o| o.get_str(b"friendly_name")) {
+        let name = match opts.and_then(|o| o.get_str(b"friendly_name")).as_deref() {
             Some(Zval::Str(s)) => cstr(&s.to_vec()),
             _ => cstr(b""),
         };
         let extracerts = match opts.and_then(|o| o.get_str(b"extracerts")) {
-            Some(v) => certs_stack_from_zval(vm, v),
+            Some(v) => certs_stack_from_zval(vm, &v),
             _ => None,
         };
         let p12 = sys::PKCS12_create(
@@ -6605,7 +6609,7 @@ fn openssl_seal(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut pkeys: Vec<*mut sys::EVP_PKEY> = Vec::new();
     let mut eks: Vec<Vec<u8>> = Vec::new();
     for (_k, item) in pubkeys.iter() {
-        match pkey_from_zval(vm, item, true, None, 4) {
+        match pkey_from_zval(vm, &item, true, None, 4) {
             Some(k) => {
                 pkeys.push(k);
                 eks.push(vec![

@@ -684,7 +684,7 @@ impl crate::object::NativeData for SxeData {
     fn gc_trace(&self, visit: &mut dyn FnMut(&Zval)) {
         if let Some(a) = self.properties.borrow().as_ref() {
             for (_, v) in a.iter() {
-                visit(v);
+                visit(&v);
             }
         }
     }
@@ -693,7 +693,7 @@ impl crate::object::NativeData for SxeData {
         visit(&self.iter_data.borrow());
         if let Some(a) = self.properties.borrow().as_ref() {
             for (_, v) in a.iter() {
-                visit(v);
+                visit(&v);
             }
         }
     }

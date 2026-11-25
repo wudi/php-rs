@@ -370,7 +370,7 @@ fn object_entries(vm: &mut Vm, o: &ZObj) -> Option<Vec<(Key, Zval)>> {
     }
     if let Some(d) = o.dyn_props.borrow().as_ref() {
         for (k, v) in d.iter() {
-            if let Key::Str(s) = k {
+            if let Key::Str(s) = &*k {
                 if s.first() == Some(&0) && s.len() > 0 {
                     continue;
                 }

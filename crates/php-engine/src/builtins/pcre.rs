@@ -1261,7 +1261,7 @@ fn replace_in_subject(
         Zval::Arr(rx) => {
             let mut subject = subject;
             let reps: Option<Vec<Zval>> = match replace {
-                Zval::Arr(ra) => Some(ra.values().cloned().collect()),
+                Zval::Arr(ra) => Some(ra.map_entries(|_, value| value.clone())),
                 _ => None,
             };
             let rep_str = match replace {
@@ -1269,8 +1269,12 @@ fn replace_in_subject(
                 v => Some(vm.to_zstr(v).unwrap_or_default()),
             };
             let mut ri = 0;
-            for re in rx.values() {
-                let re_s = vm.to_zstr(&re.deref()).unwrap_or_default();
+            for entry in rx.entry_cursors() {
+                let Some(value) = entry.query(|_, v| v.deref()) else {
+                    continue;
+                };
+                let re_s = vm.to_zstr(&value).unwrap_or_default();
+                drop(value);
                 let rs = match &reps {
                     Some(r) => {
                         let v = r.get(ri).cloned();
@@ -1310,9 +1314,14 @@ fn preg_replace_common(vm: &mut Vm, args: &mut CallArgs, is_filter: bool) -> Zva
     let ret = match &subject {
         Zval::Arr(sa) => {
             let mut out = ZArray::new();
-            for (k, v) in sa.iter() {
+            for entry in sa.entry_cursors() {
+                let Some(k) = entry.key_read() else { continue };
                 let old = rc;
-                let sv = vm.to_zstr(&v.deref()).unwrap_or_default();
+                let Some(value) = entry.query(|_, v| v.deref()) else {
+                    continue;
+                };
+                let sv = vm.to_zstr(&value).unwrap_or_default();
+                drop(value);
                 if let Some(r) = replace_in_subject(vm, &regex, &replace, sv, limit, &mut rc) {
                     if !is_filter || rc > old {
                         out.set(k.clone(), Zval::Str(r));
@@ -1356,8 +1365,12 @@ fn replace_in_subject_func(
     match regex {
         Zval::Arr(rx) => {
             let mut subject = subject;
-            for re in rx.values() {
-                let re_s = vm.to_zstr(&re.deref())?;
+            for entry in rx.entry_cursors() {
+                let Some(value) = entry.query(|_, v| v.deref()) else {
+                    continue;
+                };
+                let re_s = vm.to_zstr(&value)?;
+                drop(value);
                 let pce = get_compiled(vm, &re_s)?;
                 subject = replace_impl(vm, &pce, &subject, &repl, limit, rc)?;
             }
@@ -1385,10 +1398,13 @@ fn preg_replace_func_impl(
     match subject {
         Zval::Arr(sa) => {
             let mut out = ZArray::new();
-            for (k, v) in sa.iter() {
-                let Some(sv) = vm.to_zstr(&v.deref()) else {
-                    break;
+            for entry in sa.entry_cursors() {
+                let Some(k) = entry.key_read() else { continue };
+                let Some(value) = entry.query(|_, v| v.deref()) else {
+                    continue;
                 };
+                let Some(sv) = vm.to_zstr(&value) else { break };
+                drop(value);
                 if let Some(r) = replace_in_subject_func(vm, regex, call, sv, limit, rc, flags) {
                     out.set(k.clone(), Zval::Str(r));
                 }
@@ -1431,12 +1447,15 @@ fn preg_replace_callback_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let limit = long_arg(args, 2, -1);
     let flags = long_arg(args, 4, 0);
     let mut rc = 0usize;
-    for (k, cb) in pattern.iter() {
-        let Key::Str(re) = k else {
+    for entry in pattern.entry_cursors() {
+        let Some(k) = entry.key_read() else { continue };
+        let Key::Str(re) = &*k else {
             vm.arg_type_error(1, "must contain only string patterns as keys");
             return Zval::Null;
         };
-        let cb = cb.deref();
+        let Some(cb) = entry.query(|_, cb| cb.deref()) else {
+            continue;
+        };
         if !vm.is_callable(&cb, None) {
             vm.arg_type_error(1, "must contain only valid callbacks");
             return Zval::Null;
@@ -1650,8 +1669,13 @@ fn preg_grep(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut out = ZArray::new();
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
     let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-    for (k, entry) in input.iter() {
-        let sv = vm.to_zstr(&entry.deref()).unwrap_or_default();
+    for entry in input.entry_cursors() {
+        let Some(k) = entry.key_read() else { continue };
+        let Some(value) = entry.query(|_, v| v.deref()) else {
+            continue;
+        };
+        let sv = vm.to_zstr(&value).unwrap_or_default();
+        drop(value);
         let mut m = Matcher::new(vm, &pce, &sv);
         let count = m.first(0, options);
         if count >= 0 {
@@ -1662,11 +1686,15 @@ fn preg_grep(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 ));
             }
             if !invert {
-                out.set(k.clone(), entry.clone());
+                if let Some(value) = entry.query(|_, v| v.clone()) {
+                    out.set(k.clone(), value);
+                }
             }
         } else if count == PCRE2_ERROR_NOMATCH {
             if invert {
-                out.set(k.clone(), entry.clone());
+                if let Some(value) = entry.query(|_, v| v.clone()) {
+                    out.set(k.clone(), value);
+                }
             }
         } else {
             handle_exec_error(vm, count);

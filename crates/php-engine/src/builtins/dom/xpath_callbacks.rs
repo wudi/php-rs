@@ -148,19 +148,19 @@ pub fn update_handler(
 
     if let Some(ht) = ht {
         for (key, entry) in ht.iter() {
-            if !vm.is_callable(entry, None) {
+            if !vm.is_callable(&entry, None) {
                 vm.arg_type_error(
                     1,
                     &format!(
                         "must be an array with valid callbacks as values, {}",
-                        not_callable(entry)
+                        not_callable(&entry)
                     ),
                 );
                 return false;
             }
-            let key = match key {
+            let key = match &*key {
                 crate::array::Key::Str(k) => k.as_bytes().to_vec(),
-                crate::array::Key::Int(_) => match vm.to_zstr(entry) {
+                crate::array::Key::Int(_) => match vm.to_zstr(&entry) {
                     Some(s) => s.as_bytes().to_vec(),
                     None => return false,
                 },
@@ -619,7 +619,7 @@ fn callback_document(value: &Zval, ptr: *mut domffi::xmlDoc) -> Option<Rc<DocRef
         Zval::Obj(object) => dom::docref_of(object).filter(|doc| doc.ptr() == ptr),
         Zval::Arr(nodes) => nodes
             .iter()
-            .find_map(|(_, node)| callback_document(node, ptr)),
+            .find_map(|(_, node)| callback_document(&node, ptr)),
         _ => None,
     }
 }

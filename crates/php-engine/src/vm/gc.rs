@@ -6,7 +6,7 @@
 //! keep their objects for a second pass) and free order follow Zend, which
 //! makes `gc_collect_cycles()` results and handle reuse match.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -246,11 +246,11 @@ pub fn remove_root(idx: &Cell<u32>) {
 
 pub fn register_immutable(a: &Rc<ZArray>) {
     IMMUTABLE.with(|s| s.borrow_mut().insert(Rc::as_ptr(a) as usize));
-    for (_, v) in a.iter() {
-        if let Zval::Arr(c) = v {
-            register_immutable(c);
+    a.for_each_entry(|_, value| {
+        if let Zval::Arr(child) = value {
+            register_immutable(child);
         }
-    }
+    });
 }
 
 /// `GC_FLAGS(ht) & IS_ARRAY_IMMUTABLE`: the table is a literal, so nothing can
@@ -513,9 +513,7 @@ fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
             zval_key(graph, v, out);
         }
         if let Some(n) = &c.named {
-            for (_, v) in n.iter() {
-                zval_key(graph, v, out);
-            }
+            n.for_each_entry(|_, value| zval_key(graph, value, out));
         }
     }
     // an in-progress foreach in a suspended frame
@@ -546,9 +544,7 @@ fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
         }
     }
     if let Some(s) = &f.sym {
-        for (_, v) in s.iter() {
-            zval_key(graph, v, out);
-        }
+        s.for_each_entry(|_, value| zval_key(graph, value, out));
     }
 }
 
@@ -572,9 +568,7 @@ fn children(graph: &Graph, k: Key) -> Vec<Key> {
                         zval_key(graph, &v, &mut out);
                     }
                     if let Some(d) = o.dyn_props.borrow().as_ref() {
-                        for (_, v) in d.iter() {
-                            zval_key(graph, v, &mut out);
-                        }
+                        d.for_each_entry(|_, value| zval_key(graph, value, &mut out));
                     }
                     return out;
                 }
@@ -582,16 +576,12 @@ fn children(graph: &Graph, k: Key) -> Vec<Key> {
                     zval_key(graph, v, &mut out);
                 }
                 if let Some(d) = o.dyn_props.borrow().as_ref() {
-                    for (_, v) in d.iter() {
-                        zval_key(graph, v, &mut out);
-                    }
+                    d.for_each_entry(|_, value| zval_key(graph, value, &mut out));
                 }
                 extra_children(graph, &o, &mut out, true);
             }
             StrongNode::Arr(array) => {
-                for (_, v) in array.iter() {
-                    zval_key(graph, v, &mut out);
-                }
+                array.for_each_entry(|_, value| zval_key(graph, value, &mut out));
             }
             StrongNode::Ref(reference) => zval_key(graph, &reference.val.borrow(), &mut out),
         }
@@ -654,9 +644,7 @@ fn destroy_children(graph: &Graph, k: Key) -> Vec<Key> {
             }
             if o.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0 {
                 if let Some(d) = o.dyn_props.borrow().as_ref() {
-                    for (_, v) in d.iter() {
-                        zval_key(graph, v, &mut out);
-                    }
+                    d.for_each_entry(|_, value| zval_key(graph, value, &mut out));
                 }
                 for v in o.props.borrow().iter() {
                     zval_key(graph, v, &mut out);
@@ -1415,15 +1403,9 @@ impl Vm {
                 }
                 Key::Arr(p) => {
                     let owner = &held_arrays[array_index[&p]];
-                    // Remaining array-storage migration: all PHP owners
-                    // are garbage, but shared Rust mutation is not safe.
-                    // Replace this with owned slot detachment, preserving
-                    // this exact position in the destruction order.
-                    #[allow(unsafe_code)] // Temporary internal debt: shared array slot detachment.
-                    unsafe {
-                        let a = &mut *(Rc::as_ptr(owner) as *mut ZArray);
-                        drop(Zval::arr(std::mem::take(a)));
-                    }
+                    // Release detached ownership at the original position in
+                    // destruction order, after the storage borrow has ended.
+                    drop(Zval::arr(owner.detach_for_gc()));
                 }
                 Key::Ref(p) => {
                     drop(held_refs[reference_index[&p]].val.replace(Zval::Null));

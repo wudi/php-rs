@@ -745,7 +745,7 @@ fn exec(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                 return Zval::Null;
             }
             // putenv() allows integer keys
-            let key: Vec<u8> = match k {
+            let key: Vec<u8> = match &*k {
                 Key::Int(n) => n.to_string().into_bytes(),
                 Key::Str(s) => s.as_bytes().to_vec(),
             };

@@ -452,15 +452,20 @@ fn add_to_info(d: &mut XmlData, name: &ZStr) {
     let arr = Rc::make_mut(a);
     let key = Key::from_zstr(name);
     let curtag = d.curtag;
-    match arr.get_mut(&key) {
-        Some(Zval::Arr(inner)) => {
-            Rc::make_mut(inner).push(Zval::Long(curtag as i64));
-        }
-        _ => {
-            let mut v = ZArray::new();
-            v.push(Zval::Long(curtag as i64));
-            arr.set(key, Zval::arr(v));
-        }
+    let appended = arr
+        .update(&key, |slot| {
+            if let Zval::Arr(inner) = slot {
+                Rc::make_mut(inner).push(Zval::Long(curtag as i64));
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if !appended {
+        let mut v = ZArray::new();
+        v.push(Zval::Long(curtag as i64));
+        arr.set(key, Zval::arr(v));
     }
     d.curtag = curtag.wrapping_add(1);
 }
@@ -478,9 +483,12 @@ fn with_value_arr<R>(data: &Zval, f: impl FnOnce(&mut ZArray) -> R) -> Option<R>
 
 /// `xml_get_ctag()`: run `f` on the array the open tag occupies.
 fn with_ctag<R>(data: &Zval, idx: i64, f: impl FnOnce(&mut ZArray) -> R) -> Option<R> {
-    with_value_arr(data, |arr| match arr.get_mut(&Key::Int(idx)) {
-        Some(Zval::Arr(inner)) => Some(f(Rc::make_mut(inner))),
-        _ => None,
+    with_value_arr(data, |arr| {
+        arr.update(&Key::Int(idx), |slot| match slot {
+            Zval::Arr(inner) => Some(f(Rc::make_mut(inner))),
+            _ => None,
+        })
+        .flatten()
     })
     .flatten()
 }
@@ -628,16 +636,21 @@ unsafe extern "C" fn on_cdata(user: *mut c_void, s: *const u8, len: c_int) {
     if d.lastwasopen {
         let data = d.data.clone();
         let idx = d.ctag_index;
-        with_ctag(&data, idx, |ctag| match ctag.get_str_mut(b"value") {
-            Some(Zval::Str(v)) => {
-                let mut b = v.as_bytes().to_vec();
-                b.extend_from_slice(decoded.as_bytes());
-                *v = ZStr::new(b);
-            }
-            _ => {
-                if doprint {
-                    ctag.set(Key::from("value"), Zval::Str(decoded));
-                }
+        with_ctag(&data, idx, |ctag| {
+            let appended = ctag
+                .update_str(b"value", |slot| {
+                    if let Zval::Str(v) = slot {
+                        let mut b = v.as_bytes().to_vec();
+                        b.extend_from_slice(decoded.as_bytes());
+                        *v = ZStr::new(b);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !appended && doprint {
+                ctag.set(Key::from("value"), Zval::Str(decoded));
             }
         });
         return;
@@ -650,24 +663,30 @@ unsafe extern "C" fn on_cdata(user: *mut c_void, s: *const u8, len: c_int) {
         if n == 0 {
             return false;
         }
-        let Zval::Arr(tag) = arr.entry_at_pos_mut(n - 1) else {
-            return false;
-        };
-        let tag = Rc::make_mut(tag);
-        let is_cdata =
-            matches!(tag.get_str(b"type"), Some(Zval::Str(t)) if t.as_bytes() == b"cdata");
-        if !is_cdata {
-            return false;
-        }
-        match tag.get_str_mut(b"value") {
-            Some(Zval::Str(v)) => {
-                let mut b = v.as_bytes().to_vec();
-                b.extend_from_slice(decoded.as_bytes());
-                *v = ZStr::new(b);
-                true
+        arr.update_at(n - 1, |slot| {
+            let Zval::Arr(tag) = slot else { return false };
+            let tag = Rc::make_mut(tag);
+            let is_cdata = tag
+                .query_str(
+                    b"type",
+                    |v| matches!(v, Zval::Str(t) if t.as_bytes() == b"cdata"),
+                )
+                .unwrap_or(false);
+            if !is_cdata {
+                return false;
             }
-            _ => false,
-        }
+            tag.update_str(b"value", |slot| {
+                if let Zval::Str(v) = slot {
+                    let mut b = v.as_bytes().to_vec();
+                    b.extend_from_slice(decoded.as_bytes());
+                    *v = ZStr::new(b);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
+        })
     })
     .unwrap_or(false);
     if absorbed {

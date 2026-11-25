@@ -320,7 +320,7 @@ impl Vm {
                         match v {
                             Zval::Arr(a) => {
                                 for (k, x) in a.iter() {
-                                    match k {
+                                    match &*k {
                                         Key::Int(_) => {
                                             if arr.push(x.clone()).is_none() {
                                                 self.plain_error("Cannot add element to the array as the next element is already occupied");
@@ -409,7 +409,7 @@ impl Vm {
                     let cb = Zval::Null;
                     let _ = cb;
                     for (k, v) in argv.iter() {
-                        match k {
+                        match &*k {
                             Key::Int(_) => call.args.push(v.clone()),
                             Key::Str(s) => {
                                 let idx = call.func.params.iter().position(|p| p.name == *s);

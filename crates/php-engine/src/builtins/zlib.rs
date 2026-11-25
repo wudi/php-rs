@@ -427,7 +427,7 @@ fn dictionary(vm: &mut Vm, options: &Option<Zval>) -> Option<Option<Vec<u8>>> {
         Zval::Arr(arr) => {
             let mut out = Vec::new();
             for cur in arr.values() {
-                let Some(string) = vm.to_zstr(cur) else {
+                let Some(string) = vm.to_zstr(&cur) else {
                     return None;
                 };
                 if string.is_empty() {

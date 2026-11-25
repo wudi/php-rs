@@ -373,11 +373,11 @@ impl Freeze {
         let entries = a
             .iter()
             .map(|(k, v)| {
-                let k = match k {
+                let k = match &*k {
                     Key::Int(n) => ArrayKey::Int(*n),
                     Key::Str(s) => ArrayKey::Str(self.string(s)),
                 };
-                Some((k, self.value(v)?))
+                Some((k, self.value(&v)?))
             })
             .collect::<Option<_>>()?;
         let value = Array {

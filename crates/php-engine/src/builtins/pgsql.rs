@@ -1507,7 +1507,7 @@ pub fn pg_query_params(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut ps = Params::new();
     if let Zval::Arr(a) = arg(args, params_at).deref() {
         for (_, v) in a.iter() {
-            if ps.push(vm, v, true).is_err() {
+            if ps.push(vm, &v, true).is_err() {
                 return Zval::Null;
             }
         }
@@ -1591,7 +1591,7 @@ pub fn pg_execute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut ps = Params::new();
     if let Zval::Arr(a) = arg(args, params_at).deref() {
         for (_, v) in a.iter() {
-            if ps.push(vm, v, false).is_err() {
+            if ps.push(vm, &v, false).is_err() {
                 return Zval::Null;
             }
         }
@@ -2097,7 +2097,7 @@ fn fetch_hash(vm: &mut Vm, args: &mut CallArgs, result_type: i64, into_object: b
         *o.dyn_props.borrow_mut() = Some(Box::new(row_arr));
     } else {
         for (k, v) in row_arr.iter() {
-            let name = match k {
+            let name = match &*k {
                 Key::Str(s) => s.clone(),
                 Key::Int(i) => ZStr::from(i.to_string()),
             };
@@ -2768,7 +2768,7 @@ fn send_common(vm: &mut Vm, args: &mut CallArgs, conn: *mut PGconn, kind: SendKi
         && let Zval::Arr(a) = arg(args, at).deref()
     {
         for (_, v) in a.iter() {
-            if ps.push(vm, v, false).is_err() {
+            if ps.push(vm, &v, false).is_err() {
                 return Zval::Null;
             }
         }
@@ -3017,7 +3017,7 @@ pub fn pg_copy_from(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     match rows.deref() {
         Zval::Arr(a) => {
             for (_, v) in a.iter() {
-                if !send_copy_line(conn, vm, v) {
+                if !send_copy_line(conn, vm, &v) {
                     failed = true;
                     break;
                 }
@@ -4185,7 +4185,7 @@ fn convert_values(
     };
     let mut out = ZArray::new();
     for (field_key, val) in values.iter() {
-        let key = match field_key {
+        let key = match &*field_key {
             Key::Str(s) => s.clone(),
             Key::Int(_) => {
                 vm.value_error("Array of values must be an associative array with string keys");
@@ -4760,7 +4760,7 @@ fn build_assignment(
 ) -> bool {
     let mut any = false;
     for (k, v) in ht.iter() {
-        let Key::Str(fld) = k else {
+        let Key::Str(fld) = &*k else {
             vm.value_error("Array of values must be an associative array with string keys");
             return false;
         };
@@ -4889,7 +4889,7 @@ fn build_insert(
     }
     q.extend_from_slice(b" (");
     for (k, _) in values.iter() {
-        let Key::Str(fld) = k else {
+        let Key::Str(fld) = &*k else {
             vm.value_error("Array of values must be an associative array with string keys");
             return None;
         };
@@ -4912,7 +4912,7 @@ fn build_insert(
     q.pop();
     q.extend_from_slice(b") VALUES (");
     for (k, v) in values.iter() {
-        let Key::Str(fld) = k else { continue };
+        let Key::Str(fld) = &*k else { continue };
         let fld = fld.as_bytes();
         let v = v.deref();
         match &v {

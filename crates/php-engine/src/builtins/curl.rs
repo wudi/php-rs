@@ -1202,7 +1202,7 @@ fn build_mime(e: &mut Easy2<CurlData>, vm: &mut Vm, value: &Zval, arr: &Rc<ZArra
 
 fn fill_mime(vm: &mut Vm, mime: *mut curl_mime, arr: &Rc<ZArray>) -> bool {
     for (k, v) in arr.iter() {
-        let name = match k {
+        let name = match &*k {
             Key::Int(i) => i.to_string(),
             Key::Str(s) => s.to_string_lossy(),
         };
@@ -1670,7 +1670,7 @@ fn curl_setopt_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     };
     for (k, v) in arr.iter() {
-        let option = match k {
+        let option = match &*k {
             Key::Int(i) => *i,
             Key::Str(_) => {
                 vm.arg_value_error(2, "contains an invalid cURL option");

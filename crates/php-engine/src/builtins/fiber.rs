@@ -913,7 +913,7 @@ pub fn gc_values(d: &FiberData, f: &mut dyn FnMut(&Zval, Option<&ZObj>)) {
         }
         if let Some(s) = &fr.sym {
             for (_, v) in s.iter() {
-                f(v, None);
+                f(&v, None);
             }
         }
     }

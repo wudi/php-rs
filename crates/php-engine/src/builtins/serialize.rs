@@ -39,7 +39,7 @@ fn is_incomplete(ce: &ClassEntry) -> bool {
 /// `php_lookup_class_name`.
 pub fn incomplete_class_name(o: &ZObj) -> Option<ZStr> {
     let d = o.dyn_props.borrow();
-    match d.as_ref()?.get_str(MAGIC_MEMBER)? {
+    match &*d.as_ref()?.get_str(MAGIC_MEMBER)? {
         Zval::Str(s) => Some(s.clone()),
         _ => None,
     }
@@ -296,7 +296,7 @@ fn ser_intern(vm: &mut Vm, buf: &mut Vec<u8>, v: &Zval, st: &RefCell<SerState>) 
             buf.extend_from_slice(b"a:");
             let entries: Vec<(Key, Zval)> = a
                 .iter()
-                .map(|(k, v)| (k.clone(), elem(v, is_single_ref(v))))
+                .map(|(k, v)| (k.clone(), elem(&v, is_single_ref(&v))))
                 .collect();
             ser_nested(vm, buf, &entries, a.len(), false, st, Some(a));
         }
@@ -351,7 +351,7 @@ fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) 
         ser_class_name(buf, o);
         let entries: Vec<(Key, Zval)> = a
             .iter()
-            .map(|(k, v)| (k.clone(), elem(v, is_single_ref(v))))
+            .map(|(k, v)| (k.clone(), elem(&v, is_single_ref(&v))))
             .collect();
         ser_nested(vm, buf, &entries, a.len(), false, st, None);
         return;
@@ -494,11 +494,11 @@ pub(crate) fn object_props(o: &ZObj) -> Vec<(Key, Zval)> {
     }
     if let Some(d) = o.dyn_props.borrow().as_ref() {
         for (k, v) in d.iter() {
-            let k = match k {
+            let k = match &*k {
                 Key::Int(i) => Key::Str(ZStr::from(i.to_string())),
                 k => k.clone(),
             };
-            out.push((k, elem(v, is_single_ref(v))));
+            out.push((k, elem(&v, is_single_ref(&v))));
         }
     }
     o.order_props(&mut out);
@@ -878,12 +878,13 @@ impl<'a> Fixup<'a> {
             Zval::Arr(a) => {
                 let needs = a
                     .values()
-                    .any(|x| matches!(x, Zval::Ref(_) | Zval::Arr(_) | Zval::Obj(_)));
+                    .any(|x| matches!(&*x, Zval::Ref(_) | Zval::Arr(_) | Zval::Obj(_)));
                 if needs {
                     let arr = Rc::make_mut(a);
-                    for x in arr.values_mut() {
+                    arr.edit_private_values(|x| {
                         self.fix(x);
-                    }
+                        false
+                    });
                 }
             }
             Zval::Obj(o) => {
@@ -912,9 +913,10 @@ impl<'a> Fixup<'a> {
                 }
                 let d = o.dyn_props.borrow_mut().take();
                 if let Some(mut d) = d {
-                    for x in d.values_mut() {
+                    d.edit_private_values(|x| {
                         self.fix(x);
-                    }
+                        false
+                    });
                     let mut slot = o.dyn_props.borrow_mut();
                     match slot.as_mut() {
                         // properties added meanwhile (cannot happen, but keep them)
@@ -1295,8 +1297,14 @@ impl<'a> Parser<'a> {
                     Zval::Str(s) => Key::from_zstr(&s),
                     _ => return false,
                 };
-                let cell = match arr.get(&k) {
-                    Some(Zval::Ref(r)) if self.is_cell(r) => {
+                let existing = arr
+                    .query(&k, |value| match value {
+                        Zval::Ref(r) if self.is_cell(r) => Some(r.clone()),
+                        _ => None,
+                    })
+                    .flatten();
+                let cell = match existing {
+                    Some(r) => {
                         let old = r.set(Zval::Null);
                         self.st.borrow_mut().garbage.push(old);
                         r.clone()
@@ -2005,7 +2013,7 @@ impl<'a> Parser<'a> {
                     let k = dyn_key.unwrap();
                     let mut d = o.dyn_props.borrow_mut();
                     let d = d.get_or_insert_with(|| Box::new(ZArray::new()));
-                    let existing = d.get_str(&k).cloned();
+                    let existing = d.query_str(&k, Zval::clone);
                     cell = match existing {
                         Some(Zval::Ref(r)) if self.is_cell(&r) => {
                             let old = r.set(Zval::Null);

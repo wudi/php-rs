@@ -434,7 +434,7 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // proc_open.c:1247: one pty per call, shared by every "pty" descriptor
     let mut pty: Option<(OwnedFd, OwnedFd)> = None;
     for (k, v) in desc.iter() {
-        let Key::Int(fd) = k else {
+        let Key::Int(fd) = &*k else {
             vm.arg_value_error(2, "must be an integer indexed array");
             return Zval::Bool(false);
         };
@@ -686,7 +686,7 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             if val.is_empty() {
                 continue;
             }
-            let (key, value) = match k {
+            let (key, value) = match &*k {
                 Key::Str(key) if !key.is_empty() => (key.as_bytes(), val.as_bytes()),
                 _ => {
                     let Some(separator) = val.as_bytes().iter().position(|&b| b == b'=') else {

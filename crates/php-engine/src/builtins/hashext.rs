@@ -874,13 +874,16 @@ fn hash_context_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     };
-    let (buf, seed, secret) = match (st.get(&Key::from("buf")), st.get(&Key::from("seed"))) {
+    let (buf, seed, secret) = match (
+        st.get(&Key::from("buf")).as_deref(),
+        st.get(&Key::from("seed")).as_deref(),
+    ) {
         (Some(Zval::Str(b)), seed) => {
             let seed = match seed {
                 Some(Zval::Long(l)) => Some(*l as u64),
                 _ => None,
             };
-            let secret = match st.get(&Key::from("secret")) {
+            let secret = match st.get(&Key::from("secret")).as_deref() {
                 Some(Zval::Str(s)) => Some(s.to_vec()),
                 _ => None,
             };

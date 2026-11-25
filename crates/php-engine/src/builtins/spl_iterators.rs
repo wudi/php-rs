@@ -1066,7 +1066,7 @@ fn caching_offset_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if cit_cache_error(vm, &o) {
         return Zval::Null;
     }
-    let v = with_dit(&o, |d| d.zcache.get(&key).cloned()).flatten();
+    let v = with_dit(&o, |d| d.zcache.query(&key, Zval::clone)).flatten();
     match v {
         Some(v) => v.deref(),
         None => {

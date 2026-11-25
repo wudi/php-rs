@@ -405,38 +405,49 @@ fn net_get_interfaces(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
             if out.get_str(name.as_bytes()).is_none() {
                 out.set(Key::from(name.as_str()), Zval::arr(ZArray::new()));
             }
-            let Zval::Arr(iface) = out.get_str_mut(name.as_bytes()).unwrap() else {
-                unreachable!()
-            };
-            let iface = std::rc::Rc::make_mut(iface);
-            if iface.get_str(b"unicast").is_none() {
-                iface.set(Key::from("unicast"), Zval::arr(ZArray::new()));
-            }
-            let Zval::Arr(unicast) = iface.get_str_mut(b"unicast").unwrap() else {
-                unreachable!()
-            };
-            let unicast = std::rc::Rc::make_mut(unicast);
-            #[cfg(target_os = "linux")]
-            let peer = (*p).ifa_ifu;
-            #[cfg(not(target_os = "linux"))]
-            let peer = (*p).ifa_dstaddr;
-            let broad = if flags & libc::IFF_BROADCAST as i64 != 0 {
-                peer
-            } else {
-                std::ptr::null_mut()
-            };
-            let ptp = if flags & libc::IFF_POINTOPOINT as i64 != 0 {
-                peer
-            } else {
-                std::ptr::null_mut()
-            };
-            iface_append_unicast(unicast, flags, (*p).ifa_addr, (*p).ifa_netmask, broad, ptp);
-            if iface.get_str(b"up").is_none() {
-                iface.set(
-                    Key::from("up"),
-                    Zval::Bool(flags & libc::IFF_UP as i64 != 0),
-                );
-            }
+            out.update_str(name.as_bytes(), |slot| {
+                let Zval::Arr(iface) = slot else {
+                    unreachable!()
+                };
+                let iface = std::rc::Rc::make_mut(iface);
+                if iface.get_str(b"unicast").is_none() {
+                    iface.set(Key::from("unicast"), Zval::arr(ZArray::new()));
+                }
+                iface.update_str(b"unicast", |slot| {
+                    let Zval::Arr(unicast) = slot else {
+                        unreachable!()
+                    };
+                    let unicast = std::rc::Rc::make_mut(unicast);
+                    #[cfg(target_os = "linux")]
+                    let peer = (*p).ifa_ifu;
+                    #[cfg(not(target_os = "linux"))]
+                    let peer = (*p).ifa_dstaddr;
+                    let broad = if flags & libc::IFF_BROADCAST as i64 != 0 {
+                        peer
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    let ptp = if flags & libc::IFF_POINTOPOINT as i64 != 0 {
+                        peer
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    iface_append_unicast(
+                        unicast,
+                        flags,
+                        (*p).ifa_addr,
+                        (*p).ifa_netmask,
+                        broad,
+                        ptp,
+                    );
+                });
+                if iface.get_str(b"up").is_none() {
+                    iface.set(
+                        Key::from("up"),
+                        Zval::Bool(flags & libc::IFF_UP as i64 != 0),
+                    );
+                }
+            });
             p = (*p).ifa_next;
         }
     }
@@ -1365,7 +1376,7 @@ fn setcookie_impl(vm: &mut Vm, args: &mut CallArgs, is_raw: bool) -> Zval {
                 return Zval::Null;
             }
             for (k, v) in a.iter() {
-                let Key::Str(k) = k else {
+                let Key::Str(k) = &*k else {
                     vm.value_error(format!("{fname}(): option array cannot have numeric keys"));
                     return Zval::Null;
                 };

@@ -2660,7 +2660,7 @@ fn load_props(o: &ZObj, props: &Rc<ZArray>) {
 fn load_props_checked(vm: &mut Vm, o: &ZObj, props: &Rc<ZArray>) {
     let mut items = Vec::new();
     for (k, v) in props.iter() {
-        let name = match &k {
+        let name = match &*k {
             Key::Int(i) => i.to_string(),
             Key::Str(s) => String::from_utf8_lossy(s.as_bytes()).into_owned(),
         };

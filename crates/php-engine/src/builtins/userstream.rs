@@ -323,7 +323,7 @@ impl UserStream {
                     "dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size", "atime", "mtime",
                     "ctime", "blksize", "blocks",
                 ] {
-                    let v = a.get_str(name.as_bytes()).cloned();
+                    let v = a.query_str(name.as_bytes(), Zval::clone);
                     if let Some(v) = v {
                         let v = v.deref();
                         out.push((name.to_string(), crate::vm::ops::to_long(&v)));
@@ -351,7 +351,7 @@ impl UserStream {
                     "dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size", "atime", "mtime",
                     "ctime", "blksize", "blocks",
                 ] {
-                    let v = a.get_str(name.as_bytes()).cloned();
+                    let v = a.query_str(name.as_bytes(), Zval::clone);
                     if let Some(v) = v {
                         let v = v.deref();
                         out.push((name.to_string(), crate::vm::ops::to_long(&v)));

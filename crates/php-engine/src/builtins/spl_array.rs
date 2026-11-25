@@ -199,6 +199,15 @@ pub(crate) fn store_array(o: &ZObj) -> Rc<ZArray> {
     }
 }
 
+/// `getArrayCopy` and `exchangeArray` explicitly duplicate the HashTable;
+/// unlike `__serialize`, their return value is not a live backing-table alias.
+fn store_copy(o: &ZObj) -> ZArray {
+    match store(o) {
+        Store::Arr(_, a) => (*a).clone(),
+        Store::Obj(obj) => obj_table(&obj),
+    }
+}
+
 /// `zend_proptable_to_symtable`: numeric-string keys become int keys.
 pub(crate) fn store_symtable(o: &ZObj) -> ZArray {
     match store(o) {
@@ -206,7 +215,7 @@ pub(crate) fn store_symtable(o: &ZObj) -> ZArray {
         Store::Obj(obj) => {
             let mut a = ZArray::new();
             for (k, v) in obj_table(&obj).iter() {
-                let k = match k {
+                let k = match &*k {
                     Key::Str(s) => Key::from_zstr(s),
                     k => k.clone(),
                 };
@@ -243,8 +252,7 @@ fn obj_get(obj: &ZObj, key: &Key) -> Option<Zval> {
     obj.dyn_props
         .borrow()
         .as_ref()
-        .and_then(|d| d.get(key))
-        .cloned()
+        .and_then(|d| d.query(key, Zval::clone))
 }
 
 fn obj_set(obj: &ZObj, key: &Key, v: Zval) {
@@ -289,7 +297,7 @@ fn resolve_store_back(vm: &mut Vm, obj: &ZObj) -> Option<ZObj> {
 /// `spl_array_get_hash_table` lookup, initializing a lazy backing object.
 pub(crate) fn store_get_vm(vm: &mut Vm, o: &ZObj, key: &Key) -> Option<Zval> {
     match store(o) {
-        Store::Arr(_, a) => a.get(key).cloned(),
+        Store::Arr(_, a) => a.query(key, Zval::clone),
         Store::Obj(obj) => resolve_store_back(vm, &obj)
             .as_ref()
             .and_then(|obj| obj_get(obj, key)),
@@ -298,12 +306,9 @@ pub(crate) fn store_get_vm(vm: &mut Vm, o: &ZObj, key: &Key) -> Option<Zval> {
 
 fn store_set(o: &ZObj, key: &Key, v: Zval) {
     match store(o) {
-        Store::Arr(owner, a) => {
-            let mut arr = (*a).clone();
-            // spl_array_write_dimension: Z_TRY_ADDREF_P, so the reference
-            // itself is stored (`$ao[0] = &$var` keeps the alias)
-            arr.set(key.clone(), v);
-            with_data(&owner, |d| d.storage = Rc::new(arr));
+        Store::Arr(_, a) => {
+            // spl_array_write_dimension writes its backing HashTable directly.
+            drop(a.native_replace(key.clone(), v));
         }
         Store::Obj(obj) => obj_set(&obj, key, v),
     }
@@ -311,10 +316,8 @@ fn store_set(o: &ZObj, key: &Key, v: Zval) {
 
 fn store_unset(o: &ZObj, key: &Key) {
     match store(o) {
-        Store::Arr(owner, a) => {
-            let mut arr = (*a).clone();
-            arr.remove(key);
-            with_data(&owner, |d| d.storage = Rc::new(arr));
+        Store::Arr(_, a) => {
+            drop(a.native_remove(key));
         }
         Store::Obj(obj) => obj_unset(&obj, key),
     }
@@ -322,17 +325,15 @@ fn store_unset(o: &ZObj, key: &Key) {
 
 pub(crate) fn store_push(o: &ZObj, v: Zval) {
     match store(o) {
-        Store::Arr(owner, a) => {
-            let mut arr = (*a).clone();
-            arr.push(v);
-            with_data(&owner, |d| d.storage = Rc::new(arr));
+        Store::Arr(_, a) => {
+            drop(a.native_push(v));
         }
         Store::Obj(obj) => {
             // shortcut: next index recomputed from the int keys (Zend keeps a
             // counter that survives deletions); upgrade if a test needs it.
             let next = obj_table(&obj)
                 .iter()
-                .filter_map(|(k, _)| match k {
+                .filter_map(|(k, _)| match &*k {
                     Key::Int(i) => Some(*i),
                     _ => None,
                 })
@@ -356,9 +357,11 @@ fn store_entries(o: &ZObj) -> Vec<(Key, Zval)> {
 fn apply_sorted(o: &ZObj, entries: Vec<(Key, Zval)>) {
     match store(o) {
         Store::Arr(owner, _) => {
-            with_data(&owner, |d| {
-                d.storage = Rc::new(ZArray::from_entries(entries))
+            let mut pending = Some(Rc::new(ZArray::from_entries(entries)));
+            let old = with_data(&owner, |d| {
+                std::mem::replace(&mut d.storage, pending.take().unwrap())
             });
+            drop(old);
         }
         Store::Obj(obj) => write_back(&obj, &entries),
     }
@@ -392,27 +395,32 @@ pub(crate) fn it_rewind(o: &ZObj) {
 /// `spl_array_read_dimension_ex(BP_VAR_W)`: the store slot an `ASSIGN_REF`
 /// writes into (Zend returns `ZVAL_INDIRECT`). None = the generic ArrayAccess
 /// path applies (overridden offsetGet, a missing `[]` offset, sorting).
-pub(crate) fn ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Zval> {
+pub(crate) fn ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<super::classes::DimSlot> {
     let d = d?;
     if overrides(o, b"offsetget") || sorting(o) {
         return None;
     }
     let key = hash_key(vm, o, d, OffsetCtx::Write)?;
     match store(o) {
-        Store::Arr(owner, _) => with_data(&owner, |d| {
-            let arr = Rc::make_mut(&mut d.storage);
-            let (p, _) = arr.lookup_or_insert(key.clone(), Zval::Null);
-            arr.entry_at_pos_mut(p) as *mut Zval
-        }),
+        Store::Arr(_, arr) => {
+            let (p, _) = arr.native_lookup_or_insert(key, Zval::Null);
+            Some(super::classes::DimSlot::Array(arr.escaping_bucket_token(p)))
+        }
         Store::Obj(obj) => {
             if obj_get(&obj, &key).is_none() {
                 obj_set(&obj, &key, Zval::Null);
             }
             if let Some(i) = obj_slot(&obj, &key) {
-                return Some(&mut obj.props.borrow_mut()[i] as *mut Zval);
+                return Some(super::classes::DimSlot::Legacy(
+                    &mut obj.props.borrow_mut()[i],
+                ));
             }
             let mut d = obj.dyn_props.borrow_mut();
-            d.as_mut()?.get_mut(&key).map(|s| s as *mut Zval)
+            let table = d.as_mut()?;
+            let position = table.find_pos(&key)?;
+            Some(super::classes::DimSlot::Array(
+                table.escaping_bucket_token(position),
+            ))
         }
     }
 }
@@ -436,11 +444,10 @@ fn it_current_ref_inner(mut vm: Option<&mut Vm>, o: &ZObj) -> Option<(Key, Zval)
         None => entry_at(o, pos)?,
     };
     let r = match store(o) {
-        Store::Arr(owner, _) => with_data(&owner, |d| {
-            let arr = Rc::make_mut(&mut d.storage);
+        Store::Arr(_, arr) => {
             let p = arr.valid_pos(pos);
-            crate::vm::make_ref(arr.entry_at_pos_mut(p))
-        })?,
+            arr.native_update_at(p, crate::vm::make_ref)
+        }
         Store::Obj(obj) => {
             let obj = match vm.as_deref_mut() {
                 Some(vm) => resolve_store_back(vm, &obj)?,
@@ -468,8 +475,7 @@ fn it_current_ref_inner(mut vm: Option<&mut Vm>, o: &ZObj) -> Option<(Key, Zval)
                 r
             } else {
                 let mut d = obj.dyn_props.borrow_mut();
-                let slot = d.as_mut()?.get_mut(&k)?;
-                crate::vm::make_ref(slot)
+                d.as_mut()?.update(&k, crate::vm::make_ref)?
             }
         }
     };
@@ -818,33 +824,18 @@ pub(crate) fn read_dim_w(
         return Some(Zval::Undef);
     };
     match store(o) {
-        Store::Arr(owner, a) => {
-            let mut arr = (*a).clone();
-            let _v = match arr.get(&key) {
-                Some(v) => v.clone(),
-                None => {
-                    // BP_VAR_UNSET leaves a missing element alone and reports
-                    // the uninitialized result
-                    if unset {
-                        indirect_modification_notice(vm, o);
-                        return Some(Zval::Undef);
-                    }
-                    // only BP_VAR_RW warns; BP_VAR_W creates the slot quietly
-                    if rw {
-                        undefined_key(vm, &key);
-                    }
-                    arr.set(key.clone(), Zval::Null);
-                    Zval::Null
+        Store::Arr(_, arr) => {
+            if !arr.contains_key(&key) {
+                if unset {
+                    indirect_modification_notice(vm, o);
+                    return Some(Zval::Undef);
                 }
-            };
-            let mut arr = Rc::new(arr);
-            let r = {
-                let p = Rc::make_mut(&mut arr)
-                    .find_pos(&key)
-                    .expect("just inserted");
-                crate::vm::make_ref(Rc::make_mut(&mut arr).entry_at_pos_mut(p))
-            };
-            with_data(&owner, |d| d.storage = arr);
+                if rw {
+                    undefined_key(vm, &key);
+                }
+            }
+            let (position, _) = arr.native_lookup_or_insert(key, Zval::Null);
+            let r = arr.native_update_at(position, crate::vm::make_ref);
             Some(Zval::Ref(r))
         }
         Store::Obj(obj) => {
@@ -862,8 +853,7 @@ pub(crate) fn read_dim_w(
                 crate::vm::make_ref(&mut obj.props.borrow_mut()[i])
             } else {
                 let mut d = obj.dyn_props.borrow_mut();
-                let slot = d.as_mut()?.get_mut(&key)?;
-                crate::vm::make_ref(slot)
+                d.as_mut()?.update(&key, crate::vm::make_ref)?
             };
             Some(Zval::Ref(r))
         }
@@ -968,7 +958,16 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: &Zval, flags: i64, just_array: bool) 
     let mut ar_flags = flags & !SPL_ARRAY_INT_MASK;
     let empty = Rc::new(ZArray::new());
     let (storage, back) = match array.deref() {
-        Zval::Arr(a) => (a, None),
+        Zval::Arr(a) => {
+            // array.deref() is this operation's temporary owner. Zend reuses
+            // only an otherwise unique argument table; shared input is duped.
+            let storage = if Rc::strong_count(&a) == 2 {
+                a
+            } else {
+                Rc::new((*a).clone())
+            };
+            (storage, None)
+        }
         Zval::Obj(src) => {
             let (file, line) = vm.current_location();
             let fname = vm.current_function_name();
@@ -1016,11 +1015,17 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: &Zval, flags: i64, just_array: bool) 
         }
         _ => return,
     };
-    with_data(o, |d| {
-        d.storage = storage;
-        d.back = back;
+    let mut pending = Some((storage, back));
+    let old = with_data(o, |d| {
+        let (storage, back) = pending.take().unwrap();
+        let old = (
+            std::mem::replace(&mut d.storage, storage),
+            std::mem::replace(&mut d.back, back),
+        );
         d.flags = (d.flags & !(SPL_ARRAY_IS_SELF | SPL_ARRAY_USE_OTHER)) | ar_flags;
+        old
     });
+    drop(old);
 }
 
 fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1044,7 +1049,7 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         };
         with_data(&o, |d| d.iterator_class = Rc::from(iter_class.as_str()));
     }
-    let array = arg(args, 0);
+    let array = args.at(0);
     // just_array: inherit the flags of a passed ArrayObject/ArrayIterator
     set_array(vm, &o, &array, flags, nargs == 1);
     Zval::Null
@@ -1140,7 +1145,7 @@ fn get_array_copy(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_spl(vm) else {
         return Zval::Null;
     };
-    Zval::Arr(store_array(&o))
+    Zval::arr(store_copy(&o))
 }
 
 fn count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -1340,7 +1345,7 @@ fn serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 fn load_members(vm: &mut Vm, o: &ZObj, members: &Rc<ZArray>) {
     let ce = o.ce().clone();
     for (k, v) in members.iter() {
-        let (key, name) = match k {
+        let (key, name) = match &*k {
             Key::Str(s) => {
                 let (_, plain) = crate::vm::objects::unmangle(s.as_bytes());
                 let found = ce.slots.iter().find(|p| {
@@ -1361,7 +1366,7 @@ fn load_members(vm: &mut Vm, o: &ZObj, members: &Rc<ZArray>) {
             }
             k => (
                 k.clone(),
-                match k {
+                match &*k {
                     Key::Int(i) => i.to_string(),
                     _ => continue,
                 },
@@ -1595,7 +1600,7 @@ fn exchange_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         sorting_error(vm);
         return Zval::Null;
     }
-    let new = arg(args, 0);
+    let new = args.at(0);
     if !matches!(new.deref(), Zval::Arr(_) | Zval::Obj(_)) {
         vm.arg_type_error(
             1,
@@ -1603,9 +1608,9 @@ fn exchange_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
-    let old = store_array(&o);
+    let old = store_copy(&o);
     set_array(vm, &o, &new, 0, true);
-    Zval::Arr(old)
+    Zval::arr(old)
 }
 
 fn set_iterator_class(vm: &mut Vm, args: &mut CallArgs) -> Zval {

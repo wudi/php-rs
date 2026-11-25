@@ -805,7 +805,7 @@ fn str_replace_impl(vm: &mut Vm, args: &mut CallArgs, ci: bool) -> Zval {
             Zval::Arr(sa) => {
                 let mut cur = subj;
                 let reps: Option<Vec<Zval>> = match &replace {
-                    Zval::Arr(ra) => Some(ra.values().cloned().collect()),
+                    Zval::Arr(ra) => Some(ra.map_entries(|_, value| value.clone())),
                     _ => None,
                 };
                 for (i, sv) in sa.values().enumerate() {
@@ -1024,7 +1024,7 @@ fn implode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // Avoid geometric buffer growth and its transient extra allocation.
     let capacity = arr.values().fold(
         sep.len().checked_mul(arr.len().saturating_sub(1)),
-        |total, v| match v {
+        |total, v| match &*v {
             Zval::Str(s) => total.and_then(|n| n.checked_add(s.len())),
             _ => None,
         },
@@ -1780,33 +1780,46 @@ pub(crate) fn register_variable(root: &mut ZArray, name: &[u8], val: &Zval, dept
             None => break,
         }
     }
-    let mut cur = root;
+    // Keep only a weak native bucket locator between path components. No
+    // reference into a parent Vec survives a child operation or allocation.
+    let mut location: Option<crate::array::BucketToken> = None;
     for (i, k) in keys.iter().enumerate() {
         let last = i + 1 == keys.len();
-        if last {
-            if k.is_empty() {
-                cur.push(val.clone());
-            } else {
-                cur.set(Key::from_bytes(k), val.clone());
+        let advance = |cur: &mut ZArray| {
+            if last {
+                if k.is_empty() {
+                    cur.push(val.clone());
+                } else {
+                    cur.set(Key::from_bytes(k), val.clone());
+                }
+                return None;
             }
+            let position = if k.is_empty() {
+                cur.push(Zval::new_arr())?
+            } else {
+                let key = Key::from_bytes(k);
+                if !cur
+                    .query(&key, |v| matches!(v, Zval::Arr(_)))
+                    .unwrap_or(false)
+                {
+                    cur.set(key.clone(), Zval::new_arr());
+                }
+                cur.find_pos(&key)?
+            };
+            Some(cur.escaping_bucket_token(position))
+        };
+        location = match location {
+            None => advance(root),
+            Some(parent) => parent
+                .update(|slot| {
+                    let Zval::Arr(child) = slot else { return None };
+                    advance(std::rc::Rc::make_mut(child))
+                })
+                .flatten(),
+        };
+        if location.is_none() {
             return true;
         }
-        let key = if k.is_empty() {
-            None
-        } else {
-            Some(Key::from_bytes(k))
-        };
-        let slot = match &key {
-            None => cur.push(Zval::new_arr()),
-            Some(k) => match cur.get(k) {
-                Some(Zval::Arr(_)) => cur.get_mut(k),
-                _ => Some(cur.set(k.clone(), Zval::new_arr())),
-            },
-        };
-        let Some(Zval::Arr(a)) = slot else {
-            return true;
-        };
-        cur = std::rc::Rc::make_mut(a);
     }
     true
 }
@@ -2192,7 +2205,7 @@ fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         };
         let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         for (k, v) in map.iter() {
-            let kb = match k {
+            let kb = match &*k {
                 Key::Int(i) => i.to_string().into_bytes(),
                 Key::Str(s) => s.to_vec(),
             };
@@ -2295,7 +2308,7 @@ fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let get_i = |v: &Zval, i: usize, def: Option<i64>| -> Option<i64> {
         match v {
-            Zval::Arr(a) => a.values().nth(i).map(to_long).or(def),
+            Zval::Arr(a) => a.query_nth_value(i, to_long).or(def),
             Zval::Null => def,
             v => Some(to_long(v)),
         }
@@ -2314,7 +2327,7 @@ fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 };
                 let rv = match &rep {
                     Zval::Arr(r) => match r.values().nth(i) {
-                        Some(x) => match _vm.to_zstr(x) {
+                        Some(x) => match _vm.to_zstr(&x) {
                             Some(z) => z.to_vec(),
                             None => return Zval::Null,
                         },
@@ -2337,7 +2350,7 @@ fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 Zval::Arr(r) => r
                     .values()
                     .next()
-                    .map(|x| _vm.zval_to_bytes_silent(x))
+                    .map(|x| _vm.zval_to_bytes_silent(&x))
                     .unwrap_or_default(),
                 r => _vm.zval_to_bytes_silent(r),
             };
@@ -3121,7 +3134,7 @@ fn printf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn vsprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let f = s(args, 0);
     let a: Vec<Zval> = match arg(args, 1) {
-        Zval::Arr(a) => a.values().cloned().collect(),
+        Zval::Arr(a) => a.map_entries(|_, value| value.clone()),
         _ => Vec::new(),
     };
     match php_sprintf(vm, &f, &CallArgs::from(a), -1) {
@@ -3133,7 +3146,7 @@ fn vsprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn vprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let f = s(args, 0);
     let a: Vec<Zval> = match arg(args, 1) {
-        Zval::Arr(a) => a.values().cloned().collect(),
+        Zval::Arr(a) => a.map_entries(|_, value| value.clone()),
         _ => Vec::new(),
     };
     match php_sprintf(vm, &f, &CallArgs::from(a), -1) {
@@ -3586,7 +3599,7 @@ fn strip_tags(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             let mut tags = Vec::new();
             for (_, v) in a.iter() {
                 tags.push(b'<');
-                tags.extend_from_slice(&vm.zval_to_bytes_silent(v));
+                tags.extend_from_slice(&vm.zval_to_bytes_silent(&v));
                 tags.push(b'>');
             }
             Some(tags)

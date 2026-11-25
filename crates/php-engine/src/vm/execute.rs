@@ -185,35 +185,57 @@ impl Vm {
     ) -> Zval {
         self.assign_to_location(
             value,
-            |_| match object
-                .dyn_props
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .entry_at(position)
-            {
-                Some((_, Zval::Ref(reference))) => Some(reference.clone()),
-                _ => None,
+            |_| {
+                object
+                    .dyn_props
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .query_entry_at(position, |_, value| match value {
+                        Zval::Ref(reference) => Some(reference.clone()),
+                        _ => None,
+                    })
+                    .flatten()
             },
             |_, value| {
-                std::mem::replace(
-                    object
-                        .dyn_props
-                        .borrow_mut()
-                        .as_mut()
-                        .unwrap()
-                        .entry_at_pos_mut(position),
-                    value,
-                )
+                object
+                    .dyn_props
+                    .borrow_mut()
+                    .as_mut()
+                    .unwrap()
+                    .replace_at(position, value)
             },
         )
     }
 
-    fn assign_to_location(
+    /// ASSIGN_DIM already owns a separated header and its RHS. A plain
+    /// element replacement is immediate; a reference captures that reference
+    /// before coercion. Neither path needs an escaping bucket descriptor.
+    pub(crate) fn assign_to_array_slot(
+        &mut self,
+        array: &crate::array::ZArray,
+        position: usize,
+        value: Zval,
+    ) -> Zval {
+        self.assign_to_location(
+            value,
+            |_| {
+                array
+                    .query_entry_at(position, |_, value| match value {
+                        Zval::Ref(reference) => Some(reference.clone()),
+                        _ => None,
+                    })
+                    .flatten()
+            },
+            |_, value| array.native_replace_at(position, value),
+        )
+    }
+
+    fn assign_to_location<R>(
         &mut self,
         value: Zval,
         reference: impl FnOnce(&Vm) -> Option<crate::zval::ZRef>,
-        replace: impl FnOnce(&mut Vm, Zval) -> Zval,
+        replace: impl FnOnce(&mut Vm, Zval) -> R,
     ) -> Zval {
         let value = value.unref();
         if let Some(reference) = reference(self) {
@@ -2173,7 +2195,7 @@ impl Vm {
             Zval::Arr(a) => {
                 for (k, v) in a.iter() {
                     // int keys, including numeric strings, are reindexed
-                    match k {
+                    match &*k {
                         crate::array::Key::Int(_) => items.push((None, v.deref())),
                         crate::array::Key::Str(s) => match crate::array::Key::from_zstr(s) {
                             crate::array::Key::Int(_) => items.push((None, v.deref())),
@@ -2277,7 +2299,7 @@ impl Vm {
                 if let Zval::Arr(a) = &mut *inner {
                     let a = Rc::make_mut(a);
                     let (p, _) = a.lookup_or_insert(k, Zval::Null);
-                    let er = super::make_ref(a.entry_at_pos_mut(p));
+                    let er = a.update_at(p, super::make_ref);
                     drop(inner);
                     self.set(fi, op.result, Zval::Ref(er));
                 } else {
@@ -2564,8 +2586,8 @@ impl Vm {
                 return Zval::Obj(t.clone());
             }
         }
-        match self.var_lookup(target, name) {
-            Some(v) => v.deref(),
+        match self.var_read(target, name, Zval::deref) {
+            Some(v) => v,
             None => {
                 if !is {
                     self.warn(format!(

@@ -630,7 +630,7 @@ pub fn set_parameter(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
         for (key, entry) in ht.iter() {
-            let key = match key {
+            let key = match &*key {
                 crate::array::Key::Str(k) => k.as_bytes().to_vec(),
                 crate::array::Key::Int(_) => {
                     vm.arg_type_error(2, "must contain only string keys");
@@ -645,7 +645,7 @@ pub fn set_parameter(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             let Some(key) = parameter_key(vm, 2, &ns, &key) else {
                 return Zval::Null;
             };
-            let Some(str) = vm.to_zstr(entry) else {
+            let Some(str) = vm.to_zstr(&entry) else {
                 return Zval::Null;
             };
             if str.as_bytes().contains(&0) {

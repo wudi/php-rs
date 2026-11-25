@@ -2585,7 +2585,7 @@ fn socket_select(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 continue;
             };
             if fd >= 0 && unsafe { libc::FD_ISSET(fd, &sets[i]) } {
-                match k {
+                match &*k {
                     Key::Str(s) => {
                         kept.set(Key::from_zstr(&s), el.clone());
                     }
@@ -2618,7 +2618,7 @@ fn socket_addrinfo_lookup(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
         for (k, v) in h.iter() {
-            let Key::Str(k) = k else {
+            let Key::Str(k) = &*k else {
                 vm.arg_value_error(
                     3,
                     "must only contain array keys \"ai_flags\", \"ai_socktype\", \

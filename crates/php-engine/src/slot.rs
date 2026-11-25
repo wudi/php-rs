@@ -81,6 +81,14 @@ enum DisplacedRepr {
 }
 
 impl DisplacedValue {
+    pub(crate) fn from_value(value: Zval) -> Self {
+        Self(DisplacedRepr::Inline(value))
+    }
+
+    pub(crate) fn from_shared(value: Rc<Zval>) -> Self {
+        Self(DisplacedRepr::Version(ValueRead(Some(value))))
+    }
+
     /// Move an unshared value, or copy the PHP value if another reader still
     /// retains its immutable version, exactly as `ValueRead::into_value` does.
     pub fn into_value(self) -> Zval {

@@ -1745,15 +1745,14 @@ impl Vm {
             } else {
                 caller
             };
-            let entry = self.var_slot(owner, name.as_bytes());
-            let r = match entry {
-                Zval::Ref(r) => r.clone(),
-                v => {
-                    let r = crate::zval::ZRef::new(std::mem::take(v));
-                    *v = Zval::Ref(r.clone());
-                    r
+            let r = self.var_update(owner, name.as_bytes(), |entry| match entry {
+                Zval::Ref(reference) => reference.clone(),
+                value => {
+                    let reference = crate::zval::ZRef::new(std::mem::take(value));
+                    *value = Zval::Ref(reference.clone());
+                    reference
                 }
-            };
+            });
             slots[i] = Zval::Ref(r);
         }
         slots
@@ -1878,12 +1877,17 @@ impl Vm {
         // the snippet frame is gone; its variables must not stay references
         // in the shell scope (Zend's symbol table holds plain values)
         if let Some(sym) = self.frames[0].sym.as_mut() {
-            for v in sym.values_mut() {
-                if let Zval::Ref(r) = v {
-                    if r.refcount() == 1 && !r.has_sources() {
-                        *v = r.get();
+            for position in 0..sym.used() {
+                let old = sym.update_entry_at(position, |_, v| {
+                    if let Zval::Ref(r) = v {
+                        if r.refcount() == 1 && !r.has_sources() {
+                            let value = r.get();
+                            return Some(std::mem::replace(v, value));
+                        }
                     }
-                }
+                    None
+                });
+                drop(old);
             }
         }
         self.detach_undef(0, &oa);

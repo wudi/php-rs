@@ -267,8 +267,13 @@ fn iptcparse(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         if out.get(&k).is_none() {
             out.set(k.clone(), Zval::arr(ZArray::new()));
         }
-        if let Some(Zval::Arr(list)) = out.get(&k) {
-            let mut list = (**list).clone();
+        if let Some(mut list) = out
+            .query(&k, |value| match value {
+                Zval::Arr(list) => Some((**list).clone()),
+                _ => None,
+            })
+            .flatten()
+        {
             list.push(Zval::Str(ZStr::new(b[inx..inx + len].to_vec())));
             out.set(k, Zval::arr(list));
         }

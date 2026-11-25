@@ -1048,7 +1048,7 @@ pub fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Zval> {
             include_end_date: p.include_end_date,
             start_ce: p.start_ce.clone(),
         })?;
-        return period_props(&p, vm).get_str(name.as_bytes()).cloned();
+        return period_props(&p, vm).query_str(name.as_bytes(), Zval::clone);
     }
     if !is_interval(o) {
         return None;
@@ -1529,7 +1529,7 @@ fn add_common_properties(o: &ZObj, a: &mut ZArray) {
     drop(props);
     if let Some(d) = o.dyn_props.borrow().as_ref() {
         for (k, v) in d.iter() {
-            if a.get(k).is_none() {
+            if a.get(&k).is_none() {
                 a.set(k.clone(), v.clone());
             }
         }
@@ -1540,9 +1540,9 @@ fn add_common_properties(o: &ZObj, a: &mut ZArray) {
 /// properties that are not part of the native state.
 fn restore_custom_properties(vm: &mut Vm, o: &ZObj, a: &ZArray, is_internal: fn(&[u8]) -> bool) {
     for (k, v) in a.iter() {
-        let Key::Str(name) = k else { continue };
+        let Key::Str(name) = &*k else { continue };
         let raw = name.as_bytes();
-        if matches!(v, Zval::Ref(_)) || is_internal(raw) {
+        if matches!(&*v, Zval::Ref(_)) || is_internal(raw) {
             continue;
         }
         let (scope, plain) = if let Some(rest) = raw.strip_prefix(b"\0") {
@@ -1675,13 +1675,16 @@ fn date_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// `php_date_initialize_from_hash`.
 fn initialize_from_hash(vm: &mut Vm, o: &ZObj, a: &ZArray) -> bool {
-    let Some(Zval::Str(date)) = a.get_str(b"date") else {
+    let date_entry = a.get_str(b"date");
+    let Some(Zval::Str(date)) = date_entry.as_deref() else {
         return false;
     };
-    let Some(Zval::Long(zone_type)) = a.get_str(b"timezone_type") else {
+    let zone_type_entry = a.get_str(b"timezone_type");
+    let Some(Zval::Long(zone_type)) = zone_type_entry.as_deref() else {
         return false;
     };
-    let Some(Zval::Str(zone)) = a.get_str(b"timezone") else {
+    let zone_entry = a.get_str(b"timezone");
+    let Some(Zval::Str(zone)) = zone_entry.as_deref() else {
         return false;
     };
     let date = date.as_bytes().to_vec();
@@ -2711,7 +2714,7 @@ fn tz_list_abbreviations(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
             Zval::Str(ZStr::new(cstr_bytes(e.full_tz_name))),
         );
         let key = Key::Str(ZStr::new(name));
-        let mut list = match out.get(&key) {
+        let mut list = match out.get(&key).as_deref() {
             Some(Zval::Arr(a)) => (**a).clone(),
             _ => ZArray::new(),
         };
@@ -2914,7 +2917,8 @@ fn interval_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// `php_date_interval_initialize_from_hash`.
 fn interval_from_hash(vm: &mut Vm, o: &ZObj, a: &ZArray) {
-    if let Some(Zval::Str(s)) = a.get_str(b"date_string") {
+    let s_entry = a.get_str(b"date_string");
+    if let Some(Zval::Str(s)) = s_entry.as_deref() {
         let s = s.as_bytes().to_vec();
         let Some((t, err)) = strtotime(&s) else {
             return;
@@ -2955,7 +2959,7 @@ fn interval_from_hash(vm: &mut Vm, o: &ZObj, a: &ZArray) {
     };
     let long = |k: &[u8], def: i64| -> i64 {
         match a.get_str(k) {
-            Some(v) if scalar(v) => crate::vm::ops::to_long(v),
+            Some(v) if scalar(&v) => crate::vm::ops::to_long(&v),
             _ => def,
         }
     };
@@ -2968,16 +2972,16 @@ fn interval_from_hash(vm: &mut Vm, o: &ZObj, a: &ZArray) {
     r.s = long(b"s", -1);
     if let Some(v) = a.get_str(b"f") {
         // `zend_dval_to_lval` warns and wraps when the value is out of range
-        r.us = vm.dval_to_lval(crate::vm::ops::to_double(v) * 1_000_000.0);
+        r.us = vm.dval_to_lval(crate::vm::ops::to_double(&v) * 1_000_000.0);
     }
     r.weekday = long(b"weekday", -1) as c_int;
     r.weekday_behavior = long(b"weekday_behavior", -1) as c_int;
     r.first_last_day_of = long(b"first_last_day_of", -1) as c_int;
     r.invert = long(b"invert", 0) as c_int;
-    r.days = match a.get_str(b"days") {
+    r.days = match a.get_str(b"days").as_deref() {
         Some(Zval::Bool(false)) => tl::TIMELIB_UNSET,
-        Some(v) if !matches!(v, Zval::Arr(_) | Zval::Obj(_) | Zval::Resource(_)) => {
-            crate::vm::ops::to_long(v)
+        Some(v) if !matches!(&*v, Zval::Arr(_) | Zval::Obj(_) | Zval::Resource(_)) => {
+            crate::vm::ops::to_long(&v)
         }
         _ => -1,
     };
@@ -2986,8 +2990,7 @@ fn interval_from_hash(vm: &mut Vm, o: &ZObj, a: &ZArray) {
     r.have_weekday_relative = long(b"have_weekday_relative", 0) as u32;
     r.have_special_relative = long(b"have_special_relative", 0) as u32;
     let wall = a
-        .get_str(b"civil_or_wall")
-        .map(|v| crate::vm::ops::to_long(v) == 2)
+        .query_str(b"civil_or_wall", |v| crate::vm::ops::to_long(v) == 2)
         .unwrap_or(false);
     o.native(|d: &mut IntervalData| {
         d.diff = Some(RelBox(unsafe { tl::timelib_rel_time_ctor() }));
@@ -3023,7 +3026,10 @@ fn tz_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Arr(a) = arg(args, 0) else {
         return Zval::Null;
     };
-    let ok = match (a.get_str(b"timezone_type"), a.get_str(b"timezone")) {
+    let ok = match (
+        a.get_str(b"timezone_type").as_deref(),
+        a.get_str(b"timezone").as_deref(),
+    ) {
         (Some(Zval::Long(t)), Some(Zval::Str(z))) if (1..=3).contains(t) => {
             let z = z.as_bytes().to_vec();
             match timezone_initialize(&z) {
@@ -3453,7 +3459,10 @@ fn tz_set_state(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Arr(a) = arg(args, 0) else {
         return Zval::Null;
     };
-    let ok = match (a.get_str(b"timezone_type"), a.get_str(b"timezone")) {
+    let ok = match (
+        a.get_str(b"timezone_type").as_deref(),
+        a.get_str(b"timezone").as_deref(),
+    ) {
         (Some(Zval::Long(t)), Some(Zval::Str(z))) if (1..=3).contains(t) => {
             match timezone_initialize(z.as_bytes()) {
                 Ok(zone) => {
@@ -3516,7 +3525,7 @@ fn period_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn period_from_hash(_vm: &mut Vm, o: &ZObj, a: &ZArray) -> bool {
     // a date value must be a constructed date object, or null
     let date_of = |k: &[u8]| -> Option<Option<TimeBox>> {
-        match a.get_str(k)? {
+        match &*a.get_str(k)? {
             Zval::Obj(x) if is_date_class(x.ce()) => {
                 let t = time_of(x)?;
                 o.native(|d: &mut PeriodData| {
@@ -3552,7 +3561,7 @@ fn period_from_hash(_vm: &mut Vm, o: &ZObj, a: &ZArray) -> bool {
             }
         }
     }
-    match a.get_str(b"interval") {
+    match a.get_str(b"interval").as_deref() {
         // `Z_OBJCE_P(ht_entry) == date_ce_interval`: no subclass
         Some(Zval::Obj(x)) if x.ce().lcname.as_bytes() == b"dateinterval" => {
             let Some(diff) = x.native(|d: &mut IntervalData| d.diff.clone()).flatten() else {
@@ -3562,7 +3571,7 @@ fn period_from_hash(_vm: &mut Vm, o: &ZObj, a: &ZArray) -> bool {
         }
         _ => return false,
     }
-    match a.get_str(b"recurrences") {
+    match a.get_str(b"recurrences").as_deref() {
         Some(Zval::Long(r)) if (0..=i32::MAX as i64).contains(r) => {
             let r = *r;
             o.native(|d: &mut PeriodData| d.recurrences = r);
@@ -3573,7 +3582,7 @@ fn period_from_hash(_vm: &mut Vm, o: &ZObj, a: &ZArray) -> bool {
         (&b"include_start_date"[..], true),
         (&b"include_end_date"[..], false),
     ] {
-        match a.get_str(k) {
+        match a.get_str(k).as_deref() {
             Some(Zval::Bool(b)) => {
                 let b = *b;
                 o.native(|d: &mut PeriodData| {

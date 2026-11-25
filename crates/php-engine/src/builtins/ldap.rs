@@ -1506,7 +1506,7 @@ fn do_search_parallel(
 
 /// `php_ldap_is_numerically_indexed_array` (ldap.c:238).
 fn is_numerically_indexed(a: &ZArray) -> bool {
-    a.is_empty() || a.iter().all(|(k, _)| matches!(k, Key::Int(_)))
+    a.is_empty() || a.iter().all(|(k, _)| matches!(&*k, Key::Int(_)))
 }
 
 /// A NULL-terminated `char **` over owned C strings.
@@ -2069,7 +2069,7 @@ fn do_modify(vm: &mut Vm, args: &mut CallArgs, oper: c_int, ext: bool) -> Zval {
 
     let mut mods = Mods::new();
     for (k, v) in attrs.iter() {
-        let Key::Str(name) = k else {
+        let Key::Str(name) = &*k else {
             vm.arg_value_error(3, "must be an associative array of attribute => values");
             return Zval::Bool(false);
         };
@@ -2110,7 +2110,7 @@ fn do_modify(vm: &mut Vm, args: &mut CallArgs, oper: c_int, ext: bool) -> Zval {
             }
             let mut vals = Vec::new();
             for (_, item) in values.iter() {
-                match ldap_value(vm, item) {
+                match ldap_value(vm, &item) {
                     Some(v) => vals.push(v),
                     None => return Zval::Bool(false),
                 }
@@ -2406,7 +2406,7 @@ fn ldap_modify_batch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 }
                 let mut vals = Vec::new();
                 for (_, item) in arr.iter() {
-                    vals.push(vm.zval_to_bytes_silent(item));
+                    vals.push(vm.zval_to_bytes_silent(&item));
                 }
                 Some(vals)
             }
@@ -2701,7 +2701,7 @@ impl Drop for Encoded {
 /// One control: "oid" (required), "iscritical", "value".
 fn control_from_array(vm: &mut Vm, c: &ZArray, ld: *mut c_void) -> Option<*mut LDAPControl> {
     let oid = match c.get(&Key::Str(ZStr::from("oid"))) {
-        Some(v) => vm.zval_to_bytes_silent(v),
+        Some(v) => vm.zval_to_bytes_silent(&v),
         None => {
             let f = vm.current_function_name();
             vm.value_error(format!("{f}(): Control must have an \"oid\" key"));
@@ -2709,8 +2709,8 @@ fn control_from_array(vm: &mut Vm, c: &ZArray, ld: *mut c_void) -> Option<*mut L
         }
     };
     let iscritical = c
-        .get(&Key::Str(ZStr::from("iscritical")))
-        .is_some_and(truthy);
+        .query(&Key::Str(ZStr::from("iscritical")), truthy)
+        .unwrap_or(false);
     // The raw value bytes must outlive ldap_control_create, which only copies
     // them with dupval; `keep` owning them is what the C code's zend_string is.
     // `keep` owns the bytes the berval points at until ldap_control_create

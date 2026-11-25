@@ -743,7 +743,7 @@ fn array_is_const(a: &ZArray, checks: &mut u32) -> bool {
         return false;
     }
     *checks -= n;
-    a.values().all(|v| match v {
+    a.values().all(|v| match &*v {
         Zval::Arr(inner) => array_is_const(inner, checks),
         Zval::Undef
         | Zval::Null
@@ -1688,30 +1688,43 @@ impl Vm {
 
     /// Look up a variable of frame `fi` by name (no creation).
     pub fn var_get(&self, fi: usize, name: &[u8]) -> Option<Zval> {
-        self.var_lookup(fi, name).cloned()
+        self.var_read(fi, name, Zval::clone)
     }
 
-    fn var_lookup(&self, fi: usize, name: &[u8]) -> Option<&Zval> {
+    fn var_read<R>(&self, fi: usize, name: &[u8], read: impl FnOnce(&Zval) -> R) -> Option<R> {
         let (fi, slot) = self.var_owner(fi, name);
         let f = &self.frames[fi];
         if let Some(i) = slot {
             let v = &f.slots[i as usize];
-            return (!v.is_undef()).then_some(v);
+            return (!v.is_undef()).then(|| read(v));
         }
-        f.sym.as_ref().and_then(|s| s.get_str(name))
+        f.sym.as_ref().and_then(|s| s.query_str(name, read))
     }
 
-    /// Pointer to a variable slot of frame `fi`, creating it if needed.
-    pub fn var_slot(&mut self, fi: usize, name: &[u8]) -> &mut Zval {
+    /// A short variable update, creating the symbol if needed. The closure
+    /// returns displaced ownership; cleanup and PHP calls belong afterwards.
+    pub fn var_update<R>(
+        &mut self,
+        fi: usize,
+        name: &[u8],
+        update: impl FnOnce(&mut Zval) -> R,
+    ) -> R {
         let (fi, slot) = self.var_owner(fi, name);
         let f = &mut self.frames[fi];
         if let Some(i) = slot {
-            return &mut f.slots[i as usize];
+            return update(&mut f.slots[i as usize]);
         }
         let sym = f.sym.get_or_insert_with(|| Box::new(ZArray::new()));
         let k = crate::array::Key::Str(ZStr::from_slice(name));
         let (p, _) = sym.lookup_or_insert(k, Zval::Undef);
-        sym.entry_at_pos_mut(p)
+        sym.update_at(p, update)
+    }
+
+    pub fn var_replace(&mut self, fi: usize, name: &[u8], value: Zval) -> Zval {
+        let mut pending = Some(value);
+        self.var_update(fi, name, |slot| {
+            std::mem::replace(slot, pending.take().unwrap())
+        })
     }
 
     pub fn var_unset(&mut self, fi: usize, name: &[u8]) {
@@ -1774,8 +1787,7 @@ impl Vm {
 
     /// Make variable `name` of frame `fi` a reference and return it.
     pub fn var_ref(&mut self, fi: usize, name: &[u8]) -> ZRef {
-        let slot = self.var_slot(fi, name);
-        make_ref(slot)
+        self.var_update(fi, name, make_ref)
     }
 
     // ---- running ---------------------------------------------------------------------------
@@ -2277,14 +2289,15 @@ impl Vm {
     /// same-named global, and the rest stay in the symbol table.
     fn attach_symbols(&mut self, syms: ZArray) {
         for (k, v) in syms.iter() {
-            let name = match k {
+            let name = match &*k {
                 crate::array::Key::Str(s) => s.as_bytes().to_vec(),
                 crate::array::Key::Int(_) => continue,
             };
-            let slot = self.var_slot(0, &name);
-            if slot.is_undef() {
-                *slot = v.clone();
-            }
+            self.var_update(0, &name, |slot| {
+                if slot.is_undef() {
+                    *slot = v.clone();
+                }
+            });
         }
     }
 
@@ -2309,10 +2322,10 @@ impl Vm {
         let argv: Vec<Zval> = self.argv.iter().map(|a| Zval::Str(a.clone())).collect();
         let argc = argv.len() as i64;
         let argv = Zval::arr(ZArray::from_list(argv));
-        *self.var_slot(0, b"argv") = argv.clone();
-        *self.var_slot(0, b"argc") = Zval::Long(argc);
+        drop(self.var_replace(0, b"argv", argv.clone()));
+        drop(self.var_replace(0, b"argc", Zval::Long(argc)));
         for n in [&b"_GET"[..], b"_POST", b"_COOKIE", b"_FILES"] {
-            *self.var_slot(0, n) = Zval::new_arr();
+            drop(self.var_replace(0, n, Zval::new_arr()));
         }
         // `variables_order` decides which superglobals are populated at all
         let order = self
@@ -2402,11 +2415,12 @@ impl Vm {
         } else {
             None
         };
-        *self.var_slot(0, b"_SERVER") = if has(b'S') {
+        let server = if has(b'S') {
             Zval::arr(server)
         } else {
             Zval::new_arr()
         };
+        drop(self.var_replace(0, b"_SERVER", server));
     }
 
     /// `zend_is_auto_global`: a jit auto-global is created at the first
@@ -2460,7 +2474,7 @@ impl Vm {
                 b"_REQUEST" => Zval::arr(self.request_array()),
                 _ => continue,
             };
-            *self.var_slot(0, &name) = value;
+            drop(self.var_replace(0, &name, value));
         }
     }
 
@@ -2491,9 +2505,11 @@ impl Vm {
             if std::mem::replace(&mut done[slot], true) {
                 continue;
             }
-            if let Zval::Arr(a) = self.var_slot(0, name) {
-                merge_autoglobal(&mut request, a);
-            }
+            self.var_update(0, name, |slot| {
+                if let Zval::Arr(a) = slot {
+                    merge_autoglobal(&mut request, a);
+                }
+            });
         }
         request
     }
@@ -2644,11 +2660,11 @@ impl Vm {
             }
             merge_autoglobal(&mut request, src);
         }
-        *self.var_slot(0, b"_GET") = Zval::arr(get);
-        *self.var_slot(0, b"_POST") = Zval::arr(post);
-        *self.var_slot(0, b"_FILES") = Zval::arr(files);
-        *self.var_slot(0, b"_COOKIE") = Zval::arr(cookie);
-        *self.var_slot(0, b"_REQUEST") = Zval::arr(request);
+        drop(self.var_replace(0, b"_GET", Zval::arr(get)));
+        drop(self.var_replace(0, b"_POST", Zval::arr(post)));
+        drop(self.var_replace(0, b"_FILES", Zval::arr(files)));
+        drop(self.var_replace(0, b"_COOKIE", Zval::arr(cookie)));
+        drop(self.var_replace(0, b"_REQUEST", Zval::arr(request)));
         self.request_user_agent = if s {
             server
                 .query_str(b"HTTP_USER_AGENT", |v| match v {
@@ -2659,11 +2675,12 @@ impl Vm {
         } else {
             None
         };
-        *self.var_slot(0, b"_SERVER") = if s {
+        let server = if s {
             Zval::arr(server)
         } else {
             Zval::new_arr()
         };
+        drop(self.var_replace(0, b"_SERVER", server));
     }
 
     /// Compile a file and list its opcodes (debugging aid).
@@ -2910,10 +2927,16 @@ impl Vm {
                     None => Vec::new(),
                 };
                 for k in keys.into_iter().rev() {
-                    let sole = match self.frames[0].sym.as_ref().and_then(|s| s.get(&k)) {
-                        Some(Zval::Obj(o)) => o.refcount() == 1,
-                        _ => false,
-                    };
+                    let sole = self.frames[0]
+                        .sym
+                        .as_ref()
+                        .and_then(|s| {
+                            s.query(
+                                &k,
+                                |value| matches!(value, Zval::Obj(o) if o.refcount() == 1),
+                            )
+                        })
+                        .unwrap_or(false);
                     if sole {
                         let removed = self.frames[0].sym.as_mut().and_then(|s| s.remove(&k));
                         drop(removed);
@@ -3316,11 +3339,21 @@ pub(crate) fn strip_shebang(src: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 /// `php_autoglobal_merge`: arrays merge recursively, anything else overwrites.
 fn merge_autoglobal(dest: &mut ZArray, src: &ZArray) {
     for (k, v) in src.iter() {
-        match (dest.get_mut(k), v.deref()) {
-            (Some(Zval::Arr(d)), Zval::Arr(s)) => merge_autoglobal(std::rc::Rc::make_mut(d), &s),
-            _ => {
-                dest.set(k.clone(), v.clone());
-            }
+        let merged = if let Zval::Arr(s) = v.deref() {
+            dest.update(&k, |value| {
+                if let Zval::Arr(d) = value {
+                    merge_autoglobal(std::rc::Rc::make_mut(d), &s);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        if !merged {
+            dest.set(k.clone(), v.clone());
         }
     }
 }

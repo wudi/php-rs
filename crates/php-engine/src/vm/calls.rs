@@ -1382,7 +1382,7 @@ impl Vm {
         // reference element is passed on as a reference (`ZVAL_COPY`)
         let items: Vec<(Option<ZStr>, Zval)> = a
             .iter()
-            .map(|(k, v)| match k {
+            .map(|(k, v)| match &*k {
                 Key::Int(_) => (None, v.clone()),
                 Key::Str(s) => (Some(s.clone()), v.clone()),
             })
@@ -1495,7 +1495,7 @@ impl Vm {
             if let Zval::Arr(a) = &mut *inner {
                 if by_ref {
                     let a = Rc::make_mut(a);
-                    return Zval::Ref(super::make_ref(a.entry_at_pos_mut(idx)));
+                    return Zval::Ref(a.update_at(idx, super::make_ref));
                 }
                 return a
                     .entry_at(idx)
@@ -1506,7 +1506,7 @@ impl Vm {
         if let Zval::Arr(a) = z {
             if by_ref {
                 let a = Rc::make_mut(a);
-                return Zval::Ref(super::make_ref(a.entry_at_pos_mut(idx)));
+                return Zval::Ref(a.update_at(idx, super::make_ref));
             }
             return a
                 .entry_at(idx)
@@ -1530,7 +1530,7 @@ impl Vm {
         match &v {
             Zval::Arr(a) => {
                 for (k, v) in a.iter() {
-                    match k {
+                    match &*k {
                         Key::Int(_) => items.push((None, v.deref())),
                         Key::Str(s) => items.push((Some(s.clone()), v.deref())),
                     }
@@ -1650,7 +1650,8 @@ impl Vm {
         // variadic (zend_closures.c:303)
         if call.extra_named
             && let Some(named) = &call.named
-            && let Some((Key::Str(k), _)) = named.iter().next()
+            && let Some(key) = named.keys().next()
+            && let Key::Str(k) = &*key
         {
             let m = format!("Unknown named parameter ${}", k.to_string_lossy());
             self.plain_error(m);
@@ -3235,7 +3236,7 @@ impl Vm {
             && !(bundled && Self::consumes_extra_named(func))
         {
             for (k, _) in named.iter() {
-                let Key::Str(name) = k else { continue };
+                let Key::Str(name) = &*k else { continue };
                 let known = func
                     .params
                     .iter()
@@ -3704,91 +3705,53 @@ impl Vm {
         if self.bailout {
             return None;
         }
-        for (k, v) in args.iter() {
-            match k {
+        for entry in args.entry_cursors() {
+            let Some(key) = entry.key_read() else {
+                continue;
+            };
+            match &*key {
                 Key::Int(_) => {
                     if call.has_named {
                         self.plain_error("Cannot use positional argument after named argument");
                         return None;
                     }
                     let i = call.args.len();
-                    let v = if call.magic_name.is_none() && call.func.arg_by_ref(i) {
-                        let prefer = call.func.arg_prefer_ref(i);
-                        match v {
-                            Zval::Ref(r) => Zval::Ref(r.clone()),
-                            // @prefer-ref takes a plain value with no warning
-                            v if prefer => v.clone(),
-                            v => {
-                                let fname = super::errors::func_display_name(&call.func);
-                                self.warn(format!(
-                                    "{fname}(): Argument #{}{} must be passed by reference, value given",
-                                    i + 1,
-                                    param_suffix(&call.func, i + 1)
-                                ));
-                                Zval::Ref(ZRef::new(v.clone()))
-                            }
-                        }
-                    } else if call.magic_name.is_some() {
-                        // the trampoline copies the caller's argument slots
-                        // (`zend_copy_parameters_array`), references included
-                        v.clone()
-                    } else {
-                        v.deref()
-                    };
-                    call.args.push(v);
+                    let value = self.named_array_argument(&entry, &call, i)?;
+                    call.args.push(value);
                 }
-                Key::Str(s) => {
+                Key::Str(name) => {
                     call.has_named = true;
                     let pidx = if call.magic_name.is_some() {
                         None
                     } else {
-                        Self::param_index(&call.func, s)
+                        Self::param_index(&call.func, name)
                     };
                     match pidx {
                         Some(i) => {
                             if i < call.args.len() && !call.args[i].is_undef() {
                                 self.plain_error(format!(
                                     "Named parameter ${} overwrites previous argument",
-                                    s.to_string_lossy()
+                                    name.to_string_lossy()
                                 ));
                                 return None;
                             }
                             while call.args.len() <= i {
                                 call.args.push(Zval::Undef);
                             }
-                            let by_ref = call.magic_name.is_none() && call.func.arg_by_ref(i);
-                            let prefer = by_ref && call.func.arg_prefer_ref(i);
-                            call.args[i] = if by_ref {
-                                match v {
-                                    Zval::Ref(r) => Zval::Ref(r.clone()),
-                                    v if prefer => v.clone(),
-                                    v => {
-                                        let fname = super::errors::func_display_name(&call.func);
-                                        self.warn(format!(
-                                            "{fname}(): Argument #{}{} must be passed by reference, value given",
-                                            i + 1,
-                                            param_suffix(&call.func, i + 1)
-                                        ));
-                                        Zval::Ref(ZRef::new(v.clone()))
-                                    }
-                                }
-                            } else {
-                                v.deref()
-                            };
+                            call.args[i] = self.named_array_argument(&entry, &call, i)?;
                         }
                         None => {
-                            // same rule as SEND: only a variadic (or a
-                            // `__call` trampoline) keeps an unknown name
                             if call.magic_name.is_none() && !call.func.is_variadic() {
                                 self.plain_error(format!(
                                     "Unknown named parameter ${}",
-                                    s.to_string_lossy()
+                                    name.to_string_lossy()
                                 ));
                                 return None;
                             }
+                            let value = entry.query(|_, v| v.deref())?;
                             call.named
                                 .get_or_insert_with(|| Box::new(ZArray::new()))
-                                .set(Key::Str(s.clone()), v.deref());
+                                .set(Key::Str(name.clone()), value);
                         }
                     }
                 }
@@ -3796,6 +3759,41 @@ impl Vm {
         }
         let fi = self.frames.len() - 1;
         self.do_call(fi, call, Operand::Unused, false, true)
+    }
+
+    /// Prepare one native argument with no immutable bucket version retained
+    /// through a by-reference diagnostic's PHP error handler.
+    fn named_array_argument(
+        &mut self,
+        entry: &crate::array::EntryCursor<'_>,
+        call: &Call,
+        i: usize,
+    ) -> Option<Zval> {
+        let by_ref = call.magic_name.is_none() && call.func.arg_by_ref(i);
+        let prefer = by_ref && call.func.arg_prefer_ref(i);
+        let prepared = entry.query(|_, v| {
+            if by_ref {
+                match v {
+                    Zval::Ref(r) => Some(Zval::Ref(r.clone())),
+                    v if prefer => Some(v.clone()),
+                    _ => None,
+                }
+            } else if call.magic_name.is_some() {
+                Some(v.clone())
+            } else {
+                Some(v.deref())
+            }
+        })?;
+        if let Some(value) = prepared {
+            return Some(value);
+        }
+        let fname = super::errors::func_display_name(&call.func);
+        self.warn(format!(
+            "{fname}(): Argument #{}{} must be passed by reference, value given",
+            i + 1,
+            param_suffix(&call.func, i + 1)
+        ));
+        entry.query(|_, v| Zval::Ref(ZRef::new(v.clone())))
     }
 
     /// Invoke a prepared call with positional args, running to completion.

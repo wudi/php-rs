@@ -360,7 +360,7 @@ fn connect_verification_policy(
             Zval::Arr(a) => a
                 .iter()
                 .map(|(k, v)| {
-                    let name = match k {
+                    let name = match &*k {
                         crate::array::Key::Str(s) => {
                             String::from_utf8_lossy(s.as_bytes()).into_owned()
                         }
