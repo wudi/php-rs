@@ -438,11 +438,13 @@ fn build_pdo_mysql() {
 
 fn main() {
     build_timelib();
-    build_lexbor();
     if std::env::var_os("CARGO_FEATURE_EXT_LIBXML").is_some() {
         build_xml();
         build_dom();
     }
+    // cc emits link directives in build order. DOM's static archive must
+    // precede its Lexbor dependency for one-pass ELF archive resolution.
+    build_lexbor();
     if std::env::var_os("CARGO_FEATURE_EXT_XSL").is_some() {
         build_xsl();
     }
