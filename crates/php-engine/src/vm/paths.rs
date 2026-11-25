@@ -1,13 +1,14 @@
 //! Write fetches (FETCH_*_W/RW/UNSET) and the assignment family of
-//! opcodes. A resolved location is a raw pointer to a zval slot, like
-//! Zend's INDIRECT zvals; `Keep` holders keep the containers alive while
-//! the pointer is used. No user code runs between resolving a pointer and
-//! using it except through deferred diagnostics.
+//! opcodes. Frame locations resolve their owner and index on each access.
+//! Other containers temporarily use legacy slot pointers with `Keep` pins
+//! until their owner storage is migrated. Diagnostics can call PHP; no VM
+//! borrow may cross that reentry.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::execute::DimCtx;
+use super::location::Slot;
 use super::{PathBase, Seg, Vm};
 use crate::array::{Key, ZArray};
 use crate::class::PropInfo;
@@ -63,8 +64,8 @@ impl Keep {
 }
 
 pub(crate) enum Loc {
-    /// writable slot (never points at a Zval::Ref; references are followed)
-    Ptr(*mut Zval),
+    /// Writable location (references are followed before ordinary writes).
+    Ptr(Slot),
     /// a temporary: writes have no lasting effect
     Temp(Zval),
     /// nothing to do (unset of missing container)
@@ -87,14 +88,18 @@ impl WLoc {
     }
 }
 
-/// Follow a Ref stored in `*p`, returning a pointer to the referenced value.
-pub(crate) unsafe fn follow(p: *mut Zval, keep: &mut Vec<Keep>) -> *mut Zval {
+/// Follow a reference, pinning its owner for the operation.
+///
+/// # Safety
+/// A legacy location must retain its owner and address until it is consumed.
+pub(crate) unsafe fn follow(vm: &Vm, p: impl Into<Slot>, keep: &mut Vec<Keep>) -> Slot {
+    let p = p.into();
     unsafe {
-        if let Zval::Ref(r) = &*p {
+        if let Zval::Ref(r) = p.get(vm) {
             let r = r.clone();
             let q = r.0.val.as_ptr();
             keep.push(Keep::Ref(r.into_read_pin()));
-            q
+            q.into()
         } else {
             p
         }
@@ -102,6 +107,14 @@ pub(crate) unsafe fn follow(p: *mut Zval, keep: &mut Vec<Keep>) -> *mut Zval {
 }
 
 impl Vm {
+    fn variable_location(&mut self, fi: usize, name: &[u8]) -> Slot {
+        let (owner, index) = self.var_owner(fi, name);
+        match index {
+            Some(index) => Slot::frame(self, owner, index as usize),
+            None => Slot::from(self.var_slot(owner, name)),
+        }
+    }
+
     /// Resolve the frame's pending write path.
     pub(crate) fn resolve_path(&mut self, fi: usize, mode: FetchMode) -> WLoc {
         self.resolve_path_in(fi, mode, false)
@@ -130,20 +143,20 @@ impl Vm {
                         }
                     }
                 }
-                let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
-                Loc::Ptr(unsafe { follow(p, &mut keep) })
+                let p = Slot::frame(self, fi, i as usize);
+                Loc::Ptr(unsafe { follow(self, p, &mut keep) })
             }
             PathBase::Value(v) => match v {
                 Zval::Ref(r) => {
                     let p = r.0.val.as_ptr();
                     keep.push(Keep::Ref(r.into_read_pin()));
-                    Loc::Ptr(p)
+                    Loc::Ptr(p.into())
                 }
                 v => {
                     let mut b = Box::new(v);
                     let p: *mut Zval = &mut *b;
                     keep.push(Keep::Boxed(b));
-                    Loc::Ptr(p)
+                    Loc::Ptr(p.into())
                 }
             },
             PathBase::This => match self.frames[fi].this.clone() {
@@ -151,7 +164,7 @@ impl Vm {
                     let mut b = Box::new(Zval::Obj(t));
                     let p: *mut Zval = &mut *b;
                     keep.push(Keep::Boxed(b));
-                    Loc::Ptr(p)
+                    Loc::Ptr(p.into())
                 }
                 None => {
                     self.plain_error("Using $this when not in object context");
@@ -174,15 +187,15 @@ impl Vm {
                 if info.ty.is_some() {
                     keep.push(Keep::Prop(info));
                 }
-                Loc::Ptr(unsafe { follow(p, &mut keep) })
+                Loc::Ptr(unsafe { follow(self, p, &mut keep) })
             }
             PathBase::VarVar(name) => {
                 if name.as_bytes() == b"this" {
                     self.plain_error("Cannot re-assign $this");
                     return WLoc::err();
                 }
-                let p: *mut Zval = self.var_slot(fi, &name);
-                if unsafe { (*p).is_undef() }
+                let p = self.variable_location(fi, &name);
+                if unsafe { p.get(self).is_undef() }
                     && !matches!(mode, FetchMode::W | FetchMode::Ref | FetchMode::RefAssign)
                 {
                     self.warn(format!("Undefined variable ${}", name.to_string_lossy()));
@@ -190,11 +203,13 @@ impl Vm {
                         return WLoc::err();
                     }
                 }
-                Loc::Ptr(unsafe { follow(p, &mut keep) })
+                Loc::Ptr(unsafe { follow(self, p, &mut keep) })
             }
             PathBase::Global(name) => {
-                let p: *mut Zval = self.var_slot(0, &name);
-                if unsafe { (*p).is_undef() } && matches!(mode, FetchMode::Rw | FetchMode::IncDec) {
+                let p = self.variable_location(0, &name);
+                if unsafe { p.get(self).is_undef() }
+                    && matches!(mode, FetchMode::Rw | FetchMode::IncDec)
+                {
                     self.warn(format!(
                         "Undefined global variable ${}",
                         name.to_string_lossy()
@@ -202,9 +217,9 @@ impl Vm {
                     if self.exception.is_some() {
                         return WLoc::err();
                     }
-                    unsafe { *p = Zval::Null };
+                    drop(unsafe { p.replace(self, Zval::Null) });
                 }
-                Loc::Ptr(unsafe { follow(p, &mut keep) })
+                Loc::Ptr(unsafe { follow(self, p, &mut keep) })
             }
         };
         let mut segs = path.segs.into_iter();
@@ -300,7 +315,7 @@ impl Vm {
                 let mut b = Box::new(v);
                 let p: *mut Zval = &mut *b;
                 keep.push(Keep::Boxed(b));
-                p
+                p.into()
             }
             other => return other,
         };
@@ -309,7 +324,7 @@ impl Vm {
         let mut typed_ref: Option<Rc<PropInfo>> = None;
         for k in keep.iter().rev() {
             if let Keep::Ref(r) = k
-                && r.0.val.as_ptr() == p
+                && p.points_to_reference(r)
                 && r.has_sources()
             {
                 typed_ref = r.0.sources.borrow().first().cloned();
@@ -320,7 +335,7 @@ impl Vm {
         // allowed by the declared type
         let plain_prop: Option<Rc<PropInfo>> = match keep.last() {
             Some(Keep::Prop(info)) if typed_ref.is_none() => {
-                let cur = unsafe { &*p };
+                let cur = unsafe { p.get(self) };
                 let null_like = matches!(cur, Zval::Undef | Zval::Null | Zval::Bool(false));
                 null_like.then(|| info.clone())
             }
@@ -334,12 +349,12 @@ impl Vm {
             crate::vm::typecheck::auto_init_array_error(self, info);
             return Loc::Err;
         }
-        let p = if matches!(unsafe { &*p }, Zval::Ref(_)) {
-            unsafe { follow(p, keep) }
+        let p = if matches!(unsafe { p.get(self) }, Zval::Ref(_)) {
+            unsafe { follow(self, p, keep) }
         } else {
             p
         };
-        let z = unsafe { &mut *p };
+        let z = unsafe { p.get_mut(self) };
         match z {
             Zval::Undef | Zval::Null => {
                 if mode == FetchMode::Unset {
@@ -358,12 +373,12 @@ impl Vm {
                     return Loc::Stop;
                 }
                 self.deprecated("Automatic conversion of false to array is deprecated");
-                let z = unsafe { &mut *p };
+                let z = unsafe { p.get_mut(self) };
                 *z = Zval::new_arr();
             }
             _ => {}
         }
-        let z = unsafe { &mut *p };
+        let z = unsafe { p.get_mut(self) };
         match z {
             Zval::Arr(_) => {
                 // SEPARATE_ARRAY precedes the offset conversion; a write
@@ -371,7 +386,7 @@ impl Vm {
                 // that separates the array abandons the write
                 // (slow_index_convert_w's != 1 check)
                 let write_fetch = !matches!(mode, FetchMode::Unset | FetchMode::RwQuiet);
-                if write_fetch && let Zval::Arr(a) = unsafe { &mut *p } {
+                if write_fetch && let Zval::Arr(a) = unsafe { p.get_mut(self) } {
                     Rc::make_mut(a);
                 }
                 let slow = write_fetch
@@ -381,7 +396,7 @@ impl Vm {
                             Zval::Double(_) | Zval::Null | Zval::Undef | Zval::Resource(_)
                         )
                     });
-                let guard = match unsafe { &*p } {
+                let guard = match unsafe { p.get(self) } {
                     Zval::Arr(a) if slow => Some(a.clone()),
                     _ => None,
                 };
@@ -400,24 +415,24 @@ impl Vm {
                     None => None,
                 };
                 if let Some(g) = guard {
-                    match unsafe { &*p } {
+                    match unsafe { p.get(self) } {
                         Zval::Arr(a) if Rc::ptr_eq(a, &g) && Rc::strong_count(a) == 2 => {}
                         _ => return Loc::Stop,
                     }
                 }
-                let z = unsafe { &mut *p };
+                let z = unsafe { p.get_mut(self) };
                 let Zval::Arr(a) = z else { return Loc::Err };
                 let a = Rc::make_mut(a);
                 match key {
                     None => match a.push(Zval::Null) {
                         Some(slot) => {
                             let slot = slot as *mut Zval;
-                            let owner = match unsafe { &*p } {
+                            let owner = match unsafe { p.get(self) } {
                                 Zval::Arr(a) => a.clone(),
                                 _ => return Loc::Err,
                             };
                             keep.push(Keep::Array(owner));
-                            Loc::Ptr(slot)
+                            Loc::Ptr(slot.into())
                         }
                         None => {
                             self.plain_error("Cannot add element to the array as the next element is already occupied");
@@ -427,18 +442,18 @@ impl Vm {
                     Some(k) => {
                         if let Some(pos) = a.find_pos(&k) {
                             let slot: *mut Zval = a.entry_at_pos_mut(pos);
-                            let owner = match unsafe { &*p } {
+                            let owner = match unsafe { p.get(self) } {
                                 Zval::Arr(a) => a.clone(),
                                 _ => return Loc::Err,
                             };
                             keep.push(Keep::Array(owner));
-                            return Loc::Ptr(unsafe { follow(slot, keep) });
+                            return Loc::Ptr(unsafe { follow(self, slot, keep) });
                         }
                         match mode {
                             FetchMode::Unset => Loc::Stop,
                             FetchMode::Rw | FetchMode::IncDec => {
                                 // same guard as `zend_undefined_index_write`
-                                let guard = match unsafe { &*p } {
+                                let guard = match unsafe { p.get(self) } {
                                     Zval::Arr(a) => a.clone(),
                                     _ => return Loc::Err,
                                 };
@@ -446,7 +461,7 @@ impl Vm {
                                 if self.exception.is_some() {
                                     return Loc::Err;
                                 }
-                                let z = unsafe { &mut *p };
+                                let z = unsafe { p.get_mut(self) };
                                 let Zval::Arr(a) = z else { return Loc::Err };
                                 if !Rc::ptr_eq(&guard, a) {
                                     return Loc::Err;
@@ -455,28 +470,34 @@ impl Vm {
                                 let a = Rc::make_mut(a);
                                 let (pos, _) = a.lookup_or_insert(k, Zval::Null);
                                 let slot = a.entry_at_pos_mut(pos) as *mut Zval;
-                                let owner = match unsafe { &*p } {
+                                let owner = match unsafe { p.get(self) } {
                                     Zval::Arr(a) => a.clone(),
                                     _ => return Loc::Err,
                                 };
                                 keep.push(Keep::Array(owner));
-                                Loc::Ptr(slot)
+                                Loc::Ptr(slot.into())
                             }
                             FetchMode::W
                             | FetchMode::RwQuiet
                             | FetchMode::Ref
                             | FetchMode::RefAssign => {
+                                // Diagnostics may replace the container or grow its
+                                // storage. Resolve the owner again after reentry.
                                 if mode == FetchMode::RwQuiet {
                                     self.undefined_key(&k);
                                 }
+                                let Zval::Arr(a) = (unsafe { p.get_mut(self) }) else {
+                                    return Loc::Err;
+                                };
+                                let a = Rc::make_mut(a);
                                 let (pos, _) = a.lookup_or_insert(k, Zval::Null);
                                 let slot = a.entry_at_pos_mut(pos) as *mut Zval;
-                                let owner = match unsafe { &*p } {
+                                let owner = match unsafe { p.get(self) } {
                                     Zval::Arr(a) => a.clone(),
                                     _ => return Loc::Err,
                                 };
                                 keep.push(Keep::Array(owner));
-                                Loc::Ptr(slot)
+                                Loc::Ptr(slot.into())
                             }
                         }
                     }
@@ -533,7 +554,7 @@ impl Vm {
                     && !(mode == FetchMode::IncDec && crate::builtins::spl_array::is_spl_array(&o))
                     && let Some(p) = crate::builtins::classes::dim_ref_slot(self, &o, k.as_ref())
                 {
-                    return Loc::Ptr(p);
+                    return Loc::Ptr(p.into());
                 }
                 let d = k;
                 let r = self.array_access_get_w(&o, d.as_ref(), mode);
@@ -542,7 +563,7 @@ impl Vm {
                     Zval::Ref(r) => {
                         let q = r.0.val.as_ptr();
                         keep.push(Keep::Ref(r.into_read_pin()));
-                        Loc::Ptr(q)
+                        Loc::Ptr(q.into())
                     }
                     v => Loc::Temp(v),
                 }
@@ -567,7 +588,7 @@ impl Vm {
         keep: &mut Vec<Keep>,
     ) -> Loc {
         let v = match &loc {
-            Loc::Ptr(p) => unsafe { (**p).clone() },
+            Loc::Ptr(p) => unsafe { p.get(self).clone() },
             Loc::Temp(v) => v.clone(),
             _ => return loc,
         };
@@ -587,7 +608,7 @@ impl Vm {
                 let out = if read_only {
                     match r {
                         Loc::Stop | Loc::Err => r,
-                        Loc::Ptr(p) => Loc::Temp(unsafe { (*p).clone() }),
+                        Loc::Ptr(p) => Loc::Temp(unsafe { p.get(self).clone() }),
                         t => t,
                     }
                 } else {
@@ -634,9 +655,9 @@ impl Vm {
                 {
                     self.undefined_cv(fi, i);
                 }
-                let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
+                let p = Slot::frame(self, fi, i as usize);
                 WLoc {
-                    loc: Loc::Ptr(unsafe { follow(p, &mut keep) }),
+                    loc: Loc::Ptr(unsafe { follow(self, p, &mut keep) }),
                     keep,
                 }
             }
@@ -647,7 +668,7 @@ impl Vm {
                         let p = r.0.val.as_ptr();
                         keep.push(Keep::Ref(r.into_read_pin()));
                         WLoc {
-                            loc: Loc::Ptr(p),
+                            loc: Loc::Ptr(p.into()),
                             keep,
                         }
                     }
@@ -656,7 +677,7 @@ impl Vm {
                         let p: *mut Zval = &mut *b;
                         keep.push(Keep::Boxed(b));
                         WLoc {
-                            loc: Loc::Ptr(p),
+                            loc: Loc::Ptr(p.into()),
                             keep,
                         }
                     }
@@ -669,7 +690,7 @@ impl Vm {
                     let p: *mut Zval = &mut *b;
                     keep.push(Keep::Boxed(b));
                     WLoc {
-                        loc: Loc::Ptr(p),
+                        loc: Loc::Ptr(p.into()),
                         keep,
                     }
                 }
@@ -695,7 +716,7 @@ impl Vm {
             Operand::Path => {
                 let w = self.resolve_path_in(fi, mode, true);
                 match w.loc {
-                    Loc::Ptr(p) => Some(unsafe { (*p).deref() }),
+                    Loc::Ptr(p) => Some(unsafe { p.get(self).deref() }),
                     Loc::Temp(v) => Some(v.deref()),
                     _ => None,
                 }
@@ -724,7 +745,7 @@ impl Vm {
         }
         let r = match op.op1 {
             Operand::Cv(i) => {
-                let slot: *mut Zval = &mut self.frames[fi].slots[i as usize];
+                let slot = Slot::frame(self, fi, i as usize);
                 self.assign_to_slot(slot, v)
             }
             Operand::Path => {
@@ -757,12 +778,12 @@ impl Vm {
         let (p, _keep) = match op.op1 {
             Operand::Cv(i) => {
                 let mut keep = Vec::new();
-                let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
-                if unsafe { (*p).is_undef() } {
+                let p = Slot::frame(self, fi, i as usize);
+                if unsafe { p.get(self).is_undef() } {
                     self.undefined_cv(fi, i);
-                    unsafe { *p = Zval::Null };
+                    drop(unsafe { p.replace(self, Zval::Null) });
                 }
-                (unsafe { follow(p, &mut keep) }, keep)
+                (unsafe { follow(self, p, &mut keep) }, keep)
             }
             Operand::Path => {
                 let w = self.resolve_path(fi, FetchMode::Rw);
@@ -787,14 +808,15 @@ impl Vm {
     /// `$slot op= v` in place.
     pub(crate) fn compound_assign_slot(
         &mut self,
-        p: *mut Zval,
+        p: impl Into<Slot>,
         code: Opcode,
         v: Zval,
         keep: &[Keep],
     ) -> Option<Zval> {
+        let p = p.into();
         let typed_ref = keep.iter().rev().find_map(|k| {
             if let Keep::Ref(r) = k {
-                if r.0.val.as_ptr() == p && r.has_sources() {
+                if p.points_to_reference(r) && r.has_sources() {
                     // Copying a read pin creates an ordinary owning handle.
                     Some(r.owning_clone())
                 } else {
@@ -809,9 +831,9 @@ impl Vm {
             // right side is converted: that conversion's error handler may
             // replace the slot (bug #81705), and the append still uses the
             // string that was there when the operation started.
-            if code == Opcode::Concat && matches!(unsafe { &*p }, Zval::Str(_)) {
+            if code == Opcode::Concat && matches!(unsafe { p.get(self) }, Zval::Str(_)) {
                 if let Zval::Str(s) = &v {
-                    let z = unsafe { &mut *p };
+                    let z = unsafe { p.get_mut(self) };
                     if let Zval::Str(cur) = z {
                         cur.append(s);
                         return Some(z.clone());
@@ -820,12 +842,12 @@ impl Vm {
                     // the conversion can replace the slot (an error handler).
                     // remember the string, then drop that extra ref before
                     // appending so `make_mut` does not copy the whole buffer
-                    let left = match unsafe { &*p } {
+                    let left = match unsafe { p.get(self) } {
                         Zval::Str(cur) => cur.clone(),
                         _ => unreachable!(),
                     };
                     let right = self.to_zstr(&v)?;
-                    let z = unsafe { &mut *p };
+                    let z = unsafe { p.get_mut(self) };
                     if let Zval::Str(cur) = z
                         && ZStr::ptr_eq(cur, &left)
                     {
@@ -844,7 +866,7 @@ impl Vm {
                 }
             }
         }
-        let cur = unsafe { (*p).clone() };
+        let cur = unsafe { p.get(self).clone() };
         let r = self.binary_op(code, &cur, &v);
         if self.exception.is_some() {
             return None;
@@ -895,7 +917,7 @@ impl Vm {
                             return;
                         }
                     }
-                    let slot: *mut Zval = &mut self.frames[fi].slots[i as usize];
+                    let slot = Slot::frame(self, fi, i as usize);
                     self.assign_to_slot(slot, src.clone());
                 }
                 Operand::Path => {
@@ -951,12 +973,12 @@ impl Vm {
                                 return;
                             }
                         }
-                        if let Zval::Ref(old) = unsafe { &*p } {
+                        if let Zval::Ref(old) = unsafe { p.get(self) } {
                             if let Some(info) = &self.ref_prop {
                                 old.0.sources.borrow_mut().retain(|s| !Rc::ptr_eq(s, info));
                             }
                         }
-                        let old = unsafe { std::mem::replace(&mut *p, Zval::Ref(r.clone())) };
+                        let old = unsafe { p.replace(self, Zval::Ref(r.clone())) };
                         drop(old);
                         if let Some(info) = &self.ref_prop {
                             if !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, info)) {
@@ -1009,7 +1031,7 @@ impl Vm {
                 // the base variable itself
                 match path.base {
                     PathBase::Slot(i) => {
-                        let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
+                        let p = Slot::frame(self, fi, i as usize);
                         WLoc {
                             loc: Loc::Ptr(p),
                             keep: Vec::new(),
@@ -1020,14 +1042,14 @@ impl Vm {
                             self.plain_error("Cannot re-assign $this");
                             return WLoc::err();
                         }
-                        let p: *mut Zval = self.var_slot(fi, &name);
+                        let p = self.variable_location(fi, &name);
                         WLoc {
                             loc: Loc::Ptr(p),
                             keep: Vec::new(),
                         }
                     }
                     PathBase::Global(name) => {
-                        let p: *mut Zval = self.var_slot(0, &name);
+                        let p = self.variable_location(0, &name);
                         WLoc {
                             loc: Loc::Ptr(p),
                             keep: Vec::new(),
@@ -1049,7 +1071,7 @@ impl Vm {
                         // property as a source so writes are checked
                         self.ref_prop = Some(info);
                         WLoc {
-                            loc: Loc::Ptr(p),
+                            loc: Loc::Ptr(p.into()),
                             keep: vec![Keep::Cell(cell)],
                         }
                     }
@@ -1134,24 +1156,24 @@ impl Vm {
                 let mut b = Box::new(v);
                 let p: *mut Zval = &mut *b;
                 keep.push(Keep::Boxed(b));
-                p
+                p.into()
             }
             other => return other,
         };
-        let p = if matches!(unsafe { &*p }, Zval::Ref(_)) {
-            unsafe { follow(p, keep) }
+        let p = if matches!(unsafe { p.get(self) }, Zval::Ref(_)) {
+            unsafe { follow(self, p, keep) }
         } else {
             p
         };
-        let z = unsafe { &mut *p };
+        let z = unsafe { p.get_mut(self) };
         if z.is_null() {
             *z = Zval::new_arr();
         } else if let Zval::Bool(false) = z {
             self.deprecated("Automatic conversion of false to array is deprecated");
-            let z = unsafe { &mut *p };
+            let z = unsafe { p.get_mut(self) };
             *z = Zval::new_arr();
         }
-        let z = unsafe { &mut *p };
+        let z = unsafe { p.get_mut(self) };
         match z {
             Zval::Arr(_) => {
                 let key = match &k {
@@ -1161,12 +1183,12 @@ impl Vm {
                     },
                     None => None,
                 };
-                let z = unsafe { &mut *p };
+                let z = unsafe { p.get_mut(self) };
                 let Zval::Arr(a) = z else { return Loc::Err };
                 let a = Rc::make_mut(a);
                 match key {
                     None => match a.push(Zval::Null) {
-                        Some(s) => Loc::Ptr(s as *mut Zval),
+                        Some(s) => Loc::Ptr((s as *mut Zval).into()),
                         None => {
                             self.plain_error("Cannot add element to the array as the next element is already occupied");
                             Loc::Err
@@ -1174,7 +1196,7 @@ impl Vm {
                     },
                     Some(k) => {
                         let (pos, _) = a.lookup_or_insert(k, Zval::Null);
-                        Loc::Ptr(a.entry_at_pos_mut(pos))
+                        Loc::Ptr(Slot::from(a.entry_at_pos_mut(pos)))
                     }
                 }
             }
@@ -1182,7 +1204,7 @@ impl Vm {
                 let o = o.clone();
                 keep.push(Keep::obj(o.clone()));
                 if let Some(p) = crate::builtins::classes::dim_ref_slot(self, &o, k.as_ref()) {
-                    return Loc::Ptr(p);
+                    return Loc::Ptr(p.into());
                 }
                 // zend_fetch_dimension_address: read_dimension sees the NULL
                 // offset of `&$a[]`, and a non-reference result only warns
@@ -1191,7 +1213,7 @@ impl Vm {
                     Zval::Ref(r) => {
                         let q = r.0.val.as_ptr();
                         keep.push(Keep::Ref(r.into_read_pin()));
-                        Loc::Ptr(q)
+                        Loc::Ptr(q.into())
                     }
                     v => Loc::Temp(v),
                 }
@@ -1225,7 +1247,7 @@ impl Vm {
         keep: &mut Vec<Keep>,
     ) -> Loc {
         let v = match &loc {
-            Loc::Ptr(p) => unsafe { (**p).deref() },
+            Loc::Ptr(p) => unsafe { p.get(self).deref() },
             Loc::Temp(v) => v.clone(),
             _ => return loc,
         };
@@ -1245,7 +1267,7 @@ impl Vm {
                 // ZEND_FETCH_REF binds the property to the reference
                 if mode == FetchMode::Ref {
                     if let (Loc::Ptr(p), Some(info)) = (&loc, info) {
-                        let r = super::make_ref(unsafe { &mut **p });
+                        let r = super::make_ref(unsafe { p.get_mut(self) });
                         if !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, &info)) {
                             r.0.sources.borrow_mut().push(info.clone());
                         }
@@ -1277,7 +1299,7 @@ impl Vm {
             Loc::Ptr(p) => {
                 if let Some(info) = &info
                     && let Some(t) = &info.ty
-                    && unsafe { &*p }.is_undef()
+                    && unsafe { p.get(self) }.is_undef()
                     && !t.allows_null()
                 {
                     // `ZEND_FETCH_REF` refuses an uninitialized non-nullable
@@ -1289,7 +1311,7 @@ impl Vm {
                     ));
                     return None;
                 }
-                let r = super::make_ref(unsafe { &mut *p });
+                let r = super::make_ref(unsafe { p.get_mut(self) });
                 if let Some(info) = info
                     && info.ty.is_some()
                     && !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, &info))
@@ -1444,7 +1466,7 @@ impl Vm {
     /// A `[]` write would promote `p` to an array: refuse when a typed
     /// property constrains it (`zend_verify_ref_array_assignable` /
     /// `check_type_array_assignable`). Raises the TypeError and returns true.
-    fn promotion_forbidden(&mut self, keep: &[Keep], p: *mut Zval) -> bool {
+    fn promotion_forbidden(&mut self, keep: &[Keep], p: &Slot) -> bool {
         let mut prop: Option<Rc<PropInfo>> = None;
         for k in keep.iter().rev() {
             match k {
@@ -1452,7 +1474,7 @@ impl Vm {
                     prop = Some(info.clone());
                     break;
                 }
-                Keep::Ref(r) if r.0.val.as_ptr() == p && r.has_sources() => {
+                Keep::Ref(r) if p.points_to_reference(r) && r.has_sources() => {
                     let sources = r.0.sources.borrow().clone();
                     for info in &sources {
                         if info.ty.as_ref().is_some_and(|t| {
@@ -1496,7 +1518,7 @@ impl Vm {
         // handler may replace the owner, in which case the outer write is
         // abandoned and the offset expression is never evaluated.
         if let Loc::Ptr(p) = &w.loc
-            && matches!(unsafe { &**p }, Zval::Bool(false))
+            && matches!(unsafe { p.get(self) }, Zval::Bool(false))
         {
             self.deprecated("Automatic conversion of false to array is deprecated");
             if self.exception.is_some() {
@@ -1506,10 +1528,10 @@ impl Vm {
                 Keep::Array(a) => Some(Rc::strong_count(a) == 1),
                 _ => None,
             }) == Some(true);
-            if owner_released || !matches!(unsafe { &**p }, Zval::Bool(false)) {
+            if owner_released || !matches!(unsafe { p.get(self) }, Zval::Bool(false)) {
                 return;
             }
-            unsafe { **p = Zval::new_arr() };
+            drop(unsafe { p.replace(self, Zval::new_arr()) });
         }
         // A string container is captured before the offset is read.
         // `zend_assign_to_string_offset` addrefs the string, then the
@@ -1518,7 +1540,7 @@ impl Vm {
         // abandoned. An interned string stays shared, so also notice when
         // the slot no longer holds this string.
         let held_str: Option<ZStr> = match &w.loc {
-            Loc::Ptr(p) => match unsafe { &**p } {
+            Loc::Ptr(p) => match unsafe { p.get(self) } {
                 Zval::Str(s) => Some(s.clone()),
                 _ => None,
             },
@@ -1551,7 +1573,7 @@ impl Vm {
             let replaced = !released
                 && match &w.loc {
                     Loc::Ptr(p) => {
-                        !matches!(unsafe { &**p }, Zval::Str(s) if ZStr::ptr_eq(s, snap))
+                        !matches!(unsafe { p.get(self) }, Zval::Str(s) if ZStr::ptr_eq(s, snap))
                     }
                     Loc::Temp(Zval::Str(s)) => !ZStr::ptr_eq(s, snap),
                     _ => true,
@@ -1572,8 +1594,11 @@ impl Vm {
         // `zend_handle_fetch_obj_flags`' FETCH_DIM_WRITE: a NULL/false/undef
         // container is promoted to an array, which a typed property (or a
         // reference held by one) may forbid
-        if let Loc::Ptr(p) = w.loc
-            && matches!(unsafe { &*p }, Zval::Undef | Zval::Null | Zval::Bool(false))
+        if let Loc::Ptr(p) = &w.loc
+            && matches!(
+                unsafe { p.get(self) },
+                Zval::Undef | Zval::Null | Zval::Bool(false)
+            )
             && self.promotion_forbidden(&w.keep, p)
         {
             return;
@@ -1628,28 +1653,29 @@ impl Vm {
     /// `zend_assign_to_dim` on the container at `p`.
     pub(crate) fn assign_dim_at(
         &mut self,
-        p: *mut Zval,
+        p: impl Into<Slot>,
         key: Option<Zval>,
         v: Zval,
         produce_result: bool,
     ) -> Option<Zval> {
-        let z = unsafe { &mut *p };
+        let p = p.into();
+        let z = unsafe { p.get_mut(self) };
         match z {
             Zval::Undef | Zval::Null => *z = Zval::new_arr(),
             Zval::Bool(false) => {
                 self.deprecated("Automatic conversion of false to array is deprecated");
-                let z = unsafe { &mut *p };
+                let z = unsafe { p.get_mut(self) };
                 *z = Zval::new_arr();
             }
             _ => {}
         }
-        let z = unsafe { &mut *p };
+        let z = unsafe { p.get_mut(self) };
         match z {
             Zval::Arr(_) => {
                 // SEPARATE_ARRAY precedes the offset conversion. A slow
                 // conversion whose warning handler captured the array
                 // abandons the write (slow_index_convert_w's != 1 check).
-                if let Zval::Arr(a) = unsafe { &mut *p } {
+                if let Zval::Arr(a) = unsafe { p.get_mut(self) } {
                     Rc::make_mut(a);
                 }
                 let slow = key.as_ref().is_some_and(|k| {
@@ -1661,7 +1687,7 @@ impl Vm {
                 // the conversion's temporary addref: a handler that separates
                 // the array (a write through the same reference) loses the
                 // pointer check below; a read-only or copying handler is fine
-                let guard = match unsafe { &*p } {
+                let guard = match unsafe { p.get(self) } {
                     Zval::Arr(a) if slow => Some(a.clone()),
                     _ => None,
                 };
@@ -1670,7 +1696,7 @@ impl Vm {
                     None => None,
                 };
                 if let Some(g) = guard {
-                    match unsafe { &*p } {
+                    match unsafe { p.get(self) } {
                         Zval::Arr(a) if Rc::ptr_eq(a, &g) && Rc::strong_count(a) == 2 => {}
                         _ => return None,
                     }
@@ -1678,14 +1704,14 @@ impl Vm {
                 // Zend dereferences a CV/TMP OP_DATA only after SEPARATE_ARRAY,
                 // so a reference to the container itself appends the very
                 // same array (`$a[] = &$a`), not a copy.
-                let self_ref = match (&v, unsafe { &*p }) {
+                let self_ref = match (&v, unsafe { p.get(self) }) {
                     (Zval::Ref(r), Zval::Arr(a)) => match &*r.borrow() {
                         Zval::Arr(x) => Rc::ptr_eq(a, x),
                         _ => false,
                     },
                     _ => false,
                 };
-                let mut slot = std::mem::replace(unsafe { &mut *p }, Zval::Undef);
+                let mut slot = std::mem::replace(unsafe { p.get_mut(self) }, Zval::Undef);
                 let Zval::Arr(rc) = &mut slot else {
                     return None;
                 };
@@ -1696,7 +1722,7 @@ impl Vm {
                             Some(s) => s as *mut Zval,
                             None => {
                                 self.plain_error("Cannot add element to the array as the next element is already occupied");
-                                unsafe { *p = slot };
+                                drop(unsafe { p.replace(self, slot) });
                                 return None;
                             }
                         },
@@ -1706,7 +1732,7 @@ impl Vm {
                         }
                     };
                     unsafe { *s = Zval::Arr(Rc::clone(rc)) };
-                    unsafe { *p = slot };
+                    drop(unsafe { p.replace(self, slot) });
                     return Some(Zval::Null);
                 }
                 let v = v.unref();
@@ -1733,7 +1759,7 @@ impl Vm {
                         Some(self.assign_to_slot(slot, v))
                     }
                 };
-                unsafe { *p = slot };
+                drop(unsafe { p.replace(self, slot) });
                 out
             }
             Zval::Str(_) => self.assign_string_offset(p, key, v),
@@ -1751,7 +1777,13 @@ impl Vm {
         }
     }
 
-    fn assign_string_offset(&mut self, p: *mut Zval, key: Option<Zval>, v: Zval) -> Option<Zval> {
+    fn assign_string_offset(
+        &mut self,
+        p: impl Into<Slot>,
+        key: Option<Zval>,
+        v: Zval,
+    ) -> Option<Zval> {
+        let p = p.into();
         let Some(k) = key else {
             self.plain_error("[] operator not supported for strings");
             return None;
@@ -1779,7 +1811,7 @@ impl Vm {
             self.plain_error("Cannot assign an empty string to a string offset");
             return None;
         }
-        let Zval::Str(s) = (unsafe { &mut *p }) else {
+        let Zval::Str(s) = (unsafe { p.get_mut(self) }) else {
             return None;
         };
         let len = s.len() as i64;
@@ -1791,7 +1823,7 @@ impl Vm {
         if vs.len() > 1 {
             self.warn("Only the first byte will be assigned to the string offset");
         }
-        let Zval::Str(s) = (unsafe { &mut *p }) else {
+        let Zval::Str(s) = (unsafe { p.get_mut(self) }) else {
             return None;
         };
         let b = s.make_mut();
@@ -1807,47 +1839,51 @@ impl Vm {
 
     fn assign_dim_op_at(
         &mut self,
-        p: *mut Zval,
+        p: impl Into<Slot>,
         key: Option<Zval>,
         v: Zval,
         code: Opcode,
     ) -> Option<Zval> {
-        let z = unsafe { &mut *p };
+        let p = p.into();
+        let z = unsafe { p.get_mut(self) };
         match z {
             Zval::Undef | Zval::Null => *z = Zval::new_arr(),
             Zval::Bool(false) => {
                 self.deprecated("Automatic conversion of false to array is deprecated");
-                let z = unsafe { &mut *p };
+                let z = unsafe { p.get_mut(self) };
                 *z = Zval::new_arr();
             }
             _ => {}
         }
-        let z = unsafe { &mut *p };
+        let z = unsafe { p.get_mut(self) };
         match z {
             Zval::Arr(_) => {
                 let k = match &key {
                     Some(k) => Some(self.dim_to_key(k, DimCtx::Write)?),
                     None => None,
                 };
-                let z = unsafe { &mut *p };
+                let z = unsafe { p.get_mut(self) };
                 let Zval::Arr(a) = z else { return None };
                 let a = Rc::make_mut(a);
                 let mut keep = Vec::new();
-                let slot: *mut Zval = match k {
+                let slot: Slot = match k {
                     None => match a.push(Zval::Null) {
-                        Some(s) => s,
+                        Some(s) => Slot::from(s),
                         None => {
                             self.plain_error("Cannot add element to the array as the next element is already occupied");
                             return None;
                         }
                     },
                     Some(k) => match a.find_pos(&k) {
-                        Some(pos) => unsafe { follow(a.entry_at_pos_mut(pos), &mut keep) },
+                        Some(pos) => {
+                            let slot = a.entry_at_pos_mut(pos) as *mut Zval;
+                            unsafe { follow(self, slot, &mut keep) }
+                        }
                         None => {
                             // `zend_undefined_index_write` holds the array
                             // across the warning. A handler that writes it
                             // separates, and the compound assign is abandoned.
-                            let guard = match unsafe { &*p } {
+                            let guard = match unsafe { p.get(self) } {
                                 Zval::Arr(a) => a.clone(),
                                 _ => return None,
                             };
@@ -1855,7 +1891,7 @@ impl Vm {
                             if self.exception.is_some() {
                                 return None;
                             }
-                            let z = unsafe { &mut *p };
+                            let z = unsafe { p.get_mut(self) };
                             let Zval::Arr(a) = z else { return None };
                             if !Rc::ptr_eq(&guard, a) {
                                 return None;
@@ -1863,7 +1899,7 @@ impl Vm {
                             drop(guard);
                             let a = Rc::make_mut(a);
                             let (pos, _) = a.lookup_or_insert(k, Zval::Null);
-                            a.entry_at_pos_mut(pos)
+                            Slot::from(a.entry_at_pos_mut(pos))
                         }
                     },
                 };
@@ -2095,10 +2131,10 @@ impl Vm {
             Zval::Ref(r) if r.has_sources() => Some(r.clone()),
             _ => None,
         };
-        let p = unsafe { follow(cell_ptr, &mut keep) };
+        let p = unsafe { follow(self, cell_ptr, &mut keep) };
         let r = if compound {
             let code = opcode_from_ext(op.ext & 0xff);
-            let cur = unsafe { (*p).clone() };
+            let cur = unsafe { p.get(self).clone() };
             let nv = self.binary_op(code, &cur, &v);
             if self.exception.is_some() {
                 return;
@@ -2149,14 +2185,14 @@ impl Vm {
 
     pub(crate) fn op_incdec_var(&mut self, fi: usize, op: &Op) {
         let mut keep = Vec::new();
-        let p: *mut Zval = match op.op1 {
+        let p: Slot = match op.op1 {
             Operand::Cv(i) => {
-                let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
-                if unsafe { (*p).is_undef() } {
+                let p = Slot::frame(self, fi, i as usize);
+                if unsafe { p.get(self).is_undef() } {
                     self.undefined_cv(fi, i);
-                    unsafe { *p = Zval::Null };
+                    drop(unsafe { p.replace(self, Zval::Null) });
                 }
-                unsafe { follow(p, &mut keep) }
+                unsafe { follow(self, p, &mut keep) }
             }
             Operand::Tmp(i) => {
                 // `++$this` increments the fetched object. A type error
@@ -2188,7 +2224,7 @@ impl Vm {
             }
             _ => return,
         };
-        let old = unsafe { (*p).clone() };
+        let old = unsafe { p.get(self).clone() };
         let inc = matches!(op.code, Opcode::PreInc | Opcode::PostInc);
         let new = if inc {
             self.increment(&old)
@@ -2200,7 +2236,7 @@ impl Vm {
         }
         let typed_ref = keep.iter().rev().find_map(|k| {
             if let Keep::Ref(r) = k {
-                if r.0.val.as_ptr() == p && r.has_sources() {
+                if p.points_to_reference(r) && r.has_sources() {
                     // Copying a read pin creates an ordinary owning handle.
                     Some(r.owning_clone())
                 } else {
@@ -2250,11 +2286,11 @@ impl Vm {
             Loc::Temp(t) => {
                 let mut b = Box::new(t);
                 let s: *mut Zval = &mut *b;
-                (s, Some(b))
+                (s.into(), Some(b))
             }
             _ => return,
         };
-        let old = unsafe { (*slot).clone() };
+        let old = unsafe { slot.get(self).clone() };
         let pre = matches!(
             op.ext,
             crate::compile::expr::INC_PRE | crate::compile::expr::DEC_PRE
@@ -2273,7 +2309,7 @@ impl Vm {
         }
         let typed_ref = seg_keep.iter().rev().find_map(|k| {
             if let Keep::Ref(r) = k {
-                if r.0.val.as_ptr() == slot && r.has_sources() {
+                if slot.points_to_reference(r) && r.has_sources() {
                     // Copying a read pin creates an ordinary owning handle.
                     Some(r.owning_clone())
                 } else {
@@ -2406,8 +2442,8 @@ impl Vm {
             return;
         }
         let mut keep = vec![Keep::Cell(cell.clone())];
-        let p = unsafe { follow(cell.as_ptr(), &mut keep) };
-        let old = unsafe { (*p).clone() };
+        let p = unsafe { follow(self, cell.as_ptr(), &mut keep) };
+        let old = unsafe { p.get(self).clone() };
         let inc = matches!(
             op.code,
             Opcode::PreIncStaticProp | Opcode::PostIncStaticProp
@@ -2466,13 +2502,13 @@ impl Vm {
             }
             _ => return,
         };
-        let z = unsafe { &mut *p };
+        let z = unsafe { p.get_mut(self) };
         match z {
             Zval::Arr(_) => {
                 let Some(k) = self.dim_to_key(&key, DimCtx::UnsetFinal) else {
                     return;
                 };
-                let z = unsafe { &mut *p };
+                let z = unsafe { p.get_mut(self) };
                 if let Zval::Arr(a) = z {
                     if a.contains_key(&k) {
                         let removed = Rc::make_mut(a).remove(&k);
@@ -2504,7 +2540,7 @@ impl Vm {
             Operand::Path => {
                 let w = self.resolve_path_in(fi, FetchMode::Unset, true);
                 match w.loc {
-                    Loc::Ptr(p) => unsafe { (*p).deref() },
+                    Loc::Ptr(p) => unsafe { p.get(self).deref() },
                     Loc::Temp(v) => v,
                     _ => return,
                 }
