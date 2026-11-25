@@ -1597,7 +1597,7 @@ impl Vm {
                     // the reference is the write target; ASSIGN_REF binds to
                     // it through the kept slot, so nothing else may hold it
                     let q = r.0.val.as_ptr();
-                    keep.push(Keep::Ref(std::mem::ManuallyDrop::new(r)));
+                    keep.push(Keep::Ref(r.into_read_pin()));
                     return Loc::Ptr(q);
                 }
                 self.hooked_read_result(o, name, mode, v)
@@ -1789,7 +1789,7 @@ impl Vm {
                 let typed_ref = keep.iter().rev().find_map(|k| {
                     if let Keep::Ref(r) = k {
                         if r.0.val.as_ptr() == p && r.has_sources() {
-                            Some(r.clone())
+                            Some(r.owning_clone())
                         } else {
                             None
                         }
@@ -1879,7 +1879,7 @@ impl Vm {
                 let typed_ref = keep.iter().rev().find_map(|k| {
                     if let Keep::Ref(r) = k {
                         if r.0.val.as_ptr() == p && r.has_sources() {
-                            Some(r.clone())
+                            Some(r.owning_clone())
                         } else {
                             None
                         }

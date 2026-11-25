@@ -4,6 +4,7 @@
 Usage: tests/bench/run.py [-r REPS] [-k] [name ...]
   -r N  best-of-N runs (default 5)
   -k    php-rs only (skip the reference)
+  PHP_RS / REF_PHP override the candidate / reference executables.
 
 Each benchmark times only its own loop with hrtime() and prints ns/iteration,
 so process startup and the (loaded) machine's scheduling noise drop out; we
@@ -15,7 +16,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-BIN = os.path.join(ROOT, "target/release/php-rs")
+BIN = os.environ.get("PHP_RS", os.path.join(ROOT, "target/release/php-rs"))
 REF = os.environ.get("REF_PHP", "/opt/homebrew/bin/php")
 REPS = 5
 REF_ON = True

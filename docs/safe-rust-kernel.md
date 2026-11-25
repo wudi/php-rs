@@ -1,0 +1,281 @@
+# Safe Rust kernel migration
+
+Status: implementation started; the end state below is not yet achieved.
+
+## Objective and scope
+
+Remove first-party Rust `unsafe` from the interpreter kernel while retaining
+byte-identical output and exit status against PHP 8.5.14-dev, commit
+`50207d1f5ad`, invoked with `-n`. Redesign is allowed. Merely moving internal
+unsafe to another file, wrapper crate, generated file, or C shim does not meet
+the objective.
+
+The exception is genuine C/OS interoperation: declarations, calls, callbacks,
+native handles and buffers whose validity depends on an external ABI. Native
+extension loading and its C ABI are included in that exception. A Rust-owned
+slot pointer inside an otherwise FFI-heavy builtin is not exempt. Allocation
+headers and VM pointers passed between Rust coroutine stacks are not exempt.
+
+This is a first-party source guarantee. Standard-library and existing dependency
+implementations may contain unsafe; this is not a claim that the whole dependency
+graph is unsafe-free. Do not add a dependency whose purpose is to conceal our
+current unsafe implementation. Remove first-party stack-switch ownership unsafe
+even if an established coroutine backend remains a dependency.
+
+## Acceptance criteria
+
+1. Compiler-enforced `deny(unsafe_code)` throughout first-party runtime code,
+   with narrowly scoped exceptions for documented external ABI adapters only.
+   Entire mixed builtin files must not become permanent exceptions.
+2. No internal unsafe blocks/functions/impls, unchecked indexing, raw-pointer
+   dereferences, raw Rc reconstruction, or manually moved Drop fields remain.
+   Opaque pointer identity without dereferencing is allowed where safe Rust
+   supports it; it must not be used to reconstruct ownership.
+3. PHP references, array copy-on-write, property hooks, callback reentry,
+   destructor order, WeakMap behavior, GC counters, debug refcounts, fibers,
+   memory limits and request teardown retain their supported behavior.
+4. Default and supported reduced-provider builds compile with zero warnings;
+   formatting and Rust tests pass. Differential results do not regress relative
+   to a measured baseline using the same harness and reference.
+5. Warm HTTP-cache and reused-worker requests are verified, not just CLI.
+   Run Linux checks for changed platform paths using docs/linux-testing.md.
+6. Report remaining exception sites and their ABI justification. Report measured
+   performance and memory changes, including an empty opcode loop, calls,
+   property/array writes, GC churn, and fiber switches. Do not assume costs.
+
+## Starting evidence
+
+At `dd577bce` the largest internal mechanisms are:
+
+| Mechanism | Source | Current contract |
+| --- | --- | --- |
+| Writable locations | `vm/paths.rs`, `vm/objects.rs` | `Loc::Ptr(*mut Zval)` plus `Keep` container pins |
+| Cycle collection | `vm/gc.rs` | Address keys, raw Rc recovery, shared-array dismantling |
+| Temporary ownership | `zval.rs`, `object.rs` | `ManuallyDrop`/`ptr::read` suppress possible-root notifications |
+| Builtin arguments | `vm/calls.rs` | Mutable frame argument slice aliases mutable VM |
+| Static binding | `vm/closure.rs` | Raw statics pointer survives releasing a closure read pin |
+| Fast paths | `vm/execute.rs`, `vm/ops.rs` | Unchecked indexing and an unnecessary unsafe truthiness helper |
+| Request accounting | `mem.rs` | Global allocator headers intercept Rust allocations |
+| Fibers | `builtins/fiber.rs` | Raw VM and yielder pointers cross native-stack switches |
+
+External ABI usage also exists in CLI, networking, resources, process control,
+native extensions and many bundled extensions. Audit these for Rust ownership
+workarounds as well as ABI calls; directory names alone are insufficient evidence.
+Examples requiring narrow adapters include `builtins/mod.rs`'s umask round-trip,
+`builtins/errfuncs.rs`'s passwd lookup, chroot and process environment mutation,
+`builtins/session.rs`'s file-descriptor storage, and `builtins/string.rs`'s memcmp.
+For memcmp, PHP can expose the returned magnitude as well as its sign; replacing
+it with Rust's three-way ordering without reference probes is not sufficient.
+Process environment mutation must document synchronization with foreign users;
+an adapter alone does not establish that synchronization.
+
+## Sequence and implementation decisions
+
+### 0. Establish reproducible evidence
+
+- Rebase on master; record the commit and clean/dirty state.
+- Locate or build the pinned reference. Build the unchanged release executable
+  before differential comparisons. Keep logs in this worktree's `target/`.
+- Record `cargo test`, `tests/run.sh`, relevant PHPT suites and warm-cache checks.
+  Use the repository runners; do not introduce another PHPT implementation.
+- Classify remaining unsafe by operation and external contract. Use compiler
+  prohibition in migrated modules immediately; progressively narrow exceptions.
+
+### 1. Remove unnecessary unsafe without changing ownership
+
+- Replace unchecked VM slot indexing with checked indexing. Preserve operand
+  consumption, undefined-variable diagnostics and overflow fallback behavior.
+- Make truthiness a safe function; its VM pointer is unused.
+- Own the statics Rc while binding a static instead of borrowing through a raw
+  address. Check recursive initialization and closure collection order.
+- Replace manual extraction from Drop wrappers with an explicit safe release
+  policy. Ordinary clones remain PHP owning handles; temporary read/pin release
+  suppresses possible-root notification only while another owner survives.
+  Last-owner destruction must still queue destructors and release GC entries.
+- Replace ordinary Rust-buffer initialization through raw writes where safe
+  I/O/container APIs express the same semantics.
+
+### 2. Separate builtin argument ownership from VM borrowing
+
+The handler must not receive `&mut Vm` together with a mutable reference into
+that VM. Introduce independently owned call-argument storage and scoped access.
+Keep backtrace/func_get_args visibility and by-reference argument updates while
+callbacks execute. Do not simply take the Vec out of the frame without replacing
+the introspection contract. No borrow guard may survive PHP reentry or suspension.
+Verify native extension callbacks, named/unpacked arguments, exceptions, argument
+destruction order and suspended native calls.
+
+The implementation direction is shared argument-slot storage with short mutation
+operations. Each slot owns an `Rc<Zval>`; reading clones that outer Rc into an
+owned read view, rather than cloning the PHP value or retaining a RefCell guard.
+Replacing/taking a slot returns its previous value outside the borrow. This lets
+the handler and frame observe the same replacements without aliasing `&mut Vm`.
+Keep `arg()` returning an owned dereferenced PHP value as today; provide explicit
+read, replace, take, iteration, range and snapshot operations for other uses.
+
+Account for the existing frame argument Vec capacity while this representation
+is active, and exclude new Rust-only slot bookkeeping from request allocation
+charges. The stage-1 layout regression demonstrates why replacing a Vec with
+several tracked Rc allocations without such accounting is unacceptable. Frame
+cloning for reflection must take a value snapshot; execution sharing must be an
+explicit different operation. Trace/GC/failed-constructor cleanup must all read
+the active slots. Audit Fiber's consuming callable argument, array_walk's lazy
+proxy replacement, and EXIF/LDAP output arguments before switching the handler
+ABI. Do not use a stale clone of the input Vec as the frame's trace view.
+The external native ABI currently identifies an executing native frame using
+the argument-buffer address. Preserve that stable allocation during migration
+or replace it with an explicit frame identity; a VM frame's current Vec index
+cannot identify a suspended native callback resumed out of nesting order.
+
+### 3. Replace raw writable locations
+
+Introduce a typed location descriptor with stable ownership and identity:
+
+- frame slot identity (including the owning frame, not only its current index);
+- reference/cell owner;
+- object owner plus declared-property identity or dynamic-property key;
+- array owner plus stable entry identity;
+- owned temporary and explicit Stop/Err variants.
+
+Descriptors expose short read/replace/update operations. Never return a Rust
+reference that survives a callback, diagnostic, destructor or fiber switch.
+Resolve callbacks first, release borrows, then reacquire the intended location.
+Pin the actual container when Zend retains an old container after owner-variable
+replacement; blindly resolving the current variable would change behavior.
+
+Array COW must distinguish PHP ownership from internal pins. A cloned Rc used as
+a location pin must not cause an extra observable separation/refcount. Stable
+entry identity must survive growth and distinguish deletion followed by insertion
+of the same key. Use generation/version checks where entries or frames are reused.
+Append stores the allocated key/identity once; resolving it again must not append
+another element. Arrays need safe interior mutation for collector dismantling;
+do not cast a shared Rc payload to mutable storage.
+
+Migrate basic frame/reference locations, array writes, object/static properties,
+then assignment/compound/incdec/unset consumers. Remove `Loc::Ptr`, `follow` raw
+pointer APIs and `Keep` manual drops only after every consumer has migrated.
+Check typed-reference sources, magic access, deferred diagnostics and error
+handlers that replace containers at each step.
+
+### 4. Make collector ownership explicit
+
+Preserve the collector algorithm and ordering first; change its representation.
+Root-buffer entries should use weak typed handles so buffering itself does not
+keep a value alive. Graph traversal upgrades these to explicit temporary strong
+holds. Identity may use stable IDs or safe opaque Rc identity; never recover an
+Rc from an address. Distinguish graph holds and real PHP owners in trial counts.
+Strong root-buffer entries without compensating ownership rules would leak and
+change destructor timing, so are not the default design.
+
+Use the safe mutable array representation from stage 3 to detach child values.
+Dismantle nodes in two phases: detach children/payloads under short borrows, then
+drop detached values outside those borrows in the established free order. Preserve
+resurrection, destructor fibers, WeakMap ephemerons, overflow buffering and object
+handle reuse. Request reset must reject stale handles from previous requests.
+
+### 5. Replace allocator interception with explicit request accounting
+
+Keep the pure safe Zend heap-model arithmetic. Introduce owner-bound accounting
+tickets for PHP allocations, with capacity/kind, growth and release recorded once.
+Inventory strings, arrays, object properties, references, frame/argument storage,
+output/stream buffers, extension payloads and retained roots. Internal GC/compiler
+bookkeeping is separate from PHP-visible allocations.
+
+Run explicit accounting in shadow mode while the current allocator remains the
+authoritative source. Compare usage/peak/OOM outcomes and investigate every
+discrepancy. Replace calibration based on observed Rust allocator traffic with an
+explicit initialization model. Preserve preflight checks, checked arithmetic,
+pending OOM reporting and shutdown behavior. Remove `Counting`, allocation tags,
+pointer headers and `#[global_allocator]` only after coverage is complete.
+
+### 6. Remove cross-stack VM/yielder pointers
+
+Native-stack suspension currently retains Rust call chains, including builtin
+and destructor callbacks. Saving PHP frames alone does not replace that contract.
+First make suspension an explicit execution result and introduce owned
+continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
+records the next action and owned values, never a borrowed VM field.
+
+Move execution to a driver that owns request state and dispatches these actions.
+Represent fiber resume/suspend/throw/termination as transfers of owned execution
+state. Nested fiber callers form an explicit stack. Every suspendable native
+handler must either produce a continuation or complete synchronously under a
+documented non-suspending contract matching PHP. Do not reject currently supported
+suspension merely to satisfy the type checker.
+
+Prototype the driver on ordinary calls, then PHP fibers, then suspended native
+callbacks and GC destructor fibers. Preserve reflection/backtraces, exception
+propagation, stack-limit semantics, bailout and abandoned-request cleanup.
+Delete raw `ContextTransfer.vm` and stored yielder pointers when all suspension
+paths use the driver. Retain a native-stack dependency only if its safe API can
+support the resulting ownership model without first-party pointer workarounds.
+
+### 7. Close the external ABI boundary and enforce it
+
+Move unavoidable ABI operations into small adapters with ownership/lifetime
+contracts. Rust computation and request-value manipulation outside those adapters
+are compiler-prohibited from unsafe. Callbacks convert foreign handles to checked
+request-local handles; C ABI process data Send/Sync obligations remain explicit.
+Audit all feature/OS configurations and examples, not only the default CLI build.
+No exception may justify a general Rust aliasing bypass merely because a foreign
+function appears in the same file.
+
+## Validation at migration boundaries
+
+Build release before any differential run; never run a heavy suite concurrently
+with a release build. Record commands, revision, counts and failures in local logs.
+
+- Each ownership change: focused Rust invariant tests where useful, focused PHP
+  cases and direct reference probes (merged stdout/stderr and exit status).
+- Slots/GC: assignments, references, arrays/COW, typed properties, magic methods,
+  closures/statics, WeakMap, reentrant handlers, Zend GC and destructor suites.
+- Calls/fibers: argument storage, introspection, named/unpacked/by-ref arguments,
+  native extension tests, all local fiber cases and Zend fiber tests, especially
+  suspended native callbacks, destructor cycles and exception/bailout paths.
+- Accounting: usage/peak, small/huge growth, OOM preflight and delayed OOM, output
+  buffering, shutdown GC, extension payload release and reused worker isolation.
+- Final: `cargo fmt --all --check`, zero-warning `cargo build --release`,
+  `cargo test`, `tests/run.sh`, full Zend differential regression, applicable
+  extension regressions, `python3 tests/bench/source_cache_check.py`, supported
+  provider builds and Linux checks. Rebase master and rerun affected gates if it
+  changes the tree. Known nondeterministic results require evidence, not blanket
+  exclusion.
+
+## Progress log
+
+- Planning: inspected baseline architecture and internal unsafe mechanisms;
+  identified an existing pinned reference in the main checkout for reuse after
+  verifying its revision. This worktree initially has no build artifacts.
+- Baseline at `dd577bce`: `cargo build --release` passed with zero warnings;
+  `cargo test` passed (738 tests); `tests/run.sh` reported 1050 passed, 0 failed,
+  0 skipped. Logs and the unchanged binary are in `target/safe-kernel/`.
+- Stage 1 implemented, validation in progress: safe `ReadPin<T>` guards and
+  scoped root suppression replace manual Drop-field extraction and Keep pin
+  destruction. Ordinary clones retain root notifications. Checked indexing replaces
+  executor unchecked indexing, truthiness is safe, and static binding owns its
+  storage Rc. `object`, `zval`, `vm::ops`, and `vm::closure` forbid unsafe code.
+  Focused Rust tests cover pin release, owning clones, last-owner destructor
+  queuing, reference-root removal, unchanged layout and host unwinding.
+- The first policy-field representation grew `Zval` from 16 to 24 bytes and
+  regressed `memory/oom_report_includes_header.php` (the intermediate run was
+  1050 passed / 1 failed). Replaced it with an Option-backed guard that preserves
+  the original handle/value layouts and public tuple-construction API. This is
+  why allocation-size and layout checks are part of the gate.
+- A direct typed-property probe exposed pre-existing leaked ManuallyDrop clones
+  in compound assignment and inc/dec. Owning clones now release normally;
+  `gc/typed_property_read_pin.php` matches the reference where baseline did not.
+  `closures/static_initializer_reentry.php` also covers releasing the active
+  closure's external owner and recursive static initialization.
+- First checkpoint verified: 744 Rust tests passed with zero warnings; release
+  build has zero warnings; formatting is clean; all 1052 local differential
+  cases match the reference; all 89 warm-cache HTTP responses match. The 331
+  original Zend GC/closure/fiber tests have identical per-test verdicts before
+  and after: 324 passed, 6 failed, 1 skipped. The unchanged failures are the two
+  GC timing tests, closure OOM, two fiber OOM cases and signal-async PID output.
+- Existing opcode benchmarks, best of three runs (ns/iteration), baseline to
+  checkpoint: empty loop 18.87 to 17.17; calls 147.66 to 148.73; array reads 56.52
+  to 55.24; property reads 52.98 to 54.67. These are local samples, not a claim of
+  statistical significance. Broader performance checks remain a final gate.
+- Remaining work is active: shared builtin arguments, writable locations, GC,
+  explicit memory accounting, continuation-based suspension, and narrowing all
+  ABI exceptions. This checkpoint does not establish an unsafe-free kernel.

@@ -1,5 +1,7 @@
 //! Closures (`zend_closures.c`) and static/global/lexical variable binding.
 
+#![forbid(unsafe_code)]
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -382,29 +384,26 @@ impl Vm {
     pub(crate) fn op_bind_static(&mut self, fi: usize, op: &Op) {
         let idx = (op.ext & STATIC_IDX_MASK) as usize;
         let Operand::Cv(cv) = op.op1 else { return };
-        let storage: Statics;
         // The frame already owns this closure. The clone is only a read, so
         // releasing it must not buffer a GC root (a rooted closure is a black
         // hole and reorders destructor collection).
         let closure = self.frames[fi].closure.clone();
         let is_closure = closure.is_some();
-        let st_ptr: *const RefCell<Vec<Zval>> = match closure {
+        let storage = match closure {
             Some(c) => {
-                let ptr = match &*c.extra.borrow() {
-                    Extra::Closure(d) => Some(Rc::as_ptr(&d.statics)),
+                let storage = match &*c.extra.borrow() {
+                    Extra::Closure(d) => Some(d.statics.clone()),
                     _ => None,
                 };
                 c.drop_borrow();
-                let Some(ptr) = ptr else { return };
-                ptr
+                let Some(storage) = storage else { return };
+                storage
             }
-            None => {
-                storage = self.frames[fi].func.statics.clone();
-                Rc::as_ptr(&storage)
-            }
+            None => self.frames[fi].func.statics.clone(),
         };
-        // `storage` (when the function is not a closure) keeps the statics alive
-        let st = unsafe { &*st_ptr };
+        // Own the table independently; no borrow of the closure survives PHP
+        // reentry while evaluating an initializer.
+        let st = &*storage;
         {
             let mut s = st.borrow_mut();
             if s.len() <= idx {

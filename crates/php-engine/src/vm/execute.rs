@@ -92,9 +92,7 @@ impl Vm {
     #[inline(always)]
     fn slot(&self, fi: usize, o: Operand) -> &Zval {
         match o {
-            Operand::Cv(i) | Operand::Tmp(i) => unsafe {
-                self.frames[fi].slots.get_unchecked(i as usize)
-            },
+            Operand::Cv(i) | Operand::Tmp(i) => &self.frames[fi].slots[i as usize],
             _ => &Zval::Undef,
         }
     }
@@ -912,8 +910,7 @@ impl Vm {
                             if self.exception.is_some() {
                                 return;
                             }
-                            let slot =
-                                unsafe { self.frames[fi].slots.get_unchecked_mut(i as usize) };
+                            let slot = &mut self.frames[fi].slots[i as usize];
                             drop(std::mem::replace(slot, v.unref()));
                             return;
                         }
@@ -985,7 +982,7 @@ impl Vm {
                     // a post-inc whose result *is* the CV would need the old
                     // value left in place; leave that to the generic path
                     Operand::Cv(i) if op.result != op.op1 => {
-                        match unsafe { self.frames[fi].slots.get_unchecked_mut(i as usize) } {
+                        match &mut self.frames[fi].slots[i as usize] {
                             Zval::Long(l) => {
                                 let inc = matches!(op.code, PreInc | PostInc);
                                 let n = if inc {
@@ -1028,7 +1025,7 @@ impl Vm {
                 // Fast truthiness check on TMP/CV bool/int/null avoids `rd` clone & `is_true`.
                 let taken = match op.op1 {
                     Operand::Tmp(i) | Operand::Cv(i) => {
-                        match unsafe { self.frames[fi].slots.get_unchecked(i as usize) } {
+                        match &self.frames[fi].slots[i as usize] {
                             Zval::Bool(b) => Some(*b == nz),
                             Zval::Long(l) => Some((*l != 0) == nz),
                             Zval::Null => Some(!nz),

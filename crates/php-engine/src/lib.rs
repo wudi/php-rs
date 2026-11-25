@@ -24,6 +24,7 @@ pub mod opcode;
 pub mod pdo_pool;
 pub mod preload;
 pub mod ps_title;
+mod read_pin;
 pub mod resource;
 pub mod sandbox;
 pub mod shared_store;
