@@ -53,6 +53,7 @@ CORPUS = (
     'functions/default_params.php', 'functions/generators.php',
     'functions/argument_storage.php', 'functions/type_predicate_opcodes.php',
     'functions/builtin_argument_reentry.php',
+    'gc/typed_property_read_pin.php', 'fileinfo/der_rules.php',
     'functions/count_opcode.php', 'php_src_lang/fiber_resume_state.php',
     'operators/integer_operand_fast_paths.php',
     'functions/generator_manual.php', 'arrays/destructuring.php',

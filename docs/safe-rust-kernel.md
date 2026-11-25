@@ -381,6 +381,26 @@ with a release build. Record commands, revision, counts and failures in local lo
   cost on ordinary builtin calls (about 36% in this microbenchmark). It remains
   a measured optimization target; safety and parity do not imply performance
   neutrality. Logs and saved binaries remain in `target/safe-kernel/`.
+- First collector slice implemented: root-buffer entries now own Weak handles
+  rather than bare pointers. Collection and teardown upgrade them into the
+  same temporary strong holds as before, preserving trial counts and slot
+  order; expired entries remain holes. Three new Rust tests cover non-owning
+  roots, buffered reference-cycle teardown and expired handles. Graph traversal,
+  garbage holds and shared-array dismantling still require later migration.
+- The first independent fileinfo slice removes its two internal C-shaped DER
+  wrappers. The DER module now forbids unsafe; continuation-offset computation
+  accepts references/slices and uses a typed span result. Raw state/buffer
+  access remains in its callers pending the full fileinfo ownership rewrite.
+  The baseline and candidate fileinfo suites have identical per-test verdicts:
+  64 passed, 0 failed, 1 skipped, 0 stale.
+- These slices pass 754 Rust tests (2 ignored) and a zero-warning release build.
+  Four direct reference probes match output and exit status. The full Zend run
+  again reports 5270 passed, 32 failed, 130 skipped, 0 stale; its only two
+  changed verdicts versus stage 2 are documented random_int() cases; the new
+  random-output mismatch was reproduced with the saved stage-2 binary. All
+  1053 local differential cases match, all 98 expanded warm-cache HTTP responses
+  match, and the provider-disabled CLI check has zero warnings. Formatting is
+  clean. Logs and the saved stage-3 executable are in `target/safe-kernel/`.
 - Remaining work is active: writable locations, GC, explicit memory accounting,
   safe suspension ownership, C-style Rust ports including fileinfo, and
   narrowing all ABI exceptions. This checkpoint does not establish an

@@ -142,24 +142,19 @@ pub(super) fn indirect_offset(
     calculate(lhs, operand, op)
 }
 
-/// # Safety
-/// The rule and value must point to live storage. Nonempty DER search data
-/// must be readable, and the offset pointers must be writable and disjoint
-/// from the rule, value and search data. Previous may be null.
-pub(super) unsafe fn continuation_offset(
-    rule: *const super::evaluator::Rule,
+/// Compute the next continuation offset without retaining any state borrows.
+pub(super) fn continuation_offset(
+    rule: &super::evaluator::Rule,
     len: usize,
     base: usize,
     current: u32,
-    value: *mut [u8; 128],
-    search: *const u8,
-    search_len: usize,
+    value: &mut [u8; 128],
+    search: &[u8],
     search_offset: usize,
     match_len: usize,
-    previous: *mut i32,
-    result: *mut i32,
+    previous: Option<&mut i32>,
+    result: &mut i32,
 ) -> c_int {
-    let rule = unsafe { &*rule };
     let string_flags = u32::from_ne_bytes(rule.operands[4..8].try_into().unwrap());
     let advance = |width| current.wrapping_add(width) as i32;
     let end = match rule.kind {
@@ -171,7 +166,6 @@ pub(super) unsafe fn continuation_offset(
             if matches!(rule.relation, b'=' | b'!') {
                 advance(u32::from(rule.value_len))
             } else {
-                let value = unsafe { &mut *value };
                 let mut length = value
                     .iter()
                     .position(|&byte| byte == 0)
@@ -206,28 +200,23 @@ pub(super) unsafe fn continuation_offset(
         }
         3 | 41 | 46 | 47 | 50 => current as i32,
         48 => {
-            let (mut header, mut length) = (0, 0);
-            let parsed = unsafe {
-                super::der::php_rs_magic_der_span(
-                    search,
-                    search_len,
-                    &raw mut header,
-                    &raw mut length,
-                )
-            } != 0;
+            let Some((header, length)) = super::der::span(search) else {
+                *result = 0;
+                return 0;
+            };
             let start =
                 (current.wrapping_add(rule.offset as u32) as usize).wrapping_add(header as usize);
             let next = start.wrapping_add(length as usize);
             let end = start as i32;
-            if !parsed || (!previous.is_null() && next > len) {
-                unsafe { result.write(0) };
+            if previous.is_some() && next > len {
+                *result = 0;
                 return 0;
             }
-            if !previous.is_null() {
-                unsafe { previous.write(next as i32) };
+            if let Some(previous) = previous {
+                *previous = next as i32;
             }
             if end as usize > len {
-                unsafe { result.write(0) };
+                *result = 0;
                 return 0;
             }
             end
@@ -238,7 +227,7 @@ pub(super) unsafe fn continuation_offset(
     if end as usize > len {
         return -1;
     }
-    unsafe { result.write(end) };
+    *result = end;
     1
 }
 

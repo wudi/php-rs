@@ -449,19 +449,25 @@ unsafe fn finish_rule(
             &raw mut (*super::state::level(ms, u32::from((*rule).level) - 1)).offset
         };
         let search = &(*ms).search;
+        // Other rule kinds do not consume the search region. Do not borrow a
+        // previous rule's region just to calculate an unrelated offset.
+        let input = if (*rule).kind != 48 || search.len == 0 || search.start.is_null() {
+            &[]
+        } else {
+            std::slice::from_raw_parts(search.start, search.len)
+        };
         let (_, _, len) = (*view).input_parts();
         super::offset::continuation_offset(
-            rule,
+            &*rule,
             len,
             offset,
             (*ms).offset,
-            (&raw mut (*ms).value).cast(),
-            search.start,
-            search.len,
+            &mut *(&raw mut (*ms).value).cast(),
+            input,
             search.offset,
             search.match_len,
-            previous,
-            &raw mut (*super::state::level(ms, level)).offset,
+            previous.as_mut(),
+            &mut (*super::state::level(ms, level)).offset,
         )
     }
 }
