@@ -75,6 +75,10 @@ docker exec -w /src php-rs-linux /build/target/release/php-rs \
 # Rust tests; the cli-server tests exercise per-request VM/timer shutdown
 docker exec -w /src php-rs-linux cargo test --release -p php-cli --test server
 
+# Core storage tests (default providers)
+docker exec -w /src php-rs-linux cargo test --release -p php-engine --lib slot::tests
+docker exec -w /src php-rs-linux cargo test --release -p php-engine --lib args::tests
+
 # Differential suites against the Linux reference
 docker exec -w /src php-rs-linux env \
   PHP_RS=/build/target/release/php-rs REF_PHP=/opt/php-reference/bin/php \
@@ -86,6 +90,12 @@ docker exec -w /src php-rs-linux env \
 Root-guarded PHPT tests can be run as an unprivileged user
 (`docker exec -u nobody`); in the container even `nobody` may bind port 80, so
 `socket_create_listen-nobind` still skips.
+
+The build script emits native archive link directives in compilation order.
+DOM must precede its Lexbor dependency: the default-provider engine unit-test
+binary otherwise has unresolved CSS/HTML symbols on ELF linkers, even though
+the same source links with macOS's archive resolution. Both libraries use the
+vendored source; fixing their order requires no replacement symbols.
 
 ## Baseline (2026-11-24)
 
