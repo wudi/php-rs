@@ -2344,7 +2344,7 @@ fn z_extract_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             if a.len() == 0 {
                 return Zval::Bool(false);
             }
-            let list: Vec<Zval> = a.iter().map(|(_, v)| v.deref()).collect();
+            let list: Vec<Zval> = a.map_entries(|_, v| v.deref());
             for v in list {
                 if let Zval::Str(s) = v {
                     if !extract_file(vm, za, &pathto, s.as_bytes(), -1) {

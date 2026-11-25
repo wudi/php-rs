@@ -2089,7 +2089,7 @@ pub fn unserialize_with_options(
         unser_destroy(vm, st);
     };
     if let Some(opts) = options {
-        let classes = opts.get_str(b"allowed_classes").map(|v| v.deref());
+        let classes = opts.query_str(b"allowed_classes", Zval::deref);
         if let Some(c) = &classes {
             if !matches!(c, Zval::Arr(_) | Zval::Bool(_)) {
                 vm.type_error(format!(
@@ -2131,7 +2131,7 @@ pub fn unserialize_with_options(
             _ => {}
         }
         st.borrow_mut().allowed = class_hash;
-        if let Some(md) = opts.get_str(b"max_depth").map(|v| v.deref()) {
+        if let Some(md) = opts.query_str(b"max_depth", Zval::deref) {
             let Zval::Long(md) = md else {
                 vm.type_error(format!(
                     "{fname}(): Option \"max_depth\" must be of type int, {} given",

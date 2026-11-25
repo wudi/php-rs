@@ -1944,12 +1944,11 @@ fn do_sort(
     };
     // Sorting keeps the original table alive while comparisons run. Even a
     // built-in comparison can call userland through __toString().
-    let mut entries: Vec<(Key, Zval)> = match with_ref_array(&r, |a| {
-        a.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-    }) {
-        Some(e) => e,
-        None => return Zval::Bool(true),
-    };
+    let mut entries: Vec<(Key, Zval)> =
+        match with_ref_array(&r, |a| a.map_entries(|k, v| (k.clone(), v.clone()))) {
+            Some(e) => e,
+            None => return Zval::Bool(true),
+        };
     let source = entries.clone();
     // ARRAYG(compare_deprecation_thrown): one deprecation per sort call
     let mut deprecation_thrown = false;
@@ -2239,7 +2238,7 @@ fn set_lists(
 ) -> Option<Vec<Vec<Entry>>> {
     let mut lists: Vec<Vec<Entry>> = arrays
         .iter()
-        .map(|a| a.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .map(|a| a.map_entries(|k, v| (k.clone(), v.clone())))
         .collect();
     let cmp = SetCmp { kind, user };
     let mut c = |vm: &mut Vm, a: &Entry, b: &Entry| -> i32 { cmp.call(vm, a, b) };
@@ -3290,7 +3289,7 @@ fn extract(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if map_only && a.is_packed() {
         return Zval::Long(0);
     }
-    let entries: Vec<(Key, Zval)> = a.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let entries: Vec<(Key, Zval)> = a.map_entries(|k, v| (k.clone(), v.clone()));
     let mut n: i64 = 0;
     for (k, v) in entries {
         // key name, if the mode considers string keys at all
@@ -3498,7 +3497,7 @@ fn obj_ptr_op(vm: &mut Vm, o: &crate::object::ZObj, op: u8) -> Zval {
         "{name}(): Calling {name}() on an object is deprecated"
     ));
     let a = vm.object_std_props(o, false);
-    let present: Vec<(Key, Zval)> = a.iter().map(|(k, v)| (k.clone(), v.deref())).collect();
+    let present: Vec<(Key, Zval)> = a.map_entries(|k, v| (k.clone(), v.deref()));
     // uninitialized typed properties stay in the object's property table as
     // holes: they hold a position but the seek steps over them
     let ce = o.ce().clone();
@@ -3649,7 +3648,7 @@ fn array_multisort(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data: Vec<Vec<(Key, Zval)>> = cols
         .iter()
         .map(|(r, _, _)| match r.get() {
-            Zval::Arr(a) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            Zval::Arr(a) => a.map_entries(|k, v| (k.clone(), v.clone())),
             _ => Vec::new(),
         })
         .collect();

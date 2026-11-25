@@ -840,7 +840,7 @@ fn hash_context_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Arr(data) = arg(args, 0) else {
         return Zval::Null;
     };
-    let idx = |i: i64| data.get_int(i).map(|v| v.deref());
+    let idx = |i: i64| data.query_int(i, Zval::deref);
     let (algo, options, state) = match (idx(0), idx(1), idx(2), idx(3), idx(4)) {
         (
             Some(Zval::Str(a)),
@@ -900,7 +900,7 @@ fn hash_context_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 "xxh64" => Some((18, 32)),
                 _ => None,
             }
-            .and_then(|(i, limit)| match st.get_int(i as i64).map(|v| v.deref()) {
+            .and_then(|(i, limit)| match st.query_int(i as i64, Zval::deref) {
                 Some(Zval::Long(m)) if m >= limit => Some(-2000),
                 _ => None,
             });

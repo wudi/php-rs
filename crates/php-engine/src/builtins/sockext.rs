@@ -1395,7 +1395,7 @@ fn mcast_get_addr(
     ht: &ZArray,
     key: &str,
 ) -> Result<(libc::sockaddr_storage, libc::socklen_t), ()> {
-    let Some(val) = ht.get_str(key.as_bytes()).map(|v| v.deref()) else {
+    let Some(val) = ht.query_str(key.as_bytes(), Zval::deref) else {
         vm.value_error(format!("No key \"{key}\" passed in optval"));
         return Err(());
     };
@@ -1495,7 +1495,7 @@ fn mcast_rfc3678(
     };
     let (group, _glen) = mcast_get_addr(vm, st, &ht, "group")?;
     let if_index = |vm: &mut Vm, ht: &ZArray| -> Result<libc::c_uint, ()> {
-        match ht.get_str(b"interface").map(|v| v.deref()) {
+        match ht.query_str(b"interface", Zval::deref) {
             Some(iv) => get_if_index(vm, &iv).ok_or(()),
             None => Ok(0),
         }
@@ -1568,7 +1568,7 @@ fn mcast_req(
     };
     let (group, _glen) = mcast_get_addr(vm, st, &ht, "group")?;
     // php_get_if_index_from_array: absent means interface 0
-    let if_index = match ht.get_str(b"interface").map(|v| v.deref()) {
+    let if_index = match ht.query_str(b"interface", Zval::deref) {
         Some(iv) => get_if_index(vm, &iv).ok_or(())?,
         None => 0,
     };
@@ -1988,7 +1988,7 @@ fn socket_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 return Zval::Bool(false);
             };
             let a = (**a).clone();
-            let Some(addr) = a.get_str(b"addr").map(|v| v.deref()) else {
+            let Some(addr) = a.query_str(b"addr", Zval::deref) else {
                 conv_warn(vm, "in6_pktinfo", "The key 'addr' is required");
                 return Zval::Bool(false);
             };
@@ -2007,7 +2007,7 @@ fn socket_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 return Zval::Bool(false);
             };
             pi.ipi6_addr.s6_addr = bytes;
-            if let Some(ifidx) = a.get_str(b"ifindex").map(|v| v.deref()) {
+            if let Some(ifidx) = a.query_str(b"ifindex", Zval::deref) {
                 match get_if_index(vm, &ifidx) {
                     Some(i) => pi.ipi6_ifindex = i,
                     None => return Zval::Null,
@@ -2143,8 +2143,8 @@ fn socket_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 }
             };
             let (Some(onoff), Some(linger)) = (
-                ht.get_str(b"l_onoff").map(|v| v.deref()),
-                ht.get_str(b"l_linger").map(|v| v.deref()),
+                ht.query_str(b"l_onoff", Zval::deref),
+                ht.query_str(b"l_linger", Zval::deref),
             ) else {
                 let key = if ht.get_str(b"l_onoff").is_none() {
                     "l_onoff"
@@ -2202,8 +2202,8 @@ fn socket_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 }
             };
             let (Some(sec), Some(usec)) = (
-                ht.get_str(b"sec").map(|v| v.deref()),
-                ht.get_str(b"usec").map(|v| v.deref()),
+                ht.query_str(b"sec", Zval::deref),
+                ht.query_str(b"usec", Zval::deref),
             ) else {
                 let key = if ht.get_str(b"sec").is_none() {
                     "sec"
@@ -3188,7 +3188,7 @@ fn conv_sockaddr(
         c.fail("expected an array here");
         return None;
     };
-    let family = match a.get_str(b"family").map(|v| v.deref()) {
+    let family = match a.query_str(b"family", Zval::deref) {
         Some(v) if !v.is_null() => in_key(c, "family", |c| conv_int_field(c, vm, &v))?,
         _ => domain,
     };
@@ -3389,7 +3389,7 @@ fn conv_control(
             return None;
         }
     };
-    let data = a.get_str(b"data").map(|v| v.deref());
+    let data = a.query_str(b"data", Zval::deref);
     // the per-type payload, written at CMSG_DATA
     let payload: Vec<u8> = match entry.data {
         AncData::In6Pktinfo => {

@@ -385,7 +385,7 @@ fn from_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
     } else if n > 0 {
-        elems = data.iter().map(|(_, v)| v.deref()).collect();
+        elems = data.map_entries(|_, v| v.deref());
     }
     let Some(arr) = vm
         .find_class(b"splfixedarray")

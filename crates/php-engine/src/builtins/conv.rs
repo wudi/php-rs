@@ -93,7 +93,7 @@ struct ZState {
 /// `php_conv_get_ulong_prop_ex` (filters.c:1080): a negative value clamps to 0.
 fn opt_uint(params: &Zval, name: &str) -> u64 {
     let Zval::Arr(a) = params else { return 0 };
-    match a.get_str(name.as_bytes()).map(|v| v.deref()) {
+    match a.query_str(name.as_bytes(), Zval::deref) {
         Some(v) => {
             let l = crate::vm::ops::to_long(&v);
             if l < 0 { 0 } else { l as u64 }
@@ -121,7 +121,7 @@ fn zs(v: &Zval) -> Vec<u8> {
 
 fn opt_str(params: &Zval, name: &str) -> Option<Vec<u8>> {
     let Zval::Arr(a) = params else { return None };
-    match a.get_str(name.as_bytes()).map(|v| v.deref()) {
+    match a.query_str(name.as_bytes(), Zval::deref) {
         Some(Zval::Str(s)) => Some(s.as_bytes().to_vec()),
         Some(v) => {
             let b = zs(&v);
@@ -134,7 +134,7 @@ fn opt_str(params: &Zval, name: &str) -> Option<Vec<u8>> {
 #[cfg(feature = "ext-zlib")]
 fn opt_window(params: &Zval) -> Option<Zval> {
     let Zval::Arr(a) = params else { return None };
-    a.get_str(b"window").map(|v| v.deref())
+    a.query_str(b"window", Zval::deref)
 }
 
 fn opt_bool(params: &Zval, name: &str) -> bool {

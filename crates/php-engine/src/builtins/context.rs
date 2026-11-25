@@ -104,7 +104,7 @@ fn call_notifier(vm: &mut Vm, cb: Zval, code: i64, sofar: i64, max: i64) {
 }
 
 fn notifier(ctx: &Zval) -> Option<Zval> {
-    context_data(ctx).and_then(|c| c.params.get_str(b"notification").map(|v| v.deref()))
+    context_data(ctx).and_then(|c| c.params.query_str(b"notification", Zval::deref))
 }
 
 fn context_data(ctx: &Zval) -> Option<std::cell::RefMut<'_, ContextData>> {
@@ -253,15 +253,14 @@ fn parse_options(vm: &mut Vm, ctx: &Zval, options: &Zval) -> bool {
     let Some(a) = options.as_arr() else {
         return true;
     };
-    let entries: Vec<(Key, Zval)> = a.iter().map(|(k, v)| (k.clone(), v.deref())).collect();
+    let entries: Vec<(Key, Zval)> = a.map_entries(|k, v| (k.clone(), v.deref()));
     for (wk, wv) in entries {
         match (key_bytes(&wk), &wv) {
             (Some(w), Zval::Arr(inner)) => {
                 if inner.is_packed() {
                     continue;
                 }
-                let opts: Vec<(Key, Zval)> =
-                    inner.iter().map(|(k, v)| (k.clone(), v.deref())).collect();
+                let opts: Vec<(Key, Zval)> = inner.map_entries(|k, v| (k.clone(), v.deref()));
                 for (ok, ov) in opts {
                     if let Some(o) = key_bytes(&ok) {
                         set_option_in(vm, ctx, &w, &o, &ov);

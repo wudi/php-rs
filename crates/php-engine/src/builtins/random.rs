@@ -649,7 +649,7 @@ fn engine_generate(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 /// everything else with "Cannot create dynamic property".
 fn load_props(vm: &mut Vm, o: &ZObj, data: &ZArray) -> bool {
     let ce = o.ce().clone();
-    let entries: Vec<(Key, Zval)> = data.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let entries: Vec<(Key, Zval)> = data.map_entries(|k, v| (k.clone(), v.clone()));
     for (k, v) in entries {
         let Key::Str(name) = &k else {
             vm.plain_error(format!(

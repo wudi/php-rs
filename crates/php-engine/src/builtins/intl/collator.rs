@@ -528,10 +528,7 @@ fn sort_internal(vm: &mut Vm, a: &mut CallArgs, renumber: bool) -> Zval {
     let mut entries: Vec<(Key, Zval)> = {
         let v = r.borrow();
         match &*v {
-            Zval::Arr(x) => x
-                .iter()
-                .map(|(k, v)| (k.clone(), v.deref()))
-                .collect::<Vec<_>>(),
+            Zval::Arr(x) => x.map_entries(|k, v| (k.clone(), v.deref())),
             _ => return Zval::Bool(false),
         }
     };

@@ -540,7 +540,7 @@ fn transcode(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             (b"from_subst".as_slice(), &mut source),
             (b"to_subst", &mut dest),
         ] {
-            if let Some(Zval::Str(sub)) = options.get_str(key).map(|v| v.deref()) {
+            if let Some(Zval::Str(sub)) = options.query_str(key, Zval::deref) {
                 let status =
                     converter.set_substitution(sub.as_bytes(), (sub.as_bytes().len() & 0x7f) as i8);
                 if icu::u_failure(status) {

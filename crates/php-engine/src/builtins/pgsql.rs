@@ -2106,7 +2106,7 @@ fn fetch_hash(vm: &mut Vm, args: &mut CallArgs, result_type: i64, into_object: b
     }
     if let Some(ctor) = ce.magic.ctor.clone() {
         let params: Vec<Zval> = match ctor_params.as_ref().map(|v| v.deref()) {
-            Some(Zval::Arr(a)) => a.iter().map(|(_, v)| v.clone()).collect(),
+            Some(Zval::Arr(a)) => a.map_entries(|_, v| v.clone()),
             _ => Vec::new(),
         };
         vm.call_method_func(o.clone(), ctor, params);
@@ -4193,11 +4193,11 @@ fn convert_values(
             }
         };
         let field = key.as_bytes().to_vec();
-        let Some(Zval::Arr(def)) = meta.get_str(&field).map(|v| v.deref()) else {
+        let Some(Zval::Arr(def)) = meta.query_str(&field, Zval::deref) else {
             docref_notice(vm, &bmsg!(b"Invalid field name (", field, b") in values"));
             return Err(());
         };
-        let Some(Zval::Str(type_name)) = def.get_str(b"type").map(|v| v.deref()) else {
+        let Some(Zval::Str(type_name)) = def.query_str(b"type", Zval::deref) else {
             docref_notice(vm, b"Detected broken meta data. Missing 'type'");
             return Err(());
         };

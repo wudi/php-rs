@@ -4382,7 +4382,7 @@ fn pkcs7_cipher_from_algo(algo: i64) -> Option<*mut sys::EVP_CIPHER> {
 /// keeps the argument numbers the C passes to `php_openssl_x509_from_zval`).
 fn recipient_certs(vm: &mut Vm, val: &Zval) -> Option<*mut sys::stack_st_X509> {
     let items: Vec<Zval> = match val {
-        Zval::Arr(a) => a.iter().map(|(_, v)| v.clone()).collect(),
+        Zval::Arr(a) => a.map_entries(|_, v| v.clone()),
         _ => vec![val.clone()],
     };
     unsafe {
@@ -6176,7 +6176,7 @@ fn openssl_pkcs12_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// `php_openssl_array_to_X509_sk`.
 fn certs_stack_from_zval(vm: &mut Vm, val: &Zval) -> Option<*mut sys::stack_st_X509> {
     let items: Vec<Zval> = match val {
-        Zval::Arr(a) => a.iter().map(|(_, v)| v.clone()).collect(),
+        Zval::Arr(a) => a.map_entries(|_, v| v.clone()),
         _ => vec![val.clone()],
     };
     unsafe {

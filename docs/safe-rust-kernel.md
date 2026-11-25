@@ -261,6 +261,26 @@ explicit PHP copies or scalar queries, without new read-owner allocations.
 Borrow-returning APIs remain temporarily available for the other consumers;
 the array body and GC detachment are not migrated yet.
 
+The next read-boundary batch adds `map_entries`, whose projections collect
+owned results in the existing table order. It replaces 31 already-owned
+snapshots without adding PHP copies or another intermediate Vec. Another
+63 scalar/owned lookups use the constrained queries, and one presence check
+uses `contains_key`: 95 external bucket-borrow sites migrated in this batch.
+The snapshot API has a compile-fail test for both key and value escapes.
+Actual rustc diagnostics confirm that returning either input borrow is rejected.
+
+Complex borrowed loops still need immutable metadata views rather than an
+extra PHP owner. Examples include trace formatting across warnings, named
+argument validation, and array_map/filter/reduce/find callbacks. Merely cloning
+their PHP values can change callback-visible refcounts and COW. An additional
+layout-only model uses `KeySlot::Inline(Key) | Read(Rc<Key>)` beside the current
+16-byte ValueSlot shape; compile-time assertions retain 16 bytes for each slot
+and 32 bytes for the bucket. This is a layout proof, not an integrated storage
+implementation. Before adoption, displaced inline values should also be
+returned without allocating a new immutable-read Rc merely to destroy them;
+keep ValueRead's 8-byte read representation separate from the displaced-value
+representation. Shared/read versions still need their existing ownership rules.
+
 Frame and declared-property locations can initially use checked owner identity
 plus slot index, with short VM-owned read/update operations. This may preserve
 their hot Vec storage instead of putting every CV/property in a separate Rc.
@@ -811,6 +831,45 @@ with a release build. Record commands, revision, counts and failures in local lo
   float-cast outputs. This checkpoint prepares the read boundary; it does not
   remove the remaining shared-array mutation or introduce a mutable body yet.
   Logs, the layout model and saved binary remain under `target/safe-kernel/stage11-*`.
+- Snapshot/query CPU samples use the same executable path for both binaries,
+  with candidate restoration hash-verified. Best-of-five ns/iteration, scoped
+  queries to bulk snapshots/queries: empty loop 16.92 to 17.90; calls 150.50
+  to 153.35; array reads 53.03 to 56.26; array writes 74.00 to 77.09;
+  reference-array writes 114.21 to 116.35; property reads 55.39 to 57.76;
+  property writes 70.17 to 70.23; property-dimension writes 171.67 to 170.98;
+  dynamic-property writes 92.57 to 95.17; static writes 117.32 to 117.66;
+  cyclic GC 2863.55 to 2859.15. A second pair gives empty loop 16.95 to
+  18.49, calls 150.81 to 151.61, array reads 54.07 to 57.65, property reads
+  55.91 to 57.70. The approximately 6% array-read and 6–9% control-loop
+  increases remain measured optimization concerns; the control-loop cause
+  is not established. These samples do not establish performance neutrality
+  or process-memory bounds. Logs are in `target/safe-kernel/stage12-*`.
+- Bulk snapshot/query checkpoint macOS gates: 789 Rust tests passed (2 ignored),
+  all 17 optimized native ABI tests passed, release and provider-disabled CLI
+  builds have zero warnings, all 1060 local differential cases and 119 warm
+  HTTP responses matched. Direct user-sort callback probes also matched exit 0
+  and all 165/302 output bytes. Against the saved scoped-query binary, all
+  852 standard-array, 169 serialization, 97 JSON and 122 socket verdicts are
+  identical: respectively 827/16/9/0, 168/0/1/0, 91/6/0/0 and 74/4/43/1
+  (pass/fail/skip/stale). SPL reports 795/5/2/1 over 803 tests; its only changed
+  verdict is the known gh14639 OOM path effect. Running both binaries at the
+  same executable path produces identical complete OOM output and exit 255,
+  with candidate restoration hash-verified. Zend reports 5270/33/130/3 over
+  5436 tests; only one documented random deprecated-constant verdict changes
+  from the prior checkpoint. No new deterministic suite failure was found.
+  This is read-boundary preparation; shared array storage and GC detachment
+  still require implementation.
+- Linux verification uses the pinned-reference image, with this worktree and
+  an isolated target-cache volume; the main worktree/container's target was
+  mounted read-only to seed that cache. Final Linux release compilation has
+  zero warnings. All 122 socket verdicts are identical to the saved Linux
+  baseline: 92 passed, 6 failed, 23 skipped, 1 stale. All 119 Linux warm HTTP
+  responses also match the reference. Three identity allocators now use the
+  standard library's `try_update` spelling: the prior spelling is deprecated
+  on Linux rustc 1.100.0; the replacement also compiles and passes the gates
+  on macOS rustc 1.97.1. The checked increment, ordering and exhaustion policy
+  are unchanged. The temporary test container was removed; its isolated cache,
+  Linux binary, verdicts and logs remain available for subsequent checks.
 - Remaining work is active: VM/array writable locations, final GC array detachment, explicit memory accounting,
   safe suspension ownership, C-style Rust ports including fileinfo, and
   narrowing all ABI exceptions. This checkpoint does not establish an

@@ -384,7 +384,7 @@ impl Vm {
                         Some(n) => {
                             // a ZArray collapses two string keys, so the
                             // duplicate has to be reported before the insert
-                            if argv.get_str(n.as_bytes()).is_some() {
+                            if argv.query_str(n.as_bytes(), |_| ()).is_some() {
                                 self.plain_error(format!(
                                     "Named parameter ${} overwrites previous argument",
                                     n.to_string_lossy()

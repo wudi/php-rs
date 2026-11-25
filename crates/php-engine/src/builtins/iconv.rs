@@ -1488,7 +1488,7 @@ fn iconv_mime_encode(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut lfchars = b"\r\n".to_vec();
     let mut base64_scheme = true;
     if let Some(Zval::Arr(pref)) = a.get(2).map(|v| v.deref()) {
-        if let Some(Zval::Str(s)) = pref.get_str(b"scheme").map(|v| v.deref()) {
+        if let Some(Zval::Str(s)) = pref.query_str(b"scheme", Zval::deref) {
             if let Some(&c) = s.as_bytes().first() {
                 if c == b'B' || c == b'b' {
                     base64_scheme = true;
@@ -1501,7 +1501,7 @@ fn iconv_mime_encode(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             (b"input-charset".as_slice(), 0),
             (b"output-charset".as_slice(), 1),
         ] {
-            if let Some(Zval::Str(s)) = pref.get_str(key).map(|v| v.deref()) {
+            if let Some(Zval::Str(s)) = pref.query_str(key, Zval::deref) {
                 if s.len() >= CSNMAXLEN {
                     vm.warn(format!(
                         "{}(): Encoding parameter exceeds the maximum allowed length of {CSNMAXLEN} characters",
@@ -1518,10 +1518,10 @@ fn iconv_mime_encode(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                 }
             }
         }
-        if let Some(v) = pref.get_str(b"line-length").map(|v| v.deref()) {
+        if let Some(v) = pref.query_str(b"line-length", Zval::deref) {
             line_len = to_long(&v);
         }
-        if let Some(v) = pref.get_str(b"line-break-chars").map(|v| v.deref()) {
+        if let Some(v) = pref.query_str(b"line-break-chars", Zval::deref) {
             lfchars = match &v {
                 Zval::Str(s) => s.to_vec(),
                 other => vm.zval_to_bytes_silent(other),

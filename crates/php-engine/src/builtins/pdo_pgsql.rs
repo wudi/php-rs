@@ -2683,7 +2683,7 @@ fn copy_common(vm: &mut Vm, args: &mut CallArgs, kind: CopyKind) -> Zval {
                 let mut aborted = false;
                 match source.deref() {
                     Zval::Arr(a) => {
-                        let items: Vec<Zval> = a.iter().map(|(_, v)| v.clone()).collect();
+                        let items: Vec<Zval> = a.map_entries(|_, v| v.clone());
                         for v in items {
                             if !ctx.send_line(vm, &v) {
                                 aborted = true;

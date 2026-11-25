@@ -2620,7 +2620,7 @@ fn gmp_unserialize_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
-    let num = arr.get_int(0).map(|v| v.deref());
+    let num = arr.query_int(0, Zval::deref);
     let Some(Zval::Str(s)) = num else {
         vm.throw_error("Exception", "Could not unserialize number");
         return Zval::Null;

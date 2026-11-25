@@ -1135,6 +1135,23 @@ impl ZArray {
 
     // ---- iteration --------------------------------------------------------
 
+    /// Collect owned/scalar entry projections in table order without exporting
+    /// bucket or key borrows. This keeps existing snapshot allocation and PHP
+    /// copies explicit. As with `Self::query`, the projection must not call PHP
+    /// or run displaced-value cleanup.
+    ///
+    /// ```compile_fail
+    /// use php_engine::array::ZArray;
+    /// let array = ZArray::new();
+    /// let escaped = array.map_entries(|key, value| (key, value));
+    /// ```
+    #[inline]
+    pub fn map_entries<R>(&self, mut project: impl FnMut(&Key, &Zval) -> R) -> Vec<R> {
+        self.iter()
+            .map(|(key, value)| project(key, value))
+            .collect()
+    }
+
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&Key, &Zval)> {
         self.data
             .iter()
