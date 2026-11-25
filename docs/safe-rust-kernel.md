@@ -419,13 +419,93 @@ and 110.07–110.25 MB candidate. This workload does not establish general memor
 bounds. Measurements use the same executable path with candidate restoration
 hash-verified. Logs/binaries are under target/safe-kernel/stage16-*.
 
-Remaining work is active. Native SPL backing-object declared properties and
-WeakMap entries still produce Legacy locations. Source-object keepers do not
-necessarily pin the original backing object, and WeakMap entries move on
-remove/purge/growth. Their descriptors need original-owner/entry identities
-without another PHP owner. The existing object store's handles are reused and
-reset between requests; a generation validated against its existing Weak can
-prevent resurrection without adding a charged-object Weak. Then continue the
+### Native declared-property locations
+
+SPL object-backed dimension reference fetches now return a NativeDeclared
+location: ObjectIdentity plus declared-property index, replacing the escaped
+property-table pointer. The original SPL backing-object ownership remains
+unchanged. This matters because the fetch keeper holds the ArrayObject, whose
+backing object may differ and may later be exchanged.
+
+ObjectIdentity records the existing store handle and a globally unique u64
+serial. Capturing it first checks that the existing store Weak points to the
+original object. Serials are assigned lazily, outside PHP allocation accounting,
+and cannot wrap. Ordinary object allocation only clears an existing serial;
+it does not allocate identity metadata or perform an atomic increment. Resolving
+validates the serial before temporarily upgrading the store's existing Weak
+into a ReadPin. The descriptor adds neither a PHP owner nor a Weak retaining
+the charged object allocation. ZObject and PHP store-buffer layouts are unchanged.
+
+Read/update operations reborrow the original object's current property table
+by index. Missing objects/slots retire the location; handle reuse and request
+reset cannot redirect it to another object. Update closure cleanup and displaced
+PHP value cleanup happen after the property borrow and temporary pin end.
+Slot remains 32 bytes. The uncharged serial table grows to the highest handle
+that has needed an identity (8 bytes per logical slot, plus Vec spare capacity);
+this is additional Rust memory and does not establish an RSS bound. Repeated
+captures reuse the serial without entering the accounting pause. Tests exercise
+property-buffer relocation, unchanged charged usage and strong/weak counts,
+handle reuse, an old object surviving request reset, and
+rejected writes after retirement. A differential case exercises declared
+reference assignment, unset/recreation and nested ArrayObjects.
+
+Checkpoint validation: 827 workspace Rust tests passed (2 ignored), all 1067
+local differential cases matched, and all 17 optimized native ABI tests passed.
+Default/reduced-provider macOS checks and Linux release compilation have zero
+warnings. All 119 warm cross-request HTTP responses matched on each platform.
+Linux's 11 object and 11 location tests passed; the new focused case matched
+output and exit status on each platform. All 803 SPL per-test verdicts are
+identical to stage16: 795 passed, 5 failed, 2 skipped, 1 stale.
+
+CPU measurements retain an unresolved regression. Same-path best-of-five
+samples (stage16 to stage17, ns/iteration) give empty loop 16.12 to 16.86,
+object GC 2790.25 to 2775.40, and native declared reference assignment 161.41
+to 180.19. A reversed-order best-of-seven repeat gives empty loop 16.09 to
+18.17, object GC 2762.95 to 2747.35, and native reference assignment 160.18
+to 179.15. Three interleaved best-of-nine pairs consistently give empty loop
+15.68–15.75 to 17.65–17.71 (about 12–13% slower) and native reference assignment
+156.05–159.42 to 173.77–174.32 (about 9–11% slower). This confirms a regression
+in these workloads; its cause has not been established. It remains an explicit
+optimization target, not noise or a performance-neutrality claim.
+
+A 100,000-object workload captures a native declared location only after
+creating the objects, exercising a high-index serial-table allocation. All
+six runs have identical PHP usage before capture / after reference assignment /
+after cleanup: 18,170,208 / 18,170,264 / 2,087,332 bytes. RSS samples are
+58.72–58.75 MB baseline and 58.38–58.43 MB candidate; these samples do not
+establish an RSS bound or attribute the difference to this change. Benchmarks
+and memory probes use the same executable path, with candidate restoration
+hash-verified. Logs and saved macOS/Linux binaries are under
+target/safe-kernel/stage17-*.
+
+The next WeakMap migration must distinguish entry identity from reference-cell
+identity. Pinned zend_weakrefs.c:357-386 makes the entry a reference for W/RW;
+zend_execute.c:2983-2987 immediately unwraps a sole-owner reference, otherwise
+keeps an indirect entry location without another reference owner. Replacement
+writes the new value before destroying the old one (zend_weakrefs.c:401-407).
+The existing Rust slot path instead exposes the existing reference payload or
+the Vec element address, so its callback windows must be audited separately.
+
+For entries, consider an owner-bound body whose weak tokens retain only
+uncharged metadata, while the native payload keeps its existing allocation
+size and the entries Vec keeps its existing charged buffer/capacity rules.
+Moving the Vec header into metadata can provide room for entry identities
+without changing PHP ownership; native map cloning must copy entries into a
+fresh body. Validate deletion/offset-reuse behavior against the pinned reference
+before choosing token retirement rules. Displaced values must leave all map
+borrows before cleanup or callbacks.
+
+A candidate for owner-free reference-cell identity is a lazily assigned u32
+registry index in Reference's existing tail padding, plus a serial validated
+in registry metadata. Its registry Weak must be removed by Reference::drop,
+so surviving integer descriptors do not retain the charged Rc allocation.
+Confirm the real layout and caller contracts before choosing this design;
+keep ZRef at 8 bytes and the reference allocation charge unchanged. Entry
+identity management must explicitly handle deletion, reinsertion and map cloning.
+
+Remaining work is active. WeakMap entries still produce Legacy locations and
+move on remove/purge/growth; they need entry identities and an explicit contract
+for existing reference cells without another PHP owner. Then continue the
 remaining VM locations, explicit memory accounting, safe suspension ownership,
 C-style Rust ports including fileinfo, and narrow external-ABI exceptions.
 This checkpoint does not establish an unsafe-free kernel.

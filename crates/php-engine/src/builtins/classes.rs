@@ -1298,6 +1298,10 @@ pub(crate) fn hooked_props(o: &ZObj) -> bool {
 /// `spl_array_read_dimension_ex(BP_VAR_W)`'s slot for a reference assignment.
 pub(crate) enum DimSlot {
     Array(crate::array::BucketToken),
+    NativeDeclared {
+        identity: crate::object::ObjectIdentity,
+        index: usize,
+    },
     Legacy(*mut Zval),
 }
 
