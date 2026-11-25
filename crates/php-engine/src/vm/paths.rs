@@ -43,7 +43,7 @@ pub enum FetchMode {
 pub(crate) enum Keep {
     Ref(Rc<ReferenceOwner>),
     Obj(ReadPin<ZObj>),
-    Declared(Rc<ObjectOwner>),
+    ObjectSlots(Rc<ObjectOwner>),
     /// Used only while moving an existing keeper into ownership metadata.
     Vacant,
     Cell(Rc<CellOwner>),
@@ -123,14 +123,14 @@ pub(crate) fn reference_location(reference: ZRef, keep: &mut Vec<Keep>) -> Slot 
 }
 
 /// Promote a pin in place, retaining both its position and its PHP owner count.
-fn bind_declared_slot(slot: &mut Slot, keep: &mut [Keep]) {
+fn bind_property_slot(slot: &mut Slot, keep: &mut [Keep]) {
     let Some(identity) = slot.pending_object() else {
         return;
     };
     for keeper in keep.iter_mut().rev() {
         match keeper {
-            Keep::Declared(owner) if Slot::object_identity(owner) == identity => {
-                slot.bind_declared(owner);
+            Keep::ObjectSlots(owner) if Slot::object_identity(owner) == identity => {
+                slot.bind_property(owner);
                 return;
             }
             Keep::Obj(pin) if Slot::object_identity(pin) == identity => {
@@ -138,8 +138,8 @@ fn bind_declared_slot(slot: &mut Slot, keep: &mut [Keep]) {
                     unreachable!();
                 };
                 let owner = ObjectOwner::new(pin);
-                slot.bind_declared(&owner);
-                *keeper = Keep::Declared(owner);
+                slot.bind_property(&owner);
+                *keeper = Keep::ObjectSlots(owner);
                 return;
             }
             _ => {}
@@ -149,7 +149,7 @@ fn bind_declared_slot(slot: &mut Slot, keep: &mut [Keep]) {
 
 pub(crate) fn declared_location(object: &ZObj, index: usize, keep: &mut [Keep]) -> Slot {
     let mut slot = Slot::pending_declared(object, index);
-    bind_declared_slot(&mut slot, keep);
+    bind_property_slot(&mut slot, keep);
     slot
 }
 
@@ -164,9 +164,37 @@ pub(crate) fn follow_declared(object: &ZObj, index: usize, keep: &mut Vec<Keep>)
     }
 }
 
-fn bind_declared_location(location: &mut Loc, keep: &mut [Keep]) {
+/// The caller has already performed lookup/insertion. Capture only the
+/// logical Zend buffer/offset; no key or PHP value owner is cloned.
+pub(crate) fn dynamic_location(object: &ZObj, position: usize, keep: &mut [Keep]) -> Slot {
+    let bucket = object
+        .dyn_props
+        .borrow_mut()
+        .as_mut()
+        .expect("dynamic table")
+        .bucket_token(position);
+    let mut slot = Slot::pending_dynamic(object, bucket);
+    bind_property_slot(&mut slot, keep);
+    slot
+}
+
+pub(crate) fn follow_dynamic(object: &ZObj, position: usize, keep: &mut Vec<Keep>) -> Slot {
+    let reference = {
+        let properties = object.dyn_props.borrow();
+        match properties.as_ref().unwrap().entry_at(position) {
+            Some((_, Zval::Ref(reference))) => Some(reference.clone()),
+            _ => None,
+        }
+    };
+    match reference {
+        Some(reference) => reference_location(reference, keep),
+        None => dynamic_location(object, position, keep),
+    }
+}
+
+fn bind_property_location(location: &mut Loc, keep: &mut [Keep]) {
     if let Loc::Ptr(slot) = location {
-        bind_declared_slot(slot, keep);
+        bind_property_slot(slot, keep);
     }
 }
 
@@ -499,6 +527,7 @@ impl Vm {
             _ => {}
         }
         match unsafe { p.kind(self) } {
+            Kind::Retired => Loc::Stop,
             Kind::Array => {
                 // SEPARATE_ARRAY precedes the offset conversion; a write
                 // fetch keeps it referenced across the warning so a handler
@@ -676,7 +705,7 @@ impl Vm {
                 let read_only = matches!(mode, FetchMode::RwQuiet);
                 let mut r = self.property_location(fi, &o, &name, mode, keep);
                 keep.push(Keep::obj(o.clone()));
-                bind_declared_location(&mut r, keep);
+                bind_property_location(&mut r, keep);
                 let out = if read_only {
                     match r {
                         Loc::Stop | Loc::Err => r,
@@ -909,7 +938,9 @@ impl Vm {
                                 None
                             }
                         })
-                    } {
+                    }
+                    .flatten()
+                    {
                         return Some(value);
                     }
                 } else {
@@ -927,7 +958,9 @@ impl Vm {
                                 None
                             }
                         })
-                    } {
+                    }
+                    .flatten()
+                    {
                         return Some(value);
                     }
                     let left = left.unwrap();
@@ -1255,6 +1288,7 @@ impl Vm {
             _ => {}
         }
         match unsafe { p.kind(self) } {
+            Kind::Retired => Loc::Stop,
             Kind::Array => {
                 let key = match &k {
                     Some(k) => match self.dim_to_key(k, DimCtx::Write) {
@@ -1323,7 +1357,7 @@ impl Vm {
                 // (`dynamic_prop_deprecation_002`).
                 let (mut loc, info) = self.property_slot_for_ref(fi, &o, &name, mode, keep);
                 keep.push(Keep::obj(o.clone()));
-                bind_declared_location(&mut loc, keep);
+                bind_property_location(&mut loc, keep);
                 if mode == FetchMode::RefAssign || mode == FetchMode::Ref {
                     self.ref_prop.clone_from(&info);
                 }
@@ -1731,6 +1765,7 @@ impl Vm {
             _ => {}
         }
         match unsafe { p.kind(self) } {
+            Kind::Retired => None,
             Kind::Array => {
                 // SEPARATE_ARRAY precedes the offset conversion. A slow
                 // conversion whose warning handler captured the array
@@ -1911,6 +1946,7 @@ impl Vm {
                 Some(Zval::Str(ZStr::from_slice(&vs[..1])))
             })
         }
+        .flatten()
     }
 
     fn assign_dim_op_at(
@@ -1932,6 +1968,7 @@ impl Vm {
             _ => {}
         }
         match unsafe { p.kind(self) } {
+            Kind::Retired => None,
             Kind::Array => {
                 let k = match &key {
                     Some(k) => Some(self.dim_to_key(k, DimCtx::Write)?),
@@ -2564,6 +2601,7 @@ impl Vm {
             _ => return,
         };
         match unsafe { p.kind(self) } {
+            Kind::Retired => {}
             Kind::Array => {
                 let Some(key) = self.dim_to_key(&key, DimCtx::UnsetFinal) else {
                     return;
@@ -2665,6 +2703,38 @@ mod declared_location_tests {
     }
 
     #[test]
+    fn dynamic_locations_reject_retired_storage_without_keeping_values_alive() {
+        let mut vm = Vm::new();
+        let object = object(Vec::new(), Extra::None);
+        let mut table = ZArray::new();
+        table.set(Key::from("x"), Zval::Long(1));
+        *object.dyn_props.borrow_mut() = Some(Box::new(table));
+        let mut keep = vec![Keep::obj(object.clone())];
+        let slot = dynamic_location(&object, 0, &mut keep);
+        assert_eq!(object.refcount(), 2);
+        assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Long(1)));
+        for i in 0..20 {
+            object
+                .dyn_props
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .set(Key::from_bytes(format!("k{i}").as_bytes()), Zval::Long(i));
+        }
+        assert!(matches!(unsafe { slot.kind(&vm) }, Kind::Retired));
+        assert!(matches!(
+            unsafe { slot.replace(&mut vm, Zval::Long(9)) },
+            Zval::Long(9)
+        ));
+        assert!(matches!(
+            object.dyn_props.borrow().as_ref().unwrap().get_str(b"x"),
+            Some(Zval::Long(1))
+        ));
+        drop(keep);
+        assert_eq!(object.refcount(), 1);
+    }
+
+    #[test]
     fn promotion_preserves_pin_count_vector_capacity_and_php_charges() {
         let mut vm = Vm::new();
         let object = object(vec![Zval::Long(1)], Extra::None);
@@ -2708,7 +2778,7 @@ mod declared_location_tests {
         *object.props.borrow_mut() = values;
         drop(previous);
         keep.push(Keep::obj(object.clone()));
-        bind_declared_slot(&mut slot, &mut keep);
+        bind_property_slot(&mut slot, &mut keep);
         assert!(slot.pending_object().is_none());
         assert_eq!(object.refcount(), 2);
         assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Long(2)));
@@ -2783,5 +2853,59 @@ mod declared_location_tests {
         assert_eq!(seen.get(), 2);
         assert_eq!(target.refcount(), 1);
         assert!(matches!(&target.props.borrow()[0], Zval::Long(3)));
+    }
+
+    #[test]
+    fn borrowed_dynamic_assignment_releases_storage_before_cleanup() {
+        struct Reenter {
+            object: ZObj,
+            seen: Rc<Cell<i64>>,
+        }
+        impl NativeData for Reenter {
+            fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+                visit(&Zval::Obj(self.object.clone()));
+            }
+        }
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                let old = std::mem::replace(
+                    self.object
+                        .dyn_props
+                        .borrow_mut()
+                        .as_mut()
+                        .unwrap()
+                        .entry_at_pos_mut(0),
+                    Zval::Long(3),
+                );
+                let Zval::Long(value) = old else {
+                    panic!("replacement visible before cleanup");
+                };
+                self.seen.set(value);
+            }
+        }
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let target = object(Vec::new(), Extra::None);
+        *target.dyn_props.borrow_mut() = Some(Box::new(ZArray::from_entries(vec![(
+            Key::from("x"),
+            Zval::Null,
+        )])));
+        let seen = Rc::new(Cell::new(0));
+        let value = object(
+            Vec::new(),
+            Extra::Native(Box::new(Reenter {
+                object: target.clone(),
+                seen: seen.clone(),
+            })),
+        );
+        drop(vm.assign_to_dynamic_slot(&target, 0, Zval::Obj(value)));
+        assert_eq!(target.refcount(), 2);
+        drop(vm.assign_to_dynamic_slot(&target, 0, Zval::Long(2)));
+        assert_eq!(seen.get(), 2);
+        assert_eq!(target.refcount(), 1);
+        assert!(matches!(
+            target.dyn_props.borrow().as_ref().unwrap().get_str(b"x"),
+            Some(Zval::Long(3))
+        ));
     }
 }

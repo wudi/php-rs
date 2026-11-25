@@ -6,7 +6,7 @@ use std::ops::Deref;
 use std::rc::{Rc, Weak};
 
 use crate::args::ArgumentsIdentity;
-use crate::array::ZArray;
+use crate::array::{BucketToken, ZArray};
 use crate::object::ZObj;
 use crate::read_pin::ReadPin;
 use crate::zval::{ZRef, ZStr, Zval};
@@ -93,6 +93,7 @@ impl TemporaryOwner {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
+    Retired,
     Null,
     False,
     Array,
@@ -117,6 +118,14 @@ pub(crate) enum Slot {
     Declared {
         owner: Weak<ObjectOwner>,
         index: usize,
+    },
+    PendingDynamic {
+        identity: usize,
+        bucket: BucketToken,
+    },
+    Dynamic {
+        owner: Weak<ObjectOwner>,
+        bucket: BucketToken,
     },
     Reference(Weak<ReferenceOwner>),
     Cell(Weak<CellOwner>),
@@ -179,22 +188,40 @@ impl Slot {
         }
     }
 
+    pub(crate) fn pending_dynamic(object: &ZObj, bucket: BucketToken) -> Self {
+        Self::PendingDynamic {
+            identity: Self::object_identity(object),
+            bucket,
+        }
+    }
+
     pub(crate) fn pending_object(&self) -> Option<usize> {
         match self {
-            Self::PendingDeclared { identity, .. } => Some(*identity),
+            Self::PendingDeclared { identity, .. } | Self::PendingDynamic { identity, .. } => {
+                Some(*identity)
+            }
             _ => None,
         }
     }
 
-    pub(crate) fn bind_declared(&mut self, owner: &Rc<ObjectOwner>) {
-        let Self::PendingDeclared { identity, index } = self else {
-            return;
-        };
-        assert_eq!(*identity, Self::object_identity(owner));
-        *self = Self::Declared {
-            owner: Rc::downgrade(owner),
-            index: *index,
-        };
+    pub(crate) fn bind_property(&mut self, owner: &Rc<ObjectOwner>) {
+        match self {
+            Self::PendingDeclared { identity, index } => {
+                assert_eq!(*identity, Self::object_identity(owner));
+                *self = Self::Declared {
+                    owner: Rc::downgrade(owner),
+                    index: *index,
+                };
+            }
+            Self::PendingDynamic { identity, bucket } => {
+                assert_eq!(*identity, Self::object_identity(owner));
+                *self = Self::Dynamic {
+                    owner: Rc::downgrade(owner),
+                    bucket: bucket.clone(),
+                };
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn reference(owner: &Rc<ReferenceOwner>) -> Self {
@@ -222,11 +249,21 @@ impl Slot {
                     .unwrap_or(&Zval::Undef);
                 read(value)
             }
-            Self::PendingDeclared { .. } => panic!("declared location requires its fetch keeper"),
+            Self::PendingDeclared { .. } | Self::PendingDynamic { .. } => {
+                panic!("property location requires its fetch keeper")
+            }
             Self::Declared { owner, index } => {
                 let owner = owner.upgrade().expect("active object keeper");
                 let properties = owner.props.borrow();
                 read(&properties[*index])
+            }
+            Self::Dynamic { owner, bucket } => {
+                let owner = owner.upgrade().expect("active object keeper");
+                let properties = owner.dyn_props.borrow();
+                let value = properties
+                    .as_ref()
+                    .and_then(|table| table.bucket_value(bucket));
+                read(value.unwrap_or(&Zval::Undef))
             }
             Self::Reference(owner) => {
                 let owner = owner.upgrade().expect("active reference keeper");
@@ -251,34 +288,56 @@ impl Slot {
     /// Legacy slots require a live owner/address. The owner frame/keeper must
     /// still be active. The closure must not call PHP or destroy displaced
     /// PHP values; return them for cleanup after this operation ends.
-    pub(crate) unsafe fn update<R>(&self, vm: &mut Vm, update: impl FnOnce(&mut Zval) -> R) -> R {
+    pub(crate) unsafe fn update<R>(
+        &self,
+        vm: &mut Vm,
+        update: impl FnOnce(&mut Zval) -> R,
+    ) -> Option<R> {
         match self {
             Self::Frame { index, .. } => {
                 let frame = self.frame_index(vm).expect("active writable frame");
-                update(&mut vm.frames[frame].slots[*index])
+                Some(update(&mut vm.frames[frame].slots[*index]))
             }
-            Self::PendingDeclared { .. } => panic!("declared location requires its fetch keeper"),
+            Self::PendingDeclared { .. } | Self::PendingDynamic { .. } => {
+                panic!("property location requires its fetch keeper")
+            }
             Self::Declared { owner, index } => {
                 let owner = owner.upgrade().expect("active object keeper");
                 let mut properties = owner.props.borrow_mut();
-                update(&mut properties[*index])
+                Some(update(&mut properties[*index]))
+            }
+            Self::Dynamic { owner, bucket } => {
+                let owner = owner.upgrade().expect("active object keeper");
+                let mut properties = owner.dyn_props.borrow_mut();
+                let value = properties
+                    .as_mut()
+                    .and_then(|table| table.bucket_value_mut(bucket));
+                let Some(value) = value else {
+                    // The closure may own a PHP value. Its cleanup must happen
+                    // after the dynamic-table borrow, including rejected writes.
+                    drop(properties);
+                    drop(owner);
+                    drop(update);
+                    return None;
+                };
+                Some(update(value))
             }
             Self::Reference(owner) => {
                 let owner = owner.upgrade().expect("active reference keeper");
                 let mut value = owner.borrow_mut();
-                update(&mut value)
+                Some(update(&mut value))
             }
             Self::Cell(owner) => {
                 let owner = owner.upgrade().expect("active cell keeper");
                 let mut value = owner.0.borrow_mut();
-                update(&mut value)
+                Some(update(&mut value))
             }
             Self::Temporary(owner) => {
                 let owner = owner.upgrade().expect("active temporary keeper");
                 let mut value = owner.0.borrow_mut();
-                update(&mut value)
+                Some(update(&mut value))
             }
-            Self::Legacy(pointer) => unsafe { update(&mut **pointer) },
+            Self::Legacy(pointer) => unsafe { Some(update(&mut **pointer)) },
         }
     }
 
@@ -286,7 +345,9 @@ impl Slot {
     /// Legacy slots require a live owner/address. Cleanup of the returned value
     /// may reenter PHP: all slot borrows have ended before this returns.
     pub(crate) unsafe fn replace(&self, vm: &mut Vm, value: Zval) -> Zval {
-        unsafe { self.update(vm, |slot| std::mem::replace(slot, value)) }
+        let mut pending = Some(value);
+        unsafe { self.update(vm, |slot| std::mem::replace(slot, pending.take().unwrap())) }
+            .unwrap_or_else(|| pending.take().unwrap())
     }
 
     /// # Safety
@@ -304,16 +365,24 @@ impl Slot {
     /// # Safety
     /// The legacy slot owner must still pin its address.
     pub(crate) unsafe fn kind(&self, vm: &Vm) -> Kind {
-        unsafe {
-            self.read(vm, |value| match value {
-                Zval::Undef | Zval::Null => Kind::Null,
-                Zval::Bool(false) => Kind::False,
-                Zval::Arr(_) => Kind::Array,
-                Zval::Str(_) => Kind::String,
-                Zval::Obj(_) => Kind::Object,
-                _ => Kind::Other,
-            })
+        let classify = |value: &Zval| match value {
+            Zval::Undef | Zval::Null => Kind::Null,
+            Zval::Bool(false) => Kind::False,
+            Zval::Arr(_) => Kind::Array,
+            Zval::Str(_) => Kind::String,
+            Zval::Obj(_) => Kind::Object,
+            _ => Kind::Other,
+        };
+        if let Self::Dynamic { owner, bucket } = self {
+            let owner = owner.upgrade().expect("active object keeper");
+            let properties = owner.dyn_props.borrow();
+            return properties
+                .as_ref()
+                .and_then(|table| table.bucket_value(bucket))
+                .map(classify)
+                .unwrap_or(Kind::Retired);
         }
+        unsafe { self.read(vm, classify) }
     }
 
     /// # Safety
@@ -345,6 +414,7 @@ impl Slot {
                 _ => None,
             })
         }
+        .flatten()
     }
 
     /// # Safety
@@ -372,7 +442,7 @@ impl Slot {
     /// # Safety
     /// The legacy slot owner must still pin its address.
     pub(crate) unsafe fn make_ref(&self, vm: &mut Vm) -> ZRef {
-        unsafe { self.update(vm, super::make_ref) }
+        unsafe { self.update(vm, super::make_ref) }.expect("active reference target")
     }
 
     pub(crate) fn points_to_reference(&self, reference: &ZRef) -> bool {
@@ -384,6 +454,8 @@ impl Slot {
             Self::Frame { .. }
             | Self::PendingDeclared { .. }
             | Self::Declared { .. }
+            | Self::PendingDynamic { .. }
+            | Self::Dynamic { .. }
             | Self::Cell(_)
             | Self::Temporary(_) => false,
         }

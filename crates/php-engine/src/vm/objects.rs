@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use super::Vm;
-use super::paths::{FetchMode, Keep, Loc, follow};
+use super::paths::{FetchMode, Keep, Loc};
 use crate::array::{Key, ZArray};
 use crate::class::{ClassEntry, PropInfo, cflags};
 use crate::func::{Func, acc};
@@ -917,13 +917,15 @@ impl Vm {
                     .is_some_and(|d| d.get_str(name).is_some());
                 if exists {
                     let mut keep = Vec::new();
-                    let p: *mut Zval = {
-                        let mut d = o.dyn_props.borrow_mut();
-                        let d = d.as_mut().unwrap();
-                        d.get_str_mut(name).unwrap() as *mut Zval
-                    };
+                    let position = o
+                        .dyn_props
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .find_str_pos(name)
+                        .unwrap();
                     keep.push(Keep::obj(o.clone()));
-                    return Some(self.assign_to_slot(p, v));
+                    return Some(self.assign_to_dynamic_slot(o, position, v));
                 }
                 if let Some(s) = ce.magic.set.clone() {
                     if !Self::guard_active(o, name, GUARD_SET) {
@@ -1450,11 +1452,14 @@ impl Vm {
                     .as_ref()
                     .is_some_and(|d| d.get_str(name).is_some());
                 if has {
-                    let p: *mut Zval = {
-                        let mut d = o.dyn_props.borrow_mut();
-                        d.as_mut().unwrap().get_str_mut(name).unwrap() as *mut Zval
-                    };
-                    return Loc::Ptr(unsafe { follow(self, p, keep) });
+                    let position = o
+                        .dyn_props
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .find_str_pos(name)
+                        .unwrap();
+                    return Loc::Ptr(super::paths::follow_dynamic(o, position, keep));
                 }
                 // `read_property` handlers own names they expose but that have
                 // no storage (DateInterval's fields): writes go through
@@ -1531,13 +1536,14 @@ impl Vm {
                 if mode == FetchMode::Rw || mode == FetchMode::RwQuiet {
                     self.undefined_property(o, name);
                 }
-                let p: *mut Zval = {
-                    let mut d = o.dyn_props.borrow_mut();
-                    let d = d.get_or_insert_with(|| Box::new(ZArray::new()));
-                    let (pos, _) = d.lookup_or_insert(Key::Str(name.clone()), Zval::Null);
-                    d.entry_at_pos_mut(pos) as *mut Zval
+                let position = {
+                    let mut properties = o.dyn_props.borrow_mut();
+                    properties
+                        .get_or_insert_with(|| Box::new(ZArray::new()))
+                        .lookup_or_insert(Key::Str(name.clone()), Zval::Null)
+                        .0
                 };
-                Loc::Ptr(p.into())
+                Loc::Ptr(super::paths::dynamic_location(o, position, keep))
             }
             PropLookup::Hooked(info) => {
                 if info.is_virtual() {
@@ -1720,13 +1726,17 @@ impl Vm {
                     );
                 }
                 PropLookup::Dynamic => {
-                    let p: *mut Zval = {
-                        let mut d = o.dyn_props.borrow_mut();
-                        let d = d.get_or_insert_with(|| Box::new(ZArray::new()));
-                        let (pos, _) = d.lookup_or_insert(Key::Str(name.clone()), Zval::Null);
-                        d.entry_at_pos_mut(pos) as *mut Zval
+                    let position = {
+                        let mut properties = o.dyn_props.borrow_mut();
+                        properties
+                            .get_or_insert_with(|| Box::new(ZArray::new()))
+                            .lookup_or_insert(Key::Str(name.clone()), Zval::Null)
+                            .0
                     };
-                    return (Loc::Ptr(p.into()), None);
+                    return (
+                        Loc::Ptr(super::paths::dynamic_location(o, position, keep)),
+                        None,
+                    );
                 }
                 // a hooked property has no addressable slot of its own; a
                 // `&get` hook's Loc::Ptr points into the reference it
