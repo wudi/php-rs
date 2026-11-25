@@ -139,15 +139,19 @@ Introduce a typed location descriptor with stable ownership and identity:
 - array owner plus stable entry identity;
 - owned temporary and explicit Stop/Err variants.
 
-Incremental owner migration follows the frame descriptor. For reference-owned
-locations, share one `ReadPin<ZRef>` through Rust-only metadata between the
-location and its existing Keep position. Do not add a second PHP owner or use a
-normal ZRef drop in place of the read pin. Reads/writes need explicit guard
-variants (direct frame/legacy borrow versus Ref/RefMut for reference storage),
-with every guard ended before PHP reentry. Clone-on-read is not an equivalent
-substitute because it changes observable PHP ownership. Replace/take must return
-the displaced value after the storage guard ends, including false-to-array
-promotion after diagnostic callbacks. Keep release order must remain unchanged.
+Reference-owned locations use a Weak handle to Rust-only `ReferenceOwner`
+metadata; its existing Keep entry alone owns the ReadPin. Sharing strong pins
+between the location and Keep could delay release when their drop order differs.
+Weak metadata preserves the keeper's release point and cannot retain the PHP
+payload or its charged allocation header. Scoped `read`/`update` closures borrow
+Reference.val safely for the duration of the operation; their results cannot
+borrow from the slot. The closure must neither invoke PHP nor destroy displaced
+PHP values. Diagnostics and cleanup run after it returns. Clone-on-read is not
+an equivalent substitute because it changes observable PHP ownership. The
+existing temporary-reference path uses an ordinary owning ReferenceOwner mode,
+so its final release still performs the original possible-root notification.
+Replace/take return the displaced value after the storage guard ends, including
+false-to-array promotion after diagnostic callbacks.
 
 Descriptors expose short read/replace/update operations. Never return a Rust
 reference that survives a callback, diagnostic, destructor or fiber switch.
@@ -550,6 +554,47 @@ with a release build. Record commands, revision, counts and failures in local lo
   probes are included in the standard benchmark runner. The corrected local
   assignment probe is recorded in `stage5/6-local-write-bench.log`; the other
   samples are in `stage5/6-frame-bench.log`.
+- Reference-location migration implemented: follow(), reference path bases,
+  temporary/reference returns and hooked property references use scoped safe
+  Reference.val borrows through non-owning metadata identities. Keep controls
+  the original read-pin release; the existing temporary owning-value branch
+  retains ordinary ZRef drop semantics. No extra PHP owner is added by reads,
+  metadata upgrades, or slot clones. Array fetch, conversion diagnostics,
+  compound string writes and unset now use separate pure operations and PHP
+  callbacks; displaced values are destroyed after storage borrows end.
+- Four new Rust tests cover reference-owner counts, retired metadata retaining
+  neither payload nor allocation headers, distinct GC notifications for read
+  and ordinary owners, and native cleanup reentering the replaced reference.
+  The frame movement test now forces fresh frame/slot buffers while the old
+  allocations are still live. The new differential case
+  `functions/reference_location_reentry.php` covers reference replacement by
+  diagnostic handlers and destructor reentry, and runs in warm HTTP requests.
+- Native dimension handlers still expose legacy pointers, including WeakMap's
+  already-referenced payload (`builtins/classobj.rs::read_dim_slot`) and SPL
+  array slots. Those require their native/container owner migration; this
+  checkpoint does not claim every reference payload or slot path is safe.
+- Reference-location checkpoint gates: 770 Rust tests passed (2 ignored), all 17
+  optimized native ABI tests passed, a zero-warning release build and provider-disabled CLI check, all 1056 local
+  differential cases and all 107 warm HTTP responses matched. Zend reports
+  5270 passed, 32 failed, 130 skipped, 0 stale; its only two changed verdicts
+  versus the saved frame checkpoint are random deprecated attribute outputs
+  changing from fail to pass. SPL reports 794 passed, 5 failed, 2 skipped,
+  versus the saved executable's 795/4/2. The sole changed verdict is
+  SplObjectStorage/gh14639's allocation-sensitive fatal line. A controlled
+  identical-executable-path comparison reproduces exactly the same line-4
+  fatal in both old and new binaries versus reference line 5 (same limit and
+  allocation size). The candidate was restored and byte-verified afterward;
+  evidence is `stage7-spl-oom-controlled.txt`. No new deterministic failure was
+  found; all tests remain enabled. Logs remain in `target/safe-kernel/`.
+- Best-of-three CPU samples (ns/iteration), frame to scoped-reference locations:
+  empty loop 16.63 to 16.92; ordinary calls 151.58 to 151.98; local-write calls
+  188.80 to 193.05; builtin calls 165.59 to 169.27; array reads 52.88 to 52.01;
+  array writes 60.68 to 64.58; writes through array references 82.42 to 106.30;
+  property reads 55.24 to 55.14; property writes 67.45 to 67.70; cyclic GC
+  2837.10 to 2854.85. Reference-array writes cost about 29% more and plain
+  array writes about 6% more in these local samples. Metadata allocation and
+  weak-handle upgrades are optimization work, not PHP memory-limit charges.
+  These samples do not establish performance neutrality or general bounds.
 - Remaining work is active: VM/array writable locations, final GC array detachment, explicit memory accounting,
   safe suspension ownership, C-style Rust ports including fileinfo, and
   narrowing all ABI exceptions. This checkpoint does not establish an
