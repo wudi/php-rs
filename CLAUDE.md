@@ -147,8 +147,11 @@ Cross-cutting details:
   caller adds the original object keeper; it must bind before use. Existing
   read pins are promoted in place, without a new PHP owner or keeper entry.
   Direct declared writes borrow the caller's object and release property
-  storage before type callbacks or old-value cleanup. Dynamic properties,
-  arrays, dynamic symbols and native dimension handlers still use the explicit
+  storage before type callbacks or old-value cleanup. Dynamic-property descriptors
+  use the existing object pin and a weak bucket-buffer identity plus offset;
+  native in-place reuse can change the key there, while growth retires the buffer.
+  Direct dynamic writes borrow the object without promoting keeper metadata.
+  Arrays, dynamic symbols and native dimension handlers still use the explicit
   temporary `Slot::Legacy` pointer variant; this is not the unsafe-free end state.
 - GC graph ownership uses typed weak handles; addresses are equality keys, never
   inputs to Rc reconstruction. Temporary read owners end before trial counts

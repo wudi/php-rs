@@ -186,6 +186,42 @@ impl Vm {
         )
     }
 
+    /// A direct dynamic write does not retain the bucket across a callback:
+    /// the reference branch retains the reference instead, and the plain
+    /// branch replaces immediately. Keep its caller's existing object pin,
+    /// without allocating metadata for an escaping location.
+    pub(crate) fn assign_to_dynamic_slot(
+        &mut self,
+        object: &crate::object::ZObj,
+        position: usize,
+        value: Zval,
+    ) -> Zval {
+        self.assign_to_location(
+            value,
+            |_| match object
+                .dyn_props
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .entry_at(position)
+            {
+                Some((_, Zval::Ref(reference))) => Some(reference.clone()),
+                _ => None,
+            },
+            |_, value| {
+                std::mem::replace(
+                    object
+                        .dyn_props
+                        .borrow_mut()
+                        .as_mut()
+                        .unwrap()
+                        .entry_at_pos_mut(position),
+                    value,
+                )
+            },
+        )
+    }
+
     fn assign_to_location(
         &mut self,
         value: Zval,

@@ -135,8 +135,8 @@ Introduce a typed location descriptor with stable ownership and identity:
 
 - frame slot identity (including the owning frame, not only its current index);
 - reference/cell owner;
-- object owner plus declared-property identity or dynamic-property key;
-- array owner plus stable entry identity;
+- object owner plus declared-property index or dynamic bucket storage/offset;
+- array owner plus the address lifetime required by the particular operation;
 - owned temporary and explicit Stop/Err variants.
 
 Reference-owned locations use a Weak handle to Rust-only `ReferenceOwner`
@@ -169,13 +169,20 @@ not before hooks or diagnostics. Lazy forwarding resolves the actual instance's
 existing keeper. Direct declared assignments borrow the live caller object and
 use pure read/replace closures around common typed-reference assignment logic;
 they must not manufacture a new PHP owner. Drop replaced values and rejected
-validation values after the property borrow ends. Dynamic-property bucket
-identity still requires the separate array/generation migration.
+validation values after the property borrow ends. Dynamic properties now use
+the same object keeper with a weak bucket-buffer identity and offset. This is
+not a key identity: native in-place compaction or tail reuse can put a different
+key at that offset. Growth retires the buffer identity. A retired location reads
+as undefined and rejects writes, releasing the rejected value after all table
+borrows end. Existing reference-valued buckets follow the reference owner.
 
 Array COW must distinguish PHP ownership from internal pins. A cloned Rc used as
 a location pin must not cause an extra observable separation/refcount. Stable
-entry identity must survive growth and distinguish deletion followed by insertion
-of the same key. Use generation/version checks where entries or frames are reused.
+location semantics must be checked per fetch path. Native bucket addresses do
+not survive buffer growth, but can address a newly inserted key when its offset
+is reused without growth. A stable key or insertion identity is not equivalent.
+Use weak storage identities and offsets for those paths, and owner/version
+identities where the native operation retains a reference or frame instead.
 Append stores the allocated key/identity once; resolving it again must not append
 another element. Arrays need safe interior mutation for collector dismantling;
 do not cast a shared Rc payload to mutable storage.
@@ -196,15 +203,18 @@ shared cell when a writable location escapes. `slot::ValueSlot` now implements
 these states and is integrated into Arguments and EXIF output writes. Compile
 assertions require its size/alignment to match Zval on 64-bit targets; the
 macOS build confirms 16 bytes with 8-byte alignment. This is not yet array
-integration or a Linux build result.
+integration or a Linux build result. The earlier plan to make every escaping
+array write retain one entry cell needs revision: dynamic-property probes show
+that native offset reuse is observable. ValueSlot can implement short access or
+retained value versions, but cannot by itself define bucket address semantics.
 Inline reads may borrow the immutable table;
 promoted reads retain immutable value versions, as Arguments does. COW copies
 must copy the value into a fresh slot, including `dup_bucket_val`'s reference
-unwrapping rule, rather than sharing the writable cell. Deletion must retire a
-cell and leave an independent tombstone; a late write to an old handle must not
-resurrect that bucket or silently bind to a reinserted key.
+unwrapping rule, rather than sharing the writable cell. Retired value-version
+handles must not resurrect deleted buckets. A native bucket location instead
+resolves its original buffer and offset, including native in-place reuse.
 
-Next migrate array storage/read/mutation APIs to ValueSlot. Ordinary short
+Next migrate array storage/read/mutation APIs with these distinct contracts. Ordinary short
 mutable access must not leak a RefCell guard across PHP callbacks. Escaping
 writes retain SlotHandle plus the required container pin. Dropping/removing a
 slot retires its handle and clears the stored value before cleanup can reenter;
@@ -691,6 +701,84 @@ with a release build. Record commands, revision, counts and failures in local lo
   establish neutrality or general bounds. Metadata promotion preserves measured
   PHP charges in Rust tests, not an assertion of process-memory neutrality.
   Logs and saved binaries remain under `target/safe-kernel/stage9-*`.
+- Dynamic-property migration implemented: ordinary dynamic fetches and reference
+  targets no longer extract raw Rust bucket pointers. Locations retain weak
+  object-keeper metadata and a weak buffer identity plus offset; reference-valued
+  entries use the existing reference-owner path. The original object pin is
+  promoted in place at its original point. Rejected writes release their input
+  after the table borrow ends, including cleanup that can reenter PHP.
+- Direct dynamic assignments borrow the caller's object rather than promoting
+  keeper metadata. The plain-value branch replaces immediately without PHP
+  callbacks between lookup and replacement; the reference branch retains the
+  reference and assigns through it. The caller's original object pin is still
+  released at its original point. A native-cleanup test verifies replacement
+  visibility, unchanged PHP owner counts, and reborrowing the dynamic table
+  during displaced-value cleanup.
+- The PHP regression also covers nested dynamic-array restoration and typed
+  reference coercion that reenters dynamic writes. An additional exploratory
+  coercion probe deletes the addressed typed-reference bucket and grows the
+  table; both pinned PHP and the saved prior checkpoint exit with SIGSEGV,
+  while the candidate completes. It is archived outside the acceptance corpus
+  as `target/safe-kernel/stage10-typed-reference-reference-crash.php`, rather
+  than treating a reference crash as expected PHP output. This does not waive
+  a deterministic regression introduced by the migration.
+- A separate interior-deletion probe exposes an existing deterministic
+  compatibility gap: after coercion deletes a non-tail bucket without reuse,
+  pinned PHP writes into the removed bucket and exposes its old string hash
+  as an integer key, with a live count inconsistent with its visible entries.
+  The saved prior checkpoint also differs from PHP (it exposes the old string
+  key); the candidate rejects the deleted-bucket write instead. The probe and
+  both outputs are archived as `stage10-deleted-interior-*` in the scratch
+  directory. General array storage must distinguish physical bucket contents,
+  erased keys and logical used/live counts if this behavior is implemented.
+  This remains a known failed compatibility probe, not a claimed matching case
+  or an assumption that every reference discrepancy is nondeterministic.
+- Pinned Zend sources (`50207d1f5ad`, `zend_vm_def.h` assignment-op path and
+  `zend_hash.c::zend_hash_do_fresize`) and direct probes establish address reuse:
+  deleting a tail property and reinserting without growth reuses its offset;
+  another property can occupy that offset; full-table compaction preserves the
+  buffer while moving values; capacity growth retires it. The saved prior binary
+  exits with SIGSEGV on the growth probe; the candidate matches reference exit 0.
+  `oop/dynamic_location_reentry.php` covers all these cases and warm requests.
+- Arrays now track logical Zend capacity independently of Rust Vec capacity.
+  Full mixed tables compact at Zend's hole threshold or grow; packed-to-mixed
+  conversion retires the buffer identity. Token metadata is lazy, uncharged and
+  does not retain a PHP value, key or table. Niche-encoding the existing nonzero
+  copy-source identity preserves the measured 160-byte ZArray layout; keeper
+  and location sizes remain 16 and 32 bytes on the checked 64-bit target.
+  Seven array tests and one location test cover offset reuse, growth, compaction,
+  temporary value extraction versus deletion, COW/representation changes,
+  metadata charges and keeper release. Array shift,
+  unshift and sorting lifetime rules still need path-specific verification before
+  these tokens can replace every general array location; current consumers are
+  dynamic properties. This is not yet safe interior mutation of array values.
+- Best-of-five CPU samples (ns/iteration), declared to dynamic locations:
+  empty loop 17.28 to 16.90; ordinary calls 148.88 to 151.54; array writes
+  68.44 to 72.78; reference-array writes 106.27 to 112.13; declared-property
+  writes 68.89 to 69.81; declared-array-property writes 161.28 to 170.69;
+  dynamic-property writes 92.80 to 93.59; static writes 114.99 to 116.92;
+  cyclic GC 2837.50 to 2860.45. Ordinary/reference-array and declared-array-
+  property writes cost about 5–6% more in these samples. An initial version
+  promoted keeper metadata for every direct dynamic write and cost about 33%
+  more; the borrowed direct path removes that measured increase. These local
+  samples do not establish general performance or process-memory bounds.
+  PHP charge/layout invariants are checked separately. Saved binaries and
+  logs remain under `target/safe-kernel/stage10-*`.
+- Dynamic-property checkpoint gates: 787 Rust tests passed (2 ignored), all
+  17 optimized native ABI tests passed, release and provider-disabled CLI
+  builds have zero warnings, all 1060 local differential cases and 119 warm
+  HTTP responses matched. The new case also matched directly: exit 0 and
+  392 output bytes. On the same current 5436-test Zend corpus, the saved
+  declared-property binary reports 5272 passed, 31 failed, 130 skipped,
+  3 stale; the candidate reports 5270/33/130/3. Changed verdicts are the
+  documented random deprecated attributes, random float-cast input, gh18572
+  wording, and recursive-fiber OOM. Running both binaries at the same CLI
+  path makes the OOM output byte-identical (exit 255, line 5); the candidate
+  was restored and hash-verified afterwards. SPL reports 795/5/2/1 over 803
+  tests, with no changed prior verdicts (two new corpus files account for
+  the added pass/stale). Standard array's 852 verdicts are exactly identical
+  to the saved binary: 826/17/9/0. No new deterministic suite failure found;
+  the explicitly recorded exploratory compatibility gaps remain unresolved.
 - Remaining work is active: VM/array writable locations, final GC array detachment, explicit memory accounting,
   safe suspension ownership, C-style Rust ports including fileinfo, and
   narrowing all ABI exceptions. This checkpoint does not establish an
