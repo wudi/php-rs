@@ -1,5 +1,6 @@
 //! PHP's `gd` extension over system libgd (`libgd.3.dylib`).
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
 
@@ -440,7 +441,7 @@ fn flush_gd_errors(vm: &mut Vm) {
 /// Wrap every gd builtin so libgd's own diagnostics are attributed to it.
 macro_rules! gd_fn {
     ($f:ident) => {{
-        fn wrapper(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+        fn wrapper(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             let r = $f(vm, args);
             flush_gd_errors(vm);
             r
@@ -603,7 +604,7 @@ fn check_rgba_range(vm: &mut Vm, val: i64, max: i64, arg_idx: usize) -> bool {
     true
 }
 
-fn imagecreate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let w = crate::vm::ops::to_long(&arg(args, 0));
     let h = crate::vm::ops::to_long(&arg(args, 1));
     if w <= 0 || w >= i32::MAX as i64 {
@@ -618,7 +619,7 @@ fn imagecreate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     wrap_image(vm, im)
 }
 
-fn imagecreatetruecolor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreatetruecolor(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let w = crate::vm::ops::to_long(&arg(args, 0));
     let h = crate::vm::ops::to_long(&arg(args, 1));
     if w <= 0 || w >= i32::MAX as i64 {
@@ -633,7 +634,7 @@ fn imagecreatetruecolor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     wrap_image(vm, im)
 }
 
-fn imagesx(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagesx(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -641,7 +642,7 @@ fn imagesx(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(sx as i64)
 }
 
-fn imagesy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagesy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -649,7 +650,7 @@ fn imagesy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(sy as i64)
 }
 
-fn imageistruecolor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageistruecolor(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -657,11 +658,11 @@ fn imageistruecolor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(tc)
 }
 
-fn imagetypes(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn imagetypes(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Long(495)
 }
 
-fn imagecolorallocate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolorallocate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -682,7 +683,7 @@ fn imagecolorallocate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn imagecolorallocatealpha(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolorallocatealpha(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -713,7 +714,7 @@ fn imagecolorallocatealpha(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn imagecolordeallocate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolordeallocate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -731,7 +732,7 @@ fn imagecolordeallocate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn imagecolorresolve(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolorresolve(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -748,7 +749,7 @@ fn imagecolorresolve(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(ct as i64)
 }
 
-fn imagecolorresolvealpha(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolorresolvealpha(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -775,7 +776,7 @@ fn imagecolorresolvealpha(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(ct as i64)
 }
 
-fn imagecolorclosest(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolorclosest(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -792,7 +793,7 @@ fn imagecolorclosest(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(ct as i64)
 }
 
-fn imagecolorclosestalpha(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolorclosestalpha(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -819,7 +820,7 @@ fn imagecolorclosestalpha(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(ct as i64)
 }
 
-fn imagecolorclosesthwb(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolorclosesthwb(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -836,7 +837,7 @@ fn imagecolorclosesthwb(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(ct as i64)
 }
 
-fn imagecolorexact(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolorexact(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -853,7 +854,7 @@ fn imagecolorexact(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(ct as i64)
 }
 
-fn imagecolorexactalpha(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolorexactalpha(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -880,7 +881,7 @@ fn imagecolorexactalpha(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(ct as i64)
 }
 
-fn imagecolorat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolorat(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -915,7 +916,7 @@ fn imagecolorat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn imagecolorsforindex(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolorsforindex(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -959,7 +960,7 @@ fn green_val(g: i64) -> i64 {
     g
 }
 
-fn imagecolorset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolorset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -994,7 +995,7 @@ fn imagecolorset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn imagecolorstotal(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolorstotal(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1002,7 +1003,7 @@ fn imagecolorstotal(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(total as i64)
 }
 
-fn imagecolortransparent(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolortransparent(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1014,7 +1015,7 @@ fn imagecolortransparent(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(trans as i64)
 }
 
-fn imageinterlace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageinterlace(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1030,7 +1031,7 @@ fn imageinterlace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(interlaced)
 }
 
-fn imagealphablending(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagealphablending(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1043,7 +1044,7 @@ fn imagealphablending(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagesavealpha(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagesavealpha(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1056,7 +1057,7 @@ fn imagesavealpha(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imageantialias(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageantialias(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1073,7 +1074,7 @@ fn imageantialias(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imageresolution(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageresolution(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1117,7 +1118,7 @@ fn imageresolution(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn imagepalettecopy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagepalettecopy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(dst) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1128,7 +1129,7 @@ fn imagepalettecopy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn imagetruecolortopalette(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagetruecolortopalette(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1154,7 +1155,7 @@ fn imagetruecolortopalette(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn imagepalettetotruecolor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagepalettetotruecolor(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1162,7 +1163,7 @@ fn imagepalettetotruecolor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(res != 0)
 }
 
-fn imagegammacorrect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagegammacorrect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1218,11 +1219,11 @@ fn imagegammacorrect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagedestroy(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn imagedestroy(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagesetpixel(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagesetpixel(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1233,7 +1234,7 @@ fn imagesetpixel(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imageline(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageline(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1252,7 +1253,7 @@ fn imageline(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagedashedline(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagedashedline(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1265,7 +1266,7 @@ fn imagedashedline(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagerectangle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagerectangle(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1278,7 +1279,7 @@ fn imagerectangle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagefilledrectangle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagefilledrectangle(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1291,7 +1292,7 @@ fn imagefilledrectangle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagearc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagearc(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1312,7 +1313,7 @@ fn imagearc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagefilledarc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagefilledarc(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1334,7 +1335,7 @@ fn imagefilledarc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imageellipse(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageellipse(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1347,7 +1348,7 @@ fn imageellipse(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagefilledellipse(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagefilledellipse(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1364,7 +1365,7 @@ fn imagefilledellipse(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagefilltoborder(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagefilltoborder(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1376,7 +1377,7 @@ fn imagefilltoborder(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagefill(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagefill(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1387,7 +1388,7 @@ fn imagefill(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn helper_imagepolygon(vm: &mut Vm, args: &mut [Zval], fn_name: &str, filled: i32) -> Zval {
+fn helper_imagepolygon(vm: &mut Vm, args: &mut CallArgs, fn_name: &str, filled: i32) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1459,19 +1460,19 @@ fn helper_imagepolygon(vm: &mut Vm, args: &mut [Zval], fn_name: &str, filled: i3
     Zval::Bool(true)
 }
 
-fn imagepolygon(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagepolygon(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     helper_imagepolygon(vm, args, "imagepolygon", 0)
 }
 
-fn imageopenpolygon(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageopenpolygon(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     helper_imagepolygon(vm, args, "imageopenpolygon", -1)
 }
 
-fn imagefilledpolygon(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagefilledpolygon(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     helper_imagepolygon(vm, args, "imagefilledpolygon", 1)
 }
 
-fn imagesetstyle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagesetstyle(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1494,7 +1495,7 @@ fn imagesetstyle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagesetthickness(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagesetthickness(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1503,7 +1504,7 @@ fn imagesetthickness(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagesetbrush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagesetbrush(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1514,7 +1515,7 @@ fn imagesetbrush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagesettile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagesettile(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1525,7 +1526,7 @@ fn imagesettile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagesetclip(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagesetclip(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1537,7 +1538,7 @@ fn imagesetclip(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagegetclip(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagegetclip(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1554,7 +1555,7 @@ fn imagegetclip(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(arr)
 }
 
-fn imagecolormatch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecolormatch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im1) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1583,7 +1584,7 @@ fn imagecolormatch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn imagelayereffect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagelayereffect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1735,7 +1736,7 @@ where
 
 fn read_image_file<F>(
     vm: &mut Vm,
-    args: &[Zval],
+    args: &CallArgs,
     fn_name: &str,
     format_name: &str,
     reader: F,
@@ -1786,7 +1787,7 @@ fn is_avif_data(data: &[u8]) -> bool {
     false
 }
 
-fn imagepng(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagepng(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1810,7 +1811,7 @@ fn imagepng(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-fn imagejpeg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagejpeg(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1834,7 +1835,7 @@ fn imagejpeg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-fn imagegif(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagegif(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1848,7 +1849,7 @@ fn imagegif(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-fn imagewebp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagewebp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1872,7 +1873,7 @@ fn imagewebp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-fn imageavif(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageavif(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1906,7 +1907,7 @@ fn imageavif(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-fn imagebmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagebmp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1929,7 +1930,7 @@ fn imagebmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-fn imagewbmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagewbmp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -1961,7 +1962,7 @@ fn imagewbmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-fn imagexbm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagexbm(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2050,7 +2051,7 @@ fn absolute_path(vm: &Vm, path: &[u8]) -> Vec<u8> {
     full
 }
 
-fn imagegd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagegd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2100,7 +2101,7 @@ fn imagegd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn imagegd2(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagegd2(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2169,7 +2170,7 @@ fn imagegd2(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn imagecreatefromstring(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreatefromstring(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data_arg = arg(args, 0);
     let Zval::Str(ref s) = data_arg else {
         vm.arg_type_error(1, "string");
@@ -2263,55 +2264,55 @@ fn imagecreatefromstring(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     res
 }
 
-fn imagecreatefrompng(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreatefrompng(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     read_image_file(vm, args, "imagecreatefrompng", "PNG", |ctx| unsafe {
         gdImageCreateFromPngCtx(ctx)
     })
 }
 
-fn imagecreatefromjpeg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreatefromjpeg(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     read_image_file(vm, args, "imagecreatefromjpeg", "JPEG", |ctx| unsafe {
         gdImageCreateFromJpegCtx(ctx)
     })
 }
 
-fn imagecreatefromgif(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreatefromgif(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     read_image_file(vm, args, "imagecreatefromgif", "GIF", |ctx| unsafe {
         gdImageCreateFromGifCtx(ctx)
     })
 }
 
-fn imagecreatefromwebp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreatefromwebp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     read_image_file(vm, args, "imagecreatefromwebp", "WEBP", |ctx| unsafe {
         gdImageCreateFromWebpCtx(ctx)
     })
 }
 
-fn imagecreatefromavif(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreatefromavif(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     read_image_file(vm, args, "imagecreatefromavif", "AVIF", |ctx| unsafe {
         gdImageCreateFromAvifCtx(ctx)
     })
 }
 
-fn imagecreatefrombmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreatefrombmp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     read_image_file(vm, args, "imagecreatefrombmp", "BMP", |ctx| unsafe {
         gdImageCreateFromBmpCtx(ctx)
     })
 }
 
-fn imagecreatefromtga(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreatefromtga(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     read_image_file(vm, args, "imagecreatefromtga", "TGA", |ctx| unsafe {
         gdImageCreateFromTgaCtx(ctx)
     })
 }
 
-fn imagecreatefromwbmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreatefromwbmp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     read_image_file(vm, args, "imagecreatefromwbmp", "WBMP", |ctx| unsafe {
         gdImageCreateFromWBMPCtx(ctx)
     })
 }
 
-fn imagecreatefromxbm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreatefromxbm(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let file_arg = arg(args, 0);
     let Zval::Str(ref s) = file_arg else {
         vm.arg_type_error(1, "string");
@@ -2350,19 +2351,19 @@ fn imagecreatefromxbm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     wrap_image(vm, im)
 }
 
-fn imagecreatefromgd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreatefromgd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     read_image_file(vm, args, "imagecreatefromgd", "GD", |ctx| unsafe {
         gdImageCreateFromGdCtx(ctx)
     })
 }
 
-fn imagecreatefromgd2(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreatefromgd2(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     read_image_file(vm, args, "imagecreatefromgd2", "GD2", |ctx| unsafe {
         gdImageCreateFromGd2Ctx(ctx)
     })
 }
 
-fn imagecreatefromgd2part(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecreatefromgd2part(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let srcx = crate::vm::ops::to_long(&arg(args, 1)) as c_int;
     let srcy = crate::vm::ops::to_long(&arg(args, 2)) as c_int;
     let width = crate::vm::ops::to_long(&arg(args, 3));
@@ -2380,7 +2381,7 @@ fn imagecreatefromgd2part(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-fn imagecopy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecopy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(dst) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2397,7 +2398,7 @@ fn imagecopy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagecopymerge(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecopymerge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(dst) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2415,7 +2416,7 @@ fn imagecopymerge(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagecopymergegray(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecopymergegray(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(dst) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2433,7 +2434,7 @@ fn imagecopymergegray(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagecopyresized(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecopyresized(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(dst) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2468,7 +2469,7 @@ fn imagecopyresized(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagecopyresampled(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecopyresampled(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(dst) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2487,7 +2488,7 @@ fn imagecopyresampled(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagerotate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagerotate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(src) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2535,7 +2536,7 @@ fn rect_from_array(vm: &mut Vm, val: &Zval, argno: usize) -> Option<gdRect> {
     })
 }
 
-fn imagecrop(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecrop(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2566,7 +2567,7 @@ fn imagecrop(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     wrap_image(vm, dst)
 }
 
-fn imagecropauto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecropauto(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2610,7 +2611,7 @@ fn imagecropauto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     wrap_image(vm, dst)
 }
 
-fn imagescale(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagescale(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2682,7 +2683,7 @@ fn imagescale(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     wrap_image(vm, dst)
 }
 
-fn imageflip(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageflip(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2704,7 +2705,7 @@ fn imageflip(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagefilter(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagefilter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // WRONG_PARAM_COUNT rather than ZPP's arity message (gd.c:3637)
     if args.len() < 2 || args.len() > 6 {
         vm.throw_error(
@@ -2827,7 +2828,7 @@ fn imagefilter(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(res == 1)
 }
 
-fn imageconvolution(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageconvolution(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2893,7 +2894,7 @@ fn imageconvolution(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(res == 1)
 }
 
-fn imageaffine(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageaffine(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(src) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -2949,7 +2950,7 @@ fn imageaffine(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     wrap_image(vm, dst)
 }
 
-fn imageaffinematrixget(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageaffinematrixget(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ty = crate::vm::ops::to_long(&arg(args, 0));
     let options = arg(args, 1);
     let mut affine = [0f64; 6];
@@ -3032,7 +3033,7 @@ fn matrix_from_array(vm: &mut Vm, val: &Zval, argno: usize) -> Option<[f64; 6]> 
     Some(m)
 }
 
-fn imageaffinematrixconcat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageaffinematrixconcat(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let m1_zval = arg(args, 0);
     let m2_zval = arg(args, 1);
     let Some(m1) = matrix_from_array(vm, &m1_zval, 1) else {
@@ -3053,14 +3054,14 @@ fn imageaffinematrixconcat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(arr)
 }
 
-fn imagegetinterpolation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagegetinterpolation(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
     Zval::Long(unsafe { (*im).interpolation_id as i64 })
 }
 
-fn imagesetinterpolation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagesetinterpolation(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -3107,7 +3108,7 @@ unsafe fn gdimagecharup(
     }
 }
 
-fn imagefontwidth(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagefontwidth(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let font_arg = arg(args, 0);
     let Some(f) = find_font(vm, &font_arg, 1) else {
         return Zval::Null;
@@ -3115,7 +3116,7 @@ fn imagefontwidth(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { (*f).w as i64 })
 }
 
-fn imagefontheight(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagefontheight(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let font_arg = arg(args, 0);
     let Some(f) = find_font(vm, &font_arg, 1) else {
         return Zval::Null;
@@ -3123,7 +3124,7 @@ fn imagefontheight(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { (*f).h as i64 })
 }
 
-fn helper_imagechar(vm: &mut Vm, args: &mut [Zval], mode: i32) -> Zval {
+fn helper_imagechar(vm: &mut Vm, args: &mut CallArgs, mode: i32) -> Zval {
     let Some(im) = get_image(vm, &arg(args, 0), 1) else {
         return Zval::Null;
     };
@@ -3185,23 +3186,23 @@ fn helper_imagechar(vm: &mut Vm, args: &mut [Zval], mode: i32) -> Zval {
     Zval::Bool(true)
 }
 
-fn imagechar(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagechar(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     helper_imagechar(vm, args, 0)
 }
 
-fn imagecharup(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagecharup(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     helper_imagechar(vm, args, 1)
 }
 
-fn imagestring(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagestring(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     helper_imagechar(vm, args, 2)
 }
 
-fn imagestringup(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagestringup(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     helper_imagechar(vm, args, 3)
 }
 
-fn imageloadfont(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageloadfont(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let file_arg = arg(args, 0);
     let Zval::Str(ref s) = file_arg else {
         vm.arg_type_error(1, "string");
@@ -3287,7 +3288,7 @@ fn imageloadfont(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     wrap_font(vm, font)
 }
 
-fn helper_fttext(vm: &mut Vm, args: &mut [Zval], bbox: bool) -> Zval {
+fn helper_fttext(vm: &mut Vm, args: &mut CallArgs, bbox: bool) -> Zval {
     let (im, base) = if bbox {
         (std::ptr::null_mut(), 0usize)
     } else {
@@ -3407,23 +3408,23 @@ fn helper_fttext(vm: &mut Vm, args: &mut [Zval], bbox: bool) -> Zval {
     Zval::arr(arr)
 }
 
-fn imagettftext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagettftext(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     helper_fttext(vm, args, false)
 }
 
-fn imagettfbbox(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagettfbbox(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     helper_fttext(vm, args, true)
 }
 
-fn imagefttext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imagefttext(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     helper_fttext(vm, args, false)
 }
 
-fn imageftbbox(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn imageftbbox(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     helper_fttext(vm, args, true)
 }
 
-fn gd_info(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn gd_info(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut arr = ZArray::new();
     arr.set("GD Version".into(), Zval::from("2.3.3"));
     arr.set("FreeType Support".into(), Zval::Bool(true));

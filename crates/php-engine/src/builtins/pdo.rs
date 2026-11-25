@@ -7,6 +7,7 @@
 //! one lives in `pdo_sqlite.rs` over the same `libsqlite3-sys` bindings as
 //! `sqlite3.rs`.
 
+use crate::args::Arguments as CallArgs;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -1198,7 +1199,7 @@ fn driver_open(_vm: &Vm, name: &str) -> Option<OpenFn> {
 }
 
 /// `php_pdo_internal_construct_driver`.
-fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> {
+fn construct_driver(vm: &mut Vm, args: &CallArgs, creating: bool) -> Option<ZObj> {
     let _g = err_guard(vm);
     let called = vm
         .frames
@@ -1484,7 +1485,7 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
     Some(obj)
 }
 
-fn pdo_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pdo_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     if construct_driver(vm, args, false).is_some() {
         return Zval::Null;
@@ -1492,7 +1493,7 @@ fn pdo_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn pdo_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pdo_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     match construct_driver(vm, args, true) {
         Some(o) => Zval::Obj(o),
@@ -1728,7 +1729,7 @@ fn set_db_attribute(vm: &mut Vm, db: &Rc<Db>, attrno: i64, value: &Zval, argno: 
     }
 }
 
-fn set_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_attribute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((o, db)) = this_db(vm) else {
         return Zval::Null;
@@ -1742,7 +1743,7 @@ fn set_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(set_db_attribute(vm, &db, attrno, &value, 2))
 }
 
-fn get_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_attribute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((o, db)) = this_db(vm) else {
         return Zval::Null;
@@ -1829,7 +1830,7 @@ fn call_fetch_constructor(
     vm.call_method_func_named(obj.clone(), ctor, &args);
 }
 
-fn prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn prepare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((db_obj, db)) = this_db(vm) else {
         return Zval::Null;
@@ -1933,7 +1934,7 @@ fn prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-fn query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn query(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((db_obj, db)) = this_db(vm) else {
         return Zval::Null;
@@ -1988,7 +1989,7 @@ fn query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if !mode_is_null {
         let mode = crate::vm::ops::to_long(&arg(args, 1).deref());
         let idx = 2.min(args.len());
-        let rest = &mut args[idx..];
+        let rest = &mut args.slice(idx..);
         if !setup_fetch_mode(vm, &st, mode, 2, rest) {
             return Zval::Null;
         }
@@ -2017,7 +2018,7 @@ fn query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-fn exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn exec(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((o, db)) = this_db(vm) else {
         return Zval::Null;
@@ -2043,7 +2044,7 @@ fn exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn quote(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn quote(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((o, db)) = this_db(vm) else {
         return Zval::Null;
@@ -2071,7 +2072,7 @@ fn quote(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn last_insert_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn last_insert_id(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((o, db)) = this_db(vm) else {
         return Zval::Null;
@@ -2097,7 +2098,7 @@ fn last_insert_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn begin_transaction(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn begin_transaction(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((o, db)) = this_db(vm) else {
         return Zval::Null;
@@ -2125,7 +2126,7 @@ fn begin_transaction(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-fn commit(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn commit(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((o, db)) = this_db(vm) else {
         return Zval::Null;
@@ -2149,7 +2150,7 @@ fn commit(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-fn roll_back(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn roll_back(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((o, db)) = this_db(vm) else {
         return Zval::Null;
@@ -2173,7 +2174,7 @@ fn roll_back(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-fn in_transaction(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn in_transaction(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((o, db)) = this_db(vm) else {
         return Zval::Null;
@@ -2184,7 +2185,7 @@ fn in_transaction(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(db.in_transaction())
 }
 
-fn error_code(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn error_code(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((o, db)) = this_db(vm) else {
         return Zval::Null;
@@ -2202,7 +2203,7 @@ fn error_code(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::from_slice(&code))
 }
 
-fn error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn error_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((o, db)) = this_db(vm) else {
         return Zval::Null;
@@ -2250,7 +2251,7 @@ fn error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn get_available_drivers(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_available_drivers(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut a = ZArray::new();
     // Driver registration follows module registration order.
     for (module, driver) in [
@@ -2266,7 +2267,7 @@ fn get_available_drivers(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn pdo_drivers(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pdo_drivers(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_available_drivers(vm, args)
 }
 
@@ -3032,7 +3033,7 @@ fn lazy_row(vm: &mut Vm, st: &Rc<Stmt>) -> Zval {
     Zval::Obj(o)
 }
 
-fn stmt_fetch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stmt_fetch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -3089,7 +3090,7 @@ fn key_pair_fetch(vm: &mut Vm, st: &Rc<Stmt>, out: &mut ZArray) -> bool {
     true
 }
 
-fn fetch_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fetch_column(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -3107,7 +3108,7 @@ fn fetch_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     fetch_value(vm, &st, col, None)
 }
 
-fn fetch_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fetch_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -3119,10 +3120,10 @@ fn fetch_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         fetch::USE_DEFAULT
     };
-    let rest: &mut [Zval] = if args.len() > 1 {
-        &mut args[1..]
+    let rest: &mut CallArgs = if args.len() > 1 {
+        &mut args.slice(1..)
     } else {
-        &mut []
+        &mut CallArgs::new()
     };
     if !verify_fetch_mode(vm, st.default_fetch_type.get(), how, 1, true) {
         return Zval::Null;
@@ -3261,7 +3262,7 @@ fn mode_name(mode: i64) -> &'static str {
     }
 }
 
-fn fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fetch_object(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -3319,7 +3320,7 @@ fn fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     r
 }
 
-fn row_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn row_count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -3327,7 +3328,7 @@ fn row_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(st.row_count.get())
 }
 
-fn column_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn column_count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -3338,7 +3339,7 @@ fn column_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(d.column_count())
 }
 
-fn stmt_error_code(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn stmt_error_code(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -3350,7 +3351,7 @@ fn stmt_error_code(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::from_slice(&code))
 }
 
-fn stmt_error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn stmt_error_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -3385,7 +3386,7 @@ fn stmt_error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn stmt_set_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stmt_set_attribute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -3418,7 +3419,7 @@ fn stmt_set_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-fn stmt_get_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stmt_get_attribute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -3466,7 +3467,7 @@ fn stmt_get_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn get_column_meta(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_column_meta(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -3501,7 +3502,7 @@ fn get_column_meta(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(meta)
 }
 
-fn next_rowset(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn next_rowset(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -3534,7 +3535,7 @@ fn next_rowset(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn close_cursor(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn close_cursor(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -3552,7 +3553,7 @@ fn close_cursor(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn debug_dump_params(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn debug_dump_params(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -3677,7 +3678,7 @@ fn setup_fetch_mode(
     st: &Rc<Stmt>,
     mode: i64,
     argno: usize,
-    rest: &mut [Zval],
+    rest: &mut CallArgs,
 ) -> bool {
     if st.in_fetch.get() {
         vm.plain_error("Cannot change default fetch mode while fetching");
@@ -3724,13 +3725,13 @@ fn setup_fetch_mode_values(
     vm: &mut Vm,
     st: &Rc<Stmt>,
     mode: i64,
-    rest: &mut [Zval],
+    rest: &mut CallArgs,
     argno: usize,
 ) -> bool {
     let mut cfg = FetchCfg::default();
     match mode & !fetch::FLAGS {
         fetch::COLUMN => {
-            let Some(Zval::Long(col)) = rest.first().map(Zval::deref) else {
+            let Some(Zval::Long(col)) = rest.first().map(|value| value.deref()) else {
                 let given = rest.first().map(|v| v.type_name()).unwrap_or("null");
                 vm.arg_type_error(argno + 1, &format!("must be of type int, {given} given"));
                 return false;
@@ -3742,7 +3743,7 @@ fn setup_fetch_mode_values(
             cfg.column = col;
         }
         fetch::CLASS => {
-            let Some(Zval::Str(name)) = rest.first().map(Zval::deref) else {
+            let Some(Zval::Str(name)) = rest.first().map(|value| value.deref()) else {
                 let given = rest.first().map(|v| v.type_name()).unwrap_or("null");
                 vm.arg_type_error(argno + 1, &format!("must be of type string, {given} given"));
                 return false;
@@ -3774,7 +3775,7 @@ fn setup_fetch_mode_values(
             cfg.cls = Some(ce);
         }
         fetch::INTO => {
-            let Some(Zval::Obj(o)) = rest.first().map(Zval::deref) else {
+            let Some(Zval::Obj(o)) = rest.first().map(|value| value.deref()) else {
                 let given = rest.first().map(|v| v.type_name()).unwrap_or("null");
                 vm.arg_type_error(argno + 1, &format!("must be of type object, {given} given"));
                 return false;
@@ -3782,22 +3783,22 @@ fn setup_fetch_mode_values(
             cfg.into = Some(o);
         }
         fetch::FUNC => {
-            if rest[0].is_null() {
+            if (*rest.at(0)).is_null() {
                 vm.arg_type_error(2, "must be a callable, null given");
                 return false;
             }
-            if !vm.is_callable_ex(&rest[0], None, true) {
-                let reason = super::funcs::validate_reason(vm, &rest[0], 2)
+            if !vm.is_callable_ex(&(*rest.at(0)), None, true) {
+                let reason = super::funcs::validate_reason(vm, &(*rest.at(0)), 2)
                     .unwrap_or_else(|| "no array or string given".into());
                 vm.type_error(reason);
                 return false;
             }
             let fi = vm.caller_frame_idx();
-            cfg.func_call = vm.callable_to_call(fi, &rest[0].deref(), false);
+            cfg.func_call = vm.callable_to_call(fi, &(*rest.at(0)).deref(), false);
             if cfg.func_call.is_none() {
                 return false;
             }
-            cfg.func = Some(rest[0].clone());
+            cfg.func = Some((*rest.at(0)).clone());
         }
         fetch::USE_DEFAULT => return true,
         _ => {}
@@ -3807,16 +3808,16 @@ fn setup_fetch_mode_values(
     true
 }
 
-fn set_fetch_mode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_fetch_mode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
     };
     let mode = crate::vm::ops::to_long(&arg(args, 0).deref());
-    let rest: &mut [Zval] = if args.len() > 1 {
-        &mut args[1..]
+    let rest: &mut CallArgs = if args.len() > 1 {
+        &mut args.slice(1..)
     } else {
-        &mut []
+        &mut CallArgs::new()
     };
     if !setup_fetch_mode(vm, &st, mode, 1, rest) {
         return Zval::Null;
@@ -3977,7 +3978,7 @@ fn register_bound_param(vm: &mut Vm, st: &Rc<Stmt>, mut p: BoundParam, is_param:
     true
 }
 
-fn register_bound_param_fn(vm: &mut Vm, args: &mut [Zval], is_param: bool) -> Zval {
+fn register_bound_param_fn(vm: &mut Vm, args: &mut CallArgs, is_param: bool) -> Zval {
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
     };
@@ -3999,7 +4000,7 @@ fn register_bound_param_fn(vm: &mut Vm, args: &mut [Zval], is_param: bool) -> Zv
         _ => (-1, None),
     };
     // bindParam's variable stays a reference; bindValue's is a plain value
-    let value = args.get(1).cloned().unwrap_or(Zval::Null);
+    let value = args.get(1).as_deref().cloned().unwrap_or(Zval::Null);
     let param_type = if has_arg(args, 2) {
         crate::vm::ops::to_long(&arg(args, 2).deref())
     } else {
@@ -4016,22 +4017,22 @@ fn register_bound_param_fn(vm: &mut Vm, args: &mut [Zval], is_param: bool) -> Zv
     Zval::Bool(register_bound_param(vm, &st, p, is_param))
 }
 
-fn bind_param(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bind_param(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     register_bound_param_fn(vm, args, true)
 }
 
-fn bind_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bind_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     register_bound_param_fn(vm, args, true)
 }
 
-fn bind_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bind_column(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     register_bound_param_fn(vm, args, false)
 }
 
-fn execute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn execute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
@@ -4113,7 +4114,7 @@ fn execute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 // ---- iteration ---------------------------------------------------------------
 
 /// `zend_create_internal_iterator_zval` for a PDOStatement.
-fn get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = err_guard(vm);
     let Some((o, _st)) = this_stmt(vm) else {
         return Zval::Null;
@@ -4565,17 +4566,17 @@ pub fn iter_for_each(o: &ZObj, f: &mut dyn FnMut(&Zval)) {
 // implementations.
 
 #[cfg(feature = "ext-pdo-sqlite")]
-fn sqlite_create_function(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn sqlite_create_function(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     super::pdo_sqlite::create_function(vm, args)
 }
 
 #[cfg(feature = "ext-pdo-sqlite")]
-fn sqlite_create_aggregate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn sqlite_create_aggregate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     super::pdo_sqlite::create_aggregate(vm, args)
 }
 
 #[cfg(feature = "ext-pdo-sqlite")]
-fn sqlite_create_collation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn sqlite_create_collation(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     super::pdo_sqlite::create_collation(vm, args)
 }
 
@@ -4586,47 +4587,47 @@ fn sqlite_create_collation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 // declared on PDO's stub and reuse Pdo\Pgsql's implementations.
 
 #[cfg(feature = "ext-pdo-pgsql")]
-fn pgsql_copy_from_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pgsql_copy_from_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     super::pdo_pgsql::copy_from_array(vm, args)
 }
 
 #[cfg(feature = "ext-pdo-pgsql")]
-fn pgsql_copy_from_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pgsql_copy_from_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     super::pdo_pgsql::copy_from_file(vm, args)
 }
 
 #[cfg(feature = "ext-pdo-pgsql")]
-fn pgsql_copy_to_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pgsql_copy_to_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     super::pdo_pgsql::copy_to_array(vm, args)
 }
 
 #[cfg(feature = "ext-pdo-pgsql")]
-fn pgsql_copy_to_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pgsql_copy_to_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     super::pdo_pgsql::copy_to_file(vm, args)
 }
 
 #[cfg(feature = "ext-pdo-pgsql")]
-fn pgsql_lob_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pgsql_lob_create(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     super::pdo_pgsql::lob_create(vm, args)
 }
 
 #[cfg(feature = "ext-pdo-pgsql")]
-fn pgsql_lob_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pgsql_lob_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     super::pdo_pgsql::lob_open(vm, args)
 }
 
 #[cfg(feature = "ext-pdo-pgsql")]
-fn pgsql_lob_unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pgsql_lob_unlink(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     super::pdo_pgsql::lob_unlink(vm, args)
 }
 
 #[cfg(feature = "ext-pdo-pgsql")]
-fn pgsql_get_notify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pgsql_get_notify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     super::pdo_pgsql::get_notify(vm, args)
 }
 
 #[cfg(feature = "ext-pdo-pgsql")]
-fn pgsql_get_pid(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pgsql_get_pid(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     super::pdo_pgsql::get_pid(vm, args)
 }
 

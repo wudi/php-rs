@@ -1,5 +1,6 @@
 //! ext/ctype, setlocale, localeconv and nl_langinfo.
 
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -13,7 +14,7 @@ use super::arg;
 /// int still selects a character (or the digits/minus allowance).
 fn ctype_check(
     vm: &mut Vm,
-    a: &mut [Zval],
+    a: &mut CallArgs,
     kind: &str,
     allow_digits: bool,
     allow_minus: bool,
@@ -64,41 +65,41 @@ fn ctype_check(
     Zval::Bool(!s.is_empty() && s.iter().all(|&c| iswhat(c)))
 }
 
-fn ctype_digit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn ctype_digit(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ctype_check(vm, a, "digit", true, false)
 }
-fn ctype_alpha(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn ctype_alpha(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ctype_check(vm, a, "alpha", false, false)
 }
-fn ctype_alnum(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn ctype_alnum(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ctype_check(vm, a, "alnum", true, false)
 }
-fn ctype_upper(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn ctype_upper(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ctype_check(vm, a, "upper", false, false)
 }
-fn ctype_lower(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn ctype_lower(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ctype_check(vm, a, "lower", false, false)
 }
-fn ctype_punct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn ctype_punct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ctype_check(vm, a, "punct", false, false)
 }
-fn ctype_space(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn ctype_space(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ctype_check(vm, a, "space", false, false)
 }
-fn ctype_print(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn ctype_print(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ctype_check(vm, a, "print", true, true)
 }
-fn ctype_graph(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn ctype_graph(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ctype_check(vm, a, "graph", true, true)
 }
-fn ctype_xdigit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn ctype_xdigit(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ctype_check(vm, a, "xdigit", true, false)
 }
-fn ctype_cntrl(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn ctype_cntrl(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ctype_check(vm, a, "cntrl", false, false)
 }
 
-fn setlocale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn setlocale(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if a.len() < 2 {
         vm.throw_error(
             "ArgumentCountError",
@@ -147,7 +148,7 @@ fn setlocale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
     }
-    for loc_arg in a[1..].to_vec() {
+    for loc_arg in a.slice(1..).to_vec() {
         let cands: Vec<Zval> = match loc_arg.deref() {
             Zval::Arr(arr) => arr.values().map(|v| v.deref()).collect(),
             other => vec![other],
@@ -162,7 +163,7 @@ fn setlocale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-fn strcoll(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn strcoll(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s1 = vm.zval_to_bytes_silent(&arg(a, 0));
     let s2 = vm.zval_to_bytes_silent(&arg(a, 1));
     Zval::Long(strcoll_bytes(&s1, &s2) as i64)
@@ -228,7 +229,7 @@ pub(crate) fn decimal_point() -> u8 {
 
 /// `localeconv()`: every string copied out of libc's static `lconv` under the
 /// lock, `grouping`/`mon_grouping` as arrays of the raw `CHAR_MAX`-style bytes.
-fn localeconv(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn localeconv(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut out = ZArray::new();
     let (strs, longs, grouping, mon_grouping) = {
         let _guard = locale_lock();
@@ -324,7 +325,7 @@ fn langinfo_item(item: i64) -> bool {
     )
 }
 
-fn nl_langinfo(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn nl_langinfo(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let item = to_long(&arg(a, 0));
     if !langinfo_item(item) {
         vm.warn(format!("nl_langinfo(): Item '{item}' is not valid"));

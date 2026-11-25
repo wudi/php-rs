@@ -1,6 +1,7 @@
 //! ext/standard/pack.c: `pack()` / `unpack()`.
 
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -18,7 +19,7 @@ struct Code {
 
 /// `php_pack`'s format pre-pass: resolves every repeat count against the
 /// argument list and raises Zend's ValueErrors / warnings.
-fn parse_codes(vm: &mut Vm, format: &[u8], args: &[Zval]) -> Option<Vec<Code>> {
+fn parse_codes(vm: &mut Vm, format: &[u8], args: &CallArgs) -> Option<Vec<Code>> {
     let num_args = args.len().saturating_sub(1);
     let mut out = Vec::new();
     let mut current = 0usize;
@@ -61,7 +62,7 @@ fn parse_codes(vm: &mut Vm, format: &[u8], args: &[Zval]) -> Option<Vec<Code>> {
                     return None;
                 }
                 if arg < 0 {
-                    arg = vm.zval_to_bytes_silent(&args[current + 1]).len() as i64;
+                    arg = vm.zval_to_bytes_silent(&(*args.at(current + 1))).len() as i64;
                     if code == b'Z' {
                         arg += 1;
                     }
@@ -121,7 +122,7 @@ fn put_int(out: &mut [u8], v: i64, size: usize, big: bool) {
     out[..size].copy_from_slice(&chunk[..size]);
 }
 
-fn pack(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pack(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let format = match arg(args, 0) {
         Zval::Str(s) => s.to_vec(),
         _ => Vec::new(),
@@ -133,7 +134,7 @@ fn pack(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut ai = 1usize;
     let str_arg = |vm: &mut Vm, ai: &mut usize| -> Vec<u8> {
         let v = match args.get(*ai) {
-            Some(v) => vm.zval_to_bytes_silent(v),
+            Some(v) => vm.zval_to_bytes_silent(&v),
             None => Vec::new(),
         };
         *ai += 1;
@@ -268,7 +269,7 @@ fn pack(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn unpack(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn unpack(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let format = match arg(args, 0) {
         Zval::Str(s) => s.to_vec(),
         _ => Vec::new(),

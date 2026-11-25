@@ -4,6 +4,7 @@
 
 #![allow(non_snake_case)]
 
+use crate::args::Arguments as CallArgs;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
@@ -1303,7 +1304,7 @@ fn scoped_callable(vm: &mut Vm, cb: Zval) -> Zval {
     }
 }
 
-pub fn create_function(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn create_function(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_db, sh)) = sqlite_this(vm) else {
         return Zval::Null;
     };
@@ -1348,7 +1349,7 @@ pub fn create_function(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `pdo_sqlite_create_aggregate_internal`.
-pub fn create_aggregate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn create_aggregate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_db, sh)) = sqlite_this(vm) else {
         return Zval::Null;
     };
@@ -1389,7 +1390,7 @@ pub fn create_aggregate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `pdo_sqlite_create_collation_internal`.
-pub fn create_collation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn create_collation(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_db, sh)) = sqlite_this(vm) else {
         return Zval::Null;
     };
@@ -1417,7 +1418,7 @@ pub fn create_collation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-pub fn set_authorizer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn set_authorizer(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_db, sh)) = sqlite_this(vm) else {
         return Zval::Null;
     };
@@ -1435,7 +1436,7 @@ pub fn set_authorizer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `Pdo\Sqlite::openBlob`: a blob as a `PDOSQLite` stream.
-pub fn open_blob(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn open_blob(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_db, sh)) = sqlite_this(vm) else {
         return Zval::Null;
     };
@@ -1491,7 +1492,7 @@ pub fn open_blob(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     crate::resource::make_resource(vm, crate::resource::ResourceKind::Stream(s))
 }
 
-pub fn load_extension(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn load_extension(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_db, sh)) = sqlite_this(vm) else {
         return Zval::Null;
     };

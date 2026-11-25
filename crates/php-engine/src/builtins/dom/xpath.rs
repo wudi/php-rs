@@ -4,6 +4,7 @@
 //! Evaluations have independent libxml contexts so callbacks can reenter
 //! the same XPath object without overwriting the outer evaluation state.
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -153,7 +154,7 @@ fn register_custom(ctx: ffi::xmlXPathContextPtr, uri: &[u8], name: &[u8]) {
 }
 
 /// `DOMXPath::evaluate` / `query`.
-pub fn evaluate(vm: &mut Vm, a: &mut [Zval], query_only: bool) -> Zval {
+pub fn evaluate(vm: &mut Vm, a: &mut CallArgs, query_only: bool) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -354,7 +355,7 @@ fn object_to_zval(
 }
 
 /// `DOMXPath::registerNamespace(string $prefix, string $namespace)`.
-pub fn register_namespace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn register_namespace(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -380,7 +381,7 @@ pub fn register_namespace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-pub fn register_php_functions(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn register_php_functions(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -410,7 +411,7 @@ pub fn register_php_functions(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn register_php_function_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn register_php_function_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };

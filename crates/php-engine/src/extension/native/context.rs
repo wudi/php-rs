@@ -213,9 +213,9 @@ pub(super) fn invoke(context: &mut Context, operation: impl FnOnce(Env) -> Statu
     let Ok(id) = identity() else {
         return HOST_FAILURE;
     };
-    // Native argument storage is stable while a frame is moved into/out of a
-    // suspended fibre. Reserve a unique allocation for a zero-argument frame.
-    // Unlike a TLS stack position this identity follows the executing fibre.
+    // The argument store's opaque identity follows its frame across suspended
+    // fibres. Preserve the existing zero-argument buffer reservation/accounting;
+    // unlike a TLS stack position the store identifies out-of-order resumes.
     let frame = if context.vm.is_null() {
         None
     } else {
@@ -223,7 +223,7 @@ pub(super) fn invoke(context: &mut Context, operation: impl FnOnce(Env) -> Statu
             if frame.args.capacity() == 0 {
                 frame.args.reserve_exact(1);
             }
-            (context.vm, frame.args.as_ptr() as usize)
+            (context.vm, frame.args.identity())
         })
     };
     struct Scope(Env);
@@ -284,7 +284,7 @@ fn guard(env: Env, operation: impl FnOnce(&mut Context) -> Result) -> Status {
                     if unsafe { &*vm }
                         .frames
                         .last()
-                        .map(|frame| frame.args.as_ptr() as usize)
+                        .map(|frame| frame.args.identity())
                         != Some(key)
                     {
                         return None;

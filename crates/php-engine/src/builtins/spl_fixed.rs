@@ -5,6 +5,7 @@
 //! checks against it. The object's declared/dynamic properties are visible
 //! alongside the elements when the object is cast or dumped.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg, this_obj};
@@ -307,7 +308,7 @@ fn own_props(o: &ZObj) -> ZArray {
 
 // ---- methods --------------------------------------------------------------------------------
 
-fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fixed(vm) else {
         return Zval::Null;
     };
@@ -329,14 +330,14 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fixed(vm) else {
         return Zval::Long(0);
     };
     Zval::Long(with_fixed(&o, |d| d.elems.len() as i64).unwrap_or(0))
 }
 
-fn to_array(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn to_array(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fixed(vm) else {
         return Zval::Arr(Rc::new(ZArray::new()));
     };
@@ -344,7 +345,7 @@ fn to_array(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Arr(Rc::new(ZArray::from_list(elems)))
 }
 
-fn from_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn from_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Arr(data) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -396,11 +397,11 @@ fn from_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(arr)
 }
 
-fn get_size(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_size(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     count(vm, _args)
 }
 
-fn set_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_size(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fixed(vm) else {
         return Zval::Bool(true);
     };
@@ -416,21 +417,21 @@ fn set_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn offset_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fixed(vm) else {
         return Zval::Bool(false);
     };
     Zval::Bool(has_at(vm, &o, &arg(args, 0), false))
 }
 
-fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn offset_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fixed(vm) else {
         return Zval::Null;
     };
     read_at(vm, &o, &arg(args, 0)).unwrap_or(Zval::Null)
 }
 
-fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn offset_set(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fixed(vm) else {
         return Zval::Null;
     };
@@ -440,7 +441,7 @@ fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn offset_unset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fixed(vm) else {
         return Zval::Null;
     };
@@ -448,7 +449,7 @@ fn offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     // `zend_create_internal_iterator_zval`: an ArrayIterator over toArray()
     let Some(o) = this_fixed(vm) else {
         return Zval::Null;
@@ -462,7 +463,7 @@ fn get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Obj(it)
 }
 
-fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fixed(vm) else {
         return Zval::Arr(Rc::new(ZArray::new()));
     };
@@ -477,7 +478,7 @@ fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Arr(Rc::new(a))
 }
 
-fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fixed(vm) else {
         return Zval::Null;
     };
@@ -504,7 +505,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn wakeup(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn wakeup(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fixed(vm) else {
         return Zval::Null;
     };

@@ -4,6 +4,7 @@ mod callback;
 
 use super::icu::{self, U_ZERO_ERROR};
 use super::{U_AMBIGUOUS_ALIAS_WARNING, U_INVALID_STATE_ERROR};
+use crate::args::Arguments as CallArgs;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -226,7 +227,7 @@ fn set_encoding(vm: &mut Vm, obj: &ZObj, is_src: bool, name: &[u8]) -> bool {
 
 /// `UConverter::__construct` (converter.c:522): the source converter first,
 /// then the destination; a failure throws `IntlException`.
-fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -254,7 +255,7 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn do_set_encoding(vm: &mut Vm, a: &mut [Zval], is_src: bool) -> Zval {
+fn do_set_encoding(vm: &mut Vm, a: &mut CallArgs, is_src: bool) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -263,10 +264,10 @@ fn do_set_encoding(vm: &mut Vm, a: &mut [Zval], is_src: bool) -> Zval {
     Zval::Bool(set_encoding(vm, &o, is_src, &enc))
 }
 
-fn set_source_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_source_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     do_set_encoding(vm, a, true)
 }
-fn set_destination_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_destination_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     do_set_encoding(vm, a, false)
 }
 
@@ -285,10 +286,10 @@ fn do_get_encoding(vm: &mut Vm, is_src: bool) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn get_source_encoding(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_source_encoding(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     do_get_encoding(vm, true)
 }
-fn get_destination_encoding(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_destination_encoding(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     do_get_encoding(vm, false)
 }
 
@@ -307,14 +308,14 @@ fn do_get_type(vm: &mut Vm, is_src: bool) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn get_source_type(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_source_type(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     do_get_type(vm, true)
 }
-fn get_destination_type(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_destination_type(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     do_get_type(vm, false)
 }
 
-fn set_subst_chars(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_subst_chars(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -355,7 +356,7 @@ fn source_substitution(o: &ZObj) -> Option<Result<Vec<u8>, i32>> {
         .flatten()
 }
 
-fn get_subst_chars(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_subst_chars(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -370,14 +371,14 @@ fn get_subst_chars(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_error_code(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_error_code(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     match this_obj(vm).and_then(|o| o.native(|d: &mut ConvData| d.error.code)) {
         Some(c) => Zval::Long(c as i64),
         None => Zval::Null,
     }
 }
 
-fn get_error_message(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_error_message(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((code, msg)) = this_obj(vm)
         .and_then(|o| o.native(|d: &mut ConvData| (d.error.code, d.error.message.clone())))
     else {
@@ -482,7 +483,7 @@ fn encode_icu(dest_cnv: *mut icu::UConverter, temp: &[u16]) -> Result<Option<Vec
     Ok(Some(out))
 }
 
-fn convert(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn convert(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -523,7 +524,7 @@ fn convert(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn transcode(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn transcode(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
     let dest = vm.zval_to_bytes_silent(&arg(a, 1));
@@ -559,15 +560,15 @@ fn transcode(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn to_u_callback(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn to_u_callback(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     default_callback(vm, a)
 }
-fn from_u_callback(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn from_u_callback(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     default_callback(vm, a)
 }
 
 /// `php_converter_default_callback` (converter.c:64).
-fn default_callback(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn default_callback(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let reason = to_long(&arg(a, 0));
     // UCNV_UNASSIGNED / UCNV_ILLEGAL / UCNV_IRREGULAR are 0..=2
     if !(0..=2).contains(&reason) {
@@ -578,7 +579,7 @@ fn default_callback(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     let (bytes, status) = match source_substitution(&o) {
         Some(Ok(bytes)) => {
-            set_ref_long(a.get(3), i64::from(U_ZERO_ERROR));
+            set_ref_long(a.get(3).as_deref(), i64::from(U_ZERO_ERROR));
             return Zval::Str(ZStr::new(bytes));
         }
         Some(Err(status)) => {
@@ -595,7 +596,7 @@ fn default_callback(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             (0x1A, U_INVALID_STATE_ERROR)
         }
     };
-    set_ref_long(a.get(3), i64::from(status));
+    set_ref_long(a.get(3).as_deref(), i64::from(status));
     Zval::Str(ZStr::from_slice(&[bytes]))
 }
 
@@ -606,7 +607,7 @@ fn set_ref_long(v: Option<&Zval>, n: i64) {
     }
 }
 
-fn reason_text(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn reason_text(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let r = to_long(&arg(a, 0));
     // UCNV_UNASSIGNED..UCNV_CLONE are 0..=5
@@ -633,7 +634,7 @@ fn cstr_at(p: *const std::os::raw::c_char) -> Vec<u8> {
     }
 }
 
-fn get_available(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_available(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let count = unsafe { icu::ucnv_countAvailable() };
     let mut out = crate::array::ZArray::with_capacity(count.max(0) as usize);
@@ -645,7 +646,7 @@ fn get_available(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn get_aliases(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_aliases(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     let c = icu::cstring(&name);
@@ -668,7 +669,7 @@ fn get_aliases(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn get_standards(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_standards(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let count = unsafe { icu::ucnv_countStandards() };
     let mut out = crate::array::ZArray::with_capacity(count as usize);

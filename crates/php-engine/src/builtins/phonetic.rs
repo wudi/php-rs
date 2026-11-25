@@ -1,13 +1,14 @@
 //! ext/standard/soundex.c and metaphone.c.
 
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-fn s(vm: &mut Vm, args: &[Zval], i: usize) -> Vec<u8> {
+fn s(vm: &mut Vm, args: &CallArgs, i: usize) -> Vec<u8> {
     match args.get(i) {
-        Some(v) => vm.zval_to_bytes_silent(v),
+        Some(v) => vm.zval_to_bytes_silent(&v),
         None => Vec::new(),
     }
 }
@@ -21,7 +22,7 @@ const SOUNDEX_TABLE: [u8; 26] = [
     b'2', b'3', 0, b'1', 0, b'2', 0, b'2',
 ];
 
-fn soundex(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn soundex(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(vm, args, 0);
     let mut out = Vec::with_capacity(4);
     let mut last: i32 = -1;
@@ -311,7 +312,7 @@ fn metaphone_of(word: &[u8], max: i64) -> Vec<u8> {
     m.out
 }
 
-fn metaphone(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn metaphone(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(vm, args, 0);
     let max = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))

@@ -1,5 +1,6 @@
 //! ext/standard/mail.c: `mail()` through `sendmail_path`.
 
+use crate::args::Arguments as CallArgs;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -298,7 +299,7 @@ fn run_sendmail(cmd: &[u8], body: &[u8]) -> Option<(i64, libc::c_int)> {
     Some((st.code().map(i64::from).unwrap_or(0), st.into_raw()))
 }
 
-pub(crate) fn mail_call(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub(crate) fn mail_call(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if has_arg(a, 4) {
         let p = vm.zval_to_bytes_silent(&arg(a, 4));
         if p.contains(&0) {
@@ -357,7 +358,7 @@ pub(crate) fn mail_call(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     // php_escape_shell_cmd
     let escape = |vm: &mut Vm, s: &[u8]| -> Vec<u8> {
-        let mut a = [Zval::from(s)];
+        let mut a = CallArgs::from([Zval::from(s)]);
         let r = super::exec::php_escapeshellcmd(vm, &mut a);
         vm.zval_to_bytes_silent(&r)
     };

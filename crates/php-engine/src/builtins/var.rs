@@ -1,5 +1,6 @@
 //! ext/standard/var.c: var_dump, print_r, var_export, type functions.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::{arg, has_arg};
@@ -359,7 +360,7 @@ pub fn var_dump_bytes(vm: &mut Vm, v: &Zval) -> Vec<u8> {
     out
 }
 
-fn var_dump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn var_dump(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // SimpleXML keeps the views a dump materialises alive until it finishes
     // (see simplexml::dump_begin)
     #[cfg(feature = "ext-libxml")]
@@ -514,7 +515,7 @@ pub fn print_r_bytes(vm: &mut Vm, v: &Zval) -> Vec<u8> {
     buf
 }
 
-fn print_r(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn print_r(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let ret = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     let out = print_r_bytes(vm, &v);
@@ -676,7 +677,7 @@ pub fn var_export_bytes(vm: &mut Vm, v: &Zval) -> Vec<u8> {
     buf
 }
 
-fn var_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn var_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let ret = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     let out = var_export_bytes(vm, &v);
@@ -916,10 +917,10 @@ fn debug_zval_dump_into(
     }
 }
 
-fn debug_zval_dump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn debug_zval_dump(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     for a in args.iter() {
         let mut out = Vec::new();
-        debug_zval_dump_into(vm, &mut out, a, 1, true, 0);
+        debug_zval_dump_into(vm, &mut out, &a, 1, true, 0);
         if vm.bailout {
             break;
         }
@@ -930,11 +931,11 @@ fn debug_zval_dump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- type inspection / conversion -------------------------------------------------------------------
 
-fn gettype(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gettype(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::from(arg(args, 0).gettype())
 }
 
-fn get_debug_type(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_debug_type(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     match &v {
         Zval::Obj(o) => {
@@ -987,32 +988,32 @@ fn get_debug_type(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn is_type(args: &[Zval], f: fn(&Zval) -> bool) -> Zval {
+fn is_type(args: &CallArgs, f: fn(&Zval) -> bool) -> Zval {
     Zval::Bool(f(&arg(args, 0)))
 }
 
-fn is_null(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_null(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| v.is_null())
 }
-fn is_bool(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_bool(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| matches!(v, Zval::Bool(_)))
 }
-fn is_int(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_int(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| matches!(v, Zval::Long(_)))
 }
-fn is_float(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_float(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| matches!(v, Zval::Double(_)))
 }
-fn is_string(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_string(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| matches!(v, Zval::Str(_)))
 }
-fn is_array(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_array(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| matches!(v, Zval::Arr(_)))
 }
-fn is_object(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_object(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| matches!(v, Zval::Obj(_)))
 }
-fn is_scalar(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_scalar(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| {
         matches!(
             v,
@@ -1020,11 +1021,11 @@ fn is_scalar(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
         )
     })
 }
-fn is_resource(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_resource(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| matches!(v, Zval::Resource(r) if !r.is_closed()))
 }
 
-fn resource_arg(vm: &mut Vm, args: &[Zval]) -> Option<std::rc::Rc<crate::resource::Resource>> {
+fn resource_arg(vm: &mut Vm, args: &CallArgs) -> Option<std::rc::Rc<crate::resource::Resource>> {
     match arg(args, 0) {
         Zval::Resource(r) => Some(r),
         v => {
@@ -1037,7 +1038,7 @@ fn resource_arg(vm: &mut Vm, args: &[Zval]) -> Option<std::rc::Rc<crate::resourc
     }
 }
 
-fn get_resource_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_resource_type(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     match resource_arg(vm, a) {
         Some(r) => Zval::from(r.type_name()),
         None => Zval::Null,
@@ -1046,7 +1047,7 @@ fn get_resource_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `get_resources()` (zend_builtin_functions.c:1578): every live resource, by
 /// id; the optional type filters on the resource type name.
-fn get_resources(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_resources(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let want = if has_arg(a, 0) {
         let v = arg(a, 0);
         if !matches!(v, Zval::Null) {
@@ -1087,27 +1088,27 @@ fn get_resources(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::from(out)
 }
 
-fn get_resource_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_resource_id(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     match resource_arg(vm, a) {
         Some(r) => Zval::Long(r.id),
         None => Zval::Null,
     }
 }
-fn is_numeric(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_numeric(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| match v {
         Zval::Long(_) | Zval::Double(_) => true,
         Zval::Str(s) => crate::vm::ops::is_numeric_str(s, false).is_some(),
         _ => false,
     })
 }
-fn is_iterable(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_iterable(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| match v {
         Zval::Arr(_) => true,
         Zval::Obj(o) => o.ce().is_subclass_of_name(b"traversable"),
         _ => false,
     })
 }
-fn is_countable(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_countable(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| match v {
         Zval::Arr(_) => true,
         Zval::Obj(o) => o.ce().is_subclass_of_name(b"countable"),
@@ -1115,7 +1116,7 @@ fn is_countable(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     })
 }
 
-fn intval(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn intval(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let base = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
@@ -1130,24 +1131,24 @@ fn intval(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(vm.to_long_cast(&v))
 }
 
-fn floatval(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn floatval(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Double(vm.to_double_cast(&arg(args, 0)))
 }
 
-fn boolval(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn boolval(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(vm.is_true(&arg(args, 0)))
 }
 
-fn strval(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strval(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     match vm.to_zstr(&arg(args, 0)) {
         Some(s) => Zval::Str(s),
         None => Zval::Null,
     }
 }
 
-fn settype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn settype(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let t = vm.zval_to_bytes_silent(&arg(args, 1)).to_ascii_lowercase();
-    let Zval::Ref(r) = &args[0] else {
+    let Zval::Ref(r) = &(*args.at(0)) else {
         return Zval::Bool(false);
     };
     let v = r.get();

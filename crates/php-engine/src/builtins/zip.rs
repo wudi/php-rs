@@ -6,6 +6,7 @@
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int, c_void};
@@ -1159,7 +1160,7 @@ const ZIP_FL_OVERWRITE: zip_flags_t = 8192;
 
 // ---- ZipArchive methods -------------------------------------------------------
 
-fn z_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1226,7 +1227,7 @@ fn z_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn z_set_password(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_set_password(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1240,7 +1241,7 @@ fn z_set_password(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_set_default_password(za, cstr(&pw).as_ptr()) } == 0)
 }
 
-fn z_close(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn z_close(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1309,7 +1310,7 @@ fn destroy_object(vm: &mut Vm, o: &ZObj) {
     }
 }
 
-fn z_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn z_count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1320,7 +1321,7 @@ fn z_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(n.min(i64::MAX))
 }
 
-fn z_clear_error(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn z_clear_error(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1340,7 +1341,7 @@ fn z_clear_error(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn z_get_status_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn z_get_status_string(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1373,7 +1374,7 @@ fn z_get_status_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn z_add_empty_dir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_add_empty_dir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1399,7 +1400,7 @@ fn z_add_empty_dir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn z_add_from_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_add_from_string(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1434,7 +1435,7 @@ fn z_add_from_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn z_add_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_add_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1460,7 +1461,7 @@ fn z_add_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(id >= 0)
 }
 
-fn z_replace_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_replace_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1588,7 +1589,7 @@ fn zip_pcre(vm: &mut Vm, pattern: &[u8], path: &[u8], out: &mut ZArray) -> i64 {
 }
 
 /// `php_zip_add_from_pattern` (php_zip.c:1816).
-fn add_from_pattern(vm: &mut Vm, args: &mut [Zval], pcre: bool) -> Zval {
+fn add_from_pattern(vm: &mut Vm, args: &mut CallArgs, pcre: bool) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1708,11 +1709,11 @@ fn add_from_pattern(vm: &mut Vm, args: &mut [Zval], pcre: bool) -> Zval {
     Zval::arr(found_arr)
 }
 
-fn z_add_glob(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_add_glob(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     add_from_pattern(vm, args, false)
 }
 
-fn z_add_pattern(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_add_pattern(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     add_from_pattern(vm, args, true)
 }
 
@@ -1732,7 +1733,7 @@ fn stat_index_or_none(za: *mut zip_t, index: i64, flags: zip_flags_t) -> Option<
     Some(sb)
 }
 
-fn z_stat_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_stat_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1751,7 +1752,7 @@ fn z_stat_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn z_stat_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_stat_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1766,7 +1767,7 @@ fn z_stat_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn z_locate_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_locate_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1786,7 +1787,7 @@ fn z_locate_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn z_get_name_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_get_name_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1803,7 +1804,7 @@ fn z_get_name_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn z_set_archive_comment(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_set_archive_comment(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1820,7 +1821,7 @@ fn z_set_archive_comment(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
-fn z_get_archive_comment(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_get_archive_comment(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1837,7 +1838,7 @@ fn z_get_archive_comment(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn z_set_archive_flag(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_set_archive_flag(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1849,7 +1850,7 @@ fn z_set_archive_flag(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_set_archive_flag(za, flag, value) } == 0)
 }
 
-fn z_get_archive_flag(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_get_archive_flag(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1880,7 +1881,7 @@ fn set_file_comment(za: *mut zip_t, idx: u64, comment: &[u8]) -> bool {
     unsafe { zip_file_set_comment(za, idx, cstr(comment).as_ptr(), comment.len() as u16, 0) == 0 }
 }
 
-fn z_set_comment_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_set_comment_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1904,7 +1905,7 @@ fn z_set_comment_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(set_file_comment(za, idx as u64, &comment))
 }
 
-fn z_set_comment_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_set_comment_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1923,7 +1924,7 @@ fn z_set_comment_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(set_file_comment(za, index as u64, &comment))
 }
 
-fn z_set_external_attributes_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_set_external_attributes_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1949,7 +1950,7 @@ fn z_set_external_attributes_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
-fn z_set_external_attributes_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_set_external_attributes_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1970,7 +1971,7 @@ fn z_set_external_attributes_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
-fn get_external_attributes(vm: &mut Vm, args: &mut [Zval], by_name: bool) -> Zval {
+fn get_external_attributes(vm: &mut Vm, args: &mut CallArgs, by_name: bool) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2010,8 +2011,8 @@ fn get_external_attributes(vm: &mut Vm, args: &mut [Zval], by_name: bool) -> Zva
     {
         return Zval::Bool(false);
     }
-    let op = args.get(1).cloned();
-    let at = args.get(2).cloned();
+    let op = args.get(1).as_deref().cloned();
+    let at = args.get(2).as_deref().cloned();
     if let Some(Zval::Ref(r)) = op {
         r.set(Zval::Long(opsys as i64));
     }
@@ -2021,15 +2022,15 @@ fn get_external_attributes(vm: &mut Vm, args: &mut [Zval], by_name: bool) -> Zva
     Zval::Bool(true)
 }
 
-fn z_get_external_attributes_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_get_external_attributes_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_external_attributes(vm, args, true)
 }
 
-fn z_get_external_attributes_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_get_external_attributes_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_external_attributes(vm, args, false)
 }
 
-fn z_set_encryption_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_set_encryption_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2059,7 +2060,7 @@ fn z_set_encryption_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_file_set_encryption(za, idx as u64, method, p) } == 0)
 }
 
-fn z_set_encryption_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_set_encryption_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2081,7 +2082,7 @@ fn z_set_encryption_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_file_set_encryption(za, index as u64, method, p) } == 0)
 }
 
-fn z_get_comment_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_get_comment_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2103,7 +2104,7 @@ fn z_get_comment_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::from_slice(&bytes_at(p, len as usize)))
 }
 
-fn z_get_comment_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_get_comment_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2120,7 +2121,7 @@ fn z_get_comment_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::from_slice(&bytes_at(p, len as usize)))
 }
 
-fn z_set_compression_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_set_compression_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2141,7 +2142,7 @@ fn z_set_compression_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_set_file_compression(za, idx as u64, method, compflags) } == 0)
 }
 
-fn z_set_compression_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_set_compression_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2154,7 +2155,7 @@ fn z_set_compression_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_set_file_compression(za, index as u64, method, compflags) } == 0)
 }
 
-fn z_set_mtime_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_set_mtime_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2175,7 +2176,7 @@ fn z_set_mtime_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_file_set_mtime(za, idx as u64, mtime, flags) } == 0)
 }
 
-fn z_set_mtime_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_set_mtime_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2188,7 +2189,7 @@ fn z_set_mtime_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_file_set_mtime(za, index as u64, mtime, flags) } == 0)
 }
 
-fn z_delete_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_delete_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2202,7 +2203,7 @@ fn z_delete_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_delete(za, index as u64) } >= 0)
 }
 
-fn z_delete_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_delete_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2219,7 +2220,7 @@ fn z_delete_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_delete(za, sb.index) } == 0)
 }
 
-fn z_rename_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_rename_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2238,7 +2239,7 @@ fn z_rename_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_file_rename(za, index as u64, cstr(&new_name).as_ptr(), 0) } == 0)
 }
 
-fn z_rename_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_rename_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2257,7 +2258,7 @@ fn z_rename_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_file_rename(za, sb.index, cstr(&new_name).as_ptr(), 0) } == 0)
 }
 
-fn z_unchange_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_unchange_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2271,7 +2272,7 @@ fn z_unchange_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_unchange(za, index as u64) } == 0)
 }
 
-fn z_unchange_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_unchange_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2288,7 +2289,7 @@ fn z_unchange_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_unchange(za, sb.index) } == 0)
 }
 
-fn z_unchange_all(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn z_unchange_all(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2298,7 +2299,7 @@ fn z_unchange_all(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_unchange_all(za) } == 0)
 }
 
-fn z_unchange_archive(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn z_unchange_archive(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2308,7 +2309,7 @@ fn z_unchange_archive(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_unchange_archive(za) } == 0)
 }
 
-fn z_extract_to(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_extract_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2376,7 +2377,7 @@ fn z_extract_to(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 const ZIP_FL_UNCHANGED: zip_flags_t = 8;
 
 /// `php_zip_get_from` (php_zip.c:3011).
-fn get_from(vm: &mut Vm, args: &mut [Zval], by_name: bool) -> Zval {
+fn get_from(vm: &mut Vm, args: &mut CallArgs, by_name: bool) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2467,17 +2468,17 @@ fn get_from(vm: &mut Vm, args: &mut [Zval], by_name: bool) -> Zval {
     Zval::Str(ZStr::from_slice(&buf))
 }
 
-fn z_get_from_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_get_from_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_from(vm, args, true)
 }
 
-fn z_get_from_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_get_from_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_from(vm, args, false)
 }
 
 /// `php_zip_get_stream` (php_zip.c:3060): a fresh archive handle over the same
 /// file, so closing the object does not pull the stream out from under a reader.
-fn get_stream(vm: &mut Vm, args: &mut [Zval], by_name: bool) -> Zval {
+fn get_stream(vm: &mut Vm, args: &mut CallArgs, by_name: bool) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2526,19 +2527,19 @@ fn get_stream(vm: &mut Vm, args: &mut [Zval], by_name: bool) -> Zval {
     make_resource(vm, ResourceKind::Stream(s))
 }
 
-fn z_get_stream_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_get_stream_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_stream(vm, args, true)
 }
 
-fn z_get_stream_index(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_get_stream_index(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_stream(vm, args, false)
 }
 
-fn z_get_stream_alias(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_get_stream_alias(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_stream(vm, args, true)
 }
 
-fn z_register_progress_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_register_progress_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2571,7 +2572,7 @@ fn z_register_progress_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(ret == 0)
 }
 
-fn z_register_cancel_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_register_cancel_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2595,7 +2596,7 @@ fn z_register_cancel_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(ret == 0)
 }
 
-fn z_is_compression_method_supported(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_is_compression_method_supported(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let method = crate::vm::ops::to_long(&arg(args, 0)) as i32;
     let enc = match arg(args, 1).deref() {
         Zval::Bool(b) => b,
@@ -2604,7 +2605,7 @@ fn z_is_compression_method_supported(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { zip_compression_method_supported(method, enc as c_int) } != 0)
 }
 
-fn z_is_encryption_method_supported(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn z_is_encryption_method_supported(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let method = crate::vm::ops::to_long(&arg(args, 0)) as u16;
     let enc = match arg(args, 1).deref() {
         Zval::Bool(b) => b,
@@ -2925,7 +2926,7 @@ fn res_kind<'a>(
     Some(kind)
 }
 
-fn zip_open_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn zip_open_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let filename = vm.zval_to_bytes_silent(&arg(args, 0));
     if filename.is_empty() {
         vm.arg_value_error(1, "must not be empty");
@@ -2951,7 +2952,7 @@ fn zip_open_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
-fn zip_close_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn zip_close_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(kind) = res_kind(vm, &v, true) else {
         return Zval::Null;
@@ -2968,7 +2969,7 @@ fn zip_close_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn zip_read_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn zip_read_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(kind) = res_kind(vm, &v, true) else {
         return Zval::Bool(false);
@@ -3015,7 +3016,7 @@ fn zip_read_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
-fn zip_entry_open_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn zip_entry_open_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let entry = arg(args, 1);
     let Some(kind) = res_kind(vm, &entry, false) else {
         return Zval::Null;
@@ -3032,7 +3033,7 @@ fn zip_entry_open_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(open)
 }
 
-fn zip_entry_close_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn zip_entry_close_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(kind) = res_kind(vm, &v, false) else {
         return Zval::Null;
@@ -3045,7 +3046,7 @@ fn zip_entry_close_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn zip_entry_read_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn zip_entry_read_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let mut len = crate::vm::ops::to_long(&arg(args, 1));
     let Some(kind) = res_kind(vm, &v, false) else {
@@ -3070,7 +3071,7 @@ fn zip_entry_read_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn zip_entry_info(vm: &mut Vm, args: &mut [Zval], opt: u8) -> Zval {
+fn zip_entry_info(vm: &mut Vm, args: &mut CallArgs, opt: u8) -> Zval {
     let v = arg(args, 0);
     let Some(kind) = res_kind(vm, &v, false) else {
         return Zval::Null;
@@ -3108,16 +3109,16 @@ fn with_resource_exists(vm: &Vm, id: i64) -> bool {
         .any(|r| r.id == id && !r.is_closed())
 }
 
-fn zip_entry_name_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn zip_entry_name_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zip_entry_info(vm, args, 0)
 }
-fn zip_entry_compressedsize_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn zip_entry_compressedsize_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zip_entry_info(vm, args, 1)
 }
-fn zip_entry_filesize_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn zip_entry_filesize_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zip_entry_info(vm, args, 2)
 }
-fn zip_entry_compressionmethod_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn zip_entry_compressionmethod_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zip_entry_info(vm, args, 3)
 }
 

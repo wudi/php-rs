@@ -7,6 +7,7 @@ use super::icu::{self, U_ZERO_ERROR};
 use super::locale_languages::{LANGUAGE_ALIASES, REGION_ALIASES};
 use super::{IntlError, U_ILLEGAL_ARGUMENT_ERROR, U_STRING_NOT_TERMINATED_WARNING};
 use super::{check_locale_len, error_reset, error_set};
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -380,7 +381,7 @@ fn get_icu_value(loc_name: &[u8], tag_name: &str, from_parse: bool) -> IcuValue 
 
 /// `Z_PARAM_PATH`'s NUL check; the message the engine prints for a path
 /// argument that contains one.
-fn path_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Option<Vec<u8>> {
+fn path_arg(vm: &mut Vm, a: &CallArgs, i: usize) -> Option<Vec<u8>> {
     let v = arg(a, i);
     let b = vm.zval_to_bytes_silent(&v);
     if b.contains(&0) {
@@ -391,7 +392,7 @@ fn path_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Option<Vec<u8>> {
 }
 
 /// An optional `?string` argument; `None` when absent or null.
-fn opt_str(vm: &mut Vm, a: &[Zval], i: usize) -> Option<Option<Vec<u8>>> {
+fn opt_str(vm: &mut Vm, a: &CallArgs, i: usize) -> Option<Option<Vec<u8>>> {
     if !super::super::has_arg(a, i) || arg(a, i).is_null() {
         return Some(None);
     }
@@ -401,25 +402,25 @@ fn opt_str(vm: &mut Vm, a: &[Zval], i: usize) -> Option<Option<Vec<u8>>> {
 // ---- the Locale::* implementations -------------------------------------------------------
 
 /// `zif_locale_get_default` / `Locale::getDefault`.
-fn get_default(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_default(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::from(super::default_locale(&vm.ext.intl))
 }
 
 /// `zif_locale_set_default` / `Locale::setDefault`.
-fn set_default(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_default(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(mut loc) = path_arg(vm, a, 0) else {
         return Zval::Null;
     };
     if loc.is_empty() {
         loc = super::process_default_locale().as_bytes().to_vec();
     }
-    let mut args = [Zval::from("intl.default_locale"), Zval::Str(ZStr::new(loc))];
+    let mut args = CallArgs::from([Zval::from("intl.default_locale"), Zval::Str(ZStr::new(loc))]);
     crate::builtins::errfuncs::ini_set_impl(vm, &mut args, false);
     Zval::Bool(true)
 }
 
 /// `get_icu_value_src_php` (locale_methods.cpp:469).
-fn get_value_src(vm: &mut Vm, a: &mut [Zval], tag: &str) -> Zval {
+fn get_value_src(vm: &mut Vm, a: &mut CallArgs, tag: &str) -> Zval {
     error_reset(vm);
     let Some(mut loc) = path_arg(vm, a, 0) else {
         return Zval::Null;
@@ -440,21 +441,21 @@ fn get_value_src(vm: &mut Vm, a: &mut [Zval], tag: &str) -> Zval {
     }
 }
 
-fn get_primary_language(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_primary_language(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_value_src(vm, a, LOC_LANG_TAG)
 }
-fn get_script(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_script(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_value_src(vm, a, LOC_SCRIPT_TAG)
 }
-fn get_region(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_region(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_value_src(vm, a, LOC_REGION_TAG)
 }
-fn canonicalize(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn canonicalize(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_value_src(vm, a, LOC_CANONICALIZE_TAG)
 }
 
 /// `get_icu_disp_value_src_php` (locale_methods.cpp:547).
-fn get_disp_value(vm: &mut Vm, a: &mut [Zval], tag: &str) -> Zval {
+fn get_disp_value(vm: &mut Vm, a: &mut CallArgs, tag: &str) -> Zval {
     error_reset(vm);
     let Some(mut loc) = path_arg(vm, a, 0) else {
         return Zval::Bool(false);
@@ -563,19 +564,19 @@ fn get_disp_value(vm: &mut Vm, a: &mut [Zval], tag: &str) -> Zval {
     }
 }
 
-fn get_display_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_display_name(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_disp_value(vm, a, DISP_NAME)
 }
-fn get_display_language(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_display_language(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_disp_value(vm, a, LOC_LANG_TAG)
 }
-fn get_display_script(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_display_script(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_disp_value(vm, a, LOC_SCRIPT_TAG)
 }
-fn get_display_region(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_display_region(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_disp_value(vm, a, LOC_REGION_TAG)
 }
-fn get_display_variant(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_display_variant(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_disp_value(vm, a, LOC_VARIANT_TAG)
 }
 
@@ -793,7 +794,7 @@ fn keyword_array(pairs: Vec<(&[u8], &[u8])>) -> Option<ZArray> {
 }
 
 /// `locale_get_keywords` (locale_methods.cpp:722).
-fn get_keywords(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_keywords(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(mut loc) = path_arg(vm, a, 0) else {
         return Zval::Null;
@@ -944,7 +945,7 @@ fn append_multiple(out: &mut Vec<u8>, arr: &ZArray, key: &str) -> Result<(), ()>
 }
 
 /// `locale_compose` (locale_methods.cpp:938).
-fn compose(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn compose(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let arr = match arg(a, 0) {
         Zval::Arr(x) => x,
@@ -1051,7 +1052,7 @@ fn add_array_entry(out: &mut ZArray, loc: &[u8], key: &str) {
 }
 
 /// `locale_parse` (locale_methods.cpp:1119).
-fn parse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn parse(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(mut loc) = path_arg(vm, a, 0) else {
         return Zval::Null;
@@ -1084,7 +1085,7 @@ fn parse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `locale_get_all_variants` (locale_methods.cpp:1155).
-fn get_all_variants(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_all_variants(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(mut loc) = path_arg(vm, a, 0) else {
         return Zval::Null;
@@ -1116,7 +1117,7 @@ fn get_all_variants(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `locale_filter_matches` (locale_methods.cpp:1239).
-fn filter_matches(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn filter_matches(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(lang_tag) = path_arg(vm, a, 0) else {
         return Zval::Null;
@@ -1172,7 +1173,7 @@ fn prefix_match(tag: &[u8], range: &[u8], allow_keyword: bool) -> bool {
 }
 
 /// `locale_lookup` (locale_methods.cpp:1527) over `lookup_loc_range`.
-fn lookup(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn lookup(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let arr = match arg(a, 0) {
         Zval::Arr(x) => x,
@@ -1314,7 +1315,7 @@ fn lookup_loc_range(
 }
 
 /// `locale_accept_from_http` (locale_methods.cpp:1591).
-fn accept_from_http(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn accept_from_http(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let header = vm.zval_to_bytes_silent(&arg(a, 0));
     if header.len() > 157 {
         // bug #72533: each comma-separated fragment must fit too
@@ -1368,7 +1369,7 @@ fn accept_from_http(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(out))
 }
 
-fn is_right_to_left(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_right_to_left(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut loc = match path_arg(vm, a, 0) {
         Some(l) => l,
         None => return Zval::Null,
@@ -1381,7 +1382,7 @@ fn is_right_to_left(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// The body of `locale_add_likely_subtags` / `locale_minimize_subtags`.
-fn subtags(vm: &mut Vm, a: &mut [Zval], maximize: bool) -> Zval {
+fn subtags(vm: &mut Vm, a: &mut CallArgs, maximize: bool) -> Zval {
     let mut loc = match path_arg(vm, a, 0) {
         Some(l) => l,
         None => return Zval::Null,
@@ -1410,10 +1411,10 @@ fn subtags(vm: &mut Vm, a: &mut [Zval], maximize: bool) -> Zval {
     Zval::Str(ZStr::new(out))
 }
 
-fn add_likely_subtags(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn add_likely_subtags(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     subtags(vm, a, true)
 }
-fn minimize_subtags(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn minimize_subtags(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     subtags(vm, a, false)
 }
 
@@ -1469,6 +1470,6 @@ pub static LOCALE_METHODS: &[(&str, BuiltinFn)] = &[
 /// Keep the unused-import linter quiet about `to_long`/`IntlError` when only
 /// some slices are built.
 #[allow(dead_code)]
-fn _unused(_e: IntlError, _v: &mut [Zval]) {
+fn _unused(_e: IntlError, _v: &mut CallArgs) {
     let _ = to_long;
 }

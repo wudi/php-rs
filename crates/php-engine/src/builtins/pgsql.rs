@@ -12,6 +12,7 @@
 //! object dies; a large-object handle owns nothing and only closes its
 //! descriptor on the explicit `pg_lo_close()`.
 
+use crate::args::Arguments as CallArgs;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
@@ -485,7 +486,7 @@ fn checked_result(vm: &mut Vm, o: &ZObj) -> Result<Rc<ResultShared>, ()> {
     Ok(sh)
 }
 
-fn opt_conn_arg(_vm: &mut Vm, args: &[Zval], i: usize) -> Result<Option<ZObj>, ()> {
+fn opt_conn_arg(_vm: &mut Vm, args: &CallArgs, i: usize) -> Result<Option<ZObj>, ()> {
     match arg(args, i) {
         Zval::Obj(o) => Ok(Some(o)),
         _ => Ok(None),
@@ -494,7 +495,7 @@ fn opt_conn_arg(_vm: &mut Vm, args: &[Zval], i: usize) -> Result<Option<ZObj>, (
 
 /// The `?PgSql\Connection $connection = null` prologue: an explicit connection
 /// or the deprecated default one.
-fn conn_or_default(vm: &mut Vm, args: &[Zval], i: usize) -> Result<Rc<LinkShared>, ()> {
+fn conn_or_default(vm: &mut Vm, args: &CallArgs, i: usize) -> Result<Rc<LinkShared>, ()> {
     let (conn, sh) = match opt_conn_arg(vm, args, i)? {
         Some(o) => {
             let (c, sh) = checked_conn(vm, &o)?;
@@ -510,7 +511,7 @@ fn conn_or_default(vm: &mut Vm, args: &[Zval], i: usize) -> Result<Rc<LinkShared
 }
 
 /// The mandatory `PgSql\Connection $connection` prologue.
-fn conn_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Result<(*mut PGconn, Rc<LinkShared>), ()> {
+fn conn_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Result<(*mut PGconn, Rc<LinkShared>), ()> {
     let Some(o) = opt_conn_arg(vm, args, i)? else {
         // the stub's type check already rejected a non-object
         vm.plain_error(CLOSED_LINK);
@@ -519,7 +520,7 @@ fn conn_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Result<(*mut PGconn, Rc<Lin
     checked_conn(vm, &o)
 }
 
-fn result_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Result<Rc<ResultShared>, ()> {
+fn result_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Result<Rc<ResultShared>, ()> {
     let Some(o) = opt_conn_arg(vm, args, i)? else {
         vm.plain_error(CLOSED_RESULT);
         return Err(());
@@ -527,7 +528,7 @@ fn result_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Result<Rc<ResultShared>, 
     checked_result(vm, &o)
 }
 
-fn lob_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Result<(*mut PGconn, c_int), ()> {
+fn lob_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Result<(*mut PGconn, c_int), ()> {
     let Some(o) = opt_conn_arg(vm, args, i)? else {
         vm.plain_error(CLOSED_LOB);
         return Err(());
@@ -634,7 +635,7 @@ fn link_free(vm: &mut Vm, sh: &LinkShared) {
 }
 
 /// `php_pgsql_do_connect`.
-fn do_connect(vm: &mut Vm, args: &[Zval], persistent: bool) -> Zval {
+fn do_connect(vm: &mut Vm, args: &CallArgs, persistent: bool) -> Zval {
     let conninfo = vm.zval_to_bytes_silent(&arg(args, 0));
     let flags = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
@@ -959,22 +960,22 @@ impl Params {
 
 // ---- connection functions ------------------------------------------------------
 
-pub fn pg_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_connect(vm, args, false)
 }
 
-pub fn pg_pconnect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_pconnect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_connect(vm, args, true)
 }
 
-pub fn pg_connect_poll(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_connect_poll(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
     Zval::Long(unsafe { libpq::PQconnectPoll(conn) } as i64)
 }
 
-pub fn pg_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let explicit = matches!(arg(args, 0), Zval::Obj(_));
     if !explicit {
@@ -1016,7 +1017,7 @@ const LINK_HOST: u8 = 6;
 const LINK_VERSION: u8 = 7;
 const LINK_JIT: u8 = 8;
 
-fn get_link_info(vm: &mut Vm, args: &[Zval], entry: u8) -> Zval {
+fn get_link_info(vm: &mut Vm, args: &CallArgs, entry: u8) -> Zval {
     let Ok(sh) = conn_or_default(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1104,32 +1105,32 @@ fn param_status(conn: *mut PGconn, name: &[u8]) -> Vec<u8> {
     libpq::cstr(p)
 }
 
-pub fn pg_dbname(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_dbname(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_link_info(vm, args, LINK_DBNAME)
 }
-pub fn pg_last_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_last_error(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_link_info(vm, args, LINK_ERROR_MESSAGE)
 }
-pub fn pg_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_options(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_link_info(vm, args, LINK_OPTIONS)
 }
-pub fn pg_port(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_port(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_link_info(vm, args, LINK_PORT)
 }
-pub fn pg_tty(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_tty(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_link_info(vm, args, LINK_TTY)
 }
-pub fn pg_host(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_host(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_link_info(vm, args, LINK_HOST)
 }
-pub fn pg_version(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_version(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_link_info(vm, args, LINK_VERSION)
 }
-pub fn pg_jit(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_jit(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_link_info(vm, args, LINK_JIT)
 }
 
-pub fn pg_parameter_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_parameter_status(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // the C code first tries `"Os"`; when that fails it parses one string and
     // uses the default link, which is also where an out-of-range count lands
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
@@ -1179,7 +1180,7 @@ pub fn pg_parameter_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn pg_ping(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_ping(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok(sh) = conn_or_default(vm, args, 0) else {
         return Zval::Null;
@@ -1196,21 +1197,21 @@ pub fn pg_ping(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { libpq::PQstatus(conn) } == libpq::CONNECTION_OK)
 }
 
-pub fn pg_connection_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_connection_status(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
     Zval::Long(unsafe { libpq::PQstatus(conn) } as i64)
 }
 
-pub fn pg_transaction_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_transaction_status(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
     Zval::Long(unsafe { libpq::PQtransactionStatus(conn) } as i64)
 }
 
-pub fn pg_connection_reset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_connection_reset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -1219,14 +1220,14 @@ pub fn pg_connection_reset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { libpq::PQstatus(conn) } != libpq::CONNECTION_BAD)
 }
 
-pub fn pg_get_pid(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_get_pid(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
     Zval::Long(unsafe { libpq::PQbackendPID(conn) } as i64)
 }
 
-pub fn pg_socket(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_socket(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1240,7 +1241,7 @@ pub fn pg_socket(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     crate::resource::make_resource(vm, crate::resource::ResourceKind::Stream(s))
 }
 
-pub fn pg_consume_input(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_consume_input(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -1248,7 +1249,7 @@ pub fn pg_consume_input(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { libpq::PQconsumeInput(conn) } != 0)
 }
 
-pub fn pg_flush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_flush(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -1293,7 +1294,7 @@ impl PgsqlLinkStream {
 // keeps the connection alive for as long as any stream refers to it only
 // because the C code does the same. Nothing to free here.
 
-pub fn pg_get_notify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_get_notify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -1340,7 +1341,7 @@ pub fn pg_get_notify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-pub fn pg_client_encoding(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_client_encoding(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok(sh) = conn_or_default(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1348,7 +1349,7 @@ pub fn pg_client_encoding(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(libpq::cstr(p)))
 }
 
-pub fn pg_set_client_encoding(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_set_client_encoding(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let (conn, value_at) = if nargs >= 2 {
         let Ok((conn, _)) = conn_arg(vm, args, 0) else {
@@ -1366,7 +1367,7 @@ pub fn pg_set_client_encoding(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { libpq::PQsetClientEncoding(conn, cs.as_ptr()) } as i64)
 }
 
-pub fn pg_set_error_verbosity(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_set_error_verbosity(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let (conn, value_at) = if nargs >= 2 {
         let Ok((conn, _)) = conn_arg(vm, args, 0) else {
@@ -1390,7 +1391,7 @@ pub fn pg_set_error_verbosity(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn pg_set_error_context_visibility(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_set_error_context_visibility(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1439,7 +1440,7 @@ fn wrong_param_count(vm: &mut Vm, func: &str, min: usize, max: usize, given: usi
 /// The `$connection, $value` overloads (`pg_escape_*`, `pg_query`,
 /// `pg_put_line`, ...): a connection and its value, or the value alone against
 /// the default link. Returns the connection and the index of the value.
-fn conn_and_value(vm: &mut Vm, args: &[Zval]) -> Option<(*mut PGconn, usize)> {
+fn conn_and_value(vm: &mut Vm, args: &CallArgs) -> Option<(*mut PGconn, usize)> {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     if nargs >= 2 {
         let (conn, _) = conn_arg(vm, args, 0).ok()?;
@@ -1452,7 +1453,7 @@ fn conn_and_value(vm: &mut Vm, args: &[Zval]) -> Option<(*mut PGconn, usize)> {
 
 // ---- query functions -----------------------------------------------------------
 
-pub fn pg_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_query(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let (conn, query) = if nargs <= 1 {
@@ -1480,7 +1481,7 @@ pub fn pg_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     finish_query(vm, conn, res)
 }
 
-pub fn pg_query_params(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_query_params(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let (conn, query, params_at) = if nargs <= 2 {
@@ -1527,7 +1528,7 @@ pub fn pg_query_params(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     finish_query(vm, conn, res)
 }
 
-pub fn pg_prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_prepare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let (conn, name, query) = if nargs <= 2 {
@@ -1564,7 +1565,7 @@ pub fn pg_prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     finish_query(vm, conn, res)
 }
 
-pub fn pg_execute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_execute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let (conn, name, params_at) = if nargs <= 2 {
@@ -1616,7 +1617,7 @@ const RES_NUM_ROWS: u8 = 1;
 const RES_NUM_FIELDS: u8 = 2;
 const RES_CMD_TUPLES: u8 = 3;
 
-fn get_result_info(vm: &mut Vm, args: &[Zval], entry: u8) -> Zval {
+fn get_result_info(vm: &mut Vm, args: &CallArgs, entry: u8) -> Zval {
     let Ok(sh) = result_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1657,17 +1658,17 @@ fn c_atoi(s: &[u8]) -> i64 {
     if neg { -v } else { v }
 }
 
-pub fn pg_num_rows(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_num_rows(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_result_info(vm, args, RES_NUM_ROWS)
 }
-pub fn pg_num_fields(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_num_fields(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_result_info(vm, args, RES_NUM_FIELDS)
 }
-pub fn pg_affected_rows(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_affected_rows(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_result_info(vm, args, RES_CMD_TUPLES)
 }
 
-pub fn pg_last_notice(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_last_notice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((_, sh)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1751,7 +1752,7 @@ fn oid_value(oid: c_uint) -> Zval {
     Zval::Long(oid as i64)
 }
 
-pub fn pg_field_table(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_field_table(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok(sh) = result_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1804,7 +1805,7 @@ const FIELD_SIZE: u8 = 2;
 const FIELD_TYPE: u8 = 3;
 const FIELD_TYPE_OID: u8 = 4;
 
-fn get_field_info(vm: &mut Vm, args: &[Zval], entry: u8) -> Zval {
+fn get_field_info(vm: &mut Vm, args: &CallArgs, entry: u8) -> Zval {
     let Ok(sh) = result_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1834,20 +1835,20 @@ fn get_field_info(vm: &mut Vm, args: &[Zval], entry: u8) -> Zval {
     }
 }
 
-pub fn pg_field_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_field_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_field_info(vm, args, FIELD_NAME)
 }
-pub fn pg_field_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_field_size(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_field_info(vm, args, FIELD_SIZE)
 }
-pub fn pg_field_type(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_field_type(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_field_info(vm, args, FIELD_TYPE)
 }
-pub fn pg_field_type_oid(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_field_type_oid(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_field_info(vm, args, FIELD_TYPE_OID)
 }
 
-pub fn pg_field_num(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_field_num(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok(sh) = result_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1903,7 +1904,7 @@ fn field_arg(v: &Zval) -> (Option<Vec<u8>>, i64) {
     }
 }
 
-pub fn pg_fetch_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_fetch_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let lc = vm.current_function_name().to_ascii_lowercase();
     if nargs == 2 {
@@ -1982,7 +1983,7 @@ pub fn pg_fetch_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// only ever matches the message prefix.
 /// `"Unable to jump to row N on PostgreSQL result index M"`. The C code prints
 /// `Z_LVAL_P(result)` on the object zval, which is the object handle.
-fn row_out_of_range(vm: &mut Vm, row: i64, args: &[Zval]) {
+fn row_out_of_range(vm: &mut Vm, row: i64, args: &CallArgs) {
     let index = match arg(args, 0) {
         Zval::Obj(o) => o.handle(),
         _ => 0,
@@ -1994,7 +1995,7 @@ fn row_out_of_range(vm: &mut Vm, row: i64, args: &[Zval]) {
 // ---- fetch-array family ---------------------------------------------------------
 
 /// `php_pgsql_fetch_hash`. `into_object` selects `pg_fetch_object`'s grammar.
-fn fetch_hash(vm: &mut Vm, args: &mut [Zval], result_type: i64, into_object: bool) -> Zval {
+fn fetch_hash(vm: &mut Vm, args: &mut CallArgs, result_type: i64, into_object: bool) -> Zval {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let mut result_type = result_type;
     let mut row = 0i64;
@@ -2127,11 +2128,11 @@ fn fetch_hash(vm: &mut Vm, args: &mut [Zval], result_type: i64, into_object: boo
     Zval::Obj(o)
 }
 
-pub fn pg_fetch_row(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_fetch_row(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fetch_hash(vm, args, FETCH_NUM, false)
 }
 
-pub fn pg_fetch_assoc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_fetch_assoc(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     if nargs > 2 {
         vm.throw_error(
@@ -2143,15 +2144,15 @@ pub fn pg_fetch_assoc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     fetch_hash(vm, args, FETCH_ASSOC, false)
 }
 
-pub fn pg_fetch_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_fetch_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fetch_hash(vm, args, FETCH_BOTH, false)
 }
 
-pub fn pg_fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_fetch_object(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fetch_hash(vm, args, FETCH_ASSOC, true)
 }
 
-pub fn pg_fetch_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_fetch_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok(sh) = result_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2199,7 +2200,7 @@ fn result_to_array(res: *mut PGresult, result_type: i64) -> ZArray {
     out
 }
 
-pub fn pg_fetch_all_columns(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_fetch_all_columns(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok(sh) = result_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2234,7 +2235,7 @@ pub fn pg_fetch_all_columns(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-pub fn pg_result_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_result_seek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok(sh) = result_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2271,7 +2272,7 @@ fn null_to_int_row(vm: &mut Vm) {
     null_to_typed(vm, 2, "int");
 }
 
-fn data_info(vm: &mut Vm, args: &mut [Zval], entry: u8, nullable_row: bool) -> Zval {
+fn data_info(vm: &mut Vm, args: &mut CallArgs, entry: u8, nullable_row: bool) -> Zval {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     if nargs == 2 && nullable_row {
         let f = vm.current_function_name();
@@ -2348,20 +2349,20 @@ fn data_info(vm: &mut Vm, args: &mut [Zval], entry: u8, nullable_row: bool) -> Z
     }
 }
 
-pub fn pg_field_prtlen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_field_prtlen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     data_info(vm, args, DATA_LENGTH, true)
 }
-pub fn pg_fieldprtlen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_fieldprtlen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     data_info(vm, args, DATA_LENGTH, false)
 }
-pub fn pg_field_is_null(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_field_is_null(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     data_info(vm, args, DATA_ISNULL, true)
 }
-pub fn pg_fieldisnull(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_fieldisnull(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     data_info(vm, args, DATA_ISNULL, false)
 }
 
-pub fn pg_free_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_free_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok(sh) = result_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2373,7 +2374,7 @@ pub fn pg_free_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-pub fn pg_last_oid(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_last_oid(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok(sh) = result_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2384,7 +2385,7 @@ pub fn pg_last_oid(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     oid_value(oid)
 }
 
-pub fn pg_result_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_result_status(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok(sh) = result_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2404,7 +2405,7 @@ pub fn pg_result_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn pg_result_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_result_error(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = opt_conn_arg(vm, args, 0).ok().flatten() else {
         return Zval::Null;
     };
@@ -2420,7 +2421,7 @@ pub fn pg_result_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })))
 }
 
-pub fn pg_result_error_field(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_result_error_field(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = opt_conn_arg(vm, args, 0).ok().flatten() else {
         return Zval::Null;
     };
@@ -2460,7 +2461,7 @@ pub fn pg_result_error_field(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn pg_result_memory_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_result_memory_size(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok(sh) = result_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2472,7 +2473,7 @@ pub fn pg_result_memory_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// `$connection, $value` (or the value alone) for the escaping functions,
 /// where a missing default link is *not* an error: the C code then falls back
 /// to libpq's connection-free escaper.
-fn conn_and_value_optional(vm: &mut Vm, args: &[Zval]) -> Option<(Option<*mut PGconn>, usize)> {
+fn conn_and_value_optional(vm: &mut Vm, args: &CallArgs) -> Option<(Option<*mut PGconn>, usize)> {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     if nargs >= 2 {
         // `Z_PARAM_OBJECT_OF_CLASS(pgsql_link, pgsql_link_ce)`: a non-object
@@ -2502,7 +2503,7 @@ fn conn_and_value_optional(vm: &mut Vm, args: &[Zval]) -> Option<(Option<*mut PG
     }
 }
 
-pub fn pg_escape_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_escape_string(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let Some((conn, at)) = conn_and_value_optional(vm, args) else {
         return Zval::Null;
@@ -2536,7 +2537,7 @@ pub fn pg_escape_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(out))
 }
 
-pub fn pg_escape_bytea(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_escape_bytea(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let Some((conn, at)) = conn_and_value_optional(vm, args) else {
         return Zval::Null;
@@ -2557,7 +2558,7 @@ pub fn pg_escape_bytea(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(bytes))
 }
 
-pub fn pg_unescape_bytea(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_unescape_bytea(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let from = vm.zval_to_bytes_silent(&arg(args, 0));
     // `PQunescapeBytea` takes a C string; a PHP string is not NUL-terminated
     // (the C code passes `ZSTR_VAL`, which is). Without this the scan runs off
@@ -2574,7 +2575,7 @@ pub fn pg_unescape_bytea(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(bytes))
 }
 
-fn escape_internal(vm: &mut Vm, args: &mut [Zval], literal: bool) -> Zval {
+fn escape_internal(vm: &mut Vm, args: &mut CallArgs, literal: bool) -> Zval {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     let (conn, from) = if nargs <= 1 {
         let Ok(sh) = conn_or_default(vm, args, 1) else {
@@ -2603,11 +2604,11 @@ fn escape_internal(vm: &mut Vm, args: &mut [Zval], literal: bool) -> Zval {
     Zval::Str(ZStr::new(bytes))
 }
 
-pub fn pg_escape_literal(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_escape_literal(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     escape_internal(vm, args, true)
 }
 
-pub fn pg_escape_identifier(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_escape_identifier(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     escape_internal(vm, args, false)
 }
 
@@ -2662,7 +2663,7 @@ fn link_has_results(conn: *mut PGconn) -> bool {
 }
 
 /// `php_pgsql_do_async` with `PHP_PG_ASYNC_IS_BUSY`.
-pub fn pg_connection_busy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_connection_busy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -2680,7 +2681,7 @@ pub fn pg_connection_busy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `php_pgsql_do_async` with `PHP_PG_ASYNC_REQUEST_CANCEL`.
-pub fn pg_cancel_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_cancel_query(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -2720,28 +2721,28 @@ enum SendKind {
     Execute,
 }
 
-pub fn pg_send_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_send_query(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
     send_common(vm, args, conn, SendKind::Query)
 }
 
-pub fn pg_send_query_params(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_send_query_params(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
     send_common(vm, args, conn, SendKind::QueryParams)
 }
 
-pub fn pg_send_prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_send_prepare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
     send_common(vm, args, conn, SendKind::Prepare)
 }
 
-pub fn pg_send_execute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_send_execute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2749,7 +2750,7 @@ pub fn pg_send_execute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// The shared body of the `pg_send_*` family.
-fn send_common(vm: &mut Vm, args: &mut [Zval], conn: *mut PGconn, kind: SendKind) -> Zval {
+fn send_common(vm: &mut Vm, args: &mut CallArgs, conn: *mut PGconn, kind: SendKind) -> Zval {
     let name = match kind {
         SendKind::Prepare | SendKind::Execute => Some(vm.zval_to_bytes_silent(&arg(args, 1))),
         _ => None,
@@ -2874,7 +2875,7 @@ fn finish_flush(vm: &mut Vm, conn: *mut PGconn, was_non_blocking: c_int) -> c_in
     ret
 }
 
-pub fn pg_get_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_get_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -2892,7 +2893,7 @@ pub fn pg_get_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// build, with the separator length check the C code applies.
 fn copy_query(
     vm: &mut Vm,
-    args: &[Zval],
+    args: &CallArgs,
     dir: &str,
     sep_at: usize,
     null_at: usize,
@@ -2929,7 +2930,7 @@ fn copy_query(
     Some(q)
 }
 
-pub fn pg_copy_to(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_copy_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -2973,7 +2974,7 @@ pub fn pg_copy_to(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-pub fn pg_copy_from(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_copy_from(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -3058,7 +3059,7 @@ pub fn pg_copy_from(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(!command_failed)
 }
 
-pub fn pg_put_line(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_put_line(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Some((conn, at)) = conn_and_value(vm, args) else {
         return Zval::Null;
@@ -3072,7 +3073,7 @@ pub fn pg_put_line(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-pub fn pg_end_copy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_end_copy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok(sh) = conn_or_default(vm, args, 0) else {
         return Zval::Null;
@@ -3085,7 +3086,7 @@ pub fn pg_end_copy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-pub fn pg_put_copy_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_put_copy_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -3096,7 +3097,7 @@ pub fn pg_put_copy_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } as i64)
 }
 
-pub fn pg_put_copy_end(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_put_copy_end(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -3115,7 +3116,7 @@ pub fn pg_put_copy_end(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- tracing -------------------------------------------------------------------
 
-pub fn pg_trace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_trace(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let filename = vm.zval_to_bytes_silent(&arg(args, 0));
     let mode = if has_arg(args, 1) {
         vm.zval_to_bytes_silent(&arg(args, 1))
@@ -3175,7 +3176,7 @@ fn open_trace_file(vm: &mut Vm, filename: &[u8], mode: &[u8]) -> Option<*mut lib
     Some(fp)
 }
 
-pub fn pg_untrace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_untrace(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok(sh) = conn_or_default(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3196,18 +3197,18 @@ fn make_lob(vm: &mut Vm, conn: *mut PGconn, lofd: c_int) -> Option<Zval> {
     Some(Zval::Obj(o))
 }
 
-pub fn pg_lo_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_lo_create(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // the C code resolves the link first (emitting the default-link
     // deprecation), then validates an explicit OID
     let n = nargs(vm);
-    let mut oid_arg: Option<&Zval> = None;
+    let mut oid_arg = None;
     let mut explicit_conn = false;
     if n == 1 && !matches!(arg(args, 0).deref(), Zval::Obj(_)) {
-        oid_arg = Some(&args[0]);
+        oid_arg = args.get(0);
     } else if n >= 1 {
         explicit_conn = true;
         if n >= 2 {
-            oid_arg = Some(&args[1]);
+            oid_arg = args.get(1);
         }
     }
     let conn = if explicit_conn {
@@ -3224,7 +3225,7 @@ pub fn pg_lo_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             None => return Zval::Null,
         }
     };
-    let created = match oid_arg.map(|v| oid_from_zval(vm, v)).transpose() {
+    let created = match oid_arg.map(|v| oid_from_zval(vm, &v)).transpose() {
         Ok(Some(o)) => unsafe { libpq::lo_create(conn, o) },
         Ok(None) => unsafe { libpq::lo_creat(conn, libpq::INV_READ | libpq::INV_WRITE) },
         Err(()) => return Zval::Null,
@@ -3249,7 +3250,7 @@ enum LoSpec {
 /// `zend_parse_parameters_ex(ZEND_PARSE_PARAMS_QUIET, ...)` for an `"O?"`
 /// spec: does argument 0 bind as a `PgSql\Connection`? Returns the handle and
 /// the index the payload starts at.
-fn lo_try_conn(vm: &mut Vm, args: &[Zval], n: usize) -> Option<(ZObj, usize)> {
+fn lo_try_conn(vm: &mut Vm, args: &CallArgs, n: usize) -> Option<(ZObj, usize)> {
     if n != 2 {
         return None;
     }
@@ -3272,7 +3273,7 @@ fn lo_try_conn(vm: &mut Vm, args: &[Zval], n: usize) -> Option<(ZObj, usize)> {
 
 /// `zend_parse_parameters_ex(QUIET, "l")`: bind argument `at` as a long,
 /// applying ZPP's coercions (and their deprecations) without throwing.
-fn lo_try_long(vm: &mut Vm, args: &[Zval], at: usize) -> Option<i64> {
+fn lo_try_long(vm: &mut Vm, args: &CallArgs, at: usize) -> Option<i64> {
     let v = arg(args, at).deref();
     match &v {
         Zval::Long(l) => Some(*l),
@@ -3298,7 +3299,7 @@ fn lo_try_long(vm: &mut Vm, args: &[Zval], at: usize) -> Option<i64> {
 /// `zend_parse_parameters_ex(QUIET, "S")`: bind argument `at` as a string,
 /// applying the null-to-string deprecation. `S` (unlike `s`) converts numbers,
 /// so `pg_lo_unlink($conn, -1)` reaches `is_valid_oid_string("-1")`.
-fn lo_try_string(vm: &mut Vm, args: &[Zval], at: usize) -> Option<Vec<u8>> {
+fn lo_try_string(vm: &mut Vm, args: &CallArgs, at: usize) -> Option<Vec<u8>> {
     let v = arg(args, at).deref();
     match &v {
         Zval::Str(s) => Some(s.as_bytes().to_vec()),
@@ -3322,7 +3323,7 @@ fn lo_try_string(vm: &mut Vm, args: &[Zval], at: usize) -> Option<Vec<u8>> {
     }
 }
 
-pub fn pg_lo_unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_lo_unlink(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let n = nargs(vm);
     // the C parser tries "OS", "Ol", "S", "l" quietly, in that order
     let mut conn_obj: Option<ZObj> = None;
@@ -3394,7 +3395,7 @@ fn count_error(vm: &mut Vm, min: usize, max: usize, given: usize) {
     );
 }
 
-pub fn pg_lo_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_lo_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let n = nargs(vm);
     if n == 0 || n > 3 {
         count_error(vm, 1, 2, n);
@@ -3500,7 +3501,7 @@ pub fn pg_lo_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     make_lob(vm, conn, fd).unwrap_or(Zval::Bool(false))
 }
 
-pub fn pg_lo_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_lo_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, lofd)) = lob_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3514,7 +3515,7 @@ pub fn pg_lo_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-pub fn pg_lo_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_lo_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, lofd)) = lob_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3536,7 +3537,7 @@ pub fn pg_lo_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(buf))
 }
 
-pub fn pg_lo_write(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_lo_write(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = vm.zval_to_bytes_silent(&arg(args, 1));
     let len = if has_arg(args, 2) && !arg(args, 2).deref().is_null() {
         let l = crate::vm::ops::to_long(&arg(args, 2));
@@ -3565,7 +3566,7 @@ pub fn pg_lo_write(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(n as i64)
 }
 
-pub fn pg_lo_read_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_lo_read_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, lofd)) = lob_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3589,7 +3590,7 @@ pub fn pg_lo_read_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(total)
 }
 
-pub fn pg_lo_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_lo_seek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, lofd)) = lob_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3614,7 +3615,7 @@ pub fn pg_lo_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(ok)
 }
 
-pub fn pg_lo_tell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_lo_tell(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, lofd)) = lob_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3626,7 +3627,7 @@ pub fn pg_lo_tell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(pos)
 }
 
-pub fn pg_lo_truncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_lo_truncate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, lofd)) = lob_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3639,7 +3640,7 @@ pub fn pg_lo_truncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(rc == 0)
 }
 
-pub fn pg_lo_import(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_lo_import(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let n = nargs(vm);
     // the C parser accepts "OP|z" or "P|z" quietly; `P` is a path, so a null
     // gets the string deprecation and scalars coerce
@@ -3705,7 +3706,7 @@ pub fn pg_lo_import(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     oid_value(oid)
 }
 
-pub fn pg_lo_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_lo_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let n = nargs(vm);
     // the C parser tries "OlP", "OSP", "lP", "SP" and only reports a count
     // error when every one of them fails to *parse*. `$oid` accepts an int or
@@ -3829,7 +3830,7 @@ pub fn pg_lo_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { libpq::lo_export(conn, oid, cf.as_ptr()) } != -1)
 }
 
-pub fn pg_change_password(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_change_password(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -3854,7 +3855,7 @@ pub fn pg_change_password(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(ok)
 }
 
-pub fn pg_close_stmt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_close_stmt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -3875,7 +3876,7 @@ pub fn pg_close_stmt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     make_result(vm, conn, res).unwrap_or(Zval::Bool(false))
 }
 
-pub fn pg_set_chunked_rows_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_set_chunked_rows_size(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3887,7 +3888,7 @@ pub fn pg_set_chunked_rows_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { libpq::PQsetChunkedRowsMode(conn, size as c_int) } == 1)
 }
 
-pub fn pg_socket_poll(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_socket_poll(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // `php_stream_cast(PHP_STREAM_AS_SOCKETD)`: only the socket ops (and
     // pg_socket's own) answer that cast, so a plain file is "invalid resource
     // socket" rather than a descriptor
@@ -4028,7 +4029,7 @@ fn meta_data(
     Ok(meta)
 }
 
-pub fn pg_meta_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_meta_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -4673,7 +4674,7 @@ fn format_double(d: f64) -> String {
     }
 }
 
-pub fn pg_convert(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_convert(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -4957,7 +4958,7 @@ fn build_insert(
     Some(q)
 }
 
-pub fn pg_insert(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_insert(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -5020,7 +5021,7 @@ pub fn pg_insert(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-pub fn pg_update(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_update(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -5097,7 +5098,7 @@ fn build_update(
     Some(q)
 }
 
-pub fn pg_delete(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_delete(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;
@@ -5166,7 +5167,7 @@ fn build_delete(
     Some(q)
 }
 
-pub fn pg_select(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn pg_select(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = cb_vm(vm);
     let Ok((conn, _)) = conn_arg(vm, args, 0) else {
         return Zval::Null;

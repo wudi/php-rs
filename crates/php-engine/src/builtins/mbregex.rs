@@ -3,6 +3,7 @@
 //!
 //! `shortcut: no pattern cache (MBREX(ht_rc)); every call recompiles`.
 
+use crate::args::Arguments as CallArgs;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Once;
@@ -429,8 +430,8 @@ fn defaults(vm: &Vm) -> (usize, Enc, u32, usize) {
     (st.enc, st.enc_mbfl, st.opts, st.syntax)
 }
 
-fn bytes_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Vec<u8> {
-    match a.get(i) {
+fn bytes_arg(vm: &mut Vm, a: &CallArgs, i: usize) -> Vec<u8> {
+    match a.get(i).as_deref() {
         Some(Zval::Str(s)) => s.to_vec(),
         Some(v) => vm.zval_to_bytes_silent(v),
         None => Vec::new(),
@@ -438,7 +439,7 @@ fn bytes_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Vec<u8> {
 }
 
 /// a `?string $x = null` argument: None when absent or null
-fn opt_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Option<Vec<u8>> {
+fn opt_arg(vm: &mut Vm, a: &CallArgs, i: usize) -> Option<Vec<u8>> {
     if !has_arg(a, i) {
         return None;
     }
@@ -512,7 +513,7 @@ fn add_names(re: &Re, regs: &Regs, s: &[u8], groups: &mut ZArray) {
 
 // -------------------------------------------------------------- functions
 
-fn mb_regex_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_regex_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     match opt_arg(vm, a, 0) {
         None => Zval::Str(ZStr::from(enc_name(vm.ext.mb_regex.enc))),
         Some(name) => match find_encoding(&name) {
@@ -533,7 +534,7 @@ fn mb_regex_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn mb_regex_set_options(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_regex_set_options(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let (_, _, opts, syntax) = defaults(vm);
     let Some(s) = opt_arg(vm, a, 0) else {
         return Zval::Str(ZStr::from(option_string(opts, syntax)));
@@ -548,7 +549,7 @@ fn mb_regex_set_options(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `_php_mb_regex_ereg_exec`
-fn ereg(vm: &mut Vm, a: &mut [Zval], icase: bool) -> Zval {
+fn ereg(vm: &mut Vm, a: &mut CallArgs, icase: bool) -> Zval {
     let pat = bytes_arg(vm, a, 0);
     let (ei, enc, mut opts, syntax) = defaults(vm);
     if pat.is_empty() {
@@ -558,7 +559,7 @@ fn ereg(vm: &mut Vm, a: &mut [Zval], icase: bool) -> Zval {
     if icase {
         opts |= IGNORECASE;
     }
-    let matches = a.get(2).filter(|v| v.is_ref()).cloned();
+    let matches = a.get(2).as_deref().filter(|v| v.is_ref()).cloned();
     if let Some(m) = &matches {
         set_ref(m, Zval::new_arr());
     }
@@ -590,16 +591,16 @@ fn ereg(vm: &mut Vm, a: &mut [Zval], icase: bool) -> Zval {
     Zval::Bool(true)
 }
 
-fn mb_ereg(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_ereg(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ereg(vm, a, false)
 }
 
-fn mb_eregi(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_eregi(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ereg(vm, a, true)
 }
 
 /// `_php_mb_regex_ereg_replace_exec`
-fn ereg_replace(vm: &mut Vm, a: &mut [Zval], icase: bool, is_callable: bool) -> Zval {
+fn ereg_replace(vm: &mut Vm, a: &mut CallArgs, icase: bool, is_callable: bool) -> Zval {
     let f = vm.current_function_name();
     let pat = bytes_arg(vm, a, 0);
     let (ei, enc, dopts, dsyntax) = defaults(vm);
@@ -705,15 +706,15 @@ fn ereg_replace(vm: &mut Vm, a: &mut [Zval], icase: bool, is_callable: bool) -> 
     Zval::Str(ZStr::new(out))
 }
 
-fn mb_ereg_replace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_ereg_replace(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ereg_replace(vm, a, false, false)
 }
 
-fn mb_eregi_replace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_eregi_replace(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ereg_replace(vm, a, true, false)
 }
 
-fn mb_ereg_replace_callback(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_ereg_replace_callback(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ereg_replace(vm, a, false, true)
 }
 
@@ -839,7 +840,7 @@ fn substitute(out: &mut Vec<u8>, s: &[u8], repl: &[u8], re: &Re, regs: &Regs, en
     }
 }
 
-fn mb_split(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_split(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let f = vm.current_function_name();
     let pat = bytes_arg(vm, a, 0);
     let s = bytes_arg(vm, a, 1);
@@ -900,7 +901,7 @@ fn mb_split(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::arr(ZArray::from_list(out))
 }
 
-fn mb_ereg_match(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_ereg_match(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let pat = bytes_arg(vm, a, 0);
     let (ei, enc, dopts, dsyntax) = defaults(vm);
     let (opts, syntax) = match opt_arg(vm, a, 2) {
@@ -937,7 +938,7 @@ fn mb_ereg_match(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `_php_mb_regex_ereg_search_exec`
-fn ereg_search(vm: &mut Vm, a: &mut [Zval], mode: u8) -> Zval {
+fn ereg_search(vm: &mut Vm, a: &mut CallArgs, mode: u8) -> Zval {
     let f = vm.current_function_name();
     let (ei, _, dopts, dsyntax) = defaults(vm);
     let pat = opt_arg(vm, a, 0);
@@ -1027,19 +1028,19 @@ fn ereg_search(vm: &mut Vm, a: &mut [Zval], mode: u8) -> Zval {
     ret
 }
 
-fn mb_ereg_search(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_ereg_search(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ereg_search(vm, a, 0)
 }
 
-fn mb_ereg_search_pos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_ereg_search_pos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ereg_search(vm, a, 1)
 }
 
-fn mb_ereg_search_regs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_ereg_search_regs(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ereg_search(vm, a, 2)
 }
 
-fn mb_ereg_search_init(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_ereg_search_init(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let (ei, enc, dopts, dsyntax) = defaults(vm);
     let s = bytes_arg(vm, a, 0);
     let pat = opt_arg(vm, a, 1);
@@ -1079,7 +1080,7 @@ fn mb_ereg_search_init(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn mb_ereg_search_getregs(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn mb_ereg_search_getregs(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     if vm.ext.mb_regex.search_regs.is_none() || vm.ext.mb_regex.search_str.is_none() {
         return Zval::Bool(false);
     }
@@ -1102,11 +1103,11 @@ fn mb_ereg_search_getregs(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(arr)
 }
 
-fn mb_ereg_search_getpos(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn mb_ereg_search_getpos(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::Long(vm.ext.mb_regex.search_pos as i64)
 }
 
-fn mb_ereg_search_setpos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_ereg_search_setpos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut pos = to_long(&arg(a, 0));
     let len = vm.ext.mb_regex.search_str.as_ref().map(|s| s.len());
     if pos < 0 {

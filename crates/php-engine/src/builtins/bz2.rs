@@ -4,6 +4,7 @@
 //! The codec is libbz2 itself, linked the way ext/bz2 links it (`-lbz2`): the
 //! same calls in the same order give the same bytes and the same error codes.
 
+use crate::args::Arguments as CallArgs;
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
 use super::{arg, has_arg};
@@ -263,7 +264,7 @@ fn bz_stream(vm: &mut Vm, handle: BzHandle, mode: &[u8], fname: &str) -> Stream 
 
 // ------------------------------------------------------------------ bzopen()
 
-fn bzopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bzopen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // zend_parse_parameters "zs": the mode is checked before the file argument
     let mode = if has_arg(args, 1) {
         vm.zval_to_bytes_silent(&arg(args, 1))
@@ -388,7 +389,7 @@ fn bzopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ------------------------------------------------------- bzread() and errors
 
-fn bzread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bzread(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let len = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
     } else {
@@ -418,7 +419,7 @@ const BZ_ERRSTR: u8 = 1;
 const BZ_ERRBOTH: u8 = 2;
 
 /// `php_bz2_error` (bz2.c:600) behind bzerrno/bzerrstr/bzerror.
-fn bz_error(vm: &mut Vm, args: &mut [Zval], opt: u8) -> Zval {
+fn bz_error(vm: &mut Vm, args: &mut CallArgs, opt: u8) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = crate::resource::stream_of(vm, &v) else {
         return Zval::Null;
@@ -444,21 +445,21 @@ fn bz_error(vm: &mut Vm, args: &mut [Zval], opt: u8) -> Zval {
     }
 }
 
-fn bzerrno(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bzerrno(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     bz_error(vm, args, BZ_ERRNO)
 }
 
-fn bzerrstr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bzerrstr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     bz_error(vm, args, BZ_ERRSTR)
 }
 
-fn bzerror(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bzerror(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     bz_error(vm, args, BZ_ERRBOTH)
 }
 
 // ---------------------------------------------- bzcompress()/bzdecompress()
 
-fn bzcompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bzcompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let source = vm.zval_to_bytes_silent(&arg(args, 0));
     let block_size = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
@@ -564,7 +565,7 @@ pub fn bunzip_bytes(data: &[u8]) -> Option<Vec<u8>> {
     Some(dest)
 }
 
-fn bzdecompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bzdecompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let source = vm.zval_to_bytes_silent(&arg(args, 0));
     let small = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     let src_len = source.len();

@@ -8,6 +8,7 @@
 //! splice the parked frames back in, which mirrors Zend linking the fiber's
 //! bottom frame to the resumer (`stack_bottom->prev_execute_data`).
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use corosensei::stack::DefaultStack;
@@ -152,7 +153,7 @@ fn switch_blocked(vm: &mut Vm) -> bool {
     false
 }
 
-fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fiber(vm) else {
         return Zval::Null;
     };
@@ -168,7 +169,7 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let cb = if args.is_empty() {
         Zval::Null
     } else {
-        std::mem::take(&mut args[0])
+        args.take(0).unwrap()
     };
     let Some(mut call) = vm.callable_to_call(fi, &cb, false) else {
         o.drop_borrow();
@@ -295,7 +296,7 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
     t.value
 }
 
-fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn start(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if switch_blocked(vm) {
         return Zval::Null;
     }
@@ -323,7 +324,7 @@ fn start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             call.closure = Some(c);
         }
     }
-    start_with(vm, &o, call, args.iter().cloned().collect(), false)
+    start_with(vm, &o, call, args.to_vec(), false)
 }
 
 /// `zend_fiber_init_context` + `zend_fiber_resume_internal`, shared by
@@ -513,7 +514,7 @@ fn gc_dtor_run(mut vm: &mut Vm, yielder: &Yielder<ContextTransfer, ContextTransf
     }
 }
 
-fn suspend(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn suspend(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = vm.ext.fiber_chain.last().cloned() else {
         return fiber_error(vm, "Cannot suspend outside of a fiber");
     };
@@ -549,7 +550,7 @@ fn suspend(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     t.value
 }
 
-fn resume(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn resume(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if switch_blocked(vm) {
         return Zval::Null;
     }
@@ -572,7 +573,7 @@ fn resume(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
-fn throw(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn throw(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if switch_blocked(vm) {
         return Zval::Null;
     }
@@ -595,32 +596,32 @@ fn throw(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
-fn is_started(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn is_started(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(o) = this_fiber(vm) else {
         return Zval::Null;
     };
     Zval::Bool(status(&o) != Status::Init)
 }
-fn is_suspended(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn is_suspended(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(o) = this_fiber(vm) else {
         return Zval::Null;
     };
     Zval::Bool(status(&o) == Status::Suspended)
 }
-fn is_running(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn is_running(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(o) = this_fiber(vm) else {
         return Zval::Null;
     };
     Zval::Bool(status(&o) == Status::Running)
 }
-fn is_terminated(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn is_terminated(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(o) = this_fiber(vm) else {
         return Zval::Null;
     };
     Zval::Bool(status(&o) == Status::Dead)
 }
 
-fn get_return(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn get_return(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(o) = this_fiber(vm) else {
         return Zval::Null;
     };
@@ -636,7 +637,7 @@ fn get_return(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     fiber_error(vm, &format!("Cannot get fiber return value: {msg}"))
 }
 
-fn get_current(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn get_current(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match vm.ext.fiber_chain.last() {
         Some(o) => Zval::Obj(o.clone()),
         None => Zval::Null,
@@ -828,7 +829,7 @@ pub(crate) fn abandon_suspended(vm: &mut Vm) {
     }
 }
 
-fn fiber_error_construct(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fiber_error_construct(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let name = vm
         .this()
         .map(|o| o.ce().name.to_string_lossy())
@@ -887,8 +888,11 @@ pub fn gc_values(d: &FiberData, f: &mut dyn FnMut(&Zval, Option<&ZObj>)) {
     }
     let frames = d.saved_frames.iter().chain(d.caller_frames.iter());
     for fr in frames {
-        for v in fr.slots.iter().chain(fr.args.iter()) {
+        for v in &fr.slots {
             f(v, None);
+        }
+        for v in &fr.args {
+            f(&v, None);
         }
         if let Some(t) = &fr.this {
             f(&Zval::Null, Some(t));

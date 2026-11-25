@@ -2,6 +2,7 @@
 //! ext/standard/user_filters.c: the stream filter chain and the built-in
 //! filters it dispatches to.
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -851,9 +852,9 @@ pub fn sync_bucket_data(vm: &mut crate::vm::Vm, o: &crate::object::ZObj) {
 
 /// `php_user_filter::filter` (user_filters.c:40): the base class body reports
 /// PSFS_ERR_FATAL, a subclass overrides it. Its "rrzb" ZPP still validates.
-fn uf_filter(vm: &mut crate::vm::Vm, args: &mut [Zval]) -> Zval {
+fn uf_filter(vm: &mut crate::vm::Vm, args: &mut CallArgs) -> Zval {
     for i in [1, 2] {
-        let v = args.get(i - 1).cloned().unwrap_or(Zval::Null);
+        let v = args.get(i - 1).as_deref().cloned().unwrap_or(Zval::Null);
         if !matches!(v, Zval::Resource(_)) {
             vm.arg_type_error(
                 i,
@@ -865,11 +866,11 @@ fn uf_filter(vm: &mut crate::vm::Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(PSFS_ERR_FATAL)
 }
 
-fn uf_on_create(_vm: &mut crate::vm::Vm, _args: &mut [Zval]) -> Zval {
+fn uf_on_create(_vm: &mut crate::vm::Vm, _args: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
-fn uf_on_close(_vm: &mut crate::vm::Vm, _args: &mut [Zval]) -> Zval {
+fn uf_on_close(_vm: &mut crate::vm::Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 

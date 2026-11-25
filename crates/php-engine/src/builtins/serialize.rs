@@ -8,6 +8,7 @@
 //! unwrapped by a fixup pass before the result (or any `__wakeup` /
 //! `__unserialize` call) becomes visible.
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -691,7 +692,7 @@ pub fn serialize_value(vm: &mut Vm, v: &Zval) -> Option<ZStr> {
     Some(ZStr::new(buf))
 }
 
-fn serialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn serialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     match serialize_value(vm, &v) {
         Some(s) => Zval::Str(s),
@@ -2191,7 +2192,7 @@ pub fn unserialize_with_options(
     result.unref()
 }
 
-fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = match arg(args, 0) {
         Zval::Str(s) => s,
         v => vm.to_zstr(&v).unwrap_or_default(),

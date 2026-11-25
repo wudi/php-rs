@@ -1,5 +1,6 @@
 //! Method bodies for the `DOM*` classes.
 
+use crate::args::Arguments as CallArgs;
 use std::os::raw::c_int;
 
 use super::document::{self, LoadMode};
@@ -12,18 +13,18 @@ use crate::object::ZObj;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-fn arg_bytes(vm: &mut Vm, a: &[Zval], i: usize) -> Vec<u8> {
+fn arg_bytes(vm: &mut Vm, a: &CallArgs, i: usize) -> Vec<u8> {
     zstr_bytes(vm, &arg(a, i))
 }
 
-fn arg_opt_bytes(vm: &mut Vm, a: &[Zval], i: usize) -> Option<Vec<u8>> {
+fn arg_opt_bytes(vm: &mut Vm, a: &CallArgs, i: usize) -> Option<Vec<u8>> {
     match arg(a, i) {
         Zval::Null => None,
         v => Some(zstr_bytes(vm, &v)),
     }
 }
 
-fn arg_long(a: &[Zval], i: usize) -> i64 {
+fn arg_long(a: &CallArgs, i: usize) -> i64 {
     match arg(a, i) {
         Zval::Long(l) => l,
         Zval::Null => 0,
@@ -65,28 +66,28 @@ fn this_node_unset_err(vm: &mut Vm) -> Option<(ZObj, *mut ffi::xmlNode)> {
 
 // ---- DOMNode ---------------------------------------------------------------------------------
 
-pub fn m_has_child_nodes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn m_has_child_nodes(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((_o, n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
     Zval::Bool(!node_children(n).is_null())
 }
 
-pub fn m_has_attributes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn m_has_attributes(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((_o, n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
     Zval::Bool(!unsafe { ffi::php_dom_shim_node_properties(n) }.is_null())
 }
 
-pub fn m_get_line_no(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn m_get_line_no(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((_o, n)) = this_node_unset_err(vm) else {
         return Zval::Long(0);
     };
     Zval::Long(unsafe { ffi::php_dom_shim_node_line(n) } as i64)
 }
 
-pub fn m_get_node_path(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn m_get_node_path(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((_o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
@@ -98,7 +99,7 @@ pub fn m_get_node_path(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     opt_bstr(bytes)
 }
 
-pub fn m_clone_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_clone_node(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
@@ -119,7 +120,7 @@ pub fn m_clone_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     cloned
 }
 
-pub fn m_is_same_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_is_same_node(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, _n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
@@ -129,7 +130,7 @@ pub fn m_is_same_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(ZObj::ptr_eq(&o, &other))
 }
 
-pub fn m_is_equal_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_is_equal_node(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
@@ -143,7 +144,7 @@ pub fn m_is_equal_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(nodes_equal(vm, n, on, modern))
 }
 
-pub fn m_normalize(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn m_normalize(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
@@ -154,7 +155,7 @@ pub fn m_normalize(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn m_get_root_node(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn m_get_root_node(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((o, mut n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
@@ -168,7 +169,7 @@ pub fn m_get_root_node(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     create_related(vm, n, &o)
 }
 
-pub fn m_contains(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_contains(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
@@ -200,7 +201,7 @@ pub fn m_contains(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-pub fn m_compare_document_position(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_compare_document_position(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Long(0);
     };
@@ -336,7 +337,7 @@ fn attr_eq(a: *mut ffi::xmlAttr, b: *mut ffi::xmlAttr) -> bool {
         && node_content_bytes(a) == node_content_bytes(b)
 }
 
-pub fn m_is_supported(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_is_supported(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let feature = arg_bytes(vm, a, 0);
     let version = arg_bytes(vm, a, 1);
     Zval::Bool(has_feature(&feature, &version))
@@ -354,7 +355,7 @@ pub fn has_feature(feature: &[u8], version: &[u8]) -> bool {
     false
 }
 
-pub fn m_lookup_namespace_uri(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_lookup_namespace_uri(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
@@ -451,7 +452,7 @@ fn modern_namespace_uri(node: ffi::xmlNodePtr, prefix: &[u8]) -> Option<Vec<u8>>
     None
 }
 
-pub fn m_lookup_prefix(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_lookup_prefix(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
@@ -507,7 +508,7 @@ fn modern_namespace_prefix(node: ffi::xmlNodePtr, href: &[u8]) -> Option<Vec<u8>
     None
 }
 
-pub fn m_is_default_namespace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_is_default_namespace(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
@@ -537,7 +538,7 @@ pub fn m_is_default_namespace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(ns_href(ns_ptr).as_deref() == Some(ns.as_slice()))
 }
 
-pub fn m_sleep(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn m_sleep(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     if let Some(o) = this_obj(vm) {
         vm.throw_error("Exception", format!(
             "Serialization of '{}' is not allowed, unless serialization methods are implemented in a subclass",
@@ -547,7 +548,7 @@ pub fn m_sleep(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn m_wakeup(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn m_wakeup(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     if let Some(o) = this_obj(vm) {
         vm.throw_error("Exception", format!(
             "Unserialization of '{}' is not allowed, unless unserialization methods are implemented in a subclass",
@@ -1056,7 +1057,7 @@ fn splice_node(
     unsafe { ffi::php_dom_shim_pre_insert(parent, node, before, i32::from(follows_spec(owner))) }
 }
 
-pub fn m_append_child(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_append_child(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
@@ -1128,7 +1129,7 @@ pub fn m_append_child(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn m_insert_before(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_insert_before(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
@@ -1213,7 +1214,7 @@ pub fn m_insert_before(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn m_remove_child(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_remove_child(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
@@ -1234,7 +1235,7 @@ pub fn m_remove_child(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Obj(child_obj)
 }
 
-pub fn m_replace_child(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_replace_child(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
@@ -1545,7 +1546,7 @@ fn c14n_query(
     Some(result)
 }
 
-fn canonicalize(vm: &mut Vm, a: &mut [Zval], file: bool) -> Zval {
+fn canonicalize(vm: &mut Vm, a: &mut CallArgs, file: bool) -> Zval {
     let offset = usize::from(file);
     let filename = file.then(|| arg_bytes(vm, a, 0));
     if filename.as_ref().is_some_and(|name| name.contains(&0)) {
@@ -1788,11 +1789,11 @@ impl Drop for LibxmlNamespaceDeclarations {
     }
 }
 
-pub fn m_c14n(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_c14n(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     canonicalize(vm, a, false)
 }
 
-pub fn m_c14n_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn m_c14n_file(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     canonicalize(vm, a, true)
 }
 
@@ -1807,7 +1808,7 @@ fn this_doc(vm: &mut Vm) -> Option<(ZObj, *mut ffi::xmlDoc)> {
     Some((o, doc))
 }
 
-pub fn doc_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1878,7 +1879,7 @@ fn parse_into(
     Zval::Bool(true)
 }
 
-pub fn doc_load_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_load_xml(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -1890,7 +1891,7 @@ pub fn doc_load_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     parse_into(vm, &o, LoadMode::String, &source, arg_long(a, 1), false)
 }
 
-pub fn doc_load(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_load(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -1906,7 +1907,7 @@ pub fn doc_load(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     parse_into(vm, &o, LoadMode::File, &source, arg_long(a, 1), false)
 }
 
-pub fn doc_load_html(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_load_html(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -1918,7 +1919,7 @@ pub fn doc_load_html(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     parse_into(vm, &o, LoadMode::String, &source, arg_long(a, 1), true)
 }
 
-pub fn doc_load_html_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_load_html_file(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -1934,7 +1935,7 @@ pub fn doc_load_html_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     parse_into(vm, &o, LoadMode::File, &source, arg_long(a, 1), true)
 }
 
-pub fn doc_save_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_save_xml(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -1965,7 +1966,7 @@ pub fn doc_save_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn doc_save_html(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_save_html(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -1983,7 +1984,7 @@ pub fn doc_save_html(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     super::save_html_value(vm, &o, node)
 }
 
-pub fn doc_save_html_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_save_html_file(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -2025,7 +2026,7 @@ pub fn doc_save_html_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(i64::from(bytes))
 }
 
-pub fn doc_save(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_save(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2074,7 +2075,7 @@ fn write_file_with(
 
 // creation
 
-pub fn doc_create_element(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_create_element(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2122,7 +2123,7 @@ pub fn doc_create_element(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ret_obj(vm, &o, node)
 }
 
-pub fn doc_create_element_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_create_element_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2178,7 +2179,7 @@ pub fn doc_create_element_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ret_obj(vm, &o, node)
 }
 
-pub fn doc_create_text_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_create_text_node(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2188,7 +2189,7 @@ pub fn doc_create_text_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ret_obj(vm, &o, node)
 }
 
-pub fn doc_create_comment(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_create_comment(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2198,7 +2199,7 @@ pub fn doc_create_comment(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ret_obj(vm, &o, node)
 }
 
-pub fn doc_create_cdata_section(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_create_cdata_section(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2228,7 +2229,7 @@ pub fn doc_create_cdata_section(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ret_obj(vm, &o, node)
 }
 
-pub fn doc_create_pi(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_create_pi(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2264,7 +2265,7 @@ pub fn doc_create_pi(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ret_obj(vm, &o, node)
 }
 
-pub fn doc_create_fragment(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn doc_create_fragment(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2272,7 +2273,7 @@ pub fn doc_create_fragment(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     ret_obj(vm, &o, node)
 }
 
-pub fn doc_create_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_create_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2290,7 +2291,7 @@ pub fn doc_create_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ret_obj(vm, &o, node as *mut ffi::xmlNode)
 }
 
-pub fn doc_create_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_create_attribute_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2378,7 +2379,7 @@ pub fn doc_create_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ret_obj(vm, &o, attr as *mut ffi::xmlNode)
 }
 
-pub fn doc_create_entity_reference(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_create_entity_reference(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2398,7 +2399,7 @@ pub fn doc_create_entity_reference(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // queries
 
-pub fn doc_get_elements_by_tag_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_get_elements_by_tag_name(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2414,7 +2415,7 @@ pub fn doc_get_elements_by_tag_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     nodelist::new_collection_list(vm, &o, base, ListKind::TagName(name, follows_spec(&o)))
 }
 
-pub fn doc_get_elements_by_tag_name_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_get_elements_by_tag_name_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2436,7 +2437,7 @@ pub fn doc_get_elements_by_tag_name_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     nodelist::new_collection_list(vm, &o, base, ListKind::TagNameNs(ns, local))
 }
 
-pub fn doc_get_element_by_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_get_element_by_id(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Null;
     };
@@ -2472,7 +2473,7 @@ pub fn doc_get_element_by_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // import / adopt / register
 
-pub fn doc_import_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_import_node(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2549,7 +2550,7 @@ pub fn doc_import_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     create_object_in(vm, cloned, d)
 }
 
-pub fn doc_adopt_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_adopt_node(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2620,7 +2621,7 @@ fn adopt_modern_node(node: ffi::xmlNodePtr, source: &Rc<DocRef>, target: &Rc<Doc
     target.bump();
 }
 
-pub fn doc_register_node_class(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_register_node_class(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2704,7 +2705,7 @@ pub fn doc_register_node_class(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // validation
 
-pub fn doc_validate(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn doc_validate(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2722,7 +2723,7 @@ pub fn doc_validate(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(ok == 1)
 }
 
-pub fn doc_xinclude(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_xinclude(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2787,13 +2788,13 @@ fn strip_xinclude_wrappers(doc: *mut ffi::xmlNode) {
     }
 }
 
-pub fn doc_normalize_document(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn doc_normalize_document(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     m_normalize(vm, _a)
 }
 
 /// `DOMDocument::schemaValidate(string $filename, int $flags = 0)` /
 /// `schemaValidateSource(string $source, int $flags = 0)`.
-fn schema_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
+fn schema_validate(vm: &mut Vm, a: &mut CallArgs, is_file: bool) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2851,17 +2852,17 @@ fn schema_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
     Zval::Bool(r == 0)
 }
 
-pub fn doc_schema_validate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_schema_validate(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     schema_validate(vm, a, true)
 }
 
-pub fn doc_schema_validate_source(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_schema_validate_source(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     schema_validate(vm, a, false)
 }
 
 /// `DOMDocument::relaxNGValidate(string $filename)` /
 /// `relaxNGValidateSource(string $source)`.
-fn relaxng_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
+fn relaxng_validate(vm: &mut Vm, a: &mut CallArgs, is_file: bool) -> Zval {
     let Some((o, docp)) = this_doc(vm) else {
         return Zval::Bool(false);
     };
@@ -2901,23 +2902,23 @@ fn relaxng_validate(vm: &mut Vm, a: &mut [Zval], is_file: bool) -> Zval {
     Zval::Bool(r == 0)
 }
 
-pub fn doc_relaxng_validate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_relaxng_validate(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     relaxng_validate(vm, a, true)
 }
 
-pub fn doc_relaxng_validate_source(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_relaxng_validate_source(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     relaxng_validate(vm, a, false)
 }
 
 // parent-node helpers on a document
 
-pub fn doc_append(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_append(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     parent_node_op(vm, a, ParentOp::Append)
 }
-pub fn doc_prepend(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_prepend(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     parent_node_op(vm, a, ParentOp::Prepend)
 }
-pub fn doc_replace_children(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_replace_children(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     parent_node_op(vm, a, ParentOp::Replace)
 }
 
@@ -2925,7 +2926,7 @@ pub fn doc_replace_children(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 /// document's node class or a string; the error names the class
 /// (`DOMNode|string` for the legacy API, `Dom\Node|string` for the modern one)
 /// and carries no parameter name because the parameter is variadic.
-fn check_node_list_types(vm: &mut Vm, o: &ZObj, a: &[Zval]) -> bool {
+fn check_node_list_types(vm: &mut Vm, o: &ZObj, a: &CallArgs) -> bool {
     let class = if follows_spec(o) {
         "Dom\\Node"
     } else {
@@ -2976,7 +2977,7 @@ pub enum ParentOp {
 fn convert_nodes(
     vm: &mut Vm,
     o: &ZObj,
-    a: &[Zval],
+    a: &CallArgs,
     context: *mut ffi::xmlNode,
 ) -> (*mut ffi::xmlNode, bool) {
     let docnode = if matches!(
@@ -3000,7 +3001,7 @@ fn convert_nodes(
         let _ = vm;
     };
     if a.len() == 1 {
-        return match a[0].deref() {
+        return match (*a.at(0)).deref() {
             Zval::Obj(x) => {
                 let n = node_of(&x).unwrap_or(std::ptr::null_mut());
                 adopt(vm, n);
@@ -3046,7 +3047,7 @@ fn convert_nodes(
 }
 
 /// `dom_parent_node_append` / `prepend` / `replace_children`.
-pub fn parent_node_op(vm: &mut Vm, a: &mut [Zval], op: ParentOp) -> Zval {
+pub fn parent_node_op(vm: &mut Vm, a: &mut CallArgs, op: ParentOp) -> Zval {
     let Some((o, parent)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
@@ -3087,19 +3088,19 @@ pub fn parent_node_op(vm: &mut Vm, a: &mut [Zval], op: ParentOp) -> Zval {
     Zval::Null
 }
 
-pub fn parent_node_append(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn parent_node_append(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     parent_node_op(vm, a, ParentOp::Append)
 }
-pub fn parent_node_prepend(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn parent_node_prepend(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     parent_node_op(vm, a, ParentOp::Prepend)
 }
-pub fn parent_node_replace_children(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn parent_node_replace_children(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     parent_node_op(vm, a, ParentOp::Replace)
 }
 
 // ---- child-node (remove/before/after/replaceWith) --------------------------------------------
 
-pub fn child_node_remove(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn child_node_remove(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
@@ -3114,15 +3115,15 @@ pub fn child_node_remove(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn child_node_before(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn child_node_before(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     child_node_insert(vm, a, true)
 }
 
-pub fn child_node_after(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn child_node_after(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     child_node_insert(vm, a, false)
 }
 
-fn child_node_insert(vm: &mut Vm, a: &mut [Zval], before: bool) -> Zval {
+fn child_node_insert(vm: &mut Vm, a: &mut CallArgs, before: bool) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
@@ -3175,7 +3176,7 @@ fn child_node_insert(vm: &mut Vm, a: &mut [Zval], before: bool) -> Zval {
     Zval::Null
 }
 
-pub fn child_node_replace_with(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn child_node_replace_with(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
@@ -3227,7 +3228,7 @@ fn this_element(vm: &mut Vm) -> Option<(ZObj, *mut ffi::xmlNode)> {
     Some((o, n))
 }
 
-pub fn element_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -3320,7 +3321,7 @@ fn ns_decl_by_prefix(elem: *mut ffi::xmlNode, prefix: Option<&[u8]>) -> *mut ffi
     std::ptr::null_mut()
 }
 
-pub fn element_get_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_get_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Str(ZStr::empty());
     };
@@ -3455,7 +3456,7 @@ fn remove_attribute_node(attr: ffi::xmlAttrPtr) -> bool {
     true
 }
 
-pub fn element_set_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_set_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -3503,7 +3504,7 @@ pub fn element_set_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     create_related(vm, attr as *mut ffi::xmlNode, &o)
 }
 
-pub fn element_remove_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_remove_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -3519,7 +3520,7 @@ pub fn element_remove_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn element_has_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_has_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Bool(false);
     };
@@ -3534,7 +3535,7 @@ pub fn element_has_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(!unsafe { ffi::xmlHasProp(n, cname.as_ptr()) }.is_null())
 }
 
-pub fn element_get_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_get_attribute_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Str(ZStr::empty());
     };
@@ -3568,7 +3569,7 @@ fn attribute_ns_value(
     v
 }
 
-pub fn element_set_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_set_attribute_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -3646,7 +3647,7 @@ pub fn element_set_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn element_remove_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_remove_attribute_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -3686,7 +3687,7 @@ pub fn element_remove_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn element_has_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_has_attribute_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Bool(false);
     };
@@ -3695,7 +3696,7 @@ pub fn element_has_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(attribute_ns_value(n, uri.as_deref(), &name, follows_spec(&o)).is_some())
 }
 
-pub fn element_get_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_get_attribute_node(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -3728,7 +3729,7 @@ pub fn element_get_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     create_object_in(vm, attr as *mut ffi::xmlNode, d)
 }
 
-pub fn element_get_attribute_node_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_get_attribute_node_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -3770,7 +3771,7 @@ pub fn element_get_attribute_node_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     create_object_in(vm, attr as *mut ffi::xmlNode, d)
 }
 
-pub fn element_set_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_set_attribute_node(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -3851,7 +3852,7 @@ pub fn element_set_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn element_remove_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_remove_attribute_node(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -3876,7 +3877,7 @@ pub fn element_remove_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Obj(attr_obj)
 }
 
-pub fn element_get_attribute_names(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn element_get_attribute_names(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::arr(crate::array::ZArray::new());
     };
@@ -3901,7 +3902,7 @@ pub fn element_get_attribute_names(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-pub fn element_get_elements_by_tag_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_get_elements_by_tag_name(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     // `dom_element_get_elements_by_tag_name` only reads `DOM_GET_THIS_INTERN`
     // and uses it as the map's base object, so a Document is a valid `this`
     // (its descendants are every element in the document).
@@ -3917,7 +3918,7 @@ pub fn element_get_elements_by_tag_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     nodelist::new_collection_list(vm, &o, n, ListKind::TagName(name, follows_spec(&o)))
 }
 
-pub fn element_get_elements_by_tag_name_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_get_elements_by_tag_name_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
@@ -3934,7 +3935,7 @@ pub fn element_get_elements_by_tag_name_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval 
     nodelist::new_collection_list(vm, &o, n, ListKind::TagNameNs(ns, local))
 }
 
-pub fn element_toggle_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_toggle_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Bool(false);
     };
@@ -4032,12 +4033,12 @@ fn set_id_impl(vm: &mut Vm, attr_name: &[u8], ns: Option<&[u8]>, enabled: bool) 
     Zval::Null
 }
 
-pub fn element_set_id_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_set_id_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = arg_bytes(vm, a, 0);
     set_id_impl(vm, &name, None, crate::vm::ops::truthy(&arg(a, 1)))
 }
 
-pub fn element_set_id_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_set_id_attribute_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let uri = arg_opt_bytes(vm, a, 0);
     let name = arg_bytes(vm, a, 1);
     set_id_impl(
@@ -4048,7 +4049,7 @@ pub fn element_set_id_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     )
 }
 
-pub fn element_set_id_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_set_id_attribute_node(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -4068,7 +4069,7 @@ pub fn element_set_id_attribute_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// The `where` argument: legacy takes a string, the modern classes an
 /// `AdjacentPosition` enum.
-fn adjacent_where(vm: &mut Vm, a: &[Zval]) -> Vec<u8> {
+fn adjacent_where(vm: &mut Vm, a: &CallArgs) -> Vec<u8> {
     match arg(a, 0) {
         Zval::Obj(o) => crate::builtins::enums::case_name(&o)
             .as_bytes()
@@ -4156,7 +4157,7 @@ fn insert_adjacent_at(
     Some(())
 }
 
-pub fn element_insert_adjacent_element(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_insert_adjacent_element(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -4173,7 +4174,7 @@ pub fn element_insert_adjacent_element(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn element_insert_adjacent_text(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_insert_adjacent_text(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -4191,7 +4192,7 @@ pub fn element_insert_adjacent_text(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn element_insert_adjacent_html(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_insert_adjacent_html(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((owner, node)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -4256,7 +4257,7 @@ pub fn element_insert_adjacent_html(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `Dom\Node::__construct`: the modern node classes are only created by the
 /// document factories.
-pub fn modern_node_construct(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+pub fn modern_node_construct(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -4267,7 +4268,7 @@ pub fn modern_node_construct(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn attr_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn attr_construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -4288,7 +4289,7 @@ pub fn attr_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn attr_is_id(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn attr_is_id(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((_, node)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
@@ -4334,7 +4335,7 @@ fn cd_unsigned(vm: &mut Vm, o: &ZObj, v: i64) -> Option<u32> {
     Some(v as u32)
 }
 
-pub fn cd_append_data(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn cd_append_data(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_char_data(vm) else {
         return Zval::Bool(false);
     };
@@ -4348,7 +4349,7 @@ pub fn cd_append_data(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn cd_substring_data(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn cd_substring_data(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_char_data(vm) else {
         return Zval::Bool(false);
     };
@@ -4370,7 +4371,7 @@ pub fn cd_substring_data(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::from_slice(&content[start..end]))
 }
 
-pub fn cd_insert_data(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn cd_insert_data(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_char_data(vm) else {
         return Zval::Bool(false);
     };
@@ -4394,7 +4395,7 @@ pub fn cd_insert_data(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn cd_delete_data(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn cd_delete_data(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_char_data(vm) else {
         return Zval::Bool(false);
     };
@@ -4427,7 +4428,7 @@ pub fn cd_delete_data(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn cd_replace_data(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn cd_replace_data(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_char_data(vm) else {
         return Zval::Bool(false);
     };
@@ -4461,7 +4462,7 @@ pub fn cd_replace_data(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn text_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn text_construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -4479,7 +4480,7 @@ pub fn text_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn comment_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn comment_construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -4495,7 +4496,7 @@ pub fn comment_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn cdata_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn cdata_construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -4510,7 +4511,7 @@ pub fn cdata_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn text_split_text(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn text_split_text(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
@@ -4550,7 +4551,7 @@ pub fn text_split_text(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     create_object_in(vm, newnode, d)
 }
 
-pub fn text_is_whitespace(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn text_is_whitespace(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((_o, n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
@@ -4559,7 +4560,7 @@ pub fn text_is_whitespace(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 
 // ---- fragment / PI / entity reference ---------------------------------------------------------
 
-pub fn fragment_construct(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn fragment_construct(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -4568,7 +4569,7 @@ pub fn fragment_construct(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn fragment_append_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn fragment_append_xml(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Bool(false);
     };
@@ -4609,7 +4610,7 @@ pub fn fragment_append_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-pub fn pi_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn pi_construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -4636,7 +4637,7 @@ pub fn pi_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn entity_ref_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn entity_ref_construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -4662,7 +4663,7 @@ fn this_list(vm: &mut Vm) -> Option<ZObj> {
     nodelist::is_list(&o).then_some(o)
 }
 
-pub fn list_item(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn list_item(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_list(vm) else {
         return Zval::Null;
     };
@@ -4670,14 +4671,14 @@ pub fn list_item(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     nodelist::list_item(vm, &o, index)
 }
 
-pub fn list_count(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn list_count(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_list(vm) else {
         return Zval::Long(0);
     };
     Zval::Long(nodelist::list_length(vm, &o))
 }
 
-pub fn list_get_iterator(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn list_get_iterator(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_list(vm) else {
         return Zval::Null;
     };
@@ -4706,7 +4707,7 @@ pub fn list_get_iterator(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     ))
 }
 
-pub fn map_get_named_item(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn map_get_named_item(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_list(vm) else {
         return Zval::Null;
     };
@@ -4714,7 +4715,7 @@ pub fn map_get_named_item(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     nodelist::named_item(vm, &o, &name, None)
 }
 
-pub fn map_get_named_item_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn map_get_named_item_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_list(vm) else {
         return Zval::Null;
     };
@@ -4723,7 +4724,7 @@ pub fn map_get_named_item_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     nodelist::named_item(vm, &o, &name, ns.as_deref())
 }
 
-pub fn iter_construct(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn iter_construct(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     vm.throw_error("Error", "Cannot manually construct InternalIterator");
     Zval::Null
 }
@@ -4733,21 +4734,21 @@ fn this_iter(vm: &mut Vm) -> Option<ZObj> {
     nodelist::is_list_iter(&o).then_some(o)
 }
 
-pub fn iter_current(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn iter_current(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_iter(vm) else {
         return Zval::Null;
     };
     nodelist::iter_current(vm, &o)
 }
 
-pub fn iter_key(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn iter_key(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_iter(vm) else {
         return Zval::Null;
     };
     nodelist::iter_key(&o)
 }
 
-pub fn iter_next(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn iter_next(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_iter(vm) else {
         return Zval::Null;
     };
@@ -4755,14 +4756,14 @@ pub fn iter_next(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn iter_valid(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn iter_valid(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_iter(vm) else {
         return Zval::Bool(false);
     };
     Zval::Bool(nodelist::iter_valid(vm, &o))
 }
 
-pub fn iter_rewind(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn iter_rewind(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_iter(vm) else {
         return Zval::Null;
     };
@@ -4772,7 +4773,7 @@ pub fn iter_rewind(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 
 // ---- XPath ------------------------------------------------------------------------------------
 
-pub fn xpath_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn xpath_construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -4791,27 +4792,27 @@ pub fn xpath_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn xpath_evaluate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn xpath_evaluate(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::xpath::evaluate(vm, a, false)
 }
 
-pub fn xpath_query(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn xpath_query(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::xpath::evaluate(vm, a, true)
 }
 
-pub fn xpath_register_namespace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn xpath_register_namespace(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::xpath::register_namespace(vm, a)
 }
 
-pub fn xpath_register_php_functions(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn xpath_register_php_functions(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::xpath::register_php_functions(vm, a)
 }
 
-pub fn xpath_register_php_function_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn xpath_register_php_function_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::xpath::register_php_function_ns(vm, a)
 }
 
-pub fn xpath_quote(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn xpath_quote(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let input = arg(a, 0);
     let Some(input) = vm.to_zstr(&input) else {
         return Zval::Null;
@@ -4831,13 +4832,13 @@ pub fn xpath_quote(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- DOMImplementation ------------------------------------------------------------------------
 
-pub fn impl_has_feature(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn impl_has_feature(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let f = arg_bytes(vm, a, 0);
     let v = arg_bytes(vm, a, 1);
     Zval::Bool(has_feature(&f, &v))
 }
 
-pub fn impl_create_document_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn impl_create_document_type(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -4852,7 +4853,7 @@ pub fn impl_create_document_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     super::xpath::create_document_type(vm, &o, &qname, &public_id, &system_id)
 }
 
-pub fn impl_create_document(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn impl_create_document(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -4882,7 +4883,7 @@ pub fn new_dom_exception(vm: &mut Vm, msg: &str, code: i64) -> Option<ZObj> {
 // ---- modern Dom\XMLDocument / Dom\HTMLDocument ------------------------------------------------
 
 /// `Dom\XMLDocument::createEmpty(string $version = "1.0", string $encoding = "UTF-8")`.
-pub fn xml_document_create_empty(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn xml_document_create_empty(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let version = if has_arg(a, 0) {
         arg_bytes(vm, a, 0)
     } else {
@@ -4906,16 +4907,16 @@ pub fn xml_document_create_empty(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     create_modern_document(vm, &version, &encoding, false)
 }
 
-pub fn xml_document_create_from_string(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn xml_document_create_from_string(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     modern_parse(vm, a, LoadMode::String, false)
 }
 
-pub fn xml_document_create_from_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn xml_document_create_from_file(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     modern_parse(vm, a, LoadMode::File, false)
 }
 
 /// `Dom\HTMLDocument::createEmpty(string $encoding = "UTF-8")`.
-pub fn html_document_create_empty(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn html_document_create_empty(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let encoding = if has_arg(a, 0) {
         arg_bytes(vm, a, 0)
     } else {
@@ -4930,11 +4931,11 @@ pub fn html_document_create_empty(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     create_modern_document(vm, b"1.0", &encoding, true)
 }
 
-pub fn html_document_create_from_string(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn html_document_create_from_string(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     modern_parse(vm, a, LoadMode::String, true)
 }
 
-pub fn html_document_create_from_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn html_document_create_from_file(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     modern_parse(vm, a, LoadMode::File, true)
 }
 
@@ -5195,7 +5196,7 @@ fn sniff_mime_charset(s: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval {
+fn modern_parse(vm: &mut Vm, a: &mut CallArgs, mode: LoadMode, html: bool) -> Zval {
     let source = arg_bytes(vm, a, 0);
     // `Dom\HTMLDocument::createFromFile` has no explicit empty-path check; its
     // stream open reports "Path must not be empty" instead. The "p" path
@@ -5449,7 +5450,7 @@ fn modern_parse(vm: &mut Vm, a: &mut [Zval], mode: LoadMode, html: bool) -> Zval
 }
 
 /// `Dom\Document::importLegacyNode(DOMNode $node, bool $deep = false)`.
-pub fn doc_import_legacy_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn doc_import_legacy_node(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -5478,7 +5479,7 @@ pub fn doc_import_legacy_node(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `Dom\Element::getElementsByClassName(string $classNames)`.
-pub fn element_get_elements_by_class_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_get_elements_by_class_name(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     // same shape as getElementsByTagName: the base object is whatever `this`
     // is, a Document included
     let Some((o, n)) = this_node_unset_err(vm) else {
@@ -5552,7 +5553,7 @@ fn css_query(
 }
 
 /// `dom_parent_node_query_selector`.
-pub fn parent_node_query_selector(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn parent_node_query_selector(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
@@ -5567,7 +5568,7 @@ pub fn parent_node_query_selector(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `dom_parent_node_query_selector_all`.
-pub fn parent_node_query_selector_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn parent_node_query_selector_all(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
@@ -5586,7 +5587,7 @@ pub fn parent_node_query_selector_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `dom_element_matches`.
-pub fn element_matches(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_matches(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -5598,7 +5599,7 @@ pub fn element_matches(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `dom_element_closest`.
-pub fn element_closest(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn element_closest(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::Null;
     };
@@ -5616,7 +5617,7 @@ pub fn element_closest(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `Dom\HTMLCollection::namedItem(string $key)`: the element with that id or
 /// name attribute.
-pub fn collection_named_item(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn collection_named_item(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_list(vm) else {
         return Zval::Null;
     };
@@ -5679,7 +5680,7 @@ fn validate_token(vm: &mut Vm, token: &[u8]) -> bool {
     true
 }
 
-fn token_arg(vm: &mut Vm, args: &[Zval], index: usize) -> Option<ZStr> {
+fn token_arg(vm: &mut Vm, args: &CallArgs, index: usize) -> Option<ZStr> {
     let token = vm.to_zstr(&arg(args, index))?;
     if token.as_bytes().contains(&0) {
         vm.arg_value_error(index + 1, "must not contain any null bytes");
@@ -5688,9 +5689,9 @@ fn token_arg(vm: &mut Vm, args: &[Zval], index: usize) -> Option<ZStr> {
     Some(token)
 }
 
-fn validated_tokens(vm: &mut Vm, args: &[Zval]) -> Option<Vec<ZStr>> {
+fn validated_tokens(vm: &mut Vm, args: &CallArgs) -> Option<Vec<ZStr>> {
     let mut tokens = Vec::with_capacity(args.len());
-    for (index, value) in args.iter().map(Zval::deref).enumerate() {
+    for (index, value) in args.iter().map(|value| value.deref()).enumerate() {
         let argno = index + 1;
         let Zval::Str(token) = value else {
             let function = vm.current_function_name();
@@ -5719,14 +5720,14 @@ fn validated_tokens(vm: &mut Vm, args: &[Zval]) -> Option<Vec<ZStr>> {
 }
 
 /// `Dom\TokenList::item(int $index)`.
-pub fn token_list_item(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn token_list_item(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
     nodelist::list_item(vm, &o, arg_long(a, 0))
 }
 
-pub fn token_list_contains(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn token_list_contains(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -5739,7 +5740,7 @@ pub fn token_list_contains(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     )
 }
 
-pub fn token_list_add(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn token_list_add(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -5755,7 +5756,7 @@ pub fn token_list_add(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn token_list_remove(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn token_list_remove(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -5773,7 +5774,7 @@ pub fn token_list_remove(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn token_list_toggle(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn token_list_toggle(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -5803,7 +5804,7 @@ pub fn token_list_toggle(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(result.unwrap_or(false))
 }
 
-pub fn token_list_replace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn token_list_replace(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -5826,7 +5827,7 @@ pub fn token_list_replace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(result.unwrap_or(false))
 }
 
-pub fn token_list_supports(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn token_list_supports(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if token_arg(vm, a, 0).is_some() {
         vm.throw_error(
             "TypeError",
@@ -5837,7 +5838,7 @@ pub fn token_list_supports(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `Dom\Implementation::createHTMLDocument(?string $title = null)`.
-pub fn impl_create_html_document(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn impl_create_html_document(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let title = match arg(a, 0) {
         Zval::Null => None,
         v => Some(zstr_bytes(vm, &v)),
@@ -5934,7 +5935,7 @@ pub(super) fn modern_mapper_ns(
 }
 
 /// `Dom\Element::rename` / `Dom\Attr::rename` (`element.c:2146`).
-pub fn node_rename(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn node_rename(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_node_unset_err(vm) else {
         return Zval::Null;
     };
@@ -6097,7 +6098,7 @@ fn write_declared(o: &ZObj, i: usize, v: Zval) {
     }
 }
 
-pub fn element_get_in_scope_namespaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn element_get_in_scope_namespaces(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::arr(crate::array::ZArray::new());
     };
@@ -6106,7 +6107,7 @@ pub fn element_get_in_scope_namespaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     namespaces_value(vm, &o, &entries)
 }
 
-pub fn element_get_descendant_namespaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn element_get_descendant_namespaces(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((o, n)) = this_element(vm) else {
         return Zval::arr(crate::array::ZArray::new());
     };

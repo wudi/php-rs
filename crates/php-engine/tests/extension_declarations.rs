@@ -1,3 +1,4 @@
+use php_engine::args::Arguments as CallArgs;
 use php_engine::extension::{
     ConstantArrayItem, ConstantDefinition, ConstantKey, ConstantValue, ExtensionDefinition,
     ExtensionRegistry, FunctionDefinition, IniAccess, IniDefinition, IniStage, RegistryError,
@@ -7,21 +8,21 @@ use php_engine::{RequestGuard, Vm};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-fn bump(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Zval::Long(value) = args[0].deref() else {
+fn bump(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let Zval::Long(value) = args.at(0).deref() else {
         panic!("argument was not coerced");
     };
-    let Zval::Long(delta) = args[1].deref() else {
+    let Zval::Long(delta) = args.at(1).deref() else {
         panic!("default missing");
     };
     let value = Zval::Long(value + delta);
-    let Zval::Ref(reference) = &args[0] else {
+    let Zval::Ref(reference) = &*args.at(0) else {
         panic!("reference missing");
     };
     reference.set(value.clone());
     value
 }
-fn answer(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn answer(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Long(42)
 }
 static FUNCTIONS: &[FunctionDefinition] = &[FunctionDefinition {

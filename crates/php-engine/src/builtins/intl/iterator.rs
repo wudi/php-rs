@@ -4,6 +4,7 @@
 //! five Iterator methods reproduce the same sequence.
 
 use super::error_reset;
+use crate::args::Arguments as CallArgs;
 use crate::builtins::BuiltinClass;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
@@ -123,7 +124,7 @@ pub fn parts(vm: &mut Vm, bi: ZObj, key_type: i64) -> Zval {
 }
 
 /// `IntlPartsIterator::getBreakIterator`.
-fn parts_bi(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn parts_bi(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -133,7 +134,7 @@ fn parts_bi(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `IntlPartsIterator::getRuleStatus`: forwards to the wrapped iterator.
-fn parts_rule_status(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn parts_rule_status(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -161,7 +162,7 @@ pub fn make(vm: &mut Vm, items: Vec<Zval>) -> Option<Zval> {
 }
 
 /// `INTLITERATOR_METHOD_FETCH_OBJECT`.
-fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
+fn fetch(vm: &mut Vm, a: &CallArgs) -> Option<ZObj> {
     error_reset(vm);
     let o = super::common_obj(vm, a)?;
     if o.native(|d: &mut IterData| d.items.is_none() && d.parts.is_none())
@@ -173,7 +174,7 @@ fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
     Some(o)
 }
 
-fn current(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn current(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -193,7 +194,7 @@ fn current(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn key(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn key(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -214,7 +215,7 @@ fn key(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     )
 }
 
-fn next(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn next(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if let Some(o) = fetch(vm, a) {
         o.native(|d: &mut IterData| match &mut d.parts {
             // `++iter->index > 0` in FE_FETCH: the first fetch only re-reads
@@ -231,7 +232,7 @@ fn next(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn rewind(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn rewind(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if let Some(o) = fetch(vm, a) {
         o.native(|d: &mut IterData| match &mut d.parts {
             Some(p) => parts_rewind(p),
@@ -241,7 +242,7 @@ fn rewind(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn valid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn valid(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
     };

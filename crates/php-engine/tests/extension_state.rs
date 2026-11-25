@@ -1,3 +1,4 @@
+use php_engine::args::Arguments as CallArgs;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -32,18 +33,18 @@ impl Drop for CallbackData {
     }
 }
 
-fn retain_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn retain_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let state = vm.extension_state(b"state-demo").unwrap();
     let data = state.data::<CallbackData>().unwrap().unwrap();
     if let Some(previous) = data.callback.take() {
         state.release(previous).unwrap();
     }
     data.callback
-        .set(Some(state.retain(args[0].clone()).unwrap()));
+        .set(Some(state.retain(args.at(0).to_value()).unwrap()));
     Zval::Null
 }
 
-fn release_callback(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn release_callback(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let state = vm.extension_state(b"state-demo").unwrap();
     let data = state.data::<CallbackData>().unwrap().unwrap();
     if let Some(handle) = data.callback.take() {
@@ -52,7 +53,7 @@ fn release_callback(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn invoke_callback(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn invoke_callback(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let state = vm.extension_state(b"state-demo").unwrap();
     let data = state.data::<CallbackData>().unwrap().unwrap();
     let callback = state.get(data.callback.get().unwrap()).unwrap();
@@ -77,13 +78,13 @@ fn destroy_payload(vm: &mut Vm, object: &ZObj) {
         .unwrap();
     let _ = vm.call_value(&callback, Vec::new());
 }
-fn attach_callback(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Zval::Obj(object) = args[0].deref() else {
+fn attach_callback(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let Zval::Obj(object) = args.at(0).deref() else {
         return Zval::Null;
     };
     object
         .attach_native(CallbackPayload {
-            callback: args[1].clone(),
+            callback: args.at(1).to_value(),
         })
         .unwrap();
     Zval::Null
@@ -111,8 +112,8 @@ impl NativeData for CyclePayload {
         visit(&self.object);
     }
 }
-fn attach_cycle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let value = args[0].deref();
+fn attach_cycle(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let value = args.at(0).deref();
     let Zval::Obj(object) = &value else {
         return Zval::Null;
     };

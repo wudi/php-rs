@@ -1,6 +1,7 @@
 //! ext/pcre (`php_pcre.c`) on top of PCRE2: pattern parsing with delimiters
 //! and modifiers, the compiled-regex cache, and the preg_* functions.
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -765,21 +766,21 @@ fn set_ref(v: &Zval, val: Zval) {
     }
 }
 
-fn preg_match(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn preg_match(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_match(vm, args, false)
 }
-fn preg_match_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn preg_match_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_match(vm, args, true)
 }
 
-fn str_arg(vm: &mut Vm, args: &[Zval], i: usize) -> ZStr {
+fn str_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> ZStr {
     match arg(args, i) {
         Zval::Str(s) => s,
         v => vm.to_zstr(&v).unwrap_or_default(),
     }
 }
 
-fn long_arg(args: &[Zval], i: usize, def: i64) -> i64 {
+fn long_arg(args: &CallArgs, i: usize, def: i64) -> i64 {
     if has_arg(args, i) {
         to_long(&arg(args, i))
     } else {
@@ -788,7 +789,7 @@ fn long_arg(args: &[Zval], i: usize, def: i64) -> i64 {
 }
 
 /// `php_do_pcre_match`.
-fn do_match(vm: &mut Vm, args: &mut [Zval], global: bool) -> Zval {
+fn do_match(vm: &mut Vm, args: &mut CallArgs, global: bool) -> Zval {
     let regex = str_arg(vm, args, 0);
     let subject = str_arg(vm, args, 1);
     let flags = long_arg(args, 3, 0);
@@ -800,8 +801,8 @@ fn do_match(vm: &mut Vm, args: &mut [Zval], global: bool) -> Zval {
         vm.arg_value_error(5, &format!("must be greater than {}", i64::MIN));
         return Zval::Null;
     }
-    let subpats = if args.len() > 2 && args[2].is_ref() {
-        Some(args[2].clone())
+    let subpats = if args.len() > 2 && (*args.at(2)).is_ref() {
+        Some((*args.at(2)).clone())
     } else {
         None
     };
@@ -1293,7 +1294,7 @@ fn replace_in_subject(
     }
 }
 
-fn preg_replace_common(vm: &mut Vm, args: &mut [Zval], is_filter: bool) -> Zval {
+fn preg_replace_common(vm: &mut Vm, args: &mut CallArgs, is_filter: bool) -> Zval {
     let regex = arg(args, 0);
     let replace = arg(args, 1);
     let subject = arg(args, 2);
@@ -1329,15 +1330,15 @@ fn preg_replace_common(vm: &mut Vm, args: &mut [Zval], is_filter: bool) -> Zval 
         }
     };
     if args.len() > 4 {
-        set_ref(&args[4], Zval::Long(rc as i64));
+        set_ref(&(*args.at(4)), Zval::Long(rc as i64));
     }
     ret
 }
 
-fn preg_replace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn preg_replace(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     preg_replace_common(vm, args, false)
 }
-fn preg_filter(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn preg_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     preg_replace_common(vm, args, true)
 }
 
@@ -1403,7 +1404,7 @@ fn preg_replace_func_impl(
     }
 }
 
-fn preg_replace_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn preg_replace_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let regex = arg(args, 0);
     let cb = arg(args, 1);
     let subject = arg(args, 2);
@@ -1416,12 +1417,12 @@ fn preg_replace_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let mut rc = 0usize;
     let r = preg_replace_func_impl(vm, &regex, &call, &subject, limit, flags, &mut rc);
     if args.len() > 4 {
-        set_ref(&args[4], Zval::Long(rc as i64));
+        set_ref(&(*args.at(4)), Zval::Long(rc as i64));
     }
     r
 }
 
-fn preg_replace_callback_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn preg_replace_callback_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let pattern = match arg(args, 0) {
         Zval::Arr(a) => a,
         _ => return Zval::Null,
@@ -1462,12 +1463,12 @@ fn preg_replace_callback_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
     if args.len() > 3 {
-        set_ref(&args[3], Zval::Long(rc as i64));
+        set_ref(&(*args.at(3)), Zval::Long(rc as i64));
     }
     subject
 }
 
-fn preg_split(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn preg_split(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let regex = str_arg(vm, args, 0);
     let subject = str_arg(vm, args, 1);
     let limit_val = long_arg(args, 2, -1);
@@ -1597,7 +1598,7 @@ fn split_impl(vm: &mut Vm, pce: &Pce, subject: &ZStr, mut limit_val: i64, flags:
     Zval::arr(out)
 }
 
-fn preg_quote(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn preg_quote(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = str_arg(vm, args, 0);
     if st.is_empty() {
         return Zval::empty_str();
@@ -1635,7 +1636,7 @@ fn preg_quote(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(out))
 }
 
-fn preg_grep(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn preg_grep(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let regex = str_arg(vm, args, 0);
     let input = match arg(args, 1) {
         Zval::Arr(a) => a,
@@ -1675,11 +1676,11 @@ fn preg_grep(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn preg_last_error(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn preg_last_error(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Long(vm.ext.preg_last_error)
 }
 
-fn preg_last_error_msg(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn preg_last_error_msg(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::from(match vm.ext.preg_last_error {
         PHP_PCRE_NO_ERROR => "No error",
         PHP_PCRE_INTERNAL_ERROR => "Internal error",

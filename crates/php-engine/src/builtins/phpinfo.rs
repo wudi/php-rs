@@ -21,6 +21,7 @@
 //! * `GMP version` reports 6.3.0, the GMP release `ext/gmp`'s behaviour is
 //!   modelled on; php-rs uses `num_bigint`, which has no version to report.
 
+use crate::args::Arguments as CallArgs;
 #[cfg(any(
     feature = "ext-curl",
     feature = "ext-pgsql",
@@ -2106,7 +2107,7 @@ fn print_info(vm: &mut Vm, flag: i64) {
     p.flush();
 }
 
-fn phpinfo(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn phpinfo(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let flag = if has_arg(a, 0) {
         crate::vm::ops::to_long(&arg(a, 0))
     } else {
@@ -2116,7 +2117,7 @@ fn phpinfo(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn phpcredits(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn phpcredits(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let flag = if has_arg(a, 0) {
         crate::vm::ops::to_long(&arg(a, 0))
     } else {

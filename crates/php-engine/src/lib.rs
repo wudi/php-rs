@@ -4,6 +4,7 @@
 //! Builtin functions/classes live in `builtins`, with signatures taken from
 //! php-src stub files.
 
+pub mod args;
 pub mod array;
 pub mod builtins;
 pub mod bundle;

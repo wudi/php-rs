@@ -1,6 +1,7 @@
 //! Owned C integer data. Native calls and C declaration parsing are not yet
 //! implemented; this module never exposes a raw pointer to Rust storage.
 use super::{BuiltinClass, arg};
+use crate::args::Arguments as CallArgs;
 use crate::{
     array::Key,
     object::{Extra, ZObj},
@@ -36,7 +37,7 @@ fn object(vm: &mut Vm, data: CData) -> Zval {
     Zval::Obj(o)
 }
 
-fn cdef(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn cdef(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let code = vm.zval_to_bytes_silent(&arg(args, 0));
     if !code.is_empty() || matches!(arg(args, 1), Zval::Str(_)) {
         vm.throw_error(
@@ -51,7 +52,7 @@ fn cdef(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(vm.instantiate_raw(&ce))
 }
 
-fn new_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn new_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if vm.this().is_none() {
         vm.deprecated("Calling FFI::new() statically is deprecated");
         if vm.exception.is_some() {

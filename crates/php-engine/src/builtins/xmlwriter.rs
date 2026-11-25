@@ -4,6 +4,7 @@
 //! `WriterOut` (an in-memory byte buffer for `toMemory()`/`openMemory()`, a PHP
 //! stream otherwise), so one code path covers every construction form.
 
+use crate::args::Arguments as CallArgs;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 use std::rc::Rc;
@@ -108,23 +109,23 @@ fn idx(off: usize, i: usize) -> usize {
     off + i - 1
 }
 
-fn str_arg(vm: &mut Vm, args: &[Zval], off: usize, i: usize) -> Vec<u8> {
+fn str_arg(vm: &mut Vm, args: &CallArgs, off: usize, i: usize) -> Vec<u8> {
     vm.zval_to_bytes_silent(&arg(args, idx(off, i)))
 }
 
-fn opt_arg(vm: &Vm, args: &[Zval], off: usize, i: usize) -> Option<Vec<u8>> {
+fn opt_arg(vm: &Vm, args: &CallArgs, off: usize, i: usize) -> Option<Vec<u8>> {
     match arg(args, idx(off, i)).deref() {
         Zval::Null | Zval::Undef => None,
         v => Some(cbuf(&vm.zval_to_bytes_silent(&v))),
     }
 }
 
-fn bool_arg(_vm: &Vm, args: &[Zval], off: usize, i: usize) -> bool {
+fn bool_arg(_vm: &Vm, args: &CallArgs, off: usize, i: usize) -> bool {
     crate::vm::ops::truthy(&arg(args, idx(off, i)))
 }
 
 /// `ZPP`'s object check: the function form's first argument is the writer.
-fn writer_obj(vm: &mut Vm, args: &[Zval], off: usize) -> Option<ZObj> {
+fn writer_obj(vm: &mut Vm, args: &CallArgs, off: usize) -> Option<ZObj> {
     if off == 0 {
         return this_obj(vm);
     }
@@ -336,7 +337,7 @@ fn create_uri(vm: &mut Vm, uri: &[u8]) -> Option<(ffi::xmlTextWriterPtr, *mut Wr
 
 // ---- methods ---------------------------------------------------------------------------------
 
-fn open_uri(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn open_uri(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let obj = if off == 0 { this_obj(vm) } else { None };
     let uri = str_arg(vm, args, off, 1);
     // Z_PARAM_PATH_STR's `p` type rejects a NUL before anything else
@@ -365,7 +366,7 @@ fn open_uri(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     }
 }
 
-fn to_uri(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn to_uri(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let uri = str_arg(vm, args, 0, 1);
     if uri.is_empty() {
         vm.arg_value_error(1, "must not be empty");
@@ -382,7 +383,7 @@ fn to_uri(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_static(vm, ptr, out, false)
 }
 
-fn open_memory(vm: &mut Vm, _args: &mut [Zval], off: usize) -> Zval {
+fn open_memory(vm: &mut Vm, _args: &mut CallArgs, off: usize) -> Zval {
     let obj = if off == 0 { this_obj(vm) } else { None };
     let Some((ptr, out)) = create_memory() else {
         return Zval::Bool(false);
@@ -396,7 +397,7 @@ fn open_memory(vm: &mut Vm, _args: &mut [Zval], off: usize) -> Zval {
     }
 }
 
-fn to_memory(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn to_memory(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some((ptr, out)) = create_memory() else {
         vm.plain_error("Could not construct libxml writer");
         return Zval::Null;
@@ -404,7 +405,7 @@ fn to_memory(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     new_static(vm, ptr, out, true)
 }
 
-fn to_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn to_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Zval::Resource(r) = &v else {
         vm.arg_type_error(
@@ -427,7 +428,7 @@ fn to_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_static(vm, ptr, out, false)
 }
 
-fn flush(vm: &mut Vm, args: &mut [Zval], off: usize, force_string: bool) -> Zval {
+fn flush(vm: &mut Vm, args: &mut CallArgs, off: usize, force_string: bool) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -465,11 +466,11 @@ fn flush(vm: &mut Vm, args: &mut [Zval], off: usize, force_string: bool) -> Zval
 macro_rules! dual {
     ($( $imp:ident: $m:ident / $f:ident ),* $(,)?) => {
         $(
-            fn $m(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+            fn $m(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                 let _g = xmlrw::VmGuard::enter(vm);
                 $imp(vm, a, 0)
             }
-            fn $f(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+            fn $f(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                 let _g = xmlrw::VmGuard::enter(vm);
                 $imp(vm, a, 1)
             }
@@ -518,50 +519,50 @@ dual! {
     write_dtd_entity: m_write_dtd_entity / xmlwriter_write_dtd_entity,
 }
 
-fn m_open_uri(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_open_uri(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let _g = xmlrw::VmGuard::enter(vm);
     open_uri(vm, a, 0)
 }
 // openUri/openMemory take no writer argument in either form, so the explicit
 // arguments start at index 0 for both (`this_obj` is None in the function
 // form).
-fn xmlwriter_open_uri(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xmlwriter_open_uri(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let _g = xmlrw::VmGuard::enter(vm);
     open_uri(vm, a, 0)
 }
-fn m_open_memory(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_open_memory(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let _g = xmlrw::VmGuard::enter(vm);
     open_memory(vm, a, 0)
 }
-fn xmlwriter_open_memory(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xmlwriter_open_memory(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let _g = xmlrw::VmGuard::enter(vm);
     open_memory(vm, a, 0)
 }
-fn m_flush(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_flush(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let _g = xmlrw::VmGuard::enter(vm);
     flush(vm, a, 0, false)
 }
-fn xmlwriter_flush(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xmlwriter_flush(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let _g = xmlrw::VmGuard::enter(vm);
     flush(vm, a, 1, false)
 }
-fn m_output_memory(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_output_memory(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let _g = xmlrw::VmGuard::enter(vm);
     flush(vm, a, 0, true)
 }
-fn xmlwriter_output_memory(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xmlwriter_output_memory(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let _g = xmlrw::VmGuard::enter(vm);
     flush(vm, a, 1, true)
 }
-fn m_to_memory(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_to_memory(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let _g = xmlrw::VmGuard::enter(vm);
     to_memory(vm, a)
 }
-fn m_to_uri(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_to_uri(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let _g = xmlrw::VmGuard::enter(vm);
     to_uri(vm, a)
 }
-fn m_to_stream(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_to_stream(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let _g = xmlrw::VmGuard::enter(vm);
     to_stream(vm, a)
 }
@@ -570,7 +571,7 @@ fn m_to_stream(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 /// the one-string libxml call.
 fn one_char(
     vm: &mut Vm,
-    args: &mut [Zval],
+    args: &mut CallArgs,
     off: usize,
     subject: Option<&str>,
     f: impl FnOnce(ffi::xmlTextWriterPtr, *const ffi::xmlChar) -> c_int,
@@ -593,7 +594,7 @@ fn one_char(
 /// `php_xmlwriter_end`.
 fn end_call(
     vm: &mut Vm,
-    args: &mut [Zval],
+    args: &mut CallArgs,
     off: usize,
     f: impl FnOnce(ffi::xmlTextWriterPtr) -> c_int,
 ) -> Zval {
@@ -606,7 +607,7 @@ fn end_call(
     done(f(w.ptr))
 }
 
-fn set_indent(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn set_indent(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -617,79 +618,79 @@ fn set_indent(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     Zval::Bool(unsafe { ffi::xmlTextWriterSetIndent(w.ptr, enable as c_int) } == 0)
 }
 
-fn set_indent_string(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn set_indent_string(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     one_char(vm, args, off, None, |w, s| unsafe {
         ffi::xmlTextWriterSetIndentString(w, s)
     })
 }
 
-fn start_comment(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn start_comment(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     no_str_arg(vm, args, off, |w| unsafe {
         ffi::xmlTextWriterStartComment(w)
     })
 }
 
-fn end_comment(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn end_comment(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     end_call(vm, args, off, |w| unsafe {
         ffi::xmlTextWriterEndComment(w)
     })
 }
 
-fn start_cdata(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn start_cdata(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     no_str_arg(vm, args, off, |w| unsafe {
         ffi::xmlTextWriterStartCDATA(w)
     })
 }
 
-fn end_cdata(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn end_cdata(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     end_call(vm, args, off, |w| unsafe { ffi::xmlTextWriterEndCDATA(w) })
 }
 
-fn end_element(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn end_element(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     end_call(vm, args, off, |w| unsafe {
         ffi::xmlTextWriterEndElement(w)
     })
 }
 
-fn full_end_element(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn full_end_element(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     end_call(vm, args, off, |w| unsafe {
         ffi::xmlTextWriterFullEndElement(w)
     })
 }
 
-fn end_attribute(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn end_attribute(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     end_call(vm, args, off, |w| unsafe {
         ffi::xmlTextWriterEndAttribute(w)
     })
 }
 
-fn end_pi(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn end_pi(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     end_call(vm, args, off, |w| unsafe { ffi::xmlTextWriterEndPI(w) })
 }
 
-fn end_document(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn end_document(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     end_call(vm, args, off, |w| unsafe {
         ffi::xmlTextWriterEndDocument(w)
     })
 }
 
-fn end_dtd(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn end_dtd(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     end_call(vm, args, off, |w| unsafe { ffi::xmlTextWriterEndDTD(w) })
 }
 
-fn end_dtd_element(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn end_dtd_element(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     end_call(vm, args, off, |w| unsafe {
         ffi::xmlTextWriterEndDTDElement(w)
     })
 }
 
-fn end_dtd_attlist(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn end_dtd_attlist(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     end_call(vm, args, off, |w| unsafe {
         ffi::xmlTextWriterEndDTDAttlist(w)
     })
 }
 
-fn end_dtd_entity(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn end_dtd_entity(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     end_call(vm, args, off, |w| unsafe {
         ffi::xmlTextWriterEndDTDEntity(w)
     })
@@ -698,7 +699,7 @@ fn end_dtd_entity(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
 /// A call that takes only the writer (`START_CDATA`, `START_COMMENT`).
 fn no_str_arg(
     vm: &mut Vm,
-    args: &mut [Zval],
+    args: &mut CallArgs,
     off: usize,
     f: fn(ffi::xmlTextWriterPtr) -> c_int,
 ) -> Zval {
@@ -711,13 +712,13 @@ fn no_str_arg(
     done(f(w.ptr))
 }
 
-fn start_attribute(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn start_attribute(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     one_char(vm, args, off, Some("attribute name"), |w, s| unsafe {
         ffi::xmlTextWriterStartAttribute(w, s)
     })
 }
 
-fn write_attribute(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn write_attribute(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -732,7 +733,7 @@ fn write_attribute(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     done(unsafe { ffi::xmlTextWriterWriteAttribute(w.ptr, cptr!(&name), cptr!(&content)) })
 }
 
-fn start_attribute_ns(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn start_attribute_ns(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -748,7 +749,7 @@ fn start_attribute_ns(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     done(unsafe { ffi::xmlTextWriterStartAttributeNS(w.ptr, pc(&prefix), cptr!(&name), pc(&uri)) })
 }
 
-fn write_attribute_ns(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn write_attribute_ns(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -773,13 +774,13 @@ fn write_attribute_ns(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     })
 }
 
-fn start_element(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn start_element(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     one_char(vm, args, off, Some("element name"), |w, s| unsafe {
         ffi::xmlTextWriterStartElement(w, s)
     })
 }
 
-fn start_element_ns(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn start_element_ns(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -795,7 +796,7 @@ fn start_element_ns(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     done(unsafe { ffi::xmlTextWriterStartElementNS(w.ptr, pc(&prefix), cptr!(&name), pc(&uri)) })
 }
 
-fn write_element(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn write_element(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -821,7 +822,7 @@ fn write_element(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     }
 }
 
-fn write_element_ns(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn write_element_ns(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -857,13 +858,13 @@ fn write_element_ns(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     }
 }
 
-fn start_pi(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn start_pi(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     one_char(vm, args, off, Some("PI target"), |w, s| unsafe {
         ffi::xmlTextWriterStartPI(w, s)
     })
 }
 
-fn write_pi(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn write_pi(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -878,31 +879,31 @@ fn write_pi(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     done(unsafe { ffi::xmlTextWriterWritePI(w.ptr, cptr!(&name), cptr!(&content)) })
 }
 
-fn write_cdata(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn write_cdata(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     one_char(vm, args, off, None, |w, s| unsafe {
         ffi::xmlTextWriterWriteCDATA(w, s)
     })
 }
 
-fn text(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn text(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     one_char(vm, args, off, None, |w, s| unsafe {
         ffi::xmlTextWriterWriteString(w, s)
     })
 }
 
-fn write_raw(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn write_raw(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     one_char(vm, args, off, None, |w, s| unsafe {
         ffi::xmlTextWriterWriteRaw(w, s)
     })
 }
 
-fn write_comment(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn write_comment(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     one_char(vm, args, off, None, |w, s| unsafe {
         ffi::xmlTextWriterWriteComment(w, s)
     })
 }
 
-fn start_document(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn start_document(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -922,7 +923,7 @@ fn start_document(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     })
 }
 
-fn start_dtd(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn start_dtd(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -935,7 +936,7 @@ fn start_dtd(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     done(unsafe { ffi::xmlTextWriterStartDTD(w.ptr, cptr!(&name), pc(&pubid), pc(&sysid)) })
 }
 
-fn write_dtd(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn write_dtd(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -951,13 +952,13 @@ fn write_dtd(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     })
 }
 
-fn start_dtd_element(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn start_dtd_element(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     one_char(vm, args, off, Some("element name"), |w, s| unsafe {
         ffi::xmlTextWriterStartDTDElement(w, s)
     })
 }
 
-fn write_dtd_element(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn write_dtd_element(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -972,13 +973,13 @@ fn write_dtd_element(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     done(unsafe { ffi::xmlTextWriterWriteDTDElement(w.ptr, cptr!(&name), cptr!(&content)) })
 }
 
-fn start_dtd_attlist(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn start_dtd_attlist(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     one_char(vm, args, off, Some("element name"), |w, s| unsafe {
         ffi::xmlTextWriterStartDTDAttlist(w, s)
     })
 }
 
-fn write_dtd_attlist(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn write_dtd_attlist(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -993,7 +994,7 @@ fn write_dtd_attlist(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     done(unsafe { ffi::xmlTextWriterWriteDTDAttlist(w.ptr, cptr!(&name), cptr!(&content)) })
 }
 
-fn start_dtd_entity(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn start_dtd_entity(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };
@@ -1008,7 +1009,7 @@ fn start_dtd_entity(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
     done(unsafe { ffi::xmlTextWriterStartDTDEntity(w.ptr, pe as c_int, cptr!(&name)) })
 }
 
-fn write_dtd_entity(vm: &mut Vm, args: &mut [Zval], off: usize) -> Zval {
+fn write_dtd_entity(vm: &mut Vm, args: &mut CallArgs, off: usize) -> Zval {
     let Some(obj) = writer_obj(vm, args, off) else {
         return Zval::Null;
     };

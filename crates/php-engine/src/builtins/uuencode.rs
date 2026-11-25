@@ -1,6 +1,7 @@
 //! ext/standard/uuencode.c: `convert_uuencode()` / `convert_uudecode()`.
 
 use super::arg;
+use crate::args::Arguments as CallArgs;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -125,7 +126,7 @@ fn uudecode(src: &[u8]) -> Option<Vec<u8>> {
     Some(p)
 }
 
-fn convert_uuencode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn convert_uuencode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = match arg(args, 0) {
         Zval::Str(s) => s.to_vec(),
         v => vm.zval_to_bytes_silent(&v),
@@ -133,7 +134,7 @@ fn convert_uuencode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(uuencode(&st)))
 }
 
-fn convert_uudecode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn convert_uudecode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = match arg(args, 0) {
         Zval::Str(s) => s.to_vec(),
         v => vm.zval_to_bytes_silent(&v),

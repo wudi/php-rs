@@ -1,6 +1,7 @@
 //! `zend_get_property_hook_trampoline`: the internal function behind
 //! `parent::$prop::get()/set()` when the parent property has no hook.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use crate::func::{Func, FuncBody, ParamInfo, acc};
@@ -54,7 +55,7 @@ fn prop_name(vm: &Vm) -> Option<ZStr> {
 }
 
 /// `zend_parent_hook_get_trampoline`: `read_property` with no `__get`.
-fn parent_hook_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn parent_hook_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let (Some(o), Some(prop)) = (vm.this(), prop_name(vm)) else {
         return Zval::Null;
     };
@@ -68,7 +69,7 @@ fn parent_hook_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `zend_parent_hook_set_trampoline`: `write_property` with no `__set`.
-fn parent_hook_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn parent_hook_set(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let (Some(o), Some(prop)) = (vm.this(), prop_name(vm)) else {
         return Zval::Null;
     };

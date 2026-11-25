@@ -1,5 +1,6 @@
 //! Enums (`zend_enum.c`): case objects, cases()/from()/tryFrom().
 
+use crate::args::Arguments as CallArgs;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -173,7 +174,7 @@ fn called_enum(vm: &Vm) -> Option<Rc<ClassEntry>> {
     })
 }
 
-fn cases(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn cases(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(ce) = called_enum(vm) else {
         return Zval::Null;
     };
@@ -193,7 +194,7 @@ fn cases(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(crate::array::ZArray::from_list(out))
 }
 
-fn from_impl(vm: &mut Vm, args: &[Zval], try_: bool) -> Zval {
+fn from_impl(vm: &mut Vm, args: &CallArgs, try_: bool) -> Zval {
     let Some(ce) = called_enum(vm) else {
         return Zval::Null;
     };
@@ -254,10 +255,10 @@ fn from_impl(vm: &mut Vm, args: &[Zval], try_: bool) -> Zval {
     Zval::Null
 }
 
-fn from(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn from(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     from_impl(vm, args, false)
 }
-fn try_from(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn try_from(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     from_impl(vm, args, true)
 }
 

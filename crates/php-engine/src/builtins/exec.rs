@@ -1,5 +1,6 @@
 //! ext/standard exec.c: program execution functions.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use std::os::fd::FromRawFd;
@@ -164,7 +165,7 @@ fn run_shell(cmd: &[u8]) -> Option<(i64, Vec<u8>)> {
 
 use std::os::unix::ffi::OsStrExt;
 
-fn cmd_bytes(vm: &mut Vm, a: &mut [Zval], fname: &str) -> Option<Vec<u8>> {
+fn cmd_bytes(vm: &mut Vm, a: &mut CallArgs, fname: &str) -> Option<Vec<u8>> {
     let b = vm.zval_to_bytes_silent(&arg(a, 0));
     if b.contains(&0) {
         vm.arg_value_error(1, "must not contain any null bytes");
@@ -178,10 +179,10 @@ fn cmd_bytes(vm: &mut Vm, a: &mut [Zval], fname: &str) -> Option<Vec<u8>> {
     Some(b)
 }
 
-fn set_code(args: &[Zval], i: usize, code: i64) {
+fn set_code(args: &CallArgs, i: usize, code: i64) {
     if let Some(v) = args.get(i) {
-        if matches!(v, Zval::Ref(_)) {
-            set_ref(v, Zval::Long(code));
+        if matches!(&*v, Zval::Ref(_)) {
+            set_ref(&v, Zval::Long(code));
         }
     }
 }
@@ -194,13 +195,13 @@ fn set_ref(v: &Zval, val: Zval) {
 
 /// exec/system/passthru share php_exec_ex (exec.c:120). mode: 0 exec,
 /// 1 system, 3 passthru.
-fn php_exec_ex(vm: &mut Vm, args: &mut [Zval], mode: u8, fname: &str) -> Zval {
+fn php_exec_ex(vm: &mut Vm, args: &mut CallArgs, mode: u8, fname: &str) -> Zval {
     let Some(cmd) = cmd_bytes(vm, args, fname) else {
         return Zval::Bool(false);
     };
     // exec's $output: present non-array -> replaced with a fresh array
     // (zend_try_array_init); present array -> appended to.
-    if let Some(Zval::Ref(r)) = args.get(1) {
+    if let Some(Zval::Ref(r)) = args.get(1).as_deref() {
         if !matches!(&*r.borrow(), Zval::Arr(_)) {
             r.set(Zval::Arr(Rc::new(ZArray::new())));
         }
@@ -210,7 +211,7 @@ fn php_exec_ex(vm: &mut Vm, args: &mut [Zval], mode: u8, fname: &str) -> Zval {
             "{fname}(): Unable to fork [{}]",
             String::from_utf8_lossy(&cmd)
         ));
-        if let Some(Zval::Ref(r)) = args.get(1) {
+        if let Some(Zval::Ref(r)) = args.get(1).as_deref() {
             if !matches!(&*r.borrow(), Zval::Arr(_)) {
                 r.set(Zval::Arr(Rc::new(ZArray::new())));
             }
@@ -236,7 +237,7 @@ fn php_exec_ex(vm: &mut Vm, args: &mut [Zval], mode: u8, fname: &str) -> Zval {
                 .last()
                 .map(|l| strip_trailing_ws(l).to_vec())
                 .unwrap_or_default();
-            if let Some(Zval::Ref(r)) = args.get(1) {
+            if let Some(Zval::Ref(r)) = args.get(1).as_deref() {
                 if let Zval::Arr(a) = &mut *r.borrow_mut() {
                     let a = Rc::make_mut(a);
                     for l in &lines {
@@ -276,21 +277,21 @@ fn php_exec_ex(vm: &mut Vm, args: &mut [Zval], mode: u8, fname: &str) -> Zval {
     }
 }
 
-fn php_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn php_exec(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // the popen read that fetches the output clears the stat cache
     vm.ext.stat_cache.clear();
     php_exec_ex(vm, args, 0, "exec")
 }
-fn php_system(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn php_system(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     vm.ext.stat_cache.clear();
     php_exec_ex(vm, args, 1, "system")
 }
-fn php_passthru(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn php_passthru(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     vm.ext.stat_cache.clear();
     php_exec_ex(vm, args, 3, "passthru")
 }
 
-fn php_shell_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn php_shell_exec(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     vm.ext.stat_cache.clear();
     let Some(cmd) = cmd_bytes(vm, args, "shell_exec") else {
         return Zval::Bool(false);
@@ -308,7 +309,7 @@ fn php_shell_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(out))
 }
 
-fn php_escapeshellarg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn php_escapeshellarg(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let b = vm.zval_to_bytes_silent(&arg(args, 0));
     if b.contains(&0) {
         vm.arg_value_error(1, "must not contain any null bytes");
@@ -317,7 +318,7 @@ fn php_escapeshellarg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     escape_shell_arg(vm, &b)
 }
 
-pub(crate) fn php_escapeshellcmd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn php_escapeshellcmd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let b = vm.zval_to_bytes_silent(&arg(args, 0));
     if b.contains(&0) {
         vm.arg_value_error(1, "must not contain any null bytes");
@@ -329,7 +330,7 @@ pub(crate) fn php_escapeshellcmd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     escape_shell_cmd(vm, &b)
 }
 
-fn php_proc_nice(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn php_proc_nice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let pri = crate::vm::ops::to_long(&arg(args, 0)) as libc::c_int;
     unsafe {
         errno::set_errno(errno::Errno(0));
@@ -370,7 +371,7 @@ fn process_arg(vm: &mut Vm, v: &Zval) -> Option<std::rc::Rc<Resource>> {
     Some(r.clone())
 }
 
-fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // command: string -> /bin/sh -c; array -> direct argv
     let mut argv: Option<Vec<Vec<u8>>> = None;
     let command: Vec<u8> = match arg(args, 0) {
@@ -817,7 +818,7 @@ fn proc_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     drop(pty);
 
     // $pipes is by-ref; fresh arrays replace non-arrays like exec's $output
-    if let Some(Zval::Ref(r)) = args.get(2) {
+    if let Some(Zval::Ref(r)) = args.get(2).as_deref() {
         let mut pipes = ZArray::new();
         for (fd, z) in pipe_ends {
             pipes.set(Key::Int(fd as i64), z);
@@ -947,7 +948,7 @@ fn make_pipe(vm: &mut Vm) -> Option<(std::os::unix::io::OwnedFd, std::os::unix::
     })
 }
 
-fn proc_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn proc_get_status(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(r) = process_arg(vm, &arg(args, 0)) else {
         return Zval::Null;
     };
@@ -1002,7 +1003,7 @@ fn proc_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn proc_terminate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn proc_terminate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(r) = process_arg(vm, &arg(args, 0)) else {
         return Zval::Bool(false);
     };
@@ -1020,7 +1021,7 @@ fn proc_terminate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { libc::kill(pid, sig as libc::c_int) == 0 })
 }
 
-fn proc_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn proc_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(r) = process_arg(vm, &arg(args, 0)) else {
         return Zval::Long(-1);
     };
@@ -1068,7 +1069,7 @@ pub(crate) fn close_process(vm: &mut Vm, mut p: crate::resource::ProcessData) ->
 
 // ---- popen / pclose (file.c:774) ------------------------------------------------------------
 
-fn popen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn popen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let command = vm.zval_to_bytes_silent(&arg(args, 0));
     let mode = vm.zval_to_bytes_silent(&arg(args, 1));
     if command.contains(&0) {
@@ -1151,7 +1152,7 @@ fn popen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
-fn pclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pclose(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     // A filter callback still borrows the stream. Reject closing before
     // fetching it, as fclose does, rather than panicking or freeing it in use.

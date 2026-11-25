@@ -7,6 +7,7 @@
 //! XMLReader, libxslt) reports into `LIBXML(error_list)` instead of a PHP
 //! warning without each path knowing about the flag.
 
+use crate::args::Arguments as CallArgs;
 use std::os::raw::{c_char, c_int, c_void};
 
 use super::ffi;
@@ -190,7 +191,7 @@ fn libxml_last_error() -> Option<XmlError> {
     })
 }
 
-pub fn use_internal_errors(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn use_internal_errors(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let previous = vm.ext.libxml.internal;
     let value = arg(a, 0);
     // Z_PARAM_BOOL_OR_NULL: an omitted or null argument only queries
@@ -215,7 +216,7 @@ pub fn use_internal_errors(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(previous)
 }
 
-pub fn get_last_error(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn get_last_error(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let error = if vm.ext.libxml.internal {
         vm.ext.libxml.errors.last().cloned()
     } else {
@@ -227,7 +228,7 @@ pub fn get_last_error(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn get_errors(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn get_errors(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let errors = if vm.ext.libxml.internal {
         vm.ext.libxml.errors.clone()
     } else {
@@ -240,7 +241,7 @@ pub fn get_errors(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-pub fn clear_errors(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn clear_errors(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     unsafe { ffi::xmlResetLastError() };
     vm.ext.libxml.last_rust_error = None;
     if vm.ext.libxml.internal {
@@ -249,13 +250,13 @@ pub fn clear_errors(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn disable_entity_loader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn disable_entity_loader(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let old = vm.ext.libxml.entity_loader_disabled;
     vm.ext.libxml.entity_loader_disabled = !has_arg(a, 0) || crate::vm::ops::truthy(&arg(a, 0));
     Zval::Bool(old)
 }
 
-pub fn set_external_entity_loader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn set_external_entity_loader(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let cb = arg(a, 0);
     if !cb.is_null() {
         if !vm.is_callable(&cb, None) {
@@ -272,7 +273,7 @@ pub fn set_external_entity_loader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-pub fn get_external_entity_loader(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn get_external_entity_loader(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     vm.ext.libxml.entity_loader.clone().unwrap_or(Zval::Null)
 }
 
@@ -530,7 +531,7 @@ unsafe extern "C" fn streams_io_read(
     1
 }
 
-pub fn set_streams_context(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn set_streams_context(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let context = arg(a, 0);
     let Zval::Resource(resource) = context.deref() else {
         vm.arg_type_error(

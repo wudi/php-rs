@@ -7,6 +7,7 @@
 
 use super::icu::{self, U_ZERO_ERROR};
 use super::{U_ILLEGAL_ARGUMENT_ERROR, error_reset, set_custom_msg, set_error_code};
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
@@ -104,7 +105,7 @@ fn set_obj(o: &ZObj, code: i32, msg: Option<String>) {
 }
 
 /// `DATE_FORMAT_METHOD_INIT_VARS` + `DATE_FORMAT_METHOD_FETCH_OBJECT`.
-fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
+fn fetch(vm: &mut Vm, a: &CallArgs) -> Option<ZObj> {
     error_reset(vm);
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
@@ -359,7 +360,7 @@ fn timezone_arg(vm: &mut Vm, v: &Zval, dfo: &ZObj, argno: usize) -> Option<Strin
 }
 
 /// `datefmt_ctor` (dateformat_create.cpp:56).
-fn ctor(vm: &mut Vm, o: &ZObj, a: &[Zval]) -> bool {
+fn ctor(vm: &mut Vm, o: &ZObj, a: &CallArgs) -> bool {
     let locale = match arg(a, 0) {
         Zval::Null => Vec::new(),
         other => vm.zval_to_bytes_silent(&other),
@@ -576,7 +577,7 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &[Zval]) -> bool {
     true
 }
 
-fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -592,7 +593,7 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `datefmt_create` / the static `create`.
-fn create_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_fn(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(ce) = vm.find_class(b"IntlDateFormatter") else {
         return Zval::Null;
@@ -789,7 +790,7 @@ fn zval_to_millis(vm: &mut Vm, o: &ZObj, v: &Zval) -> Option<f64> {
     }
 }
 
-fn format(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn format(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let zarg = arg(a, base);
     let Some(o) = fetch(vm, a) else {
@@ -919,12 +920,12 @@ fn try_long(vm: &mut Vm, v: &Zval) -> Option<i64> {
 /// reads it with `zval_try_get_long`, so a bad type is a TypeError there.
 fn parse_offset_arg(
     vm: &mut Vm,
-    a: &[Zval],
+    a: &CallArgs,
     i: usize,
     text_len: usize,
     strict: bool,
 ) -> Option<(Option<crate::zval::ZRef>, i32)> {
-    match a.get(i) {
+    match a.get(i).as_deref() {
         Some(Zval::Ref(r)) => {
             let val = r.get();
             let l = if strict {
@@ -955,14 +956,14 @@ fn parse_offset_arg(
     }
 }
 
-fn parse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn parse(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     parse_common(vm, a, false)
 }
-fn parse_to_calendar(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn parse_to_calendar(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     parse_common(vm, a, true)
 }
 
-fn parse_common(vm: &mut Vm, a: &mut [Zval], update_calendar: bool) -> Zval {
+fn parse_common(vm: &mut Vm, a: &mut CallArgs, update_calendar: bool) -> Zval {
     let base = super::common_base(vm);
     let text = vm.zval_to_bytes_silent(&arg(a, base));
     let Some(o) = fetch(vm, a) else {
@@ -985,7 +986,7 @@ fn parse_common(vm: &mut Vm, a: &mut [Zval], update_calendar: bool) -> Zval {
     ts.map_or(Zval::Bool(false), |ts| seconds_value(vm, ts))
 }
 
-fn localtime(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn localtime(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let text = vm.zval_to_bytes_silent(&arg(a, base));
     let Some(o) = fetch(vm, a) else {
@@ -1074,7 +1075,7 @@ fn localtime(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- accessors --------------------------------------------------------------------------
 
-fn get_date_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_date_type(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -1084,7 +1085,7 @@ fn get_date_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(o.native(|d: &mut DateFmtData| d.date_type).unwrap_or(0))
 }
 
-fn get_time_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_time_type(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -1094,7 +1095,7 @@ fn get_time_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(o.native(|d: &mut DateFmtData| d.time_type).unwrap_or(0))
 }
 
-fn get_calendar(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_calendar(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -1110,7 +1111,7 @@ fn get_calendar(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `datefmt_set_calendar` (dateformat_attrcpp.cpp:182).
-fn set_calendar(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_calendar(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let cv = arg(a, base);
     let (cal_type, cal_obj): (i64, Option<ZObj>) = match cv.deref() {
@@ -1215,7 +1216,7 @@ fn set_calendar(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `datefmt_get_calendar_object` (dateformat_attrcpp.cpp:154).
-fn get_calendar_object(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_calendar_object(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -1231,7 +1232,7 @@ fn get_calendar_object(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_pattern(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_pattern(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -1256,7 +1257,7 @@ fn get_pattern(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn set_pattern(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_pattern(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let value = vm.zval_to_bytes_silent(&arg(a, base));
     let Some(o) = fetch(vm, a) else {
@@ -1277,7 +1278,7 @@ fn set_pattern(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn get_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_locale(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let type_ = if has_arg(a, base) {
         to_long(&arg(a, base))
@@ -1301,7 +1302,7 @@ fn get_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }))
 }
 
-fn is_lenient(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_lenient(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -1309,7 +1310,7 @@ fn is_lenient(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { icu::udat_isLenient(p) } != 0)
 }
 
-fn set_lenient(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_lenient(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let lenient = crate::vm::ops::truthy(&arg(a, base));
     let Some(o) = fetch(vm, a) else {
@@ -1322,7 +1323,7 @@ fn set_lenient(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `datefmt_get_timezone_id` (dateformat_attrcpp.cpp): the formatter's
 /// calendar carries the zone.
-fn get_timezone_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_timezone_id(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -1349,7 +1350,7 @@ fn get_timezone_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// The formatter's own zone: `datefmt_get_timezone` (dateformat_attrcpp.cpp:59)
 /// clones it, and `IntlTimeZone::createTimeZone(id)` is the same zone.
-fn get_timezone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_timezone(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -1374,7 +1375,7 @@ fn get_timezone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `datefmt_set_timezone` / `IntlDateFormatter::setTimeZone`.
-fn set_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_time_zone(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let tz_v = arg(a, base);
     let Some(o) = fetch(vm, a) else {
@@ -1429,7 +1430,7 @@ fn format_millis(udat: *mut icu::UDateFormat, millis: f64) -> Option<Vec<u8>> {
 }
 
 /// `datefmt_format_object` (dateformat_format_object.cpp:66).
-fn format_object(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn format_object(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let obj_v = arg(a, 0);
     let Zval::Obj(ob) = obj_v.deref() else {
@@ -1658,7 +1659,7 @@ fn format_object(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_code(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);
@@ -1666,7 +1667,7 @@ fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(obj_code(&o) as i64)
 }
 
-fn get_error_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);

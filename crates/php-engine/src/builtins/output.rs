@@ -1,13 +1,14 @@
 //! main/output.c userland functions.
 
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
-fn ob_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ob_start(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if vm.ob_lock_error("ob_start") {
         return Zval::Null;
     }
@@ -117,21 +118,21 @@ fn ob_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn ob_get_contents(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ob_get_contents(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     match vm.ob.last() {
         Some(b) => Zval::Str(ZStr::from_slice(&b.data)),
         None => Zval::Bool(false),
     }
 }
 
-fn ob_get_length(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ob_get_length(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     match vm.ob.last() {
         Some(b) => Zval::Long(b.data.len() as i64),
         None => Zval::Bool(false),
     }
 }
 
-fn ob_get_level(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ob_get_level(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Long(vm.ob.len() as i64)
 }
 
@@ -145,7 +146,7 @@ fn ob_fail(vm: &mut Vm, fname: &str, what: &str, level: usize) -> Zval {
     Zval::Bool(false)
 }
 
-fn ob_get_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ob_get_clean(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(last) = vm.ob.last() else {
         return Zval::Bool(false);
     };
@@ -171,7 +172,7 @@ fn ob_get_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Str(contents)
 }
 
-fn ob_get_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ob_get_flush(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if vm.ob.is_empty() {
         vm.notice(
             "ob_get_flush(): Failed to delete and flush buffer. No buffer to delete or flush",
@@ -197,7 +198,7 @@ fn ob_get_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Str(contents)
 }
 
-fn ob_end_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ob_end_clean(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if vm.ob.is_empty() {
         vm.notice("ob_end_clean(): Failed to delete buffer. No buffer to delete");
         return Zval::Bool(false);
@@ -213,7 +214,7 @@ fn ob_end_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn ob_end_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ob_end_flush(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if vm.ob.is_empty() {
         vm.notice(
             "ob_end_flush(): Failed to delete and flush buffer. No buffer to delete or flush",
@@ -231,7 +232,7 @@ fn ob_end_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn ob_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ob_clean(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if vm.ob.is_empty() {
         vm.notice("ob_clean(): Failed to delete buffer. No buffer to delete");
         return Zval::Bool(false);
@@ -247,7 +248,7 @@ fn ob_clean(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn ob_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ob_flush(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if vm.ob.is_empty() {
         vm.notice("ob_flush(): Failed to flush buffer. No buffer to flush");
         return Zval::Bool(false);
@@ -263,34 +264,34 @@ fn ob_flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn flush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn flush(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     use std::io::Write;
     let _ = vm.out.flush();
     Zval::Null
 }
 
 /// `output_add_rewrite_var()` (main/output.c:1614).
-fn output_add_rewrite_var(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn output_add_rewrite_var(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
     let value = vm.zval_to_bytes_silent(&arg(args, 1));
     crate::builtins::url_scanner::add_var(vm, &name, &value, false);
     Zval::Bool(true)
 }
 
-fn output_reset_rewrite_vars(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn output_reset_rewrite_vars(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     crate::builtins::url_scanner::reset_vars(vm, false);
     Zval::Bool(true)
 }
 
-fn ob_implicit_flush(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ob_implicit_flush(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-fn ob_list_handlers(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ob_list_handlers(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::arr(vm.ob.iter().map(|b| Zval::Str(b.name.clone())).collect())
 }
 
-fn ob_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ob_get_status(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let full = has_arg(args, 0) && crate::vm::ops::truthy(&arg(args, 0));
     let mk = |b: &crate::vm::ObBuffer, level: usize| -> Zval {
         let mut a = ZArray::new();
@@ -332,7 +333,7 @@ fn ob_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn print_dummy(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn print_dummy(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Long(1)
 }
 

@@ -3,6 +3,7 @@
 //! work; the PHP layer chooses the normalizer form and the growth buffer.
 
 use super::icu::{self, U_ZERO_ERROR};
+use crate::args::Arguments as CallArgs;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -116,7 +117,7 @@ fn from_utf16(s: &[u16]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn normalize(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn normalize(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some(input) = vm.to_zstr(&arg(a, 0)) else {
         return Zval::Null;
@@ -196,7 +197,7 @@ fn normalize(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn is_normalized(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_normalized(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let input = vm.zval_to_bytes_silent(&arg(a, 0));
     let form = if has_arg(a, 1) {
@@ -227,7 +228,7 @@ fn is_normalized(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(r != 0)
 }
 
-fn get_raw_decomposition(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_raw_decomposition(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let input = vm.zval_to_bytes_silent(&arg(a, 0));
     let form = if has_arg(a, 1) {

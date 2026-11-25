@@ -6,6 +6,7 @@
 //! the pattern. The shim carries that part; this module is the zval conversion
 //! and the error protocol of msgformat_format.cpp / msgformat_parse.cpp.
 
+use crate::args::Arguments as CallArgs;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_void};
 
@@ -148,7 +149,7 @@ fn errors_set_bytes(vm: &mut Vm, o: &ZObj, code: i32, msg: &[u8]) {
 }
 
 /// `MSG_FORMAT_METHOD_FETCH_OBJECT`.
-fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
+fn fetch(vm: &mut Vm, a: &CallArgs) -> Option<ZObj> {
     error_reset(vm);
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
@@ -291,7 +292,7 @@ pub(crate) fn parse_error_string(pe: &icu::UParseError) -> String {
 // ---- construction -------------------------------------------------------------------------
 
 /// `msgfmt_ctor` (msgformat.cpp:30).
-fn ctor(vm: &mut Vm, o: &ZObj, a: &[Zval]) -> bool {
+fn ctor(vm: &mut Vm, o: &ZObj, a: &CallArgs) -> bool {
     let locale = vm.zval_to_bytes_silent(&arg(a, 0));
     let pattern = vm.zval_to_bytes_silent(&arg(a, 1));
     if !super::check_locale_len(vm, locale.len()) {
@@ -367,7 +368,7 @@ fn ctor_check(vm: &mut Vm, o: &ZObj, msg: &str) {
     }
 }
 
-fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -383,7 +384,7 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `msgfmt_create` / the static `create`.
-fn create_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_fn(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(ce) = vm.find_class(b"MessageFormatter") else {
         return Zval::Null;
@@ -756,7 +757,7 @@ fn do_format(vm: &mut Vm, o: &ZObj, values: &ZArray) -> Zval {
     }
 }
 
-fn format(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn format(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let values = match arg(a, base) {
         Zval::Arr(x) => x,
@@ -768,7 +769,7 @@ fn format(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     do_format(vm, &o, &values)
 }
 
-fn format_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn format_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let locale = vm.zval_to_bytes_silent(&arg(a, 0));
     let pattern = vm.zval_to_bytes_silent(&arg(a, 1));
     let values = match arg(a, 2) {
@@ -889,7 +890,7 @@ fn do_parse(vm: &mut Vm, o: &ZObj, src: &[u8]) -> Zval {
     Zval::arr(out)
 }
 
-fn parse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn parse(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let src = vm.zval_to_bytes_silent(&arg(a, base));
     let Some(o) = fetch(vm, a) else {
@@ -898,7 +899,7 @@ fn parse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     do_parse(vm, &o, &src)
 }
 
-fn parse_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn parse_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let locale = vm.zval_to_bytes_silent(&arg(a, 0));
     let pattern = vm.zval_to_bytes_silent(&arg(a, 1));
     let message = vm.zval_to_bytes_silent(&arg(a, 2));
@@ -933,7 +934,7 @@ fn parse_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- attributes and errors ----------------------------------------------------------------
 
-fn set_pattern(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_pattern(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let pattern = vm.zval_to_bytes_silent(&arg(a, base));
     let Some(o) = fetch(vm, a) else {
@@ -985,7 +986,7 @@ fn set_pattern(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn get_pattern(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_pattern(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -998,7 +999,7 @@ fn get_pattern(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_locale(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -1013,7 +1014,7 @@ fn get_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::from(unsafe { CStr::from_ptr(p) }.to_bytes().to_vec())
 }
 
-fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_code(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);
     };
@@ -1023,7 +1024,7 @@ fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_error_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);
     };

@@ -6,6 +6,7 @@
 //! DNS uses the system resolver: `dns_search` on macOS and `res_search` on
 //! Linux. Both paths share the wire-format parser.
 
+use crate::args::Arguments as CallArgs;
 use std::ffi::{CStr, CString};
 
 use super::{arg, has_arg};
@@ -154,7 +155,7 @@ const DNS_TYPE_CODE: [libc::c_int; 13] = [
 ];
 
 /// `Z_PARAM_PATH`: null bytes are rejected before the function runs.
-fn path_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Option<Vec<u8>> {
+fn path_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<Vec<u8>> {
     let v = arg(args, i);
     let b = match &v {
         Zval::Str(s) => s.to_vec(),
@@ -201,7 +202,7 @@ fn pton(family: libc::c_int, s: &[u8]) -> Option<Vec<u8>> {
 // syslog (ext/standard/syslog.c, main/php_syslog.c)
 // ---------------------------------------------------------------------------
 
-fn openlog(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openlog(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ident) = path_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -224,14 +225,14 @@ fn php_openlog(vm: &mut Vm, ident: &[u8], option: libc::c_int, facility: libc::c
     vm.ext.have_called_openlog = true;
 }
 
-fn closelog(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn closelog(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     unsafe { libc::closelog() };
     vm.ext.have_called_openlog = false;
     vm.ext.syslog_device = None;
     Zval::Bool(true)
 }
 
-fn syslog_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn syslog_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let priority = crate::vm::ops::to_long(&arg(args, 0)) as libc::c_int;
     let message = vm.zval_to_bytes_silent(&arg(args, 1));
     // the reference's default ident is its binary name; ours differs, so open
@@ -286,7 +287,7 @@ fn syslog_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `php_mail_log_to_syslog`: LOG_NOTICE through the same filter as syslog().
 pub(crate) fn syslog_log_notice(vm: &mut Vm, msg: &str) {
-    let mut a = [Zval::Long(libc::LOG_NOTICE as i64), Zval::from(msg)];
+    let mut a = CallArgs::from([Zval::Long(libc::LOG_NOTICE as i64), Zval::from(msg)]);
     let _ = syslog_fn(vm, &mut a);
 }
 
@@ -384,7 +385,7 @@ unsafe fn iface_append_unicast(
     }
 }
 
-fn net_get_interfaces(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn net_get_interfaces(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut addrs) } != 0 {
         let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -447,7 +448,7 @@ fn net_get_interfaces(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 // gethostby* / gethostname (dns.c)
 // ---------------------------------------------------------------------------
 
-fn gethostname(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn gethostname(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut buf = [0 as libc::c_char; 256];
     if unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len()) } != 0 {
         let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -459,7 +460,7 @@ fn gethostname(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::from_slice(name.to_bytes()))
 }
 
-fn gethostbyaddr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gethostbyaddr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ip) = path_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -524,7 +525,7 @@ fn host_byname(name: &[u8]) -> Option<Vec<u8>> {
     ntop(libc::AF_INET, &a).map(|s| s.into_bytes())
 }
 
-fn gethostbyname_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gethostbyname_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(name) = path_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -541,7 +542,7 @@ fn gethostbyname_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn gethostbynamel(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gethostbynamel(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(name) = path_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -578,7 +579,7 @@ fn gethostbynamel(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 // getservby* / getprotoby* (basic_functions.c)
 // ---------------------------------------------------------------------------
 
-fn getservbyname_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn getservbyname_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(name) = path_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -592,7 +593,7 @@ fn getservbyname_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(u16::from_be(unsafe { (*serv).s_port } as u16) as i64) // ntohs
 }
 
-fn getservbyport_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn getservbyport_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let port = crate::vm::ops::to_long(&arg(args, 0));
     let Some(proto) = path_arg(vm, args, 1) else {
         return Zval::Null;
@@ -607,7 +608,7 @@ fn getservbyport_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     ))
 }
 
-fn getprotobyname_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn getprotobyname_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(name) = path_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -618,7 +619,7 @@ fn getprotobyname_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { (*ent).p_proto } as i64)
 }
 
-fn getprotobynumber_fn(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn getprotobynumber_fn(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let proto = crate::vm::ops::to_long(&arg(args, 0)) as libc::c_int;
     let ent = unsafe { getprotobynumber(proto) };
     if ent.is_null() {
@@ -633,7 +634,7 @@ fn getprotobynumber_fn(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 // inet_ntop / inet_pton / ip2long / long2ip (basic_functions.c)
 // ---------------------------------------------------------------------------
 
-fn inet_ntop_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn inet_ntop_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(address) = (match &v {
         Zval::Str(s) => Some(s.to_vec()),
@@ -654,7 +655,7 @@ fn inet_ntop_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn inet_pton_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn inet_pton_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(address) = path_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -671,7 +672,7 @@ fn inet_pton_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn ip2long(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ip2long(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(addr) = path_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -684,7 +685,7 @@ fn ip2long(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn long2ip(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn long2ip(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ip = crate::vm::ops::to_long(&arg(args, 0)) as u32;
     Zval::Str(ZStr::from(format!(
         "{}.{}.{}.{}",
@@ -1054,7 +1055,7 @@ fn format_ipv6(b: &[u8]) -> String {
     out
 }
 
-fn dns_get_record(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn dns_get_record(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(hostname) = path_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1066,7 +1067,7 @@ fn dns_get_record(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let raw = has_arg(args, 4) && crate::vm::ops::truthy(&arg(args, 4));
     // zend_try_array_init on the two by-ref out params, before validation
     for i in [2, 3] {
-        if let Some(Zval::Ref(r)) = args.get(i) {
+        if let Some(Zval::Ref(r)) = args.get(i).as_deref() {
             r.set(Zval::arr(ZArray::new()));
         }
     }
@@ -1201,16 +1202,16 @@ fn dns_get_record(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
 
-    if let Some(Zval::Ref(r)) = args.get(2) {
+    if let Some(Zval::Ref(r)) = args.get(2).as_deref() {
         r.set(Zval::arr(authns));
     }
-    if let Some(Zval::Ref(r)) = args.get(3) {
+    if let Some(Zval::Ref(r)) = args.get(3).as_deref() {
         r.set(Zval::arr(addtl));
     }
     Zval::arr(ret)
 }
 
-fn dns_check_record(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn dns_check_record(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(hostname) = path_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1250,13 +1251,13 @@ fn dns_check_record(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn dns_get_mx(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn dns_get_mx(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(hostname) = path_arg(vm, args, 0) else {
         return Zval::Null;
     };
     // zend_try_array_init on both out params
     for i in [1, 2] {
-        if let Some(Zval::Ref(r)) = args.get(i) {
+        if let Some(Zval::Ref(r)) = args.get(i).as_deref() {
             r.set(Zval::arr(ZArray::new()));
         }
     }
@@ -1304,7 +1305,7 @@ fn dns_get_mx(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         hosts.push(target);
         weights.push(weight as i64);
     }
-    if let Some(Zval::Ref(r)) = args.get(1) {
+    if let Some(Zval::Ref(r)) = args.get(1).as_deref() {
         let mut arr = ZArray::new();
         for h in &hosts {
             arr.push(Zval::Str(ZStr::from_slice(h)));
@@ -1312,7 +1313,7 @@ fn dns_get_mx(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         r.set(Zval::arr(arr));
     }
     if has_weights {
-        if let Some(Zval::Ref(r)) = args.get(2) {
+        if let Some(Zval::Ref(r)) = args.get(2).as_deref() {
             let mut arr = ZArray::new();
             for w in &weights {
                 arr.push(Zval::Long(*w));
@@ -1336,7 +1337,7 @@ fn has_illegal(v: &[u8], equals: bool) -> bool {
         || (equals && v.contains(&b'='))
 }
 
-fn setcookie_impl(vm: &mut Vm, args: &mut [Zval], is_raw: bool) -> Zval {
+fn setcookie_impl(vm: &mut Vm, args: &mut CallArgs, is_raw: bool) -> Zval {
     let fname = vm.current_function_name();
     let to_str = |vm: &mut Vm, v: &Zval| vm.to_zstr(v).map(|s| s.as_bytes().to_vec());
     let mut expires: i64 = 0;
@@ -1517,11 +1518,11 @@ fn http_date(ts: i64) -> Vec<u8> {
     crate::builtins::datetime::format_gmt(b"D, d M Y H:i:s \\G\\M\\T", ts)
 }
 
-fn setcookie(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn setcookie(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     setcookie_impl(vm, args, false)
 }
 
-fn setrawcookie(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn setrawcookie(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     setcookie_impl(vm, args, true)
 }
 
@@ -1529,7 +1530,7 @@ fn setrawcookie(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 // user stream wrappers (main/streams/userspace.c) + stream_copy_to_stream
 // ---------------------------------------------------------------------------
 
-fn stream_wrapper_register(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_wrapper_register(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let protocol = match arg(args, 0) {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
@@ -1587,7 +1588,7 @@ fn stream_wrapper_register(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn stream_wrapper_unregister(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_wrapper_unregister(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let protocol = match arg(args, 0) {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
@@ -1605,7 +1606,7 @@ fn stream_wrapper_unregister(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn stream_wrapper_restore(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_wrapper_restore(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let protocol = match arg(args, 0) {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
@@ -1644,7 +1645,7 @@ fn stream_wrapper_restore(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn stream_copy_to_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_copy_to_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let from = arg(args, 0);
     let to = arg(args, 1);
     let maxlen = if has_arg(args, 2) && !arg(args, 2).is_null() {
@@ -1771,7 +1772,7 @@ mod tests {
         let mut vm = Vm::new();
         vm.sapi_header_keep = true;
         for name in ["a", "b", "c"] {
-            let mut args = vec![Zval::from(name), Zval::from("v")];
+            let mut args = CallArgs::from(vec![Zval::from(name), Zval::from("v")]);
             setcookie(&mut vm, &mut args);
         }
         let cookies: Vec<_> = vm

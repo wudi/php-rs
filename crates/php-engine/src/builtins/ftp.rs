@@ -6,6 +6,7 @@
 //! the same per-exchange timeout the C code uses, so
 //! `ftp_set_option(FTP_TIMEOUT_SEC)` behaves identically.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
@@ -195,7 +196,7 @@ fn ftp_in_use(o: &ZObj) -> bool {
 }
 
 /// `GET_FTPBUF`: the connection object, or the ValueError a closed one raises.
-fn ftp_obj(vm: &mut Vm, args: &[Zval], n: usize) -> Option<ZObj> {
+fn ftp_obj(vm: &mut Vm, args: &CallArgs, n: usize) -> Option<ZObj> {
     match arg(args, n - 1) {
         Zval::Obj(o) if is_ftp(&o) => {
             if is_closed(&o) {
@@ -218,7 +219,7 @@ fn ftp_obj(vm: &mut Vm, args: &[Zval], n: usize) -> Option<ZObj> {
 }
 
 /// `PHP_Z_PARAM_STREAM`: a live stream resource, else the ZPP TypeError.
-fn stream_arg(vm: &mut Vm, args: &[Zval], n: usize) -> Option<Rc<Resource>> {
+fn stream_arg(vm: &mut Vm, args: &CallArgs, n: usize) -> Option<Rc<Resource>> {
     let v = arg(args, n - 1);
     let Zval::Resource(r) = &v else {
         vm.arg_type_error(
@@ -1512,7 +1513,7 @@ fn mlsd_parse_line(vm: &mut Vm, line: &[u8]) -> Option<crate::array::ZArray> {
 // Builtins
 // ---------------------------------------------------------------------------
 
-fn connect_common(vm: &mut Vm, args: &mut [Zval], use_ssl: bool) -> Zval {
+fn connect_common(vm: &mut Vm, args: &mut CallArgs, use_ssl: bool) -> Zval {
     let host = vm.zval_to_bytes_silent(&arg(args, 0));
     let port = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
@@ -1545,16 +1546,16 @@ fn connect_common(vm: &mut Vm, args: &mut [Zval], use_ssl: bool) -> Zval {
     Zval::Obj(o)
 }
 
-fn ftp_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     connect_common(vm, args, false)
 }
 
 #[cfg(feature = "ftp-tls")]
-fn ftp_ssl_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_ssl_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     connect_common(vm, args, true)
 }
 
-fn ftp_login(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_login(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1671,7 +1672,7 @@ fn warn_inbuf(vm: &mut Vm, o: &ZObj) {
     }
 }
 
-fn simple_cmd(vm: &mut Vm, args: &mut [Zval], cmd: &[u8], expected: &[i32]) -> Zval {
+fn simple_cmd(vm: &mut Vm, args: &mut CallArgs, cmd: &[u8], expected: &[i32]) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1686,7 +1687,7 @@ fn simple_cmd(vm: &mut Vm, args: &mut [Zval], cmd: &[u8], expected: &[i32]) -> Z
     Zval::Bool(ok)
 }
 
-fn ftp_pwd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_pwd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1715,7 +1716,7 @@ fn pwd_of(ftp: &mut FtpBuf, vm: &mut Vm) -> Option<Vec<u8>> {
     Some(pwd)
 }
 
-fn ftp_cdup(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_cdup(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1730,7 +1731,7 @@ fn ftp_cdup(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(ok)
 }
 
-fn ftp_chdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_chdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1746,11 +1747,11 @@ fn ftp_chdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(ok)
 }
 
-fn ftp_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_exec(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     simple_cmd(vm, args, b"SITE EXEC", &[200])
 }
 
-fn ftp_site(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_site(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1765,7 +1766,7 @@ fn ftp_site(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(ok)
 }
 
-fn ftp_raw(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_raw(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Null;
     };
@@ -1802,7 +1803,7 @@ fn ftp_raw(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn ftp_mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_mkdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1828,11 +1829,11 @@ fn ftp_mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn ftp_rmdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_rmdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     simple_cmd(vm, args, b"RMD", &[250])
 }
 
-fn ftp_chmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_chmod(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1853,7 +1854,7 @@ fn ftp_chmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(mode)
 }
 
-fn ftp_alloc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_alloc(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1891,11 +1892,11 @@ fn ftp_alloc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn ftp_nlist(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_nlist(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     list_common(vm, args, b"NLST")
 }
 
-fn ftp_rawlist(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_rawlist(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let recursive = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
     if recursive {
         list_common(vm, args, b"LIST -R")
@@ -1904,7 +1905,7 @@ fn ftp_rawlist(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn list_common(vm: &mut Vm, args: &mut [Zval], cmd: &[u8]) -> Zval {
+fn list_common(vm: &mut Vm, args: &mut CallArgs, cmd: &[u8]) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1922,7 +1923,7 @@ fn list_common(vm: &mut Vm, args: &mut [Zval], cmd: &[u8]) -> Zval {
     }
 }
 
-fn ftp_mlsd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_mlsd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1944,7 +1945,7 @@ fn ftp_mlsd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn ftp_systype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_systype(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1973,7 +1974,7 @@ fn ftp_systype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn ftp_pasv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_pasv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -2042,15 +2043,15 @@ fn resume_offset(
     pos
 }
 
-fn ftp_fget(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_fget(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fget_common(vm, args, false)
 }
 
-fn ftp_nb_fget(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_nb_fget(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fget_common(vm, args, true)
 }
 
-fn fget_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool) -> Zval {
+fn fget_common(vm: &mut Vm, args: &mut CallArgs, nonblocking: bool) -> Zval {
     let fail = || {
         if nonblocking {
             Zval::Long(FTP_FAILED)
@@ -2106,15 +2107,15 @@ fn fget_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool) -> Zval {
     Zval::Bool(ok)
 }
 
-fn ftp_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_common(vm, args, false)
 }
 
-fn ftp_nb_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_nb_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_common(vm, args, true)
 }
 
-fn get_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool) -> Zval {
+fn get_common(vm: &mut Vm, args: &mut CallArgs, nonblocking: bool) -> Zval {
     let fail = || {
         if nonblocking {
             Zval::Long(FTP_FAILED)
@@ -2203,7 +2204,7 @@ fn get_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool) -> Zval {
     Zval::Long(ret)
 }
 
-fn ftp_nb_continue(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_nb_continue(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Long(FTP_FAILED);
     };
@@ -2233,15 +2234,15 @@ fn ftp_nb_continue(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(ret)
 }
 
-fn ftp_fput(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_fput(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fput_common(vm, args, false)
 }
 
-fn ftp_nb_fput(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_nb_fput(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fput_common(vm, args, true)
 }
 
-fn fput_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool) -> Zval {
+fn fput_common(vm: &mut Vm, args: &mut CallArgs, nonblocking: bool) -> Zval {
     let fail = || {
         if nonblocking {
             Zval::Long(FTP_FAILED)
@@ -2297,19 +2298,19 @@ fn fput_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool) -> Zval {
     Zval::Bool(ok)
 }
 
-fn ftp_put(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_put(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     put_common(vm, args, false, false)
 }
 
-fn ftp_append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_append(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     put_common(vm, args, false, true)
 }
 
-fn ftp_nb_put(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_nb_put(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     put_common(vm, args, true, false)
 }
 
-fn put_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool, append: bool) -> Zval {
+fn put_common(vm: &mut Vm, args: &mut CallArgs, nonblocking: bool, append: bool) -> Zval {
     let fail = || {
         if nonblocking {
             Zval::Long(FTP_FAILED)
@@ -2369,7 +2370,7 @@ fn put_common(vm: &mut Vm, args: &mut [Zval], nonblocking: bool, append: bool) -
     Zval::Bool(ok)
 }
 
-fn ftp_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_size(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Long(-1);
     };
@@ -2377,7 +2378,7 @@ fn ftp_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(with_ftp(&o, |f| f_size(vm, f, &path)).unwrap_or(-1))
 }
 
-fn ftp_mdtm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_mdtm(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Long(-1);
     };
@@ -2425,7 +2426,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
-fn ftp_rename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_rename(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -2444,11 +2445,11 @@ fn ftp_rename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(ok)
 }
 
-fn ftp_delete(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_delete(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     simple_cmd(vm, args, b"DELE", &[250])
 }
 
-fn ftp_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // ftp_close does not use GET_FTPBUF: an already-closed connection is a
     // no-op that returns true (`if (obj->ftp)` is false)
     let Some(o) = ftp_arg_only(vm, args) else {
@@ -2482,7 +2483,7 @@ fn ftp_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// The argument is an FTP\Connection object; its closed state is not checked
 /// (the two functions that do their own check: ftp_close).
-fn ftp_arg_only(vm: &mut Vm, args: &[Zval]) -> Option<ZObj> {
+fn ftp_arg_only(vm: &mut Vm, args: &CallArgs) -> Option<ZObj> {
     match arg(args, 0) {
         Zval::Obj(o) if is_ftp(&o) => Some(o),
         other => {
@@ -2498,7 +2499,7 @@ fn ftp_arg_only(vm: &mut Vm, args: &[Zval]) -> Option<ZObj> {
     }
 }
 
-fn ftp_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -2566,7 +2567,7 @@ fn ftp_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn ftp_get_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftp_get_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -2586,8 +2587,8 @@ fn ftp_get_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `ZEND_TRY_ASSIGN_REF_*`: assign an out parameter, ignoring a non-reference.
-fn set_ref(args: &[Zval], i: usize, v: Zval) {
-    if let Some(Zval::Ref(r)) = args.get(i) {
+fn set_ref(args: &CallArgs, i: usize, v: Zval) {
+    if let Some(Zval::Ref(r)) = args.get(i).as_deref() {
         r.set(v);
     }
 }

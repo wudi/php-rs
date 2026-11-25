@@ -7,6 +7,7 @@
 //! general-purpose crate models. Its output is cross-checked against
 //! `rand_mt` in the tests below.
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -596,14 +597,14 @@ fn class_name(ce: &ClassEntry) -> String {
 
 // ---------------------------------------------------------------- engine methods
 
-fn engine_seed_u32(args: &[Zval]) -> u32 {
+fn engine_seed_u32(args: &CallArgs) -> u32 {
     match args.first() {
         Some(v) if !v.is_null() && !v.is_undef() => to_long(&arg(args, 0)) as u32,
         _ => random_u32(),
     }
 }
 
-fn mt_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mt_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -629,7 +630,7 @@ fn mt_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn engine_generate(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn engine_generate(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -699,7 +700,7 @@ fn invalid_serial(vm: &mut Vm, ce: &ClassEntry) {
     );
 }
 
-fn engine_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn engine_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -711,7 +712,7 @@ fn engine_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn engine_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn engine_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -738,7 +739,7 @@ fn engine_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn engine_debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn engine_debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -748,7 +749,7 @@ fn engine_debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn pcg_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pcg_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -782,7 +783,7 @@ fn pcg_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn pcg_jump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pcg_jump(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -799,7 +800,7 @@ fn pcg_jump(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn xo_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn xo_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -837,7 +838,7 @@ fn xo_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn xo_jump(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn xo_jump(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -849,7 +850,7 @@ fn xo_jump(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn xo_jump_long(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn xo_jump_long(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -863,7 +864,7 @@ fn xo_jump_long(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 // ---------------------------------------------------------------- Randomizer
 
-fn randomizer_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn randomizer_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -890,7 +891,7 @@ fn engine_of(vm: &mut Vm) -> Option<ZObj> {
     }
 }
 
-fn next_int(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn next_int(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(e) = engine_of(vm) else {
         return Zval::Null;
     };
@@ -907,7 +908,7 @@ fn next_int(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long((g.result >> 1) as i64)
 }
 
-fn next_float(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn next_float(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(e) = engine_of(vm) else {
         return Zval::Null;
     };
@@ -920,7 +921,7 @@ fn next_float(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Double(step * ((result >> 11) as f64))
 }
 
-fn get_float(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_float(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let min = to_double(&arg(args, 0));
     let max = to_double(&arg(args, 1));
     let mut boundary: &[u8] = b"ClosedOpen";
@@ -988,7 +989,7 @@ fn get_float(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_int(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_int(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let min = to_long(&arg(args, 0));
     let max = to_long(&arg(args, 1));
     if max < min {
@@ -1015,7 +1016,7 @@ fn get_int(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_bytes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_bytes(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let length = to_long(&arg(args, 0));
     if length < 1 {
         vm.arg_value_error(1, "must be greater than 0");
@@ -1050,7 +1051,7 @@ fn get_bytes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(out))
 }
 
-fn get_bytes_from_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_bytes_from_string(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let source = match arg(args, 0) {
         Zval::Str(s) => s.to_vec(),
         _ => Vec::new(),
@@ -1144,7 +1145,7 @@ pub fn shuffle_values(vm: &mut Vm, src: &mut dyn Source, vals: &mut [Zval]) -> b
     true
 }
 
-fn shuffle_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn shuffle_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(Zval::Arr(a)) = args.first().map(|v| v.deref()) else {
         return Zval::Null;
     };
@@ -1158,7 +1159,7 @@ fn shuffle_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(ZArray::from_list(vals))
 }
 
-fn shuffle_bytes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn shuffle_bytes(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut v = match arg(args, 0) {
         Zval::Str(s) => s.to_vec(),
         _ => Vec::new(),
@@ -1248,7 +1249,7 @@ pub fn pick_keys(vm: &mut Vm, src: &mut dyn Source, a: &ZArray, num_req: i64) ->
     Some(Zval::arr(ZArray::from_list(out)))
 }
 
-fn pick_array_keys(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pick_array_keys(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(Zval::Arr(a)) = args.first().map(|v| v.deref()) else {
         return Zval::Null;
     };
@@ -1263,7 +1264,7 @@ fn pick_array_keys(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn randomizer_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn randomizer_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1274,7 +1275,7 @@ fn randomizer_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn randomizer_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn randomizer_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1421,7 +1422,7 @@ fn gamma_open_open(vm: &mut Vm, e: &mut dyn Source, min: f64, max: f64) -> Optio
 
 // ---------------------------------------------------------------- functions
 
-fn mt_srand(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mt_srand(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mode = if has_arg(args, 1) {
         to_long(&arg(args, 1))
     } else {
@@ -1437,7 +1438,7 @@ fn mt_srand(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn mt_rand(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mt_rand(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if args.is_empty() {
         // genrand_int31 in mt19937ar.c performs the right shift
         return Zval::Long((vm.rand.next_u32() >> 1) as i64);
@@ -1450,7 +1451,7 @@ fn mt_rand(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Long(vm.rand.common(min, max))
 }
-fn rand(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rand(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if args.is_empty() {
         return Zval::Long((vm.rand.next_u32() >> 1) as i64);
     }
@@ -1462,11 +1463,11 @@ fn rand(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(vm.rand.common(min, max))
 }
 
-fn mt_getrandmax(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn mt_getrandmax(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Long(MT_RAND_MAX)
 }
 
-fn random_bytes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn random_bytes(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let n = to_long(&arg(args, 0));
     if n < 1 {
         vm.arg_value_error(1, "must be greater than 0");
@@ -1478,7 +1479,7 @@ fn random_bytes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `php_random_int` (csprng.c)
-fn random_int(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn random_int(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let min = to_long(&arg(args, 0));
     let max = to_long(&arg(args, 1));
     if min > max {
@@ -1504,7 +1505,7 @@ fn random_int(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `php_combined_lcg`
-fn lcg_value(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn lcg_value(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if !vm.ext.combined_lcg_seeded {
         let seed = random_u64();
         vm.ext.combined_lcg[0] = seed as u32 as i32;

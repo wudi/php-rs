@@ -1,3 +1,4 @@
+use php_engine::args::Arguments as CallArgs;
 use std::sync::Arc;
 
 use php_engine::builtins::extensions::{
@@ -193,7 +194,7 @@ fn reflection_and_ini_enumeration_use_the_selected_registry() {
     );
 }
 
-fn host_answer(_vm: &mut Vm, _arguments: &mut [Zval]) -> Zval {
+fn host_answer(_vm: &mut Vm, _arguments: &mut CallArgs) -> Zval {
     Zval::Long(42)
 }
 fn host_version() -> &'static str {
@@ -482,14 +483,14 @@ fn native_payload_gc_policy_and_request_finalization_are_distinct() {
             FINALIZED.fetch_add(1, Ordering::SeqCst);
         }
     }
-    fn retain_self(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-        let value = args[0].deref();
+    fn retain_self(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
+        let value = args.at(0).deref();
         let Zval::Obj(object) = &value else {
             return Zval::Null;
         };
         *object.extra.borrow_mut() = Extra::Native(Box::new(Payload {
             value: value.clone(),
-            opaque: matches!(args[1].deref(), Zval::Bool(true)),
+            opaque: matches!(args.at(1).deref(), Zval::Bool(true)),
         }));
         Zval::Null
     }
@@ -524,7 +525,7 @@ fn native_payload_gc_policy_and_request_finalization_are_distinct() {
 
 #[test]
 fn custom_function_names_do_not_inherit_inactive_builtin_signatures() {
-    fn custom_json(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    fn custom_json(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         Zval::Long(42)
     }
     static FUNCTIONS: &[FunctionTable] = &[&[("json_encode", custom_json)]];

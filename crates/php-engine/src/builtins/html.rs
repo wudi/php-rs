@@ -16,6 +16,7 @@ mod map_win1251;
 mod map_win1252;
 
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -665,9 +666,9 @@ fn default_charset(vm: &Vm) -> Vec<u8> {
     b"UTF-8".to_vec()
 }
 
-fn charset_arg(vm: &mut Vm, args: &[Zval]) -> Charset {
+fn charset_arg(vm: &mut Vm, args: &CallArgs) -> Charset {
     // an empty hint falls back to default_charset
-    let hint = match args.get(2) {
+    let hint = match args.get(2).as_deref() {
         Some(Zval::Str(s)) if !s.is_empty() => s.to_vec(),
         Some(v) if !v.is_null() => match vm.zval_to_bytes_silent(v) {
             b if b.is_empty() => default_charset(vm),
@@ -703,7 +704,7 @@ fn partial_notice(vm: &mut Vm, all: bool, cs: Charset) {
     }
 }
 
-fn htmlspecialchars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn htmlspecialchars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = match arg(args, 0) {
         Zval::Str(s) => s.to_vec(),
         v => vm.zval_to_bytes_silent(&v),
@@ -718,7 +719,7 @@ fn htmlspecialchars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(escape(&st, flags, de, false, cs)))
 }
 
-fn htmlentities(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn htmlentities(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = match arg(args, 0) {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
@@ -735,7 +736,7 @@ fn htmlentities(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(escape(&st, flags, de, all, cs)))
 }
 
-fn html_entity_decode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn html_entity_decode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = match arg(args, 0) {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
@@ -758,7 +759,7 @@ fn key_of(cs: Charset, cp: u32) -> Option<Vec<u8>> {
     }
 }
 
-fn get_html_translation_table(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_html_translation_table(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let which = if has_arg(args, 0) {
         crate::vm::ops::to_long(&arg(args, 0))
     } else {

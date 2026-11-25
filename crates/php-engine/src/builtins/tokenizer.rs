@@ -14,6 +14,7 @@
 //! raised only in `TOKEN_PARSE` mode; the plain path clears the exception, so
 //! `token_get_all()` never throws.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use php_lexer::{Token, TokenKind};
@@ -289,7 +290,7 @@ fn token_text(vm: &mut Vm) -> Option<ZStr> {
     }
 }
 
-fn tokenize_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn tokenize_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let src = vm.zval_to_bytes_silent(&arg(args, 0));
     let flags = match arg(args, 1) {
         Zval::Long(l) => l,
@@ -321,7 +322,7 @@ fn tokenize_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn construct_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_token(vm) else {
         return Zval::Null;
     };
@@ -359,7 +360,7 @@ fn write_slot(o: &ZObj, i: usize, v: Zval) {
 
 /// `ZEND_ASSERT(Z_TYPE_P(id) == IS_LONG)`: `php_token_get_id` returns the
 /// declared slot, which ZPP keeps an int.
-fn is_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn is_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let kind = arg(args, 0);
     match &kind {
         Zval::Long(k) => match token_id(vm) {
@@ -425,7 +426,7 @@ fn is_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn is_ignorable_method(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn is_ignorable_method(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(id) = token_id(vm) else {
         return Zval::Null;
     };
@@ -442,7 +443,7 @@ fn is_ignorable_method(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(ignorable)
 }
 
-fn get_token_name_method(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_token_name_method(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(id) = token_id(vm) else {
         return Zval::Null;
     };
@@ -457,7 +458,7 @@ fn get_token_name_method(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn to_string_method(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn to_string_method(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     match token_text(vm) {
         Some(t) => Zval::Str(t),
         None => Zval::Null,
@@ -489,7 +490,7 @@ fn type_name(v: &Zval) -> String {
 // ---- functions -------------------------------------------------------------
 
 /// `token_get_all()` (tokenizer.c:551).
-fn token_get_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn token_get_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let src = vm.zval_to_bytes_silent(&arg(args, 0));
     let flags = match arg(args, 1) {
         Zval::Long(l) => l,
@@ -502,7 +503,7 @@ fn token_get_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `token_name()` (tokenizer.c:569): `UNKNOWN` for an id without a name.
-fn token_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn token_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let id = match arg(args, 0) {
         Zval::Long(l) => l,
         _ => 0,

@@ -7,6 +7,7 @@
 //! walks the UTF-8 bytes directly, which is what a UText over UTF-8 indexes
 //! anyway (positions are byte offsets).
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::icu::{self, U_ZERO_ERROR};
@@ -90,7 +91,7 @@ fn set_obj(o: &ZObj, code: i32, msg: Option<String>) {
 
 /// `BREAKITER_METHOD_FETCH_OBJECT`: global reset, object error reset, then the
 /// unconstructed check.
-fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
+fn fetch(vm: &mut Vm, a: &CallArgs) -> Option<ZObj> {
     error_reset(vm);
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
@@ -357,7 +358,7 @@ pub fn rule_status(o: &ZObj) -> i64 {
 
 // ---- factories --------------------------------------------------------------
 
-fn factory(vm: &mut Vm, a: &mut [Zval], kind: i32) -> Zval {
+fn factory(vm: &mut Vm, a: &mut CallArgs, kind: i32) -> Zval {
     error_reset(vm);
     let loc = match a.first().map(|v| v.deref()) {
         Some(Zval::Str(s)) => String::from_utf8_lossy(s.as_bytes()).into_owned(),
@@ -384,23 +385,23 @@ fn factory(vm: &mut Vm, a: &mut [Zval], kind: i32) -> Zval {
     Zval::Obj(o)
 }
 
-fn create_word(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_word(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     factory(vm, a, UBRK_WORD)
 }
-fn create_line(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_line(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     factory(vm, a, UBRK_LINE)
 }
-fn create_character(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_character(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     factory(vm, a, UBRK_CHARACTER)
 }
-fn create_sentence(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_sentence(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     factory(vm, a, UBRK_SENTENCE)
 }
-fn create_title(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_title(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     factory(vm, a, UBRK_TITLE)
 }
 
-fn create_code_point(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn create_code_point(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(ce) = vm.find_class(b"IntlCodePointBreakIterator") else {
         return Zval::Null;
@@ -412,7 +413,7 @@ fn create_code_point(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 
 // ---- IntlBreakIterator methods ----------------------------------------------
 
-fn get_text(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_text(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -422,7 +423,7 @@ fn get_text(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn set_text(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_text(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let text = vm.zval_to_bytes_silent(&crate::builtins::arg(a, 0));
     let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
@@ -459,28 +460,28 @@ fn set_text(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn first(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn first(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
     Zval::Long(nav_first(&o))
 }
 
-fn last(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn last(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
     Zval::Long(nav_last(&o))
 }
 
-fn previous(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn previous(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
     Zval::Long(nav_previous(&o))
 }
 
-fn next(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn next(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -498,14 +499,14 @@ fn next(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn current(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn current(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
     Zval::Long(nav_current(&o))
 }
 
-fn int_arg(vm: &mut Vm, a: &[Zval]) -> Option<i32> {
+fn int_arg(vm: &mut Vm, a: &CallArgs) -> Option<i32> {
     let v = vm.to_long_cast(&crate::builtins::arg(a, 0));
     if v < i32::MIN as i64 || v > i32::MAX as i64 {
         vm.arg_value_error(1, "must be between -2147483648 and 2147483647");
@@ -514,7 +515,7 @@ fn int_arg(vm: &mut Vm, a: &[Zval]) -> Option<i32> {
     Some(v as i32)
 }
 
-fn following(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn following(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -524,7 +525,7 @@ fn following(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(nav_following(&o, off))
 }
 
-fn preceding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn preceding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -534,7 +535,7 @@ fn preceding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(nav_preceding(&o, off))
 }
 
-fn is_boundary(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_boundary(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     // the range check comes before the object fetch here (breakiterator_methods.cpp:278)
     let Some(off) = int_arg(vm, a) else {
         return Zval::Null;
@@ -545,7 +546,7 @@ fn is_boundary(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(nav_is_boundary(&o, off))
 }
 
-fn get_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_locale(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let t = to_long(&crate::builtins::arg(a, 0));
     if t != 0 && t != 1 {
         // `intl_error_set(NULL, ...)`, not a *CHECK_STATUS: no return code
@@ -579,7 +580,7 @@ fn get_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::from(buf)
 }
 
-fn get_parts_iterator(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_parts_iterator(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     // the stub types $type as string, so this is the coerced text
     let key_type = match a.first() {
         Some(v) => vm.to_long_cast(&v.deref()),
@@ -598,7 +599,7 @@ fn get_parts_iterator(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     super::iterator::parts(vm, o, key_type)
 }
 
-fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_code(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     // fetched without resetting the object's last error code
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
@@ -607,7 +608,7 @@ fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(obj_code(&o) as i64)
 }
 
-fn get_error_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);
@@ -622,7 +623,7 @@ fn get_error_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     })
 }
 
-fn get_iterator(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_iterator(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -637,7 +638,7 @@ fn get_iterator(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- IntlRuleBasedBreakIterator ---------------------------------------------
 
-fn rbbi_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn rbbi_construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = vm.this() else {
         return Zval::Null;
@@ -718,7 +719,7 @@ fn rbbi_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn get_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_rules(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
     };
@@ -751,7 +752,7 @@ fn get_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_binary_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_binary_rules(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
     };
@@ -777,14 +778,14 @@ fn get_binary_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(crate::zval::ZStr::new(buf))
 }
 
-fn get_rule_status(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_rule_status(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
     Zval::Long(rule_status(&o))
 }
 
-fn get_rule_status_vec(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_rule_status_vec(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Bool(false);
     };
@@ -818,7 +819,7 @@ fn get_rule_status_vec(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     )
 }
 
-fn get_last_code_point(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_last_code_point(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };

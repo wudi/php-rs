@@ -1,6 +1,7 @@
 //! ext/standard/scanf.c: `sscanf()` and the scanner shared with `fscanf()`.
 
 use super::arg;
+use crate::args::Arguments as CallArgs;
 use crate::array::ZArray;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -331,7 +332,7 @@ pub(crate) fn scan_internal(
     vm: &mut Vm,
     string: &[u8],
     format: &[u8],
-    vars: Option<&[Zval]>,
+    vars: Option<&CallArgs>,
 ) -> Zval {
     // The C works on NUL-terminated buffers, so an embedded NUL truncates.
     let n = string.iter().position(|&c| c == 0).unwrap_or(string.len());
@@ -360,13 +361,13 @@ pub(crate) fn scan_internal(
 
     // Assign one conversion result at `obj_index`, mirroring the C's
     // `if (numVars && objIndex >= argCount) break;` (skip, keep the index).
-    let assign = |vars: Option<&[Zval]>, out: &mut ZArray, obj_index: &mut usize, v: Zval| {
+    let assign = |vars: Option<&CallArgs>, out: &mut ZArray, obj_index: &mut usize, v: Zval| {
         match vars {
             Some(vs) => {
                 if *obj_index >= vs.len() {
                     return;
                 }
-                if let Some(Zval::Ref(r)) = vs.get(*obj_index) {
+                if let Some(Zval::Ref(r)) = vs.get(*obj_index).as_deref() {
                     r.set(v);
                 }
             }
@@ -695,7 +696,7 @@ pub(crate) fn scan_internal(
     }
 }
 
-fn sscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn sscanf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let string = match arg(args, 0) {
         Zval::Str(s) => s.to_vec(),
         v => vm.zval_to_bytes_silent(&v),
@@ -705,7 +706,7 @@ fn sscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         v => vm.zval_to_bytes_silent(&v),
     };
     let vars = if args.len() > 2 {
-        Some(&args[2..])
+        Some(&args.slice(2..))
     } else {
         None
     };

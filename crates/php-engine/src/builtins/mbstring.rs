@@ -8,6 +8,7 @@
 
 use super::mb_tables::{self, Info, Kind};
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -275,8 +276,8 @@ pub fn current(vm: &Vm) -> Enc {
 
 /// The encoding argument of the function `name`; None means a ValueError
 /// was raised.
-fn enc_arg(vm: &mut Vm, a: &[Zval], idx: usize, argno: usize) -> Option<Enc> {
-    match a.get(idx) {
+fn enc_arg(vm: &mut Vm, a: &CallArgs, idx: usize, argno: usize) -> Option<Enc> {
+    match a.get(idx).as_deref() {
         Some(Zval::Str(s)) => get_encoding(vm, s.as_bytes(), argno),
         _ => Some(current(vm)),
     }
@@ -7188,8 +7189,8 @@ fn html_decode(input: &[u8]) -> Vec<u32> {
 
 // ---------------------------------------------------------------- helpers
 
-fn bytes_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Vec<u8> {
-    match a.get(i) {
+fn bytes_arg(vm: &mut Vm, a: &CallArgs, i: usize) -> Vec<u8> {
+    match a.get(i).as_deref() {
         Some(Zval::Str(s)) => s.to_vec(),
         Some(v) => vm.zval_to_bytes_silent(v),
         None => Vec::new(),
@@ -7468,8 +7469,8 @@ fn ini_on(vm: &Vm, k: &[u8]) -> bool {
     })
 }
 
-fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let ty = match a.first() {
+fn mb_get_info(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    let ty = match a.first().as_deref() {
         Some(Zval::Str(s)) => s.as_bytes().to_ascii_lowercase(),
         _ => b"all".to_vec(),
     };
@@ -7597,8 +7598,8 @@ fn mb_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn mb_internal_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    match a.first() {
+fn mb_internal_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    match a.first().as_deref() {
         Some(Zval::Str(s)) => match lookup(s.as_bytes()) {
             Some(e) => {
                 vm.ext.mb_internal = Some(e);
@@ -7617,8 +7618,8 @@ fn mb_internal_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn mb_substitute_character(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    match a.first() {
+fn mb_substitute_character(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    match a.first().as_deref() {
         None | Some(Zval::Null) => match mode(vm) {
             Mode::None => Zval::Str(ZStr::from("none")),
             Mode::Long(_) => Zval::Str(ZStr::from("long")),
@@ -7683,8 +7684,8 @@ fn language(vm: &Vm) -> &'static str {
     vm.ext.mb_language.unwrap_or("neutral")
 }
 
-fn mb_language(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let set = match a.first() {
+fn mb_language(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    let set = match a.first().as_deref() {
         Some(Zval::Str(s)) => Some(s.to_vec()),
         _ => None,
     };
@@ -7712,7 +7713,7 @@ fn mb_language(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 /// `mb_send_mail`: encode the subject and body per the mbstring language,
 /// add the MIME headers php-src's implementation always writes, then hand the
 /// lot to `mail()`. ZPP's `Z_PARAM_PATH` rejects null bytes first.
-fn mb_send_mail(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_send_mail(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     for i in 0..5 {
         if !has_arg(a, i) {
             continue;
@@ -7736,7 +7737,7 @@ fn mb_send_mail(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
     // headers: an array builds the block, a string is trimmed of trailing
     // whitespace (mbstring.c:4602)
-    let mut headers = match a.get(3) {
+    let mut headers = match a.get(3).as_deref() {
         Some(Zval::Arr(h)) => match super::mail::build_headers(vm, h) {
             Some(s) => s,
             None => return Zval::Null,
@@ -7841,17 +7842,17 @@ fn mb_send_mail(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         );
     }
 
-    let mut call = [
+    let mut call = CallArgs::from([
         Zval::Str(ZStr::from(to)),
         Zval::Str(ZStr::from(subject)),
         Zval::Str(ZStr::from(message)),
         Zval::Str(ZStr::from(headers)),
-    ];
+    ]);
     if has_arg(a, 4) {
         let extra = arg(a, 4);
         let mut v = call.to_vec();
         v.push(extra);
-        return super::mail::mail_call(vm, &mut v);
+        return super::mail::mail_call(vm, &mut CallArgs::from(v));
     }
     super::mail::mail_call(vm, &mut call)
 }
@@ -7915,9 +7916,10 @@ fn find_header<'a>(fields: &'a [(Vec<u8>, Vec<u8>)], name: &[u8]) -> Option<&'a 
 }
 
 /// `_php_mb_encoding_handler_ex` for `PARSE_STRING`.
-fn mb_parse_str(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_parse_str(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let input = bytes_arg(vm, a, 0);
-    let Some(Zval::Ref(r)) = a.get(1) else {
+    let output = a.get(1);
+    let Some(Zval::Ref(r)) = output.as_deref() else {
         return Zval::Null;
     };
     let mut arr = ZArray::new();
@@ -8001,9 +8003,10 @@ fn parse_str_encoding(vm: &mut Vm, input: &[u8], target: &mut ZArray) -> Option<
     from
 }
 
-fn mb_http_input(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_http_input(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     // no argument: the encoding mb_parse_str() last detected
-    let Some(Zval::Str(s)) = a.first() else {
+    let input = a.first();
+    let Some(Zval::Str(s)) = input.as_deref() else {
         return match vm.ext.mb_http_input_identify {
             Some(e) => Zval::Str(ZStr::from(e.name)),
             None => Zval::Bool(false),
@@ -8145,7 +8148,7 @@ pub(crate) fn internal_encoding_name(vm: &Vm) -> &[u8] {
     b"UTF-8"
 }
 
-fn mb_list_encodings(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn mb_list_encodings(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::arr(ZArray::from_list(
         mb_tables::ENCODINGS
             .iter()
@@ -8154,7 +8157,7 @@ fn mb_list_encodings(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     ))
 }
 
-fn mb_encoding_aliases(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_encoding_aliases(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = bytes_arg(vm, a, 0);
     let Some(e) = lookup(&name) else {
         vm.value_error(format!(
@@ -8172,7 +8175,7 @@ fn mb_encoding_aliases(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ))
 }
 
-fn mb_preferred_mime_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_preferred_mime_name(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = bytes_arg(vm, a, 0);
     match lookup(&name) {
         Some(e) => {
@@ -8197,10 +8200,10 @@ fn mb_preferred_mime_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn mb_detect_order(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_detect_order(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     match a.first() {
-        Some(v) if !matches!(v, Zval::Null) => {
-            let Some(list) = parse_encoding_list(vm, v, 1, "encoding") else {
+        Some(v) if !matches!(&*v, Zval::Null) => {
+            let Some(list) = parse_encoding_list(vm, &v, 1, "encoding") else {
                 return Zval::Bool(false);
             };
             if list.is_empty() {
@@ -8221,7 +8224,7 @@ fn mb_detect_order(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn mb_strlen(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_strlen(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let Some(e) = enc_arg(vm, a, 1, 2) else {
         return Zval::Long(0);
@@ -8237,7 +8240,7 @@ fn strlen_of(e: Enc, st: &[u8]) -> usize {
     }
 }
 
-fn mb_substr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_substr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let Some(e) = enc_arg(vm, a, 3, 4) else {
         return Zval::Str(ZStr::empty());
@@ -10135,7 +10138,7 @@ fn strcut_legacy(e: Enc, st: &[u8], from: usize, length: usize) -> Vec<u8> {
     f.out
 }
 
-fn mb_strcut(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_strcut(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let Some(e) = enc_arg(vm, a, 3, 4) else {
         return Zval::Str(ZStr::empty());
@@ -10276,7 +10279,7 @@ fn mb_strcut(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(bytes))
 }
 
-fn mb_str_split(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_str_split(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let n = if has_arg(a, 1) {
         to_long(&arg(a, 1))
@@ -10413,7 +10416,7 @@ fn find(
     }
 }
 
-fn strpos_common(vm: &mut Vm, a: &mut [Zval], reverse: bool, ci: bool) -> Option<usize> {
+fn strpos_common(vm: &mut Vm, a: &mut CallArgs, reverse: bool, ci: bool) -> Option<usize> {
     let hay = bytes_arg(vm, a, 0);
     let needle = bytes_arg(vm, a, 1);
     let Some(e) = enc_arg(vm, a, 3, 4) else {
@@ -10450,35 +10453,35 @@ fn strpos_common(vm: &mut Vm, a: &mut [Zval], reverse: bool, ci: bool) -> Option
     find(e, &hu, &hay, &nu, &needle, reverse, ci, from, limit)
 }
 
-fn mb_strpos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_strpos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     match strpos_common(vm, a, false, false) {
         Some(i) => Zval::Long(i as i64),
         None => Zval::Bool(false),
     }
 }
 
-fn mb_stripos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_stripos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     match strpos_common(vm, a, false, true) {
         Some(i) => Zval::Long(i as i64),
         None => Zval::Bool(false),
     }
 }
 
-fn mb_strrpos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_strrpos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     match strpos_common(vm, a, true, false) {
         Some(i) => Zval::Long(i as i64),
         None => Zval::Bool(false),
     }
 }
 
-fn mb_strripos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_strripos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     match strpos_common(vm, a, true, true) {
         Some(i) => Zval::Long(i as i64),
         None => Zval::Bool(false),
     }
 }
 
-fn strstr_common(vm: &mut Vm, a: &mut [Zval], reverse: bool, ci: bool) -> Zval {
+fn strstr_common(vm: &mut Vm, a: &mut CallArgs, reverse: bool, ci: bool) -> Zval {
     let hay = bytes_arg(vm, a, 0);
     let needle = bytes_arg(vm, a, 1);
     let Some(e) = enc_arg(vm, a, 3, 4) else {
@@ -10498,20 +10501,20 @@ fn strstr_common(vm: &mut Vm, a: &mut [Zval], reverse: bool, ci: bool) -> Zval {
     }
 }
 
-fn mb_strstr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_strstr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     strstr_common(vm, a, false, false)
 }
-fn mb_strrchr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_strrchr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     strstr_common(vm, a, true, false)
 }
-fn mb_stristr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_stristr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     strstr_common(vm, a, false, true)
 }
-fn mb_strrichr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_strrichr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     strstr_common(vm, a, true, true)
 }
 
-fn mb_substr_count(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_substr_count(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let hay = bytes_arg(vm, a, 0);
     let needle = bytes_arg(vm, a, 1);
     if needle.is_empty() {
@@ -10581,7 +10584,7 @@ fn utf8_bytes(cp: u32) -> Vec<u8> {
     out
 }
 
-fn case_with(vm: &mut Vm, a: &mut [Zval], m: i64) -> Zval {
+fn case_with(vm: &mut Vm, a: &mut CallArgs, m: i64) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let Some(e) = enc_arg(vm, a, 1, 2) else {
         return Zval::Str(ZStr::empty());
@@ -10589,23 +10592,23 @@ fn case_with(vm: &mut Vm, a: &mut [Zval], m: i64) -> Zval {
     convert_case(vm, &st, m, e)
 }
 
-fn mb_strtoupper(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_strtoupper(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     case_with(vm, a, 0)
 }
 
-fn mb_strtolower(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_strtolower(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     case_with(vm, a, 1)
 }
 
-fn mb_ucfirst(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_ucfirst(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ulcfirst(vm, a, true)
 }
 
-fn mb_lcfirst(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_lcfirst(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ulcfirst(vm, a, false)
 }
 
-fn mb_str_pad(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_str_pad(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let input = bytes_arg(vm, a, 0);
     let pad_to = to_long(&arg(a, 1));
     let pad = match a.get(2).map(|v| v.deref()) {
@@ -10658,20 +10661,20 @@ fn mb_str_pad(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 const MB_LTRIM: u8 = 1;
 const MB_RTRIM: u8 = 2;
 
-fn mb_trim(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_trim(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     trim(vm, a, MB_LTRIM | MB_RTRIM)
 }
 
-fn mb_ltrim(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_ltrim(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     trim(vm, a, MB_LTRIM)
 }
 
-fn mb_rtrim(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_rtrim(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     trim(vm, a, MB_RTRIM)
 }
 
 /// `php_do_mb_trim`: drop leading/trailing characters (default whitespace).
-fn trim(vm: &mut Vm, a: &mut [Zval], mut sides: u8) -> Zval {
+fn trim(vm: &mut Vm, a: &mut CallArgs, mut sides: u8) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let Some(e) = enc_arg(vm, a, 2, 3) else {
         return Zval::Str(ZStr::empty());
@@ -10720,7 +10723,7 @@ fn trim(vm: &mut Vm, a: &mut [Zval], mut sides: u8) -> Zval {
 }
 
 /// `php_mb_ulcfirst`: case-map only the first character, keep the rest.
-fn ulcfirst(vm: &mut Vm, a: &mut [Zval], title: bool) -> Zval {
+fn ulcfirst(vm: &mut Vm, a: &mut CallArgs, title: bool) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let Some(e) = enc_arg(vm, a, 1, 2) else {
         return Zval::Str(ZStr::empty());
@@ -10758,7 +10761,7 @@ const KANA_FLAGS: [u8; 17] = [
 ];
 
 /// `PHP_FUNCTION(mb_convert_kana)`
-fn mb_convert_kana(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_convert_kana(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let mut opt = HAN2ZEN_KATAKANA | HAN2ZEN_GLUE;
     if let Some(Zval::Str(s)) = a.get(1).map(|v| v.deref()) {
@@ -10843,7 +10846,7 @@ fn mb_convert_kana(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(out_zstr(e, bytes))
 }
 
-fn mb_convert_case(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_convert_case(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let m = to_long(&arg(a, 1));
     if !(0..=7).contains(&m) {
@@ -10967,7 +10970,7 @@ fn final_sigma(u: &[Unit], i: usize) -> bool {
         && !u[i + 1..].iter().find(skip).is_some_and(cased)
 }
 
-fn mb_convert_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_convert_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let to = match arg(a, 1) {
         Zval::Str(s) => match get_encoding(vm, s.as_bytes(), 2) {
             Some(e) => e,
@@ -11171,7 +11174,7 @@ fn convert_variable(vm: &mut Vm, v: &mut Zval, from: Enc, to: Enc, seen: &mut Ve
 }
 
 /// `mb_convert_variables`
-fn mb_convert_variables(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_convert_variables(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let to = match arg(a, 0) {
         Zval::Str(s) => match get_encoding(vm, s.as_bytes(), 1) {
             Some(e) => e,
@@ -11194,8 +11197,8 @@ fn mb_convert_variables(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         list.retain(|e| !is_non_encoding(*e));
         // all strings in all variables are scored together
         let mut strings: Vec<Vec<u8>> = Vec::new();
-        for v in &a[2..] {
-            if collect_strings(vm, v, &mut strings, &mut Vec::new()) {
+        for v in &a.slice(2..) {
+            if collect_strings(vm, &v, &mut strings, &mut Vec::new()) {
                 return Zval::Bool(false);
             }
         }
@@ -11208,11 +11211,12 @@ fn mb_convert_variables(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             }
         }
     };
-    for v in &mut a[2..] {
+    for i in 2..a.len() {
+        let v = a.at(i);
         // the caller dereferences the arguments before converting them, so a
         // reference passed directly is converted through, not dropped
         let mut seen = Vec::new();
-        let rec = match v {
+        let rec = match &*v {
             Zval::Ref(r) => {
                 let mut cur = r.get();
                 let rec = convert_variable(vm, &mut cur, from, to, &mut seen);
@@ -11221,7 +11225,13 @@ fn mb_convert_variables(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 }
                 rec
             }
-            other => convert_variable(vm, other, from, to, &mut seen),
+            other => {
+                let mut converted = other.clone();
+                let rec = convert_variable(vm, &mut converted, from, to, &mut seen);
+                drop(v);
+                drop(a.replace(i, converted));
+                rec
+            }
         };
         if rec {
             // a stack-limit Error is already thrown and is not a recursion warning
@@ -11298,7 +11308,7 @@ fn collect_strings(vm: &mut Vm, v: &Zval, out: &mut Vec<Vec<u8>>, seen: &mut Vec
     }
 }
 
-fn mb_scrub(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_scrub(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let Some(e) = enc_arg(vm, a, 1, 2) else {
         return Zval::Str(ZStr::empty());
@@ -11323,7 +11333,7 @@ fn ord_chr_supported(e: Enc) -> bool {
     )
 }
 
-fn mb_ord(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_ord(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     if st.is_empty() {
         vm.value_error("mb_ord(): Argument #1 ($string) must not be empty");
@@ -11345,7 +11355,7 @@ fn mb_ord(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn mb_chr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_chr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let cp = to_long(&arg(a, 0));
     if cp < 0 || cp > 0x10FFFF {
         return Zval::Bool(false);
@@ -11397,7 +11407,7 @@ fn width_of(u: &[Unit]) -> i64 {
     u.iter().map(|x| char_width(x.cp)).sum()
 }
 
-fn mb_strwidth(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_strwidth(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let Some(e) = enc_arg(vm, a, 1, 2) else {
         return Zval::Long(0);
@@ -11405,7 +11415,7 @@ fn mb_strwidth(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(width_of(&units(e, &st)))
 }
 
-fn mb_strimwidth(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_strimwidth(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let start = to_long(&arg(a, 1));
     let mut width = to_long(&arg(a, 2));
@@ -11498,8 +11508,8 @@ pub(crate) fn char_bytes(enc: Enc, b: u8) -> usize {
     }
 }
 
-fn mb_check_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let enc = match a.get(1) {
+fn mb_check_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    let enc = match a.get(1).as_deref() {
         Some(Zval::Str(s)) if !s.is_empty() => match lookup(s.as_bytes()) {
             Some(e) => e,
             None => {
@@ -11558,7 +11568,7 @@ fn mb_check_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         seen.pop();
         ok
     }
-    match a.first() {
+    match a.first().as_deref() {
         None | Some(Zval::Null) => {
             vm.deprecated(
                 "mb_check_encoding(): Calling mb_check_encoding() without argument is deprecated",
@@ -11575,7 +11585,7 @@ fn mb_check_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn mb_detect_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_detect_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let list = if has_arg(a, 1) && !matches!(arg(a, 1), Zval::Null) {
         match parse_encoding_list(vm, &arg(a, 1), 2, "encodings") {
@@ -11606,7 +11616,7 @@ fn mb_detect_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `make_conversion_map`: `$map` is read as flat groups of
 /// (lo, hi, offset, mask).
-fn convmap(vm: &mut Vm, a: &[Zval]) -> Option<Vec<u32>> {
+fn convmap(vm: &mut Vm, a: &CallArgs) -> Option<Vec<u32>> {
     let Zval::Arr(arr) = arg(a, 1) else {
         return Some(Vec::new());
     };
@@ -11671,7 +11681,7 @@ fn hex_val(w: u32) -> Option<u32> {
     }
 }
 
-fn mb_encode_numericentity(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_encode_numericentity(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let Some(e) = enc_arg(vm, a, 2, 3) else {
         return Zval::Null;
@@ -11702,7 +11712,7 @@ fn mb_encode_numericentity(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(out_zstr(e, encode_cps(e, &out, mode(vm))))
 }
 
-fn mb_decode_numericentity(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_decode_numericentity(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let Some(e) = enc_arg(vm, a, 2, 3) else {
         return Zval::Null;
@@ -12161,7 +12171,7 @@ fn base64_val(c: u8) -> Option<u32> {
 }
 
 /// `mb_mime_header_decode`.
-fn mb_decode_mimeheader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_decode_mimeheader(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let e = st.len();
     // mb_convert_buf: the output codec's from_wchar, flushed with `end` even
@@ -12217,10 +12227,10 @@ fn mb_decode_mimeheader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(out_zstr(current(vm), out))
 }
 
-fn mb_encode_mimeheader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_encode_mimeheader(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let mut base64 = true;
-    let charset = match a.get(1) {
+    let charset = match a.get(1).as_deref() {
         Some(Zval::Str(s)) => {
             let name = s.to_vec();
             let Some(e) = lookup(&name) else {
@@ -12245,17 +12255,17 @@ fn mb_encode_mimeheader(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             e
         }
     };
-    if let Some(Zval::Str(s)) = a.get(2) {
+    if let Some(Zval::Str(s)) = a.get(2).as_deref() {
         if !s.is_empty() {
             base64 = !matches!(s.as_bytes()[0], b'Q' | b'q');
         }
     }
-    let lf = match a.get(3) {
+    let lf = match a.get(3).as_deref() {
         Some(Zval::Str(s)) => s.to_vec(),
         _ => b"\r\n".to_vec(),
     };
     let indent = match a.get(4) {
-        Some(v) if has_arg(a, 4) => to_long(v),
+        Some(v) if has_arg(a, 4) => to_long(&v),
         _ => 0,
     };
     Zval::Str(ZStr::new(mime_header_encode(
@@ -12325,8 +12335,8 @@ pub(crate) fn http_output_encoding(vm: &Vm) -> Option<ZStr> {
     encoding_or_pass(output_encoding_name(vm)).unwrap_or(None)
 }
 
-fn mb_http_output(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    match a.first() {
+fn mb_http_output(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    match a.first().as_deref() {
         Some(Zval::Null) | None => match http_output_encoding(vm) {
             Some(e) => Zval::Str(e),
             None => Zval::from("pass"),
@@ -12349,7 +12359,7 @@ fn mb_http_output(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn mb_output_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mb_output_handler(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let str = match arg(a, 0) {
         Zval::Str(s) => s,
         _ => return Zval::Str(ZStr::empty()),

@@ -4,6 +4,7 @@
 mod bf_tables;
 
 use super::arg;
+use crate::args::Arguments as CallArgs;
 use crate::builtins::hash::md5_digest;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -1066,7 +1067,7 @@ pub(crate) fn crypt_dispatch(pw: &[u8], salt: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// `PHP_FUNCTION(crypt)`.
-fn crypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn crypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let pw = match arg(args, 0) {
         Zval::Str(s) => s.to_vec(),
         v => vm.zval_to_bytes_silent(&v),

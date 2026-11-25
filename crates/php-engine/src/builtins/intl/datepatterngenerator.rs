@@ -2,6 +2,7 @@
 //! (datepatterngenerator_methods.cpp). `udatpg_*` maps a "skeleton" such as
 //! `YYYYMMMdd` onto the locale's date/time pattern for those fields.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::icu::{self, U_ZERO_ERROR};
@@ -198,7 +199,7 @@ fn ctor(vm: &mut Vm, o: &ZObj, locale: Option<&[u8]>) -> bool {
     true
 }
 
-fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -215,7 +216,7 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `Z_PARAM_STRING_OR_NULL`: `null` and a missing argument are both "no
 /// locale", which the constructor reads as `intl_locale_get_default()`.
-fn locale_arg(vm: &mut Vm, a: &[Zval]) -> Option<Vec<u8>> {
+fn locale_arg(vm: &mut Vm, a: &CallArgs) -> Option<Vec<u8>> {
     if !has_arg(a, 0) {
         return None;
     }
@@ -225,7 +226,7 @@ fn locale_arg(vm: &mut Vm, a: &[Zval]) -> Option<Vec<u8>> {
     }
 }
 
-fn create_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_fn(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(ce) = vm.find_class(b"IntlDatePatternGenerator") else {
         return Zval::Null;
@@ -240,7 +241,7 @@ fn create_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn get_best_pattern(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_best_pattern(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);

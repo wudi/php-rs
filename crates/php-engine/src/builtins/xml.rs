@@ -11,6 +11,7 @@
 // the parser state, so every body is an unsafe block already in spirit
 #![allow(unsafe_op_in_unsafe_fn)]
 
+use crate::args::Arguments as CallArgs;
 use std::ffi::c_void;
 use std::os::raw::{c_char, c_int, c_long};
 use std::rc::Rc;
@@ -828,7 +829,7 @@ unsafe extern "C" fn on_end_ns(user: *mut c_void, prefix: *const u8) {
 
 // ---- parser construction ----------------------------------------------------
 
-fn parser_create(vm: &mut Vm, ns_support: bool, a: &[Zval]) -> Zval {
+fn parser_create(vm: &mut Vm, ns_support: bool, a: &CallArgs) -> Zval {
     // ZPP: xml_parser_create(?string $encoding = null)
     //      xml_parser_create_ns(?string $encoding = null, string $separator = ":")
     let encoding_param = has_arg(a, 0).then(|| arg(a, 0));
@@ -909,11 +910,11 @@ fn parser_create(vm: &mut Vm, ns_support: bool, a: &[Zval]) -> Zval {
     Zval::Obj(obj)
 }
 
-fn xml_parser_create(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_parser_create(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     parser_create(vm, false, a)
 }
 
-fn xml_parser_create_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_parser_create_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     parser_create(vm, true, a)
 }
 
@@ -1052,7 +1053,7 @@ fn install_handler(d: &XmlData, which: u8) {
 // arguments have been parsed (xml.c's `set_handlers:` label and the
 // `XML_SET_HANDLER_PHP_FUNCTION` macro both check `parser->isparsing` late).
 
-fn xml_set_element_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_set_element_handler(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Obj(obj) = arg(a, 0) else {
         return Zval::Null;
     };
@@ -1149,7 +1150,7 @@ fn xml_set_element_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `XML_SET_HANDLER_PHP_FUNCTION`: the eight single-handler setters.
-fn set_single_handler(vm: &mut Vm, a: &mut [Zval], which: u8) -> Zval {
+fn set_single_handler(vm: &mut Vm, a: &mut CallArgs, which: u8) -> Zval {
     let Zval::Obj(obj) = arg(a, 0) else {
         return Zval::Null;
     };
@@ -1183,34 +1184,34 @@ fn set_single_handler(vm: &mut Vm, a: &mut [Zval], which: u8) -> Zval {
     if failed { Zval::Null } else { Zval::Bool(true) }
 }
 
-fn xml_set_character_data_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_set_character_data_handler(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     set_single_handler(vm, a, 1)
 }
-fn xml_set_processing_instruction_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_set_processing_instruction_handler(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     set_single_handler(vm, a, 2)
 }
-fn xml_set_default_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_set_default_handler(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     set_single_handler(vm, a, 3)
 }
-fn xml_set_unparsed_entity_decl_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_set_unparsed_entity_decl_handler(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     set_single_handler(vm, a, 4)
 }
-fn xml_set_notation_decl_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_set_notation_decl_handler(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     set_single_handler(vm, a, 5)
 }
-fn xml_set_external_entity_ref_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_set_external_entity_ref_handler(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     set_single_handler(vm, a, 6)
 }
-fn xml_set_start_namespace_decl_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_set_start_namespace_decl_handler(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     set_single_handler(vm, a, 7)
 }
-fn xml_set_end_namespace_decl_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_set_end_namespace_decl_handler(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     set_single_handler(vm, a, 8)
 }
 
 /// `xml_set_object()`: re-point every "method string" handler at the new
 /// object, after checking the methods exist there.
-fn xml_set_object(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_set_object(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Obj(obj) = arg(a, 0) else {
         return Zval::Null;
     };
@@ -1278,7 +1279,7 @@ fn parse_helper(vm: &mut Vm, d: &mut XmlData, data: &[u8], is_final: bool) -> i6
     ret as i64
 }
 
-fn xml_parse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_parse(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Obj(obj) = arg(a, 0) else {
         return Zval::Null;
     };
@@ -1312,14 +1313,14 @@ fn array_init_arg(v: &Zval) -> bool {
     }
 }
 
-fn xml_parse_into_struct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_parse_into_struct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Obj(obj) = arg(a, 0) else {
         return Zval::Null;
     };
     let data = vm.zval_to_bytes_silent(&arg(a, 1));
-    let values = a.get(2).cloned().unwrap_or(Zval::Undef);
+    let values = a.get(2).as_deref().cloned().unwrap_or(Zval::Undef);
     let index = if has_arg(a, 3) {
-        Some(a[3].clone())
+        Some((*a.at(3)).clone())
     } else {
         None
     };
@@ -1355,7 +1356,7 @@ fn xml_parse_into_struct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(ret)
 }
 
-fn xml_get_error_code(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_get_error_code(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Obj(obj) = arg(a, 0) else {
         return Zval::Null;
     };
@@ -1363,7 +1364,7 @@ fn xml_get_error_code(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(code as i64)
 }
 
-fn xml_error_string(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_error_string(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let code = crate::vm::ops::to_long(&arg(a, 0));
     let p = unsafe { XML_ErrorString(code as c_int) };
     if p.is_null() {
@@ -1372,7 +1373,7 @@ fn xml_error_string(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::from_slice(unsafe { cstr_bytes(p as *const u8) }))
 }
 
-fn xml_get_current_line_number(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_get_current_line_number(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Obj(obj) = arg(a, 0) else {
         return Zval::Null;
     };
@@ -1380,7 +1381,7 @@ fn xml_get_current_line_number(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(n as i64)
 }
 
-fn xml_get_current_column_number(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_get_current_column_number(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Obj(obj) = arg(a, 0) else {
         return Zval::Null;
     };
@@ -1388,7 +1389,7 @@ fn xml_get_current_column_number(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(n as i64)
 }
 
-fn xml_get_current_byte_index(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_get_current_byte_index(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Obj(obj) = arg(a, 0) else {
         return Zval::Null;
     };
@@ -1396,7 +1397,7 @@ fn xml_get_current_byte_index(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(n as i64)
 }
 
-fn xml_parser_free(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_parser_free(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Obj(obj) = arg(a, 0) else {
         return Zval::Null;
     };
@@ -1409,7 +1410,7 @@ fn xml_parser_free(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn xml_parser_set_option(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_parser_set_option(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Obj(obj) = arg(a, 0) else {
         return Zval::Null;
     };
@@ -1500,7 +1501,7 @@ fn xml_parser_set_option(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn xml_parser_get_option(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xml_parser_get_option(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Obj(obj) = arg(a, 0) else {
         return Zval::Null;
     };

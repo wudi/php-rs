@@ -30,6 +30,7 @@
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
+use crate::args::Arguments as CallArgs;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -1696,17 +1697,17 @@ pub const FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
     ("dom\\import_simplexml", dom_import_simplexml_modern),
 ];
 
-pub(crate) fn dom_import_simplexml(vm: &mut crate::vm::Vm, a: &mut [Zval]) -> Zval {
+pub(crate) fn dom_import_simplexml(vm: &mut crate::vm::Vm, a: &mut CallArgs) -> Zval {
     import_simplexml_common(vm, a, false)
 }
 
-pub(crate) fn dom_import_simplexml_modern(vm: &mut crate::vm::Vm, a: &mut [Zval]) -> Zval {
+pub(crate) fn dom_import_simplexml_modern(vm: &mut crate::vm::Vm, a: &mut CallArgs) -> Zval {
     import_simplexml_common(vm, a, true)
 }
 
 /// `dom_import_simplexml_common`: validate the SimpleXML view, claim the
 /// document for this node family, then wrap the node that was already there.
-fn import_simplexml_common(vm: &mut crate::vm::Vm, a: &mut [Zval], modern: bool) -> Zval {
+fn import_simplexml_common(vm: &mut crate::vm::Vm, a: &mut CallArgs, modern: bool) -> Zval {
     use crate::builtins::arg;
     let v = arg(a, 0);
     let Zval::Obj(o) = &v else {

@@ -115,6 +115,13 @@ Cross-cutting details:
   allocation sizes and OOM diagnostics. `object`, `zval`, `read_pin`, `vm::ops`
   and `vm::closure` forbid unsafe code. The remaining migration and compatibility
   gates are in `docs/safe-rust-kernel.md`.
+- `args::Arguments` owns stable call-argument slots. Frame snapshots clone PHP
+  values; execution shares slots explicitly. Reads retain immutable storage
+  without cloning the PHP value or keeping RefCell guards across callbacks.
+  `replace`/`take` update slots; writes through PHP references still use ZRef.
+  Original argument-Vec capacity stays charged, while the extra Rust ownership
+  metadata is untracked. `Call.args` remains the Vec used to prepare a call.
+  `args`, `vm::calls` and `builtins::exif` also forbid unsafe code.
 - `builtins/extensions.rs` owns the static extension identities, versions, PHP module
   order and Zend extension membership. Module introspection, CLI `-m` and Composer's
   platform inventory use this registry; declaration ownership and ordering still come

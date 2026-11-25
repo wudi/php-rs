@@ -22,6 +22,7 @@ mod simh;
 mod state;
 mod text;
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
@@ -247,7 +248,7 @@ fn open_magic(
 
 // ---- Methods & Functions ----------------------------------------------------
 
-fn finfo_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn finfo_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let flags = if has_arg(args, 0) {
         to_long(&arg(args, 0))
     } else {
@@ -279,7 +280,7 @@ fn finfo_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn finfo_open_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn finfo_open_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let flags = if has_arg(args, 0) {
         to_long(&arg(args, 0))
     } else {
@@ -315,7 +316,7 @@ fn finfo_open_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(obj)
 }
 
-fn finfo_close_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn finfo_close_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a0 = arg(args, 0);
     match &a0 {
         Zval::Obj(o) if o.class_name().eq_ignore_ascii_case(b"finfo") => Zval::Bool(true),
@@ -338,7 +339,7 @@ fn finfo_set_flags_impl(vm: &mut Vm, magic: *mut magic_set, flags: i64) -> Zval 
     Zval::Bool(true)
 }
 
-fn finfo_set_flags_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn finfo_set_flags_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let flags = to_long(&arg(args, 0));
     let this = match this_obj(vm) {
         Some(t) => t,
@@ -353,7 +354,7 @@ fn finfo_set_flags_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     finfo_set_flags_impl(vm, magic, flags)
 }
 
-fn finfo_set_flags_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn finfo_set_flags_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a0 = arg(args, 0);
     let o = match &a0 {
         Zval::Obj(o) if o.class_name().eq_ignore_ascii_case(b"finfo") => o.clone(),
@@ -418,7 +419,7 @@ fn finfo_buffer_impl(
     }
 }
 
-fn finfo_buffer_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn finfo_buffer_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let this = match this_obj(vm) {
         Some(t) => t,
         None => {
@@ -443,7 +444,7 @@ fn finfo_buffer_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     finfo_buffer_impl(vm, magic, &buffer, options, has_ctx, "finfo::buffer")
 }
 
-fn finfo_buffer_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn finfo_buffer_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a0 = arg(args, 0);
     let o = match &a0 {
         Zval::Obj(o) if o.class_name().eq_ignore_ascii_case(b"finfo") => o.clone(),
@@ -569,7 +570,7 @@ fn finfo_file_impl(
     res
 }
 
-fn finfo_file_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn finfo_file_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let this = match this_obj(vm) {
         Some(t) => t,
         None => {
@@ -593,7 +594,7 @@ fn finfo_file_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     finfo_file_impl(vm, magic, &path, options, &context_val, true, "finfo::file")
 }
 
-fn finfo_file_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn finfo_file_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a0 = arg(args, 0);
     let o = match &a0 {
         Zval::Obj(o) if o.class_name().eq_ignore_ascii_case(b"finfo") => o.clone(),
@@ -621,7 +622,7 @@ fn finfo_file_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     finfo_file_impl(vm, magic, &path, options, &context_val, false, "finfo_file")
 }
 
-fn mime_content_type_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mime_content_type_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a0 = arg(args, 0);
     match &a0 {
         Zval::Str(s) => {

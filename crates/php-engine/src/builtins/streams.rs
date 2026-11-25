@@ -1,5 +1,6 @@
 //! ext/standard/file.c: the minimal stream layer (plain files and stdio).
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -185,7 +186,7 @@ fn data_url_decode(path: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn fopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fopen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     let mode = vm.zval_to_bytes_silent(&arg(args, 1));
     // php_stream_context_from_zval(..., 0): no context creates the default one
@@ -1913,7 +1914,7 @@ fn strtol(s: &[u8]) -> Option<i64> {
     Some(if neg { -n } else { n })
 }
 
-pub(crate) fn fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fread(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1938,7 +1939,7 @@ pub(crate) fn fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-pub(crate) fn fgetc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fgetc(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1950,7 +1951,7 @@ pub(crate) fn fgetc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-pub(crate) fn fgets(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fgets(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1975,7 +1976,7 @@ pub(crate) fn fgets(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `stream_get_line` (streamsfuncs.c:1324): up to `$length` bytes, stopping
 /// before `$ending` (which is consumed but not returned).
-fn stream_get_line(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_get_line(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -2053,13 +2054,13 @@ pub(crate) fn stream_write(vm: &mut Vm, v: &Zval, data: &[u8], n: usize, fname: 
     }
 }
 
-fn fprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let f = match arg(args, 1) {
         Zval::Str(s) => s.clone(),
         _ => ZStr::empty(),
     };
-    match super::string::php_sprintf(vm, &f, &args[2..], 2) {
+    match super::string::php_sprintf(vm, &f, &args.slice(2..), 2) {
         // formatted_print.c:883 ignores the write result and returns the
         // formatted length
         Some(o) => {
@@ -2071,7 +2072,7 @@ fn fprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn vfprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn vfprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let f = match arg(args, 1) {
         Zval::Str(s) => s.clone(),
@@ -2081,7 +2082,7 @@ fn vfprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Arr(a) => a.values().cloned().collect(),
         _ => Vec::new(),
     };
-    match super::string::php_sprintf(vm, &f, &a, -1) {
+    match super::string::php_sprintf(vm, &f, &CallArgs::from(a), -1) {
         Some(o) => {
             let n = o.len();
             stream_write(vm, &v, &o, n, "vfprintf");
@@ -2091,7 +2092,7 @@ fn vfprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-pub(crate) fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fwrite(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let data = vm.zval_to_bytes_silent(&arg(args, 1));
     // $length defaults to null (= whole data); Z_PARAM_LONG_OR_NULL (file.c:984)
@@ -2111,7 +2112,7 @@ pub(crate) fn fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     stream_write(vm, &v, &data, n, "fwrite")
 }
 
-pub(crate) fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn feof(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     // inside a filter callback the stream is borrowed by the running read
     if let Zval::Resource(r) = &v {
@@ -2125,7 +2126,7 @@ pub(crate) fn feof(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(s.eof(vm))
 }
 
-pub(crate) fn fclose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fclose(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     // PHP_Z_PARAM_STREAM: anything that is not a resource fails ZPP itself
     // with the generic message; a wrong resource is "not an open stream"
@@ -2283,7 +2284,7 @@ fn set_stream_gone(r: &std::rc::Rc<crate::resource::Resource>) {
     }
 }
 
-pub(crate) fn ftell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn ftell(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -2294,7 +2295,7 @@ pub(crate) fn ftell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-pub(crate) fn fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fseek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     if super::fs::dir_stream_rewind(&v) {
         return Zval::Long(0);
@@ -2357,7 +2358,7 @@ pub(crate) fn no_seek(s: &crate::resource::Stream) -> bool {
     }
 }
 
-pub(crate) fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn rewind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     if super::fs::dir_stream_rewind(&v) {
         return Zval::Bool(true);
@@ -2374,7 +2375,7 @@ pub(crate) fn rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(ok)
 }
 
-pub(crate) fn fflush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fflush(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -2389,7 +2390,7 @@ pub(crate) fn fflush(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(ok)
 }
 
-fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ftruncate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -2536,10 +2537,10 @@ fn select_emulated(v: &Zval) -> Vec<(Key, Zval)> {
 }
 
 /// `stream_select` (streamsfuncs.c:730).
-fn stream_select(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_select(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // the three arrays are by-ref: keep the Zval::Ref itself so the rewrite
     // lands in the caller's variable
-    let raw = |i: usize| args.get(i).cloned().unwrap_or(Zval::Null);
+    let raw = |i: usize| args.get(i).as_deref().cloned().unwrap_or(Zval::Null);
     let rv = raw(0);
     let wv = raw(1);
     let ev = raw(2);
@@ -2720,7 +2721,7 @@ fn select_syscall(
 /// `stream_get_meta_data` (streamsfuncs.c:514): the ops' meta array (only
 /// TEMP streams have one), then wrapper_data, wrapper/stream type, mode,
 /// unread_bytes, seekable and the original path.
-fn stream_get_meta_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_get_meta_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(s) = stream_of(vm, &v) else {
         return Zval::Null;
@@ -2863,7 +2864,7 @@ fn fd_is_seekable(fd: i32) -> bool {
 /// with the current include_path. A path with a protocol resolves only when
 /// that wrapper can stat it; a plain one is tried under each include_path
 /// entry, then next to the running script.
-fn stream_resolve_include_path(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_resolve_include_path(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let file = vm.zval_to_bytes_silent(&arg(args, 0));
     // an empty filename realpaths to the cwd (php_resolve_path -> realpath)
     let has_proto = |p: &[u8]| {
@@ -2952,7 +2953,7 @@ fn stream_resolve_include_path(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `stream_is_local` (streamsfuncs.c:1563): a resource answers from its
 /// wrapper; anything else goes through wrapper lookup on the string.
-fn stream_is_local(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_is_local(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     if let Zval::Resource(r) = &v {
         let wrapper = match &*r.kind.borrow() {
@@ -3006,7 +3007,7 @@ fn stream_is_local(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `stream_get_contents`: read to EOF from the current position.
-pub fn stream_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn stream_get_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -3079,7 +3080,7 @@ pub fn stream_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `apply_filter_to_stream` (streamsfuncs.c:1205): attach one filter to the
 /// read and/or write chain the mode selects.
-fn apply_filter(vm: &mut Vm, args: &mut [Zval], append: bool, fname: &str) -> Zval {
+fn apply_filter(vm: &mut Vm, args: &mut CallArgs, append: bool, fname: &str) -> Zval {
     let v = arg(args, 0);
     let name = match arg(args, 1) {
         Zval::Str(s) => s,
@@ -3192,17 +3193,17 @@ fn apply_filter(vm: &mut Vm, args: &mut [Zval], append: bool, fname: &str) -> Zv
     }
 }
 
-fn stream_filter_append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_filter_append(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     apply_filter(vm, args, true, "stream_filter_append")
 }
 
-fn stream_filter_prepend(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_filter_prepend(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     apply_filter(vm, args, false, "stream_filter_prepend")
 }
 
 /// `stream_filter_remove` (streamsfuncs.c:1298): flush the filter, then
 /// unlink it from its chain.
-fn stream_filter_remove(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_filter_remove(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Zval::Resource(r) = &v else {
         vm.arg_type_error(
@@ -3257,7 +3258,7 @@ fn stream_filter_remove(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `stream_filter_register` (user_filters.c:526).
-fn stream_filter_register(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_filter_register(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let name = match arg(args, 0) {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
@@ -3278,12 +3279,12 @@ fn stream_filter_register(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `stream_get_filters` (user_filters.c:487).
-fn stream_get_filters(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn stream_get_filters(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::arr(super::filters::filter_list(vm))
 }
 
 /// `stream_bucket_make_writeable` (user_filters.c:363).
-fn stream_bucket_make_writeable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_bucket_make_writeable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Zval::Resource(r) = &v else {
         return Zval::Null;
@@ -3305,7 +3306,7 @@ fn stream_bucket_make_writeable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `stream_bucket_new` (user_filters.c:487).
-fn stream_bucket_new(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_bucket_new(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     // the filter callback runs while its own stream is borrowed, so only
     // validate the resource: a borrowed one is the stream we are reading
@@ -3330,7 +3331,7 @@ fn stream_bucket_new(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `php_stream_bucket_attach` (user_filters.c:400): push a StreamBucket onto a
 /// brigade, prepended or appended.
-fn stream_bucket_attach(vm: &mut Vm, args: &mut [Zval], append: bool) -> Zval {
+fn stream_bucket_attach(vm: &mut Vm, args: &mut CallArgs, append: bool) -> Zval {
     let v = arg(args, 0);
     let Zval::Resource(r) = &v else {
         return Zval::Null;
@@ -3359,11 +3360,11 @@ fn stream_bucket_attach(vm: &mut Vm, args: &mut [Zval], append: bool) -> Zval {
     Zval::Null
 }
 
-fn stream_bucket_append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_bucket_append(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     stream_bucket_attach(vm, args, true)
 }
 
-fn stream_bucket_prepend(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_bucket_prepend(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     stream_bucket_attach(vm, args, false)
 }
 
@@ -3459,7 +3460,7 @@ pub(crate) fn wrapper_available(vm: &Vm, scheme: &str) -> bool {
 }
 
 /// `stream_get_wrappers`: the volatile wrapper hash in registration order.
-fn stream_get_wrappers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn stream_get_wrappers(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut arr = ZArray::new();
     for w in &vm.ext.wrappers {
         arr.push(Zval::Str(w.clone()));
@@ -3468,7 +3469,7 @@ fn stream_get_wrappers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 /// `stream_set_chunk_size` (streamsfuncs.c:1424): the previous chunk size.
-fn stream_set_chunk_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_set_chunk_size(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -3489,7 +3490,7 @@ fn stream_set_chunk_size(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `stream_supports_lock`: `_php_stream_set_option(LOCKING, SUPPORTED) == 0`.
 /// Only the plain-files ops and the user-space ops answer the query.
-fn stream_supports_lock(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_supports_lock(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -3501,7 +3502,7 @@ fn stream_supports_lock(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `stream_isatty`: `isatty(fd)` on the stream's castable descriptor; a
 /// stream that cannot cast to a fd (memory, temp, user-space) is not a tty.
-fn stream_isatty(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_isatty(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(s) = stream_of(vm, &v) else {
         return Zval::Bool(false);

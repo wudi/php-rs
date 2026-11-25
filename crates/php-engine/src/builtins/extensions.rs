@@ -4,6 +4,8 @@
 //! native implementation is still partial. Declaration ownership stays in the
 //! generated stub metadata; having a stub is not what makes a module loaded.
 
+#[cfg(test)]
+use crate::args::Arguments as CallArgs;
 use std::sync::{Arc, LazyLock};
 
 use crate::extension::{
@@ -1714,10 +1716,10 @@ mod tests {
         assert!(ExtensionRegistry::new(OPTIONAL).is_ok());
     }
 
-    fn first(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    fn first(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         Zval::Null
     }
-    fn second(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+    fn second(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         Zval::Bool(false)
     }
 

@@ -1,5 +1,6 @@
 //! ext/json: `json_encoder.c`, `json_scanner.re`, `json_parser.y`, `json.c`.
 
+use crate::args::Arguments as CallArgs;
 use std::borrow::Cow;
 use std::rc::Rc;
 
@@ -606,8 +607,8 @@ pub fn encode_value(vm: &mut Vm, val: &Zval, options: i64) -> Option<Vec<u8>> {
     if enc.error_code != 0 { None } else { Some(buf) }
 }
 
-fn json_encode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let val = args.first().cloned().unwrap_or(Zval::Null);
+fn json_encode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let val = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     let options = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
     } else {
@@ -1165,7 +1166,7 @@ pub fn decode(vm: &mut Vm, s: &[u8], options: i64, depth: i32, build: bool) -> R
     }
 }
 
-fn json_decode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn json_decode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let s = match arg(args, 0) {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
@@ -1219,7 +1220,7 @@ fn json_decode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn json_validate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn json_validate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let s = match arg(args, 0) {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
@@ -1263,11 +1264,11 @@ fn json_validate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn json_last_error(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn json_last_error(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Long(vm.ext.json_last_error)
 }
 
-fn json_last_error_msg(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn json_last_error_msg(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::from(error_msg(vm.ext.json_last_error))
 }
 

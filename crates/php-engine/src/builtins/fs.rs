@@ -1,5 +1,6 @@
 //! ext/standard/file.c, filestat.c, string.c (path functions), dir.c.
 
+use crate::args::{Argument, Arguments as CallArgs};
 use std::borrow::Cow;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
@@ -219,7 +220,7 @@ pub(crate) fn zend_dirname(path: &mut Vec<u8>) -> usize {
     end + 1
 }
 
-fn basename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn basename(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     let suffix = if has_arg(args, 1) {
         path_bytes(vm, &arg(args, 1))
@@ -229,7 +230,7 @@ fn basename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(php_basename(&path, &suffix)))
 }
 
-fn dirname(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn dirname(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut path = path_bytes(vm, &arg(args, 0));
     let levels = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
@@ -253,7 +254,7 @@ fn dirname(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(path))
 }
 
-fn pathinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pathinfo(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = stat_path(vm, args);
     let opt = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
@@ -361,7 +362,7 @@ pub(crate) fn realpath_prefixes(resolved: &[u8]) -> impl Iterator<Item = &[u8]> 
 }
 
 /// `realpath_cache_get()` (filestat.c:1109).
-fn realpath_cache_get(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn realpath_cache_get(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut out = ZArray::new();
     for (path, entry) in &vm.realpath_cache {
         let mut e = ZArray::new();
@@ -395,7 +396,7 @@ fn realpath_cache_key(path: &[u8]) -> u64 {
     h
 }
 
-fn realpath_cache_size(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn realpath_cache_size(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     // sizeof(realpath_cache_bucket) + path_len + 1, plus realpath_len + 1
     // when the resolved name differs (zend_virtual_cwd.c:391)
     let n: usize = vm
@@ -412,7 +413,7 @@ fn realpath_cache_size(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Long(n as i64)
 }
 
-fn realpath(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn realpath(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = stat_path(vm, args);
     // VCWD_REALPATH resolves "" as the cwd (zend_virtual_cwd.c:virtual_realpath)
     let full = match path.is_empty() {
@@ -528,7 +529,7 @@ fn split_comps(path: &[u8]) -> Vec<&[u8]> {
 
 // ---- Group B: file content (file.c) ----
 
-fn file_get_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_get_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut path = path_bytes(vm, &arg(args, 0));
     // Z_PARAM_PATH: a null byte is a ValueError (zend_API.c:305)
     if path.contains(&0) {
@@ -663,7 +664,7 @@ fn read_body(vm: &mut Vm, s: &mut Stream, offset: i64, length: Option<u64>) -> R
     Ok(buf)
 }
 
-fn file_put_contents(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_put_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut path = path_bytes(vm, &arg(args, 0));
     // Z_PARAM_PATH: a null byte is a ValueError (zend_API.c:305)
     if path.contains(&0) {
@@ -826,7 +827,7 @@ fn put_pieces(vm: &mut Vm, v: &Zval) -> Option<Vec<Vec<u8>>> {
     }
 }
 
-fn file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut path = path_bytes(vm, &arg(args, 0));
     let flags = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
@@ -1007,7 +1008,7 @@ fn meta_name(t: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-fn get_meta_tags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_meta_tags(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     let use_path = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     let open_path = if use_path {
@@ -1160,7 +1161,7 @@ fn strip_eol(line: &[u8]) -> Vec<u8> {
     t.to_vec()
 }
 
-fn readfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn readfile(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut path = path_bytes(vm, &arg(args, 0));
     // Z_PARAM_PATH: a null byte is a ValueError
     if path.contains(&0) {
@@ -1193,7 +1194,7 @@ fn readfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(total)
 }
 
-pub(crate) fn fpassthru(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn fpassthru(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -1410,7 +1411,7 @@ impl StatBuf {
     }
 }
 
-fn stat_fn(name: &str, flags: i64) -> impl Fn(&mut Vm, &mut [Zval]) -> Zval {
+fn stat_fn(name: &str, flags: i64) -> impl Fn(&mut Vm, &mut CallArgs) -> Zval {
     move |vm, args| {
         let path = path_bytes(vm, &arg(args, 0));
         if bad_stat_path(vm, name, &path) {
@@ -1435,10 +1436,10 @@ fn stat_fn(name: &str, flags: i64) -> impl Fn(&mut Vm, &mut [Zval]) -> Zval {
     }
 }
 
-fn stat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stat(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     stat_fn("stat", STAT_PLAIN)(vm, args)
 }
-fn lstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn lstat(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     stat_fn("lstat", STAT_PLAIN | URL_STAT_LINK)(vm, args)
 }
 
@@ -1543,7 +1544,7 @@ pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
     }
 }
 
-fn fstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fstat(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     // the "dir" ops have no ->stat (plain_wrapper.c:1104)
     if is_dir_stream(&v) && !is_user_dir(&v) {
@@ -1580,7 +1581,7 @@ fn bad_stat_path(vm: &mut Vm, name: &str, path: &[u8]) -> bool {
     false
 }
 
-fn stat_field(vm: &mut Vm, args: &mut [Zval], name: &str, pick: fn(&StatBuf) -> i64) -> Zval {
+fn stat_field(vm: &mut Vm, args: &mut CallArgs, name: &str, pick: fn(&StatBuf) -> i64) -> Zval {
     let path = stat_path(vm, args);
     if bad_stat_path(vm, name, &path) {
         return Zval::Bool(false);
@@ -1601,39 +1602,66 @@ fn stat_field(vm: &mut Vm, args: &mut [Zval], name: &str, pick: fn(&StatBuf) -> 
     }
 }
 
-fn filesize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn filesize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     stat_field(vm, args, "filesize", |b| b.size)
 }
-fn filemtime(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn filemtime(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     stat_field(vm, args, "filemtime", |b| b.mtime)
 }
-fn fileatime(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fileatime(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     stat_field(vm, args, "fileatime", |b| b.atime)
 }
-fn filectime(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn filectime(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     stat_field(vm, args, "filectime", |b| b.ctime)
 }
-fn fileowner(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fileowner(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     stat_field(vm, args, "fileowner", |b| b.uid)
 }
-fn filegroup(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn filegroup(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     stat_field(vm, args, "filegroup", |b| b.gid)
 }
-fn fileperms(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fileperms(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     stat_field(vm, args, "fileperms", |b| b.mode)
 }
-fn fileinode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fileinode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     stat_field(vm, args, "fileinode", |b| b.ino)
 }
 
-fn stat_path<'a>(vm: &Vm, args: &'a [Zval]) -> Cow<'a, [u8]> {
-    match args.first() {
-        Some(Zval::Str(path)) => Cow::Borrowed(path.as_bytes()),
-        _ => Cow::Owned(path_bytes(vm, &arg(args, 0))),
+enum StatPath {
+    Argument(Argument),
+    Converted(Vec<u8>),
+}
+
+impl std::ops::Deref for StatPath {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Argument(value) => match &**value {
+                Zval::Str(path) => path.as_bytes(),
+                _ => unreachable!("a direct stat path is a string"),
+            },
+            Self::Converted(bytes) => bytes,
+        }
     }
 }
 
-fn file_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+impl AsRef<[u8]> for StatPath {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+fn stat_path(vm: &Vm, args: &CallArgs) -> StatPath {
+    if let Some(value) = args.first()
+        && matches!(&*value, Zval::Str(_))
+    {
+        return StatPath::Argument(value);
+    }
+    StatPath::Converted(path_bytes(vm, &arg(args, 0)))
+}
+
+fn file_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = stat_path(vm, args);
     // filestat.c:764: empty and NUL-byte paths never exist
     if path.is_empty() || path.contains(&0) {
@@ -1655,7 +1683,7 @@ fn file_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(do_stat(vm, &path, STAT_CHECK).is_some())
 }
 
-fn type_check(vm: &mut Vm, args: &mut [Zval], want: fn(&StatBuf) -> bool) -> Zval {
+fn type_check(vm: &mut Vm, args: &mut CallArgs, want: fn(&StatBuf) -> bool) -> Zval {
     let path = stat_path(vm, args);
     // same access-check rule as file_exists (filestat.c:759)
     if check_open_basedir(vm, &path) {
@@ -1669,13 +1697,13 @@ const S_IFREG: i64 = 0o100000;
 const S_IFDIR: i64 = 0o040000;
 const S_IFLNK: i64 = 0o120000;
 
-fn is_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn is_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     type_check(vm, args, |b| b.mode & S_IFMT == S_IFREG)
 }
-fn is_dir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn is_dir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     type_check(vm, args, |b| b.mode & S_IFMT == S_IFDIR)
 }
-fn is_link(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn is_link(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = stat_path(vm, args);
     if check_open_basedir(vm, &path) {
         return Zval::Bool(false);
@@ -1725,20 +1753,20 @@ pub(crate) fn able_check(vm: &mut Vm, path: &[u8], which: i32) -> bool {
 
 /// filestat.c:764: an empty or NUL-byte path is never accessible, silently
 /// (the R/W/X types are existence checks, so the NUL warning is skipped).
-fn able(vm: &mut Vm, args: &mut [Zval], which: i32) -> Zval {
+fn able(vm: &mut Vm, args: &mut CallArgs, which: i32) -> Zval {
     let path = stat_path(vm, args);
     if path.is_empty() || path.contains(&0) {
         return Zval::Bool(false);
     }
     Zval::Bool(able_check(vm, &path, which))
 }
-fn is_readable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn is_readable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     able(vm, args, libc::R_OK)
 }
-fn is_writable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn is_writable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     able(vm, args, libc::W_OK)
 }
-fn is_executable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn is_executable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     able(vm, args, libc::X_OK)
 }
 
@@ -1746,7 +1774,7 @@ fn cstring(b: &[u8]) -> std::ffi::CString {
     std::ffi::CString::new(b.to_vec()).unwrap_or_else(|_| std::ffi::CString::new("").unwrap())
 }
 
-fn filetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn filetype(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = stat_path(vm, args);
     if bad_stat_path(vm, "filetype", &path) {
         return Zval::Bool(false);
@@ -1778,7 +1806,7 @@ fn filetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn clearstatcache(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn clearstatcache(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // the stub's default "" is not the C default (NULL): with no path the
     // whole cache goes (filestat.c:697 clears CurrentStatFile unconditionally)
     // filestat.c:727: $clear_realpath_cache decides whether the realpath
@@ -1810,7 +1838,7 @@ fn user_meta(vm: &mut Vm, path: &[u8], method: &str, args: Vec<Zval>) -> Option<
     })
 }
 
-fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mkdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     if path.contains(&0) {
         vm.arg_value_error(1, "must not contain any null bytes");
@@ -1887,7 +1915,7 @@ fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn rmdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rmdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     if path.contains(&0) {
         vm.arg_value_error(1, "must not contain any null bytes");
@@ -1939,7 +1967,7 @@ fn rmdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn unlink(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     // an empty path reaches unlink(2) as "" and fails ENOENT, not as the cwd
     if path.is_empty() {
@@ -1997,7 +2025,7 @@ fn unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn rename_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rename_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let from = path_bytes(vm, &arg(args, 0));
     let to = path_bytes(vm, &arg(args, 1));
     // Z_PARAM_PATH rejects null bytes in either name (file.c:1204)
@@ -2069,7 +2097,7 @@ fn rename_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `copy()` (file.c:1407): `php_copy_file_ctx` stats both ends, then copies
 /// stream to stream, so a data:// or user-wrapper source works.
-fn copy_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn copy_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let from = path_bytes(vm, &arg(args, 0));
     let to = path_bytes(vm, &arg(args, 1));
     let ctx = super::context::resolve(vm, args, 2, false);
@@ -2255,7 +2283,7 @@ fn meta_path(vm: &mut Vm, path: &[u8], option: i64, value: Zval) -> Option<bool>
     })
 }
 
-fn chmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn chmod(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     let mode = crate::vm::ops::to_long(&arg(args, 1)) as u32;
     // filestat.c:181: the plain-files wrapper checks open_basedir first
@@ -2280,7 +2308,7 @@ fn chmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn chown_common(vm: &mut Vm, args: &mut [Zval], name: &str, link: bool) -> Zval {
+fn chown_common(vm: &mut Vm, args: &mut CallArgs, name: &str, link: bool) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     // filestat.c:482: a string argument is OWNER_NAME, a long one OWNER
     let (option, value) = match arg(args, 1).deref() {
@@ -2328,7 +2356,7 @@ fn chown_common(vm: &mut Vm, args: &mut [Zval], name: &str, link: bool) -> Zval 
     }
 }
 
-fn chgrp_common(vm: &mut Vm, args: &mut [Zval], name: &str, link: bool) -> Zval {
+fn chgrp_common(vm: &mut Vm, args: &mut CallArgs, name: &str, link: bool) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     // filestat.c:341: a string argument is GROUP_NAME, a long one GROUP
     let (option, value) = match arg(args, 1).deref() {
@@ -2376,20 +2404,20 @@ fn chgrp_common(vm: &mut Vm, args: &mut [Zval], name: &str, link: bool) -> Zval 
     }
 }
 
-fn chown(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn chown(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     chown_common(vm, args, "chown", false)
 }
-fn chgrp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn chgrp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     chgrp_common(vm, args, "chgrp", false)
 }
-fn lchown(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn lchown(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     chown_common(vm, args, "lchown", true)
 }
-fn lchgrp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn lchgrp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     chgrp_common(vm, args, "lchgrp", true)
 }
 
-fn touch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn touch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     if path.is_empty() {
         return Zval::Bool(false);
@@ -2500,7 +2528,7 @@ fn now_secs() -> i64 {
     unsafe { libc::time(std::ptr::null_mut()) }
 }
 
-fn umask(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn umask(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let old = vm.ext.umask;
     // file.c:1492 tests ZEND_NUM_ARGS(), so a filled-in default mask is ignored
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
@@ -2621,7 +2649,7 @@ pub(crate) fn expand_kept_tail(path: &[u8], depth: u32) -> Option<Vec<u8>> {
     Some(res)
 }
 
-fn link_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn link_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let target = path_bytes(vm, &arg(args, 0));
     let link = path_bytes(vm, &arg(args, 1));
     // Z_PARAM_PATH rejects null bytes in either name (link.c:181)
@@ -2654,7 +2682,7 @@ fn link_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn symlink_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn symlink_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let target = path_bytes(vm, &arg(args, 0));
     let link = path_bytes(vm, &arg(args, 1));
     // Z_PARAM_PATH rejects null bytes in either name (link.c:112)
@@ -2693,7 +2721,7 @@ fn symlink_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn readlink_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn readlink_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     if check_open_basedir(vm, &path) {
         return Zval::Bool(false);
@@ -2713,7 +2741,7 @@ fn readlink_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn linkinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn linkinfo(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     // link.c:85 checks the name's directory, not the name itself
     let mut dirname = path.clone();
@@ -2738,7 +2766,7 @@ fn linkinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn tempnam(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn tempnam(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let dir = path_bytes(vm, &arg(args, 0));
     let prefix = path_bytes(vm, &arg(args, 1));
     for (i, value) in [&dir, &prefix].iter().enumerate() {
@@ -2827,7 +2855,7 @@ fn do_open_temporary_file(vm: &Vm, dir: &[u8], pfx: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn tmpfile(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn tmpfile(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut n = 0u32;
     loop {
         let name = std::env::temp_dir().join(format!("php{}", std::process::id() ^ n));
@@ -3037,7 +3065,7 @@ fn clear_default_dir(id: i64) {
     }
 }
 
-fn dir_close(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn dir_close(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(h) = dir_this_handle(vm) else {
         return Zval::Null;
     };
@@ -3055,16 +3083,16 @@ fn dir_close(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn dir_read(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn dir_read(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     match dir_this_handle(vm) {
-        Some(h) => readdir(vm, &mut [h]),
+        Some(h) => readdir(vm, &mut CallArgs::from([h])),
         None => Zval::Bool(false),
     }
 }
 
-fn dir_rewind(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn dir_rewind(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     if let Some(h) = dir_this_handle(vm) {
-        rewinddir(vm, &mut [h]);
+        rewinddir(vm, &mut CallArgs::from([h]));
     }
     Zval::Null
 }
@@ -3086,7 +3114,7 @@ pub static DIRECTORY: super::BuiltinClass = super::BuiltinClass {
 };
 
 /// `dir()` (dir.c:153): the Directory object around an opendir() handle.
-fn dir_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn dir_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let handle = opendir(vm, args, "dir");
     if !is_dir_stream(&handle) {
         return handle;
@@ -3153,13 +3181,13 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
     z
 }
 
-fn opendir_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn opendir_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     opendir(vm, args, "opendir")
 }
 
 /// `_php_do_opendir` (dir.c:108): the stream, opened the way
 /// `php_stream_opendir` does, plus its entries.
-fn opendir(vm: &mut Vm, args: &mut [Zval], fname: &str) -> Zval {
+fn opendir(vm: &mut Vm, args: &mut CallArgs, fname: &str) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     // the plain-files dir opener rejects the path and leaves errno=EPERM;
     // php_stream_opendir then reports the failed open (streams.c:2254). The
@@ -3291,7 +3319,7 @@ struct DirData {
     pos: usize,
 }
 
-fn readdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn readdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(v) = dir_arg(vm, &v) else {
         return Zval::Null;
@@ -3316,7 +3344,7 @@ fn readdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-fn rewinddir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rewinddir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(v) = dir_arg(vm, &v) else {
         return Zval::Null;
@@ -3332,7 +3360,7 @@ fn rewinddir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn closedir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn closedir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(v) = dir_arg(vm, &v) else {
         return Zval::Null;
@@ -3382,7 +3410,7 @@ fn scandir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std::io::Er
     Ok(names)
 }
 
-fn scandir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn scandir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     // the refused stream open reports EPERM, then php_stream_scandir
     // reports the leftover errno (streams.c:2254, dir.c:557)
@@ -3448,7 +3476,7 @@ fn scandir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- Group F: misc ----
 
-fn glob_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn glob_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let pattern = path_bytes(vm, &arg(args, 0));
     if pattern.contains(&0) {
         vm.arg_value_error(1, "must not contain any null bytes");
@@ -3505,7 +3533,7 @@ fn glob_expand(vm: &mut Vm, pattern: &[u8], flags: i64) -> Result<Vec<Vec<u8>>, 
     Ok(names)
 }
 
-fn fnmatch_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fnmatch_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let pat = path_bytes(vm, &arg(args, 0));
     let name = path_bytes(vm, &arg(args, 1));
     // Z_PARAM_PATH rejects null bytes in either argument (file.c:2247)
@@ -3542,7 +3570,7 @@ fn fnmatch_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { libc::fnmatch(pc.as_ptr(), nc.as_ptr(), flags as i32) } == 0)
 }
 
-fn flock_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn flock_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -3555,7 +3583,7 @@ fn flock_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     if has_arg(args, 2)
-        && let Zval::Ref(r) = &args[2]
+        && let Zval::Ref(r) = &(*args.at(2))
     {
         // ZEND_TRY_ASSIGN_REF_LONG(wouldblock, 0) before the lock attempt
         *r.0.val.borrow_mut() = Zval::Long(0);
@@ -3609,14 +3637,14 @@ fn flock_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if op != 0
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
         && has_arg(args, 2)
-        && let Zval::Ref(r) = &args[2]
+        && let Zval::Ref(r) = &(*args.at(2))
     {
         *r.0.val.borrow_mut() = Zval::Long(1);
     }
     Zval::Bool(false)
 }
 
-fn fsync_common(vm: &mut Vm, args: &mut [Zval], data: bool) -> Zval {
+fn fsync_common(vm: &mut Vm, args: &mut CallArgs, data: bool) -> Zval {
     let v = arg(args, 0);
     let Some(s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -3641,25 +3669,25 @@ fn fsync_common(vm: &mut Vm, args: &mut [Zval], data: bool) -> Zval {
     Zval::Bool(rc == 0)
 }
 
-fn fsync(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fsync(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fsync_common(vm, args, false)
 }
-fn fdatasync(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fdatasync(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fsync_common(vm, args, true)
 }
 
-fn stream_set_write_buffer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_set_write_buffer(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     set_buffer(vm, args, 3)
 }
 
-fn stream_set_read_buffer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_set_read_buffer(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     set_buffer(vm, args, 2)
 }
 
 /// `stream_set_write_buffer` / `stream_set_read_buffer` (streamsfuncs.c:1414,
 /// :1471): 0 on success, EOF otherwise. `option` is WRITE_BUFFER (3) or
 /// READ_BUFFER (2).
-fn set_buffer(vm: &mut Vm, args: &mut [Zval], option: i64) -> Zval {
+fn set_buffer(vm: &mut Vm, args: &mut CallArgs, option: i64) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Long(-1);
@@ -3695,7 +3723,7 @@ fn set_buffer(vm: &mut Vm, args: &mut [Zval], option: i64) -> Zval {
     Zval::Long(if ok { 0 } else { -1 })
 }
 
-fn disk_space(vm: &mut Vm, args: &mut [Zval], free: bool) -> Zval {
+fn disk_space(vm: &mut Vm, args: &mut CallArgs, free: bool) -> Zval {
     // Z_PARAM_PATH (filestat.c:246) rejects null bytes before anything else
     let name = vm.current_function_name();
     let path = path_bytes(vm, &arg(args, 0));
@@ -3729,27 +3757,27 @@ fn disk_space(vm: &mut Vm, args: &mut [Zval], free: bool) -> Zval {
     Zval::Double(blocks as f64 * unit as f64)
 }
 
-fn disk_free_space(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn disk_free_space(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     disk_space(vm, args, true)
 }
-fn disk_total_space(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn disk_total_space(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     disk_space(vm, args, false)
 }
 
-fn deprecated_false(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn deprecated_false(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let name = vm.current_function_name();
     vm.deprecated(format!("{name}(): is deprecated"));
     Zval::Bool(false)
 }
 
 /// delete(): an old alias of unlink that warns first.
-fn delete_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn delete_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     vm.deprecated("delete(): is deprecated, use unlink() instead");
     unlink(vm, args)
 }
 
 /// fscanf: a line at a time through `php_sscanf_internal` (file.c:929).
-fn fscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fscanf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     // zend_fetch_resource2 with the File-Handle type name (file.c:945)
     if let Zval::Resource(r) = &v
@@ -3770,7 +3798,7 @@ fn fscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     drop(s);
     let vars = if args.len() > 2 {
-        Some(&args[2..])
+        Some(&args.slice(2..))
     } else {
         None
     };

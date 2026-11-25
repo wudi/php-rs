@@ -444,17 +444,10 @@ impl Vm {
             let nested = f.flags & fflags::NESTED != 0;
             if let Some(o) = &f.ctor_this {
                 // zend_object_store_ctor_failed: skip the destructor
-                o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
                 // the NEW result temp is released with the unwound frame, so
                 // the handle is free again (object store reuse order)
                 // the NEW result temp lives in the ctor's caller frame
-                if let Some(caller) = self.frames.get_mut(fi.saturating_sub(1)) {
-                    for v in caller.slots.iter_mut().chain(caller.args.iter_mut()) {
-                        if matches!(v, Zval::Obj(x) if crate::object::ZObj::ptr_eq(x, o)) {
-                            *v = Zval::Undef;
-                        }
-                    }
-                }
+                self.release_failed_ctor(o, fi.saturating_sub(1));
             }
             if f.flags & fflags::GENERATOR != 0 {
                 self.generator_frame_unwound(f);
@@ -1920,12 +1913,12 @@ impl Vm {
             Exit => {
                 // `exit`/`die` share ZEND_FUNCTION(exit)'s argument handling,
                 // including the fractional-float deprecation (ZPP's "l").
-                let mut args: Vec<Zval> = if op.op1.is_unused() {
+                let args: Vec<Zval> = if op.op1.is_unused() {
                     Vec::new()
                 } else {
                     vec![self.rd(fi, op.op1)]
                 };
-                crate::builtins::errfuncs::exit_fn(self, &mut args);
+                crate::builtins::errfuncs::exit_fn(self, &mut crate::args::Arguments::from(args));
                 // an output handler that throws aborts the exit
                 if self.exception.is_some() {
                     return;

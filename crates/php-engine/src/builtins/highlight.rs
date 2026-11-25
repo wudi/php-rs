@@ -1,6 +1,7 @@
 //! Zend/zend_highlight.c: `highlight_string()` / `highlight_file()`.
 
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -138,7 +139,7 @@ fn strip(src: &[u8]) -> Vec<u8> {
     out
 }
 
-fn php_strip_whitespace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn php_strip_whitespace(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     // `php_output_start_default` → `php_output_handler_start` (main/output.c:541):
     // a deactivated output system returns FAILURE, and a start from inside a
@@ -156,7 +157,7 @@ fn php_strip_whitespace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn highlight_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn highlight_string(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let want = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     if want && !vm.output_activated {
         vm.throw_error("Error", "Unable to start output handler");
@@ -177,7 +178,7 @@ fn highlight_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn highlight_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn highlight_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     let want = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     if want && !vm.output_activated {

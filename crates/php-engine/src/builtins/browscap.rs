@@ -1,5 +1,6 @@
 //! ext/standard/browscap.c: capability lookup with ordered parent inheritance.
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -78,7 +79,7 @@ fn pattern_regex(pattern: &[u8]) -> ZStr {
     ZStr::new(out)
 }
 
-fn get_browser(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_browser(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if vm.ext.browscap.is_none() {
         let path = vm
             .ini

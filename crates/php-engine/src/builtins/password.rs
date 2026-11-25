@@ -5,6 +5,7 @@
 //! primitive is hand-written here.
 
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::array::Key;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -345,7 +346,7 @@ fn argon2_params(hash: &[u8]) -> Option<(i64, i64, i64, i64)> {
 // ---- the PHP functions -------------------------------------------------------------------
 
 /// The `algo` argument: null, a string name or a numeric constant.
-fn resolve_algo(a: &[Zval], i: usize) -> Option<Algo> {
+fn resolve_algo(a: &CallArgs, i: usize) -> Option<Algo> {
     match arg(a, i) {
         Zval::Null => Some(Algo::Bcrypt),
         Zval::Str(s) => find_algo_by_name(s.as_bytes()),
@@ -353,14 +354,14 @@ fn resolve_algo(a: &[Zval], i: usize) -> Option<Algo> {
     }
 }
 
-fn options_arg(a: &[Zval], i: usize) -> Option<std::rc::Rc<crate::array::ZArray>> {
+fn options_arg(a: &CallArgs, i: usize) -> Option<std::rc::Rc<crate::array::ZArray>> {
     match a.get(i).map(|v| v.deref()) {
         Some(Zval::Arr(x)) => Some(x),
         _ => None,
     }
 }
 
-fn password_hash(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn password_hash(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let password = vm.zval_to_bytes_silent(&arg(a, 0));
     let Some(algo) = resolve_algo(a, 1) else {
         vm.arg_value_error(2, "must be a valid password hashing algorithm");
@@ -382,7 +383,7 @@ fn password_hash(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn password_verify(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn password_verify(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let password = vm.zval_to_bytes_silent(&arg(a, 0));
     let hash = vm.zval_to_bytes_silent(&arg(a, 1));
     // php_password_algo_identify: an unknown or invalid hash falls back to
@@ -396,7 +397,7 @@ fn password_verify(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(ok)
 }
 
-fn password_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn password_get_info(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let hash = vm.zval_to_bytes_silent(&arg(a, 0));
     let mut out = crate::array::ZArray::new();
     let Some(algo) = identify(&hash) else {
@@ -433,7 +434,7 @@ fn password_get_info(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn password_needs_rehash(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn password_needs_rehash(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let hash = vm.zval_to_bytes_silent(&arg(a, 0));
     // Z_PARAM_STR_OR_LONG_OR_NULL for the new algorithm
     let new = match arg(a, 1) {
@@ -472,7 +473,7 @@ fn password_needs_rehash(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(needs)
 }
 
-fn password_algos(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn password_algos(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::arr(crate::array::ZArray::from_list(vec![
         Zval::from("2y"),
         Zval::from("argon2i"),
@@ -490,6 +491,6 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
 
 /// Keep `has_arg` re-exported for the stub's arity check below.
 #[allow(dead_code)]
-fn _arity(a: &[Zval]) -> bool {
+fn _arity(a: &CallArgs) -> bool {
     has_arg(a, 1)
 }

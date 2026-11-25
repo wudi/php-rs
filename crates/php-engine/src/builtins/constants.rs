@@ -1,5 +1,6 @@
 //! Predefined constants and define()/defined()/constant().
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::{arg, has_arg};
@@ -451,7 +452,7 @@ pub fn lazy_constant(vm: &mut Vm, name: &[u8]) -> Option<Zval> {
     }
 }
 
-fn define(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn define(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = match arg(a, 0) {
         Zval::Str(s) => s,
         v => vm.to_zstr(&v).unwrap_or_default(),
@@ -578,7 +579,7 @@ fn called_scope(vm: &Vm) -> Option<Rc<ClassEntry>> {
     None
 }
 
-fn defined(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn defined(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     if let Some(p) = crate::vm::calls::find_double_colon(&name) {
         let Some(ce) = fetch_const_class(vm, &name[..p], true) else {
@@ -633,7 +634,7 @@ fn defined(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(vm.lookup_constant(&name, true).is_some())
 }
 
-fn constant(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn constant(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     if let Some(p) = crate::vm::calls::find_double_colon(&name) {
         let Some(ce) = fetch_const_class(vm, &name[..p], false) else {
@@ -659,7 +660,7 @@ fn constant(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_defined_constants(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_defined_constants(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let categorize = has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0));
     let mut all = crate::array::ZArray::new();
     let mut user = crate::array::ZArray::new();

@@ -7,6 +7,7 @@
 //! (between opcodes and after a call), which is where Zend runs
 //! `zend_interrupt_function`.
 
+use crate::args::Arguments as CallArgs;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use crate::array::{Key, ZArray};
@@ -416,7 +417,7 @@ fn reset_for_child() {
 
 // ---- pcntl_fork --------------------------------------------------------------
 
-fn fork(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn fork(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     // `Vm::out` is buffered here although the CLI writes straight through:
     // flush so the child does not re-emit the parent's pending bytes at exit.
     let _ = std::io::Write::flush(&mut vm.out);
@@ -528,7 +529,7 @@ fn rusage_to_array(ru: &libc::rusage) -> ZArray {
     a
 }
 
-fn waitpid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn waitpid(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let pid = crate::vm::ops::to_long(&arg(a, 0));
     let options = if nargs(vm) > 2 {
         crate::vm::ops::to_long(&arg(a, 2))
@@ -542,7 +543,7 @@ fn waitpid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         .unwrap_or(0);
     let want_ru = has_arg(a, 3);
     if want_ru {
-        init_out_array(a.get(3));
+        init_out_array(a.get(3).as_deref());
     }
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     let child = unsafe {
@@ -561,13 +562,13 @@ fn waitpid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         set_last_error(vm, errno());
     }
     if child > 0 && want_ru {
-        set_ref(a.get(3), Zval::arr(rusage_to_array(&ru)));
+        set_ref(a.get(3).as_deref(), Zval::arr(rusage_to_array(&ru)));
     }
-    set_ref(a.get(1), zl(status as i64));
+    set_ref(a.get(1).as_deref(), zl(status as i64));
     zl(child as i64)
 }
 
-fn wait(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn wait(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let options = if nargs(vm) > 1 {
         crate::vm::ops::to_long(&arg(a, 1))
     } else {
@@ -579,7 +580,7 @@ fn wait(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         .unwrap_or(0);
     let want_ru = has_arg(a, 2);
     if want_ru {
-        init_out_array(a.get(2));
+        init_out_array(a.get(2).as_deref());
     }
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     let child = unsafe {
@@ -595,13 +596,13 @@ fn wait(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         set_last_error(vm, errno());
     }
     if child > 0 && want_ru {
-        set_ref(a.get(2), Zval::arr(rusage_to_array(&ru)));
+        set_ref(a.get(2).as_deref(), Zval::arr(rusage_to_array(&ru)));
     }
-    set_ref(a.get(0), zl(status as i64));
+    set_ref(a.get(0).as_deref(), zl(status as i64));
     zl(child as i64)
 }
 
-fn waitid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn waitid(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let idtype = if nargs(vm) > 0 {
         crate::vm::ops::to_long(&arg(a, 0))
     } else {
@@ -637,42 +638,42 @@ fn waitid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if info.si_signo > 0 {
         let s = SigInfo::from_native(libc::SIGCHLD, &info);
         set_ref(
-            a.get(2),
+            a.get(2).as_deref(),
             Zval::arr(siginfo_to_zval(libc::SIGCHLD as i64, &s)),
         );
     }
     Zval::Bool(true)
 }
 
-fn status_arg(a: &[Zval]) -> libc::c_int {
+fn status_arg(a: &CallArgs) -> libc::c_int {
     crate::vm::ops::to_long(&arg(a, 0)) as libc::c_int
 }
 
-fn wifexited(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn wifexited(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Bool(libc::WIFEXITED(status_arg(a)))
 }
 
-fn wifstopped(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn wifstopped(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Bool(libc::WIFSTOPPED(status_arg(a)))
 }
 
-fn wifsignaled(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn wifsignaled(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Bool(libc::WIFSIGNALED(status_arg(a)))
 }
 
-fn wifcontinued(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn wifcontinued(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Bool(libc::WIFCONTINUED(status_arg(a)))
 }
 
-fn wexitstatus(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn wexitstatus(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     zl(libc::WEXITSTATUS(status_arg(a)) as i64)
 }
 
-fn wtermsig(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn wtermsig(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     zl(libc::WTERMSIG(status_arg(a)) as i64)
 }
 
-fn wstopsig(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn wstopsig(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     zl(libc::WSTOPSIG(status_arg(a)) as i64)
 }
 
@@ -695,7 +696,7 @@ fn elem_string(vm: &mut Vm, v: &Zval) -> Option<ZStr> {
     vm.to_zstr(v)
 }
 
-fn exec(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn exec(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     // ZPP sees ZEND_NUM_ARGS(): the stub's `= []` defaults are filled by the
     // engine, but passing no `$env_vars` must inherit the environment rather
     // than exec with an empty one.
@@ -785,7 +786,7 @@ fn exec(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- pcntl_signal ---------------------------------------------------------------
 
-fn signal(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn signal(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let signo = crate::vm::ops::to_long(&arg(a, 0));
     if signo < 1 {
         vm.arg_value_error(1, "must be greater than or equal to 1");
@@ -848,7 +849,7 @@ fn signal(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn signal_get_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn signal_get_handler(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let signo = crate::vm::ops::to_long(&arg(a, 0));
     let sigmax = NSIG - 1;
     if !(1..=sigmax).contains(&signo) {
@@ -861,12 +862,12 @@ fn signal_get_handler(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn signal_dispatch(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn signal_dispatch(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     dispatch(vm);
     Zval::Bool(true)
 }
 
-fn async_signals(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn async_signals(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let v = arg(a, 0);
     if nargs(vm) == 0 || v.is_null() {
         return Zval::Bool(vm.ext.pcntl.async_signals);
@@ -878,16 +879,16 @@ fn async_signals(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(old)
 }
 
-fn alarm(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn alarm(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = crate::vm::ops::to_long(&arg(a, 0));
     zl(unsafe { libc::alarm(s as libc::c_uint) } as i64)
 }
 
-fn get_last_error(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_last_error(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     zl(vm.ext.pcntl.last_error as i64)
 }
 
-fn strerror(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn strerror(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let e = crate::vm::ops::to_long(&arg(a, 0)) as libc::c_int;
     zs(strerror_text(e))
 }
@@ -955,7 +956,7 @@ fn user_signal_set(
     Some(set)
 }
 
-fn sigprocmask(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sigprocmask(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let how = crate::vm::ops::to_long(&arg(a, 0));
     if how != libc::SIG_BLOCK as i64
         && how != libc::SIG_UNBLOCK as i64
@@ -996,7 +997,7 @@ fn sigprocmask(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
     // zend_try_array_init always installs a fresh empty array
     if has_arg(a, 2) {
-        init_out_array(a.get(2));
+        init_out_array(a.get(2).as_deref());
         let mut out = ZArray::new();
         for signo in 1..NSIG {
             // SAFETY: `old` was filled by sigprocmask
@@ -1004,14 +1005,14 @@ fn sigprocmask(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 out.push(zl(signo));
             }
         }
-        set_ref(a.get(2), Zval::arr(out));
+        set_ref(a.get(2).as_deref(), Zval::arr(out));
     }
     Zval::Bool(true)
 }
 
 // ---- priorities ----------------------------------------------------------------
 
-fn getpriority(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn getpriority(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let who = if nargs(vm) > 1 {
         crate::vm::ops::to_long(&arg(a, 1))
     } else {
@@ -1064,7 +1065,7 @@ fn getpriority(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     zl(pri as i64)
 }
 
-fn setpriority(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn setpriority(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let pri = crate::vm::ops::to_long(&arg(a, 0));
     let who = if nargs(vm) > 2 {
         crate::vm::ops::to_long(&arg(a, 2))
@@ -1165,7 +1166,7 @@ fn qos_class_of(o: &ZObj) -> u32 {
 }
 
 #[cfg(target_os = "macos")]
-fn getqos_class(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn getqos_class(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut class: u32 = 0;
     // SAFETY: pthread_self() is always valid; the out pointer is ours.
     let r =
@@ -1189,7 +1190,7 @@ fn getqos_class(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 #[cfg(target_os = "macos")]
-fn setqos_class(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn setqos_class(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let class = match arg(a, 0) {
         Zval::Obj(o) => qos_class_of(&o),
         _ => QOS_DEFAULT,

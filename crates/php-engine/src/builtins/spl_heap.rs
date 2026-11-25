@@ -6,6 +6,7 @@
 //! throws leaves the sift half done, the flags (corrupted / write-locked) are
 //! modelled too and decide which later operations are refused.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, this_obj};
@@ -306,7 +307,7 @@ pub(crate) fn iter_next(vm: &mut Vm, o: &ZObj) {
 
 // ---- methods --------------------------------------------------------------------------------
 
-fn insert(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn insert(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Bool(true);
     };
@@ -329,7 +330,7 @@ fn insert(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn extract(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn extract(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Null;
     };
@@ -345,7 +346,7 @@ fn extract(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn top(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn top(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Null;
     };
@@ -361,32 +362,32 @@ fn top(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Long(0);
     };
     Zval::Long(with_heap(&o, |d| d.elems.len() as i64).unwrap_or(0))
 }
 
-fn is_empty(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn is_empty(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Bool(true);
     };
     Zval::Bool(with_heap(&o, |d| d.elems.is_empty()).unwrap_or(true))
 }
 
-fn rewind(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rewind(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-fn valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Bool(false);
     };
     Zval::Bool(with_heap(&o, |d| !d.elems.is_empty()).unwrap_or(false))
 }
 
-fn current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Null;
     };
@@ -396,7 +397,7 @@ fn current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Long(-1);
     };
@@ -404,7 +405,7 @@ fn key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(with_heap(&o, |d| d.elems.len() as i64 - 1).unwrap_or(-1))
 }
 
-fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Null;
     };
@@ -415,14 +416,14 @@ fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn is_corrupted(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn is_corrupted(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Bool(false);
     };
     Zval::Bool(with_heap(&o, |d| d.flags & CORRUPTED != 0).unwrap_or(false))
 }
 
-fn recover(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn recover(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Bool(true);
     };
@@ -430,7 +431,7 @@ fn recover(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn set_extract_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_extract_flags(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = crate::vm::ops::to_long(&arg(args, 0)) & EXTR_MASK;
     if v == 0 {
         vm.throw_error("RuntimeException", "Must specify at least one extract flag");
@@ -443,7 +444,7 @@ fn set_extract_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(v)
 }
 
-fn get_extract_flags(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_extract_flags(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Long(0);
     };
@@ -451,15 +452,15 @@ fn get_extract_flags(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 /// `SplPriorityQueue::compare` and `SplMaxHeap::compare` (`object == NULL`).
-fn priority_compare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn priority_compare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Long(vm.compare(&arg(args, 0).deref(), &arg(args, 1).deref()) as i64)
 }
 
-fn min_compare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn min_compare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Long(vm.compare(&arg(args, 1).deref(), &arg(args, 0).deref()) as i64)
 }
 
-fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Arr(Rc::new(ZArray::new()));
     };
@@ -506,7 +507,7 @@ fn mangled(class: &[u8], name: &[u8]) -> Key {
     Key::Str(ZStr::new(k))
 }
 
-fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Arr(Rc::new(ZArray::new()));
     };
@@ -592,7 +593,7 @@ fn unserialize_state(vm: &mut Vm, o: &ZObj, state: &ZArray, pqueue: bool) -> boo
     true
 }
 
-fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
         return Zval::Null;
     };

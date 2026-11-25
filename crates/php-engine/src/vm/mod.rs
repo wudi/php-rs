@@ -22,6 +22,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use crate::args::Arguments;
 use crate::array::{FastHashMap, FastIndexMap, ZArray};
 use crate::class::ClassEntry;
 use crate::func::{Func, FuncBody};
@@ -185,7 +186,7 @@ pub struct Frame {
     pub called_scope: Option<Rc<ClassEntry>>,
     pub calls: Vec<Call>,
     /// builtins: all args; user functions: args beyond the declared params
-    pub args: Vec<Zval>,
+    pub args: Arguments,
     pub num_args: u32,
     pub ret_op: Operand,
     pub flags: u32,
@@ -258,7 +259,7 @@ impl Frame {
             called_scope: None,
             calls,
             silence: Vec::new(),
-            args: Vec::new(),
+            args: Arguments::new(),
             num_args: 0,
             ret_op: Operand::Unused,
             flags: 0,
@@ -992,7 +993,7 @@ impl Vm {
         // `-d` value; OnChangeMemoryLimit then applies it
         let _ = crate::builtins::errfuncs::ini_set_impl(
             &mut vm,
-            &mut [Zval::from("memory_limit"), Zval::from("128M")],
+            &mut Arguments::from([Zval::from("memory_limit"), Zval::from("128M")]),
             true,
         );
         // REGISTER_INI_ENTRIES also runs the stack handlers on their defaults,
@@ -1000,7 +1001,7 @@ impl Vm {
         for k in ["zend.max_allowed_stack_size", "zend.reserved_stack_size"] {
             let _ = crate::builtins::errfuncs::ini_set_impl(
                 &mut vm,
-                &mut [Zval::from(k), Zval::from("0")],
+                &mut Arguments::from([Zval::from(k), Zval::from("0")]),
                 true,
             );
         }

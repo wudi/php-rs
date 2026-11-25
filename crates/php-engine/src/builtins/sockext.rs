@@ -6,6 +6,7 @@
 //! calls go straight to libc so the errno and `strerror` text match the
 //! reference exactly.
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -182,7 +183,7 @@ fn errno() -> i32 {
 }
 
 /// `Z_PARAM_OBJECT_OF_CLASS(arg1, socket_ce)` + `ENSURE_SOCKET_VALID`.
-fn sock_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZObj> {
+fn sock_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<ZObj> {
     let v = arg(args, i);
     match &v {
         Zval::Obj(o) if is_socket(o) => {
@@ -203,7 +204,7 @@ fn sock_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZObj> {
     }
 }
 
-fn addr_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZObj> {
+fn addr_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<ZObj> {
     let v = arg(args, i);
     match &v {
         Zval::Obj(o) if is_addrinfo(o) => Some(o.clone()),
@@ -530,7 +531,7 @@ fn ntop(family: i32, addr: &[u8]) -> String {
 // Functions
 // ---------------------------------------------------------------------------
 
-fn socket_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_create(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let domain = to_i64(&arg(args, 0)) as libc::c_int;
     let ty = to_i64(&arg(args, 1)) as libc::c_int;
     let protocol = to_i64(&arg(args, 2));
@@ -580,7 +581,7 @@ fn socket_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_socket(vm, fd, domain)
 }
 
-fn socket_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -598,7 +599,7 @@ fn socket_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn socket_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_bind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -690,7 +691,7 @@ fn socket_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn socket_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -765,7 +766,7 @@ fn socket_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn socket_listen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_listen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -786,7 +787,7 @@ fn socket_listen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `php_open_listen_sock` (sockets.c:243): 0.0.0.0, SOCK_STREAM.
-fn socket_create_listen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_create_listen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let port = to_i64(&arg(args, 0));
     let backlog = if has_arg(args, 1) {
         to_i64(&arg(args, 1)) as libc::c_int
@@ -838,7 +839,7 @@ fn socket_create_listen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `php_accept_connect` (sockets.c:286).
-fn socket_accept(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_accept(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -871,7 +872,7 @@ fn socket_accept(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     r
 }
 
-fn socket_set_nonblock(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_set_nonblock(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -898,7 +899,7 @@ fn socket_set_nonblock(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn socket_set_block(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_set_block(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -951,7 +952,7 @@ fn stream_mut(z: &Zval) -> Option<std::cell::RefMut<'_, crate::resource::Stream>
     }))
 }
 
-fn socket_shutdown(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_shutdown(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -975,7 +976,7 @@ fn socket_shutdown(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn socket_write(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_write(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1046,7 +1047,7 @@ fn php_read(fd: i32, maxlen: usize) -> Result<Vec<u8>, i32> {
     Ok(out)
 }
 
-fn socket_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1091,7 +1092,7 @@ fn socket_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn socket_recv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_recv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1119,7 +1120,7 @@ fn socket_recv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn socket_send(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_send(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1143,7 +1144,7 @@ fn socket_send(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn socket_sendto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_sendto(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1224,7 +1225,7 @@ fn socket_sendto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn socket_recvfrom(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_recvfrom(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1299,15 +1300,15 @@ fn socket_recvfrom(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn socket_getsockname(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_getsockname(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     sock_name(vm, args, false)
 }
 
-fn socket_getpeername(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_getpeername(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     sock_name(vm, args, true)
 }
 
-fn sock_name(vm: &mut Vm, args: &mut [Zval], peer: bool) -> Zval {
+fn sock_name(vm: &mut Vm, args: &mut CallArgs, peer: bool) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1658,7 +1659,7 @@ fn conv_warn(vm: &mut Vm, path: &str, msg: &str) {
     ));
 }
 
-fn socket_get_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_get_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1853,7 +1854,7 @@ fn socket_get_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn socket_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2238,7 +2239,7 @@ fn socket_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn socket_create_pair(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_create_pair(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let domain = to_i64(&arg(args, 0)) as libc::c_int;
     let ty = to_i64(&arg(args, 1)) as libc::c_int;
     let protocol = to_i64(&arg(args, 2)) as libc::c_int;
@@ -2276,7 +2277,7 @@ fn socket_create_pair(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn socket_last_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_last_error(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if has_arg(args, 0) && !matches!(arg(args, 0), Zval::Null) {
         let Some(o) = sock_arg(vm, args, 0) else {
             return Zval::Null;
@@ -2286,7 +2287,7 @@ fn socket_last_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(*last_error(vm) as i64)
 }
 
-fn socket_clear_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_clear_error(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if has_arg(args, 0) && !matches!(arg(args, 0), Zval::Null) {
         let Some(o) = sock_arg(vm, args, 0) else {
             return Zval::Null;
@@ -2298,7 +2299,7 @@ fn socket_clear_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn socket_strerror(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_strerror(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let code = to_i64(&arg(args, 0));
     if code < i32::MIN as i64 || code > i32::MAX as i64 {
         vm.arg_value_error(1, "must be between -2147483648 and 2147483647");
@@ -2307,7 +2308,7 @@ fn socket_strerror(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::from(strerror(code as i32).as_str()))
 }
 
-fn socket_atmark(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_atmark(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2324,7 +2325,7 @@ fn socket_atmark(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `socket_import_stream`: take the fd of a socket stream.
-fn socket_import_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_import_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Zval::Resource(r) = &v else {
         vm.arg_type_error(
@@ -2378,7 +2379,7 @@ fn socket_import_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `socket_export_stream`: a stream resource sharing the socket's fd.
-fn socket_export_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_export_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2451,7 +2452,7 @@ fn socket_export_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     stream
 }
 
-fn socket_select(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_select(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let arrays: [Option<ZArray>; 3] = [
         match &arg(args, 0) {
             Zval::Arr(a) => Some((**a).clone()),
@@ -2599,7 +2600,7 @@ fn socket_select(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(ret as i64)
 }
 
-fn socket_addrinfo_lookup(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_addrinfo_lookup(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let host = vm.zval_to_bytes_silent(&arg(args, 0));
     let service = if has_arg(args, 1) && !matches!(arg(args, 1), Zval::Null) {
         Some(vm.zval_to_bytes_silent(&arg(args, 1)))
@@ -2727,7 +2728,7 @@ fn socket_addrinfo_lookup(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn addr_open(vm: &mut Vm, args: &[Zval], connect: bool) -> Zval {
+fn addr_open(vm: &mut Vm, args: &CallArgs, connect: bool) -> Zval {
     let Some(o) = addr_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2778,15 +2779,15 @@ fn addr_open(vm: &mut Vm, args: &[Zval], connect: bool) -> Zval {
     out
 }
 
-fn socket_addrinfo_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_addrinfo_bind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     addr_open(vm, args, false)
 }
 
-fn socket_addrinfo_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_addrinfo_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     addr_open(vm, args, true)
 }
 
-fn socket_addrinfo_explain(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_addrinfo_explain(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = addr_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2925,7 +2926,7 @@ fn cmsg_len(len: usize) -> usize {
 }
 
 /// `socket_cmsg_space`: `CMSG_SPACE`, 0 for an unknown level/type.
-fn socket_cmsg_space(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_cmsg_space(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut lv = [0i64; 3];
     for (i, l) in lv.iter_mut().enumerate() {
         if i == 2 && !has_arg(args, 2) {
@@ -3650,7 +3651,7 @@ struct Msg {
     control: Option<(Vec<u8>, usize)>,
 }
 
-fn socket_sendmsg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_sendmsg(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3706,7 +3707,7 @@ fn socket_sendmsg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-fn conv_flags(vm: &mut Vm, args: &[Zval], i: usize) -> Option<libc::c_int> {
+fn conv_flags(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<libc::c_int> {
     if !has_arg(args, i) {
         return Some(0);
     }
@@ -3718,7 +3719,7 @@ fn conv_flags(vm: &mut Vm, args: &[Zval], i: usize) -> Option<libc::c_int> {
     Some(v as libc::c_int)
 }
 
-fn socket_recvmsg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn socket_recvmsg(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = sock_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3837,7 +3838,7 @@ fn socket_recvmsg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     out.set(Key::from("iov"), Zval::arr(iovs));
     out.set(Key::from("flags"), Zval::Long(hdr.msg_flags as i64));
-    if let Some(Zval::Ref(r)) = args.get(1) {
+    if let Some(Zval::Ref(r)) = args.get(1).as_deref() {
         r.set(Zval::arr(out));
     }
     Zval::Long(n as i64)
@@ -4062,8 +4063,8 @@ fn props_of(o: &ZObj) -> ZArray {
 }
 
 /// `$arr[$k] = $v` on a by-ref argument.
-fn set_ref(args: &[Zval], i: usize, v: Zval) {
-    if let Some(Zval::Ref(r)) = args.get(i) {
+fn set_ref(args: &CallArgs, i: usize, v: Zval) {
+    if let Some(Zval::Ref(r)) = args.get(i).as_deref() {
         r.set(v);
     }
 }

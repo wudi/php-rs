@@ -1,0 +1,531 @@
+//! Shared call arguments. Read views own their storage, never a VM borrow.
+
+#![forbid(unsafe_code)]
+
+use std::cell::RefCell;
+use std::fmt;
+use std::ops::{Bound, Deref, RangeBounds};
+use std::rc::Rc;
+
+use crate::zval::Zval;
+
+/// A stable read of an argument. Sharing this view does not increment the PHP
+/// value's refcount. A replaced argument remains alive until its readers leave.
+pub struct Argument(Option<Rc<Zval>>);
+
+impl Argument {
+    /// Copy the PHP value, retaining references.
+    pub fn to_value(&self) -> Zval {
+        Zval::clone(self)
+    }
+
+    /// Copy the PHP value after following references, like reading a variable.
+    pub fn deref(&self) -> Zval {
+        Zval::deref(self)
+    }
+
+    /// Consume an unshared value without introducing a temporary PHP owner.
+    pub fn into_value(self) -> Zval {
+        match self.0 {
+            Some(value) => Rc::try_unwrap(value).unwrap_or_else(|value| Zval::clone(&value)),
+            None => Zval::Undef,
+        }
+    }
+
+    fn new(value: Zval) -> Self {
+        if value.is_undef() {
+            Self(None)
+        } else {
+            // The Rc is Rust-only bookkeeping, not another PHP allocation.
+            let _metadata = crate::mem::pause();
+            Self(Some(Rc::new(value)))
+        }
+    }
+}
+
+impl Deref for Argument {
+    type Target = Zval;
+
+    fn deref(&self) -> &Zval {
+        match &self.0 {
+            Some(value) => value,
+            None => &Zval::Undef,
+        }
+    }
+}
+
+impl fmt::Debug for Argument {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl std::borrow::Borrow<Zval> for Argument {
+    fn borrow(&self) -> &Zval {
+        self
+    }
+}
+
+struct Storage {
+    // Drop PHP values before releasing their charged argument-buffer capacity.
+    values: RefCell<Vec<Option<Rc<Zval>>>>,
+    // Undef placeholders preserve the original Vec's allocation accounting.
+    backing: RefCell<Vec<Zval>>,
+}
+
+/// A call's arguments, or a view into a range of its slots.
+///
+/// Clone makes an owning value snapshot, as Frame::clone requires. Execution
+/// sharing is explicit through share(); range views share their existing slots.
+/// Neither reads nor replacements retain a RefCell guard across PHP callbacks.
+pub struct Arguments {
+    storage: Option<Rc<Storage>>,
+    start: usize,
+    end: usize,
+}
+
+impl Default for Arguments {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for Arguments {
+    fn clone(&self) -> Self {
+        Self::from(self.to_vec())
+    }
+}
+
+impl fmt::Debug for Arguments {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl From<Vec<Zval>> for Arguments {
+    fn from(mut values: Vec<Zval>) -> Self {
+        if values.capacity() == 0 {
+            return Self::new();
+        }
+        let _metadata = crate::mem::pause();
+        let slots = values
+            .iter_mut()
+            .map(|value| Argument::new(std::mem::take(value)).0)
+            .collect();
+        Self {
+            storage: Some(Rc::new(Storage {
+                values: RefCell::new(slots),
+                backing: RefCell::new(values),
+            })),
+            start: 0,
+            end: usize::MAX,
+        }
+    }
+}
+
+impl<const N: usize> From<[Zval; N]> for Arguments {
+    fn from(values: [Zval; N]) -> Self {
+        // Callers previously passed these local argument arrays on the Rust
+        // stack. Their backing storage must not become a PHP heap charge.
+        let _metadata = crate::mem::pause();
+        Self::from(Vec::from(values))
+    }
+}
+
+impl FromIterator<Zval> for Arguments {
+    fn from_iter<T: IntoIterator<Item = Zval>>(iter: T) -> Self {
+        Self::from(iter.into_iter().collect::<Vec<_>>())
+    }
+}
+
+impl Arguments {
+    pub const fn new() -> Self {
+        Self {
+            storage: None,
+            start: 0,
+            end: usize::MAX,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.storage.as_ref().map_or(0, |storage| {
+            storage
+                .values
+                .borrow()
+                .len()
+                .min(self.end)
+                .saturating_sub(self.start)
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, index: usize) -> Option<Argument> {
+        if index >= self.len() {
+            return None;
+        }
+        let storage = self.storage.as_ref()?;
+        storage
+            .values
+            .borrow()
+            .get(self.start + index)
+            .map(|value| Argument(value.clone()))
+    }
+
+    pub fn at(&self, index: usize) -> Argument {
+        self.get(index).expect("argument index out of bounds")
+    }
+
+    pub fn first(&self) -> Option<Argument> {
+        self.get(0)
+    }
+
+    pub fn last(&self) -> Option<Argument> {
+        self.len().checked_sub(1).and_then(|index| self.get(index))
+    }
+
+    /// Replace a slot, releasing its previous value outside the storage borrow.
+    pub fn replace(&self, index: usize, value: Zval) -> Option<Argument> {
+        if index >= self.len() {
+            return None;
+        }
+        let replacement = Argument::new(value).0;
+        let old = {
+            let mut slots = self.storage.as_ref()?.values.borrow_mut();
+            std::mem::replace(&mut slots[self.start + index], replacement)
+        };
+        Some(Argument(old))
+    }
+
+    pub fn take(&self, index: usize) -> Option<Zval> {
+        self.replace(index, Zval::Undef).map(Argument::into_value)
+    }
+
+    /// Retain the current slots for execution, including an empty call's stable
+    /// identity. This does not make another owner of any PHP value.
+    pub(crate) fn share(&mut self) -> Self {
+        let start = self.start;
+        let end = self.end;
+        let storage = self.ensure_storage().clone();
+        Self {
+            storage: Some(storage),
+            start,
+            end,
+        }
+    }
+
+    /// An opaque identity; never used to reconstruct a pointer or ownership.
+    pub(crate) fn identity(&self) -> usize {
+        self.storage
+            .as_ref()
+            .map_or(0, |storage| Rc::as_ptr(storage) as usize)
+    }
+
+    pub fn slice(&self, range: impl RangeBounds<usize>) -> Self {
+        let start = match range.start_bound() {
+            Bound::Unbounded => 0,
+            Bound::Included(&n) => n,
+            Bound::Excluded(&n) => n.checked_add(1).expect("argument range overflow"),
+        };
+        let end = match range.end_bound() {
+            Bound::Unbounded => self.len(),
+            Bound::Excluded(&n) => n,
+            Bound::Included(&n) => n.checked_add(1).expect("argument range overflow"),
+        };
+        assert!(
+            start <= end && end <= self.len(),
+            "argument range out of bounds"
+        );
+        Self {
+            storage: self.storage.clone(),
+            start: self.start + start,
+            end: self.start + end,
+        }
+    }
+
+    /// Iteration fixes its index range; values are read when visited. A slot
+    /// removed during reentry reads as Undef, without invalidating the iterator.
+    pub fn iter(&self) -> Iter<'_> {
+        Iter {
+            args: self,
+            front: 0,
+            back: self.len(),
+        }
+    }
+
+    pub fn to_vec(&self) -> Vec<Zval> {
+        let mut values = Vec::with_capacity(self.len());
+        values.extend(self.iter().map(|value| value.to_value()));
+        values
+    }
+
+    pub fn into_vec(self) -> Vec<Zval> {
+        if self.start != 0 || self.end != usize::MAX {
+            return self.to_vec();
+        }
+        let Some(storage) = self.storage else {
+            return Vec::new();
+        };
+        match Rc::try_unwrap(storage) {
+            Ok(storage) => {
+                let mut backing = storage.backing.into_inner();
+                for (slot, value) in backing.iter_mut().zip(storage.values.into_inner()) {
+                    *slot = Argument(value).into_value();
+                }
+                backing
+            }
+            Err(storage) => Self {
+                storage: Some(storage),
+                start: 0,
+                end: usize::MAX,
+            }
+            .to_vec(),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.storage
+            .as_ref()
+            .map_or(0, |storage| storage.backing.borrow().capacity())
+    }
+
+    fn ensure_storage(&mut self) -> &Rc<Storage> {
+        self.storage.get_or_insert_with(|| {
+            let _metadata = crate::mem::pause();
+            Rc::new(Storage {
+                values: RefCell::new(Vec::new()),
+                backing: RefCell::new(Vec::new()),
+            })
+        })
+    }
+
+    fn assert_full_view(&self) {
+        assert!(
+            self.start == 0 && self.end == usize::MAX,
+            "cannot resize an argument range view"
+        );
+    }
+
+    pub fn reserve(&mut self, additional: usize) {
+        self.assert_full_view();
+        let storage = self.ensure_storage();
+        storage.backing.borrow_mut().reserve(additional);
+        let _metadata = crate::mem::pause();
+        storage.values.borrow_mut().reserve(additional);
+    }
+
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.assert_full_view();
+        let storage = self.ensure_storage();
+        storage.backing.borrow_mut().reserve_exact(additional);
+        let _metadata = crate::mem::pause();
+        storage.values.borrow_mut().reserve_exact(additional);
+    }
+
+    pub fn push(&mut self, value: Zval) {
+        self.assert_full_view();
+        let storage = self.ensure_storage();
+        storage.backing.borrow_mut().push(Zval::Undef);
+        let value = Argument::new(value).0;
+        let _metadata = crate::mem::pause();
+        storage.values.borrow_mut().push(value);
+    }
+
+    pub fn pop(&mut self) -> Option<Zval> {
+        self.assert_full_view();
+        let storage = self.storage.as_ref()?;
+        let value = storage.values.borrow_mut().pop()?;
+        storage.backing.borrow_mut().pop();
+        Some(Argument(value).into_value())
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.assert_full_view();
+        if len >= self.len() {
+            return;
+        }
+        let storage = self
+            .storage
+            .as_ref()
+            .expect("nonempty arguments have storage");
+        let retired = {
+            let _metadata = crate::mem::pause();
+            storage.values.borrow_mut().split_off(len)
+        };
+        storage.backing.borrow_mut().truncate(len);
+        drop(retired);
+    }
+
+    pub fn clear(&mut self) {
+        self.truncate(0);
+    }
+
+    pub fn resize(&mut self, len: usize, value: Zval) {
+        self.assert_full_view();
+        let old_len = self.len();
+        if len <= old_len {
+            self.truncate(len);
+            return;
+        }
+        self.reserve(len - old_len);
+        for _ in old_len + 1..len {
+            self.push(value.clone());
+        }
+        self.push(value);
+    }
+
+    pub fn extend(&mut self, values: impl IntoIterator<Item = Zval>) {
+        let values = values.into_iter();
+        self.reserve(values.size_hint().0);
+        for value in values {
+            self.push(value);
+        }
+    }
+}
+
+pub struct Iter<'a> {
+    args: &'a Arguments,
+    front: usize,
+    back: usize,
+}
+
+impl Iterator for Iter<'_> {
+    type Item = Argument;
+
+    fn next(&mut self) -> Option<Argument> {
+        if self.front == self.back {
+            return None;
+        }
+        let index = self.front;
+        self.front += 1;
+        Some(self.args.get(index).unwrap_or(Argument(None)))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.back - self.front;
+        (remaining, Some(remaining))
+    }
+}
+
+impl DoubleEndedIterator for Iter<'_> {
+    fn next_back(&mut self) -> Option<Argument> {
+        if self.front == self.back {
+            return None;
+        }
+        self.back -= 1;
+        Some(self.args.get(self.back).unwrap_or(Argument(None)))
+    }
+}
+
+impl ExactSizeIterator for Iter<'_> {}
+impl std::iter::FusedIterator for Iter<'_> {}
+
+impl<'a> IntoIterator for &'a Arguments {
+    type Item = Argument;
+    type IntoIter = Iter<'a>;
+
+    fn into_iter(self) -> Iter<'a> {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Arguments {
+    type Item = Argument;
+    type IntoIter = Iter<'a>;
+
+    fn into_iter(self) -> Iter<'a> {
+        self.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zval::ZRef;
+
+    #[test]
+    fn read_views_survive_replacement_without_copying_php_owners() {
+        let value = ZRef::new(Zval::Long(1));
+        let mut args = Arguments::from(vec![Zval::Ref(value.clone())]);
+        let frame = args.share();
+        let read = args.at(0);
+        assert_eq!(value.refcount(), 2);
+        drop(args.replace(0, Zval::Long(2)));
+        assert_eq!(value.refcount(), 2);
+        assert!(matches!(&*read, Zval::Ref(_)));
+        assert!(matches!(&*frame.at(0), Zval::Long(2)));
+        drop(read);
+        assert_eq!(value.refcount(), 1);
+    }
+
+    #[test]
+    fn snapshots_copy_values_and_execution_views_share_slots() {
+        let mut args = Arguments::from(vec![Zval::Long(1), Zval::Long(2)]);
+        let frame = args.share();
+        let snapshot = args.clone();
+        drop(args.replace(0, Zval::Long(3)));
+        assert!(matches!(&*frame.at(0), Zval::Long(3)));
+        assert!(matches!(&*snapshot.at(0), Zval::Long(1)));
+        assert_eq!(args.identity(), frame.identity());
+        assert_ne!(args.identity(), snapshot.identity());
+    }
+
+    #[test]
+    fn slot_reads_do_not_hold_borrow_guards() {
+        let mut args = Arguments::from(vec![Zval::Long(1), Zval::Long(2)]);
+        let mut reentrant = args.share();
+        let read = args.at(0);
+        let mut iter = args.iter();
+        reentrant.clear();
+        assert!(matches!(&*read, Zval::Long(1)));
+        assert!(matches!(&*iter.next().unwrap(), Zval::Undef));
+        assert_eq!(iter.len(), 1);
+        assert!(matches!(&*iter.next_back().unwrap(), Zval::Undef));
+        assert!(iter.next().is_none());
+    }
+
+    #[test]
+    fn consuming_a_slot_moves_the_php_value_when_unread() {
+        let value = ZRef::new(Zval::Long(1));
+        let args = Arguments::from(vec![Zval::Ref(value.clone())]);
+        let taken = args.take(0).unwrap();
+        assert_eq!(value.refcount(), 2);
+        assert!(args.at(0).is_undef());
+        drop(taken);
+        assert_eq!(value.refcount(), 1);
+    }
+
+    #[test]
+    fn range_views_update_the_original_slots() {
+        let args = Arguments::from(vec![Zval::Long(1), Zval::Long(2), Zval::Long(3)]);
+        let rest = args.slice(1..);
+        drop(rest.replace(0, Zval::Long(4)));
+        assert!(matches!(&*args.at(1), Zval::Long(4)));
+        assert_eq!(rest.len(), 2);
+    }
+
+    #[test]
+    fn slot_bookkeeping_preserves_argument_buffer_accounting() {
+        let values = vec![Zval::Long(1), Zval::Long(2), Zval::Long(3)];
+        let charged = crate::mem::usage_now();
+        let args = Arguments::from(values);
+        assert_eq!(crate::mem::usage_now(), charged);
+        let values = args.into_vec();
+        assert_eq!(crate::mem::usage_now(), charged);
+        assert!(matches!(values[1], Zval::Long(2)));
+    }
+
+    #[test]
+    fn storage_keeps_the_existing_frame_field_size() {
+        assert_eq!(
+            std::mem::size_of::<Arguments>(),
+            std::mem::size_of::<Vec<Zval>>()
+        );
+        assert_eq!(
+            std::mem::align_of::<Arguments>(),
+            std::mem::align_of::<Vec<Zval>>()
+        );
+    }
+}

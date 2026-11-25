@@ -1,3 +1,4 @@
+use php_engine::args::Arguments as CallArgs;
 use php_engine::extension::{
     Dependency, DependencyKind, ExtensionDefinition, ExtensionRegistry, FunctionDefinition,
     ProcessContext, ProcessData, ProcessState, ProcessStateError, RegistryError,
@@ -21,7 +22,7 @@ fn initialize(context: &ProcessContext<'_>) -> Result<ProcessData, String> {
         scratch: Mutex::new(Vec::new()),
     }))
 }
-fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let state = vm
         .extension_registry()
         .process_state::<Cache>(b"CACHE")

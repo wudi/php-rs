@@ -3,6 +3,7 @@
 //! the `$idna_info` array.
 
 use super::icu::{self, U_ZERO_ERROR};
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -14,7 +15,7 @@ use super::super::{arg, has_arg};
 /// `INTL_IDNA_VARIANT_UTS46` (php_intl.stub.php).
 const INTL_IDNA_VARIANT_UTS46: i64 = 1;
 
-fn to_46(vm: &mut Vm, a: &mut [Zval], to_ascii: bool) -> Zval {
+fn to_46(vm: &mut Vm, a: &mut CallArgs, to_ascii: bool) -> Zval {
     super::error_reset(vm);
     let domain = vm.zval_to_bytes_silent(&arg(a, 0));
     let option = if has_arg(a, 1) {
@@ -29,7 +30,7 @@ fn to_46(vm: &mut Vm, a: &mut [Zval], to_ascii: bool) -> Zval {
     };
     // `zend_try_array_init($idna_info)`: the caller's array is emptied first,
     // even when the conversion later fails
-    let info_ref = match a.get(3) {
+    let info_ref = match a.get(3).as_deref() {
         Some(Zval::Ref(r)) => {
             r.set(Zval::arr(ZArray::new()));
             Some(r.clone())
@@ -129,10 +130,10 @@ fn check_status(vm: &mut Vm, code: i32, msg: &str) -> bool {
     true
 }
 
-fn idn_to_ascii(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn idn_to_ascii(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     to_46(vm, a, true)
 }
-fn idn_to_utf8(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn idn_to_utf8(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     to_46(vm, a, false)
 }
 

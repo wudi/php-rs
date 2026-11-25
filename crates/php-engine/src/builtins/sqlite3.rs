@@ -11,6 +11,7 @@
 
 #![allow(non_camel_case_types, non_snake_case)]
 
+use crate::args::Arguments as CallArgs;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
 use std::io::SeekFrom;
@@ -328,7 +329,7 @@ fn passed(vm: &Vm, i: usize) -> bool {
     i < vm.frame().num_args as usize
 }
 
-fn opt_long(vm: &Vm, args: &[Zval], i: usize, def: i64) -> i64 {
+fn opt_long(vm: &Vm, args: &CallArgs, i: usize, def: i64) -> i64 {
     if passed(vm, i) {
         to_long(&arg(args, i))
     } else {
@@ -336,7 +337,7 @@ fn opt_long(vm: &Vm, args: &[Zval], i: usize, def: i64) -> i64 {
     }
 }
 
-fn opt_bytes(vm: &Vm, args: &[Zval], i: usize, def: &[u8]) -> Vec<u8> {
+fn opt_bytes(vm: &Vm, args: &CallArgs, i: usize, def: &[u8]) -> Vec<u8> {
     if passed(vm, i) {
         vm.zval_to_bytes_silent(&arg(args, i))
     } else {
@@ -910,7 +911,7 @@ fn db_this(vm: &mut Vm) -> Option<(ZObj, Rc<DbShared>)> {
     Some((o, db))
 }
 
-fn open_db(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn open_db(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1002,7 +1003,7 @@ fn defensive_on(vm: &Vm) -> bool {
     }
 }
 
-fn close_db(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn close_db(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1030,7 +1031,7 @@ fn close_db(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn version(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn version(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut a = ZArray::new();
     a.set(
         Key::from("versionString"),
@@ -1043,7 +1044,7 @@ fn version(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn last_insert_rowid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn last_insert_rowid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1053,7 +1054,7 @@ fn last_insert_rowid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { ffi::sqlite3_last_insert_rowid(db.db.get()) })
 }
 
-fn last_error_code(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn last_error_code(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1067,7 +1068,7 @@ fn last_error_code(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn last_extended_error_code(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn last_extended_error_code(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1081,7 +1082,7 @@ fn last_extended_error_code(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn last_error_msg(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn last_error_msg(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1095,7 +1096,7 @@ fn last_error_msg(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn changes(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn changes(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1105,7 +1106,7 @@ fn changes(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { ffi::sqlite3_changes(db.db.get()) } as i64)
 }
 
-fn busy_timeout(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn busy_timeout(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1118,7 +1119,7 @@ fn busy_timeout(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn enable_extended_result_codes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn enable_extended_result_codes(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1135,7 +1136,7 @@ fn enable_extended_result_codes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-fn load_extension(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn load_extension(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1199,7 +1200,7 @@ fn realpath(p: &[u8]) -> Option<Vec<u8>> {
         .map(|p| p.as_os_str().as_bytes().to_vec())
 }
 
-fn escape_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn escape_string(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let s = vm.zval_to_bytes_silent(&arg(args, 0));
     if s.is_empty() {
         return Zval::Str(ZStr::empty());
@@ -1285,7 +1286,7 @@ fn exec_sql(vm: &mut Vm, db: &Rc<DbShared>, sql: &[u8]) {
     }
 }
 
-fn prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn prepare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((db_obj, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1307,7 +1308,7 @@ fn prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn exec(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1336,7 +1337,7 @@ fn exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn query(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((db_obj, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1388,7 +1389,7 @@ fn query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn query_single(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn query_single(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1462,12 +1463,12 @@ fn query_single(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     out
 }
 
-fn create_function(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn create_function(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
-    let callback = args.get(1).cloned().unwrap_or(Zval::Null);
+    let callback = args.get(1).as_deref().cloned().unwrap_or(Zval::Null);
     let argc = opt_long(vm, args, 2, -1) as c_int;
     let flags = opt_long(vm, args, 3, 0) as c_int;
     if !check_init(vm, db.initialised.get(), "SQLite3") {
@@ -1503,13 +1504,13 @@ fn create_function(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn create_aggregate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn create_aggregate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
-    let step = args.get(1).cloned().unwrap_or(Zval::Null);
-    let fini = args.get(2).cloned().unwrap_or(Zval::Null);
+    let step = args.get(1).as_deref().cloned().unwrap_or(Zval::Null);
+    let fini = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
     let argc = opt_long(vm, args, 3, -1) as c_int;
     if !check_init(vm, db.initialised.get(), "SQLite3") {
         return Zval::Null;
@@ -1544,12 +1545,12 @@ fn create_aggregate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn create_collation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn create_collation(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
-    let cmp = args.get(1).cloned().unwrap_or(Zval::Null);
+    let cmp = args.get(1).as_deref().cloned().unwrap_or(Zval::Null);
     if !check_init(vm, db.initialised.get(), "SQLite3") {
         return Zval::Null;
     }
@@ -1578,11 +1579,11 @@ fn create_collation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn set_authorizer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_authorizer(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
-    let cb = args.first().cloned().unwrap_or(Zval::Null);
+    let cb = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     if !check_init(vm, db.initialised.get(), "SQLite3") {
         return Zval::Null;
     }
@@ -1591,7 +1592,7 @@ fn set_authorizer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn backup(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn backup(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, source)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1637,7 +1638,7 @@ fn backup(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn open_blob(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn open_blob(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1691,7 +1692,7 @@ fn open_blob(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     make_resource(vm, ResourceKind::Stream(s))
 }
 
-fn enable_exceptions(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn enable_exceptions(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, db)) = db_this(vm) else {
         return Zval::Null;
     };
@@ -1727,7 +1728,7 @@ fn stmt_checked(vm: &mut Vm, o: &ZObj) -> Option<Rc<StmtShared>> {
     Some(st)
 }
 
-fn stmt_param_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn stmt_param_count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1737,7 +1738,7 @@ fn stmt_param_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { ffi::sqlite3_bind_parameter_count(st.stmt.get()) } as i64)
 }
 
-fn stmt_close(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn stmt_close(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1755,7 +1756,7 @@ fn stmt_close(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn stmt_reset(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn stmt_reset(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1776,7 +1777,7 @@ fn stmt_reset(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn stmt_clear(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn stmt_clear(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1798,7 +1799,7 @@ fn stmt_clear(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn stmt_read_only(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn stmt_read_only(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1808,7 +1809,7 @@ fn stmt_read_only(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { ffi::sqlite3_stmt_readonly(st.stmt.get()) } != 0)
 }
 
-fn stmt_busy(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn stmt_busy(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1818,7 +1819,7 @@ fn stmt_busy(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { ffi::sqlite3_stmt_busy(st.stmt.get()) } != 0)
 }
 
-fn stmt_explain(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn stmt_explain(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1828,7 +1829,7 @@ fn stmt_explain(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { sqlite3_stmt_isexplain(st.stmt.get()) } as i64)
 }
 
-fn stmt_set_explain(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stmt_set_explain(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mode = to_long(&arg(args, 0));
     // the range check runs before the initialised checks
     if !(0..=2).contains(&mode) {
@@ -1848,7 +1849,7 @@ fn stmt_set_explain(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `sqlite3stmt_bind`, shared by bindParam() and bindValue().
-fn stmt_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stmt_bind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1857,7 +1858,7 @@ fn stmt_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     // the raw argument: bindParam's is a reference, which PHP_SQLITE3_SET_TYPE
     // types as TEXT
-    let parameter = args.get(1).cloned().unwrap_or(Zval::Null);
+    let parameter = args.get(1).as_deref().cloned().unwrap_or(Zval::Null);
     let (key, number) = match &arg(args, 0) {
         Zval::Str(s) => {
             let mut name = s.as_bytes().to_vec();
@@ -1905,7 +1906,7 @@ fn stmt_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn stmt_get_sql(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stmt_get_sql(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let expand = truthy(&arg(args, 0));
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
@@ -1929,7 +1930,7 @@ fn stmt_get_sql(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn stmt_execute(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn stmt_execute(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1988,7 +1989,7 @@ fn result_checked(vm: &mut Vm, o: &ZObj) -> Option<Rc<ResultShared>> {
     r
 }
 
-fn result_num_columns(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn result_num_columns(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1998,7 +1999,7 @@ fn result_num_columns(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { ffi::sqlite3_column_count(r.stmt.stmt.get()) } as i64)
 }
 
-fn result_column_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn result_column_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let col = to_long(&arg(args, 0)) as c_int;
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
@@ -2013,7 +2014,7 @@ fn result_column_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(cstr_bytes(p)))
 }
 
-fn result_column_type(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn result_column_type(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let col = to_long(&arg(args, 0)) as c_int;
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
@@ -2028,7 +2029,7 @@ fn result_column_type(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { ffi::sqlite3_column_type(stmt, col) } as i64)
 }
 
-fn result_fetch_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn result_fetch_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mode = opt_long(vm, args, 0, BOTH);
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
@@ -2070,7 +2071,7 @@ fn result_fetch_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn result_fetch_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn result_fetch_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mode = opt_long(vm, args, 0, BOTH);
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
@@ -2111,7 +2112,7 @@ fn result_fetch_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn result_reset(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn result_reset(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2122,7 +2123,7 @@ fn result_reset(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { ffi::sqlite3_reset(r.stmt.stmt.get()) } == ffi::SQLITE_OK)
 }
 
-fn result_finalize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn result_finalize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };

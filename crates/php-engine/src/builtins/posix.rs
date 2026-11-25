@@ -1,5 +1,6 @@
 //! ext/posix (posix.c): a thin wrapper over libc.
 
+use crate::args::Arguments as CallArgs;
 use std::os::fd::RawFd;
 
 use crate::array::{Key, ZArray};
@@ -60,9 +61,9 @@ fn check_pid(vm: &mut Vm, pid: i64, argno: usize, lower: i64, upper: i64) -> boo
     true
 }
 
-fn long_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Option<i64> {
+fn long_arg(vm: &mut Vm, a: &CallArgs, i: usize) -> Option<i64> {
     match a.get(i) {
-        Some(v) => Some(crate::vm::ops::to_long(v)),
+        Some(v) => Some(crate::vm::ops::to_long(&v)),
         None => {
             vm.throw_error(
                 "ArgumentCountError",
@@ -75,33 +76,33 @@ fn long_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Option<i64> {
 
 // ---- trivial long getters -------------------------------------------------
 
-fn getpid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn getpid(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     zl(unsafe { libc::getpid() } as i64)
 }
-fn getppid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn getppid(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     zl(unsafe { libc::getppid() } as i64)
 }
-fn getuid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn getuid(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     zl(unsafe { libc::getuid() } as i64)
 }
-fn geteuid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn geteuid(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     zl(unsafe { libc::geteuid() } as i64)
 }
-fn getgid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn getgid(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     zl(unsafe { libc::getgid() } as i64)
 }
-fn getegid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn getegid(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     zl(unsafe { libc::getegid() } as i64)
 }
-fn getpgrp(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn getpgrp(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     zl(unsafe { libc::getpgrp() } as i64)
 }
-fn setsid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn setsid(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     zl(unsafe { libc::setsid() } as i64)
 }
 
 /// `PHP_POSIX_SINGLE_ARG_FUNC`: < 0 records errno and returns false.
-fn single_arg(vm: &mut Vm, a: &[Zval], f: unsafe fn(libc::uid_t) -> libc::c_int) -> Zval {
+fn single_arg(vm: &mut Vm, a: &CallArgs, f: unsafe fn(libc::uid_t) -> libc::c_int) -> Zval {
     let Some(v) = long_arg(vm, a, 0) else {
         return Zval::Null;
     };
@@ -113,20 +114,20 @@ fn single_arg(vm: &mut Vm, a: &[Zval], f: unsafe fn(libc::uid_t) -> libc::c_int)
     Zval::Bool(true)
 }
 
-fn setuid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn setuid(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     single_arg(vm, a, |v| unsafe { libc::setuid(v) })
 }
-fn seteuid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn seteuid(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     single_arg(vm, a, |v| unsafe { libc::seteuid(v) })
 }
-fn setgid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn setgid(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     single_arg(vm, a, |v| unsafe { libc::setgid(v) })
 }
-fn setegid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn setegid(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     single_arg(vm, a, |v| unsafe { libc::setegid(v) })
 }
 
-fn kill(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn kill(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(pid) = long_arg(vm, a, 0) else {
         return Zval::Null;
     };
@@ -143,7 +144,7 @@ fn kill(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn setpgid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn setpgid(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(pid) = long_arg(vm, a, 0) else {
         return Zval::Null;
     };
@@ -162,7 +163,7 @@ fn setpgid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn getpgid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn getpgid(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(v) = long_arg(vm, a, 0) else {
         return Zval::Null;
     };
@@ -174,7 +175,7 @@ fn getpgid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     zl(r as i64)
 }
 
-fn getsid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn getsid(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(v) = long_arg(vm, a, 0) else {
         return Zval::Null;
     };
@@ -191,7 +192,7 @@ fn getsid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- groups / login --------------------------------------------------------
 
-fn getgroups(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn getgroups(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
     if n < 0 {
         last_error(vm, errno());
@@ -206,7 +207,7 @@ fn getgroups(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(list[..n2 as usize].iter().map(|&g| zl(g as i64)).collect())
 }
 
-fn getlogin(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn getlogin(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let p = unsafe { libc::getlogin() };
     if p.is_null() {
         return Zval::Bool(false);
@@ -214,7 +215,7 @@ fn getlogin(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     zs(unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes().to_vec())
 }
 
-fn initgroups(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn initgroups(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     let Some(gid) = long_arg(vm, a, 1) else {
         return Zval::Null;
@@ -228,7 +229,7 @@ fn initgroups(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- uname / times ---------------------------------------------------------
 
-fn uname(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn uname(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut u: libc::utsname = unsafe { std::mem::zeroed() };
     if unsafe { libc::uname(&mut u) } < 0 {
         return Zval::Bool(false);
@@ -250,7 +251,7 @@ fn uname(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn times(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn times(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut t: libc::tms = unsafe { std::mem::zeroed() };
     let ticks = unsafe { libc::times(&mut t) };
     if ticks == libc::clock_t::MAX {
@@ -369,7 +370,7 @@ fn cast_fd(s: &mut Stream) -> Option<RawFd> {
     }
 }
 
-fn isatty(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn isatty(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let v = arg(a, 0).clone();
     let Some(Some(fd)) = fd_arg(vm, &v, "posix_isatty", false).ok() else {
         return Zval::Bool(false);
@@ -381,7 +382,7 @@ fn isatty(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-fn ttyname(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn ttyname(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let v = arg(a, 0).clone();
     let Some(Some(fd)) = fd_arg(vm, &v, "posix_ttyname", true).ok() else {
         return Zval::Bool(false);
@@ -396,7 +397,7 @@ fn ttyname(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- cwd / fifo / mknod / access -------------------------------------------
 
-fn getcwd(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn getcwd(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut buf = vec![0 as libc::c_char; libc::PATH_MAX as usize];
     let p = unsafe { libc::getcwd(buf.as_mut_ptr(), buf.len()) };
     if p.is_null() {
@@ -405,7 +406,7 @@ fn getcwd(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     zs(unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes().to_vec())
 }
 
-fn mkfifo(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mkfifo(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(a, 0));
     let Some(mode) = long_arg(vm, a, 1) else {
         return Zval::Null;
@@ -418,13 +419,21 @@ fn mkfifo(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mknod(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn mknod(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(a, 0));
     let Some(mode) = long_arg(vm, a, 1) else {
         return Zval::Null;
     };
-    let major = a.get(2).map(crate::vm::ops::to_long).unwrap_or(0);
-    let minor = a.get(3).map(crate::vm::ops::to_long).unwrap_or(0);
+    let major = a
+        .get(2)
+        .as_deref()
+        .map(crate::vm::ops::to_long)
+        .unwrap_or(0);
+    let minor = a
+        .get(3)
+        .as_deref()
+        .map(crate::vm::ops::to_long)
+        .unwrap_or(0);
     if (mode & libc::S_IFCHR as i64) != 0 || (mode & libc::S_IFBLK as i64) != 0 {
         if major == 0 {
             vm.arg_value_error(
@@ -445,8 +454,8 @@ fn mknod(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn access_impl(vm: &mut Vm, a: &[Zval], eaccess: bool) -> Zval {
-    let path = vm.zval_to_bytes_silent(&a.first().unwrap_or(&Zval::Null));
+fn access_impl(vm: &mut Vm, a: &CallArgs, eaccess: bool) -> Zval {
+    let path = vm.zval_to_bytes_silent(&a.first().as_deref().unwrap_or(&Zval::Null));
     if path.is_empty() {
         if eaccess {
             // posix.c: zend_argument_must_not_be_empty_error(1)
@@ -457,7 +466,11 @@ fn access_impl(vm: &mut Vm, a: &[Zval], eaccess: bool) -> Zval {
         }
         return Zval::Null;
     }
-    let mode = a.get(1).map(crate::vm::ops::to_long).unwrap_or(0);
+    let mode = a
+        .get(1)
+        .as_deref()
+        .map(crate::vm::ops::to_long)
+        .unwrap_or(0);
     let c = cstring(&path);
     let r = if eaccess {
         // libc lacks eaccess(); effective-ids equal real-ids here anyway, so
@@ -473,12 +486,12 @@ fn access_impl(vm: &mut Vm, a: &[Zval], eaccess: bool) -> Zval {
     Zval::Bool(true)
 }
 
-fn access(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn access(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     access_impl(vm, a, false)
 }
 // same gate as the FUNCS entry below (macOS libc lacks eaccess)
 #[cfg(not(target_os = "macos"))]
-fn eaccess(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn eaccess(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     access_impl(vm, a, true)
 }
 
@@ -515,7 +528,7 @@ fn group_to_array(g: &libc::group) -> ZArray {
     out
 }
 
-fn getgrnam(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn getgrnam(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     let c = cstring(&name);
     let g = unsafe { libc::getgrnam(c.as_ptr()) };
@@ -526,7 +539,7 @@ fn getgrnam(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::arr(group_to_array(unsafe { &*g }))
 }
 
-fn getgrgid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn getgrgid(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(gid) = long_arg(vm, a, 0) else {
         return Zval::Null;
     };
@@ -550,7 +563,7 @@ fn passwd_to_array(pw: &libc::passwd) -> ZArray {
     out
 }
 
-fn getpwnam(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn getpwnam(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     let c = cstring(&name);
     let pw = unsafe { libc::getpwnam(c.as_ptr()) };
@@ -561,7 +574,7 @@ fn getpwnam(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::arr(passwd_to_array(unsafe { &*pw }))
 }
 
-fn getpwuid(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn getpwuid(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(uid) = long_arg(vm, a, 0) else {
         return Zval::Null;
     };
@@ -613,10 +626,10 @@ fn lim_val(v: libc::rlim_t) -> Zval {
     }
 }
 
-fn getrlimit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn getrlimit(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if let Some(v) = a.first() {
         if !matches!(v.deref(), Zval::Null) {
-            let res = crate::vm::ops::to_long(v);
+            let res = crate::vm::ops::to_long(&v);
             let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
             if unsafe { libc::getrlimit(res as RlimitResource, &mut rl) } < 0 {
                 last_error(vm, errno());
@@ -645,7 +658,7 @@ fn getrlimit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn setrlimit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn setrlimit(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(res) = long_arg(vm, a, 0) else {
         return Zval::Null;
     };
@@ -680,22 +693,22 @@ fn setrlimit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- errors / sysconf / pathconf -------------------------------------------
 
-fn posix_get_last_error(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn posix_get_last_error(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::Long(vm.ext.posix_last_error as i64)
 }
 
-fn strerror(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn strerror(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let e = crate::vm::ops::to_long(&arg(a, 0)) as libc::c_int;
     let p = unsafe { libc::strerror(e) };
     zs(unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes().to_vec())
 }
 
-fn sysconf(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sysconf(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let id = crate::vm::ops::to_long(&arg(a, 0));
     zl(unsafe { libc::sysconf(id as libc::c_int) } as i64)
 }
 
-fn pathconf(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn pathconf(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(a, 0));
     let Some(name) = long_arg(vm, a, 1) else {
         return Zval::Null;
@@ -765,7 +778,7 @@ fn fd_arg_fpathconf(vm: &mut Vm, v: &Zval) -> Result<Option<RawFd>, ()> {
     }
 }
 
-fn fpathconf(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn fpathconf(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let v = arg(a, 0).clone();
     let Some(name) = long_arg(vm, a, 1) else {
         return Zval::Null;
@@ -784,7 +797,7 @@ fn fpathconf(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- ctermid ----------------------------------------------------------------
 
-fn ctermid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn ctermid(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut buf = vec![0 as libc::c_char; 1024]; // L_ctermid
     let p = unsafe { c_ctermid(buf.as_mut_ptr()) };
     if p.is_null() {
