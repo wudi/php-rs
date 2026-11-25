@@ -150,10 +150,15 @@ impl Vm {
 
     /// Assign by value to a variable slot (zend_assign_to_variable).
     #[inline(always)]
-    pub(crate) fn assign_to_slot(&mut self, slot: *mut Zval, v: Zval) -> Zval {
+    pub(crate) fn assign_to_slot(
+        &mut self,
+        slot: impl Into<super::location::Slot>,
+        v: Zval,
+    ) -> Zval {
+        let slot = slot.into();
         let v = v.unref();
         unsafe {
-            match &*slot {
+            match slot.get(self) {
                 Zval::Ref(r) => {
                     let r = r.clone();
                     if r.has_sources() {
@@ -164,7 +169,7 @@ impl Vm {
                     v
                 }
                 _ => {
-                    let old = std::mem::replace(&mut *slot, v.clone());
+                    let old = slot.replace(self, v.clone());
                     drop(old);
                     v
                 }
@@ -1679,10 +1684,10 @@ impl Vm {
         }
         self.exception = None;
         if let Operand::Cv(i) = op.result {
-            let slot: *mut Zval = &mut self.frames[fi].slots[i as usize];
+            let slot = super::location::Slot::frame(self, fi, i as usize);
             // ZEND_CATCH assigns strictly: no coercion is allowed here
             let typed = unsafe {
-                match &*slot {
+                match slot.get(self) {
                     Zval::Ref(r) if r.has_sources() => Some(r.clone()),
                     _ => None,
                 }

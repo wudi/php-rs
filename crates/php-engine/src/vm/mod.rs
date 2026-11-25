@@ -11,6 +11,7 @@ pub mod gc;
 pub mod generator;
 pub mod include;
 pub mod iter;
+mod location;
 mod native_stack;
 pub mod objects;
 pub mod ops;

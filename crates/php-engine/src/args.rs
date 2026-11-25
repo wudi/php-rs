@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::ops::{Bound, RangeBounds};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::zval::{Ty, ZStr, Zval};
 
@@ -17,6 +17,20 @@ struct Storage {
     values: RefCell<Vec<ValueSlot>>,
     // Undef placeholders preserve the original Vec's allocation accounting.
     backing: RefCell<Vec<Zval>>,
+}
+
+/// Non-owning identity for a live argument store. A frame location uses it to
+/// distinguish executions without retaining any argument values after return.
+/// Weak keeps the allocation address reserved until the identity is dropped.
+#[derive(Clone)]
+pub(crate) struct ArgumentsIdentity(Weak<Storage>);
+
+impl ArgumentsIdentity {
+    pub(crate) fn matches(&self, args: &Arguments) -> bool {
+        args.storage
+            .as_ref()
+            .is_some_and(|storage| std::ptr::eq(self.0.as_ptr(), Rc::as_ptr(storage)))
+    }
 }
 
 /// A call's arguments, or a view into a range of its slots.
@@ -231,6 +245,10 @@ impl Arguments {
         self.storage
             .as_ref()
             .map_or(0, |storage| Rc::as_ptr(storage) as usize)
+    }
+
+    pub(crate) fn identity_token(&mut self) -> ArgumentsIdentity {
+        ArgumentsIdentity(Rc::downgrade(self.ensure_storage()))
     }
 
     pub fn slice(&self, range: impl RangeBounds<usize>) -> Self {
@@ -462,6 +480,26 @@ impl<'a> IntoIterator for &'a mut Arguments {
 mod tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[test]
+    fn identity_tracks_execution_without_retaining_payloads() {
+        let value = ZRef::new(Zval::Long(1));
+        let mut args = Arguments::from(vec![Zval::Ref(value.clone())]);
+        let identity = args.identity_token();
+        let shared = args.share();
+        assert!(identity.matches(&shared));
+        assert!(!identity.matches(&args.clone()));
+        drop(args);
+        assert!(identity.matches(&shared));
+        drop(shared);
+        assert_eq!(value.refcount(), 1);
+        assert!(identity.0.upgrade().is_none());
+        let mut next = Arguments::new();
+        assert!(!identity.matches(&next));
+        let next_identity = next.identity_token();
+        assert!(!identity.matches(&next));
+        assert!(next_identity.matches(&next));
+    }
 
     #[test]
     fn read_views_survive_replacement_without_copying_php_owners() {

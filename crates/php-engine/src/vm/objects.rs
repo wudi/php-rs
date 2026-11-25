@@ -1416,7 +1416,7 @@ impl Vm {
                 if mode != FetchMode::Unset && info.ty.is_some() {
                     keep.push(crate::vm::paths::Keep::Prop(info.clone()));
                 }
-                Loc::Ptr(unsafe { follow(p, keep) })
+                Loc::Ptr(unsafe { follow(self, p, keep) })
             }
             PropLookup::Dynamic => {
                 let has = o
@@ -1429,7 +1429,7 @@ impl Vm {
                         let mut d = o.dyn_props.borrow_mut();
                         d.as_mut().unwrap().get_str_mut(name).unwrap() as *mut Zval
                     };
-                    return Loc::Ptr(unsafe { follow(p, keep) });
+                    return Loc::Ptr(unsafe { follow(self, p, keep) });
                 }
                 // `read_property` handlers own names they expose but that have
                 // no storage (DateInterval's fields): writes go through
@@ -1512,7 +1512,7 @@ impl Vm {
                     let (pos, _) = d.lookup_or_insert(Key::Str(name.clone()), Zval::Null);
                     d.entry_at_pos_mut(pos) as *mut Zval
                 };
-                Loc::Ptr(p)
+                Loc::Ptr(p.into())
             }
             PropLookup::Hooked(info) => {
                 if info.is_virtual() {
@@ -1531,7 +1531,7 @@ impl Vm {
                 if self.in_property_hook(o, name, !matches!(mode, FetchMode::RwQuiet)) {
                     let i = info.slot as usize;
                     let p: *mut Zval = &mut o.props.borrow_mut()[i];
-                    return Loc::Ptr(p);
+                    return Loc::Ptr(p.into());
                 }
                 // a `&get` hook's reference: bind the backing slot to it so a
                 // write through the reference reaches the slot, and the dump
@@ -1572,7 +1572,7 @@ impl Vm {
                     // it through the kept slot, so nothing else may hold it
                     let q = r.0.val.as_ptr();
                     keep.push(Keep::Ref(r.into_read_pin()));
-                    return Loc::Ptr(q);
+                    return Loc::Ptr(q.into());
                 }
                 self.hooked_read_result(o, name, mode, v)
             }
@@ -1685,11 +1685,11 @@ impl Vm {
                         return self.property_slot_for_ref(fi, &inst, name, mode, keep);
                     }
                     let p: *mut Zval = &mut o.props.borrow_mut()[i];
-                    return (Loc::Ptr(p), info.ty.clone().map(|_| info));
+                    return (Loc::Ptr(p.into()), info.ty.clone().map(|_| info));
                 }
                 PropLookup::Slot(i, info) => {
                     let p: *mut Zval = &mut o.props.borrow_mut()[i];
-                    return (Loc::Ptr(p), info.ty.clone().map(|_| info));
+                    return (Loc::Ptr(p.into()), info.ty.clone().map(|_| info));
                 }
                 PropLookup::Dynamic => {
                     let p: *mut Zval = {
@@ -1698,7 +1698,7 @@ impl Vm {
                         let (pos, _) = d.lookup_or_insert(Key::Str(name.clone()), Zval::Null);
                         d.entry_at_pos_mut(pos) as *mut Zval
                     };
-                    return (Loc::Ptr(p), None);
+                    return (Loc::Ptr(p.into()), None);
                 }
                 // a hooked property has no addressable slot of its own; a
                 // `&get` hook's Loc::Ptr points into the reference it
@@ -1755,14 +1755,14 @@ impl Vm {
         };
         match self.property_location(fi, o, name, FetchMode::RwQuiet, &mut keep) {
             Loc::Ptr(p) => {
-                let cur = unsafe { (*p).clone() };
+                let cur = unsafe { p.get(self).clone() };
                 let r = self.binary_op(code, &cur, &v);
                 if self.exception.is_some() {
                     return None;
                 }
                 let typed_ref = keep.iter().rev().find_map(|k| {
                     if let Keep::Ref(r) = k {
-                        if r.0.val.as_ptr() == p && r.has_sources() {
+                        if p.points_to_reference(r) && r.has_sources() {
                             Some(r.owning_clone())
                         } else {
                             None
@@ -1841,7 +1841,7 @@ impl Vm {
         };
         match self.property_location(fi, o, name, FetchMode::RwQuiet, &mut keep) {
             Loc::Ptr(p) => {
-                let old = unsafe { (*p).clone() };
+                let old = unsafe { p.get(self).clone() };
                 let new = if inc {
                     self.increment(&old)
                 } else {
@@ -1852,7 +1852,7 @@ impl Vm {
                 }
                 let typed_ref = keep.iter().rev().find_map(|k| {
                     if let Keep::Ref(r) = k {
-                        if r.0.val.as_ptr() == p && r.has_sources() {
+                        if p.points_to_reference(r) && r.has_sources() {
                             Some(r.owning_clone())
                         } else {
                             None

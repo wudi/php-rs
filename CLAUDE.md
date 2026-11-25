@@ -123,11 +123,20 @@ Cross-cutting details:
   Retiring an owning slot clears its value before native payload cleanup;
   old handles cannot write into a reused position. Scalar queries and owned
   argument copies avoid read promotion. This 16-byte slot is currently used
-  by Arguments; VM/array writable-location migration is still pending.
+  by Arguments; other owner storage is still being migrated.
   `replace`/`take` update slots; writes through PHP references still use ZRef.
   Original argument-Vec capacity stays charged, while the extra Rust ownership
   metadata is untracked. `Call.args` remains the Vec used to prepare a call.
   `args`, `slot`, `vm::calls` and `builtins::exif` also forbid unsafe code.
+- Writable frame paths resolve `vm::location::Slot::Frame` by an argument-store
+  Weak identity and slot index on each access. The identity allocates only when
+  first needed, survives frame/buffer movement, and does not retain PHP argument
+  values after return. Snapshot frames have distinct identities. Slot borrows
+  are tied to the VM borrow, so diagnostics must finish before the slot is
+  resolved again. Other owners still use the explicit temporary `Slot::Legacy`
+  pointer variant with existing `Keep` pins; moving those accesses into this
+  module is not the unsafe-free end state. Arrays, properties, PHP references,
+  static cells, boxed temporaries and dynamic symbols still need owned handles.
 - GC graph ownership uses typed weak handles; addresses are equality keys, never
   inputs to Rc reconstruction. Temporary read owners end before trial counts
   are sampled. The registry is cleared before callbacks and final payload

@@ -139,6 +139,16 @@ Introduce a typed location descriptor with stable ownership and identity:
 - array owner plus stable entry identity;
 - owned temporary and explicit Stop/Err variants.
 
+Incremental owner migration follows the frame descriptor. For reference-owned
+locations, share one `ReadPin<ZRef>` through Rust-only metadata between the
+location and its existing Keep position. Do not add a second PHP owner or use a
+normal ZRef drop in place of the read pin. Reads/writes need explicit guard
+variants (direct frame/legacy borrow versus Ref/RefMut for reference storage),
+with every guard ended before PHP reentry. Clone-on-read is not an equivalent
+substitute because it changes observable PHP ownership. Replace/take must return
+the displaced value after the storage guard ends, including false-to-array
+promotion after diagnostic callbacks. Keep release order must remain unchanged.
+
 Descriptors expose short read/replace/update operations. Never return a Rust
 reference that survives a callback, diagnostic, destructor or fiber switch.
 Resolve callbacks first, release borrows, then reacquire the intended location.
@@ -501,6 +511,45 @@ with a release build. Record commands, revision, counts and failures in local lo
   and nested value assignment produce finite copies, while explicit references
   create recursion, but that does not prove all kernel/native graph inputs lack
   direct array SCCs or preserve resource-release order without array detachment.
+- Writable frame-location migration implemented: `Loc::Ptr` now carries a
+  location descriptor rather than requiring a raw pointer. Frame/CV path bases,
+  compound assignment, inc/dec and catch assignment resolve their current owner
+  and slot index for each access. Name lookup uses the same descriptor when a
+  variable resolves to a compiled CV. Non-owning Weak argument-store identities
+  distinguish executions without adding a Frame field or retaining PHP values.
+  The existing storage allocation is metadata and remains outside PHP charging.
+  Frame snapshots have distinct identities; the Weak token reserves its address
+  after retirement. Tests exercise stack/slot-buffer movement, owner retirement,
+  snapshot isolation and payload release independently of token lifetime.
+- Other location owners remain in the explicitly temporary `Slot::Legacy`
+  variant. This centralizes the remaining pointer contract while allowing the
+  frame migration; it is not removal of that unsafe debt. Slot access borrows
+  are tied to the VM, preventing callers retaining them across PHP callbacks.
+  This exposed a mutable array borrow across an undefined-key diagnostic; the
+  fetch now resolves its container again after that callback. The differential
+  case `functions/frame_location_reentry.php` exercises diagnostic callbacks,
+  compound string/array writes, variable variables and PHP references, with
+  and without extra arguments, and is included in warm HTTP requests.
+- Frame-location checkpoint gates: 766 Rust tests passed (2 ignored), all 17
+  optimized native ABI tests passed, a zero-warning release build and provider-disabled CLI check, all 1055 local
+  differential cases and all 104 warm HTTP responses matched the reference.
+  Zend totals equal the preceding collector checkpoint: 5268 passed, 34 failed,
+  130 skipped, 0 stale. Four individual verdicts changed: the random deprecated
+  constant value, GH-18572's accepted stack-limit wording, recursive-fiber OOM,
+  and bug76846's documented allocation/path-sensitive fatal line. No new
+  deterministic failure was found. Per-test verdicts and logs remain under
+  `target/safe-kernel/stage6-*`.
+- Best-of-three benchmark samples (ns/iteration), collector to frame locations:
+  empty loop 17.49 to 17.37; ordinary calls 151.96 to 147.12; builtin calls
+  169.54 to 165.97; array reads 55.77 to 54.35; array writes 48.08 to 61.06;
+  property reads 57.70 to 56.51; property writes 69.22 to 69.45; cyclic GC
+  2939.05 to 2856.25. A separate function-call probe with local assignment and
+  compound assignment rises from 170.38 to 188.62. The material costs here are
+  about 27% on array writes and 11% on that local-write call; small improvements
+  elsewhere are local sample noise, not a performance guarantee. New write
+  probes are included in the standard benchmark runner. The corrected local
+  assignment probe is recorded in `stage5/6-local-write-bench.log`; the other
+  samples are in `stage5/6-frame-bench.log`.
 - Remaining work is active: VM/array writable locations, final GC array detachment, explicit memory accounting,
   safe suspension ownership, C-style Rust ports including fileinfo, and
   narrowing all ABI exceptions. This checkpoint does not establish an
