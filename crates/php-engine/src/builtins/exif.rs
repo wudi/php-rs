@@ -5664,13 +5664,17 @@ fn write_output_arg(vm: &mut Vm, args: &mut CallArgs, idx: usize, v: Zval) {
 }
 
 fn replace_output_arg(args: &CallArgs, idx: usize, v: Zval) -> bool {
-    let Some(slot) = args.get(idx) else {
+    let Some(target) = args.slot_handle(idx) else {
         return false;
     };
+    let slot = target.read();
     let v = v.unref();
     match &*slot {
         Zval::Ref(r) => drop(r.set(v.clone())),
-        _ => drop(args.replace(idx, v.clone())),
+        _ => match target.replace(v.clone()) {
+            Ok(old) => drop(old),
+            Err(_) => return false,
+        },
     }
     drop(slot);
     drop(v);

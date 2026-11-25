@@ -105,9 +105,11 @@ the introspection contract. No borrow guard may survive PHP reentry or suspensio
 Verify native extension callbacks, named/unpacked arguments, exceptions, argument
 destruction order and suspended native calls.
 
-The implementation direction is shared argument-slot storage with short mutation
-operations. Each slot owns an `Rc<Zval>`; reading clones that outer Rc into an
-owned read view, rather than cloning the PHP value or retaining a RefCell guard.
+The implementation uses shared argument-slot storage with short mutation
+operations. Slots initially store Zval inline; an escaping read promotes the
+value to an `Rc<Zval>` and clones that outer Rc into an owned read view, rather
+than cloning the PHP value or retaining a RefCell guard. Scalar queries and
+owned PHP copies read inline storage without promotion.
 Replacing/taking a slot returns its previous value outside the borrow. This lets
 the handler and frame observe the same replacements without aliasing `&mut Vm`.
 Keep `arg()` returning an owned dereferenced PHP value as today; provide explicit
@@ -161,18 +163,34 @@ owner. The existing `array_offset_capture.php` and
 callbacks. Re-lookup after diagnostics is required; never reuse an earlier bucket
 address after deletion/reinsertion.
 
-The next implementation experiment is a promotable slot representation:
-`Inline(Zval)` for ordinary buckets and a stable shared cell when a writable
-location escapes. First prove its size/alignment remain compatible with the
-current 16-byte value field. A compile-only prototype using the actual Zval
-type confirms the proposed enum is 16 bytes with 8-byte alignment on this
-64-bit macOS build; this is not yet an integration or other-target guarantee.
+The promotable slot representation has three states: `Inline(Zval)` for
+ordinary values, an immutable read version when a read escapes, and a stable
+shared cell when a writable location escapes. `slot::ValueSlot` now implements
+these states and is integrated into Arguments and EXIF output writes. Compile
+assertions require its size/alignment to match Zval on 64-bit targets; the
+macOS build confirms 16 bytes with 8-byte alignment. This is not yet array
+integration or a Linux build result.
 Inline reads may borrow the immutable table;
 promoted reads retain immutable value versions, as Arguments does. COW copies
 must copy the value into a fresh slot, including `dup_bucket_val`'s reference
 unwrapping rule, rather than sharing the writable cell. Deletion must retire a
 cell and leave an independent tombstone; a late write to an old handle must not
 resurrect that bucket or silently bind to a reinserted key.
+
+Next migrate array storage/read/mutation APIs to ValueSlot. Ordinary short
+mutable access must not leak a RefCell guard across PHP callbacks. Escaping
+writes retain SlotHandle plus the required container pin. Dropping/removing a
+slot retires its handle and clears the stored value before cleanup can reenter;
+extracting the value also retires the old handle. Taking only the current value
+leaves the existing slot identity live. These are distinct operations.
+
+The current slot requires mutable access to its inline representation, obtained
+through Arguments' short storage borrow. Before array integration, prove safe
+detachment of inline values through shared array owners for GC. A Cell-backed
+representation with an owned, unwind-restoring state guard is a candidate;
+it is not yet implemented. Array read APIs must use owned reads or constrained
+queries rather than returning references into mutable interior storage. Verify
+panic restoration as well as COW and callback behavior before adopting it.
 
 Frame and declared-property locations can initially use checked owner identity
 plus slot index, with short VM-owned read/update operations. This may preserve
@@ -364,8 +382,8 @@ with a release build. Record commands, revision, counts and failures in local lo
   `builtins::exif` now forbid unsafe code.
 - Stage 2 gates: 751 Rust tests passed (2 ignored), 17 optimized native ABI
   tests passed, all 1053 local differential cases and 92 warm-cache HTTP
-  responses matched. Default release and provider-disabled CLI builds have
-  zero warnings. The 5432-test Zend baseline and candidate both reported
+  responses matched. The default release build and provider-disabled CLI check
+  have zero warnings. The 5432-test Zend baseline and candidate both reported
   5270 passed, 32 failed, 130 skipped, 0 stale. Four individual verdicts changed
   due to documented random output, recursive-fiber OOM allocation variability,
   and stack-limit wording. Both newly failing tests were reproduced with the
@@ -401,7 +419,35 @@ with a release build. Record commands, revision, counts and failures in local lo
   1053 local differential cases match, all 98 expanded warm-cache HTTP responses
   match, and the provider-disabled CLI check has zero warnings. Formatting is
   clean. Logs and the saved stage-3 executable are in `target/safe-kernel/`.
-- Remaining work is active: writable locations, GC, explicit memory accounting,
+- Promotable slot foundation implemented: `slot::ValueSlot` stores ordinary
+  values inline, immutable read versions on escape, and stable writable cells
+  on demand. It forbids unsafe and compile-asserts the existing 16-byte layout
+  on 64-bit targets. Arguments uses it; EXIF output writes use its stable
+  handles. Deletion/extraction retires old handles, taking a value preserves
+  identity, and native payload cleanup can reenter only after the value borrow
+  ends. Six Rust tests cover these invariants and calibrated allocation charges.
+- Argument scalar queries and owned string/value copies avoid read promotion.
+  The first lazy-storage benchmark did not improve because the string helper
+  still requested an escaping read only to copy a string. It now uses the same
+  owned-string semantics without that promotion. The before/after sample
+  (best of three, ns/iteration) is: empty loop 17.12 to 17.06; calls 147.47 to
+  149.62; builtin calls 179.33 to 168.50; count 37.85 to 39.95; array reads
+  54.33 to 55.75; property reads 54.52 to 56.45. The builtin cost is partially
+  recovered, not eliminated; these local samples are not significance claims.
+- Slot checkpoint gates: 760 Rust tests passed (2 ignored), all 17 optimized
+  native ABI tests passed, zero-warning release build and provider-disabled check,
+  1053 matching local differential cases, and 98 matching warm HTTP responses.
+  EXIF verdicts remain 105 passed / 1 failed; image verdicts remain 38 / 2;
+  every per-test verdict in those two suites is unchanged. Zend reports
+  5269 passed / 33 failed / 130 skipped / 0 stale. Its five changed verdicts
+  are random output, recursive-fiber OOM, stack-limit wording, and bug76846's
+  path-sensitive fatal line. The latter was reproduced on both saved stage 3
+  and stage 4 with controlled identical executable/test paths; bounded self-cycle
+  probes through 50000 objects also have identical usage/real-usage counters.
+  The test remains enabled and its limitation is documented in AGENTS.md.
+  Evidence is in `target/safe-kernel/stage4-*`; the active executable was restored
+  and byte-compared after the controlled path tests.
+- Remaining work is active: VM/array writable locations, GC, explicit memory accounting,
   safe suspension ownership, C-style Rust ports including fileinfo, and
   narrowing all ABI exceptions. This checkpoint does not establish an
   unsafe-free kernel.

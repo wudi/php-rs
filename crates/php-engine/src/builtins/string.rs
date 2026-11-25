@@ -12,14 +12,7 @@ use crate::zval::{ZStr, Zval};
 
 #[inline]
 fn s(args: &CallArgs, i: usize) -> ZStr {
-    match args.get(i).as_deref() {
-        Some(Zval::Str(s)) => s.clone(),
-        Some(Zval::Ref(r)) => match r.get() {
-            Zval::Str(s) => s,
-            _ => ZStr::empty(),
-        },
-        _ => ZStr::empty(),
-    }
+    args.string_value(i).unwrap_or_else(ZStr::empty)
 }
 
 #[inline]

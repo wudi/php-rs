@@ -795,13 +795,13 @@ pub fn zpp_skipped(func: &crate::func::Func) -> bool {
 /// Helper: argument `i` or Null if absent.
 #[inline]
 pub fn arg(args: &CallArgs, i: usize) -> Zval {
-    args.get(i).map(|v| v.deref()).unwrap_or(Zval::Null)
+    args.deref_value(i).unwrap_or(Zval::Null)
 }
 
 /// Helper: is argument `i` passed (and not a skipped optional)?
 #[inline]
 pub fn has_arg(args: &CallArgs, i: usize) -> bool {
-    args.get(i).is_some_and(|v| !v.is_undef())
+    args.is_defined(i)
 }
 
 pub fn this_obj(vm: &Vm) -> Option<ZObj> {

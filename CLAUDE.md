@@ -118,10 +118,16 @@ Cross-cutting details:
 - `args::Arguments` owns stable call-argument slots. Frame snapshots clone PHP
   values; execution shares slots explicitly. Reads retain immutable storage
   without cloning the PHP value or keeping RefCell guards across callbacks.
+  `slot::ValueSlot` keeps ordinary values inline, promotes escaping reads to
+  immutable versions, and promotes escaping writes to stable `SlotHandle`s.
+  Retiring an owning slot clears its value before native payload cleanup;
+  old handles cannot write into a reused position. Scalar queries and owned
+  argument copies avoid read promotion. This 16-byte slot is currently used
+  by Arguments; VM/array writable-location migration is still pending.
   `replace`/`take` update slots; writes through PHP references still use ZRef.
   Original argument-Vec capacity stays charged, while the extra Rust ownership
   metadata is untracked. `Call.args` remains the Vec used to prepare a call.
-  `args`, `vm::calls` and `builtins::exif` also forbid unsafe code.
+  `args`, `slot`, `vm::calls` and `builtins::exif` also forbid unsafe code.
 - `builtins/extensions.rs` owns the static extension identities, versions, PHP module
   order and Zend extension membership. Module introspection, CLI `-m` and Composer's
   platform inventory use this registry; declaration ownership and ordering still come

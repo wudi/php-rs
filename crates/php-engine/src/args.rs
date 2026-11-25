@@ -4,71 +4,17 @@
 
 use std::cell::RefCell;
 use std::fmt;
-use std::ops::{Bound, Deref, RangeBounds};
+use std::ops::{Bound, RangeBounds};
 use std::rc::Rc;
 
-use crate::zval::Zval;
+use crate::zval::{Ty, ZStr, Zval};
 
-/// A stable read of an argument. Sharing this view does not increment the PHP
-/// value's refcount. A replaced argument remains alive until its readers leave.
-pub struct Argument(Option<Rc<Zval>>);
-
-impl Argument {
-    /// Copy the PHP value, retaining references.
-    pub fn to_value(&self) -> Zval {
-        Zval::clone(self)
-    }
-
-    /// Copy the PHP value after following references, like reading a variable.
-    pub fn deref(&self) -> Zval {
-        Zval::deref(self)
-    }
-
-    /// Consume an unshared value without introducing a temporary PHP owner.
-    pub fn into_value(self) -> Zval {
-        match self.0 {
-            Some(value) => Rc::try_unwrap(value).unwrap_or_else(|value| Zval::clone(&value)),
-            None => Zval::Undef,
-        }
-    }
-
-    fn new(value: Zval) -> Self {
-        if value.is_undef() {
-            Self(None)
-        } else {
-            // The Rc is Rust-only bookkeeping, not another PHP allocation.
-            let _metadata = crate::mem::pause();
-            Self(Some(Rc::new(value)))
-        }
-    }
-}
-
-impl Deref for Argument {
-    type Target = Zval;
-
-    fn deref(&self) -> &Zval {
-        match &self.0 {
-            Some(value) => value,
-            None => &Zval::Undef,
-        }
-    }
-}
-
-impl fmt::Debug for Argument {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&**self, f)
-    }
-}
-
-impl std::borrow::Borrow<Zval> for Argument {
-    fn borrow(&self) -> &Zval {
-        self
-    }
-}
+pub use crate::slot::ValueRead as Argument;
+use crate::slot::{SlotHandle, ValueSlot};
 
 struct Storage {
     // Drop PHP values before releasing their charged argument-buffer capacity.
-    values: RefCell<Vec<Option<Rc<Zval>>>>,
+    values: RefCell<Vec<ValueSlot>>,
     // Undef placeholders preserve the original Vec's allocation accounting.
     backing: RefCell<Vec<Zval>>,
 }
@@ -110,7 +56,7 @@ impl From<Vec<Zval>> for Arguments {
         let _metadata = crate::mem::pause();
         let slots = values
             .iter_mut()
-            .map(|value| Argument::new(std::mem::take(value)).0)
+            .map(|value| ValueSlot::new(std::mem::take(value)))
             .collect();
         Self {
             storage: Some(Rc::new(Storage {
@@ -162,16 +108,75 @@ impl Arguments {
         self.len() == 0
     }
 
+    fn absolute_index(&self, index: usize) -> Option<usize> {
+        self.start
+            .checked_add(index)
+            .filter(|&index| index < self.end)
+    }
+
     pub fn get(&self, index: usize) -> Option<Argument> {
-        if index >= self.len() {
-            return None;
-        }
-        let storage = self.storage.as_ref()?;
-        storage
+        let index = self.absolute_index(index)?;
+        self.storage
+            .as_ref()?
+            .values
+            .borrow_mut()
+            .get_mut(index)
+            .map(ValueSlot::read)
+    }
+
+    /// Scalar queries and owned PHP copies need no escaping read allocation.
+    pub fn is_defined(&self, index: usize) -> bool {
+        let Some(index) = self.absolute_index(index) else {
+            return false;
+        };
+        self.storage.as_ref().is_some_and(|storage| {
+            storage
+                .values
+                .borrow()
+                .get(index)
+                .is_some_and(|value| !value.is_undef())
+        })
+    }
+
+    pub fn value_type(&self, index: usize) -> Option<Ty> {
+        let index = self.absolute_index(index)?;
+        self.storage
+            .as_ref()?
             .values
             .borrow()
-            .get(self.start + index)
-            .map(|value| Argument(value.clone()))
+            .get(index)
+            .map(ValueSlot::value_type)
+    }
+
+    pub fn deref_value(&self, index: usize) -> Option<Zval> {
+        let index = self.absolute_index(index)?;
+        self.storage
+            .as_ref()?
+            .values
+            .borrow()
+            .get(index)
+            .map(ValueSlot::deref_value)
+    }
+
+    /// Copy a string accepted by ZPP without cloning unrelated PHP values.
+    pub(crate) fn string_value(&self, index: usize) -> Option<ZStr> {
+        let index = self.absolute_index(index)?;
+        self.storage
+            .as_ref()?
+            .values
+            .borrow()
+            .get(index)
+            .and_then(ValueSlot::string_value)
+    }
+
+    pub(crate) fn slot_handle(&self, index: usize) -> Option<SlotHandle> {
+        let index = self.absolute_index(index)?;
+        self.storage
+            .as_ref()?
+            .values
+            .borrow_mut()
+            .get_mut(index)
+            .map(ValueSlot::handle)
     }
 
     pub fn at(&self, index: usize) -> Argument {
@@ -191,16 +196,21 @@ impl Arguments {
         if index >= self.len() {
             return None;
         }
-        let replacement = Argument::new(value).0;
         let old = {
             let mut slots = self.storage.as_ref()?.values.borrow_mut();
-            std::mem::replace(&mut slots[self.start + index], replacement)
+            slots[self.start + index].replace(value)
         };
-        Some(Argument(old))
+        Some(old)
     }
 
     pub fn take(&self, index: usize) -> Option<Zval> {
-        self.replace(index, Zval::Undef).map(Argument::into_value)
+        let index = self.absolute_index(index)?;
+        self.storage
+            .as_ref()?
+            .values
+            .borrow_mut()
+            .get_mut(index)
+            .map(ValueSlot::take)
     }
 
     /// Retain the current slots for execution, including an empty call's stable
@@ -256,9 +266,17 @@ impl Arguments {
     }
 
     pub fn to_vec(&self) -> Vec<Zval> {
-        let mut values = Vec::with_capacity(self.len());
-        values.extend(self.iter().map(|value| value.to_value()));
-        values
+        let Some(storage) = &self.storage else {
+            return Vec::new();
+        };
+        let slots = storage.values.borrow();
+        let end = slots.len().min(self.end);
+        slots
+            .get(self.start..end)
+            .unwrap_or_default()
+            .iter()
+            .map(ValueSlot::to_value)
+            .collect()
     }
 
     pub fn into_vec(self) -> Vec<Zval> {
@@ -272,7 +290,7 @@ impl Arguments {
             Ok(storage) => {
                 let mut backing = storage.backing.into_inner();
                 for (slot, value) in backing.iter_mut().zip(storage.values.into_inner()) {
-                    *slot = Argument(value).into_value();
+                    *slot = value.into_value();
                 }
                 backing
             }
@@ -328,7 +346,7 @@ impl Arguments {
         self.assert_full_view();
         let storage = self.ensure_storage();
         storage.backing.borrow_mut().push(Zval::Undef);
-        let value = Argument::new(value).0;
+        let value = ValueSlot::new(value);
         let _metadata = crate::mem::pause();
         storage.values.borrow_mut().push(value);
     }
@@ -338,7 +356,7 @@ impl Arguments {
         let storage = self.storage.as_ref()?;
         let value = storage.values.borrow_mut().pop()?;
         storage.backing.borrow_mut().pop();
-        Some(Argument(value).into_value())
+        Some(value.into_value())
     }
 
     pub fn truncate(&mut self, len: usize) {
@@ -400,7 +418,7 @@ impl Iterator for Iter<'_> {
         }
         let index = self.front;
         self.front += 1;
-        Some(self.args.get(index).unwrap_or(Argument(None)))
+        Some(self.args.get(index).unwrap_or_else(Argument::undef))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -415,7 +433,7 @@ impl DoubleEndedIterator for Iter<'_> {
             return None;
         }
         self.back -= 1;
-        Some(self.args.get(self.back).unwrap_or(Argument(None)))
+        Some(self.args.get(self.back).unwrap_or_else(Argument::undef))
     }
 }
 

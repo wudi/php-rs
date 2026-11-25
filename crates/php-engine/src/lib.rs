@@ -25,6 +25,7 @@ pub mod ps_title;
 mod read_pin;
 pub mod resource;
 pub mod sandbox;
+mod slot;
 mod source_cache;
 pub mod symbol_index;
 pub mod timer;
