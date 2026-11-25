@@ -64,13 +64,13 @@ thread_local! {
 }
 
 /// A buffer entry. Zend keeps the bare `zend_refcounted*`, and the owner
-/// removes its slot when it is freed (`GC_REMOVE_FROM_BUFFER`), so the buffer
-/// never outlives what it points at — and never keeps it alive either.
+/// removes its slot when it is freed (`GC_REMOVE_FROM_BUFFER`). Weak handles
+/// express that non-owning lifetime without recovering an Rc from an address.
 /// `None` is an unused slot (`GC_UNUSED`): removal leaves a hole, it does not
 /// swap the last entry in, because `gc_compact` walks holes from both ends.
 enum Root {
-    Obj(*const ZObject),
-    Ref(*const Reference),
+    Obj(Weak<ZObject>),
+    Ref(Weak<Reference>),
 }
 
 /// A root deferred by `gc_possible_root_when_full`. The handle is the ADDREF
@@ -162,7 +162,7 @@ pub fn possible_root(o: &Rc<ZObject>) {
         defer_overflow(Overflow::Obj(ZObj::from_rc(o.clone())));
         return;
     }
-    let idx = push_root(Root::Obj(Rc::as_ptr(o)));
+    let idx = push_root(Root::Obj(Rc::downgrade(o)));
     o.gc_idx.set(idx);
 }
 
@@ -189,7 +189,7 @@ pub fn possible_ref_root(r: &Rc<Reference>) {
         defer_overflow(Overflow::Ref(ZRef::from_rc(r.clone())));
         return;
     }
-    let idx = push_root(Root::Ref(Rc::as_ptr(r)));
+    let idx = push_root(Root::Ref(Rc::downgrade(r)));
     r.gc_idx.set(idx);
 }
 
@@ -201,7 +201,7 @@ fn drain_overflow() {
         match item {
             Overflow::Obj(o) => {
                 if o.rc().gc_idx.get() == 0 && Rc::strong_count(o.rc()) > 1 {
-                    let idx = push_root(Root::Obj(o.as_ptr()));
+                    let idx = push_root(Root::Obj(o.downgrade()));
                     o.rc().gc_idx.set(idx);
                 }
                 // release the ADDREF. Already buffered, so this does not
@@ -210,7 +210,7 @@ fn drain_overflow() {
             }
             Overflow::Ref(r) => {
                 if r.0.gc_idx.get() == 0 && Rc::strong_count(&r.0) > 1 {
-                    let idx = push_root(Root::Ref(Rc::as_ptr(&r.0)));
+                    let idx = push_root(Root::Ref(Rc::downgrade(&r.0)));
                     r.0.gc_idx.set(idx);
                 }
                 drop(r);
@@ -302,14 +302,7 @@ pub(crate) fn release_request_references() {
             .iter()
             .flatten()
             .filter_map(|root| match root {
-                Root::Ref(p) => {
-                    // SAFETY: a registered root is live until its owner's Drop
-                    // removes it. No values are released while ROOTS is borrowed.
-                    unsafe {
-                        Rc::increment_strong_count(*p);
-                        Some(Rc::from_raw(*p))
-                    }
-                }
+                Root::Ref(reference) => reference.upgrade(),
                 Root::Obj(_) => None,
             })
             .collect()
@@ -1010,22 +1003,21 @@ impl Vm {
                 roots.push(o.rc().clone());
             }
         }
-        // the buffer holds raw pointers; a strong handle keeps each one alive
-        // for the duration of the pass
+        // Upgrade weak entries to the same temporary strong holds counted by
+        // trial deletion below. Expired entries remain holes for compaction.
         for r in ROOTS.with(|r| std::mem::take(&mut *r.borrow_mut())) {
             let Some(r) = r else {
                 slots.push(None);
                 continue;
             };
             match r {
-                Root::Obj(p) => {
-                    // SAFETY: the owner removes its entry before it is freed
-                    let rc = unsafe {
-                        Rc::increment_strong_count(p);
-                        Rc::from_raw(p)
+                Root::Obj(weak) => {
+                    let Some(rc) = weak.upgrade() else {
+                        slots.push(None);
+                        continue;
                     };
                     rc.gc_idx.set(0);
-                    let k = Key::Obj(p);
+                    let k = Key::Obj(Rc::as_ptr(&rc));
                     slots.push(Some(k));
                     if seen.insert(k) {
                         keys.push(k);
@@ -1034,14 +1026,13 @@ impl Vm {
                         drop(rc);
                     }
                 }
-                Root::Ref(p) => {
-                    // SAFETY: as above
-                    let rc = unsafe {
-                        Rc::increment_strong_count(p);
-                        Rc::from_raw(p)
+                Root::Ref(weak) => {
+                    let Some(rc) = weak.upgrade() else {
+                        slots.push(None);
+                        continue;
                     };
                     rc.gc_idx.set(0);
-                    let k = Key::Ref(p);
+                    let k = Key::Ref(Rc::as_ptr(&rc));
                     slots.push(Some(k));
                     keys.push(k);
                     refs.push(rc);
@@ -1352,6 +1343,52 @@ impl Vm {
 #[cfg(test)]
 mod request_reset_tests {
     use super::*;
+
+    #[test]
+    fn root_buffer_is_nonowning_and_last_owner_removes_its_entry() {
+        reset();
+        let reference = ZRef::new(Zval::new_arr());
+        let weak = Rc::downgrade(&reference.0);
+        possible_ref_root(&reference.0);
+        assert_eq!(reference.refcount(), 1);
+        assert_eq!(status().3, 1);
+        drop(reference);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(status().3, 0);
+        reset();
+    }
+
+    #[test]
+    fn request_teardown_upgrades_buffered_reference_cycles() {
+        reset();
+        let reference = ZRef::new(Zval::Null);
+        let weak = Rc::downgrade(&reference.0);
+        reference.set(Zval::Ref(reference.clone()));
+        possible_ref_root(&reference.0);
+        drop(reference);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(status().3, 1);
+        release_request_references();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(status().3, 0);
+        reset();
+    }
+
+    #[test]
+    fn expired_root_handles_are_skipped_safely() {
+        let mut vm = Vm::new();
+        reset();
+        let reference = ZRef::new(Zval::Null);
+        let weak = Rc::downgrade(&reference.0);
+        drop(reference);
+        // Model a stale entry without its normal owner-removal hook. Neither
+        // request teardown nor collection may recover ownership from it.
+        push_root(Root::Ref(weak));
+        release_request_references();
+        assert_eq!(vm.gc_collect_cycles(), 0);
+        assert_eq!(status().3, 0);
+        reset();
+    }
 
     #[test]
     fn reset_does_not_rebuffer_owned_overflow_values() {
