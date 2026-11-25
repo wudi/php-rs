@@ -159,6 +159,19 @@ Resolve callbacks first, release borrows, then reacquire the intended location.
 Pin the actual container when Zend retains an old container after owner-variable
 replacement; blindly resolving the current variable would change behavior.
 
+Declared-property slots have stable indices even when their vector reallocates.
+They use Weak ObjectOwner metadata promoted from an existing Keep::Obj read pin
+in place. A fetch that precedes its caller's original pin carries only a pending
+opaque identity and index; it cannot be read or written until bound. The caller
+retains its borrowed object until adding and binding that keeper, so identity
+cannot be reused in that interval. Binding must occur at the original pin point,
+not before hooks or diagnostics. Lazy forwarding resolves the actual instance's
+existing keeper. Direct declared assignments borrow the live caller object and
+use pure read/replace closures around common typed-reference assignment logic;
+they must not manufacture a new PHP owner. Drop replaced values and rejected
+validation values after the property borrow ends. Dynamic-property bucket
+identity still requires the separate array/generation migration.
+
 Array COW must distinguish PHP ownership from internal pins. A cloned Rc used as
 a location pin must not cause an extra observable separation/refcount. Stable
 entry identity must survive growth and distinguish deletion followed by insertion
@@ -637,6 +650,47 @@ with a release build. Record commands, revision, counts and failures in local lo
   charges are unchanged by metadata promotion and retirement in the new Rust
   tests. This does not establish process-memory or performance neutrality.
   Saved binaries, probes and logs remain in `target/safe-kernel/stage8-*`.
+- Declared-property migration implemented: VM property fetch/ref/hook backing
+  locations resolve an object owner and index rather than storing property
+  pointers. Existing object pins are promoted in place only when needed, with
+  unchanged vector position/capacity and PHP owner count. Delayed fetch pins
+  remain delayed until the original caller adds them. Pending identities are
+  opaque equality keys, never ownership-recovery pointers. Fixed-size compile
+  assertions retain the 16-byte keeper and 32-byte location on 64-bit targets.
+- Direct declared writes and reflection raw setters now borrow the caller's
+  object through the common assignment logic, with no addressing-only object
+  clone. Property borrows end before type callbacks or displaced-value cleanup.
+  Reference binding, hook backing reference stores and rejected XSL writes also
+  release old values outside the property borrow. Dynamic buckets and native
+  property hooks remain explicit Legacy debt.
+- Four new Rust tests cover in-place pin promotion, unchanged owner counts and
+  charges, delayed binding after forced property-buffer replacement, keeper
+  payload release while weak metadata survives, and cleanup reentering a direct
+  borrowed assignment. `oop/declared_location_reentry.php` covers diagnostic
+  replacement, typed references, nullable initialization, hook backing storage,
+  lazy ghost/proxy forwarding, reflection raw writes and destructor reentry.
+  It is included in warm HTTP requests.
+- Declared-property checkpoint gates: 778 Rust tests passed (2 ignored), all 17
+  optimized native ABI tests passed, a zero-warning release build and provider-disabled CLI check, all 1059 local
+  differential cases and all 116 warm HTTP responses matched. Zend reports
+  5270 passed, 32 failed, 130 skipped, 0 stale; only two documented random-output
+  verdicts changed, both from fail to pass. Reflection's 541 per-test verdicts
+  are identical between the saved cell/temporary binary and candidate:
+  530 passed, 3 failed, 8 skipped. SPL's 801 verdicts also remain identical:
+  794 passed, 5 failed, 2 skipped. The new PHP case was compared directly,
+  matching exit 0 and all 454 output bytes. No new deterministic failure found.
+- Best-of-three CPU samples (ns/iteration), cell/temporary to declared locations:
+  empty loop 16.23 to 18.09; ordinary calls 146.35 to 144.89; array writes
+  65.51 to 67.96; reference-array writes 107.10 to 104.00; property reads
+  55.01 to 55.90; direct property writes 68.09 to 67.34; writes through declared
+  array properties 136.37 to 161.90; static writes 112.91 to 113.41; cyclic GC
+  2735.35 to 2709.95. Declared-array-property writes cost about 19% more.
+  The unexpected empty-loop difference was rechecked in two alternating
+  best-of-five pairs: 15.48 to 16.16 and 15.95 to 16.42, about 3–4% higher.
+  This control cost remains an optimization concern; the local samples do not
+  establish neutrality or general bounds. Metadata promotion preserves measured
+  PHP charges in Rust tests, not an assertion of process-memory neutrality.
+  Logs and saved binaries remain under `target/safe-kernel/stage9-*`.
 - Remaining work is active: VM/array writable locations, final GC array detachment, explicit memory accounting,
   safe suspension ownership, C-style Rust ports including fileinfo, and
   narrowing all ABI exceptions. This checkpoint does not establish an

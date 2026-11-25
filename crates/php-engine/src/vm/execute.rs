@@ -156,22 +156,52 @@ impl Vm {
         v: Zval,
     ) -> Zval {
         let slot = slot.into();
-        let v = v.unref();
-        let reference = unsafe {
-            slot.read(self, |value| match value {
+        self.assign_to_location(
+            v,
+            |vm| unsafe {
+                slot.read(vm, |value| match value {
+                    Zval::Ref(reference) => Some(reference.clone()),
+                    _ => None,
+                })
+            },
+            |vm, value| unsafe { slot.replace(vm, value) },
+        )
+    }
+
+    /// A direct property write already has a borrowed live object. Do not add
+    /// a PHP owner solely to address its declared slot across type checks.
+    pub(crate) fn assign_to_declared_slot(
+        &mut self,
+        object: &crate::object::ZObj,
+        index: usize,
+        value: Zval,
+    ) -> Zval {
+        self.assign_to_location(
+            value,
+            |_| match &object.props.borrow()[index] {
                 Zval::Ref(reference) => Some(reference.clone()),
                 _ => None,
-            })
-        };
-        if let Some(reference) = reference {
+            },
+            |_, value| std::mem::replace(&mut object.props.borrow_mut()[index], value),
+        )
+    }
+
+    fn assign_to_location(
+        &mut self,
+        value: Zval,
+        reference: impl FnOnce(&Vm) -> Option<crate::zval::ZRef>,
+        replace: impl FnOnce(&mut Vm, Zval) -> Zval,
+    ) -> Zval {
+        let value = value.unref();
+        if let Some(reference) = reference(self) {
             if reference.has_sources() {
-                return self.assign_to_typed_ref(&reference, v);
+                return self.assign_to_typed_ref(&reference, value);
             }
-            drop(reference.set(v.clone()));
+            drop(reference.set(value.clone()));
         } else {
-            drop(unsafe { slot.replace(self, v.clone()) });
+            drop(replace(self, value.clone()));
         }
-        v
+        value
     }
 
     pub(crate) fn this_or_error(&mut self, fi: usize) -> Option<crate::object::ZObj> {

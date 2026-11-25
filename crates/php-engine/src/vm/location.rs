@@ -50,6 +50,24 @@ impl Deref for ReferenceOwner {
     }
 }
 
+/// Promoted from an existing object keeper without cloning its PHP owner.
+/// Slot metadata stays weak so the original keeper controls the release point.
+pub(crate) struct ObjectOwner(ReadPin<ZObj>);
+
+impl ObjectOwner {
+    pub(crate) fn new(pin: ReadPin<ZObj>) -> Rc<Self> {
+        let _metadata = crate::mem::pause();
+        Rc::new(Self(pin))
+    }
+}
+
+impl Deref for ObjectOwner {
+    type Target = ZObj;
+    fn deref(&self) -> &ZObj {
+        &self.0
+    }
+}
+
 /// The keeper owns the original cell handle; weak slot metadata cannot extend
 /// its lifetime or keep the cell's PHP-charged allocation header alive.
 pub(crate) struct CellOwner(Rc<RefCell<Zval>>);
@@ -88,6 +106,16 @@ pub(crate) enum Slot {
     Frame {
         identity: ArgumentsIdentity,
         hint: usize,
+        index: usize,
+    },
+    /// Only the returning fetch may carry this pending identity. Its caller
+    /// binds the existing keeper after all callback-sensitive fetching ends.
+    PendingDeclared {
+        identity: usize,
+        index: usize,
+    },
+    Declared {
+        owner: Weak<ObjectOwner>,
         index: usize,
     },
     Reference(Weak<ReferenceOwner>),
@@ -140,6 +168,35 @@ impl Slot {
             .position(|frame| identity.matches(&frame.args))
     }
 
+    pub(crate) fn object_identity(object: &ZObj) -> usize {
+        std::ptr::from_ref::<crate::object::ZObject>(object) as usize
+    }
+
+    pub(crate) fn pending_declared(object: &ZObj, index: usize) -> Self {
+        Self::PendingDeclared {
+            identity: Self::object_identity(object),
+            index,
+        }
+    }
+
+    pub(crate) fn pending_object(&self) -> Option<usize> {
+        match self {
+            Self::PendingDeclared { identity, .. } => Some(*identity),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn bind_declared(&mut self, owner: &Rc<ObjectOwner>) {
+        let Self::PendingDeclared { identity, index } = self else {
+            return;
+        };
+        assert_eq!(*identity, Self::object_identity(owner));
+        *self = Self::Declared {
+            owner: Rc::downgrade(owner),
+            index: *index,
+        };
+    }
+
     pub(crate) fn reference(owner: &Rc<ReferenceOwner>) -> Self {
         Self::Reference(Rc::downgrade(owner))
     }
@@ -164,6 +221,12 @@ impl Slot {
                     .and_then(|frame| vm.frames[frame].slots.get(*index))
                     .unwrap_or(&Zval::Undef);
                 read(value)
+            }
+            Self::PendingDeclared { .. } => panic!("declared location requires its fetch keeper"),
+            Self::Declared { owner, index } => {
+                let owner = owner.upgrade().expect("active object keeper");
+                let properties = owner.props.borrow();
+                read(&properties[*index])
             }
             Self::Reference(owner) => {
                 let owner = owner.upgrade().expect("active reference keeper");
@@ -193,6 +256,12 @@ impl Slot {
             Self::Frame { index, .. } => {
                 let frame = self.frame_index(vm).expect("active writable frame");
                 update(&mut vm.frames[frame].slots[*index])
+            }
+            Self::PendingDeclared { .. } => panic!("declared location requires its fetch keeper"),
+            Self::Declared { owner, index } => {
+                let owner = owner.upgrade().expect("active object keeper");
+                let mut properties = owner.props.borrow_mut();
+                update(&mut properties[*index])
             }
             Self::Reference(owner) => {
                 let owner = owner.upgrade().expect("active reference keeper");
@@ -312,7 +381,11 @@ impl Slot {
                 .upgrade()
                 .is_some_and(|owner| ZRef::ptr_eq(&owner, reference)),
             Self::Legacy(pointer) => *pointer == reference.0.val.as_ptr(),
-            Self::Frame { .. } | Self::Cell(_) | Self::Temporary(_) => false,
+            Self::Frame { .. }
+            | Self::PendingDeclared { .. }
+            | Self::Declared { .. }
+            | Self::Cell(_)
+            | Self::Temporary(_) => false,
         }
     }
 }

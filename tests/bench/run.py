@@ -36,7 +36,7 @@ CASES = [
     "empty_loop", "arith_loop", "func_call", "array_access",
     "string_concat", "method_call", "prop_access", "foreach_loop",
     "builtin_call", "count_call", "gc_cycles", "array_write", "prop_write", "frame_local_write", "reference_array_write",
-    "static_prop_write", "temporary_array_write",
+    "static_prop_write", "temporary_array_write", "prop_dimension_write",
 ]
 if names:
     CASES = names

@@ -142,9 +142,14 @@ Cross-cutting details:
   model. A cell keeper retains the original cell handle; a temporary keeper
   retains its original charged Box and value-before-buffer release order.
   Keeper-vector capacities and explicit release points stay unchanged.
-  Arrays, properties, dynamic symbols and native dimension handlers still use
-  the explicit temporary `Slot::Legacy` pointer variant with existing Keep pins;
-  moving their pointer accesses into this module is not the unsafe-free end state.
+  Declared-property descriptors resolve a pinned object and fixed index on
+  each access. A returning fetch may carry a pending opaque identity until its
+  caller adds the original object keeper; it must bind before use. Existing
+  read pins are promoted in place, without a new PHP owner or keeper entry.
+  Direct declared writes borrow the caller's object and release property
+  storage before type callbacks or old-value cleanup. Dynamic properties,
+  arrays, dynamic symbols and native dimension handlers still use the explicit
+  temporary `Slot::Legacy` pointer variant; this is not the unsafe-free end state.
 - GC graph ownership uses typed weak handles; addresses are equality keys, never
   inputs to Rc reconstruction. Temporary read owners end before trial counts
   are sampled. The registry is cleared before callbacks and final payload
