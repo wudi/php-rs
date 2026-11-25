@@ -5,7 +5,7 @@
 
 use std::os::raw::{c_char, c_int, c_long, c_void};
 
-use crate::builtins::dom::ffi::{xmlChar, xmlDocPtr, xmlNodePtr, xmlXPathObjectPtr};
+use crate::builtins::dom::ffi::{xmlChar, xmlDocPtr};
 
 #[repr(C)]
 pub struct xsltStylesheet {
@@ -89,8 +89,6 @@ unsafe extern "C" {
         priv_: *mut c_void,
     );
     pub fn php_xsl_shim_set_secpref(prefs: xsltSecurityPrefsPtr, option: c_int) -> c_int;
-    pub fn php_xsl_shim_context_function(ctxt: *mut c_void) -> *const xmlChar;
-    pub fn php_xsl_shim_context_function_uri(ctxt: *mut c_void) -> *const xmlChar;
     pub fn php_xsl_shim_set_func_handler(cb: Option<FuncCb>);
     pub fn php_xsl_shim_register_php_ns();
     pub fn php_xsl_shim_register_ctxt_function(
@@ -99,17 +97,6 @@ unsafe extern "C" {
         ns: *const xmlChar,
     ) -> c_int;
     pub fn php_xsl_shim_exslt_register_all();
-    pub fn php_xsl_shim_xpath_type(o: xmlXPathObjectPtr) -> c_int;
-    pub fn php_xsl_shim_xpath_string(o: xmlXPathObjectPtr) -> *const xmlChar;
-    pub fn php_xsl_shim_xpath_number(o: xmlXPathObjectPtr) -> f64;
-    pub fn php_xsl_shim_xpath_bool(o: xmlXPathObjectPtr) -> c_int;
-    pub fn php_xsl_shim_xpath_nodeset_count(o: xmlXPathObjectPtr) -> c_int;
-    pub fn php_xsl_shim_xpath_nodeset_node(o: xmlXPathObjectPtr, i: c_int) -> xmlNodePtr;
-    pub fn php_xsl_shim_value_pop(ctxt: *mut c_void) -> xmlXPathObjectPtr;
-    pub fn php_xsl_shim_value_push(ctxt: *mut c_void, o: xmlXPathObjectPtr);
-    pub fn php_xsl_shim_new_string(s: *const xmlChar) -> xmlXPathObjectPtr;
-    pub fn php_xsl_shim_new_boolean(b: c_int) -> xmlXPathObjectPtr;
-    pub fn php_xsl_shim_new_nodeset(n: xmlNodePtr) -> xmlXPathObjectPtr;
     pub fn php_xsl_shim_install_error_handlers(cb: Option<ErrorCb>, user: *mut c_void);
     pub fn php_xsl_shim_clear_error_handlers();
 }

@@ -1145,12 +1145,6 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("xmlwriter_flush", xmlwriter_flush),
 ];
 
-pub fn register(vm: &mut Vm) {
-    for (name, f) in FUNCS {
-        vm.builtin_fns.insert(name.as_bytes(), *f);
-    }
-}
-
 // Owns native handles/scalars only; no collectable PHP references.
 crate::native_leaf!(
     WriterData,

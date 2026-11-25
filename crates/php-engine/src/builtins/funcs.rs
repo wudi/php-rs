@@ -440,7 +440,7 @@ fn get_defined_functions(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         );
     }
     let mut internal = ZArray::new();
-    let mut names: Vec<&[u8]> = vm.builtin_fns.keys().copied().collect();
+    let mut names: Vec<&[u8]> = vm.builtin_fns.keys().map(|name| name.as_ref()).collect();
     names.sort();
     for n in names {
         internal.push(Zval::Str(ZStr::from_slice(n)));

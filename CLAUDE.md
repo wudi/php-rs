@@ -107,6 +107,42 @@ Rust implementation in `crates/php-engine/src/glob.rs`. It uses the `glob` crate
 for segment matching and handles PHP's byte paths, brace expansion and flags.
 
 Cross-cutting details:
+- `builtins/extensions.rs` owns the static extension identities, versions, PHP module
+  order and Zend extension membership. Module introspection, CLI `-m` and Composer's
+  platform inventory use this registry; declaration ownership and ordering still come
+  from generated stubs. Native function tables and VM-local installation callbacks are
+  registered through extension definitions. Mixed implementation tables are attributed
+  per symbol using the stubs. The registry validates dependencies before installing
+  anything; dependency order, install order and observable enumeration order are separate.
+  Definitions contain no request state or PHP values. Bundled state stays in `Vm.ext`;
+  custom modules use `Vm::extension_state` through `php_engine::extension`. Retained
+  values are checked request roots, separate from native object tracing. Shutdown
+  closes escaped state handles and drops roots before native data; VM field cleanup
+  also closes states on host unwinding. `RequestGuard` still outlives the VM.
+  Fallible custom startup stops later callbacks and includes partially initialized
+  modules in reverse cleanup. Full shutdown and its hooks are guarded against reentry.
+  Embedded hosts can select modules with `ExtensionRegistry::select_builtins` and
+  construct requests with `Vm::with_extensions`; the VM holds an immutable shared
+  registry. Lazy declarations, constants, INI access, compiler queries and reflection
+  honor that selection, as do module info, PDO drivers, native wrappers, stream
+  filter factories and OpenSSL transports. `crates/php-engine/examples/extension.rs`
+  is a runnable host.
+  `with_functions`, `with_classes`, `with_constants` and `with_ini` attach validated native
+  declarations. Custom signatures compile through the PHP frontend; constants
+  instantiate per VM and have explicit module ownership. Custom INI callbacks run
+  outside table borrows, enforce runtime permissions and restore accepted masters
+  at request shutdown. Default initialization failure closes partial VM state.
+  Custom functions bypass bundled name-based opcodes/ZPP exceptions. Native class
+  declarations link lazily and preserve module ownership, method signatures and
+  registration order; payload allocation, finalization and explicit cloning are
+  supported through `NativeClassHandlers` and `ClassDefinition`. `with_process_init`
+  prepares persistent Send+Sync native data once per registry, in dependency order;
+  typed `ProcessState` handles share it across worker requests and exclude native
+  allocations from PHP's request heap. Native resources drop on last ownership.
+  `extension/native` and `include/php-rs/extension.h` provide the versioned C ABI,
+  scoped/retained handles, resource tracing and a resident library loader. CLI,
+  worker/server and FPM startup share loaded registries. VM disposal drains
+  suspended callbacks with bailout set and skips PHP cleanup during abandonment.
 - include/eval compile at runtime. Included code shares the caller's variables because its CV
   operands are remapped onto the caller's slots (`remap_cvs`). The main frame's slots are
   synced into `globals`.
@@ -178,6 +214,21 @@ clean, and regenerating from the same php-src must reproduce the file byte for b
 python3 scripts/gen_xml_name_ranges.py target/php-reference-8.5.14-dev/sapi/cli/php \
   > crates/php-engine/src/builtins/xml_name_ranges.rs
 ```
+
+## Generated extension metadata
+
+`builtins/extension_metadata.rs` records module numbers, ordered dependencies,
+class ownership, canonical function names in registration order and INI directive ownership
+from the pinned reference. Do not hand-edit it. Regenerate without ini files:
+
+```sh
+target/php-reference-8.5.14-dev/sapi/cli/php -n scripts/gen_extension_metadata.php \
+  crates/php-engine/src/builtins/extension_metadata.rs
+```
+
+The generator runs rustfmt; a second run with the same reference must be
+byte-identical. Native handlers and lifecycle callbacks remain handwritten in
+`builtins/extensions.rs`. See `docs/extension-architecture.md` for migration status.
 
 ## Generated tables (`stub_consts.rs`)
 

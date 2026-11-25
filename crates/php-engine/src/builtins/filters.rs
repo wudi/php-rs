@@ -135,6 +135,7 @@ pub enum Kind {
     /// consumed (filters.c:1651)
     Consumed { consumed: i64, offset: Option<i64> },
     /// bzip2.compress / bzip2.decompress (bz2_filter.c)
+    #[cfg(feature = "ext-bz2")]
     Bz(Box<super::bz2::Bz2Filter>),
     /// convert.iconv.* (ext/iconv/iconv.c): a whole-buffer conversion with a
     /// 128-byte stub for a character split across two buckets
@@ -185,11 +186,26 @@ pub const BUILTIN_FILTERS: &[&str] = &[
     "dechunk",
 ];
 
+fn builtin_available(vm: &crate::vm::Vm, name: &str) -> bool {
+    let owner = match name {
+        "zlib.*" => "zlib",
+        "bzip2.*" => "bz2",
+        "convert.iconv.*" => "iconv",
+        _ => "standard",
+    };
+    vm.extension_registry().builtin_enabled(owner.as_bytes())
+}
+
 /// `php_stream_filter_create` (filter.c:219): an exact factory, else the
 /// dotted wildcard walk from the rightmost period.
-pub fn match_factory(name: &str, registered: &[ZStr]) -> Option<String> {
+pub fn match_factory(vm: &crate::vm::Vm, name: &str) -> Option<String> {
     let known = |n: &str| {
-        BUILTIN_FILTERS.contains(&n) || registered.iter().any(|r| r.as_bytes() == n.as_bytes())
+        (BUILTIN_FILTERS.contains(&n) && builtin_available(vm, n))
+            || vm
+                .ext
+                .registered_filters
+                .iter()
+                .any(|r| r.as_bytes() == n.as_bytes())
     };
     if known(name) {
         return Some(name.to_string());
@@ -209,7 +225,9 @@ pub fn match_factory(name: &str, registered: &[ZStr]) -> Option<String> {
 pub fn filter_list(vm: &crate::vm::Vm) -> ZArray {
     let mut a = ZArray::new();
     for f in BUILTIN_FILTERS {
-        a.push(Zval::Str(ZStr::from(*f)));
+        if builtin_available(vm, f) {
+            a.push(Zval::Str(ZStr::from(*f)));
+        }
     }
     for f in &vm.ext.registered_filters {
         a.push(Zval::Str(f.clone()));
@@ -243,8 +261,15 @@ pub fn create(
             return None;
         }
         Kind::Conv(Box::new(super::conv::Conv::from_params(name, params)?))
-    } else if factory == "zlib.*" {
-        Kind::Conv(Box::new(super::conv::Conv::zlib(vm, name, params)?))
+    } else if factory == "zlib.*" && builtin_available(vm, factory) {
+        #[cfg(feature = "ext-zlib")]
+        {
+            Kind::Conv(Box::new(super::conv::Conv::zlib(vm, name, params)?))
+        }
+        #[cfg(not(feature = "ext-zlib"))]
+        {
+            return None;
+        }
     } else if factory == "dechunk" {
         Kind::Dechunk(crate::builtins::http::Dechunk::for_filter())
     } else if factory == "consumed" {
@@ -252,10 +277,17 @@ pub fn create(
             consumed: 0,
             offset: None,
         }
-    } else if factory == "bzip2.*" {
-        let f = super::bz2::create_filter(vm, name, params)?;
-        Kind::Bz(Box::new(f))
-    } else if factory == "convert.iconv.*" {
+    } else if factory == "bzip2.*" && builtin_available(vm, factory) {
+        #[cfg(feature = "ext-bz2")]
+        {
+            let f = super::bz2::create_filter(vm, name, params)?;
+            Kind::Bz(Box::new(f))
+        }
+        #[cfg(not(feature = "ext-bz2"))]
+        {
+            return None;
+        }
+    } else if factory == "convert.iconv.*" && builtin_available(vm, factory) {
         // php_iconv_stream_filter_factory_create: the name must carry
         // "convert.iconv." then "from[/|.]to"; iconv_open decides the rest
         Kind::Iconv(Box::new(super::iconv::StreamFilter::create(name)?))
@@ -553,6 +585,7 @@ fn run_one(
             *consumed += n;
             (PSFS_PASS_ON, out)
         }
+        #[cfg(feature = "ext-bz2")]
         Kind::Bz(b) => {
             // a flushing round carries no bucket, but the codecs still run
             // their "Spit it out!" pass (bz2_filter.c:151, 316)
@@ -781,7 +814,9 @@ pub fn filter_class(vm: &crate::vm::Vm, name: &str) -> Option<ZStr> {
 pub fn register_filter(vm: &mut crate::vm::Vm, name: &ZStr, class: &ZStr) -> bool {
     let exists = |n: &[u8]| {
         vm.ext.registered_filters.iter().any(|r| r.as_bytes() == n)
-            || BUILTIN_FILTERS.iter().any(|f| f.as_bytes() == n)
+            || BUILTIN_FILTERS
+                .iter()
+                .any(|f| f.as_bytes() == n && builtin_available(vm, f))
     };
     if exists(name.as_bytes()) {
         return false;

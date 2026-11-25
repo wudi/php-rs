@@ -13,6 +13,7 @@ use crate::resource::{
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
+#[cfg(feature = "ext-zlib")]
 use libz_sys as z;
 
 /// `strerror` text, which is what PHP prints (Rust's adds "(os error N)").
@@ -272,7 +273,7 @@ fn attach_filters(
     // include() reports "main()" (object_init_failure_2)
     let fname = vm.current_function_name();
     for (name, chain) in filters {
-        let Some(factory) = super::filters::match_factory(name, &vm.ext.registered_filters) else {
+        let Some(factory) = super::filters::match_factory(vm, name) else {
             vm.warn(format!("{fname}(): Unable to locate filter \"{name}\""));
             vm.warn(format!("{fname}(): Unable to create filter ({name})"));
             continue;
@@ -441,6 +442,7 @@ pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
 
 /// `open_for_read` plus the opened stream's `wrapperdata`, which the HTML
 /// loader sniffs for the HTTP Content-Type charset.
+#[cfg(feature = "ext-libxml")]
 pub(crate) fn open_for_read_meta(
     vm: &mut Vm,
     path: &[u8],
@@ -710,6 +712,7 @@ pub(crate) fn burn_stream_id(vm: &mut Vm, s: &Stream) {
 /// `php_stream_gzopen`'s inner half (zlib_fopen_wrapper.c:193): open the path
 /// under the wrapper machinery with STREAM_MUST_SEEK|STREAM_WILL_CAST, cast it
 /// to a descriptor and hand that to `gzdopen`.
+#[cfg(feature = "ext-zlib")]
 pub(crate) fn open_gz(
     vm: &mut Vm,
     path: &[u8],
@@ -824,6 +827,7 @@ pub(crate) fn open_gz(
 }
 
 /// Whether a path reaches the plain-files wrapper (no scheme, or `file://`).
+#[cfg(feature = "ext-zlib")]
 fn is_plain_path(path: &[u8]) -> bool {
     if !super::fs::is_stream_path(path) {
         return true;
@@ -831,6 +835,7 @@ fn is_plain_path(path: &[u8]) -> bool {
     path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"file://")
 }
 
+#[cfg(feature = "ext-zlib")]
 fn cstring(b: &[u8]) -> std::ffi::CString {
     std::ffi::CString::new(
         b.iter()
@@ -980,7 +985,14 @@ pub(crate) fn open_wrapper_ex(
             vm.warn(msg);
         }
     };
-    if lower.starts_with(b"php://") {
+    let registered = path_scheme(path).is_none_or(|scheme| {
+        vm.ext
+            .wrappers
+            .iter()
+            .any(|wrapper| wrapper.as_bytes().eq_ignore_ascii_case(scheme))
+            && user_wrapper_entry(vm, scheme).is_none()
+    });
+    if registered && lower.starts_with(b"php://") {
         return open_php(
             vm,
             path,
@@ -994,7 +1006,7 @@ pub(crate) fn open_wrapper_ex(
         );
     }
     // streams.c:2026 also recognises "data:" with no slashes
-    if lower.starts_with(b"data:") {
+    if registered && wrapper_available(vm, "data") && lower.starts_with(b"data:") {
         return match open_data(vm, path, mode) {
             // the rfc2397 op set has no write op (memory.c:602) and the data
             // is TEMP_STREAM_READONLY unless the mode is "r+": streams.c:1338
@@ -1017,7 +1029,7 @@ pub(crate) fn open_wrapper_ex(
     }
     // streams.c:2119: a URL wrapper needs allow_url_fopen (or, for an include,
     // allow_url_include)
-    if (lower.starts_with(b"http://") || lower.starts_with(b"https://")) && readable {
+    if registered && (lower.starts_with(b"http://") || lower.starts_with(b"https://")) && readable {
         if !vm.ini_on(b"allow_url_fopen") {
             log(
                 vm,
@@ -1061,7 +1073,7 @@ pub(crate) fn open_wrapper_ex(
     }
     // the ftp:// and ftps:// wrappers (ext/standard/ftp_fopen_wrapper.c);
     // they read only, so the write modes carry no branch
-    if lower.starts_with(b"ftp://") || lower.starts_with(b"ftps://") {
+    if registered && (lower.starts_with(b"ftp://") || lower.starts_with(b"ftps://")) {
         if readable && !vm.ini_on(b"allow_url_fopen") {
             log(
                 vm,
@@ -1100,7 +1112,8 @@ pub(crate) fn open_wrapper_ex(
         };
     }
     // the compress.bzip2 wrapper (bz2.c:281, php_stream_bzip2_wrapper)
-    if lower.starts_with(b"compress.bzip2://") {
+    #[cfg(feature = "ext-bz2")]
+    if registered && lower.starts_with(b"compress.bzip2://") {
         // the wrapper's own opener returns NULL without logging on a bad mode,
         // so the display layer falls back to "operation failed"
         if super::bz2::bz2_mode_rejected(mode) {
@@ -1124,7 +1137,8 @@ pub(crate) fn open_wrapper_ex(
         });
     }
     // the compress.zlib wrapper (zlib_fopen_wrapper.c:281)
-    if lower.starts_with(b"compress.zlib://") {
+    #[cfg(feature = "ext-zlib")]
+    if registered && lower.starts_with(b"compress.zlib://") {
         let Some((r, w, _)) = parse_mode(mode) else {
             // the wrapper logs "operation failed" and fopen reports that
             log(
@@ -1139,12 +1153,13 @@ pub(crate) fn open_wrapper_ex(
         });
     }
     // the phar wrapper (ext/phar/stream.c)
-    if lower.starts_with(b"phar://") {
+    if registered && lower.starts_with(b"phar://") {
         return super::phar::stream::open(vm, path, mode, readable, writable, fname);
     }
     // the zip wrapper (zip_stream.c:php_stream_zip_opener): no '#' means the
     // wrapper logs nothing and the caller reports "operation failed"
-    if lower.starts_with(b"zip://") {
+    #[cfg(feature = "ext-zip")]
+    if registered && lower.starts_with(b"zip://") {
         return super::zip::open_zip_url(vm, path, mode, ctx).or_else(|| {
             if vm.exception.is_none() {
                 vm.warn(format!(
@@ -1964,6 +1979,7 @@ pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str
             // php_bz2iop_write runs BZ2_bzwrite even on a read handle: the
             // SEQUENCE_ERROR it sets in the bzFile is what bzerror reports,
             // and the write op itself reports nothing
+            #[cfg(feature = "ext-bz2")]
             if let StreamData::Bz(b) = &mut s.data {
                 let _ = b.write(data);
             }
@@ -2116,7 +2132,11 @@ pub(crate) fn close_stream(
     let need_flush = match &*r.kind.borrow() {
         // WAS_WRITTEN: a written zlib handle is flushed with Z_SYNC_FLUSH
         ResourceKind::Stream(s) => {
-            !s.write_filters.is_empty() || matches!(&s.data, StreamData::Gz(g) if g.written)
+            #[cfg(not(feature = "ext-zlib"))]
+            let written = false;
+            #[cfg(feature = "ext-zlib")]
+            let written = matches!(&s.data, StreamData::Gz(g) if g.written);
+            !s.write_filters.is_empty() || written
         }
         _ => return,
     };
@@ -2144,6 +2164,7 @@ pub(crate) fn close_stream(
                     us.flush(vm);
                 }
                 // _php_stream_flush calls ops->flush even with no chain
+                #[cfg(feature = "ext-zlib")]
                 StreamData::Gz(g) if g.written => {
                     g.flush();
                 }
@@ -2196,6 +2217,7 @@ pub(crate) fn close_stream(
             StreamData::UserDir(us) => us.closedir(vm),
             // php_bz2iop_close frees the inner stream the handle was opened
             // on (bz2.c:117); the Drop on BzHandle does the bookkeeping
+            #[cfg(feature = "ext-bz2")]
             StreamData::Bz(b) => {
                 let inner = b.inner.take();
                 drop(kind);
@@ -2283,7 +2305,11 @@ pub(crate) fn no_seek(s: &crate::resource::Stream) -> bool {
         };
     }
     match s.data {
-        StreamData::Net(_) | StreamData::Bz(_) | StreamData::Zip(_) => true,
+        StreamData::Net(_) => true,
+        #[cfg(feature = "ext-bz2")]
+        StreamData::Bz(_) => true,
+        #[cfg(feature = "ext-zip")]
+        StreamData::Zip(_) => true,
         StreamData::Stdout => pipe(libc::STDOUT_FILENO),
         StreamData::Stderr => pipe(libc::STDERR_FILENO),
         _ => false,
@@ -2343,10 +2369,7 @@ fn ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(us.set_truncation(vm, size));
     }
     // only the plain and userspace wrappers implement TRUNCATE_API
-    if matches!(
-        s.data,
-        StreamData::Net(_) | StreamData::Gz(_) | StreamData::Bz(_)
-    ) {
+    if matches!(s.data, StreamData::Net(_)) || s.data.is_gzip() || s.data.is_bzip2() {
         drop(s);
         vm.warn("ftruncate(): Can't truncate this stream!");
         return Zval::Bool(false);
@@ -2665,20 +2688,25 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // the 3 defaults appear only when the ops' set_option does not implement
     // META_DATA_API: MEMORY, Input and Output. TEMP and RFC2397 answer OK
     // (memory.c:526), so they start straight from their meta array.
-    let mut ssl_meta: Option<ZArray> = None;
+    let ssl_meta: Option<ZArray> = None;
+    #[cfg(feature = "native-openssl")]
+    let mut ssl_meta = ssl_meta;
     if let StreamData::Net(n) = &s.data {
         // xp_socket.c's META_DATA_API says the 3 defaults are present, and the
         // ssl ops' own META_DATA_API adds the capture/crypto entries first.
         a.set(Key::from("timed_out"), Zval::Bool(n.timed_out));
         a.set(Key::from("blocked"), Zval::Bool(n.blocked));
         a.set(Key::from("eof"), Zval::Bool(s.eof));
+        #[cfg(feature = "native-openssl")]
         if let crate::net::Sock::Tls(t) = &n.sock {
             let mut m = ZArray::new();
+            #[cfg(feature = "ext-openssl")]
             if let Some(pem) = &n.peer_cert {
                 if let Some(c) = crate::builtins::openssl::cert_object_in(vm, pem) {
                     m.set(Key::from("peer_certificate"), c);
                 }
             }
+            #[cfg(feature = "ext-openssl")]
             if let Some(chain) = &n.peer_chain {
                 let mut arr = ZArray::new();
                 for pem in chain {
@@ -2750,9 +2778,12 @@ fn is_seekable(s: &Stream) -> bool {
         StreamData::UserDir(_) => false,
         // php_stream_gzio_ops has php_gziop_seek; zip_stream.c picks the seek
         // ops when zip_file_is_seekable said so
+        #[cfg(feature = "ext-zlib")]
         StreamData::Gz(_) => true,
+        #[cfg(feature = "ext-zip")]
         StreamData::Zip(z) => z.seekable,
         // the BZip2 op set has no seek (bz2.c)
+        #[cfg(feature = "ext-bz2")]
         StreamData::Bz(_) => false,
         StreamData::PipeRead(_)
         | StreamData::PipeWrite(_)
@@ -3040,7 +3071,7 @@ fn apply_filter(vm: &mut Vm, args: &mut [Zval], append: bool, fname: &str) -> Zv
     }
     let shown = String::from_utf8_lossy(name.as_bytes()).into_owned();
     // php_stream_filter_create: no factory at all is "Unable to locate"
-    let Some(factory) = super::filters::match_factory(&shown, &vm.ext.registered_filters) else {
+    let Some(factory) = super::filters::match_factory(vm, &shown) else {
         drop(s);
         vm.warn(format!("{fname}(): Unable to locate filter \"{shown}\""));
         return Zval::Bool(false);
@@ -3371,6 +3402,20 @@ pub const BUILTIN_WRAPPERS: &[&str] = &[
     "phar",
     "zip",
 ];
+
+/// The extension that registers each native wrapper. FTP's fopen wrapper
+/// belongs to standard; TLS wrappers are contributed by OpenSSL.
+pub(crate) fn wrapper_available(vm: &Vm, scheme: &str) -> bool {
+    let owner = match scheme {
+        "https" | "ftps" => "openssl",
+        "compress.zlib" => "zlib",
+        "compress.bzip2" => "bz2",
+        "phar" => "Phar",
+        "zip" => "zip",
+        _ => "standard",
+    };
+    vm.extension_registry().builtin_enabled(owner.as_bytes())
+}
 
 /// `stream_get_wrappers`: the volatile wrapper hash in registration order.
 fn stream_get_wrappers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {

@@ -1,10 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
-use php_engine::builtins::{
-    constants::PHP_VERSION,
-    errfuncs::{EXTENSIONS, extension_version},
-};
+use php_engine::builtins::constants::PHP_VERSION;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -53,14 +50,11 @@ pub(super) fn actual_versions() -> BTreeMap<String, String> {
     if cfg!(target_pointer_width = "64") {
         actual.insert("php-64bit".into(), PHP_VERSION.into());
     }
-    for extension in EXTENSIONS {
-        let extension = extension.to_ascii_lowercase();
-        if let Some(version) = extension_version(extension.as_bytes()) {
-            actual.insert(
-                format!("ext-{}", extension.replace(' ', "-")),
-                version.into(),
-            );
-        }
+    for module in php_cli::native::registry().definitions() {
+        actual.insert(
+            format!("ext-{}", module.name.to_ascii_lowercase().replace(' ', "-")),
+            module.version().into(),
+        );
     }
     actual
 }
@@ -123,9 +117,10 @@ static LIBRARY_VERSIONS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
             );
         }
     }
-    if let Some(version) = php_engine::builtins::phpinfo::openssl_library_version()
-        .split_ascii_whitespace()
-        .nth(1)
+    if php_engine::builtins::extensions::shared_registry().builtin_enabled(b"openssl")
+        && let Some(version) = php_engine::builtins::phpinfo::openssl_library_version()
+            .split_ascii_whitespace()
+            .nth(1)
     {
         add_openssl(&mut platform, "lib-openssl", version);
     }
@@ -215,12 +210,15 @@ pub(super) fn show_packages(overrides: &Value) -> Result<Vec<Value>> {
         configured.insert(name.to_ascii_lowercase(), (name.as_str(), value));
     }
 
-    let extensions: HashMap<_, _> = EXTENSIONS
+    let registry = php_cli::native::registry();
+    let extensions: HashMap<_, _> = registry
+        .definitions()
         .iter()
+        .map(|module| module.name)
         .map(|name| {
             (
                 format!("ext-{}", name.to_ascii_lowercase().replace(' ', "-")),
-                *name,
+                name,
             )
         })
         .collect();
@@ -278,7 +276,7 @@ pub(super) fn show_packages(overrides: &Value) -> Result<Vec<Value>> {
                     let links: Map<String, Value> =
                         ["dom", "simplexml", "xml", "xmlreader", "xmlwriter"]
                             .into_iter()
-                            .filter(|name| EXTENSIONS.contains(name))
+                            .filter(|name| registry.find(name.as_bytes()).is_some())
                             .map(|name| (format!("lib-{name}-libxml"), json!(version)))
                             .collect();
                     package["provide"] = Value::Object(links);

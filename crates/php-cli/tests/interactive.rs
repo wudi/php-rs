@@ -5,6 +5,8 @@
 //! `-n`, so the tests need no reference binary; each run gets its own `$HOME`
 //! so the shell's `~/.php_history` never touches the real one.
 
+#![cfg(feature = "ext-readline")]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

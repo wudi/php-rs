@@ -264,10 +264,16 @@ pub fn is_pending() -> bool {
 
 /// `gc_reset`: request startup restores the collector's globals. A worker
 /// thread runs many requests, so the previous request's roots and stats must
-/// not carry over. Dropping the roots does not free anything the old Vm did
-/// not already free (they are weak references).
+/// not carry over. Root entries are weak; deferred overflow entries own
+/// references and must be drained without registering new roots.
 pub fn reset() {
-    ROOTS.with(|r| r.borrow_mut().clear());
+    // Deferred roots own values. Their Drop must neither reenter OVERFLOW's
+    // borrow nor add roots to buffers that are being reset.
+    suppress_roots(|| {
+        let overflow = OVERFLOW.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        drop(overflow);
+        ROOTS.with(|r| r.borrow_mut().clear());
+    });
     IMMUTABLE.with(|s| s.borrow_mut().clear());
     THRESHOLD.with(|t| t.set(THRESHOLD_DEFAULT));
     BUF_SIZE.with(|b| b.set(BUF_DEFAULT));
@@ -275,7 +281,6 @@ pub fn reset() {
     ACTIVE.with(|a| a.set(false));
     COLLECTING.with(|a| a.set(false));
     PENDING.with(|p| p.set(false));
-    OVERFLOW.with(|q| q.borrow_mut().clear());
     STATS.with(|s| *s.borrow_mut() = GcStats::default());
     ACTIVATED_AT.with(|a| a.set(hrtime()));
 }
@@ -284,7 +289,7 @@ pub fn reset() {
 /// was disabled. Objects are dismantled separately by the object store. Take
 /// strong holds before releasing any values: their drops mutate ROOTS.
 pub(crate) fn release_request_references() {
-    let refs: Vec<Rc<Reference>> = ROOTS.with(|roots| {
+    let mut refs: Vec<Rc<Reference>> = ROOTS.with(|roots| {
         roots
             .borrow()
             .iter()
@@ -301,6 +306,14 @@ pub(crate) fn release_request_references() {
                 Root::Obj(_) => None,
             })
             .collect()
+    });
+    // An overflow reference has not entered ROOTS yet, but can already own
+    // an array/reference cycle that must be dismantled at request teardown.
+    OVERFLOW.with(|overflow| {
+        refs.extend(overflow.borrow().iter().filter_map(|root| match root {
+            Overflow::Ref(reference) => Some(reference.0.clone()),
+            Overflow::Obj(_) => None,
+        }));
     });
     suppress_roots(|| {
         for r in &refs {
@@ -436,6 +449,7 @@ fn frame_children(f: &crate::vm::Frame, out: &mut Vec<Key>) {
                     zval_key(v, out);
                 }
             }
+            #[cfg(feature = "ext-libxml")]
             crate::vm::iter::FeIter::DomList { list, current, .. } => {
                 out.push(Key::Obj(list.as_ptr()));
                 if let Some(v) = current {
@@ -491,7 +505,7 @@ fn children(k: Key) -> Vec<Key> {
                         zval_key(v, &mut out);
                     }
                 }
-                extra_children(o, &mut out);
+                extra_children(o, &mut out, true);
             }
             Key::Arr(p) => {
                 for (_, v) in (*p).iter() {
@@ -505,7 +519,7 @@ fn children(k: Key) -> Vec<Key> {
 }
 
 /// The values a native or closure `Extra` holds.
-fn extra_children(o: &ZObject, mut out: &mut Vec<Key>) {
+fn extra_children(o: &ZObject, mut out: &mut Vec<Key>, visible: bool) {
     match &*o.extra.borrow() {
         Extra::Closure(c) => {
             if let Some(t) = &c.this {
@@ -537,7 +551,13 @@ fn extra_children(o: &ZObject, mut out: &mut Vec<Key>) {
                 None => {}
             }
         }
-        Extra::Native(b) => b.trace(&mut |v| zval_key(v, &mut out)),
+        Extra::Native(b) => {
+            if visible {
+                b.gc_trace(&mut |v| zval_key(v, &mut out));
+            } else {
+                b.trace(&mut |v| zval_key(v, &mut out));
+            }
+        }
         _ => {}
     }
 }
@@ -562,7 +582,7 @@ fn destroy_children(k: Key) -> Vec<Key> {
                 for v in o.props.borrow().iter() {
                     zval_key(v, &mut out);
                 }
-                extra_children(o, &mut out);
+                extra_children(o, &mut out, false);
                 return out;
             }
         }
@@ -1316,5 +1336,37 @@ impl Vm {
             s.collected += count as i64;
         });
         (count, zombies)
+    }
+}
+
+#[cfg(test)]
+mod request_reset_tests {
+    use super::*;
+
+    #[test]
+    fn reset_does_not_rebuffer_owned_overflow_values() {
+        reset();
+        let owner = ZRef::new(Zval::new_arr());
+        defer_overflow(Overflow::Ref(owner.clone()));
+        reset();
+        assert!(ROOTS.with(|roots| roots.borrow().is_empty()));
+        assert!(OVERFLOW.with(|roots| roots.borrow().is_empty()));
+        assert_eq!(owner.0.gc_idx.get(), 0);
+        drop(owner);
+        reset();
+    }
+
+    #[test]
+    fn request_teardown_breaks_cycles_in_unbuffered_overflow_references() {
+        reset();
+        let reference = ZRef::new(Zval::Null);
+        let weak = Rc::downgrade(&reference.0);
+        let mut array = ZArray::new();
+        array.push(Zval::Ref(reference.clone()));
+        reference.set(Zval::arr(array));
+        defer_overflow(Overflow::Ref(reference));
+        release_request_references();
+        reset();
+        assert!(weak.upgrade().is_none());
     }
 }

@@ -1438,7 +1438,9 @@ fn lstat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `php_zip_ops_stat` (zip_stream.c) through the stream's orig_path.
+#[cfg(feature = "ext-zip")]
 fn zip_ops_stat(s: &Stream) -> Option<super::zip::ZipStat> {
+    #[cfg(feature = "ext-zip")]
     if let StreamData::Zip(z) = &s.data {
         return z.stat(s.path.as_bytes());
     }
@@ -1474,6 +1476,7 @@ pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
         },
         // php_zip_ops_stat (zip_stream.c): re-open the archive from
         // stream->orig_path and stat the entry after the '#'
+        #[cfg(feature = "ext-zip")]
         StreamData::Zip(_) => {
             let b = zip_ops_stat(s)?;
             Some(StatBuf {
@@ -3528,27 +3531,31 @@ fn flock_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         // ZEND_TRY_ASSIGN_REF_LONG(wouldblock, 0) before the lock attempt
         *r.0.val.borrow_mut() = Zval::Long(0);
     }
-    let f = if let StreamData::Gz(g) = &s.data {
-        // the gzio ops forward LOCKING to the inner stream
-        let StreamData::File(f) = &g.inner.data else {
-            return Zval::Bool(false);
-        };
-        f
-    } else {
-        let StreamData::File(f) = &s.data else {
-            if let StreamData::User(us) = &mut s.data {
-                // php_stream_lock (php_streams.h:479) is set_option(LOCKING)
-                // routed to the wrapper's stream_lock (userspace.c:872)
-                // PHP_LOCK_SH/EX/UN are 1/2/3 (flock_compat.h:46), unlike the
-                // platform LOCK_* values
-                let act = act_of | if op & 4 != 0 { 4 } else { 0 };
-                let failed = us.set_locking(vm, act as i64) != 0;
-                return Zval::Bool(!failed);
-            }
-            // every other ops lacks set_option LOCKING: NOTIMPL, a silent false
-            return Zval::Bool(false);
-        };
-        f
+    let f = match &s.data {
+        #[cfg(feature = "ext-zlib")]
+        StreamData::Gz(g) => {
+            // the gzio ops forward LOCKING to the inner stream
+            let StreamData::File(f) = &g.inner.data else {
+                return Zval::Bool(false);
+            };
+            f
+        }
+        _ => {
+            let StreamData::File(f) = &s.data else {
+                if let StreamData::User(us) = &mut s.data {
+                    // php_stream_lock (php_streams.h:479) is set_option(LOCKING)
+                    // routed to the wrapper's stream_lock (userspace.c:872)
+                    // PHP_LOCK_SH/EX/UN are 1/2/3 (flock_compat.h:46), unlike the
+                    // platform LOCK_* values
+                    let act = act_of | if op & 4 != 0 { 4 } else { 0 };
+                    let failed = us.set_locking(vm, act as i64) != 0;
+                    return Zval::Bool(!failed);
+                }
+                // every other ops lacks set_option LOCKING: NOTIMPL, a silent false
+                return Zval::Bool(false);
+            };
+            f
+        }
     };
     use std::os::unix::io::AsRawFd;
     let fd = f.as_raw_fd();

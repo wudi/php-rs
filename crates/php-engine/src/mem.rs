@@ -223,6 +223,41 @@ pub fn calibrate() {
     REAL_PEAK.store(real_usage(), Relaxed);
 }
 
+/// Request-owned usage to preserve while excluding compiler bookkeeping.
+pub(crate) struct UsageSnapshot {
+    usage: usize,
+    real: usize,
+    peak: usize,
+    real_peak: usize,
+}
+
+pub(crate) fn snapshot_usage() -> UsageSnapshot {
+    UsageSnapshot {
+        usage: usage(),
+        real: real_usage(),
+        peak: peak_usage(),
+        real_peak: peak_real_usage(),
+    }
+}
+
+/// Exclude compiler setup while retaining allocations made by request hooks.
+pub(crate) fn calibrate_preserving(live: UsageSnapshot) {
+    calibrate();
+    BASE.store(
+        BASE.load(Relaxed)
+            .saturating_sub(live.usage.saturating_sub(REF_BASE)),
+        Relaxed,
+    );
+    BASE_REAL.store(
+        BASE_REAL
+            .load(Relaxed)
+            .saturating_sub(live.real.saturating_sub(CHUNK)),
+        Relaxed,
+    );
+    PEAK.store(live.peak.max(usage()), Relaxed);
+    REAL_PEAK.store(live.real_peak.max(real_usage()), Relaxed);
+}
+
 fn raise_peaks() {
     let u = usage();
     if u > PEAK.load(Relaxed) {

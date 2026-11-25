@@ -94,8 +94,10 @@ pub struct FtpBuf {
     /// `ftp->direction`: false = recv, true = send
     direction: bool,
     closestream: bool,
+    #[cfg(feature = "ftp-tls")]
     use_ssl: bool,
     /// the control connection once `AUTH TLS` completed (`ftp->ssl_handle`)
+    #[cfg(feature = "ftp-tls")]
     tls: Option<crate::net::TlsStream>,
 }
 
@@ -129,7 +131,9 @@ impl FtpBuf {
             lastch: 0,
             direction: false,
             closestream: false,
+            #[cfg(feature = "ftp-tls")]
             use_ssl: false,
+            #[cfg(feature = "ftp-tls")]
             tls: None,
         }
     }
@@ -282,6 +286,7 @@ impl FtpBuf {
                 warn_docref(vm, &sock_strerror(e));
                 return -1;
             }
+            #[cfg(feature = "ftp-tls")]
             if fd == self.fd
                 && let Some(tls) = &mut self.tls
             {
@@ -323,6 +328,7 @@ impl FtpBuf {
         }
         // the control connection speaks TLS once AUTH TLS completed
         // (`ftp->use_ssl && ftp->fd == s && ftp->ssl_active`)
+        #[cfg(feature = "ftp-tls")]
         if fd == self.fd
             && let Some(tls) = &mut self.tls
         {
@@ -813,7 +819,7 @@ fn ftp_open(
     host: &[u8],
     port: i64,
     timeout_sec: i64,
-    use_ssl: bool,
+    _use_ssl: bool,
 ) -> Option<FtpBuf> {
     let port = if port != 0 { port as u16 } else { 21 };
     let Some(addr) = crate::net::resolve_typed(host, port, libc::SOCK_STREAM)
@@ -841,7 +847,10 @@ fn ftp_open(
         return None;
     }
     let mut ftp = FtpBuf::new(fd, timeout_sec);
-    ftp.use_ssl = use_ssl;
+    #[cfg(feature = "ftp-tls")]
+    {
+        ftp.use_ssl = _use_ssl;
+    }
     if !ftp.getresp(vm) || ftp.resp != 220 {
         return None;
     }
@@ -1540,6 +1549,7 @@ fn ftp_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     connect_common(vm, args, false)
 }
 
+#[cfg(feature = "ftp-tls")]
 fn ftp_ssl_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     connect_common(vm, args, true)
 }
@@ -1558,6 +1568,7 @@ fn ftp_login(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 fn login(ftp: &mut FtpBuf, vm: &mut Vm, user: &[u8], pass: &[u8]) -> bool {
+    #[cfg(feature = "ftp-tls")]
     if ftp.use_ssl && ftp.tls.is_none() {
         // ftp_login's FTPS branch: AUTH TLS (234) or AUTH SSL (334), then the
         // TLS handshake. shortcut: no session resumption on the data
@@ -1605,6 +1616,7 @@ fn login(ftp: &mut FtpBuf, vm: &mut Vm, user: &[u8], pass: &[u8]) -> bool {
 /// `php_error_docref(NULL, E_WARNING, "%s", ftp->inbuf)` after a failure.
 /// The client side of the FTPS handshake on the control connection
 /// (`SSL_connect` in ftp_login).
+#[cfg(feature = "ftp-tls")]
 fn tls_handshake_control(ftp: &mut FtpBuf, vm: &mut Vm) -> bool {
     use std::os::unix::io::FromRawFd;
     // ftp_login builds its SSL_CTX with SSL_VERIFY_NONE, so the server
@@ -2613,6 +2625,7 @@ pub static CONNECTION: BuiltinClass = BuiltinClass {
 
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("ftp_connect", ftp_connect),
+    #[cfg(feature = "ftp-tls")]
     ("ftp_ssl_connect", ftp_ssl_connect),
     ("ftp_login", ftp_login),
     ("ftp_pwd", ftp_pwd),

@@ -1415,12 +1415,18 @@ impl Vm {
     /// prompt, plus the persistent scope the snippets run in
     /// (`readline_shell_run` passes a NULL scope to `zend_eval_stringl`, i.e.
     /// the global symbol table).
-    pub fn repl_start(&mut self) {
+    pub fn repl_start(&mut self) -> bool {
         self.main_finished = false;
         self.main_file = ZStr::from("Standard input code");
+        if !self.start_request() {
+            return false;
+        }
+        let startup_usage = crate::mem::snapshot_usage();
         let oa = self
             .compile_source(b"<?php\n", b"Standard input code", false)
             .expect("the empty shell scope compiles");
+        let globals = self.frame_symbols(0);
+        self.frames.clear();
         let main = Rc::new(Func {
             name: ZStr::empty(),
             scope: None,
@@ -1440,15 +1446,12 @@ impl Vm {
         let mut f = Frame::new(main, Some(oa));
         f.flags = fflags::MAIN | fflags::NESTED | fflags::SHELL;
         self.frames.push(f);
-        self.init_superglobals();
+        self.attach_symbols(globals);
         self.create_jit_globals();
         self.mark_sym_watermark();
-        crate::mem::calibrate();
-        self.output_activated = true;
-        crate::builtins::session::rinit(self);
-        self.start_zlib_output();
-        self.start_output_handler();
+        crate::mem::calibrate_preserving(startup_usage);
         self.sapi_shell = true;
+        true
     }
 
     /// One shell snippet: `zend_eval_stringl(code, ..., "php shell code")`.

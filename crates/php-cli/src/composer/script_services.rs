@@ -129,7 +129,8 @@ pub(super) fn with_context<T>(context: &Rc<Context>, run: impl FnOnce() -> T) ->
 }
 
 pub(super) fn register(vm: &mut Vm) {
-    vm.builtin_fns.insert(b"phprs_composer_query", query);
+    vm.builtin_fns
+        .insert(b"phprs_composer_query".as_slice().into(), query);
 }
 
 fn query(vm: &mut Vm, args: &mut [Zval]) -> Zval {

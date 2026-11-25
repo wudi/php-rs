@@ -46,6 +46,9 @@ fn php_binary() -> &'static str {
 }
 
 fn def(vm: &mut Vm, name: &str, v: Zval) {
+    if !vm.extension_registry().constant_available(name.as_bytes()) {
+        return;
+    }
     vm.define_constant(ZStr::from(name), v, true);
 }
 
@@ -675,10 +678,17 @@ fn get_defined_constants(vm: &mut Vm, a: &mut [Zval]) -> Zval {
                 continue;
             }
             // SID is registered by ext/session even though its stub is Core's
-            let module = if k.as_bytes() == b"SID" {
+            let module = if k.as_bytes() == b"SID"
+                && vm
+                    .extension_registry()
+                    .registered_constant_owner(k.as_bytes())
+                    .is_none()
+            {
                 "session"
             } else {
-                super::stubs::const_module(k.as_bytes()).unwrap_or("Core")
+                vm.extension_registry()
+                    .constant_owner(k.as_bytes())
+                    .unwrap_or("Core")
             };
             match modules.iter_mut().find(|(m, _)| *m == module) {
                 Some((_, arr)) => {

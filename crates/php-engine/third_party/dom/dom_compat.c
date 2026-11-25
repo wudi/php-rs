@@ -452,8 +452,8 @@ static int php_dom_shim_mem_close(void *context);
  * returning 0 means "not handled", -1 means "failed". */
 typedef int (*php_dom_shim_io_read_cb)(const char *url, char **data, int *len);
 
-static php_dom_shim_io_read_cb php_dom_shim_io_reader = NULL;
-static xmlParserInputBufferPtr (*php_dom_shim_orig_ib_create)(const char *,
+static _Thread_local php_dom_shim_io_read_cb php_dom_shim_io_reader = NULL;
+static _Thread_local xmlParserInputBufferPtr (*php_dom_shim_orig_ib_create)(const char *,
 	xmlCharEncoding) = NULL;
 
 static xmlParserInputBufferPtr php_dom_shim_ib_create(const char *URI, xmlCharEncoding enc)
@@ -508,8 +508,8 @@ void php_dom_shim_set_io_reader(php_dom_shim_io_read_cb cb)
  * hook. Returns 0 when PHP should not serve the URL, -1 on failure. */
 typedef int (*php_dom_shim_io_write_cb)(const char *url, const char *data, int len);
 
-static php_dom_shim_io_write_cb php_dom_shim_io_writer = NULL;
-static xmlOutputBufferPtr (*php_dom_shim_orig_ob_create)(const char *,
+static _Thread_local php_dom_shim_io_write_cb php_dom_shim_io_writer = NULL;
+static _Thread_local xmlOutputBufferPtr (*php_dom_shim_orig_ob_create)(const char *,
 	xmlCharEncodingHandlerPtr, int) = NULL;
 
 typedef struct {
@@ -796,11 +796,13 @@ typedef struct {
 	/* the callback ctx is a parser with an input: PHP appends
 	 * " in Entity, line: N" / " in <file>, line: N" (`php_libxml_ctx_error_level`) */
 	int ctx_line;
+	/* Previous generic handler state belongs to this scope, including nested parses. */
+	void *previous_global;
 } php_dom_shim_error_state;
 
 #define PHP_DOM_SHIM_MAX_DEPTH 16
-static php_dom_shim_error_state *php_dom_shim_stack[PHP_DOM_SHIM_MAX_DEPTH];
-static int php_dom_shim_depth = 0;
+static _Thread_local php_dom_shim_error_state *php_dom_shim_stack[PHP_DOM_SHIM_MAX_DEPTH];
+static _Thread_local int php_dom_shim_depth = 0;
 
 static php_dom_shim_error_state *php_dom_shim_top(void)
 {
@@ -905,8 +907,7 @@ static void php_dom_shim_vreport(php_dom_shim_error_state *st, int is_warning, i
 	free(buf);
 }
 
-static void *php_dom_shim_global_state = NULL;
-static void *php_dom_shim_saved_global = NULL;
+static _Thread_local void *php_dom_shim_global_state = NULL;
 static void php_dom_shim_install_global_error(void);
 static void php_dom_shim_global_error(void *ctx, const char *msg, ...);
 
@@ -949,9 +950,9 @@ static void php_dom_shim_ctx_warning(void *ctx, const char *msg, ...)
  * so a message libxml2 raises outside any parse context still reaches PHP.
  * libxml2 reports in fragments; the shared state buffers until the newline,
  * exactly as `php_libxml_internal_error_handler_ex` does. */
-static php_dom_shim_error_cb php_dom_shim_fallback_cb = NULL;
-static void *php_dom_shim_fallback_user = NULL;
-static php_dom_shim_error_state php_dom_shim_fallback_state;
+static _Thread_local php_dom_shim_error_cb php_dom_shim_fallback_cb = NULL;
+static _Thread_local void *php_dom_shim_fallback_user = NULL;
+static _Thread_local php_dom_shim_error_state php_dom_shim_fallback_state;
 
 static void php_dom_shim_install_global_error(void)
 {
@@ -987,19 +988,47 @@ void php_dom_shim_set_fallback_error(php_dom_shim_error_cb cb, void *user)
 	php_dom_shim_install_global_error();
 }
 
+/* Request-owned fragment storage must not survive a reusable worker request. */
+void php_dom_shim_reset_request_error_buffer(void)
+{
+	free(php_dom_shim_fallback_state.buffer);
+	memset(&php_dom_shim_fallback_state, 0, sizeof(php_dom_shim_fallback_state));
+}
+
+static _Thread_local php_dom_shim_error_state php_dom_shim_global_scopes[PHP_DOM_SHIM_MAX_DEPTH];
+static _Thread_local unsigned int php_dom_shim_global_depth = 0;
+static _Thread_local unsigned int php_dom_shim_skipped_global_scopes = 0;
+
 void php_dom_shim_set_global_error_handler(php_dom_shim_error_cb cb, void *user)
 {
-	static php_dom_shim_error_state st;
-	memset(&st, 0, sizeof(st));
-	st.cb = cb;
-	st.user = user;
-	php_dom_shim_global_state = &st;
+	php_dom_shim_error_state *st;
+	if (php_dom_shim_skipped_global_scopes != 0 || php_dom_shim_global_depth == PHP_DOM_SHIM_MAX_DEPTH) {
+		php_dom_shim_skipped_global_scopes++;
+		return;
+	}
+	st = &php_dom_shim_global_scopes[php_dom_shim_global_depth++];
+	memset(st, 0, sizeof(*st));
+	st->cb = cb;
+	st->user = user;
+	st->previous_global = php_dom_shim_global_state;
+	php_dom_shim_global_state = st;
 	xmlSetGenericErrorFunc(NULL, php_dom_shim_global_error);
 }
 
 void php_dom_shim_clear_global_error_handler(void)
 {
-	php_dom_shim_global_state = NULL;
+	php_dom_shim_error_state *st;
+	if (php_dom_shim_skipped_global_scopes != 0) {
+		php_dom_shim_skipped_global_scopes--;
+		return;
+	}
+	if (php_dom_shim_global_depth == 0) {
+		return;
+	}
+	st = &php_dom_shim_global_scopes[--php_dom_shim_global_depth];
+	php_dom_shim_global_state = st->previous_global;
+	free(st->buffer);
+	memset(st, 0, sizeof(*st));
 	php_dom_shim_install_global_error();
 }
 
@@ -1053,7 +1082,7 @@ void php_dom_shim_push_errors_ex(xmlParserCtxtPtr ctxt, php_dom_shim_error_cb cb
 		/* A NULL callback context means libxml2's *global* error function is
 		 * what reports the message fragments (ext/libxml installs one). Point
 		 * it at this state so every fragment lands in the same buffer. */
-		php_dom_shim_saved_global = php_dom_shim_global_state;
+		st->previous_global = php_dom_shim_global_state;
 		php_dom_shim_global_state = st;
 		xmlSetGenericErrorFunc(NULL, php_dom_shim_global_error);
 	}
@@ -1083,7 +1112,7 @@ void php_dom_shim_pop_errors(xmlParserCtxtPtr ctxt)
 		php_dom_shim_error_state *st = php_dom_shim_stack[--php_dom_shim_depth];
 		(void) ctxt;
 		if (st->bare) {
-			php_dom_shim_global_state = php_dom_shim_saved_global;
+			php_dom_shim_global_state = st->previous_global;
 			php_dom_shim_install_global_error();
 		}
 		free(st->buffer);
@@ -1100,8 +1129,8 @@ void php_dom_shim_pop_errors(xmlParserCtxtPtr ctxt)
 typedef void (*php_dom_shim_structured_cb)(int level, int code, int column,
 	const char *message, const char *file, int line, void *user);
 
-static php_dom_shim_structured_cb php_dom_shim_structured_handler = NULL;
-static void *php_dom_shim_structured_user = NULL;
+static _Thread_local php_dom_shim_structured_cb php_dom_shim_structured_handler = NULL;
+static _Thread_local void *php_dom_shim_structured_user = NULL;
 
 #if LIBXML_VERSION >= 21200
 static void php_dom_shim_structured(void *user, const xmlError *error)
@@ -2599,6 +2628,8 @@ void php_dom_shim_init(void)
  * path and not in our own free wrappers. Must be the only user of
  * xmlDeregisterNodeDefault. */
 typedef void (*php_dom_shim_node_free_cb)(xmlNodePtr node);
+/* xmlDeregisterNodeDefault is process-wide. Installed once by the Rust host;
+ * its callback dispatches to Rust's current thread-local node cache. */
 static xmlDeregisterNodeFunc php_dom_shim_dereg_prev = NULL;
 static php_dom_shim_node_free_cb php_dom_shim_dereg_cb = NULL;
 
@@ -2614,8 +2645,13 @@ static void php_dom_shim_deregister_node(xmlNodePtr node)
 
 void php_dom_shim_set_deregister_hook(php_dom_shim_node_free_cb cb)
 {
+	xmlDeregisterNodeFunc previous;
 	php_dom_shim_dereg_cb = cb;
-	php_dom_shim_dereg_prev = xmlDeregisterNodeDefault(php_dom_shim_deregister_node);
+	previous = xmlDeregisterNodeDefault(php_dom_shim_deregister_node);
+	/* Reinstalling our hook must not chain it to itself on the next free. */
+	if (previous != php_dom_shim_deregister_node) {
+		php_dom_shim_dereg_prev = previous;
+	}
 }
 
 /* Is this namespace the XHTML namespace? (`php_dom_ns_is_html_and_document_is_html`) */

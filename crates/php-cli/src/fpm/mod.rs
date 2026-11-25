@@ -35,6 +35,8 @@ pub struct Args {
     pub force_stderr: bool,
     pub allow_to_run_as_root: bool,
     pub ini: Vec<(String, String)>,
+    pub ini_path: Option<String>,
+    pub no_ini: bool,
 }
 
 /// `fpm_main`'s exit statuses.
@@ -151,7 +153,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
             };
             match name {
                 "php-ini" => {
-                    let _ = value(&mut i);
+                    a.ini_path = Some(value(&mut i).ok_or("option --php-ini needs a value")?);
                 }
                 "define" => {
                     let v = value(&mut i).ok_or("option --define needs a value")?;
@@ -169,7 +171,8 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                 "daemonize" => a.force_daemon = Some(true),
                 "force-stderr" => a.force_stderr = true,
                 "allow-to-run-as-root" => a.allow_to_run_as_root = true,
-                "no-php-ini" | "profile-info" | "modules" | "info" => {}
+                "no-php-ini" => a.no_ini = true,
+                "profile-info" | "modules" | "info" => {}
                 "version" => {
                     print_version();
                     std::process::exit(0);
@@ -209,7 +212,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                 }
                 'c' => {
                     took_value = true;
-                    let _ = take_value(&mut i);
+                    a.ini_path = Some(take_value(&mut i).ok_or("option -c needs a value")?);
                 }
                 'd' => {
                     took_value = true;
@@ -223,7 +226,8 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                 'D' => a.force_daemon = Some(true),
                 'O' => a.force_stderr = true,
                 'R' => a.allow_to_run_as_root = true,
-                'n' | 'e' | 'm' | 'i' => {}
+                'n' => a.no_ini = true,
+                'e' | 'm' | 'i' => {}
                 'v' => {
                     print_version();
                     std::process::exit(0);
@@ -259,6 +263,21 @@ pub fn main(argv: &[String]) -> i32 {
                 eprintln!("{msg}");
             }
             return EXIT_USAGE;
+        }
+    };
+    let mut ini_options = Vec::new();
+    if args.no_ini {
+        ini_options.push(('n', None));
+    }
+    if let Some(path) = &args.ini_path {
+        ini_options.push(('c', Some(path.clone())));
+    }
+    crate::configure_ini(&ini_options);
+    let _native_configuration = match crate::native::configure(&args.ini) {
+        Ok(configuration) => configuration,
+        Err(error) => {
+            eprintln!("Unable to initialize extensions: {error}");
+            return EXIT_CONFIG;
         }
     };
     let loaded = conf::load(

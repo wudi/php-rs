@@ -98,16 +98,6 @@ int php_xsl_shim_set_secpref(xsltSecurityPrefsPtr prefs, int option)
 	return xsltSetSecurityPrefs(prefs, (xsltSecurityOption) option, xsltSecurityForbid);
 }
 
-const xmlChar *php_xsl_shim_context_function(xmlXPathParserContextPtr ctxt)
-{
-	return (ctxt && ctxt->context) ? ctxt->context->function : NULL;
-}
-
-const xmlChar *php_xsl_shim_context_function_uri(xmlXPathParserContextPtr ctxt)
-{
-	return (ctxt && ctxt->context) ? ctxt->context->functionURI : NULL;
-}
-
 /* ---- the XPath extension-function trampolines --------------------------------------- */
 
 /* mode: 0 = php:functionString (nodesets become strings),
@@ -160,66 +150,6 @@ int php_xsl_shim_register_ctxt_function(xsltTransformContextPtr ctxt,
 void php_xsl_shim_exslt_register_all(void)
 {
 	exsltRegisterAll();
-}
-
-/* ---- the XPath value stack (ext/dom/xpath_callbacks.c keeps this in C too) ----------- */
-
-int php_xsl_shim_xpath_type(xmlXPathObjectPtr o)
-{
-	return o ? (int) o->type : 0;
-}
-
-const xmlChar *php_xsl_shim_xpath_string(xmlXPathObjectPtr o)
-{
-	return o ? o->stringval : NULL;
-}
-
-double php_xsl_shim_xpath_number(xmlXPathObjectPtr o)
-{
-	return o ? o->floatval : 0;
-}
-
-int php_xsl_shim_xpath_bool(xmlXPathObjectPtr o)
-{
-	return o ? (int) o->boolval : 0;
-}
-
-int php_xsl_shim_xpath_nodeset_count(xmlXPathObjectPtr o)
-{
-	if (o == NULL || o->nodesetval == NULL) {
-		return 0;
-	}
-	return o->nodesetval->nodeNr;
-}
-
-xmlNodePtr php_xsl_shim_xpath_nodeset_node(xmlXPathObjectPtr o, int i)
-{
-	return o->nodesetval->nodeTab[i];
-}
-
-xmlXPathObjectPtr php_xsl_shim_value_pop(xmlXPathParserContextPtr ctxt)
-{
-	return valuePop(ctxt);
-}
-
-void php_xsl_shim_value_push(xmlXPathParserContextPtr ctxt, xmlXPathObjectPtr o)
-{
-	valuePush(ctxt, o);
-}
-
-xmlXPathObjectPtr php_xsl_shim_new_string(const xmlChar *s)
-{
-	return xmlXPathNewString(s);
-}
-
-xmlXPathObjectPtr php_xsl_shim_new_boolean(int b)
-{
-	return xmlXPathNewBoolean(b);
-}
-
-xmlXPathObjectPtr php_xsl_shim_new_nodeset(xmlNodePtr n)
-{
-	return xmlXPathNewNodeSet(n);
 }
 
 /* ---- error reporting ----------------------------------------------------------------- */

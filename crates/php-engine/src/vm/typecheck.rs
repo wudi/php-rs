@@ -353,7 +353,8 @@ impl Vm {
     /// plain INIT_DYNAMIC_CALL path, so it does not chain.
     fn cuf_direct(&self, func: &Func) -> bool {
         let n = func.name.as_bytes();
-        func.scope.is_none()
+        self.bundled_function_semantics(func)
+            && func.scope.is_none()
             && (n.eq_ignore_ascii_case(b"call_user_func")
                 || n.eq_ignore_ascii_case(b"call_user_func_array"))
             && self
@@ -431,7 +432,10 @@ impl Vm {
                     {
                         need = if t.allows_null() { "?array" } else { "array" }.into();
                     }
-                    crate::builtins::intl::zpp_failed(self, func);
+                    if self.bundled_function_semantics(func) {
+                        #[cfg(feature = "ext-intl")]
+                        crate::builtins::intl::zpp_failed(self, func);
+                    }
                     self.type_error(format!(
                         "{fname}(): Argument #{argno}{pn} must be of type {need}, {} given",
                         v.value_name()

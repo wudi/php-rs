@@ -17,6 +17,25 @@ use crate::zval::{ZRef, ZStr, Zval};
 
 pub type NativeDestructor = fn(&mut Vm, &ZObj);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeAttachError {
+    Finalized,
+    Occupied,
+    Borrowed,
+}
+
+impl std::fmt::Display for NativeAttachError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::Finalized => "cannot attach native data to a finalized object",
+            Self::Occupied => "object already has an internal payload",
+            Self::Borrowed => "object payload is currently borrowed",
+        })
+    }
+}
+
+impl std::error::Error for NativeAttachError {}
+
 pub mod oflags {
     pub const DESTRUCTOR_CALLED: u32 = 1 << 0;
     pub const ENUM_CASE: u32 = 1 << 1;
@@ -480,7 +499,31 @@ impl ZObj {
         Rc::as_ptr(&self.0)
     }
 
-    /// Native state downcast helper.
+    /// Attach traced native state to an object without replacing existing engine
+    /// state. Native destruction is queued through the VM, never run from Drop.
+    pub fn attach_native(&self, data: impl NativeData) -> Result<(), NativeAttachError> {
+        if self.flags() & (oflags::FREE_CALLED | oflags::DESTRUCTOR_CALLED) != 0 {
+            return Err(NativeAttachError::Finalized);
+        }
+        let destructor = data.destructor().is_some();
+        let mut extra = self
+            .0
+            .extra
+            .try_borrow_mut()
+            .map_err(|_| NativeAttachError::Borrowed)?;
+        if !matches!(*extra, Extra::None) {
+            drop(extra);
+            return Err(NativeAttachError::Occupied);
+        }
+        *extra = Extra::Native(Box::new(data));
+        if destructor {
+            self.set_flag(oflags::NATIVE_DTOR);
+        }
+        Ok(())
+    }
+
+    /// Native state downcast helper. Release this borrow before calling PHP;
+    /// clone an Rc to independent native data when callback reentry is needed.
     pub fn native<T: 'static, R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         let mut e = self.0.extra.borrow_mut();
         match &mut *e {
@@ -579,14 +622,14 @@ pub fn reset_store() {
         }
         drop(extras);
         drop(objects);
-        DTOR_QUEUE.with(|q| q.borrow_mut().clear());
+        drop(take_dtor_queue());
     });
     STORE.with(|s| {
         let mut s = s.borrow_mut();
         s.objects.clear();
         s.free.clear();
     });
-    DTOR_QUEUE.with(|q| q.borrow_mut().clear());
+    drop(take_dtor_queue());
     DEFERRED_HANDLES.with(|d| d.borrow_mut().clear());
     NO_DTORS.with(|n| n.set(false));
     NO_REUSE.with(|n| n.set(false));

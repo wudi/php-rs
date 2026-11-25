@@ -70,7 +70,15 @@ fn throw_phar(vm: &mut Vm, msg: impl AsRef<str>) {
 /// the flags in force at that moment, so a caller that flips the flags
 /// (`compressFiles`, `decompressFiles`) must snapshot the data first.
 fn cache_contents(ar: &mut Archive, err: &mut Option<String>) {
-    let raw = super::archive_image(&ar.fname, ar.compression);
+    let raw = match super::archive_image(&ar.fname, ar.compression) {
+        Ok(raw) => raw,
+        Err(message) => {
+            if err.is_none() {
+                *err = Some(message);
+            }
+            return;
+        }
+    };
     let fname = ar.fname.clone();
     for e in ar
         .manifest
@@ -214,11 +222,10 @@ fn can_compress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     } else {
         0
     };
-    let _ = vm;
     match method {
-        x if x == PHAR_ENT_COMPRESSED_GZ as i64 => Zval::Bool(super::zlib_loaded()),
-        x if x == PHAR_ENT_COMPRESSED_BZ2 as i64 => Zval::Bool(super::bz2_loaded()),
-        _ => Zval::Bool(super::zlib_loaded() || super::bz2_loaded()),
+        x if x == PHAR_ENT_COMPRESSED_GZ as i64 => Zval::Bool(super::zlib_loaded(vm)),
+        x if x == PHAR_ENT_COMPRESSED_BZ2 as i64 => Zval::Bool(super::bz2_loaded(vm)),
+        _ => Zval::Bool(super::zlib_loaded(vm) || super::bz2_loaded(vm)),
     }
 }
 
@@ -227,24 +234,22 @@ fn can_write(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 fn get_supported_compression(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let _ = vm;
     let mut arr = crate::array::ZArray::new();
-    if super::zlib_loaded() {
+    if super::zlib_loaded(vm) {
         arr.push(Zval::from("GZ"));
     }
-    if super::bz2_loaded() {
+    if super::bz2_loaded(vm) {
         arr.push(Zval::from("BZIP2"));
     }
     Zval::arr(arr)
 }
 
 fn get_supported_signatures(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let _ = vm;
     let mut arr = crate::array::ZArray::new();
     for n in ["MD5", "SHA-1", "SHA-256", "SHA-512"] {
         arr.push(Zval::from(n));
     }
-    if super::openssl_loaded() {
+    if super::openssl_loaded(vm) {
         for n in ["OpenSSL", "OpenSSL_SHA256", "OpenSSL_SHA512"] {
             arr.push(Zval::from(n));
         }
@@ -447,7 +452,15 @@ fn get_stub(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
         let Some(stub) = ar.find(b".phar/stub.php") else {
             return Zval::Str(ZStr::empty());
         };
-        let raw = super::archive_image(&ar.fname, ar.compression);
+        let image = super::archive_image(&ar.fname, ar.compression);
+        let raw = match image {
+            Ok(raw) => raw,
+            Err(_) => {
+                drop(ar);
+                vm.throw_error("RuntimeException", "Unable to read stub");
+                return Zval::Null;
+            }
+        };
         return match super::entry_content(&raw, stub, &ar.fname) {
             Ok(c) => Zval::Str(ZStr::new(c)),
             Err(_) => {
@@ -457,7 +470,15 @@ fn get_stub(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             }
         };
     }
-    let raw = super::archive_image(&ar.fname, ar.compression);
+    let image = super::archive_image(&ar.fname, ar.compression);
+    let raw = match image {
+        Ok(raw) => raw,
+        Err(_) => {
+            drop(ar);
+            vm.throw_error("RuntimeException", "Unable to read stub");
+            return Zval::Null;
+        }
+    };
     let halt = ar.halt_offset as usize;
     if halt > raw.len() {
         drop(ar);
@@ -520,7 +541,14 @@ fn set_stub(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// Write a stub through `phar_flush_ex(user_stub)`.
 fn apply_stub(vm: &mut Vm, a: &Rc<RefCell<Archive>>, stub: &[u8]) {
-    let raw = super::archive_image(&a.borrow().fname, a.borrow().compression);
+    let image = super::archive_image(&a.borrow().fname, a.borrow().compression);
+    let raw = match image {
+        Ok(raw) => raw,
+        Err(message) => {
+            throw_phar(vm, message);
+            return;
+        }
+    };
     let out = {
         let mut ar = a.borrow_mut();
         if ar.is_zip {
@@ -1256,6 +1284,26 @@ fn copy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
+fn compression_available(vm: &mut Vm, flags: u32, scope: &str) -> bool {
+    let missing = match flags {
+        PHAR_ENT_COMPRESSED_GZ | PHAR_FILE_COMPRESSED_GZ if !super::zlib_loaded(vm) => {
+            Some(("gzip", "zlib"))
+        }
+        PHAR_ENT_COMPRESSED_BZ2 | PHAR_FILE_COMPRESSED_BZ2 if !super::bz2_loaded(vm) => {
+            Some(("bz2", "bz2"))
+        }
+        _ => None,
+    };
+    if let Some((format, extension)) = missing {
+        throw_bad(
+            vm,
+            format!("Cannot compress {scope} with {format}, enable ext/{extension} in php.ini"),
+        );
+        return false;
+    }
+    true
+}
+
 fn compress_files(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
@@ -1276,6 +1324,9 @@ fn compress_files(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
     };
+    if !compression_available(vm, flags, "files within archive") {
+        return Zval::Null;
+    }
     if a.borrow().is_tar {
         throw_bad(
             vm,
@@ -1426,6 +1477,9 @@ fn convert_archive(
     ext: Option<&[u8]>,
     data_override: Option<bool>,
 ) -> Zval {
+    if !compression_available(vm, flags, "entire archive") {
+        return Zval::Null;
+    }
     let (src_fname, src_explicit_alias, src_meta, src_data, src_comp) = {
         let s = source.borrow();
         (
@@ -1547,7 +1601,13 @@ fn convert_archive(
         return Zval::Null;
     }
 
-    let raw = super::archive_image(&src_fname, src_comp);
+    let raw = match super::archive_image(&src_fname, src_comp) {
+        Ok(raw) => raw,
+        Err(message) => {
+            throw_bad(vm, message);
+            return Zval::Null;
+        }
+    };
     let mut copy = Archive::new(newpath.clone());
     copy.is_tar = is_tar;
     copy.is_zip = is_zip;
@@ -1605,11 +1665,23 @@ fn convert_archive(
             return Zval::Null;
         }
     };
-    // whole-archive compression wraps the finished image
-    if flags & PHAR_FILE_COMPRESSED_GZ != 0 {
-        body = crate::builtins::zlib::gzip_bytes(&body);
+    // Whole-archive compression wraps the finished image. Capability checks
+    // above reject unavailable providers before mutating the source archive.
+    let codec = if flags & PHAR_FILE_COMPRESSED_GZ != 0 {
+        Some(super::compression::Codec::Gzip)
     } else if flags & PHAR_FILE_COMPRESSED_BZ2 != 0 {
-        body = crate::builtins::bz2::bzip_bytes(&body);
+        Some(super::compression::Codec::Bzip2)
+    } else {
+        None
+    };
+    if let Some(codec) = codec {
+        body = match super::compression::compress(codec, &body) {
+            Ok(body) => body,
+            Err(message) => {
+                throw_bad(vm, message);
+                return Zval::Null;
+            }
+        };
     }
     if let Err(err) = super::write_file(&newpath, &body) {
         throw_bad(
@@ -2111,7 +2183,14 @@ fn extract_to(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Str(s) => Some(vec![s.as_bytes().to_vec()]),
         _ => None,
     };
-    let raw = super::archive_image(&src, a.borrow().compression);
+    let image = super::archive_image(&src, a.borrow().compression);
+    let raw = match image {
+        Ok(raw) => raw,
+        Err(message) => {
+            throw_unexpected(vm, message);
+            return Zval::Null;
+        }
+    };
     let entries: Vec<Entry> = a.borrow().live_entries().cloned().collect();
     for ent in &entries {
         if let Some(sel) = &selected
@@ -2193,13 +2272,12 @@ fn entry_of(vm: &mut Vm) -> Option<(Rc<RefCell<Archive>>, Vec<u8>)> {
     Some((a, entry))
 }
 
-fn entry_raw(vm: &mut Vm, a: &Rc<RefCell<Archive>>, name: &[u8]) -> Vec<u8> {
-    let _ = vm;
+fn entry_raw(a: &Rc<RefCell<Archive>>, name: &[u8]) -> Result<Vec<u8>, String> {
     let ar = a.borrow();
-    let raw = super::archive_image(&ar.fname, ar.compression);
+    let raw = super::archive_image(&ar.fname, ar.compression)?;
     match ar.find(name) {
-        Some(e) => super::entry_content(&raw, e, &ar.fname).unwrap_or_default(),
-        None => Vec::new(),
+        Some(entry) => super::entry_content(&raw, entry, &ar.fname),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -2213,7 +2291,21 @@ fn fi_get_content(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
         vm.throw_error("BadMethodCallException", "Cannot get content of directory");
         return Zval::Null;
     }
-    Zval::Str(ZStr::new(entry_raw(vm, &a, &n)))
+    match entry_raw(&a, &n) {
+        Ok(bytes) => Zval::Str(ZStr::new(bytes)),
+        Err(message) => {
+            let fname = a.borrow().fname.clone();
+            throw_bad(
+                vm,
+                format!(
+                    "phar error: Cannot retrieve contents, \"{}\" in phar \"{}\": {message}",
+                    e(&n),
+                    e(&fname)
+                ),
+            );
+            Zval::Null
+        }
+    }
 }
 
 fn fi_get_size(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
@@ -2223,7 +2315,13 @@ fn fi_get_size(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let size = a.borrow().find(&n).map(|e| e.uncompressed_filesize);
     match size {
         Some(s) => Zval::Long(s as i64),
-        None => Zval::Long(entry_raw(vm, &a, &n).len() as i64),
+        None => match entry_raw(&a, &n) {
+            Ok(bytes) => Zval::Long(bytes.len() as i64),
+            Err(message) => {
+                throw_bad(vm, message);
+                Zval::Null
+            }
+        },
     }
 }
 
@@ -2392,6 +2490,19 @@ fn fi_compress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
     };
+    let missing = match flags {
+        PHAR_ENT_COMPRESSED_GZ if !super::zlib_loaded(vm) => {
+            Some("Cannot compress with gzip compression, zlib extension is not enabled")
+        }
+        PHAR_ENT_COMPRESSED_BZ2 if !super::bz2_loaded(vm) => {
+            Some("Cannot compress with bzip2 compression, bz2 extension is not enabled")
+        }
+        _ => None,
+    };
+    if let Some(message) = missing {
+        throw_bad(vm, message);
+        return Zval::Null;
+    }
     if let Some(e) = a.borrow_mut().find_mut(&n)
         && e.is_dir
     {
@@ -2436,7 +2547,7 @@ fn set_entry_compression(
     flags: Option<u32>,
 ) -> Result<(), String> {
     let mut ar = a.borrow_mut();
-    let raw = super::archive_image(&ar.fname, ar.compression);
+    let raw = super::archive_image(&ar.fname, ar.compression)?;
     let fname = ar.fname.clone();
     let Some(e) = ar.find_mut(name) else {
         return Ok(());

@@ -1932,6 +1932,7 @@ impl<'a> Parser<'a> {
                 // php_zip_get_properties re-inserts the handler's value on
                 // every access, so a serialized value never sticks and is not
                 // type-checked either (var_unserializer.re:825)
+                #[cfg(feature = "ext-zip")]
                 if super::zip::is_handler_prop(o, &key) {
                     let cell = self.new_cell(Zval::Null);
                     if !self.unser(vm, p, &cell) {

@@ -3,7 +3,8 @@
 //!
 //! The phar container is written and parsed here; DEFLATE and bzip2 payloads
 //! go through libz/libbz2 (`zlib.rs`, `bz2.rs`), and zip-based phars through
-//! libzip (`zip.rs`), so no compression codec is reimplemented.
+//! the independent Phar ZIP container reader/writer, so no compression codec
+//! is reimplemented.
 //!
 //! The archive cache is `PHAR_G(phar_fname_map)`: one `Rc<RefCell<Archive>>`
 //! per expanded filename, shared by Phar/PharData objects, the `phar://`
@@ -20,6 +21,7 @@ use std::rc::Rc;
 use crate::vm::Vm;
 use crate::zval::ZStr;
 
+mod compression;
 pub mod objects;
 pub mod stream;
 pub mod tar;
@@ -320,7 +322,7 @@ pub struct PharState {
 }
 
 impl PharState {
-    fn stream_image(&mut self, archive: &Archive) -> Rc<Vec<u8>> {
+    fn stream_image(&mut self, archive: &Archive) -> Result<Rc<Vec<u8>>, String> {
         let metadata = match &archive.backing_file {
             Some(file) => file.metadata(),
             None => std::fs::metadata(std::ffi::OsStr::new(&bytes_to_str(&archive.fname))),
@@ -334,12 +336,12 @@ impl PharState {
             && image.compression == archive.compression
             && image.version == *version
         {
-            return image.bytes.clone();
+            return Ok(image.bytes.clone());
         }
 
         let bytes = Rc::new(match &archive.backing_file {
             Some(file) => read_open_image(file).unwrap_or_default(),
-            None => archive_image(&archive.fname, archive.compression),
+            None => archive_image(&archive.fname, archive.compression)?,
         });
         self.stream_image = version
             .filter(|_| !bytes.is_empty())
@@ -349,7 +351,7 @@ impl PharState {
                 version,
                 bytes: bytes.clone(),
             });
-        bytes
+        Ok(bytes)
     }
 
     fn prime_stream_image(
@@ -433,16 +435,39 @@ pub fn require_hash(vm: &Vm) -> bool {
     vm.ini_on(b"phar.require_hash")
 }
 
-pub fn zlib_loaded() -> bool {
-    true
+#[derive(Clone, Copy)]
+pub struct Capabilities {
+    zlib: bool,
+    bz2: bool,
 }
 
-pub fn bz2_loaded() -> bool {
-    true
+impl Capabilities {
+    fn of(vm: &Vm) -> Self {
+        Self {
+            zlib: zlib_loaded(vm),
+            bz2: bz2_loaded(vm),
+        }
+    }
+
+    pub(super) fn missing_entry(self, flags: u32) -> Option<&'static str> {
+        match flags & PHAR_ENT_COMPRESSION_MASK {
+            PHAR_ENT_COMPRESSED_GZ if !self.zlib => Some("zlib"),
+            PHAR_ENT_COMPRESSED_BZ2 if !self.bz2 => Some("bzip2"),
+            _ => None,
+        }
+    }
 }
 
-pub fn openssl_loaded() -> bool {
-    true
+pub fn zlib_loaded(vm: &Vm) -> bool {
+    vm.extension_registry().builtin_enabled(b"zlib")
+}
+
+pub fn bz2_loaded(vm: &Vm) -> bool {
+    vm.extension_registry().builtin_enabled(b"bz2")
+}
+
+pub fn openssl_loaded(vm: &Vm) -> bool {
+    vm.extension_registry().builtin_enabled(b"openssl")
 }
 
 // ---- little-endian helpers ---------------------------------------------------------------
@@ -660,18 +685,35 @@ fn corrupt(fname: &[u8], why: &str) -> String {
 
 /// `phar_open_from_fp`'s scan for `__HALT_COMPILER();`, then
 /// `phar_parse_pharfile`. `fname` is the expanded archive name.
-pub fn parse(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<Archive, String> {
+pub fn parse(
+    all: &[u8],
+    fname: &[u8],
+    alias: Option<&[u8]>,
+    capabilities: Capabilities,
+) -> Result<Archive, String> {
     // the whole-file compression wrappers are peeled first
     if all.starts_with(&[0x1f, 0x8b, 0x08]) || all.starts_with(b"BZh") {
-        let raw = if all[0] == 0x1f {
-            crate::builtins::zlib::gunzip_bytes(all).ok_or_else(|| {
+        let gzip = all[0] == 0x1f;
+        if (gzip && !capabilities.zlib) || (!gzip && !capabilities.bz2) {
+            let (format, extension) = if gzip {
+                ("gzipped", "zlib")
+            } else {
+                ("bzipped", "bz2")
+            };
+            return Err(format!(
+                "unable to decompress {format} phar archive \"{}\" to temporary file, enable {extension} extension in php.ini",
+                String::from_utf8_lossy(fname)
+            ));
+        }
+        let raw = if gzip {
+            compression::decompress(compression::Codec::Gzip, all).ok_or_else(|| {
                 format!(
                     "unable to decompress gzipped phar archive \"{}\"",
                     String::from_utf8_lossy(fname)
                 )
             })?
         } else {
-            crate::builtins::bz2::bunzip_bytes(all).ok_or_else(|| {
+            compression::decompress(compression::Codec::Bzip2, all).ok_or_else(|| {
                 format!(
                     "unable to decompress bzipped phar archive \"{}\"",
                     String::from_utf8_lossy(fname)
@@ -680,11 +722,11 @@ pub fn parse(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<Archive, 
         };
         // the wrapper hides the container: detect it again on the raw bytes
         let mut a = if raw.starts_with(b"PK\x03\x04") {
-            zipfmt::parse_zipfile(&raw, fname, alias)?
+            zipfmt::parse_zipfile(&raw, fname, alias, capabilities)?
         } else if raw.len() >= 512 && tar::is_tar(&raw, fname) {
             tar::parse_tarfile(&raw, fname, alias)?
         } else {
-            parse_uncompressed(&raw, fname, alias)?
+            parse_uncompressed(&raw, fname, alias, capabilities)?
         };
         a.compression = if all[0] == 0x1f {
             PHAR_FILE_COMPRESSED_GZ
@@ -697,16 +739,21 @@ pub fn parse(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<Archive, 
         return Ok(a);
     }
     if all.starts_with(b"PK\x03\x04") {
-        return zipfmt::parse_zipfile(all, fname, alias);
+        return zipfmt::parse_zipfile(all, fname, alias, capabilities);
     }
     if all.len() >= 512 && tar::is_tar(all, fname) {
         return tar::parse_tarfile(all, fname, alias);
     }
-    parse_uncompressed(all, fname, alias)
+    parse_uncompressed(all, fname, alias, capabilities)
 }
 
 /// Locate `__HALT_COMPILER();` and parse the manifest that follows.
-fn parse_uncompressed(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<Archive, String> {
+fn parse_uncompressed(
+    all: &[u8],
+    fname: &[u8],
+    alias: Option<&[u8]>,
+    capabilities: Capabilities,
+) -> Result<Archive, String> {
     const TOKEN: &[u8] = b"__HALT_COMPILER();";
     let Some(pos) = find_ci(all, TOKEN) else {
         return Err(map_corrupt(fname, "__HALT_COMPILER(); not found"));
@@ -715,7 +762,7 @@ fn parse_uncompressed(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<
     // (which starts `tokenlen` bytes into the buffer), so this is the offset
     // just after the token
     let halt_offset = pos + TOKEN.len();
-    parse_pharfile(all, fname, alias, halt_offset)
+    parse_pharfile(all, fname, alias, halt_offset, capabilities)
 }
 
 /// `php_memnistr`.
@@ -732,6 +779,7 @@ fn parse_pharfile(
     fname: &[u8],
     alias: Option<&[u8]>,
     halt_offset: usize,
+    capabilities: Capabilities,
 ) -> Result<Archive, String> {
     let mut off = halt_offset;
     // " ?>" / " ?>\r" / " ?>\r\n" after the token are part of the stub
@@ -936,7 +984,7 @@ fn parse_pharfile(
         offset += e.compressed_filesize as u64;
         match e.compression() {
             PHAR_ENT_COMPRESSED_GZ => {
-                if !zlib_loaded() {
+                if !capabilities.zlib {
                     return Err(format!(
                         "zlib extension is required for gz compressed .phar file \"{}\"",
                         String::from_utf8_lossy(fname)
@@ -944,7 +992,7 @@ fn parse_pharfile(
                 }
             }
             PHAR_ENT_COMPRESSED_BZ2 => {
-                if !bz2_loaded() {
+                if !capabilities.bz2 {
                     return Err(format!(
                         "bz2 extension is required for bzip2 compressed .phar file \"{}\"",
                         String::from_utf8_lossy(fname)
@@ -1091,9 +1139,9 @@ fn entry_bytes<'a>(all: &'a [u8], e: &'a Entry, fname: &[u8]) -> Result<Cow<'a, 
             }
             let raw = &all[start..end];
             let out = if e.compression() == PHAR_ENT_COMPRESSED_GZ {
-                crate::builtins::zlib::inflate_raw(raw)
+                compression::decompress(compression::Codec::Deflate, raw)
             } else {
-                crate::builtins::bz2::bunzip_bytes(raw)
+                compression::decompress(compression::Codec::Bzip2, raw)
             };
             let out = out.ok_or_else(|| size_mismatch(fname, &e.filename))?;
             if out.len() != ulen {
@@ -1139,12 +1187,13 @@ fn crc_mismatch(fname: &[u8], name: &[u8]) -> String {
 }
 
 /// Compress `data` for the entry's flags; returns the stored bytes.
-fn compress_for(flags: u32, data: &[u8]) -> Vec<u8> {
-    match flags & PHAR_ENT_COMPRESSION_MASK {
-        PHAR_ENT_COMPRESSED_GZ => crate::builtins::zlib::deflate_raw(data),
-        PHAR_ENT_COMPRESSED_BZ2 => crate::builtins::bz2::bzip_bytes(data),
-        _ => data.to_vec(),
-    }
+pub(super) fn compress_for(flags: u32, data: &[u8]) -> Result<Vec<u8>, String> {
+    let codec = match flags & PHAR_ENT_COMPRESSION_MASK {
+        PHAR_ENT_COMPRESSED_GZ => compression::Codec::Deflate,
+        PHAR_ENT_COMPRESSED_BZ2 => compression::Codec::Bzip2,
+        _ => return Ok(data.to_vec()),
+    };
+    compression::compress(codec, data)
 }
 
 // ---- flushing ---------------------------------------------------------------------------
@@ -1202,7 +1251,7 @@ pub fn flush_phar_stub(
         };
         e.crc32 = crc32fast::hash(&data);
         e.uncompressed_filesize = data.len() as u32;
-        let stored = compress_for(e.flags, &data);
+        let stored = compress_for(e.flags, &data)?;
         e.compressed_filesize = stored.len() as u32;
         e.content = Some(data);
         global_flags |= e.flags & PHAR_ENT_COMPRESSION_MASK;
@@ -1303,7 +1352,7 @@ pub fn flush_phar_stub(
         e.header_offset = 0;
         e.is_modified = false;
         if let Some(data) = pending {
-            let stored = compress_for(e.flags, &data);
+            let stored = compress_for(e.flags, &data)?;
             e.compressed_filesize = stored.len() as u32;
             data_offset += stored.len() as u64;
             body.extend_from_slice(&stored);
@@ -1655,13 +1704,19 @@ fn read_open_image(mut file: &File) -> Option<Vec<u8>> {
 
 /// The bytes entry offsets refer to. A whole-archive compressed file is
 /// decompressed once on open in Zend, so its offsets index this image.
-pub fn archive_image(fname: &[u8], compression: u32) -> Vec<u8> {
+pub fn archive_image(fname: &[u8], compression: u32) -> Result<Vec<u8>, String> {
     let raw = read_file(fname).unwrap_or_default();
-    match compression {
-        PHAR_FILE_COMPRESSED_GZ => crate::builtins::zlib::gunzip_bytes(&raw).unwrap_or(raw),
-        PHAR_FILE_COMPRESSED_BZ2 => crate::builtins::bz2::bunzip_bytes(&raw).unwrap_or(raw),
-        _ => raw,
-    }
+    let (codec, format) = match compression {
+        PHAR_FILE_COMPRESSED_GZ => (compression::Codec::Gzip, "gzipped"),
+        PHAR_FILE_COMPRESSED_BZ2 => (compression::Codec::Bzip2, "bzipped"),
+        _ => return Ok(raw),
+    };
+    compression::decompress(codec, &raw).ok_or_else(|| {
+        format!(
+            "unable to decompress {format} phar archive \"{}\"",
+            String::from_utf8_lossy(fname)
+        )
+    })
 }
 
 /// Write `data` to `fname`.
@@ -1725,7 +1780,7 @@ pub fn open_from_filename(
             String::from_utf8_lossy(fname)
         ));
     };
-    let mut a = parse(&all, fname, alias)?;
+    let mut a = parse(&all, fname, alias, Capabilities::of(vm))?;
     a.open_backing_stream(vm, Some(file));
     vm.ext.phar.prime_stream_image(&a, all, version);
     let rc = Rc::new(RefCell::new(a));
@@ -1802,7 +1857,7 @@ pub fn open_or_create(
         return Ok(a);
     }
     if let Some((all, version, file)) = read_versioned_image(fname) {
-        return match parse(&all, fname, alias) {
+        return match parse(&all, fname, alias, Capabilities::of(vm)) {
             Ok(mut a) => {
                 // `phar_open_from_fp` cannot take an alias another live archive
                 // already answers to (phar.c:1292)

@@ -21,7 +21,14 @@
 //! * `GMP version` reports 6.3.0, the GMP release `ext/gmp`'s behaviour is
 //!   modelled on; php-rs uses `num_bigint`, which has no version to report.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+#[cfg(any(
+    feature = "ext-curl",
+    feature = "ext-pgsql",
+    feature = "ext-pdo-pgsql",
+    feature = "ext-zip"
+))]
+use std::ffi::c_int;
+use std::ffi::{CStr, c_void};
 
 use crate::array::Key;
 use crate::builtins::constants::PHP_VERSION;
@@ -294,6 +301,7 @@ enum Table {
     Rows(Vec<Vec<String>>),
     /// `php_info_print_table_header(1, ...)` with no row after it (the
     /// mbstring licence banner)
+    #[cfg(feature = "ext-mbstring")]
     Header(String),
     /// `php_info_print_box_start(0)` … `php_info_print_box_end()` (Phar's
     /// credit box)
@@ -313,14 +321,17 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
     let mut v: Vec<Section> = Vec::new();
     macro_rules! section {
         ($module:expr, [ $( [ $( $cell:expr ),* ] ),* $(,)? ] $(,)?) => {
-            v.push(Section {
-                module: $module,
-                tables: vec![ Table::Rows(vec![ $( vec![ $( $cell.to_string() ),* ] ),* ]) ],
-            });
+            if vm.extension_registry().builtin_enabled($module.as_bytes()) {
+                v.push(Section {
+                    module: $module,
+                    tables: vec![ Table::Rows(vec![ $( vec![ $( $cell.to_string() ),* ] ),* ]) ],
+                });
+            }
         };
     }
 
     section!("bcmath", [["BCMath support", "enabled"]]);
+    #[cfg(feature = "ext-bz2")]
     section!(
         "bz2",
         [
@@ -333,6 +344,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
     section!("calendar", [["Calendar support", "enabled"]]);
     section!("Core", [["PHP Version", PHP_VERSION]]);
     section!("ctype", [["ctype functions", "enabled"]]);
+    #[cfg(feature = "ext-curl")]
     v.push(Section {
         module: "curl",
         tables: vec![Table::Rows(curl_rows())],
@@ -341,26 +353,29 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
         module: "date",
         tables: vec![Table::Rows(date_rows(vm))],
     });
-    let mut dom_rows = vec![
-        row(&["DOM/XML", "enabled"]),
-        row(&["DOM/XML API Version", "20031129"]),
-        row(&["libxml Version", &constant_str(vm, "LIBXML_DOTTED_VERSION")]),
-    ];
-    for (feature, label) in [
-        (super::dom::ffi::XML_WITH_HTML, "HTML Support"),
-        (super::dom::ffi::XML_WITH_XPATH, "XPath Support"),
-        (super::dom::ffi::XML_WITH_XPTR, "XPointer Support"),
-        (super::dom::ffi::XML_WITH_SCHEMAS, "Schema Support"),
-        (super::dom::ffi::XML_WITH_SCHEMAS, "RelaxNG Support"),
-    ] {
-        if unsafe { super::dom::ffi::xmlHasFeature(feature) } != 0 {
-            dom_rows.push(row(&[label, "enabled"]));
+    #[cfg(feature = "ext-dom")]
+    {
+        let mut dom_rows = vec![
+            row(&["DOM/XML", "enabled"]),
+            row(&["DOM/XML API Version", "20031129"]),
+            row(&["libxml Version", &constant_str(vm, "LIBXML_DOTTED_VERSION")]),
+        ];
+        for (feature, label) in [
+            (super::dom::ffi::XML_WITH_HTML, "HTML Support"),
+            (super::dom::ffi::XML_WITH_XPATH, "XPath Support"),
+            (super::dom::ffi::XML_WITH_XPTR, "XPointer Support"),
+            (super::dom::ffi::XML_WITH_SCHEMAS, "Schema Support"),
+            (super::dom::ffi::XML_WITH_SCHEMAS, "RelaxNG Support"),
+        ] {
+            if unsafe { super::dom::ffi::xmlHasFeature(feature) } != 0 {
+                dom_rows.push(row(&[label, "enabled"]));
+            }
         }
+        v.push(Section {
+            module: "dom",
+            tables: vec![Table::Rows(dom_rows)],
+        });
     }
-    v.push(Section {
-        module: "dom",
-        tables: vec![Table::Rows(dom_rows)],
-    });
     section!(
         "exif",
         [
@@ -384,8 +399,19 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
     section!("filter", [["Input Validation and Filtering", "enabled"]]);
     section!(
         "ftp",
-        [["FTP support", "enabled"], ["FTPS support", "enabled"]]
+        [
+            ["FTP support", "enabled"],
+            [
+                "FTPS support",
+                if cfg!(feature = "ftp-tls") {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            ]
+        ]
     );
+    #[cfg(feature = "ext-gd")]
     section!(
         "gd",
         [
@@ -406,6 +432,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["TGA Read Support", "enabled"]
         ]
     );
+    #[cfg(feature = "ext-gettext")]
     section!("gettext", [["GetText Support", "enabled"]]);
     section!(
         "gmp",
@@ -433,6 +460,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
     section!("json", [["json support", "enabled"]]);
     // `PHP_MINFO_FUNCTION(ldap)` (ldap.c:940): the link count, then the API and
     // vendor values the linked libldap reports
+    #[cfg(feature = "ext-ldap")]
     section!(
         "ldap",
         [
@@ -478,6 +506,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["libmbfl version", MBFL_VERSION]
         ]
     );
+    #[cfg(feature = "ext-openssl")]
     section!(
         "openssl",
         [
@@ -502,6 +531,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["PDO drivers", call_join(vm, "pdo_drivers", ", ")]
         ]
     );
+    #[cfg(feature = "ext-pdo-dblib")]
     section!(
         "pdo_dblib",
         [
@@ -509,6 +539,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["Flavour", "freetds"]
         ]
     );
+    #[cfg(feature = "ext-pdo-mysql")]
     section!(
         "pdo_mysql",
         [
@@ -516,6 +547,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["Client API version", format!("mysqlnd {PHP_VERSION}")]
         ]
     );
+    #[cfg(feature = "ext-pdo-pgsql")]
     section!(
         "pdo_pgsql",
         [
@@ -523,6 +555,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["PostgreSQL(libpq) Version", libpq_version()]
         ]
     );
+    #[cfg(feature = "ext-pdo-sqlite")]
     section!(
         "pdo_sqlite",
         [
@@ -530,6 +563,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["SQLite Library", sqlite3_version()]
         ]
     );
+    #[cfg(feature = "ext-pgsql")]
     section!(
         "pgsql",
         [
@@ -548,7 +582,9 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
     );
     // PHP_MINFO_FUNCTION(mysqli): the sections interleave, mysqli before
     // mysqlnd, matching `module_registry` order
+    #[cfg(feature = "ext-mysqli")]
     let (mlinks, mactive, minactive) = super::mysqli::links_stats();
+    #[cfg(feature = "ext-mysqli")]
     section!(
         "mysqli",
         [
@@ -562,13 +598,12 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["Active Links", mlinks.to_string()]
         ]
     );
+    #[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
     v.push(Section {
         module: "mysqlnd",
-        tables: vec![Table::Rows(mysqlnd_rows())],
+        tables: vec![Table::Rows(mysqlnd_rows(vm))],
     });
-    // PHP_MINFO_FUNCTION(phar): the rows, then the credit box, then its INI
-    // entries. The reference build has zlib, bz2 and native OpenSSL, so the
-    // "disabled (install ...)" arms are not reachable here.
+    // PHP_MINFO_FUNCTION(phar): codec capabilities follow the request registry.
     v.push(Section {
         module: "Phar",
         tables: vec![
@@ -578,9 +613,34 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
                 row(&["Phar-based phar archives", "enabled"]),
                 row(&["Tar-based phar archives", "enabled"]),
                 row(&["ZIP-based phar archives", "enabled"]),
-                row(&["gzip compression", "enabled"]),
-                row(&["bzip2 compression", "enabled"]),
-                row(&["Native OpenSSL support", "enabled"]),
+                row(&[
+                    "gzip compression",
+                    if super::phar::zlib_loaded(vm) {
+                        "enabled"
+                    } else {
+                        "disabled (install ext/zlib)"
+                    },
+                ]),
+                row(&[
+                    "bzip2 compression",
+                    if super::phar::bz2_loaded(vm) {
+                        "enabled"
+                    } else {
+                        "disabled (install ext/bz2)"
+                    },
+                ]),
+                row(&[
+                    if cfg!(feature = "ext-openssl") {
+                        "Native OpenSSL support"
+                    } else {
+                        "OpenSSL support"
+                    },
+                    if vm.extension_registry().builtin_enabled(b"openssl") {
+                        "enabled"
+                    } else {
+                        "disabled (install ext/openssl)"
+                    },
+                ]),
             ]),
             Table::Box(vec![
                 "Phar based on pear/PHP_Archive, original concept by Davey Shafik.",
@@ -593,6 +653,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
     // ext/random has no info_func but a version, so php_info_print_module
     // prints the Version row and then its (empty) INI table
     section!("random", [["Version", PHP_VERSION]]);
+    #[cfg(feature = "ext-readline")]
     section!(
         "readline",
         [
@@ -627,6 +688,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
         ]
     );
     section!("sockets", [["Sockets Support", "enabled"]]);
+    #[cfg(feature = "ext-sodium")]
     section!(
         "sodium",
         [
@@ -644,6 +706,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["Classes", classes]
         ]
     );
+    #[cfg(feature = "ext-sqlite3")]
     section!(
         "sqlite3",
         [
@@ -676,14 +739,17 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
     );
     section!("xmlreader", [["XMLReader", "enabled"]]);
     section!("xmlwriter", [["XMLWriter", "enabled"]]);
+    #[cfg(feature = "ext-xsl")]
     v.push(Section {
         module: "xsl",
         tables: vec![Table::Rows(xsl_rows())],
     });
+    #[cfg(feature = "ext-zip")]
     v.push(Section {
         module: "zip",
         tables: vec![Table::Rows(zip_rows())],
     });
+    #[cfg(feature = "ext-zlib")]
     section!(
         "zlib",
         [
@@ -697,15 +763,33 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
 
     // mbstring's second and third tables (`PHP_MINFO(mbstring)` is followed by
     // `PHP_MINFO(mb_regex)`)
-    let mb = v.iter_mut().find(|s| s.module == "mbstring").unwrap();
-    mb.tables.push(Table::Header(MBSTRING_DOC.to_string()));
-    mb.tables.push(Table::Rows(vec![
-        row(&["Multibyte (japanese) regex support", "enabled"]),
-        row(&["Multibyte regex (oniguruma) version", &oniguruma_version()]),
-    ]));
+    #[cfg(feature = "ext-mbstring")]
+    if let Some(mb) = v.iter_mut().find(|s| s.module == "mbstring") {
+        mb.tables.push(Table::Header(MBSTRING_DOC.to_string()));
+        mb.tables.push(Table::Rows(vec![
+            row(&["Multibyte (japanese) regex support", "enabled"]),
+            row(&["Multibyte regex (oniguruma) version", &oniguruma_version()]),
+        ]));
+    }
+    v.retain(|section| {
+        vm.extension_registry()
+            .builtin_enabled(section.module.as_bytes())
+    });
+    for module in vm
+        .extension_registry()
+        .definitions()
+        .iter()
+        .filter(|module| !module.is_builtin())
+    {
+        v.push(Section {
+            module: module.name,
+            tables: vec![Table::Rows(vec![row(&["Version", module.version()])])],
+        });
+    }
     v
 }
 
+#[cfg(feature = "ext-mbstring")]
 const MBSTRING_DOC: &str = "mbstring extension makes use of \"streamable kanji code \
 filter and converter\", which is distributed under the GNU Lesser General Public License \
 version 2.1.";
@@ -719,7 +803,13 @@ const URIPARSER_VERSION: &str = "1.0.2";
 
 // ---- rows that need library calls ----------------------------------------------------------
 
-pub(super) fn mysqlnd_rows() -> Vec<Vec<String>> {
+#[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
+pub(super) fn mysqlnd_rows(vm: &Vm) -> Vec<Vec<String>> {
+    let interfaces = ["mysqli", "pdo_mysql"]
+        .into_iter()
+        .filter(|name| vm.extension_registry().builtin_enabled(name.as_bytes()))
+        .collect::<Vec<_>>()
+        .join(",");
     vec![
         row(&["mysqlnd", "enabled"]),
         row(&["Version", super::mysqli::mysqlnd_version()]),
@@ -738,44 +828,54 @@ pub(super) fn mysqlnd_rows() -> Vec<Vec<String>> {
 auth_plugin_mysql_clear_password,auth_plugin_caching_sha2_password,\
 auth_plugin_sha256_password",
         ]),
-        row(&["API Extensions", "mysqli,pdo_mysql"]),
+        row(&["API Extensions", &interfaces]),
     ]
 }
 
 /// Linked versions used by tools that check the runtime platform.
 pub fn platform_library_versions() -> Vec<(&'static str, String)> {
     let pcre = pcre2_config_string(pcre2_sys::PCRE2_CONFIG_VERSION);
+    #[cfg(feature = "ext-bz2")]
     let bz2 = bzlib_version();
+    #[allow(unused_mut)] // Optional providers append their native versions below.
     let mut libraries = vec![
         ("lib-date-zoneinfo", timezone_database_version()),
         ("lib-fileinfo-libmagic", magic_version()),
+        #[cfg(feature = "ext-gd")]
         ("lib-gd", gd_version()),
         ("lib-gmp", stub_string("GMP_VERSION")),
         ("lib-iconv", stub_string("ICONV_VERSION")),
+        #[cfg(feature = "ext-libxml")]
         ("lib-libxml", unsafe {
             CStr::from_ptr(crate::builtins::xml::php_xml_shim_libxml_dotted_version())
                 .to_string_lossy()
                 .into_owned()
         }),
+        #[cfg(feature = "ext-xsl")]
         (
             "lib-libxslt",
             numeric_library_version(unsafe {
                 crate::builtins::xsl::ffi::php_xsl_shim_libxslt_version()
             }),
         ),
+        #[cfg(feature = "ext-xsl")]
         (
             "lib-libxslt-libxml",
             numeric_library_version(unsafe {
                 crate::builtins::xsl::ffi::php_xsl_shim_libxml_version()
             }),
         ),
+        #[cfg(feature = "ext-mbstring")]
         ("lib-mbstring-libmbfl", MBFL_VERSION.into()),
+        #[cfg(feature = "ext-bz2")]
         (
             "lib-bz2",
             bz2.split(',').next().unwrap_or_default().to_owned(),
         ),
         ("lib-date-timelib", TIMELIB_ASCII_VERSION.to_owned()),
+        #[cfg(feature = "ext-sodium")]
         ("lib-libsodium", sodium_version()),
+        #[cfg(feature = "ext-mbstring")]
         ("lib-mbstring-oniguruma", oniguruma_version()),
         (
             "lib-pcre",
@@ -788,19 +888,27 @@ pub fn platform_library_versions() -> Vec<(&'static str, String)> {
             "lib-pcre-unicode",
             pcre2_config_string(pcre2_sys::PCRE2_CONFIG_UNICODE_VERSION),
         ),
+        #[cfg(feature = "ext-pdo-pgsql")]
         ("lib-pdo-pgsql-libpq", libpq_version()),
+        #[cfg(feature = "ext-pdo-sqlite")]
         ("lib-pdo-sqlite-sqlite", sqlite3_version()),
+        #[cfg(feature = "ext-pgsql")]
         ("lib-pgsql-libpq", libpq_version()),
+        #[cfg(feature = "ext-sqlite3")]
         ("lib-sqlite3-sqlite", sqlite3_version()),
+        #[cfg(feature = "ext-zip")]
         (
             "lib-zip-libzip",
             unsafe { CStr::from_ptr(zip_libzip_version()) }
                 .to_string_lossy()
                 .into_owned(),
         ),
+        #[cfg(feature = "ext-zlib")]
         ("lib-zlib", zlib_version()),
     ];
+    #[cfg(feature = "ext-intl")]
     libraries.extend(icu_platform_versions());
+    #[cfg(feature = "ext-ldap")]
     if let Some(version) = crate::builtins::ldap::openldap_version() {
         libraries.push(("lib-ldap-openldap", version));
     }
@@ -823,6 +931,7 @@ fn stub_string(name: &str) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(feature = "ext-intl")]
 fn icu_platform_versions() -> Vec<(&'static str, String)> {
     use crate::builtins::intl::icu;
     let dotted = |parts: &[u8], min: usize| {
@@ -864,12 +973,14 @@ fn icu_platform_versions() -> Vec<(&'static str, String)> {
     versions
 }
 
+#[cfg(feature = "ext-bz2")]
 fn bzlib_version() -> String {
     unsafe { CStr::from_ptr(BZ2_bzlibVersion()) }
         .to_string_lossy()
         .into_owned()
 }
 
+#[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
 fn sqlite3_version() -> String {
     unsafe { CStr::from_ptr(sqlite3_libversion()) }
         .to_string_lossy()
@@ -877,6 +988,7 @@ fn sqlite3_version() -> String {
 }
 
 /// `pdo_libpq_version` (ext/pdo_pgsql/pgsql_driver.c:453).
+#[cfg(any(feature = "ext-pgsql", feature = "ext-pdo-pgsql"))]
 fn libpq_version() -> String {
     let version = unsafe { PQlibVersion() };
     let major = version / 10000;
@@ -894,6 +1006,7 @@ fn magic_version() -> String {
     format!("{}.{}", raw / 100, raw % 100)
 }
 
+#[cfg(feature = "ext-gd")]
 fn gd_version() -> String {
     let p = unsafe { gdVersionString() };
     if p.is_null() {
@@ -903,6 +1016,7 @@ fn gd_version() -> String {
     }
 }
 
+#[cfg(feature = "ext-sodium")]
 fn sodium_version() -> String {
     let p = unsafe { sodium_version_string() };
     if p.is_null() {
@@ -912,6 +1026,7 @@ fn sodium_version() -> String {
     }
 }
 
+#[cfg(feature = "ext-zlib")]
 fn zlib_version() -> String {
     unsafe { CStr::from_ptr(libz_sys::zlibVersion()) }
         .to_string_lossy()
@@ -919,6 +1034,7 @@ fn zlib_version() -> String {
 }
 
 /// `onig_version()`, from the Oniguruma php-rs links for mbregex.
+#[cfg(feature = "ext-mbstring")]
 fn oniguruma_version() -> String {
     unsafe { CStr::from_ptr(onig_sys::onig_version()) }
         .to_string_lossy()
@@ -927,6 +1043,7 @@ fn oniguruma_version() -> String {
 
 /// `OpenSSL_version(OPENSSL_VERSION)`; the header text comes from the
 /// `OPENSSL_VERSION_TEXT` constant instead.
+#[cfg(feature = "native-openssl")]
 pub fn openssl_library_version() -> String {
     let p = unsafe { openssl_sys::OpenSSL_version(openssl_sys::OPENSSL_VERSION) };
     if p.is_null() {
@@ -936,7 +1053,13 @@ pub fn openssl_library_version() -> String {
     }
 }
 
+#[cfg(not(feature = "native-openssl"))]
+pub fn openssl_library_version() -> String {
+    String::new()
+}
+
 /// `php_openssl_get_conf_filename()` (ext/openssl/openssl.c).
+#[cfg(feature = "ext-openssl")]
 fn openssl_conf_filename() -> String {
     for var in ["OPENSSL_CONF", "SSLEAY_CONF"] {
         if let Ok(v) = std::env::var(var) {
@@ -955,13 +1078,14 @@ fn openssl_conf_filename() -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(feature = "ext-curl")]
 fn curl_rows() -> Vec<Vec<String>> {
     let d = unsafe { curl_sys::curl_version_info(curl_sys::CURLVERSION_NOW) };
     if d.is_null() {
         return Vec::new();
     }
     let d = unsafe { &*d };
-    let c_str = |p: *const c_char| -> String {
+    let c_str = |p: *const libc::c_char| -> String {
         if p.is_null() {
             String::new()
         } else {
@@ -1013,6 +1137,7 @@ fn curl_rows() -> Vec<Vec<String>> {
 
 /// `struct feat feats[]` of `PHP_MINFO_FUNCTION(curl)` (ext/curl/interface.c),
 /// which `curl_version()`'s `feature_list` mirrors.
+#[cfg(feature = "ext-curl")]
 static CURL_FEATURES: &[(&str, c_int)] = &[
     ("AsynchDNS", curl_sys::CURL_VERSION_ASYNCHDNS),
     ("CharConv", curl_sys::CURL_VERSION_CONV),
@@ -1111,6 +1236,7 @@ fn pcre2_config_string(what: u32) -> String {
 
 /// `PHP_MINFO_FUNCTION(xsl)` (ext/xsl/php_xsl.c): libxslt reports its own and
 /// the libxml2 it was built against as `MMmmpp`.
+#[cfg(feature = "ext-xsl")]
 fn numeric_library_version(version: i32) -> String {
     format!(
         "{}.{}.{}",
@@ -1120,6 +1246,7 @@ fn numeric_library_version(version: i32) -> String {
     )
 }
 
+#[cfg(feature = "ext-xsl")]
 fn xsl_rows() -> Vec<Vec<String>> {
     let libxslt = unsafe { crate::builtins::xsl::ffi::php_xsl_shim_libxslt_version() };
     let libxml = unsafe { crate::builtins::xsl::ffi::php_xsl_shim_libxml_version() };
@@ -1139,6 +1266,7 @@ fn xsl_rows() -> Vec<Vec<String>> {
 /// `PHP_MINFO_FUNCTION(zip)` (ext/zip/php_zip.c). php-src prints both libzip
 /// versions only when the headers differ from the linked library; here they
 /// are the same release, so a single row is printed.
+#[cfg(feature = "ext-zip")]
 fn zip_rows() -> Vec<Vec<String>> {
     let lib = unsafe { CStr::from_ptr(zip_libzip_version()) }
         .to_string_lossy()
@@ -1268,6 +1396,7 @@ fn hash_engine_names(vm: &mut Vm) -> String {
 }
 
 /// `readline_info($what)`.
+#[cfg(feature = "ext-readline")]
 fn call_str(vm: &mut Vm, name: &str, what: &str) -> String {
     let r = vm.call_value(
         &Zval::Str(ZStr::from(name)),
@@ -1442,47 +1571,7 @@ fn php_uname_a() -> String {
 fn print_modules(p: &mut Printer) {
     let v = sections(p.vm);
     for s in &v {
-        if p.text {
-            p.table_start();
-            p.header(&[s.module]);
-            p.table_end();
-        } else {
-            let anchor = s.module.to_ascii_lowercase();
-            p.put("<h2><a name=\"module_");
-            p.put(&anchor);
-            p.put("\" href=\"#module_");
-            p.put(&anchor);
-            p.put("\">");
-            p.put(s.module);
-            p.put("</a></h2>\n");
-        }
-        for table in &s.tables {
-            // `box_start` has its own `table_start` (info.c), so it must not
-            // be wrapped in one
-            if let Table::Box(lines) = table {
-                p.box_start(false);
-                for (i, line) in lines.iter().enumerate() {
-                    if i > 0 {
-                        p.put(if p.text { "\n" } else { "<br />" });
-                    }
-                    p.put(line);
-                }
-                p.box_end();
-                continue;
-            }
-            p.table_start();
-            match table {
-                Table::Rows(rows) => {
-                    for r in rows {
-                        p.row(r);
-                    }
-                }
-                Table::Header(h) => p.header(&[h]),
-                Table::Box(_) => unreachable!(),
-            }
-            p.table_end();
-        }
-        display_ini_entries(p, s.module);
+        print_module_section(p, s);
         if p.vm.exception.is_some() {
             return;
         }
@@ -1493,18 +1582,113 @@ fn print_modules(p: &mut Printer) {
     p.table_end();
 }
 
+fn print_module_section(p: &mut Printer, s: &Section) {
+    if p.text {
+        p.table_start();
+        p.header(&[s.module]);
+        p.table_end();
+    } else {
+        let anchor = s.module.to_ascii_lowercase();
+        p.put("<h2><a name=\"module_");
+        p.put(&anchor);
+        p.put("\" href=\"#module_");
+        p.put(&anchor);
+        p.put("\">");
+        p.put(s.module);
+        p.put("</a></h2>\n");
+    }
+    for table in &s.tables {
+        // `box_start` has its own `table_start` (info.c), so it must not
+        // be wrapped in one
+        if let Table::Box(lines) = table {
+            p.box_start(false);
+            for (i, line) in lines.iter().enumerate() {
+                if i > 0 {
+                    p.put(if p.text { "\n" } else { "<br />" });
+                }
+                p.put(line);
+            }
+            p.box_end();
+            continue;
+        }
+        p.table_start();
+        match table {
+            Table::Rows(rows) => {
+                for r in rows {
+                    p.row(r);
+                }
+            }
+            #[cfg(feature = "ext-mbstring")]
+            Table::Header(h) => p.header(&[h]),
+            Table::Box(_) => unreachable!(),
+        }
+        p.table_end();
+    }
+    display_ini_entries(p, s.module);
+}
+
+pub(crate) fn print_custom_extension(vm: &mut Vm, name: &[u8]) {
+    let Some(module) = vm.extension_registry().find(name).copied() else {
+        return;
+    };
+    let section = Section {
+        module: module.name,
+        tables: vec![Table::Rows(vec![row(&["Version", module.version()])])],
+    };
+    let text = vm.sapi_name != "cli-server";
+    let mut printer = Printer {
+        out: Vec::new(),
+        text,
+        vm,
+    };
+    print_module_section(&mut printer, &section);
+    let out = std::mem::take(&mut printer.out);
+    printer.vm.output_write(&out);
+}
+
 /// `display_ini_entries` (main/php_ini.c:111): a three-column table of the
 /// module's directives, or nothing when it registered none.
 fn display_ini_entries(p: &mut Printer, module: &str) {
-    let rows: Vec<(&str, Option<String>, Option<String>)> = INI_TABLE
-        .iter()
-        .filter(|(_, m, _)| *m == module)
-        .map(|(name, _, kind)| {
-            let local = render_ini(*kind, &ini_value(p.vm, name));
-            let master = render_ini(*kind, &ini_master_value(p.vm, name));
-            (*name, local, master)
-        })
-        .collect();
+    let custom =
+        p.vm.extension_registry()
+            .find(module.as_bytes())
+            .filter(|module| !module.is_builtin())
+            .map(|module| module.ini);
+    let rows: Vec<(&str, Option<String>, Option<String>)> = if let Some(entries) = custom {
+        entries
+            .iter()
+            .filter(|entry| p.vm.native_ini.masters.contains_key(entry.name))
+            .map(|entry| {
+                let local =
+                    p.vm.ini
+                        .get(entry.name.as_bytes())
+                        .map(|value| value.to_string_lossy())
+                        .unwrap_or_default();
+                let master =
+                    p.vm.native_ini
+                        .masters
+                        .get(entry.name)
+                        .and_then(Option::as_ref)
+                        .map(|value| value.to_string_lossy())
+                        .unwrap_or_default();
+                (
+                    entry.name,
+                    render_ini(IniKind::Raw, &local),
+                    render_ini(IniKind::Raw, &master),
+                )
+            })
+            .collect()
+    } else {
+        INI_TABLE
+            .iter()
+            .filter(|(_, m, _)| *m == module)
+            .map(|(name, _, kind)| {
+                let local = render_ini(*kind, &ini_value(p.vm, name));
+                let master = render_ini(*kind, &ini_master_value(p.vm, name));
+                (*name, local, master)
+            })
+            .collect()
+    };
     if rows.is_empty() {
         return;
     }
@@ -2234,28 +2418,38 @@ static CREDITS_MODULES: &[(&str, &str)] = &[
 
 // ---- library bindings ---------------------------------------------------------------------
 
+#[cfg(feature = "ext-bz2")]
 #[link(name = "bz2")]
 unsafe extern "C" {
     /// `BZ2_bzlibVersion` (ext/bz2 links `-lbz2`).
-    fn BZ2_bzlibVersion() -> *const c_char;
+    fn BZ2_bzlibVersion() -> *const libc::c_char;
 }
 
 unsafe extern "C" {
-    fn sqlite3_libversion() -> *const c_char;
+    #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
+    fn sqlite3_libversion() -> *const libc::c_char;
+    #[cfg(any(feature = "ext-pgsql", feature = "ext-pdo-pgsql"))]
     fn PQlibVersion() -> c_int;
-    fn zip_libzip_version() -> *const c_char;
+    #[cfg(feature = "ext-zip")]
+    fn zip_libzip_version() -> *const libc::c_char;
+    #[cfg(feature = "ext-zip")]
     fn zip_compression_method_supported(method: i32, compress: c_int) -> c_int;
+    #[cfg(feature = "ext-zip")]
     fn zip_encryption_method_supported(method: u16, encode: c_int) -> c_int;
-    fn gdVersionString() -> *const c_char;
-    fn sodium_version_string() -> *const c_char;
+    #[cfg(feature = "ext-gd")]
+    fn gdVersionString() -> *const libc::c_char;
+    #[cfg(feature = "ext-sodium")]
+    fn sodium_version_string() -> *const libc::c_char;
 }
 
 // The openssl-sys bindings omit X509_get_default_cert_area.
+#[cfg(feature = "ext-openssl")]
 unsafe extern "C" {
-    fn X509_get_default_cert_area() -> *const c_char;
+    fn X509_get_default_cert_area() -> *const libc::c_char;
 }
 
-fn openssl_default_cert_area() -> *const c_char {
+#[cfg(feature = "ext-openssl")]
+fn openssl_default_cert_area() -> *const libc::c_char {
     unsafe { X509_get_default_cert_area() }
 }
 

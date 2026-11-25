@@ -9,6 +9,25 @@ use crate::object::{IterHandle, ZObj};
 use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::{ZRef, ZStr, Zval};
 
+/// Native iterator adapters precede ordinary Iterator method dispatch.
+fn call_iterator_method(vm: &mut Vm, object: &ZObj, name: &[u8]) -> Option<Zval> {
+    if crate::builtins::datetime::is_period_iter(object) {
+        return crate::builtins::datetime::period_iter_call(vm, object, name);
+    }
+    #[cfg(feature = "ext-intl")]
+    if crate::builtins::intl::resourcebundle::is_rb_iter(object) {
+        return crate::builtins::intl::resourcebundle::iter_call(vm, object, name);
+    }
+    if crate::builtins::pdo::is_pdo_iter(object) {
+        return crate::builtins::pdo::iter_call(vm, object, name);
+    }
+    #[cfg(feature = "ext-mysqli")]
+    if crate::builtins::mysqli::is_result_iter(object) {
+        return crate::builtins::mysqli::iter_call(vm, object, name);
+    }
+    crate::builtins::spl_iterators::fe_call(vm, object, name)
+}
+
 /// One entry of an object's foreach key list: the property-table key, the
 /// key the loop body sees, and the property info when it came from the
 /// declared table (a dynamic property has none).
@@ -99,6 +118,7 @@ pub enum FeIter {
     },
     /// DOM's own C iterator (`php_dom_get_iterator`): foreach uses the class's
     /// get_iterator handler, so no visible InternalIterator is allocated.
+    #[cfg(feature = "ext-libxml")]
     DomList {
         list: ZObj,
         index: i64,
@@ -334,6 +354,7 @@ impl Vm {
                     // `php_dom_get_iterator`: DOM list classes hand the engine
                     // their own iterator, so foreach never creates the visible
                     // InternalIterator `getIterator()` would.
+                    #[cfg(feature = "ext-libxml")]
                     if crate::builtins::dom::nodelist::is_list(&o)
                         && !crate::builtins::dom::nodelist::is_token_list(&o)
                     {
@@ -352,6 +373,7 @@ impl Vm {
                         self.set_iter(
                             fi,
                             slot,
+                            #[cfg(feature = "ext-libxml")]
                             FeIter::DomList {
                                 list: o,
                                 index: 0,
@@ -475,17 +497,7 @@ impl Vm {
                     // builds the first view, and var_dump prints handles, so
                     // the order is observable.
                     let h = IterHandle::take();
-                    if crate::builtins::datetime::is_period_iter(&it) {
-                        crate::builtins::datetime::period_iter_call(self, &it, b"rewind");
-                    } else if crate::builtins::intl::resourcebundle::is_rb_iter(&it) {
-                        crate::builtins::intl::resourcebundle::iter_call(self, &it, b"rewind");
-                    } else if crate::builtins::pdo::is_pdo_iter(&it) {
-                        crate::builtins::pdo::iter_call(self, &it, b"rewind");
-                    } else if crate::builtins::mysqli::is_result_iter(&it) {
-                        crate::builtins::mysqli::iter_call(self, &it, b"rewind");
-                    } else {
-                        crate::builtins::spl_iterators::fe_call(self, &it, b"rewind");
-                    }
+                    call_iterator_method(self, &it, b"rewind");
                     if self.exception.is_some() {
                         return;
                     }
@@ -1145,6 +1157,7 @@ impl Vm {
                 *first = false;
                 ahead.clone().map(|v| (Zval::Long(*pos), v))
             }
+            #[cfg(feature = "ext-libxml")]
             FeIter::DomList {
                 list,
                 index,
@@ -1177,21 +1190,7 @@ impl Vm {
                 // a RecursiveIteratorIterator subclass with a C-level iterator
                 // runs these without a call frame (zend_user_it_* vs
                 // spl_recursive_it_*); DatePeriod's iterator is frame-free too
-                let call = |vm: &mut Vm, name: &[u8]| {
-                    if crate::builtins::datetime::is_period_iter(obj) {
-                        return crate::builtins::datetime::period_iter_call(vm, obj, name);
-                    }
-                    if crate::builtins::intl::resourcebundle::is_rb_iter(obj) {
-                        return crate::builtins::intl::resourcebundle::iter_call(vm, obj, name);
-                    }
-                    if crate::builtins::pdo::is_pdo_iter(obj) {
-                        return crate::builtins::pdo::iter_call(vm, obj, name);
-                    }
-                    if crate::builtins::mysqli::is_result_iter(obj) {
-                        return crate::builtins::mysqli::iter_call(vm, obj, name);
-                    }
-                    crate::builtins::spl_iterators::fe_call(vm, obj, name)
-                };
+                let call = |vm: &mut Vm, name: &[u8]| call_iterator_method(vm, obj, name);
                 if !*first {
                     call(self, b"next");
                     if self.exception.is_some() {

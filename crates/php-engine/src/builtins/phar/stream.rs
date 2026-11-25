@@ -184,7 +184,17 @@ pub fn open(
                 return None;
             }
         };
-        let raw = vm.ext.phar.stream_image(&a.borrow());
+        let image = vm.ext.phar.stream_image(&a.borrow());
+        let raw = match image {
+            Ok(raw) => raw,
+            Err(message) => {
+                vm.warn(format!(
+                    "{fname}({}): Failed to open stream: {message}",
+                    String::from_utf8_lossy(url)
+                ));
+                return None;
+            }
+        };
         let halt = a.borrow().halt_offset as usize;
         let stub = raw[..halt.min(raw.len())].to_vec();
         let mut o = Opened::new(
@@ -225,7 +235,17 @@ pub fn open(
         a.borrow_mut().open_backing_stream(vm, None);
     }
     // read the entry up front: the whole archive image is the source
-    let raw = vm.ext.phar.stream_image(&a.borrow());
+    let image = vm.ext.phar.stream_image(&a.borrow());
+    let raw = match image {
+        Ok(raw) => raw,
+        Err(message) => {
+            vm.warn(format!(
+                "{fname}({}): Failed to open stream: {message}",
+                String::from_utf8_lossy(url)
+            ));
+            return None;
+        }
+    };
     let validation = {
         let archive = a.borrow();
         archive.find(&name).map(|entry| {
@@ -445,10 +465,17 @@ impl PharStream {
         }
         if let Err(e) = flush(vm, &self.archive) {
             vm.warn(e);
+            return;
         }
-        self.dirty = false;
-        self.raw = vm.ext.phar.stream_image(&self.archive.borrow());
-        self.decoded = None;
+        let image = vm.ext.phar.stream_image(&self.archive.borrow());
+        match image {
+            Ok(image) => {
+                self.raw = image;
+                self.decoded = None;
+                self.dirty = false;
+            }
+            Err(message) => vm.warn(message),
+        }
     }
 }
 

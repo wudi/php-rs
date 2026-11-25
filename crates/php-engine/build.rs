@@ -60,6 +60,7 @@ fn module_of(path: &Path) -> String {
         Some("simplexml") => "SimpleXML".into(),
         // ext/pdo_sqlite is its own module, not part of pdo
         _ if base.starts_with("ext_pdo_sqlite") => "pdo_sqlite".into(),
+        _ if base.starts_with("ext_pdo_mysql") => "pdo_mysql".into(),
         _ if base.starts_with("ext_pdo_dblib") => "pdo_dblib".into(),
         _ if base.starts_with("ext_pdo_odbc") => "PDO_ODBC".into(),
         _ if base.starts_with("ext_pdo_pgsql") => "pdo_pgsql".into(),
@@ -270,6 +271,7 @@ fn build_dom() {
     b.flag_if_supported("-Wno-deprecated-declarations");
     for f in [
         "dom_compat.c",
+        "xpath_compat.c",
         "css_compat.c",
         "css_selectors.c",
         "html_diagnostics.c",
@@ -401,10 +403,18 @@ fn build_pdo_mysql() {
 fn main() {
     build_timelib();
     build_lexbor();
-    build_xml();
-    build_dom();
-    build_xsl();
-    build_pdo_mysql();
+    if std::env::var_os("CARGO_FEATURE_EXT_LIBXML").is_some() {
+        build_xml();
+        build_dom();
+    }
+    if std::env::var_os("CARGO_FEATURE_EXT_XSL").is_some() {
+        build_xsl();
+    }
+    if std::env::var_os("CARGO_FEATURE_EXT_MYSQLI").is_some()
+        || std::env::var_os("CARGO_FEATURE_EXT_PDO_MYSQL").is_some()
+    {
+        build_pdo_mysql();
+    }
     // dns_get_record/dns_get_mx use libresolv's res_search, like dns.c
     if cfg!(target_os = "macos") || cfg!(target_os = "linux") {
         println!("cargo:rustc-link-lib=resolv");
@@ -413,46 +423,48 @@ fn main() {
     // (`otool -L /opt/homebrew/bin/php | grep intl`). macOS has no system
     // libintl, so Homebrew's copy is the only one that can match.
     let linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
-    if !linux {
+    if !linux && std::env::var_os("CARGO_FEATURE_EXT_GETTEXT").is_some() {
         println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gettext/lib");
         println!("cargo:rustc-link-lib=intl");
     }
-    // Use the reference's ICU release on macOS and the distro ICU on Linux.
-    // ICU renames every symbol with a `_<major>` suffix; builtins/intl/icu.rs
-    // builds its `link_name`s from this.
-    let icu_include = if linux {
-        "/usr/include"
-    } else {
-        "/opt/homebrew/opt/icu4c@79/include"
-    };
-    if !linux {
-        println!("cargo:rustc-link-search=native=/opt/homebrew/opt/icu4c@79/lib");
-    }
-    println!("cargo:rustc-link-lib=icui18n");
-    println!("cargo:rustc-link-lib=icuuc");
-    let icu_major = fs::read_to_string(format!("{icu_include}/unicode/uvernum.h"))
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("#define U_ICU_VERSION_MAJOR_NUM "))
-                .map(|v| v.trim().to_string())
-        })
-        .unwrap_or_else(|| "79".into());
-    println!("cargo:rustc-env=PHPRS_ICU_SYMSUFFIX=_{icu_major}");
-    println!("cargo:rerun-if-changed={icu_include}/unicode/uvernum.h");
-    // TimeZone/MessageFormat have no C entry points; shim/intl_shim.cpp calls
-    // the same C++ classes php-src does.
-    let mut b = cc::Build::new();
-    b.cpp(true)
-        .include(icu_include)
-        .flag_if_supported("-std=c++17")
-        .file("shim/intl_shim.cpp")
-        .warnings(false)
-        .opt_level(2);
-    println!("cargo:rerun-if-changed=shim/intl_shim.cpp");
-    b.compile("intl_shim");
-    if cfg!(target_os = "macos") {
-        println!("cargo:rustc-link-lib=c++");
+    if std::env::var_os("CARGO_FEATURE_EXT_INTL").is_some() {
+        // Use the reference's ICU release on macOS and the distro ICU on Linux.
+        // ICU renames every symbol with a `_<major>` suffix; builtins/intl/icu.rs
+        // builds its `link_name`s from this.
+        let icu_include = if linux {
+            "/usr/include"
+        } else {
+            "/opt/homebrew/opt/icu4c@79/include"
+        };
+        if !linux {
+            println!("cargo:rustc-link-search=native=/opt/homebrew/opt/icu4c@79/lib");
+        }
+        println!("cargo:rustc-link-lib=icui18n");
+        println!("cargo:rustc-link-lib=icuuc");
+        let icu_major = fs::read_to_string(format!("{icu_include}/unicode/uvernum.h"))
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("#define U_ICU_VERSION_MAJOR_NUM "))
+                    .map(|v| v.trim().to_string())
+            })
+            .unwrap_or_else(|| "79".into());
+        println!("cargo:rustc-env=PHPRS_ICU_SYMSUFFIX=_{icu_major}");
+        println!("cargo:rerun-if-changed={icu_include}/unicode/uvernum.h");
+        // TimeZone/MessageFormat have no C entry points; shim/intl_shim.cpp calls
+        // the same C++ classes php-src does.
+        let mut b = cc::Build::new();
+        b.cpp(true)
+            .include(icu_include)
+            .flag_if_supported("-std=c++17")
+            .file("shim/intl_shim.cpp")
+            .warnings(false)
+            .opt_level(2);
+        println!("cargo:rerun-if-changed=shim/intl_shim.cpp");
+        b.compile("intl_shim");
+        if cfg!(target_os = "macos") {
+            println!("cargo:rustc-link-lib=c++");
+        }
     }
     let dir = Path::new("stubs");
     println!("cargo:rerun-if-changed=stubs");
@@ -740,85 +752,107 @@ fn main() {
         println!("cargo:rustc-link-search=native={dir}");
     }
 
-    // libzip is not a system library on macOS; the reference PHP links
-    // Homebrew's. shortcut: only /opt/homebrew is checked; set ZIP_LIB_DIR for
-    // any other install.
-    let zip_lib = std::env::var("ZIP_LIB_DIR")
-        .ok()
-        .filter(|p| Path::new(p).join("libzip.dylib").exists())
-        .or_else(|| {
-            let brew = "/opt/homebrew/lib";
-            Path::new(brew)
-                .join("libzip.dylib")
-                .exists()
-                .then(|| brew.to_string())
-        });
-    if let Some(dir) = zip_lib {
-        println!("cargo:rustc-link-search=native={dir}");
-    }
-    println!("cargo:rustc-link-lib=zip");
-
-    // Homebrew's libsqlite3 first: pkg-config resolves an SDK copy whose
-    // version differs from the one the reference PHP links and reports.
-    // shortcut: only /opt/homebrew is checked; set SQLITE3_LIB_DIR for any
-    // other install.
-    let sqlite_lib = std::env::var("SQLITE3_LIB_DIR")
-        .ok()
-        .filter(|p| Path::new(p).join("libsqlite3.dylib").exists())
-        .or_else(|| {
-            let brew = "/opt/homebrew/opt/sqlite/lib";
-            Path::new(brew)
-                .join("libsqlite3.dylib")
-                .exists()
-                .then(|| brew.to_string())
-        });
-    if let Some(dir) = sqlite_lib {
-        println!("cargo:rustc-link-search=native={dir}");
-    }
-
-    // Prefer Homebrew's libsodium on macOS. On Linux the linker uses the
-    // distro version unless SODIUM_LIB_DIR points to a newer installation.
-    println!("cargo:rerun-if-env-changed=SODIUM_LIB_DIR");
-    let sodium_lib = std::env::var("SODIUM_LIB_DIR")
-        .ok()
-        .filter(|p| {
-            let name = if linux {
-                "libsodium.so"
-            } else {
-                "libsodium.dylib"
-            };
-            Path::new(p).join(name).exists()
-        })
-        .or_else(|| {
-            let brew = "/opt/homebrew/opt/libsodium/lib";
-            Path::new(brew)
-                .join("libsodium.dylib")
-                .exists()
-                .then(|| brew.to_string())
-        });
-    match sodium_lib {
-        Some(dir) if linux => {
-            // Other native libraries can add the system library directory
-            // earlier in the linker search path. Give this override a
-            // distinct link name while retaining the library's ELF SONAME.
-            let lib = Path::new(&dir).join("libsodium.so");
-            let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-            let alias = out.join("libphprs_sodium.so");
-            match fs::remove_file(&alias) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => panic!("cannot remove {}: {error}", alias.display()),
-            }
-            std::os::unix::fs::symlink(fs::canonicalize(&lib).unwrap(), &alias).unwrap();
-            println!("cargo:rerun-if-changed={}", lib.display());
-            println!("cargo:rustc-link-search=native={}", out.display());
-            println!("cargo:rustc-link-lib=phprs_sodium");
-        }
-        Some(dir) => {
+    if std::env::var_os("CARGO_FEATURE_EXT_ZIP").is_some() {
+        println!("cargo:rerun-if-env-changed=ZIP_LIB_DIR");
+        // libzip is not a system library on macOS; the reference PHP links
+        // Homebrew's. shortcut: only /opt/homebrew is checked; set ZIP_LIB_DIR for
+        // any other install.
+        let zip_lib = std::env::var("ZIP_LIB_DIR")
+            .ok()
+            .filter(|p| {
+                Path::new(p)
+                    .join(if linux { "libzip.so" } else { "libzip.dylib" })
+                    .exists()
+            })
+            .or_else(|| {
+                let brew = "/opt/homebrew/lib";
+                Path::new(brew)
+                    .join("libzip.dylib")
+                    .exists()
+                    .then(|| brew.to_string())
+            });
+        if let Some(dir) = zip_lib {
             println!("cargo:rustc-link-search=native={dir}");
-            println!("cargo:rustc-link-lib=sodium");
         }
-        None => println!("cargo:rustc-link-lib=sodium"),
+        println!("cargo:rustc-link-lib=zip");
+    }
+
+    if std::env::var_os("CARGO_FEATURE_EXT_SQLITE3").is_some()
+        || std::env::var_os("CARGO_FEATURE_EXT_PDO_SQLITE").is_some()
+    {
+        // Homebrew's libsqlite3 first: pkg-config resolves an SDK copy whose
+        // version differs from the one the reference PHP links and reports.
+        // shortcut: only /opt/homebrew is checked; set SQLITE3_LIB_DIR for any
+        // other install.
+        println!("cargo:rerun-if-env-changed=SQLITE3_LIB_DIR");
+        let sqlite_lib = std::env::var("SQLITE3_LIB_DIR")
+            .ok()
+            .filter(|p| {
+                Path::new(p)
+                    .join(if linux {
+                        "libsqlite3.so"
+                    } else {
+                        "libsqlite3.dylib"
+                    })
+                    .exists()
+            })
+            .or_else(|| {
+                let brew = "/opt/homebrew/opt/sqlite/lib";
+                Path::new(brew)
+                    .join("libsqlite3.dylib")
+                    .exists()
+                    .then(|| brew.to_string())
+            });
+        if let Some(dir) = sqlite_lib {
+            println!("cargo:rustc-link-search=native={dir}");
+        }
+    }
+
+    if std::env::var_os("CARGO_FEATURE_EXT_SODIUM").is_some() {
+        // Prefer Homebrew's libsodium on macOS. On Linux the linker uses the
+        // distro version unless SODIUM_LIB_DIR points to a newer installation.
+        println!("cargo:rerun-if-env-changed=SODIUM_LIB_DIR");
+        let sodium_lib = std::env::var("SODIUM_LIB_DIR")
+            .ok()
+            .filter(|p| {
+                let name = if linux {
+                    "libsodium.so"
+                } else {
+                    "libsodium.dylib"
+                };
+                Path::new(p).join(name).exists()
+            })
+            .or_else(|| {
+                let brew = "/opt/homebrew/opt/libsodium/lib";
+                Path::new(brew)
+                    .join("libsodium.dylib")
+                    .exists()
+                    .then(|| brew.to_string())
+            });
+        match sodium_lib {
+            Some(dir) if linux => {
+                // Other native libraries can add the system library directory
+                // earlier in the linker search path. Give this override a
+                // distinct link name while retaining the library's ELF SONAME.
+                let lib = Path::new(&dir).join("libsodium.so");
+                let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                let alias = out.join("libphprs_sodium.so");
+                match fs::remove_file(&alias) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("cannot remove {}: {error}", alias.display()),
+                }
+                std::os::unix::fs::symlink(fs::canonicalize(&lib).unwrap(), &alias).unwrap();
+                println!("cargo:rerun-if-changed={}", lib.display());
+                println!("cargo:rustc-link-search=native={}", out.display());
+                println!("cargo:rustc-link-lib=phprs_sodium");
+            }
+            Some(dir) => {
+                println!("cargo:rustc-link-search=native={dir}");
+                println!("cargo:rustc-link-lib=sodium");
+            }
+            None => println!("cargo:rustc-link-lib=sodium"),
+        }
     }
 
     // libargon2 backs password_hash()'s Argon2i/Argon2id, the same dylib the
@@ -826,54 +860,74 @@ fn main() {
     println!("cargo:rustc-link-search=native=/opt/homebrew/opt/argon2/lib");
     println!("cargo:rustc-link-lib=argon2");
 
-    println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gd/lib");
-    println!("cargo:rustc-link-lib=gd");
-
-    // ext/pdo_dblib is FreeTDS's DB-lib, the same dylib the reference PHP links
-    // (`otool -L /opt/homebrew/bin/php | grep sybdb`). No crate wrapper exists,
-    // so the declarations live in builtins/pdo_dblib.rs.
-    println!("cargo:rustc-link-search=native=/opt/homebrew/opt/freetds/lib");
-    println!("cargo:rustc-link-lib=sybdb");
-
-    // ext/pdo_pgsql: the same libpq the reference PHP links (5.18), not the
-    // SDK's. shortcut: only /opt/homebrew is checked; set PQ_LIB_DIR for any
-    // other install.
-    let pq_lib = std::env::var("PQ_LIB_DIR")
-        .ok()
-        .filter(|p| Path::new(p).join("libpq.5.dylib").exists())
-        .or_else(|| {
-            let brew = "/opt/homebrew/opt/libpq/lib";
-            Path::new(brew)
-                .join("libpq.5.dylib")
-                .exists()
-                .then(|| brew.to_string())
-        });
-    if let Some(dir) = pq_lib {
-        println!("cargo:rustc-link-search=native={dir}");
+    if std::env::var_os("CARGO_FEATURE_EXT_GD").is_some() {
+        println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gd/lib");
+        println!("cargo:rustc-link-lib=gd");
     }
-    println!("cargo:rustc-link-lib=pq");
 
-    // ext/ldap is OpenLDAP itself: the reference links Homebrew's libldap and
-    // liblber (`otool -L /opt/homebrew/bin/php | grep ldap`), so every error
-    // string and option value comes from the same build. shortcut: only
-    // /opt/homebrew is checked; set LDAP_LIB_DIR for any other install.
-    let ldap_lib = std::env::var("LDAP_LIB_DIR")
-        .ok()
-        .filter(|p| Path::new(p).join("libldap.dylib").exists())
-        .or_else(|| {
-            let brew = "/opt/homebrew/opt/openldap/lib";
-            Path::new(brew)
-                .join("libldap.dylib")
-                .exists()
-                .then(|| brew.to_string())
-        });
-    if let Some(dir) = ldap_lib {
-        println!("cargo:rustc-link-search=native={dir}");
+    if std::env::var_os("CARGO_FEATURE_EXT_PDO_DBLIB").is_some() {
+        // ext/pdo_dblib is FreeTDS's DB-lib, the same dylib the reference PHP links
+        // (`otool -L /opt/homebrew/bin/php | grep sybdb`). No crate wrapper exists,
+        // so the declarations live in builtins/pdo_dblib.rs.
+        println!("cargo:rerun-if-env-changed=SYBDB_LIB_DIR");
+        if let Ok(dir) = std::env::var("SYBDB_LIB_DIR") {
+            println!("cargo:rustc-link-search=native={dir}");
+        } else if !linux {
+            println!("cargo:rustc-link-search=native=/opt/homebrew/opt/freetds/lib");
+        }
+        println!("cargo:rustc-link-lib=sybdb");
     }
-    println!("cargo:rustc-link-lib=ldap");
-    println!("cargo:rustc-link-lib=lber");
-    // The reference is built --with-ldap-sasl, so it links the system libsasl2
-    // (`otool -L ... | grep sasl`); libldap's SASL front end is only active in
-    // a process that has the Cyrus library loaded.
-    println!("cargo:rustc-link-lib=sasl2");
+
+    if std::env::var_os("CARGO_FEATURE_EXT_PGSQL").is_some()
+        || std::env::var_os("CARGO_FEATURE_EXT_PDO_PGSQL").is_some()
+    {
+        // ext/pdo_pgsql: the same libpq the reference PHP links (5.18), not the
+        // SDK's. shortcut: only /opt/homebrew is checked; set PQ_LIB_DIR for any
+        // other install.
+        println!("cargo:rerun-if-env-changed=PQ_LIB_DIR");
+        let pq_lib = std::env::var("PQ_LIB_DIR")
+            .ok()
+            .filter(|p| {
+                Path::new(p)
+                    .join(if linux { "libpq.so" } else { "libpq.dylib" })
+                    .exists()
+            })
+            .or_else(|| {
+                let brew = "/opt/homebrew/opt/libpq/lib";
+                Path::new(brew)
+                    .join("libpq.5.dylib")
+                    .exists()
+                    .then(|| brew.to_string())
+            });
+        if let Some(dir) = pq_lib {
+            println!("cargo:rustc-link-search=native={dir}");
+        }
+        println!("cargo:rustc-link-lib=pq");
+    }
+
+    if std::env::var_os("CARGO_FEATURE_EXT_LDAP").is_some() {
+        // ext/ldap is OpenLDAP itself: the reference links Homebrew's libldap and
+        // liblber (`otool -L /opt/homebrew/bin/php | grep ldap`), so every error
+        // string and option value comes from the same build. shortcut: only
+        // /opt/homebrew is checked; set LDAP_LIB_DIR for any other install.
+        let ldap_lib = std::env::var("LDAP_LIB_DIR")
+            .ok()
+            .filter(|p| Path::new(p).join("libldap.dylib").exists())
+            .or_else(|| {
+                let brew = "/opt/homebrew/opt/openldap/lib";
+                Path::new(brew)
+                    .join("libldap.dylib")
+                    .exists()
+                    .then(|| brew.to_string())
+            });
+        if let Some(dir) = ldap_lib {
+            println!("cargo:rustc-link-search=native={dir}");
+        }
+        println!("cargo:rustc-link-lib=ldap");
+        println!("cargo:rustc-link-lib=lber");
+        // The reference is built --with-ldap-sasl, so it links the system libsasl2
+        // (`otool -L ... | grep sasl`); libldap's SASL front end is only active in
+        // a process that has the Cyrus library loaded.
+        println!("cargo:rustc-link-lib=sasl2");
+    }
 }

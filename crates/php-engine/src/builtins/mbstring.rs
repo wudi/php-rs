@@ -11489,6 +11489,7 @@ pub(crate) fn valid_str(enc: Enc, s: &ZStr) -> bool {
 }
 
 /// `php_mb_mbchar_bytes`: byte length of the character starting at `b`.
+#[cfg(feature = "ext-mbstring")]
 pub(crate) fn char_bytes(enc: Enc, b: u8) -> usize {
     match enc.kind {
         Kind::Ucs2 | Kind::Ucs2Be | Kind::Ucs2Le => 2,

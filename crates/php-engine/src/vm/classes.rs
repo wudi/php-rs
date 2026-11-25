@@ -130,7 +130,7 @@ impl Vm {
         let lc = decl.name.to_ascii_lowercase();
         let internal = decl.flags & cflags::INTERNAL != 0;
         if self.classes.contains_key(&lc)
-            || (!internal && crate::builtins::classes::is_builtin_class(&lc))
+            || (!internal && crate::builtins::classes::is_builtin_class(self, &lc))
         {
             // `zend_class_redeclaration_error` (zend_API.c:456) names the kind
             // of the entry that already exists, not of the new declaration
@@ -140,6 +140,21 @@ impl Vm {
                 Some(p) if p.is_trait() => "trait",
                 Some(p) if p.is_enum() => "enum",
                 Some(_) => "class",
+                None if self.extension_registry().class_kind(&lc)
+                    == Some(php_ast::ClassKind::Interface) =>
+                {
+                    "interface"
+                }
+                None if self.extension_registry().class_kind(&lc)
+                    == Some(php_ast::ClassKind::Trait) =>
+                {
+                    "trait"
+                }
+                None if self.extension_registry().class_kind(&lc)
+                    == Some(php_ast::ClassKind::Enum) =>
+                {
+                    "enum"
+                }
                 None => match crate::builtins::stubs::class_stub(&lc) {
                     Some(src) if src.starts_with("interface") => "interface",
                     Some(src) if src.starts_with("trait") => "trait",
@@ -150,6 +165,9 @@ impl Vm {
             // zend_class_redeclaration_error names the existing entry, so the
             // original spelling (`stdClass`) wins over the new declaration.
             let old_name = prev.as_ref().map(|p| p.name.c_str()).unwrap_or_else(|| {
+                if let Some(definition) = self.extension_registry().class_definition(&lc) {
+                    return definition.name.to_string();
+                }
                 // a not-yet-registered internal class still reports its
                 // registry spelling (`stdClass`)
                 let lc_text = String::from_utf8_lossy(&lc).into_owned();
@@ -452,6 +470,10 @@ impl Vm {
             // only DateTime/DateTimeImmutable descendants may implement it
             if decl.kind == php_ast::ClassKind::Class
                 && ic.lcname.as_bytes() == b"datetimeinterface"
+                && self
+                    .extension_registry()
+                    .class_definition(ic.lcname.as_bytes())
+                    .is_none()
                 && decl.flags & cflags::INTERNAL == 0
             {
                 let mut anc = parent.clone();
@@ -2040,12 +2062,20 @@ impl Vm {
                 .as_ref()
                 .is_some_and(|p| p.flags & cflags::NOT_SERIALIZABLE != 0)
             || (decl.flags & cflags::INTERNAL != 0
+                && self
+                    .extension_registry()
+                    .class_definition(&lc_name)
+                    .is_none()
                 && crate::builtins::stubs::is_not_serializable(&lc_name))
         {
             flags |= cflags::NOT_SERIALIZABLE;
         }
         // `@strict-properties`: dynamic properties throw (vm/objects.rs)
         if decl.flags & cflags::INTERNAL != 0
+            && self
+                .extension_registry()
+                .class_definition(&lc_name)
+                .is_none()
             && crate::builtins::stubs::is_strict_properties(&lc_name)
         {
             flags |= cflags::NO_DYNAMIC_PROPERTIES;
@@ -3060,6 +3090,7 @@ impl Vm {
         }
         // xsltMaxDepth/xsltMaxVars are library globals, so ext/xsl fills the
         // two XSLTProcessor limits in at object creation instead of the stub
+        #[cfg(feature = "ext-xsl")]
         crate::builtins::xsl::init_class_defaults(ce, &mut defaults);
         *ce.defaults.borrow_mut() = defaults;
         ce.defaults_ready.set(true);

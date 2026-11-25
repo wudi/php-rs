@@ -50,6 +50,11 @@ impl Scan {
     fn opt(&mut self, c: char, arg: Option<String>) {
         match c {
             'a' => {
+                if !cfg!(feature = "ext-readline") {
+                    self.param_error =
+                        Some("Interactive shell (-a) requires the readline extension.");
+                    return;
+                }
                 if !self.interactive {
                     if self.mode != Mode::Standard {
                         self.param_error = Some(CONFLICT);
@@ -208,6 +213,7 @@ pub fn run_direct(s: &Scan, args: &[String]) -> ExitCode {
 
 /// `php -a` (php_cli.c:869-962): the optional script whose presence only fills
 /// the superglobals, then the interactive shell. The caller prints the banner.
+#[cfg(feature = "ext-readline")]
 pub fn run_shell(s: &Scan, args: &[String]) -> ExitCode {
     // `script_file = argv[php_optind]` unless -f set it
     let (script, rest) = match &s.script_file {
@@ -232,7 +238,10 @@ pub fn run_shell(s: &Scan, args: &[String]) -> ExitCode {
         .map(|a| ZStr::from(a.as_str()))
         .collect();
     vm.script_filename = Some(ZStr::from(script.unwrap_or_default()));
-    vm.repl_start();
+    if !vm.repl_start() {
+        vm.shutdown();
+        return ExitCode::from(vm.exit_status as u8);
+    }
     php_engine::builtins::readline::cli_shell_run(&mut vm);
     vm.shutdown();
     // request shutdown's output still runs through the shell's write hook
@@ -248,6 +257,8 @@ pub fn run_shell(s: &Scan, args: &[String]) -> ExitCode {
 /// `ini` is the command line's `-d` set, so `display_errors=0` and
 /// `fatal_error_backtraces=0` change the output the way they do under `php -l`.
 pub fn lint(path: Option<&str>, ini: &[(String, String)]) -> ExitCode {
+    // php_cli.c creates a separate request for every lint operand.
+    let _request = php_engine::RequestGuard::begin();
     let (src, name) = match path {
         Some(p) => match std::fs::read(p) {
             Ok(src) => (src, p.to_string()),
@@ -265,15 +276,22 @@ pub fn lint(path: Option<&str>, ini: &[(String, String)]) -> ExitCode {
         }
     };
     let mut vm = crate::build_vm(ini);
-    let status = vm.lint_source(&src, name.as_bytes());
-    vm.shutdown();
-    if status == 0 {
-        println!("No syntax errors detected in {name}");
-        ExitCode::SUCCESS
-    } else {
-        println!("Errors parsing {name}");
-        ExitCode::from(255)
+    if !vm.start_request() {
+        vm.shutdown();
+        return ExitCode::from(vm.exit_status as u8);
     }
+    let status = vm.lint_source(&src, name.as_bytes());
+    if status == 0 {
+        vm.output_write(format!("No syntax errors detected in {name}\n").as_bytes());
+    } else {
+        vm.output_write(format!("Errors parsing {name}\n").as_bytes());
+    }
+    vm.shutdown();
+    ExitCode::from(if status == 0 {
+        vm.exit_status as u8
+    } else {
+        255
+    })
 }
 
 /// The stdin-filter modes (`-B`/`-R`/`-F`/`-E`, php_cli.c:995): request
@@ -293,7 +311,10 @@ pub fn run_stdin(s: &Scan, args: &[String]) -> ExitCode {
         .map(|a| ZStr::from(a.as_str()))
         .collect();
     vm.script_filename = Some(ZStr::from(self_name));
-    vm.repl_start();
+    if !vm.repl_start() {
+        vm.shutdown();
+        return ExitCode::from(vm.exit_status as u8);
+    }
     if let Some(code) = &s.exec_begin {
         vm.repl_eval_named(code.as_bytes(), b"Command line begin code");
         finish_iteration(&mut vm);

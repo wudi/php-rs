@@ -27,7 +27,7 @@ impl std::fmt::Display for RequestExit {
 impl std::error::Error for RequestExit {}
 
 pub(super) struct Session {
-    vm: Vm,
+    vm: Box<Vm>,
     services: Rc<script_services::Context>,
     inventory: Option<(Option<Vec<u8>>, bool)>,
     quiet: bool,
@@ -40,10 +40,15 @@ impl Session {
         manifest: &Value,
         quiet: bool,
     ) -> Result<Self> {
-        let mut vm = php_cli::build_vm(&[]);
+        let mut vm = Box::new(php_cli::build_vm(&[]));
         vm.cwd = php_engine::zval::ZStr::from(root.as_os_str().as_encoded_bytes());
         script_services::register(&mut vm);
-        vm.repl_start();
+        if !vm.repl_start() {
+            vm.shutdown();
+            return Err(Box::new(RequestExit(std::process::ExitCode::from(
+                vm.exit_status as u8,
+            ))));
+        }
         if quiet {
             vm.capture_output();
         }

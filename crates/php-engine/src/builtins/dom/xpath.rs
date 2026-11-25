@@ -10,8 +10,8 @@ use std::rc::Rc;
 
 use super::document;
 use super::node::{class_for_node_in_doc, create_object_in, wrap_node};
+use super::xpath_callbacks as callbacks;
 use super::*;
-use crate::builtins::xsl::callbacks;
 use crate::builtins::{arg, this_obj};
 use crate::class::ClassEntry;
 use crate::object::{Extra, ZObj};

@@ -10,6 +10,7 @@ pub mod class;
 pub mod compile;
 mod compiled_cache;
 pub mod constexpr;
+pub mod extension;
 pub mod func;
 mod glob;
 pub mod mem;

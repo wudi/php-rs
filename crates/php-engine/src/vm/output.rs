@@ -362,10 +362,13 @@ impl Vm {
             } else if name.eq_ignore_ascii_case(b"Content-Length") {
                 // req #44164: the script cannot know the compressed size, so a
                 // runtime ini change disables zlib output compression
-                self.ext.output_compression_default = 0;
-                self.ext.output_compression = 0;
-                self.ini
-                    .insert(ZStr::from("zlib.output_compression"), ZStr::from("0"));
+                #[cfg(feature = "ext-zlib")]
+                if self.extension_registry().builtin_enabled(b"zlib") {
+                    self.ext.output_compression_default = 0;
+                    self.ext.output_compression = 0;
+                    self.ini
+                        .insert(ZStr::from("zlib.output_compression"), ZStr::from("0"));
+                }
             }
         }
         if keep {
@@ -458,6 +461,7 @@ impl Vm {
             return Some(crate::builtins::iconv::ob_handler(self, data));
         }
         // "zlib output compression" / the ob_gzhandler alias (zlib.c:294)
+        #[cfg(feature = "ext-zlib")]
         if self.ob[level].name.as_bytes() == b"zlib output compression"
             || self.ob[level].name.as_bytes() == b"ob_gzhandler"
         {
@@ -625,6 +629,7 @@ impl Vm {
             flags,
             name,
             disabled: false,
+            #[cfg(feature = "ext-zlib")]
             gz_ctx: None,
         });
     }

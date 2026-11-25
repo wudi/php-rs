@@ -202,12 +202,6 @@ pub fn doc_of(o: &ZObj) -> *mut ffi::xmlDoc {
 
 // ---- the module's public surface --------------------------------------------------------------
 
-pub fn register(vm: &mut Vm) {
-    for (name, f) in FUNCS {
-        vm.builtin_fns.insert(name.as_bytes(), *f);
-    }
-}
-
 pub const FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
     ("simplexml_load_file", load_file),
     ("simplexml_load_string", load_string),

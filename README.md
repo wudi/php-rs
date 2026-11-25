@@ -41,6 +41,18 @@ VM, with each stage in its own crate.
 
 See [CLAUDE.md](CLAUDE.md) for the deeper design notes.
 
+## Extensions
+
+Embedded hosts can select builtin modules and register Rust extensions through
+`php_engine::extension`. Native libraries use the versioned C API in
+[`include/php-rs/extension.h`](include/php-rs/extension.h) and load at startup with
+`-d extension=/path/to/module.so` or repeated `extension=` INI entries.
+
+See the [architecture and lifecycle contracts](docs/extension-architecture.md),
+the [Rust host example](crates/php-engine/examples/extension.rs), and the
+[C extension build instructions](examples/native/README.md). Zend extension
+binaries require adaptation to the php-rs API.
+
 ## Testing
 
 Parity is measured against a reference PHP 8.5 build:

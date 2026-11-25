@@ -68,13 +68,7 @@ const INVALID_OID: c_uint = 0;
 /// `pgsql.*` directives registered with `PHP_INI_SYSTEM`: `ini_set` refuses
 /// them, only `-d`/the ini file reaches them (pgsql.c:489).
 pub fn is_system_ini(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"pgsql.allow_persistent"
-            | b"pgsql.max_persistent"
-            | b"pgsql.max_links"
-            | b"pgsql.auto_reset_persistent"
-    )
+    super::errfuncs::pgsql_system_ini(name)
 }
 
 /// The `(name, default)` pairs of ext/pgsql's `PHP_INI_BEGIN` block, in

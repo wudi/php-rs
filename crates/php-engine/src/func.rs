@@ -112,6 +112,7 @@ pub type BuiltinFn = fn(&mut Vm, &mut [Zval]) -> Zval;
 pub enum FuncBody {
     User(Rc<OpArray>),
     Builtin(BuiltinFn),
+    Native(&'static crate::extension::native::NativeBinding),
     /// abstract/interface method
     None,
 }
@@ -121,6 +122,7 @@ impl std::fmt::Debug for FuncBody {
         match self {
             FuncBody::User(_) => write!(f, "User"),
             FuncBody::Builtin(_) => write!(f, "Builtin"),
+            FuncBody::Native(_) => write!(f, "Native"),
             FuncBody::None => write!(f, "None"),
         }
     }
@@ -131,6 +133,7 @@ impl Clone for FuncBody {
         match self {
             FuncBody::User(o) => FuncBody::User(o.clone()),
             FuncBody::Builtin(f) => FuncBody::Builtin(*f),
+            FuncBody::Native(binding) => FuncBody::Native(binding),
             FuncBody::None => FuncBody::None,
         }
     }
@@ -160,6 +163,46 @@ pub struct Func {
 }
 
 impl Func {
+    pub(crate) fn builtin_handler(&self) -> Option<BuiltinFn> {
+        match self.body {
+            FuncBody::Builtin(handler) => Some(handler),
+            FuncBody::Native(_) => Some(crate::extension::native::dispatch),
+            _ => None,
+        }
+    }
+    /// Follow trait copies and aliases back to the declaration that owns a
+    /// native handler. The executing/declaring PHP scope stays unchanged.
+    pub(crate) fn declaration_origin(&self) -> Option<(ClassId, ZStr)> {
+        let mut scope = self.scope?;
+        let mut name = self.name.clone();
+        let mut origin = self.trait_scope;
+        let mut visited = smallvec::SmallVec::<[ClassId; 8]>::new();
+        while let Some(trait_id) = origin {
+            if visited.contains(&trait_id) {
+                return None;
+            }
+            visited.push(trait_id);
+            let declaring = crate::class::class_by_id(scope);
+            if let Some((_, target)) = declaring
+                .trait_aliases
+                .iter()
+                .find(|(alias, _)| alias.as_bytes().eq_ignore_ascii_case(name.as_bytes()))
+            {
+                if let Some(at) = target.as_bytes().windows(2).rposition(|part| part == b"::") {
+                    name = ZStr::from_slice(&target.as_bytes()[at + 2..]);
+                }
+            }
+            scope = trait_id;
+            let entry = crate::class::class_by_id(trait_id);
+            let Some(method) = entry.methods.get(&name.to_ascii_lowercase()) else {
+                break;
+            };
+            name = method.name.clone();
+            origin = method.trait_scope;
+        }
+        Some((scope, name))
+    }
+
     pub fn is_static(&self) -> bool {
         self.flags & acc::STATIC != 0
     }

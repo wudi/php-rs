@@ -20,6 +20,66 @@ path = "src/bin/php-fpm.rs"
 name = "php_cli"
 path = "src/lib.rs"
 
+[features]
+default = [
+    "ext-openssl",
+    "ftp-tls",
+    "ext-zlib",
+    "ext-bz2",
+    "ext-mbstring",
+    "ext-soap",
+    "ext-libxml",
+    "ext-dom",
+    "ext-simplexml",
+    "ext-xml",
+    "ext-xmlreader",
+    "ext-xmlwriter",
+    "ext-xsl",
+    "ext-curl",
+    "ext-zip",
+    "ext-intl",
+    "ext-gd",
+    "ext-sodium",
+    "ext-gettext",
+    "ext-ldap",
+    "ext-readline",
+    "ext-pdo-dblib",
+    "ext-pdo-pgsql",
+    "ext-pgsql",
+    "ext-sqlite3",
+    "ext-pdo-sqlite",
+    "ext-mysqli",
+    "ext-pdo-mysql",
+]
+ext-openssl = ["php-engine/ext-openssl"]
+ftp-tls = ["php-engine/ftp-tls"]
+ext-zlib = ["php-engine/ext-zlib"]
+ext-bz2 = ["php-engine/ext-bz2"]
+ext-mbstring = ["php-engine/ext-mbstring"]
+ext-soap = ["ext-libxml", "php-engine/ext-soap"]
+ext-libxml = ["php-engine/ext-libxml"]
+ext-dom = ["ext-libxml", "php-engine/ext-dom"]
+ext-simplexml = ["ext-libxml", "php-engine/ext-simplexml"]
+ext-xml = ["ext-libxml", "php-engine/ext-xml"]
+ext-xmlreader = ["ext-dom", "php-engine/ext-xmlreader"]
+ext-xmlwriter = ["ext-libxml", "php-engine/ext-xmlwriter"]
+ext-xsl = ["ext-dom", "php-engine/ext-xsl"]
+ext-curl = ["php-engine/ext-curl"]
+ext-zip = ["php-engine/ext-zip"]
+ext-intl = ["php-engine/ext-intl"]
+ext-gd = ["php-engine/ext-gd"]
+ext-sodium = ["php-engine/ext-sodium"]
+ext-gettext = ["php-engine/ext-gettext"]
+ext-ldap = ["php-engine/ext-ldap"]
+ext-readline = ["php-engine/ext-readline"]
+ext-pdo-dblib = ["php-engine/ext-pdo-dblib"]
+ext-pdo-pgsql = ["php-engine/ext-pdo-pgsql"]
+ext-pgsql = ["php-engine/ext-pgsql"]
+ext-sqlite3 = ["php-engine/ext-sqlite3"]
+ext-pdo-sqlite = ["php-engine/ext-pdo-sqlite"]
+ext-mysqli = ["php-engine/ext-mysqli"]
+ext-pdo-mysql = ["php-engine/ext-pdo-mysql"]
+
 [dependencies]
 indexmap = "2"
 unicode-width = "0.2"
@@ -29,7 +89,7 @@ php-ast = { path = "../php-ast" }
 md-5 = "0.11"
 php-lexer = { path = "../php-lexer" }
 php-parser = { path = "../php-parser" }
-php-engine = { path = "../php-engine" }
+php-engine = { path = "../php-engine", default-features = false }
 clap = { version = "4.6.7", features = ["derive"] }
 libc = "0.2"
 curl = "=0.4.51"

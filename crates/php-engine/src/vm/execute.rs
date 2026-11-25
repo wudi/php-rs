@@ -175,6 +175,10 @@ impl Vm {
     pub fn execute(&mut self, base: usize) {
         self.depth += 1;
         while self.frames.len() > base {
+            if self.abandoning {
+                self.bailout = true;
+                self.exiting = true;
+            }
             if self.main_finished
                 && self
                     .frames

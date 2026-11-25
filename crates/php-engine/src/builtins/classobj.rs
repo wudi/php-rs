@@ -1304,8 +1304,14 @@ fn get_declared_classes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     // them (`EG(class_table)` after MINIT)
     let mut names: Vec<Zval> = crate::builtins::class_registry::CLASSES
         .iter()
+        .filter(|name| vm.extension_registry().symbol_available(name.as_bytes()))
         .map(|n| Zval::Str(ZStr::from(*n)))
         .collect();
+    names.extend(
+        vm.extension_registry()
+            .class_names_by_kind(php_ast::ClassKind::Class)
+            .map(Zval::from),
+    );
     for n in &vm.class_order {
         let Some(c) = vm.classes.get(n) else {
             continue;
@@ -1321,8 +1327,14 @@ fn get_declared_classes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 fn get_declared_interfaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     let mut names: Vec<Zval> = crate::builtins::class_registry::INTERFACES
         .iter()
+        .filter(|name| vm.extension_registry().symbol_available(name.as_bytes()))
         .map(|n| Zval::Str(ZStr::from(*n)))
         .collect();
+    names.extend(
+        vm.extension_registry()
+            .class_names_by_kind(php_ast::ClassKind::Interface)
+            .map(Zval::from),
+    );
     names.extend(
         vm.class_order
             .iter()
@@ -1332,9 +1344,10 @@ fn get_declared_interfaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
             // ours is also listed in INTERFACES above, and a builtin interface
             // enters class_order when a class first needs it
             .filter(|(n, _)| {
-                !crate::builtins::class_registry::INTERFACES
-                    .iter()
-                    .any(|i| i.as_bytes().eq_ignore_ascii_case(n.as_bytes()))
+                !crate::builtins::class_registry::INTERFACES.iter().any(|i| {
+                    i.as_bytes().eq_ignore_ascii_case(n.as_bytes())
+                        && vm.extension_registry().symbol_available(i.as_bytes())
+                })
             })
             .map(|(n, c)| declared_name(n, c)),
     );
@@ -1342,13 +1355,19 @@ fn get_declared_interfaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 fn get_declared_traits(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
-    let names: Vec<Zval> = vm
-        .class_order
-        .iter()
-        .filter_map(|n| vm.classes.get(n).map(|c| (n, c)))
-        .filter(|(_, c)| c.is_trait())
-        .map(|(n, c)| declared_name(n, c))
+    let mut names: Vec<Zval> = vm
+        .extension_registry()
+        .class_names_by_kind(php_ast::ClassKind::Trait)
+        .map(Zval::from)
         .collect();
+    names.extend(
+        vm.class_order
+            .iter()
+            .filter_map(|n| vm.classes.get(n).map(|c| (n, c)))
+            .filter(|(_, c)| c.is_trait())
+            .map(|(n, c)| declared_name(n, c))
+            .collect::<Vec<_>>(),
+    );
     Zval::arr(ZArray::from_list(names))
 }
 
@@ -1876,7 +1895,8 @@ fn class_alias(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         );
     }
     if vm.classes.contains_key(&lc)
-        || crate::builtins::classes::is_builtin_class(&lc) && vm.find_class_noload(&lc).is_some()
+        || crate::builtins::classes::is_builtin_class(vm, &lc)
+            && vm.find_class_noload(&lc).is_some()
     {
         // `zend_class_redeclaration_error_ex(E_WARNING, alias_name, ce)`: the
         // class in the message is the one being aliased, not the entry that

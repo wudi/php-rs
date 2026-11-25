@@ -1613,7 +1613,7 @@ fn stream_wrapper_restore(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let p = protocol.as_bytes();
     let Some(&builtin) = crate::builtins::streams::BUILTIN_WRAPPERS
         .iter()
-        .find(|w| w.as_bytes() == p)
+        .find(|w| w.as_bytes() == p && crate::builtins::streams::wrapper_available(vm, w))
     else {
         vm.warn(format!(
             "stream_wrapper_restore(): {}:// never existed, nothing to restore",

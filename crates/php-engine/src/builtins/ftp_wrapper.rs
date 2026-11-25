@@ -8,7 +8,9 @@
 
 use crate::builtins::fs::StatBuf;
 use crate::builtins::streams::Opened;
-use crate::net::{self, NetSocket, Sock};
+#[cfg(feature = "ext-openssl")]
+use crate::net::Sock;
+use crate::net::{self, NetSocket};
 use crate::resource::StreamData;
 use crate::vm::Vm;
 use crate::zval::Zval;
@@ -177,18 +179,26 @@ fn get_result(c: &mut Conn, tmp: &mut Tmp) -> i64 {
 }
 
 fn tls_control(vm: &mut Vm, c: &mut Conn, ctx: &Option<Zval>, host: &[u8]) -> bool {
-    let sock = std::mem::replace(&mut c.net.sock, Sock::None);
-    let Sock::Tcp(s) = sock else {
+    #[cfg(not(feature = "ext-openssl"))]
+    {
+        let _ = (vm, c, ctx, host);
         return false;
-    };
-    let o = crate::builtins::sockets::tls_options(vm, ctx, false);
-    match net::tls_handshake(s, host, &o, default_timeout()) {
-        Ok(t) => {
-            c.net.sock = Sock::Tls(Box::new(t));
-            c.net.tls = true;
-            true
+    }
+    #[cfg(feature = "ext-openssl")]
+    {
+        let sock = std::mem::replace(&mut c.net.sock, Sock::None);
+        let Sock::Tcp(s) = sock else {
+            return false;
+        };
+        let o = crate::builtins::sockets::tls_options(vm, ctx, false);
+        match net::tls_handshake(s, host, &o, default_timeout()) {
+            Ok(t) => {
+                c.net.sock = Sock::Tls(Box::new(t));
+                c.net.tls = true;
+                true
+            }
+            Err(_) => false,
         }
-        Err(_) => false,
     }
 }
 
@@ -351,17 +361,25 @@ fn open_data(host: &[u8], port: u16) -> Result<NetSocket, String> {
 }
 
 fn tls_data(vm: &mut Vm, ctx: &Option<Zval>, host: &[u8], net: NetSocket) -> Option<NetSocket> {
-    let Sock::Tcp(s) = net.sock else {
+    #[cfg(not(feature = "ext-openssl"))]
+    {
+        let _ = (vm, ctx, host, net);
         return None;
-    };
-    let o = crate::builtins::sockets::tls_options(vm, ctx, false);
-    match net::tls_handshake(s, host, &o, default_timeout()) {
-        Ok(t) => {
-            let mut out = NetSocket::new(Sock::Tls(Box::new(t)));
-            out.timeout = default_timeout();
-            Some(out)
+    }
+    #[cfg(feature = "ext-openssl")]
+    {
+        let Sock::Tcp(s) = net.sock else {
+            return None;
+        };
+        let o = crate::builtins::sockets::tls_options(vm, ctx, false);
+        match net::tls_handshake(s, host, &o, default_timeout()) {
+            Ok(t) => {
+                let mut out = NetSocket::new(Sock::Tls(Box::new(t)));
+                out.timeout = default_timeout();
+                Some(out)
+            }
+            Err(_) => None,
         }
-        Err(_) => None,
     }
 }
 

@@ -570,6 +570,13 @@ pub fn close_request_connections() {
 // ---- error reporting (ext/pdo/pdo_dbh.c) --------------------------------------
 
 /// `pdo_throw_exception`: errorInfo `[sqlstate, errcode, msg]`, int code.
+#[cfg(any(
+    feature = "ext-pdo-pgsql",
+    feature = "ext-sqlite3",
+    feature = "ext-pdo-sqlite",
+    feature = "ext-mysqli",
+    feature = "ext-pdo-mysql"
+))]
 pub(crate) fn throw_pdo_exception(vm: &mut Vm, sqlstate: &[u8], errcode: i64, msg: &[u8]) {
     let text = format!(
         "SQLSTATE[{}] [{}] {}",
@@ -942,6 +949,31 @@ fn create_driver_specific(
     Some(called.clone())
 }
 
+type OpenFn =
+    fn(&mut Vm, &Rc<Db>, &[u8], &Option<Vec<u8>>, &Option<Vec<u8>>, Option<&ZArray>) -> bool;
+
+fn driver_open(_vm: &Vm, name: &str) -> Option<OpenFn> {
+    match name {
+        #[cfg(feature = "ext-pdo-sqlite")]
+        "sqlite" if _vm.extension_registry().builtin_enabled(b"pdo_sqlite") => {
+            Some(super::pdo_sqlite::open)
+        }
+        #[cfg(feature = "ext-pdo-dblib")]
+        "dblib" if _vm.extension_registry().builtin_enabled(b"pdo_dblib") => {
+            Some(super::pdo_dblib::open)
+        }
+        #[cfg(feature = "ext-pdo-pgsql")]
+        "pgsql" if _vm.extension_registry().builtin_enabled(b"pdo_pgsql") => {
+            Some(super::pdo_pgsql::open)
+        }
+        #[cfg(feature = "ext-pdo-mysql")]
+        "mysql" if _vm.extension_registry().builtin_enabled(b"pdo_mysql") => {
+            Some(super::pdo_mysql::open)
+        }
+        _ => None,
+    }
+}
+
 /// `php_pdo_internal_construct_driver`.
 fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> {
     let _g = err_guard(vm);
@@ -1020,18 +1052,10 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
         }
     }
     let driver_name = String::from_utf8_lossy(&data_source[..colon]).to_string();
-    type OpenFn =
-        fn(&mut Vm, &Rc<Db>, &[u8], &Option<Vec<u8>>, &Option<Vec<u8>>, Option<&ZArray>) -> bool;
-    let open: OpenFn = match driver_name.as_str() {
-        "sqlite" => super::pdo_sqlite::open,
-        "dblib" => super::pdo_dblib::open,
-        "pgsql" => super::pdo_pgsql::open,
-        "mysql" => super::pdo_mysql::open,
-        _ => {
-            let ex = vm.new_exception(b"PDOException", b"could not find driver", 0);
-            vm.throw(ex);
-            return None;
-        }
+    let Some(open) = driver_open(vm, &driver_name) else {
+        let ex = vm.new_exception(b"PDOException", b"could not find driver", 0);
+        vm.throw(ex);
+        return None;
     };
     let ce = create_driver_specific(vm, &driver_name, &called, creating)?;
     if vm.exception.is_some() {
@@ -1921,13 +1945,18 @@ fn error_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 fn get_available_drivers(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
-    let _ = vm;
     let mut a = ZArray::new();
-    // registration order: the modules are loaded dblib, mysql, odbc, pgsql, sqlite
-    a.push(Zval::from("dblib"));
-    a.push(Zval::from("mysql"));
-    a.push(Zval::from("pgsql"));
-    a.push(Zval::from("sqlite"));
+    // Driver registration follows module registration order.
+    for (module, driver) in [
+        ("pdo_dblib", "dblib"),
+        ("pdo_mysql", "mysql"),
+        ("pdo_pgsql", "pgsql"),
+        ("pdo_sqlite", "sqlite"),
+    ] {
+        if vm.extension_registry().builtin_enabled(module.as_bytes()) {
+            a.push(Zval::from(driver));
+        }
+    }
     Zval::arr(a)
 }
 
@@ -4229,14 +4258,17 @@ pub fn iter_for_each(o: &ZObj, f: &mut dyn FnMut(&Zval)) {
 // reports exactly like Zend's runtime-injected `Func`s) and reuse Pdo\Sqlite's
 // implementations.
 
+#[cfg(feature = "ext-pdo-sqlite")]
 fn sqlite_create_function(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::pdo_sqlite::create_function(vm, args)
 }
 
+#[cfg(feature = "ext-pdo-sqlite")]
 fn sqlite_create_aggregate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::pdo_sqlite::create_aggregate(vm, args)
 }
 
+#[cfg(feature = "ext-pdo-sqlite")]
 fn sqlite_create_collation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::pdo_sqlite::create_collation(vm, args)
 }
@@ -4247,40 +4279,61 @@ fn sqlite_create_collation(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 // driver's `PDO_PGSql_Ext` methods on a pgsql connection only; here they are
 // declared on PDO's stub and reuse Pdo\Pgsql's implementations.
 
+#[cfg(feature = "ext-pdo-pgsql")]
 fn pgsql_copy_from_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::pdo_pgsql::copy_from_array(vm, args)
 }
 
+#[cfg(feature = "ext-pdo-pgsql")]
 fn pgsql_copy_from_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::pdo_pgsql::copy_from_file(vm, args)
 }
 
+#[cfg(feature = "ext-pdo-pgsql")]
 fn pgsql_copy_to_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::pdo_pgsql::copy_to_array(vm, args)
 }
 
+#[cfg(feature = "ext-pdo-pgsql")]
 fn pgsql_copy_to_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::pdo_pgsql::copy_to_file(vm, args)
 }
 
+#[cfg(feature = "ext-pdo-pgsql")]
 fn pgsql_lob_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::pdo_pgsql::lob_create(vm, args)
 }
 
+#[cfg(feature = "ext-pdo-pgsql")]
 fn pgsql_lob_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::pdo_pgsql::lob_open(vm, args)
 }
 
+#[cfg(feature = "ext-pdo-pgsql")]
 fn pgsql_lob_unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::pdo_pgsql::lob_unlink(vm, args)
 }
 
+#[cfg(feature = "ext-pdo-pgsql")]
 fn pgsql_get_notify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::pdo_pgsql::get_notify(vm, args)
 }
 
+#[cfg(feature = "ext-pdo-pgsql")]
 fn pgsql_get_pid(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     super::pdo_pgsql::get_pid(vm, args)
+}
+
+/// Legacy PDO constants are installed by each driver, not PDO itself.
+pub fn constant_module(name: &[u8]) -> Option<&'static str> {
+    [
+        (b"DBLIB_".as_slice(), "pdo_dblib"),
+        (b"PGSQL_".as_slice(), "pdo_pgsql"),
+        (b"MYSQL_".as_slice(), "pdo_mysql"),
+        (b"SQLITE_".as_slice(), "pdo_sqlite"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, module)| name.starts_with(prefix).then_some(module))
 }
 
 // ---- driver-specific methods (`pdo_hash_methods`) -----------------------------
@@ -4381,17 +4434,29 @@ pub static PDO: BuiltinClass = BuiltinClass {
         ("quote", quote),
         ("rollback", roll_back),
         ("setattribute", set_attribute),
+        #[cfg(feature = "ext-pdo-sqlite")]
         ("sqlitecreatefunction", sqlite_create_function),
+        #[cfg(feature = "ext-pdo-sqlite")]
         ("sqlitecreateaggregate", sqlite_create_aggregate),
+        #[cfg(feature = "ext-pdo-sqlite")]
         ("sqlitecreatecollation", sqlite_create_collation),
+        #[cfg(feature = "ext-pdo-pgsql")]
         ("pgsqlcopyfromarray", pgsql_copy_from_array),
+        #[cfg(feature = "ext-pdo-pgsql")]
         ("pgsqlcopyfromfile", pgsql_copy_from_file),
+        #[cfg(feature = "ext-pdo-pgsql")]
         ("pgsqlcopytoarray", pgsql_copy_to_array),
+        #[cfg(feature = "ext-pdo-pgsql")]
         ("pgsqlcopytofile", pgsql_copy_to_file),
+        #[cfg(feature = "ext-pdo-pgsql")]
         ("pgsqllobcreate", pgsql_lob_create),
+        #[cfg(feature = "ext-pdo-pgsql")]
         ("pgsqllobopen", pgsql_lob_open),
+        #[cfg(feature = "ext-pdo-pgsql")]
         ("pgsqllobunlink", pgsql_lob_unlink),
+        #[cfg(feature = "ext-pdo-pgsql")]
         ("pgsqlgetnotify", pgsql_get_notify),
+        #[cfg(feature = "ext-pdo-pgsql")]
         ("pgsqlgetpid", pgsql_get_pid),
     ],
     create: Some(create_db),

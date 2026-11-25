@@ -387,21 +387,28 @@ fn wrap(
         }
     };
     let sock = if use_ssl {
-        let net::Sock::Tcp(s) = sock else {
-            unreachable!()
-        };
-        let o = super::sockets::tls_options(vm, ctx, false);
-        let name = o.peer_name.clone().unwrap_or_else(|| {
-            String::from_utf8_lossy(&host)
-                .trim_end_matches('.')
-                .to_string()
-        });
-        match net::tls_handshake(s, name.as_bytes(), &o, timeout) {
-            Ok(t) => net::Sock::Tls(Box::new(t)),
-            Err((_, _, msg)) => {
-                vm.warn(format!("{fname}(): {msg}"));
-                vm.warn(format!("{fname}(): Failed to enable crypto"));
-                return None;
+        #[cfg(not(feature = "ext-openssl"))]
+        {
+            return None;
+        }
+        #[cfg(feature = "ext-openssl")]
+        {
+            let net::Sock::Tcp(s) = sock else {
+                unreachable!()
+            };
+            let o = super::sockets::tls_options(vm, ctx, false);
+            let name = o.peer_name.clone().unwrap_or_else(|| {
+                String::from_utf8_lossy(&host)
+                    .trim_end_matches('.')
+                    .to_string()
+            });
+            match net::tls_handshake(s, name.as_bytes(), &o, timeout) {
+                Ok(t) => net::Sock::Tls(Box::new(t)),
+                Err((_, _, msg)) => {
+                    vm.warn(format!("{fname}(): {msg}"));
+                    vm.warn(format!("{fname}(): Failed to enable crypto"));
+                    return None;
+                }
             }
         }
     } else {

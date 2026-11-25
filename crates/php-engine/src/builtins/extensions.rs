@@ -1,0 +1,1619 @@
+//! Static extension definitions shared by registration and introspection.
+//!
+//! This is the reference build's module registry, including extensions whose
+//! native implementation is still partial. Declaration ownership stays in the
+//! generated stub metadata; having a stub is not what makes a module loaded.
+
+use std::sync::{Arc, LazyLock};
+
+use crate::extension::{
+    ClassDefinition, ConstantDefinition, FunctionDefinition, IniDefinition, IniStage,
+};
+use crate::func::BuiltinFn;
+use crate::vm::Vm;
+
+pub type FunctionTable = &'static [(&'static str, BuiltinFn)];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DependencyKind {
+    Required,
+    Optional,
+    Conflict,
+}
+
+impl DependencyKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Required => "Required",
+            Self::Optional => "Optional",
+            Self::Conflict => "Conflicts",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Dependency {
+    pub name: &'static str,
+    pub kind: DependencyKind,
+}
+
+pub struct ExtensionMetadata {
+    pub ini_names: &'static [&'static str],
+    pub class_names: &'static [&'static str],
+    pub function_names: &'static [&'static str],
+    pub name: &'static str,
+    pub module_number: usize,
+    pub dependencies: &'static [Dependency],
+}
+
+const fn same_name(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < left.len() {
+        if left[i].to_ascii_lowercase() != right[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Hook bookkeeping belongs to a request, never to a shared definition.
+#[derive(Default)]
+pub(crate) struct RequestLifecycle {
+    started: bool,
+    active: usize,
+    starting: bool,
+    failure: Option<RequestStartError>,
+    stopped: bool,
+    post_stopped: bool,
+    shutdown_started: bool,
+}
+
+impl RequestLifecycle {
+    pub(crate) fn needs_startup(&self) -> bool {
+        !self.started && !self.stopped && !self.shutdown_started
+    }
+
+    pub(crate) fn begin_shutdown(&mut self) -> bool {
+        !std::mem::replace(&mut self.shutdown_started, true)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestStartError {
+    Closed,
+    InProgress,
+    Module {
+        module: &'static str,
+        message: String,
+    },
+}
+
+impl std::fmt::Display for RequestStartError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => out.write_str("extension request is already shut down"),
+            Self::InProgress => out.write_str("extension request startup is already in progress"),
+            Self::Module { module, message } => {
+                write!(out, "Unable to start extension {module}: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RequestStartError {}
+
+/// Immutable metadata and native handlers for one PHP extension.
+///
+/// Request-owned state remains in `Vm::ext`; definitions contain no PHP values
+/// or mutable process-wide state. This is an internal Rust API, not a native ABI.
+#[derive(Clone, Copy)]
+pub struct ExtensionDefinition {
+    builtin: bool,
+    pub(crate) native: Option<&'static crate::extension::native::NativeModule>,
+    pub name: &'static str,
+    pub function_tables: &'static [FunctionTable],
+    pub function_definitions: &'static [FunctionDefinition],
+    pub constants: &'static [ConstantDefinition],
+    pub classes: &'static [ClassDefinition],
+    pub ini: &'static [IniDefinition],
+    pub dependencies: &'static [Dependency],
+    pub module_number: usize,
+    module_number_explicit: bool,
+    install: Option<fn(&mut Vm)>,
+    install_order: usize,
+    request_start: Option<fn(&mut Vm)>,
+    fallible_start: Option<fn(&mut Vm) -> Result<(), String>>,
+    process_init: Option<crate::extension::ProcessInit>,
+    request_shutdown: Option<fn(&mut Vm)>,
+    post_shutdown: Option<fn(&mut Vm)>,
+    /// A Zend extension can also register a regular PHP module, as OPcache does.
+    pub is_zend_extension: bool,
+    version: fn() -> &'static str,
+}
+
+impl ExtensionDefinition {
+    pub const fn new(name: &'static str) -> Self {
+        let mut dependencies: &'static [Dependency] = &[];
+        let mut module_number = 0;
+        let mut i = 0;
+        while i < super::extension_metadata::MODULES.len() {
+            let metadata = &super::extension_metadata::MODULES[i];
+            if same_name(metadata.name.as_bytes(), name.as_bytes()) {
+                dependencies = metadata.dependencies;
+                module_number = metadata.module_number;
+                break;
+            }
+            i += 1;
+        }
+        Self {
+            builtin: false,
+            native: None,
+            name,
+            dependencies,
+            module_number,
+            module_number_explicit: false,
+            function_tables: &[],
+            function_definitions: &[],
+            constants: &[],
+            classes: &[],
+            ini: &[],
+            install: None,
+            install_order: usize::MAX,
+            request_start: None,
+            fallible_start: None,
+            process_init: None,
+            request_shutdown: None,
+            post_shutdown: None,
+            is_zend_extension: false,
+            version: php_version,
+        }
+    }
+
+    const fn builtin(name: &'static str) -> Self {
+        let mut definition = Self::new(name);
+        definition.builtin = true;
+        definition
+    }
+
+    pub const fn with_tables(mut self, tables: &'static [FunctionTable]) -> Self {
+        self.function_tables = tables;
+        self
+    }
+
+    pub const fn with_functions(mut self, functions: &'static [FunctionDefinition]) -> Self {
+        self.function_definitions = functions;
+        self
+    }
+    pub const fn with_classes(mut self, classes: &'static [ClassDefinition]) -> Self {
+        self.classes = classes;
+        self
+    }
+    pub const fn with_constants(mut self, constants: &'static [ConstantDefinition]) -> Self {
+        self.constants = constants;
+        self
+    }
+    pub const fn with_ini(mut self, ini: &'static [IniDefinition]) -> Self {
+        self.ini = ini;
+        self
+    }
+
+    pub const fn with_dependencies(mut self, dependencies: &'static [Dependency]) -> Self {
+        self.dependencies = dependencies;
+        self
+    }
+
+    pub const fn with_module_number(mut self, number: usize) -> Self {
+        self.module_number = number;
+        self.module_number_explicit = true;
+        self
+    }
+
+    pub const fn with_install(mut self, order: usize, install: fn(&mut Vm)) -> Self {
+        self.install_order = order;
+        self.install = Some(install);
+        self
+    }
+
+    pub const fn with_request_hooks(
+        mut self,
+        start: Option<fn(&mut Vm)>,
+        shutdown: Option<fn(&mut Vm)>,
+    ) -> Self {
+        self.request_start = start;
+        self.fallible_start = None;
+        self.request_shutdown = shutdown;
+        self
+    }
+
+    /// Startup may fail after partially initializing native state. Cleanup
+    /// includes this attempted module, then its dependencies, in reverse order.
+    /// Custom modules not yet attempted receive no shutdown/post-shutdown hook.
+    pub const fn with_fallible_request_start(
+        mut self,
+        start: fn(&mut Vm) -> Result<(), String>,
+    ) -> Self {
+        self.request_start = None;
+        self.fallible_start = Some(start);
+        self
+    }
+
+    pub const fn with_process_init(mut self, initialize: crate::extension::ProcessInit) -> Self {
+        self.process_init = Some(initialize);
+        self
+    }
+
+    pub const fn with_post_shutdown(mut self, callback: fn(&mut Vm)) -> Self {
+        self.post_shutdown = Some(callback);
+        self
+    }
+
+    pub const fn with_version(mut self, version: fn() -> &'static str) -> Self {
+        self.version = version;
+        self
+    }
+
+    pub const fn with_zend_extension(mut self) -> Self {
+        self.is_zend_extension = true;
+        self
+    }
+
+    pub fn version(&self) -> &'static str {
+        self.native
+            .map_or_else(|| (self.version)(), |module| module.version)
+    }
+
+    /// Whether this definition uses the bundled php-src declaration metadata.
+    pub fn is_builtin(&self) -> bool {
+        self.builtin
+    }
+}
+
+fn php_version() -> &'static str {
+    super::constants::PHP_VERSION
+}
+
+#[cfg(feature = "ext-dom")]
+fn dom_version() -> &'static str {
+    "20031129"
+}
+
+#[cfg(feature = "ext-zip")]
+fn zip_version() -> &'static str {
+    super::zip::VERSION
+}
+
+// Preserve the pinned reference build's module_registry iteration order.
+pub static DEFINITIONS: &[ExtensionDefinition] = &[
+    ExtensionDefinition::builtin("Core")
+        .with_install(0, install_core)
+        .with_tables(&[
+            super::funcs::FUNCS,
+            super::classobj::FUNCS,
+            super::errfuncs::FUNCS,
+            super::phpinfo::FUNCS,
+            super::ini::FUNCS,
+            super::constants::FUNCS,
+            CORE_FUNCTIONS,
+        ]),
+    ExtensionDefinition::builtin("date")
+        .with_install(1, super::datetime::register)
+        .with_tables(&[super::datetime::FUNCS]),
+    ExtensionDefinition::builtin("lexbor"),
+    #[cfg(feature = "ext-openssl")]
+    ExtensionDefinition::builtin("openssl")
+        .with_install(11, super::openssl::register)
+        .with_tables(&[super::openssl::FUNCS]),
+    ExtensionDefinition::builtin("pcre")
+        .with_install(3, super::pcre::register)
+        .with_tables(&[super::pcre::FUNCS]),
+    #[cfg(feature = "ext-sqlite3")]
+    ExtensionDefinition::builtin("sqlite3").with_tables(&[super::sqlite3::FUNCS]),
+    #[cfg(feature = "ext-zlib")]
+    ExtensionDefinition::builtin("zlib")
+        .with_install(5, super::zlib::register)
+        .with_tables(&[super::zlib::FUNCS]),
+    ExtensionDefinition::builtin("bcmath").with_tables(&[super::bcmath::FUNCS]),
+    #[cfg(feature = "ext-bz2")]
+    ExtensionDefinition::builtin("bz2").with_tables(&[super::bz2::FUNCS]),
+    ExtensionDefinition::builtin("calendar").with_tables(&[super::calendar::FUNCS]),
+    ExtensionDefinition::builtin("ctype"),
+    #[cfg(feature = "ext-curl")]
+    ExtensionDefinition::builtin("curl").with_tables(&[super::curl::FUNCS]),
+    ExtensionDefinition::builtin("dba"),
+    ExtensionDefinition::builtin("uri"),
+    ExtensionDefinition::builtin("json").with_tables(&[super::json::FUNCS]),
+    #[cfg(feature = "ext-mbstring")]
+    ExtensionDefinition::builtin("mbstring")
+        .with_install(4, super::mbregex::register)
+        .with_tables(&[super::mbstring::FUNCS, super::mbregex::FUNCS]),
+    ExtensionDefinition::builtin("SPL"),
+    ExtensionDefinition::builtin("FFI"),
+    ExtensionDefinition::builtin("fileinfo").with_tables(&[super::fileinfo::FUNCS]),
+    ExtensionDefinition::builtin("filter").with_tables(&[super::filter::FUNCS]),
+    ExtensionDefinition::builtin("ftp")
+        .with_install(19, super::ftp::register)
+        .with_tables(&[super::ftp::FUNCS]),
+    #[cfg(feature = "ext-gd")]
+    ExtensionDefinition::builtin("gd")
+        .with_install(13, super::gd::register)
+        .with_tables(&[super::gd::FUNCS]),
+    #[cfg(feature = "ext-gettext")]
+    ExtensionDefinition::builtin("gettext").with_tables(&[super::gettext::FUNCS]),
+    ExtensionDefinition::builtin("gmp").with_tables(&[super::gmp::FUNCS]),
+    ExtensionDefinition::builtin("hash").with_tables(&[super::hash::FUNCS, super::hashext::FUNCS]),
+    ExtensionDefinition::builtin("iconv").with_tables(&[super::iconv::FUNCS]),
+    #[cfg(feature = "ext-intl")]
+    ExtensionDefinition::builtin("intl")
+        .with_install(16, super::intl::register)
+        .with_tables(&[
+            super::intl::FUNCS,
+            super::intl::locale::FUNCS,
+            super::intl::collator::FUNCS,
+            super::intl::normalizer::FUNCS,
+            super::intl::grapheme::FUNCS,
+            super::intl::idn::FUNCS,
+            super::intl::formatter::FUNCS,
+            super::intl::calendar::FUNCS,
+            super::intl::timezone::FUNCS,
+            super::intl::dateformat::FUNCS,
+            super::intl::msgformat::FUNCS,
+            super::intl::transliterator::FUNCS,
+            super::intl::resourcebundle::FUNCS,
+        ]),
+    ExtensionDefinition::builtin("session")
+        .with_request_hooks(Some(super::session::rinit), Some(super::session::rshutdown))
+        .with_install(6, super::session::register)
+        .with_tables(&[super::session::FUNCS]),
+    #[cfg(feature = "ext-ldap")]
+    ExtensionDefinition::builtin("ldap").with_tables(&[super::ldap::FUNCS]),
+    ExtensionDefinition::builtin("standard")
+        .with_install(2, super::streams::register_stdio)
+        .with_tables(&[
+            super::string::FUNCS,
+            super::highlight::FUNCS,
+            super::crypt::FUNCS,
+            super::phonetic::FUNCS,
+            super::uuencode::FUNCS,
+            super::pack::FUNCS,
+            super::scanf::FUNCS,
+            super::html::FUNCS,
+            super::array::FUNCS,
+            super::var::FUNCS,
+            super::serialize::FUNCS,
+            super::math::FUNCS,
+            super::locale::FUNCS,
+            super::output::FUNCS,
+            super::browscap::FUNCS,
+            super::exec::FUNCS,
+            super::context::FUNCS,
+            super::streams::FUNCS,
+            super::netfuncs::FUNCS,
+            super::mail::FUNCS,
+            super::csv::FUNCS,
+            super::fs::FUNCS,
+            super::http::FUNCS,
+            super::password::FUNCS,
+            super::iptc::FUNCS,
+        ]),
+    #[cfg(feature = "ext-libxml")]
+    ExtensionDefinition::builtin("libxml")
+        .with_tables(&[super::dom::libxml::FUNCS])
+        .with_install(8, super::dom::libxml::register)
+        .with_request_hooks(None, Some(super::dom::libxml::rshutdown))
+        .with_post_shutdown(super::dom::libxml::post_deactivate),
+    #[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
+    ExtensionDefinition::builtin("mysqlnd").with_version(super::mysqli::mysqlnd_version),
+    #[cfg(feature = "ext-mysqli")]
+    ExtensionDefinition::builtin("mysqli").with_tables(&[super::mysqli::FUNCS]),
+    ExtensionDefinition::builtin("odbc"),
+    ExtensionDefinition::builtin("Zend OPcache").with_zend_extension(),
+    ExtensionDefinition::builtin("pcntl")
+        .with_request_hooks(None, Some(super::pcntl::rshutdown))
+        .with_tables(&[super::pcntl::FUNCS]),
+    ExtensionDefinition::builtin("PDO").with_tables(&[super::pdo::FUNCS]),
+    #[cfg(feature = "ext-pdo-dblib")]
+    ExtensionDefinition::builtin("pdo_dblib"),
+    #[cfg(feature = "ext-pdo-mysql")]
+    ExtensionDefinition::builtin("pdo_mysql"),
+    ExtensionDefinition::builtin("PDO_ODBC"),
+    #[cfg(feature = "ext-pdo-pgsql")]
+    ExtensionDefinition::builtin("pdo_pgsql"),
+    #[cfg(feature = "ext-pdo-sqlite")]
+    ExtensionDefinition::builtin("pdo_sqlite"),
+    #[cfg(feature = "ext-pgsql")]
+    ExtensionDefinition::builtin("pgsql").with_tables(&[super::pgsql::FUNCS]),
+    ExtensionDefinition::builtin("Phar")
+        .with_install(17, super::phar::register)
+        .with_tables(&[super::phar::objects::FUNCS]),
+    ExtensionDefinition::builtin("posix").with_tables(&[super::posix::FUNCS]),
+    ExtensionDefinition::builtin("random").with_tables(&[super::random::FUNCS]),
+    #[cfg(feature = "ext-readline")]
+    ExtensionDefinition::builtin("readline").with_tables(&[super::readline::FUNCS]),
+    ExtensionDefinition::builtin("Reflection"),
+    ExtensionDefinition::builtin("exif")
+        .with_install(7, super::exif::register)
+        .with_tables(&[super::exif::FUNCS]),
+    ExtensionDefinition::builtin("shmop"),
+    #[cfg(feature = "ext-simplexml")]
+    ExtensionDefinition::builtin("SimpleXML").with_tables(&[super::simplexml::FUNCS]),
+    ExtensionDefinition::builtin("snmp"),
+    #[cfg(feature = "ext-soap")]
+    ExtensionDefinition::builtin("soap"),
+    ExtensionDefinition::builtin("sockets")
+        .with_tables(&[super::sockets::FUNCS, super::sockext::FUNCS]),
+    #[cfg(feature = "ext-sodium")]
+    ExtensionDefinition::builtin("sodium")
+        .with_install(12, super::sodium::register)
+        .with_tables(&[super::sodium::FUNCS]),
+    ExtensionDefinition::builtin("sysvmsg"),
+    ExtensionDefinition::builtin("sysvsem"),
+    ExtensionDefinition::builtin("sysvshm"),
+    ExtensionDefinition::builtin("tidy"),
+    ExtensionDefinition::builtin("tokenizer").with_tables(&[super::tokenizer::FUNCS]),
+    #[cfg(feature = "ext-dom")]
+    ExtensionDefinition::builtin("dom")
+        .with_tables(&[super::dom::FUNCS])
+        .with_version(dom_version),
+    #[cfg(feature = "ext-xml")]
+    ExtensionDefinition::builtin("xml").with_tables(&[super::xml::FUNCS]),
+    #[cfg(feature = "ext-xmlreader")]
+    ExtensionDefinition::builtin("xmlreader")
+        .with_install(9, super::xmlreader::register)
+        .with_tables(&[super::xmlreader::FUNCS]),
+    #[cfg(feature = "ext-xmlwriter")]
+    ExtensionDefinition::builtin("xmlwriter").with_tables(&[super::xmlwriter::FUNCS]),
+    #[cfg(feature = "ext-xsl")]
+    ExtensionDefinition::builtin("xsl").with_install(18, super::xsl::register),
+    #[cfg(feature = "ext-zip")]
+    ExtensionDefinition::builtin("zip")
+        .with_tables(&[super::zip::FUNCS])
+        .with_version(zip_version),
+];
+
+/// Names in module registry order, also used by Composer's platform inventory.
+/// Derived from definitions so enumeration and lookup cannot acquire new lists.
+pub const EXTENSIONS: [&str; DEFINITIONS.len()] = {
+    let mut names = [""; DEFINITIONS.len()];
+    let mut i = 0;
+    while i < DEFINITIONS.len() {
+        names[i] = DEFINITIONS[i].name;
+        i += 1;
+    }
+    names
+};
+
+/// PHP module lookup is ASCII case-insensitive and length-aware, including NULs.
+pub fn find(name: &[u8]) -> Option<&'static ExtensionDefinition> {
+    DEFINITIONS
+        .iter()
+        .find(|module| module.name.as_bytes().eq_ignore_ascii_case(name))
+}
+
+fn install_core(vm: &mut Vm) {
+    // the cli-server and FPM SAPIs add their own functions
+    // (server_additional_functions; the FastCGI build registers the same set)
+    if matches!(vm.sapi_name, "cli-server" | "fpm-fcgi") {
+        vm.builtin_fns.insert(
+            b"apache_request_headers".as_slice().into(),
+            super::errfuncs::apache_request_headers,
+        );
+        vm.builtin_fns.insert(
+            b"getallheaders".as_slice().into(),
+            super::errfuncs::apache_request_headers,
+        );
+        vm.builtin_fns.insert(
+            b"apache_response_headers".as_slice().into(),
+            super::errfuncs::apache_response_headers,
+        );
+    }
+    // FPM's own two: `fpm_main.c`'s additional_functions registers these and
+    // `apache_request_headers` (which is the same function as getallheaders)
+    if vm.sapi_name == "fpm-fcgi" {
+        vm.builtin_fns.insert(
+            b"fastcgi_finish_request".as_slice().into(),
+            super::errfuncs::fastcgi_finish_request,
+        );
+        vm.builtin_fns.insert(
+            b"fpm_get_status".as_slice().into(),
+            super::errfuncs::fpm_get_status,
+        );
+    }
+    super::constants::register(vm);
+}
+
+const CORE_FUNCTIONS: FunctionTable = &[
+    ("exit", super::errfuncs::exit_fn),
+    ("die", super::errfuncs::exit_fn),
+];
+
+#[derive(Clone, Copy)]
+pub struct NativeFunction {
+    pub name: &'static str,
+    pub module: &'static str,
+    pub handler: BuiltinFn,
+    pub declaration: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegistryError {
+    InvalidDeclaration {
+        name: &'static str,
+        message: String,
+    },
+    ProcessInitialization {
+        module: &'static str,
+        message: String,
+    },
+    DuplicateModuleNumber {
+        module: &'static str,
+        number: usize,
+    },
+    ModuleNumberExhausted,
+    DuplicateClass(&'static str),
+    DuplicateConstant(&'static str),
+    InvalidConstant(&'static str),
+    DuplicateIni(&'static str),
+    InvalidIni(&'static str),
+    Initialization {
+        module: &'static str,
+        name: &'static str,
+    },
+    UnknownModule(String),
+    MissingCore,
+    ModifiedBuiltinTables(&'static str),
+    InvalidName(&'static str),
+    DuplicateModule(&'static str),
+    MissingDependency {
+        module: &'static str,
+        dependency: &'static str,
+    },
+    Conflict {
+        module: &'static str,
+        dependency: &'static str,
+    },
+    Cycle(&'static str),
+    DuplicateFunction(&'static str),
+    InvalidFunctionName(&'static str),
+}
+
+impl std::fmt::Display for RegistryError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidDeclaration { name, message } => {
+                write!(out, "invalid native declaration {name}: {message}")
+            }
+            Self::ProcessInitialization { module, message } => {
+                write!(out, "unable to initialize extension {module}: {message}")
+            }
+            Self::DuplicateModuleNumber { module, number } => write!(
+                out,
+                "extension {module} duplicates registration number {number}"
+            ),
+            Self::ModuleNumberExhausted => {
+                out.write_str("extension registration number space exhausted")
+            }
+            Self::DuplicateClass(name) => write!(out, "duplicate native class {name}"),
+            Self::DuplicateConstant(name) => write!(out, "duplicate native constant {name}"),
+            Self::InvalidConstant(name) => write!(out, "invalid native constant name {name:?}"),
+            Self::DuplicateIni(name) => write!(out, "duplicate INI directive {name}"),
+            Self::InvalidIni(name) => write!(out, "invalid INI directive name {name:?}"),
+            Self::Initialization { module, name } => {
+                write!(out, "extension {module} failed to initialize {name}")
+            }
+            Self::UnknownModule(name) => write!(out, "unknown builtin extension {name:?}"),
+            Self::MissingCore => write!(out, "a VM requires the builtin Core extension"),
+            Self::ModifiedBuiltinTables(name) => write!(
+                out,
+                "cannot replace builtin implementation tables for {name}; register a custom module instead"
+            ),
+            Self::InvalidName(name) => write!(out, "invalid extension name {name:?}"),
+            Self::DuplicateModule(name) => write!(out, "duplicate extension {name}"),
+            Self::MissingDependency { module, dependency } => {
+                write!(out, "extension {module} requires {dependency}")
+            }
+            Self::Conflict { module, dependency } => {
+                write!(out, "extension {module} conflicts with {dependency}")
+            }
+            Self::Cycle(name) => write!(out, "extension dependency cycle at {name}"),
+            Self::DuplicateFunction(name) => write!(out, "duplicate native function {name}"),
+            Self::InvalidFunctionName(name) => write!(
+                out,
+                "invalid native function name {name:?}; use a lowercase, nonempty name without NULs or a leading backslash"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+/// Prepared once before any VM is mutated. Dependency order is separate from
+/// PHP's observable module enumeration and declaration registration orders.
+pub struct ExtensionRegistry {
+    process_states: crate::extension::ProcessStates,
+    definitions: Vec<ExtensionDefinition>,
+    all_builtins: bool,
+    has_custom_functions: bool,
+    disabled_ini: std::collections::HashSet<&'static [u8]>,
+    activation_order: Vec<usize>,
+    install_order: Vec<usize>,
+    functions: Vec<NativeFunction>,
+    function_index: std::collections::HashMap<String, usize>,
+    custom_classes:
+        std::collections::HashMap<Vec<u8>, (&'static str, ClassDefinition, php_ast::ClassKind)>,
+    custom_constants: std::collections::HashMap<Vec<u8>, &'static str>,
+    custom_ini: std::collections::HashMap<&'static [u8], (&'static str, IniDefinition)>,
+}
+
+impl ExtensionRegistry {
+    pub fn new(definitions: impl AsRef<[ExtensionDefinition]>) -> Result<Self, RegistryError> {
+        // Prepared registry data belongs to the host, not PHP's request heap.
+        let _persistent = crate::mem::pause();
+        let mut definitions = definitions.as_ref().to_vec();
+        for (index, module) in definitions.iter().enumerate() {
+            if module.name.is_empty() || module.name.as_bytes().contains(&0) {
+                return Err(RegistryError::InvalidName(module.name));
+            }
+            if definitions[..index]
+                .iter()
+                .any(|previous| same_name(previous.name.as_bytes(), module.name.as_bytes()))
+            {
+                return Err(RegistryError::DuplicateModule(module.name));
+            }
+        }
+        let mut numbers = std::collections::HashSet::new();
+        let mut last = 0;
+        for module in &definitions {
+            if module.builtin || module.module_number_explicit {
+                if !numbers.insert(module.module_number) {
+                    return Err(RegistryError::DuplicateModuleNumber {
+                        module: module.name,
+                        number: module.module_number,
+                    });
+                }
+                last = last.max(module.module_number);
+            }
+        }
+        for module in &mut definitions {
+            if !module.builtin && !module.module_number_explicit {
+                last = last
+                    .checked_add(1)
+                    .ok_or(RegistryError::ModuleNumberExhausted)?;
+                module.module_number = last;
+                numbers.insert(last);
+            }
+        }
+        let find = |name: &str| {
+            definitions
+                .iter()
+                .position(|module| same_name(module.name.as_bytes(), name.as_bytes()))
+        };
+        for (i, module) in definitions.iter().enumerate() {
+            if module.name.is_empty() || module.name.as_bytes().contains(&0) {
+                return Err(RegistryError::InvalidName(module.name));
+            }
+            if find(module.name) != Some(i) {
+                return Err(RegistryError::DuplicateModule(module.name));
+            }
+            for dependency in module.dependencies {
+                match (dependency.kind, find(dependency.name)) {
+                    (DependencyKind::Required, None) => {
+                        return Err(RegistryError::MissingDependency {
+                            module: module.name,
+                            dependency: dependency.name,
+                        });
+                    }
+                    (DependencyKind::Conflict, Some(_)) => {
+                        return Err(RegistryError::Conflict {
+                            module: module.name,
+                            dependency: dependency.name,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fn visit(
+            index: usize,
+            definitions: &[ExtensionDefinition],
+            marks: &mut [u8],
+            order: &mut Vec<usize>,
+        ) -> Result<(), RegistryError> {
+            match marks[index] {
+                2 => return Ok(()),
+                1 => return Err(RegistryError::Cycle(definitions[index].name)),
+                _ => {}
+            }
+            marks[index] = 1;
+            for dependency in definitions[index].dependencies {
+                if dependency.kind != DependencyKind::Conflict {
+                    if let Some(next) = definitions.iter().position(|module| {
+                        same_name(module.name.as_bytes(), dependency.name.as_bytes())
+                    }) {
+                        visit(next, definitions, marks, order)?;
+                    }
+                }
+            }
+            marks[index] = 2;
+            order.push(index);
+            Ok(())
+        }
+        let mut activation_order = Vec::with_capacity(definitions.len());
+        let mut marks = vec![0; definitions.len()];
+        for index in 0..definitions.len() {
+            visit(index, &definitions, &mut marks, &mut activation_order)?;
+        }
+        let mut functions = Vec::new();
+        let mut names = std::collections::HashMap::new();
+        for module in &definitions {
+            if module.builtin {
+                let canonical = DEFINITIONS
+                    .iter()
+                    .find(|definition| definition.name == module.name)
+                    .ok_or_else(|| RegistryError::UnknownModule(module.name.into()))?;
+                // Const evaluation can duplicate promoted slices, so address
+                // identity alone does not prove that a copied definition changed.
+                let same_tables = canonical.function_tables.len() == module.function_tables.len()
+                    && canonical
+                        .function_tables
+                        .iter()
+                        .zip(module.function_tables)
+                        .all(|(left, right)| {
+                            left.len() == right.len()
+                                && left.iter().zip(*right).all(|((ln, lf), (rn, rf))| {
+                                    ln == rn && std::ptr::fn_addr_eq(*lf, *rf)
+                                })
+                        });
+                if !same_tables
+                    || !module.function_definitions.is_empty()
+                    || !module.constants.is_empty()
+                    || !module.classes.is_empty()
+                    || !module.ini.is_empty()
+                {
+                    return Err(RegistryError::ModifiedBuiltinTables(module.name));
+                }
+                for function in builtin_functions()?
+                    .iter()
+                    .filter(|function| function.module == module.name)
+                {
+                    add_function(&mut functions, &mut names, *function)?;
+                }
+            } else {
+                for table in module.function_tables {
+                    for &(name, handler) in *table {
+                        add_function(
+                            &mut functions,
+                            &mut names,
+                            NativeFunction {
+                                name,
+                                module: module.name,
+                                handler,
+                                declaration: None,
+                            },
+                        )?;
+                    }
+                }
+                for &definition in module.function_definitions {
+                    crate::extension::declarations::compile_function(definition).map_err(
+                        |message| RegistryError::InvalidDeclaration {
+                            name: definition.name,
+                            message,
+                        },
+                    )?;
+                    add_function(
+                        &mut functions,
+                        &mut names,
+                        NativeFunction {
+                            name: definition.name,
+                            module: module.name,
+                            handler: definition.handler,
+                            declaration: Some(definition.declaration),
+                        },
+                    )?;
+                }
+            }
+        }
+        let mut custom_classes = std::collections::HashMap::new();
+        let mut custom_constants = std::collections::HashMap::new();
+        let mut custom_ini = std::collections::HashMap::new();
+        for module in &definitions {
+            for &class in module.classes {
+                let declaration =
+                    crate::extension::declarations::compile_class(class).map_err(|message| {
+                        RegistryError::InvalidDeclaration {
+                            name: class.name,
+                            message,
+                        }
+                    })?;
+                let key = class.name.to_ascii_lowercase().into_bytes();
+                // Engine-native handlers still recognize several reserved class
+                // identities by name. Custom classes use their own namespace.
+                let builtin = super::stubs::class_stub(&key).is_some()
+                    || super::stubs::class_alias(&key).is_some()
+                    || reference_class_owner(&key).is_some();
+                if builtin
+                    || custom_classes
+                        .insert(key, (module.name, class, declaration.kind))
+                        .is_some()
+                {
+                    return Err(RegistryError::DuplicateClass(class.name));
+                }
+            }
+            for constant in module.constants {
+                let name = constant.name;
+                if name.is_empty()
+                    || name.starts_with('\\')
+                    || name.contains('\0')
+                    || name.contains("::")
+                    || ["true", "false", "null"]
+                        .iter()
+                        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+                {
+                    return Err(RegistryError::InvalidConstant(name));
+                }
+                crate::extension::declarations::validate_constant(constant.value)
+                    .map_err(|message| RegistryError::InvalidDeclaration { name, message })?;
+                if ["STDIN", "STDOUT", "STDERR"].contains(&name) {
+                    return Err(RegistryError::DuplicateConstant(name));
+                }
+                let key = crate::extension::declarations::constant_key(name.as_bytes());
+                let builtin = super::stubs::const_module(&key).is_some_and(|owner| {
+                    find(owner).is_some_and(|index| definitions[index].builtin)
+                });
+                if builtin || custom_constants.insert(key, module.name).is_some() {
+                    return Err(RegistryError::DuplicateConstant(name));
+                }
+            }
+            for &ini in module.ini {
+                if ini.name.is_empty()
+                    || ini.name.contains('\0')
+                    || ini.name.eq_ignore_ascii_case("extension")
+                    || ini.name.eq_ignore_ascii_case("zend_extension")
+                {
+                    return Err(RegistryError::InvalidIni(ini.name));
+                }
+                let builtin = super::extension_metadata::MODULES.iter().any(|metadata| {
+                    find(metadata.name).is_some_and(|index| definitions[index].builtin)
+                        && metadata.ini_names.contains(&ini.name)
+                });
+                if builtin
+                    || custom_ini
+                        .insert(ini.name.as_bytes(), (module.name, ini))
+                        .is_some()
+                {
+                    return Err(RegistryError::DuplicateIni(ini.name));
+                }
+            }
+        }
+        let all_builtins = super::extension_metadata::MODULES
+            .iter()
+            .all(|builtin| find(builtin.name).is_some_and(|index| definitions[index].builtin));
+        let disabled_ini = super::extension_metadata::MODULES
+            .iter()
+            .filter(|metadata| !find(metadata.name).is_some_and(|index| definitions[index].builtin))
+            .flat_map(|metadata| metadata.ini_names.iter().map(|name| name.as_bytes()))
+            .collect();
+        let mut install_order: Vec<_> = (0..definitions.len()).collect();
+        install_order.sort_by_key(|&i| definitions[i].install_order);
+        let has_custom_functions = definitions.iter().any(|module| {
+            !module.builtin
+                && (!module.function_tables.is_empty() || !module.function_definitions.is_empty())
+        });
+        let mut registry = Self {
+            process_states: Default::default(),
+            definitions,
+            has_custom_functions,
+            all_builtins,
+            disabled_ini,
+            activation_order,
+            install_order,
+            functions,
+            function_index: names,
+            custom_classes,
+            custom_constants,
+            custom_ini,
+        };
+        for &index in &registry.activation_order {
+            let module = &registry.definitions[index];
+            if module.process_init.is_some() || module.native.is_some() {
+                let context = crate::extension::ProcessContext {
+                    registry: &registry,
+                    module,
+                };
+                let data = if let Some(native) = module.native {
+                    crate::extension::native::initialize_process(native, &context)
+                } else {
+                    module.process_init.unwrap()(&context)
+                }
+                .map_err(|message| RegistryError::ProcessInitialization {
+                    module: module.name,
+                    message,
+                })?;
+                registry.process_states.insert(module.name, data);
+            }
+        }
+        Ok(registry)
+    }
+
+    /// Select builtin modules plus their required dependency closure. Optional
+    /// dependencies are enabled only when explicitly selected or otherwise required.
+    pub fn select_builtins(names: &[&str]) -> Result<Self, RegistryError> {
+        let mut selected = vec![false; DEFINITIONS.len()];
+        selected[0] = true; // Core is the VM's mandatory runtime surface.
+        for name in names {
+            let Some(index) = DEFINITIONS
+                .iter()
+                .position(|module| same_name(module.name.as_bytes(), name.as_bytes()))
+            else {
+                return Err(RegistryError::UnknownModule((*name).into()));
+            };
+            selected[index] = true;
+        }
+        loop {
+            let mut changed = false;
+            for (index, module) in DEFINITIONS.iter().enumerate() {
+                if selected[index] {
+                    for dependency in module.dependencies {
+                        if dependency.kind == DependencyKind::Required {
+                            let Some(next) = DEFINITIONS.iter().position(|module| {
+                                same_name(module.name.as_bytes(), dependency.name.as_bytes())
+                            }) else {
+                                return Err(RegistryError::MissingDependency {
+                                    module: module.name,
+                                    dependency: dependency.name,
+                                });
+                            };
+                            if !selected[next] {
+                                selected[next] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let definitions: Vec<_> = DEFINITIONS
+            .iter()
+            .zip(selected)
+            .filter_map(|(definition, selected)| selected.then_some(*definition))
+            .collect();
+        Self::new(definitions)
+    }
+
+    pub fn find(&self, name: &[u8]) -> Option<&ExtensionDefinition> {
+        self.definitions
+            .iter()
+            .find(|module| same_name(module.name.as_bytes(), name))
+    }
+
+    pub fn has_all_builtins(&self) -> bool {
+        self.all_builtins
+    }
+
+    pub fn ini_module(&self, name: &[u8]) -> Option<&'static str> {
+        if let Some((module, _)) = self.custom_ini.get(name) {
+            return Some(*module);
+        }
+        super::extension_metadata::MODULES
+            .iter()
+            .find(|module| {
+                module
+                    .ini_names
+                    .iter()
+                    .any(|entry| entry.as_bytes() == name)
+            })
+            .map(|module| module.name)
+    }
+
+    pub fn builtin_enabled(&self, name: &[u8]) -> bool {
+        self.find(name).is_some_and(|module| module.builtin)
+    }
+
+    /// Native stub metadata is available only for an enabled builtin module.
+    pub fn symbol_available(&self, name: &[u8]) -> bool {
+        if self.all_builtins {
+            return true;
+        }
+        let lowercase = name.to_ascii_lowercase();
+        let owner = super::stubs::module_name(&lowercase)
+            .or_else(|| reference_class_owner(&lowercase))
+            .unwrap_or("Core");
+        self.builtin_enabled(owner.as_bytes())
+    }
+
+    pub fn class_definition(&self, lowercase: &[u8]) -> Option<ClassDefinition> {
+        self.custom_classes
+            .get(lowercase)
+            .map(|(_, definition, _)| *definition)
+    }
+
+    pub(crate) fn class_kind(&self, lowercase: &[u8]) -> Option<php_ast::ClassKind> {
+        self.custom_classes.get(lowercase).map(|(_, _, kind)| *kind)
+    }
+
+    pub(crate) fn has_custom_classes(&self) -> bool {
+        !self.custom_classes.is_empty()
+    }
+
+    pub fn class_owner(&self, lowercase: &[u8]) -> Option<&'static str> {
+        self.custom_classes
+            .get(lowercase)
+            .map(|(owner, _, _)| *owner)
+            .or_else(|| super::stubs::module_name(lowercase))
+            .or_else(|| reference_class_owner(lowercase))
+    }
+
+    /// Custom declarations in module/declaration registration order, including
+    /// classes not yet materialized in this request.
+    pub(crate) fn class_names_by_kind(
+        &self,
+        kind: php_ast::ClassKind,
+    ) -> impl Iterator<Item = &'static str> + '_ {
+        self.class_definitions().filter_map(move |definition| {
+            let (_, _, actual) = self
+                .custom_classes
+                .get(definition.handlers.name.as_bytes())?;
+            ((*actual == kind)
+                || (kind == php_ast::ClassKind::Class && *actual == php_ast::ClassKind::Enum))
+                .then_some(definition.name)
+        })
+    }
+
+    pub fn class_definitions(&self) -> impl Iterator<Item = ClassDefinition> + '_ {
+        self.definitions
+            .iter()
+            .flat_map(|module| module.classes.iter().copied())
+    }
+
+    pub fn constant_available(&self, name: &[u8]) -> bool {
+        self.all_builtins
+            || self.builtin_enabled(
+                super::stubs::const_module(name)
+                    .unwrap_or("Core")
+                    .as_bytes(),
+            )
+    }
+
+    pub fn ini_available(&self, name: &[u8]) -> bool {
+        self.all_builtins || self.custom_ini.contains_key(name) || !self.disabled_ini.contains(name)
+    }
+
+    pub fn process_state<T: std::any::Any + Send + Sync>(
+        &self,
+        name: &[u8],
+    ) -> Result<Option<crate::extension::ProcessState<T>>, crate::extension::ProcessStateError>
+    {
+        let module = self.find(name).ok_or_else(|| {
+            crate::extension::ProcessStateError::UnknownModule(
+                String::from_utf8_lossy(name).into_owned(),
+            )
+        })?;
+        self.process_states.get(module.name)
+    }
+
+    pub fn definitions(&self) -> &[ExtensionDefinition] {
+        &self.definitions
+    }
+
+    pub fn functions(&self) -> &[NativeFunction] {
+        &self.functions
+    }
+
+    pub fn ini_definition(&self, name: &[u8]) -> Option<IniDefinition> {
+        self.custom_ini.get(name).map(|(_, definition)| *definition)
+    }
+    pub(crate) fn registered_constant_owner(&self, name: &[u8]) -> Option<&'static str> {
+        if self.custom_constants.is_empty() {
+            return None;
+        }
+        self.custom_constants
+            .get(&crate::extension::declarations::constant_key(name))
+            .copied()
+    }
+    pub fn constant_owner(&self, name: &[u8]) -> Option<&'static str> {
+        if self.custom_constants.is_empty() {
+            return super::stubs::const_module(name);
+        }
+        self.custom_constants
+            .get(&crate::extension::declarations::constant_key(name))
+            .copied()
+            .or_else(|| super::stubs::const_module(name))
+    }
+    pub fn constant_names(&self, module: &str) -> Vec<&'static str> {
+        let Some(definition) = self.find(module.as_bytes()) else {
+            return Vec::new();
+        };
+        if definition.builtin {
+            super::stubs::const_order()
+                .iter()
+                .filter(|(_, owner)| *owner == definition.name)
+                .map(|(name, _)| *name)
+                .collect()
+        } else {
+            definition
+                .constants
+                .iter()
+                .map(|constant| constant.name)
+                .collect()
+        }
+    }
+    pub fn function_declaration(&self, name: &[u8]) -> Option<FunctionDefinition> {
+        let lowercase;
+        let name = if name.iter().any(u8::is_ascii_uppercase) {
+            lowercase = name.to_ascii_lowercase();
+            lowercase.as_slice()
+        } else {
+            name
+        };
+        let function = self
+            .functions
+            .get(*self.function_index.get(std::str::from_utf8(name).ok()?)?)?;
+        Some(FunctionDefinition {
+            name: function.name,
+            declaration: function.declaration?,
+            handler: function.handler,
+        })
+    }
+
+    pub(crate) fn is_custom_function(&self, name: &[u8]) -> bool {
+        if !self.has_custom_functions {
+            return false;
+        }
+        let lowercase;
+        let name = if name.iter().any(u8::is_ascii_uppercase) {
+            lowercase = name.to_ascii_lowercase();
+            lowercase.as_slice()
+        } else {
+            name
+        };
+        self.function_owner(name)
+            .and_then(|owner| self.find(owner.as_bytes()))
+            .is_some_and(|module| !module.builtin)
+    }
+    pub fn function_owner(&self, lowercase: &[u8]) -> Option<&'static str> {
+        let name = std::str::from_utf8(lowercase).ok()?;
+        self.function_index
+            .get(name)
+            .map(|&index| self.functions[index].module)
+    }
+
+    pub fn function_names(&self, module: &str) -> Vec<&'static str> {
+        let Some(definition) = self.find(module.as_bytes()) else {
+            return Vec::new();
+        };
+        let module = definition.name;
+        if definition.builtin {
+            super::extension_metadata::MODULES
+                .iter()
+                .find(|metadata| metadata.name == module)
+                .into_iter()
+                .flat_map(|metadata| metadata.function_names.iter().copied())
+                // Keep the reference declaration surface for partially
+                // implemented modules. FTP's independently optional TLS
+                // entry is absent when that build capability is disabled.
+                .filter(|name| *name != "ftp_ssl_connect" || cfg!(feature = "ftp-tls"))
+                .collect()
+        } else {
+            self.functions
+                .iter()
+                .filter(|function| function.module == module)
+                .map(|function| function.name)
+                .collect()
+        }
+    }
+
+    pub fn activation_order(&self) -> impl Iterator<Item = &ExtensionDefinition> {
+        self.activation_order.iter().map(|&i| &self.definitions[i])
+    }
+
+    pub fn install(&self, vm: &mut Vm) -> Result<(), RegistryError> {
+        let wrappers = std::mem::take(&mut vm.ext.wrappers);
+        vm.ext.wrappers = wrappers
+            .into_iter()
+            .filter(|name| {
+                super::streams::wrapper_available(vm, std::str::from_utf8(name.as_bytes()).unwrap())
+            })
+            .collect();
+        for function in &self.functions {
+            let name = if function.name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(function.name.to_ascii_lowercase().into_bytes())
+            } else {
+                std::borrow::Cow::Borrowed(function.name.as_bytes())
+            };
+            vm.builtin_fns.insert(name, function.handler);
+        }
+        // These install VM-local constants and native hooks. Their historical
+        // order is explicit; it is not the order of PHP's module name listing.
+        for &index in &self.install_order {
+            if let Some(install) = self.definitions[index].install {
+                install(vm);
+            }
+        }
+        for module in self.activation_order() {
+            for constant in module.constants {
+                if !vm.define_constant(
+                    crate::zval::ZStr::from(constant.name),
+                    constant.value.instantiate(),
+                    true,
+                ) {
+                    return Err(RegistryError::DuplicateConstant(constant.name));
+                }
+            }
+            for &ini in module.ini {
+                let default = ini.default.map(crate::zval::ZStr::from_slice);
+                vm.native_ini.masters.insert(ini.name, default.clone());
+                if !crate::extension::declarations::modify_ini(vm, ini, default, IniStage::Startup)
+                {
+                    return Err(RegistryError::Initialization {
+                        module: module.name,
+                        name: ini.name,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn request_start(&self, vm: &mut Vm) -> Result<(), RequestStartError> {
+        if let Some(error) = &vm.extension_lifecycle.failure {
+            return Err(error.clone());
+        }
+        if vm.extension_lifecycle.stopped {
+            return Err(RequestStartError::Closed);
+        }
+        if vm.extension_lifecycle.starting {
+            return Err(RequestStartError::InProgress);
+        }
+        if vm.extension_lifecycle.started {
+            return Ok(());
+        }
+        vm.extension_lifecycle.started = true;
+        vm.extension_lifecycle.starting = true;
+        for module in self.activation_order() {
+            // Record before invoking a callback: partial initialization must
+            // also receive cleanup, and startup may reenter the VM.
+            vm.extension_lifecycle.active += 1;
+            if let Some(start) = module.request_start {
+                start(vm);
+            }
+            let result = if let Some(native) = module.native {
+                crate::extension::native::start_request(vm, native)
+            } else {
+                module.fallible_start.map_or(Ok(()), |start| start(vm))
+            };
+            let failure = result.err().or_else(|| {
+                (vm.exception.is_some()
+                    || vm.bailout
+                    || vm.exiting
+                    || vm.extension_lifecycle.shutdown_started)
+                    .then(|| "request startup interrupted".to_string())
+            });
+            if let Some(message) = failure {
+                let error = RequestStartError::Module {
+                    module: module.name,
+                    message,
+                };
+                vm.extension_lifecycle.starting = false;
+                vm.extension_lifecycle.failure = Some(error.clone());
+                return Err(error);
+            }
+        }
+        vm.extension_lifecycle.starting = false;
+        Ok(())
+    }
+
+    pub fn request_shutdown(&self, vm: &mut Vm) {
+        if vm.extension_lifecycle.stopped {
+            return;
+        }
+        // Mark before callbacks: user session handlers can reenter the VM.
+        vm.extension_lifecycle.stopped = true;
+        // zend_collect_module_handlers reverses the dependency-sorted module
+        // registry. Registration numbers are reflection metadata, not order.
+        // Bundled state is installed at VM construction and can be used by
+        // another module's startup callback. Always clean it, including on a
+        // compile/startup failure. Custom hooks cover only attempted modules.
+        for (position, &index) in self.activation_order.iter().enumerate().rev() {
+            if !self.definitions[index].builtin
+                && (!vm.extension_lifecycle.started || position >= vm.extension_lifecycle.active)
+            {
+                continue;
+            }
+            if let Some(native) = self.definitions[index].native {
+                crate::extension::native::shutdown_request(vm, native, false);
+            }
+            if let Some(shutdown) = self.definitions[index].request_shutdown {
+                shutdown(vm);
+            }
+        }
+    }
+    pub fn post_request_shutdown(&self, vm: &mut Vm) {
+        if vm.extension_lifecycle.post_stopped {
+            return;
+        }
+        vm.extension_lifecycle.post_stopped = true;
+        // Bundled state is installed at VM construction and can be used by
+        // another module's startup callback. Always clean it, including on a
+        // compile/startup failure. Custom hooks cover only attempted modules.
+        for (position, &index) in self.activation_order.iter().enumerate().rev() {
+            if !self.definitions[index].builtin
+                && (!vm.extension_lifecycle.started || position >= vm.extension_lifecycle.active)
+            {
+                continue;
+            }
+            if let Some(native) = self.definitions[index].native {
+                crate::extension::native::shutdown_request(vm, native, true);
+            }
+            if let Some(callback) = self.definitions[index].post_shutdown {
+                callback(vm);
+            }
+        }
+    }
+}
+
+static REGISTRY: LazyLock<Arc<ExtensionRegistry>> = LazyLock::new(|| {
+    Arc::new(ExtensionRegistry::new(DEFINITIONS).expect("invalid builtin extension registry"))
+});
+
+pub fn registry() -> &'static ExtensionRegistry {
+    &REGISTRY
+}
+
+pub fn shared_registry() -> Arc<ExtensionRegistry> {
+    Arc::clone(&REGISTRY)
+}
+
+fn add_function(
+    functions: &mut Vec<NativeFunction>,
+    names: &mut std::collections::HashMap<String, usize>,
+    function: NativeFunction,
+) -> Result<(), RegistryError> {
+    let name = function.name;
+    if name.is_empty()
+        || name.starts_with('\\')
+        || name.as_bytes().contains(&0)
+        || (function.declaration.is_none() && name.bytes().any(|b| b.is_ascii_uppercase()))
+    {
+        return Err(RegistryError::InvalidFunctionName(name));
+    }
+    let key = name.to_ascii_lowercase();
+    if let Some(&previous) = names.get(&key) {
+        let previous = &functions[previous];
+        if previous.module != function.module
+            || !std::ptr::fn_addr_eq(previous.handler, function.handler)
+            || previous.declaration != function.declaration
+        {
+            return Err(RegistryError::DuplicateFunction(name));
+        }
+        return Ok(());
+    }
+    names.insert(key, functions.len());
+    functions.push(function);
+    Ok(())
+}
+
+/// Mixed Rust implementation tables are normalized once independently of the
+/// selected modules, so selecting ctype does not require enabling standard.
+fn builtin_functions() -> Result<&'static [NativeFunction], RegistryError> {
+    static FUNCTIONS: LazyLock<Result<Vec<NativeFunction>, RegistryError>> = LazyLock::new(|| {
+        let _persistent = crate::mem::pause();
+        let mut functions = Vec::new();
+        let mut names = std::collections::HashMap::new();
+        for module in DEFINITIONS {
+            for table in module.function_tables {
+                for &(name, handler) in *table {
+                    let owner = if let Some(owner) = super::stubs::module_name(name.as_bytes()) {
+                        let Some(definition) = DEFINITIONS.iter().find(|definition| {
+                            same_name(definition.name.as_bytes(), owner.as_bytes())
+                        }) else {
+                            // A shared implementation table must not reattribute
+                            // a compiled-out provider's functions to its neighbour.
+                            continue;
+                        };
+                        definition.name
+                    } else {
+                        module.name
+                    };
+                    add_function(
+                        &mut functions,
+                        &mut names,
+                        NativeFunction {
+                            name,
+                            module: owner,
+                            handler,
+                            declaration: None,
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(functions)
+    });
+    FUNCTIONS.as_ref().map(Vec::as_slice).map_err(Clone::clone)
+}
+
+fn reference_class_owner(lowercase: &[u8]) -> Option<&'static str> {
+    static OWNERS: LazyLock<std::collections::HashMap<Vec<u8>, &'static str>> =
+        LazyLock::new(|| {
+            let _persistent = crate::mem::pause();
+            super::extension_metadata::MODULES
+                .iter()
+                .flat_map(|module| {
+                    module
+                        .class_names
+                        .iter()
+                        .map(|name| (name.to_ascii_lowercase().into_bytes(), module.name))
+                })
+                .collect()
+        });
+    OWNERS.get(lowercase).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zval::{ZStr, Zval};
+
+    #[test]
+    fn builtin_registry_resolves_mixed_tables() {
+        let registry = registry();
+        for (name, owner) in [
+            ("strlen", "Core"),
+            ("array_map", "standard"),
+            #[cfg(feature = "ext-zlib")]
+            ("ob_gzhandler", "zlib"),
+        ] {
+            assert_eq!(
+                registry
+                    .functions()
+                    .iter()
+                    .find(|function| function.name == name)
+                    .unwrap()
+                    .module,
+                owner
+            );
+        }
+    }
+
+    #[test]
+    fn validates_dependencies_before_installing_anything() {
+        static DUPLICATES: &[ExtensionDefinition] = &[
+            ExtensionDefinition::new("test"),
+            ExtensionDefinition::new("TEST"),
+        ];
+        assert!(matches!(
+            ExtensionRegistry::new(DUPLICATES),
+            Err(RegistryError::DuplicateModule("TEST"))
+        ));
+        static MISSING: &[ExtensionDefinition] = &[ExtensionDefinition::new("test")
+            .with_dependencies(&[Dependency {
+                name: "absent",
+                kind: DependencyKind::Required,
+            }])];
+        assert!(matches!(
+            ExtensionRegistry::new(MISSING),
+            Err(RegistryError::MissingDependency { .. })
+        ));
+        static CONFLICT: &[ExtensionDefinition] = &[
+            ExtensionDefinition::new("test").with_dependencies(&[Dependency {
+                name: "OTHER",
+                kind: DependencyKind::Conflict,
+            }]),
+            ExtensionDefinition::new("other"),
+        ];
+        assert!(matches!(
+            ExtensionRegistry::new(CONFLICT),
+            Err(RegistryError::Conflict { .. })
+        ));
+        static CYCLE: &[ExtensionDefinition] = &[
+            ExtensionDefinition::new("test").with_dependencies(&[Dependency {
+                name: "other",
+                kind: DependencyKind::Required,
+            }]),
+            ExtensionDefinition::new("other").with_dependencies(&[Dependency {
+                name: "test",
+                kind: DependencyKind::Required,
+            }]),
+        ];
+        assert!(matches!(
+            ExtensionRegistry::new(CYCLE),
+            Err(RegistryError::Cycle(_))
+        ));
+        static OPTIONAL: &[ExtensionDefinition] = &[ExtensionDefinition::new("test")
+            .with_dependencies(&[Dependency {
+                name: "absent",
+                kind: DependencyKind::Optional,
+            }])];
+        assert!(ExtensionRegistry::new(OPTIONAL).is_ok());
+    }
+
+    fn first(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+        Zval::Null
+    }
+    fn second(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+        Zval::Bool(false)
+    }
+
+    #[test]
+    fn rejects_conflicting_native_handlers() {
+        static MODULES: &[ExtensionDefinition] = &[ExtensionDefinition::new("test")
+            .with_tables(&[&[("test_function", first), ("test_function", second)]])];
+        assert!(matches!(
+            ExtensionRegistry::new(MODULES),
+            Err(RegistryError::DuplicateFunction("test_function"))
+        ));
+        static INVALID: &[ExtensionDefinition] =
+            &[ExtensionDefinition::new("test").with_tables(&[&[("Test_Function", first)]])];
+        assert!(matches!(
+            ExtensionRegistry::new(INVALID),
+            Err(RegistryError::InvalidFunctionName("Test_Function"))
+        ));
+    }
+
+    fn record(vm: &mut Vm, marker: u8) {
+        let mut log = vm
+            .ini
+            .get(b"extension_test".as_slice())
+            .map(|s| s.as_bytes().to_vec())
+            .unwrap_or_default();
+        log.push(marker);
+        vm.ini.insert(ZStr::from("extension_test"), ZStr::new(log));
+    }
+    fn start_a(vm: &mut Vm) {
+        record(vm, b'A');
+    }
+    fn start_b(vm: &mut Vm) {
+        record(vm, b'B');
+    }
+    fn stop_a(vm: &mut Vm) {
+        record(vm, b'a');
+    }
+    fn stop_b(vm: &mut Vm) {
+        record(vm, b'b');
+    }
+    fn post_a(vm: &mut Vm) {
+        record(vm, b'1');
+    }
+    fn post_b(vm: &mut Vm) {
+        record(vm, b'2');
+    }
+
+    #[test]
+    fn request_hooks_respect_dependencies_and_are_idempotent() {
+        static MODULES: &[ExtensionDefinition] = &[
+            DEFINITIONS[0],
+            ExtensionDefinition::new("test_b")
+                .with_module_number(2)
+                .with_dependencies(&[Dependency {
+                    name: "TEST_A",
+                    kind: DependencyKind::Required,
+                }])
+                .with_request_hooks(Some(start_b), Some(stop_b))
+                .with_post_shutdown(post_b),
+            ExtensionDefinition::new("test_a")
+                .with_module_number(1)
+                .with_request_hooks(Some(start_a), Some(stop_a))
+                .with_post_shutdown(post_a),
+        ];
+        let registry = Arc::new(ExtensionRegistry::new(MODULES).unwrap());
+        for _ in 0..2 {
+            let mut vm = Vm::with_extensions("cli", registry.clone()).unwrap();
+            registry.request_start(&mut vm).unwrap();
+            registry.request_start(&mut vm).unwrap();
+            registry.request_shutdown(&mut vm);
+            registry.request_shutdown(&mut vm);
+            registry.post_request_shutdown(&mut vm);
+            registry.post_request_shutdown(&mut vm);
+            assert_eq!(
+                vm.ini.get(b"extension_test".as_slice()).unwrap().as_bytes(),
+                b"ABba21"
+            );
+        }
+    }
+}

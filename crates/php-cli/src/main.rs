@@ -45,22 +45,43 @@ fn escape(text: &[u8]) -> String {
 }
 
 fn main() -> ExitCode {
-    if let Some(status) = composer::dispatch(std::env::args_os().skip(1)) {
-        return status;
-    }
     // Save the argv area for cli_set_process_title() before parsing PHP CLI
     // options or passing arguments to a script.
     php_engine::ps_title::save_ps_args();
     let (cli, matches) = cli::parse();
     let seq = cli::sequence(&matches);
     php_cli::configure_ini(&seq);
+    let startup_ini: Vec<_> = seq
+        .iter()
+        .take_while(|(option, _)| !matches!(option, 'i' | 'm' | 'v' | 'M'))
+        .filter_map(|(option, value)| {
+            if *option != 'd' {
+                return None;
+            }
+            let value = value.as_deref()?;
+            let (key, value) = value.split_once('=').unwrap_or((value, "1"));
+            Some((key.to_string(), value.to_string()))
+        })
+        .collect();
+    let _native_configuration = match php_cli::native::configure(&startup_ini) {
+        Ok(configuration) => configuration,
+        Err(error) => {
+            eprintln!("PHP Fatal error: Unable to initialize extensions: {error}");
+            return ExitCode::from(254);
+        }
+    };
+
+    // Tear down PHP cycles after the execution VM has dropped, while module
+    // process state is still owned by the native configuration guard.
+    let _request = php_engine::RequestGuard::begin();
 
     // php_cli.c's main() pre-scans for `-i`/`-v`/`-m` and exits at the first
     // one it meets: no script runs, and later options are never applied
-    for (c, _) in &seq {
+    for (c, argument) in &seq {
         match c {
-            'i' => return info(),
-            'm' => return modules(),
+            'i' => return info(&startup_ini),
+            'm' => return modules(&startup_ini),
+            'M' => return extension_info(argument.as_deref().unwrap_or(""), &startup_ini),
             'v' => return version(),
             _ => {}
         }
@@ -71,6 +92,22 @@ fn main() -> ExitCode {
     if let Some(msg) = scan.param_error {
         outln!("{msg}");
         return ExitCode::from(1);
+    }
+
+    if scan.mode == Mode::Standard
+        && scan.script_file.is_none()
+        && !scan.interactive
+        && cli.server.is_none()
+        && cli.run.is_none()
+        && cli.tokens.is_none()
+        && cli.opcodes.is_none()
+        && cli.check.is_none()
+        && cli.ast.is_none()
+        && cli.parse_all.is_empty()
+    {
+        if let Some(status) = composer::dispatch(cli.args.iter().map(std::ffi::OsString::from)) {
+            return status;
+        }
     }
 
     // the built-in server: -S addr:port, -t docroot, an optional router script
@@ -105,7 +142,7 @@ fn main() -> ExitCode {
         return ExitCode::from(vm.run_main(first) as u8);
     }
     if let Some(path) = &cli.opcodes {
-        let mut vm = php_engine::Vm::new();
+        let mut vm = php_cli::build_vm(&scan.ini);
         out!("{}", vm.dump_file(path));
         return ExitCode::SUCCESS;
     }
@@ -123,6 +160,7 @@ fn main() -> ExitCode {
         // php_cli.c:869 prints the banner before do_repeat, so every mode that
         // reaches it prints one
         out!("Interactive shell\n\n");
+        #[cfg(feature = "ext-readline")]
         if scan.mode == Mode::Standard {
             return direct::run_shell(&scan, &cli.args);
         }
@@ -195,32 +233,58 @@ fn version() -> ExitCode {
 }
 
 /// `-m`: `[PHP Modules]` then `[Zend Modules]`, sorted like `print_modules`.
-fn modules() -> ExitCode {
-    outln!("[PHP Modules]");
-    print_module_names();
-    // php-rs has no Zend extensions (the reference with -n has OPcache)
-    outln!("\n[Zend Modules]\n");
-    ExitCode::SUCCESS
+fn modules(ini: &[(String, String)]) -> ExitCode {
+    let mut text = String::from("[PHP Modules]\n");
+    append_module_names(&mut text, false);
+    text.push_str("\n[Zend Modules]\n");
+    append_module_names(&mut text, true);
+    text.push('\n');
+    request_output(&text, ini)
 }
 
-/// `-i`: `phpinfo()`. php-rs has no phpinfo(), so this is its opening block:
-/// the version, then the module list `-m` prints.
-fn info() -> ExitCode {
-    outln!(
-        "phpinfo()\nPHP Version => {}\n\n[PHP Modules]",
+// Inventory output belongs inside a request: native startup can fail, and its
+// shutdown hooks must run after the output, just like php_cli.c's -m/-i paths.
+fn request_output(text: &str, ini: &[(String, String)]) -> ExitCode {
+    let mut vm = Box::new(php_cli::build_vm(ini));
+    let literal = text.replace('\\', "\\\\").replace('\'', "\\'");
+    ExitCode::from(vm.run_direct(&format!("echo '{literal}';")) as u8)
+}
+
+fn extension_info(name: &str, ini: &[(String, String)]) -> ExitCode {
+    let mut vm = Box::new(php_cli::build_vm(ini));
+    vm.argv = vec![
+        php_engine::zval::ZStr::from("php-rs"),
+        php_engine::zval::ZStr::from(name),
+    ];
+    ExitCode::from(vm.run_direct(r#"try { (new ReflectionExtension($argv[1]))->info(); } catch (ReflectionException $e) { echo "Extension '", $argv[1], "' not present.\n"; exit(1); }"#) as u8)
+}
+
+/// Preserve the compact CLI information format while running module hooks.
+fn info(ini: &[(String, String)]) -> ExitCode {
+    let mut text = format!(
+        "phpinfo()\nPHP Version => {}\n\n[PHP Modules]\n",
         php_engine::builtins::constants::PHP_VERSION
     );
-    print_module_names();
-    outln!("\n[Zend Modules]\n");
-    ExitCode::SUCCESS
+    append_module_names(&mut text, false);
+    text.push_str("\n[Zend Modules]\n");
+    append_module_names(&mut text, true);
+    text.push('\n');
+    request_output(&text, ini)
 }
 
-fn print_module_names() {
-    let mut names = php_engine::builtins::stubs::module_names().to_vec();
+fn append_module_names(text: &mut String, zend: bool) {
+    let registry = php_cli::native::registry();
+    let mut names: Vec<_> = registry
+        .definitions()
+        .iter()
+        .filter(|module| !zend || module.is_zend_extension)
+        .map(|module| module.name)
+        .collect();
     // print_modules() sorts case-insensitively
     names.sort_by_key(|n| n.to_ascii_lowercase());
     for name in names {
-        outln!("{name}");
+        text.push_str(name);
+        text.push('\n');
     }
 }
 
@@ -276,15 +340,22 @@ fn check(path: &str, ini: &[(String, String)]) -> ExitCode {
         }
         Ok(_) => {
             let mut vm = php_cli::build_vm(ini);
-            let status = vm.lint_file(path);
-            vm.shutdown();
-            if status == 0 {
-                outln!("No syntax errors detected in {path}");
-                ExitCode::SUCCESS
-            } else {
-                outln!("Errors parsing {path}");
-                ExitCode::from(255)
+            if !vm.start_request() {
+                vm.shutdown();
+                return ExitCode::from(vm.exit_status as u8);
             }
+            let status = vm.lint_file(path);
+            if status == 0 {
+                vm.output_write(format!("No syntax errors detected in {path}\n").as_bytes());
+            } else {
+                vm.output_write(format!("Errors parsing {path}\n").as_bytes());
+            }
+            vm.shutdown();
+            ExitCode::from(if status == 0 {
+                vm.exit_status as u8
+            } else {
+                255
+            })
         }
     }
 }

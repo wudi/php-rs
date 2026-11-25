@@ -433,9 +433,9 @@ impl Vm {
             MethodLookup::Found(f) => {
                 // XMLReader::open()/XML() get a non-static override
                 // (`xmlreader_get_method`), so `$reader->open()` reloads in place
-                let wants_this = !f.is_static()
-                    || crate::builtins::xmlreader::wants_this(&f)
-                    || crate::builtins::ffi::wants_this(&f);
+                let wants_this = !f.is_static() || crate::builtins::ffi::wants_this(&f);
+                #[cfg(feature = "ext-libxml")]
+                let wants_this = wants_this || crate::builtins::xmlreader::wants_this(&f);
                 let mut c = Call::new(f);
                 if wants_this {
                     c.this = Some(o.clone());
@@ -1595,8 +1595,8 @@ impl Vm {
                 self.frames.push(f);
                 None
             }
-            FuncBody::Builtin(h) => {
-                let h = *h;
+            FuncBody::Builtin(_) | FuncBody::Native(_) => {
+                let h = func.builtin_handler().unwrap();
                 // strictness is the immediate caller's `declare(strict_types)`.
                 // An internal caller (`call_user_func`) has none, so the inner
                 // call is weak even when user code above it is strict.
@@ -1650,7 +1650,9 @@ impl Vm {
                 let named = self.frames[idx].named_extra.clone();
                 // a deprecation php-src raises above its ZPP (IntlCalendar::set
                 // past 2 args) must come before the arity/type errors
-                crate::builtins::pre_zpp_deprecation(self, &func, self.frames[idx].args.len());
+                if self.bundled_function_semantics(&func) {
+                    crate::builtins::pre_zpp_deprecation(self, &func, self.frames[idx].args.len());
+                }
                 if self.exception.is_some() || self.bailout {
                     if let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this.clone()) {
                         self.release_failed_ctor(&o, fi);
@@ -1942,6 +1944,31 @@ impl Vm {
             || (lc == b"reflectionclass" && n.eq_ignore_ascii_case(b"newinstance"))
     }
 
+    pub(crate) fn bundled_function_semantics(&self, func: &Func) -> bool {
+        if matches!(func.body, FuncBody::Native(_)) {
+            return false;
+        }
+        if !self.extensions.has_custom_classes() && func.scope.is_some() {
+            return true;
+        }
+        if func.trait_scope.is_some()
+            && func.declaration_origin().is_some_and(|(scope, _)| {
+                self.extensions
+                    .class_definition(crate::class::class_by_id(scope).lcname.as_bytes())
+                    .is_some()
+            })
+        {
+            return false;
+        }
+        match func.scope {
+            Some(scope) => self
+                .extensions
+                .class_definition(crate::class::class_by_id(scope).lcname.as_bytes())
+                .is_none(),
+            None => !self.extensions.is_custom_function(func.name.as_bytes()),
+        }
+    }
+
     /// ZPP for builtins: argument count, named-arg defaults, type coercion.
     /// Coerces the args of frame `idx` in place (no per-call clone).
     fn prepare_builtin_args(
@@ -1958,15 +1985,22 @@ impl Vm {
         // formatted lazily: only the error paths below need it
         let fname = || super::errors::func_display_name(func);
         // a builtin that runs its own ZPP (ReflectionMethod::invoke*)
-        let own_zpp = crate::builtins::zpp_skipped(func);
+        let bundled = self.bundled_function_semantics(func);
+        let own_zpp = bundled && crate::builtins::zpp_skipped(func);
         // a stub `= UNKNOWN` default carries no arginfo `default_value`, so the
         // native ZPP's own ZEND_PARSE_PARAMETERS_START owns the arity
-        let (min_args, max_args) =
-            crate::builtins::zpp_arity(func, n).unwrap_or((required, nparams));
+        let (min_args, max_args) = if bundled {
+            crate::builtins::zpp_arity(func, n).unwrap_or((required, nparams))
+        } else {
+            (required, nparams)
+        };
         if func.flags & acc::USER_ARG_INFO == 0 && !own_zpp {
             if n < min_args {
                 let exact = !variadic && min_args == max_args;
-                crate::builtins::intl::zpp_failed(self, func);
+                if bundled {
+                    #[cfg(feature = "ext-intl")]
+                    crate::builtins::intl::zpp_failed(self, func);
+                }
                 self.throw_error(
                     "ArgumentCountError",
                     format!(
@@ -1980,7 +2014,10 @@ impl Vm {
             }
             if !variadic && n > max_args {
                 let exact = min_args == max_args;
-                crate::builtins::intl::zpp_failed(self, func);
+                if bundled {
+                    #[cfg(feature = "ext-intl")]
+                    crate::builtins::intl::zpp_failed(self, func);
+                }
                 self.throw_error(
                     "ArgumentCountError",
                     format!(
@@ -2084,7 +2121,7 @@ impl Vm {
         // collects those names and forwards them.
         if let Some(named) = named
             && !named.is_empty()
-            && !Self::consumes_extra_named(func)
+            && !(bundled && Self::consumes_extra_named(func))
         {
             for (k, _) in named.iter() {
                 let Key::Str(name) = k else { continue };
@@ -2117,7 +2154,7 @@ impl Vm {
                 continue;
             }
             // ZPP's NUL check runs after the coercion, before the native body
-            if crate::builtins::zpp_path_arg(func, i + 1) {
+            if bundled && crate::builtins::zpp_path_arg(func, i + 1) {
                 if let Zval::Str(s) = self.frames[idx].args[i].deref() {
                     if s.as_bytes().contains(&0) {
                         self.arg_value_error(i + 1, "must not contain any null bytes");
@@ -2127,7 +2164,11 @@ impl Vm {
             }
             // per-arg ZPP overrides (strtr's frameless forms, the raw-"zz"
             // hash_equals): the native side declares them, vm only applies
-            let over = crate::builtins::zpp_arg_override(func, i + 1, n);
+            let over = if bundled {
+                crate::builtins::zpp_arg_override(func, i + 1, n)
+            } else {
+                None
+            };
             let t = match (&over, &p.ty) {
                 (Some(o), _) => o,
                 (None, Some(d)) => d,
@@ -2144,7 +2185,27 @@ impl Vm {
             // the frame keeps the arg: a trace rendered by the type error
             // below reads it
             let v = self.frames[idx].args[i].clone();
-            match self.coerce_arg(&v, t, strict, true, func, i + 1, declared) {
+            let declared_native_ref = by_ref && !bundled;
+            let dereferenced;
+            let checked = if declared_native_ref
+                && matches!(&v, Zval::Ref(reference) if !reference.has_sources())
+            {
+                dereferenced = v.deref();
+                &dereferenced
+            } else {
+                &v
+            };
+            match self.coerce_arg(checked, t, strict, true, func, i + 1, declared) {
+                Some(nv) if declared_native_ref => {
+                    if let Zval::Ref(reference) = &v {
+                        if !matches!(nv, Zval::Ref(_)) {
+                            let replacement = Self::recv_replacement(&reference.borrow(), nv);
+                            if let Some(replacement) = replacement {
+                                reference.set(replacement);
+                            }
+                        }
+                    }
+                }
                 Some(nv) if !by_ref => {
                     // coercion that keeps the same object cloned only to
                     // type-check. Replacing the slot drops the previous zval;
@@ -2523,7 +2584,7 @@ impl Vm {
     pub fn invoke_call_named(&mut self, mut call: Call, args: &ZArray) -> Option<Zval> {
         // zend_call_function refuses a call while an OOM is pending, even
         // before the allocating opcode has published its delayed error.
-        if crate::mem::overflow_pending() {
+        if crate::mem::overflow_pending() || self.abandoning {
             return None;
         }
         self.handle_delayed_oom();
@@ -2629,7 +2690,7 @@ impl Vm {
         // zend_call_function refuses a call while an OOM is pending, even
         // before the allocating opcode has published its delayed error, and
         // does not enter another PHP call once one has been handled.
-        if crate::mem::overflow_pending() || self.bailout {
+        if crate::mem::overflow_pending() || self.bailout || self.abandoning {
             return None;
         }
         self.handle_delayed_oom();

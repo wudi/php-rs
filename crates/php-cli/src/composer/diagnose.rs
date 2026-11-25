@@ -5,7 +5,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 
 use curl::Version;
-use php_engine::builtins::{constants::PHP_VERSION, errfuncs::EXTENSIONS, funcs::version_cmp};
+use php_engine::builtins::{constants::PHP_VERSION, funcs::version_cmp};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -145,10 +145,7 @@ fn runtime(settings: &Value) {
         },
         curl.ssl_version().unwrap_or("missing"),
     );
-    let zip = if EXTENSIONS
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case("zip"))
-    {
+    let zip = if php_cli::native::registry().find(b"zip").is_some() {
         "extension present"
     } else {
         "extension not loaded"

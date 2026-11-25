@@ -336,15 +336,6 @@ fn print_dummy(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(1)
 }
 
-/// ext/zlib `ob_gzhandler`: without an `Accept-Encoding` the handler refuses
-/// to run and the buffer stays uncompressed, so the data passes through.
-fn ob_gzhandler(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    match arg(args, 0) {
-        Zval::Str(s) => Zval::Str(s),
-        _ => Zval::Bool(false),
-    }
-}
-
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("ob_start", ob_start),
     ("ob_get_contents", ob_get_contents),
@@ -362,7 +353,6 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("ob_implicit_flush", ob_implicit_flush),
     ("ob_list_handlers", ob_list_handlers),
     ("ob_get_status", ob_get_status),
-    ("ob_gzhandler", ob_gzhandler),
 ];
 
 #[allow(dead_code)]

@@ -509,7 +509,7 @@ impl Freeze {
         let body = match &f.body {
             FuncBody::User(o) => Some(self.code(o)?),
             FuncBody::None => None,
-            FuncBody::Builtin(_) => return None,
+            FuncBody::Builtin(_) | FuncBody::Native(_) => return None,
         };
         let params = f
             .params

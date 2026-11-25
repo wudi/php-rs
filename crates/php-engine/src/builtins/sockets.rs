@@ -33,6 +33,7 @@ const CRYPTO_TLS10: i64 = 1 << 3;
 const CRYPTO_TLS11: i64 = 1 << 4;
 const CRYPTO_TLS12: i64 = 1 << 5;
 const CRYPTO_TLS13: i64 = 1 << 6;
+#[cfg(feature = "ext-openssl")]
 const CRYPTO_IS_CLIENT: i64 = 1;
 
 /// Whether the transport is one of xp_ssl.c's: those set
@@ -45,7 +46,7 @@ enum Tls {
     On(Option<i64>),
 }
 
-fn split_tls(addr: &[u8]) -> Result<(Family, Tls, &[u8]), String> {
+fn split_tls<'a>(vm: &Vm, addr: &'a [u8]) -> Result<(Family, Tls, &'a [u8]), String> {
     let n = addr
         .iter()
         .position(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')))
@@ -76,6 +77,12 @@ fn split_tls(addr: &[u8]) -> Result<(Family, Tls, &[u8]), String> {
             b"tlsv1.3" => Tls::On(Some(CRYPTO_TLS13)),
             _ => Tls::Plain,
         };
+        if tls != Tls::Plain && !vm.extension_registry().builtin_enabled(b"openssl") {
+            let name = String::from_utf8_lossy(&addr[..n.min(31)]);
+            return Err(format!(
+                "Unable to find the socket transport \"{name}\" - did you forget to enable it when you configured PHP?"
+            ));
+        }
         return Ok((fam, tls, &addr[n + 3..]));
     }
     // no scheme: transports.c defaults to tcp
@@ -110,7 +117,7 @@ fn make_stream_captured(
     let mut net = NetSocket::new(sock);
     net.peer_cert = peer_cert;
     net.peer_chain = peer_chain;
-    net.tls_stream = matches!(net.sock, Sock::Tls(_));
+    net.tls_stream = net.sock.is_tls();
     make_resource(
         vm,
         ResourceKind::Stream(Stream {
@@ -222,6 +229,7 @@ fn err_or_unknown(msg: &str) -> &str {
 
 /// The `ssl` options a stream's context carries (xp_ssl.c reads them from
 /// `PHP_STREAM_CONTEXT(stream)`).
+#[cfg(feature = "ext-openssl")]
 pub(crate) fn tls_options(vm: &Vm, ctx: &Option<Zval>, server: bool) -> net::TlsOptions {
     let mut o = if server {
         net::TlsOptions::server_default()
@@ -266,63 +274,76 @@ fn tls_connect(
     shown: &str,
     fname: &str,
 ) -> Result<(Sock, Option<Vec<u8>>, Option<Vec<Vec<u8>>>), ()> {
-    let Tls::On(version) = tls else {
-        return Ok((sock, None, None));
-    };
-    let Sock::Tcp(stream) = sock else {
-        return Ok((sock, None, None));
-    };
-    let o = tls_options(vm, ctx, false);
-    let mut o = o;
-    if let Some(v) = version {
-        o.crypto_method = Some(v);
-        if v == CRYPTO_TLS10 || v == CRYPTO_TLS11 || v == CRYPTO_TLS12 || v == CRYPTO_TLS13 {
-            // pin min == max: a named transport accepts that version only
-            o.crypto_method = Some(v);
-        }
+    #[cfg(not(feature = "ext-openssl"))]
+    {
+        let _ = (vm, host, ctx, timeout, shown, fname);
+        return if matches!(tls, Tls::Plain) {
+            Ok((sock, None, None))
+        } else {
+            Err(())
+        };
     }
-    let name = o.peer_name.clone().unwrap_or_else(|| {
-        String::from_utf8_lossy(host)
-            .trim_end_matches('.')
-            .to_string()
-    });
-    let fail = |vm: &mut Vm| {
-        vm.warn(format!("{fname}(): Failed to enable crypto"));
-        vm.warn(format!(
-            "{fname}(): Unable to connect to {shown} (Unknown error)"
-        ));
-    };
-    let mut s = match net::tls_handshake(stream, name.as_bytes(), &o, timeout) {
-        Ok(s) => s,
-        Err((_, _, msg)) => {
-            vm.warn(format!("{fname}(): {msg}"));
+    #[cfg(feature = "ext-openssl")]
+    {
+        let Tls::On(version) = tls else {
+            return Ok((sock, None, None));
+        };
+        let Sock::Tcp(stream) = sock else {
+            return Ok((sock, None, None));
+        };
+        let o = tls_options(vm, ctx, false);
+        let mut o = o;
+        if let Some(v) = version {
+            o.crypto_method = Some(v);
+            if v == CRYPTO_TLS10 || v == CRYPTO_TLS11 || v == CRYPTO_TLS12 || v == CRYPTO_TLS13 {
+                // pin min == max: a named transport accepts that version only
+                o.crypto_method = Some(v);
+            }
+        }
+        let name = o.peer_name.clone().unwrap_or_else(|| {
+            String::from_utf8_lossy(host)
+                .trim_end_matches('.')
+                .to_string()
+        });
+        let fail = |vm: &mut Vm| {
+            vm.warn(format!("{fname}(): Failed to enable crypto"));
+            vm.warn(format!(
+                "{fname}(): Unable to connect to {shown} (Unknown error)"
+            ));
+        };
+        let mut s = match net::tls_handshake(stream, name.as_bytes(), &o, timeout) {
+            Ok(s) => s,
+            Err((_, _, msg)) => {
+                vm.warn(format!("{fname}(): {msg}"));
+                fail(vm);
+                return Err(());
+            }
+        };
+        // xp_ssl.c's capture_peer_certs runs inside enable_crypto, before the
+        // verification policy, so a failed verification still exposes the cert.
+        let cert = o.capture_peer_cert.then(|| s.peer_cert_pem()).flatten();
+        let chain = o
+            .capture_peer_cert_chain
+            .then(|| s.peer_chain_pem())
+            .flatten();
+        if let Some(pem) = &cert
+            && let Some(c) = crate::builtins::openssl::cert_object_in(vm, pem)
+            && let Some(ctx) = ctx
+        {
+            crate::builtins::context::set_option_in(vm, ctx, b"ssl", b"peer_certificate", &c);
+        }
+        if !connect_verification_policy(vm, &o, &mut s, &name) {
             fail(vm);
             return Err(());
         }
-    };
-    // xp_ssl.c's capture_peer_certs runs inside enable_crypto, before the
-    // verification policy, so a failed verification still exposes the cert.
-    let cert = o.capture_peer_cert.then(|| s.peer_cert_pem()).flatten();
-    let chain = o
-        .capture_peer_cert_chain
-        .then(|| s.peer_chain_pem())
-        .flatten();
-    if let Some(pem) = &cert
-        && let Some(c) = crate::builtins::openssl::cert_object_in(vm, pem)
-        && let Some(ctx) = ctx
-    {
-        crate::builtins::context::set_option_in(vm, ctx, b"ssl", b"peer_certificate", &c);
+        Ok((Sock::Tls(Box::new(s)), cert, chain))
     }
-    if !connect_verification_policy(vm, &o, &mut s, &name) {
-        fail(vm);
-        return Err(());
-    }
-    Ok((Sock::Tls(Box::new(s)), cert, chain))
 }
 
 /// The client-side half of `php_openssl_apply_peer_verification_policy`
 /// (xp_ssl.c:569): the chain was already checked by OpenSSL (unless
 /// verify_peer is off), then the fingerprint and the host name.
+#[cfg(feature = "ext-openssl")]
 fn connect_verification_policy(
     vm: &mut Vm,
     o: &net::TlsOptions,
@@ -411,6 +432,7 @@ fn connect_verification_policy(
     true
 }
 
+#[cfg(feature = "ext-openssl")]
 enum SanResult {
     Match,
     ServiceIdMismatch,
@@ -420,6 +442,7 @@ enum SanResult {
 /// `php_openssl_matches_san_list` (xp_ssl.c:446): DNS names and IPv4
 /// addresses are compared; a URI or otherName entry marks a service identity,
 /// which makes the CN fallback invalid.
+#[cfg(feature = "ext-openssl")]
 fn san_check(ssl: &openssl::ssl::SslRef, name: &str) -> SanResult {
     let Some(cert) = ssl.peer_certificate() else {
         return SanResult::NoSan;
@@ -461,6 +484,7 @@ fn san_check(ssl: &openssl::ssl::SslRef, name: &str) -> SanResult {
     }
 }
 
+#[cfg(feature = "ext-openssl")]
 fn common_name(ssl: &openssl::ssl::SslRef) -> Option<String> {
     let cert = ssl.peer_certificate()?;
     let mut out = String::new();
@@ -473,6 +497,7 @@ fn common_name(ssl: &openssl::ssl::SslRef) -> Option<String> {
 }
 
 /// `php_openssl_matches_wildcard_name` (xp_ssl.c:406).
+#[cfg(feature = "ext-openssl")]
 fn wildcard_match(subject: &str, pattern: &str) -> bool {
     let (subject, pattern) = (subject.to_ascii_lowercase(), pattern.to_ascii_lowercase());
     if !subject.contains('*') && !pattern.contains('*') {
@@ -504,57 +529,69 @@ fn tls_accept(
     ctx: &Option<Zval>,
     timeout: Option<std::time::Duration>,
 ) -> Result<(Sock, Option<Vec<u8>>, Option<Vec<Vec<u8>>>), ()> {
-    let Tls::On(tls_version) = tls else {
-        return Ok((sock, None, None));
-    };
-    let Sock::Tcp(stream) = sock else {
-        return Ok((sock, None, None));
-    };
-    let o = tls_options(vm, ctx, true);
-    let mut o = o;
-    // php_openssl_set_local_cert checks the context paths before any TLS work
-    for (name, value) in [
-        ("local_cert", o.local_cert.clone()),
-        ("local_pk", o.local_pk.clone()),
-    ] {
-        let Some(path) = value else { continue };
-        if path.contains('\0') {
-            // the C prints the path up to its first NUL
-            let cut = path.find('\0').unwrap_or(path.len());
-            let shown = &path[..cut];
-            vm.warn(format!(
+    #[cfg(not(feature = "ext-openssl"))]
+    {
+        let _ = (vm, ctx, timeout);
+        return if matches!(tls, Tls::Plain) {
+            Ok((sock, None, None))
+        } else {
+            Err(())
+        };
+    }
+    #[cfg(feature = "ext-openssl")]
+    {
+        let Tls::On(tls_version) = tls else {
+            return Ok((sock, None, None));
+        };
+        let Sock::Tcp(stream) = sock else {
+            return Ok((sock, None, None));
+        };
+        let o = tls_options(vm, ctx, true);
+        let mut o = o;
+        // php_openssl_set_local_cert checks the context paths before any TLS work
+        for (name, value) in [
+            ("local_cert", o.local_cert.clone()),
+            ("local_pk", o.local_pk.clone()),
+        ] {
+            let Some(path) = value else { continue };
+            if path.contains('\0') {
+                // the C prints the path up to its first NUL
+                let cut = path.find('\0').unwrap_or(path.len());
+                let shown = &path[..cut];
+                vm.warn(format!(
                 "stream_socket_accept(): Path for {name} in ssl stream context option must not contain any null bytes"
             ));
-            let what = if name == "local_pk" {
-                "private key"
-            } else {
-                "certificate"
-            };
-            vm.warn(format!(
-                "stream_socket_accept(): Unable to get real path of {what} file `{shown}'"
-            ));
-            vm.warn("stream_socket_accept(): Failed to enable crypto");
-            vm.warn("stream_socket_accept(): Accept failed: Cannot enable crypto");
-            return Err(());
+                let what = if name == "local_pk" {
+                    "private key"
+                } else {
+                    "certificate"
+                };
+                vm.warn(format!(
+                    "stream_socket_accept(): Unable to get real path of {what} file `{shown}'"
+                ));
+                vm.warn("stream_socket_accept(): Failed to enable crypto");
+                vm.warn("stream_socket_accept(): Accept failed: Cannot enable crypto");
+                return Err(());
+            }
         }
-    }
-    if let Some(v) = tls_version {
-        o.crypto_method = Some(*v);
-    }
-    match net::tls_accept(stream, &o, timeout) {
-        Ok(s) => {
-            let cert = o.capture_peer_cert.then(|| s.peer_cert_pem()).flatten();
-            let chain = o
-                .capture_peer_cert_chain
-                .then(|| s.peer_chain_pem())
-                .flatten();
-            Ok((Sock::Tls(Box::new(s)), cert, chain))
+        if let Some(v) = tls_version {
+            o.crypto_method = Some(*v);
         }
-        Err((_, _, msg)) => {
-            vm.warn(format!("stream_socket_accept(): {msg}"));
-            vm.warn("stream_socket_accept(): Failed to enable crypto");
-            vm.warn("stream_socket_accept(): Accept failed: Cannot enable crypto");
-            Err(())
+        match net::tls_accept(stream, &o, timeout) {
+            Ok(s) => {
+                let cert = o.capture_peer_cert.then(|| s.peer_cert_pem()).flatten();
+                let chain = o
+                    .capture_peer_cert_chain
+                    .then(|| s.peer_chain_pem())
+                    .flatten();
+                Ok((Sock::Tls(Box::new(s)), cert, chain))
+            }
+            Err((_, _, msg)) => {
+                vm.warn(format!("stream_socket_accept(): {msg}"));
+                vm.warn("stream_socket_accept(): Failed to enable crypto");
+                vm.warn("stream_socket_accept(): Accept failed: Cannot enable crypto");
+                Err(())
+            }
         }
     }
 }
@@ -601,7 +638,7 @@ fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Some(ctx)
     };
     let shown = quoted_name(&addr);
-    let (fam, tls, rest) = match split_tls(&addr) {
+    let (fam, tls, rest) = match split_tls(vm, &addr) {
         Ok(x) => x,
         Err(e) => {
             vm.warn(format!(
@@ -748,7 +785,7 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         set_ref(args, 2, Zval::Str(ZStr::from(msg)));
         Zval::Bool(false)
     };
-    let (fam, tls, rest) = match split_tls(&addr) {
+    let (fam, tls, rest) = match split_tls(vm, &addr) {
         Ok(x) => x,
         Err(e) => return fail(vm, args, 0, &e),
     };
@@ -1072,7 +1109,7 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
         .default_context
         .clone()
         .filter(|c| !matches!(c, Zval::Null));
-    let (fam, tls, rest) = match split_tls(&name) {
+    let (fam, tls, rest) = match split_tls(vm, &name) {
         Ok(x) => x,
         Err(e) => {
             vm.warn(format!(
@@ -1167,11 +1204,13 @@ fn stream_set_blocking(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         let ok = us.set_option(vm, 1, block as i64, None);
         return Zval::Bool(ok);
     }
-    if let StreamData::Net(n) = &mut s.data {
-        n.blocked = block;
-    } else if let StreamData::PgsqlLink(l) = &mut s.data {
+    #[cfg(feature = "ext-pgsql")]
+    if let StreamData::PgsqlLink(l) = &mut s.data {
         // php_pgsql_fd_set_option: libpq's non-blocking flag
         return Zval::Bool(l.set_blocking(block));
+    }
+    if let StreamData::Net(n) = &mut s.data {
+        n.blocked = block;
     } else if let Some(fd) = s.as_raw_fd() {
         // plain_wrapper.c:730 flips O_NONBLOCK on the descriptor
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -1214,12 +1253,16 @@ fn stream_set_timeout(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `stream_get_transports`.
-fn stream_get_transports(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn stream_get_transports(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     let mut a = crate::array::ZArray::new();
     for t in [
         "tcp", "udp", "unix", "udg", "ssl", "tls", "tlsv1.0", "tlsv1.1", "tlsv1.2", "tlsv1.3",
     ] {
-        a.push(Zval::Str(ZStr::from(t)));
+        if matches!(t, "tcp" | "udp" | "unix" | "udg")
+            || vm.extension_registry().builtin_enabled(b"openssl")
+        {
+            a.push(Zval::Str(ZStr::from(t)));
+        }
     }
     Zval::arr(a)
 }
@@ -1233,219 +1276,233 @@ fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let kind_arg = args.get(2).map(|v| v.deref());
     // A by-value parameter keeps its reference: use it so a stream closed by
     // the caller's error handler is seen as closed here too.
-    let Some(mut s) = stream_of(vm, &v) else {
+    let Some(s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    let StreamData::Net(_) = &s.data else {
+    if !vm.extension_registry().builtin_enabled(b"openssl") {
+        drop(s);
         vm.warn("stream_socket_enable_crypto(): SSL is not supported on this stream");
         return Zval::Bool(false);
-    };
-    let ctx = s.context.clone();
-    if !enable {
-        // php_openssl_enable_crypto: SSL_shutdown sends close_notify, so the
-        // peer's next read sees end-of-file; on a stream that never handshook
-        // xp_ssl.c answers 0
-        let StreamData::Net(n) = &mut s.data else {
-            return Zval::Bool(false);
-        };
-        return match &mut n.sock {
-            Sock::Tls(t) => Zval::Bool(t.shutdown_to_peer()),
-            _ => Zval::Long(0),
-        };
     }
-    let kind = match &kind_arg {
-        Some(Zval::Long(l)) => Some(*l),
-        _ => ctx.as_ref().and_then(|c| {
-            crate::builtins::context::get_option(vm, c, "ssl", "crypto_method")
-                .map(|v| crate::vm::ops::to_long(&v))
-        }),
-    };
-    let Some(kind) = kind else {
-        vm.arg_value_error(3, "must be specified when enabling encryption");
-        return Zval::Bool(false);
-    };
-    let client = kind & CRYPTO_IS_CLIENT != 0;
-    let mut o = tls_options(vm, &ctx, !client);
-    o.crypto_method = Some(kind & !CRYPTO_IS_CLIENT);
-    // xp_ssl.c reads the options from the stream context, so an accepted
-    // connection inherits nothing on its own: the caller's context (created
-    // before the accept in the tests) is the default one.
-    if !client && o.local_cert.is_none() {
-        let d = crate::builtins::context::default_context(vm);
-        let d = if matches!(d, Zval::Resource(ref r) if r.is_closed()) {
-            None
-        } else {
-            Some(d)
-        };
-        if let Some(d) = d {
-            let mut from_default = tls_options(vm, &Some(d), true);
-            from_default.crypto_method = o.crypto_method;
-            o = from_default;
-        }
-    }
-    if o.peer_name.is_none()
-        && let StreamData::Net(n) = &s.data
-        && let Some(peer) = net::peer_name(&n.sock)
-        && let Ok((host, _)) = net::parse_host_port(&peer, false)
+    #[cfg(not(feature = "ext-openssl"))]
     {
-        o.peer_name = Some(String::from_utf8_lossy(&host).into_owned());
+        let _ = (enable, kind_arg, s);
+        return Zval::Bool(false);
     }
-    // A blocked stream keeps blocking through the handshake, bounded by the
-    // stream's own timeout; a non-blocking one must not wait at all.
-    let (blocked, stream_timeout) = {
-        let StreamData::Net(n) = &s.data else {
+    #[cfg(feature = "ext-openssl")]
+    {
+        let mut s = s;
+        let StreamData::Net(_) = &s.data else {
+            vm.warn("stream_socket_enable_crypto(): SSL is not supported on this stream");
             return Zval::Bool(false);
         };
-        (n.blocked, n.timeout)
-    };
-    let timeout = if blocked {
-        stream_timeout.or(Some(std::time::Duration::from_secs(
-            net::DEFAULT_SOCKET_TIMEOUT as u64,
-        )))
-    } else {
-        // A non-blocking stream only starts the handshake once there is data
-        // to read.  shortcut: the handshake then runs to completion, where
-        // xp_ssl.c resumes it across calls; upgrade by keeping the session.
-        let fd = match &s.data {
-            StreamData::Net(n) => n.raw_fd(),
-            _ => return Zval::Bool(false),
+        let ctx = s.context.clone();
+        if !enable {
+            // php_openssl_enable_crypto: SSL_shutdown sends close_notify, so the
+            // peer's next read sees end-of-file; on a stream that never handshook
+            // xp_ssl.c answers 0
+            let StreamData::Net(n) = &mut s.data else {
+                return Zval::Bool(false);
+            };
+            return match &mut n.sock {
+                Sock::Tls(t) => Zval::Bool(t.shutdown_to_peer()),
+                _ => Zval::Long(0),
+            };
+        }
+        let kind = match &kind_arg {
+            Some(Zval::Long(l)) => Some(*l),
+            _ => ctx.as_ref().and_then(|c| {
+                crate::builtins::context::get_option(vm, c, "ssl", "crypto_method")
+                    .map(|v| crate::vm::ops::to_long(&v))
+            }),
         };
-        // A non-blocking stream only starts the handshake once the peer's
-        // hello is readable; otherwise the call reports "not yet" (0).
-        // shortcut: the handshake then runs to completion, where xp_ssl.c
-        // resumes it across calls; upgrade by keeping the session.
-        if !net::poll_ready(fd, false, Some(std::time::Duration::ZERO)).unwrap_or(false) {
-            return Zval::Long(0);
-        }
-        Some(std::time::Duration::from_secs(5))
-    };
-    // move the socket out of the stream, run the handshake, put it back
-    let old = std::mem::replace(&mut s.data, StreamData::None);
-    drop(s);
-    let StreamData::Net(mut old_ns) = old else {
-        return Zval::Bool(false);
-    };
-    let sock = std::mem::replace(&mut old_ns.sock, Sock::None);
-    // Dup the descriptor first: a handshake that cannot finish hands a plain
-    // socket back so the caller can retry or select on it, and the failed
-    // handshake owns (and closes) the original descriptor.
-    let backup = {
-        use std::os::unix::io::{AsRawFd, FromRawFd};
-        let fd = match &sock {
-            Sock::Tcp(s) => s.as_raw_fd(),
-            _ => return Zval::Bool(false),
+        let Some(kind) = kind else {
+            vm.arg_value_error(3, "must be specified when enabling encryption");
+            return Zval::Bool(false);
         };
-        let dup = unsafe { libc::dup(fd) };
-        if dup < 0 {
-            None
-        } else {
-            Some(unsafe { std::net::TcpStream::from_raw_fd(dup) })
-        }
-    };
-    // A warning can run a user error handler that closes the stream; putting
-    // the socket back must then stay quiet (and leave the closed stream alone).
-    // A warning can run a user error handler that closes the stream; putting
-    // the socket back must then leave it alone.  This is checked when restore
-    // runs, i.e. after any warning the handshake path emitted.
-    let is_closed = || matches!(&v, Zval::Resource(r) if r.is_closed());
-    let restore = |vm: &mut Vm, backup: Option<std::net::TcpStream>| {
-        if is_closed() {
-            return;
-        }
-        if let Some(std_stream) = backup
-            && let Some(mut ms) = stream_of(vm, &v)
-        {
-            let _guard = net::runtime().enter();
-            if let Ok(tcp) = tokio::net::TcpStream::from_std(std_stream) {
-                ms.data = StreamData::Net(NetSocket::new(Sock::Tcp(tcp)));
+        let client = kind & CRYPTO_IS_CLIENT != 0;
+        let mut o = tls_options(vm, &ctx, !client);
+        o.crypto_method = Some(kind & !CRYPTO_IS_CLIENT);
+        // xp_ssl.c reads the options from the stream context, so an accepted
+        // connection inherits nothing on its own: the caller's context (created
+        // before the accept in the tests) is the default one.
+        if !client && o.local_cert.is_none() {
+            let d = crate::builtins::context::default_context(vm);
+            let d = if matches!(d, Zval::Resource(ref r) if r.is_closed()) {
+                None
+            } else {
+                Some(d)
+            };
+            if let Some(d) = d {
+                let mut from_default = tls_options(vm, &Some(d), true);
+                from_default.crypto_method = o.crypto_method;
+                o = from_default;
             }
         }
-    };
-    let result = match sock {
-        Sock::Tcp(stream) if client => {
-            let name = o.peer_name.clone().unwrap_or_default();
-            let prev_blocked = blocked;
-            let outcome = match net::tls_handshake(stream, name.as_bytes(), &o, timeout) {
-                Ok(tls) => Ok(tls),
-                Err((code, _, msg)) => {
-                    if code == libc::ETIMEDOUT {
-                        vm.warn("stream_socket_enable_crypto(): SSL: Handshake timed out");
-                        restore(vm, backup);
-                        return Zval::Bool(false);
-                    }
-                    if !prev_blocked {
-                        // a non-blocking stream reports "not yet" as 0
-                        restore(vm, backup);
-                        return Zval::Long(0);
-                    }
-                    vm.warn(format!("stream_socket_enable_crypto(): {msg}"));
-                    Err(())
-                }
+        if o.peer_name.is_none()
+            && let StreamData::Net(n) = &s.data
+            && let Some(peer) = net::peer_name(&n.sock)
+            && let Ok((host, _)) = net::parse_host_port(&peer, false)
+        {
+            o.peer_name = Some(String::from_utf8_lossy(&host).into_owned());
+        }
+        // A blocked stream keeps blocking through the handshake, bounded by the
+        // stream's own timeout; a non-blocking one must not wait at all.
+        let (blocked, stream_timeout) = {
+            let StreamData::Net(n) = &s.data else {
+                return Zval::Bool(false);
             };
-            match outcome {
-                Ok(mut tls) => {
+            (n.blocked, n.timeout)
+        };
+        let timeout = if blocked {
+            stream_timeout.or(Some(std::time::Duration::from_secs(
+                net::DEFAULT_SOCKET_TIMEOUT as u64,
+            )))
+        } else {
+            // A non-blocking stream only starts the handshake once there is data
+            // to read.  shortcut: the handshake then runs to completion, where
+            // xp_ssl.c resumes it across calls; upgrade by keeping the session.
+            let fd = match &s.data {
+                StreamData::Net(n) => n.raw_fd(),
+                _ => return Zval::Bool(false),
+            };
+            // A non-blocking stream only starts the handshake once the peer's
+            // hello is readable; otherwise the call reports "not yet" (0).
+            // shortcut: the handshake then runs to completion, where xp_ssl.c
+            // resumes it across calls; upgrade by keeping the session.
+            if !net::poll_ready(fd, false, Some(std::time::Duration::ZERO)).unwrap_or(false) {
+                return Zval::Long(0);
+            }
+            Some(std::time::Duration::from_secs(5))
+        };
+        // move the socket out of the stream, run the handshake, put it back
+        let old = std::mem::replace(&mut s.data, StreamData::None);
+        drop(s);
+        let StreamData::Net(mut old_ns) = old else {
+            return Zval::Bool(false);
+        };
+        let sock = std::mem::replace(&mut old_ns.sock, Sock::None);
+        // Dup the descriptor first: a handshake that cannot finish hands a plain
+        // socket back so the caller can retry or select on it, and the failed
+        // handshake owns (and closes) the original descriptor.
+        let backup = {
+            use std::os::unix::io::{AsRawFd, FromRawFd};
+            let fd = match &sock {
+                Sock::Tcp(s) => s.as_raw_fd(),
+                _ => return Zval::Bool(false),
+            };
+            let dup = unsafe { libc::dup(fd) };
+            if dup < 0 {
+                None
+            } else {
+                Some(unsafe { std::net::TcpStream::from_raw_fd(dup) })
+            }
+        };
+        // A warning can run a user error handler that closes the stream; putting
+        // the socket back must then stay quiet (and leave the closed stream alone).
+        // A warning can run a user error handler that closes the stream; putting
+        // the socket back must then leave it alone.  This is checked when restore
+        // runs, i.e. after any warning the handshake path emitted.
+        let is_closed = || matches!(&v, Zval::Resource(r) if r.is_closed());
+        let restore = |vm: &mut Vm, backup: Option<std::net::TcpStream>| {
+            if is_closed() {
+                return;
+            }
+            if let Some(std_stream) = backup
+                && let Some(mut ms) = stream_of(vm, &v)
+            {
+                let _guard = net::runtime().enter();
+                if let Ok(tcp) = tokio::net::TcpStream::from_std(std_stream) {
+                    ms.data = StreamData::Net(NetSocket::new(Sock::Tcp(tcp)));
+                }
+            }
+        };
+        let result = match sock {
+            Sock::Tcp(stream) if client => {
+                let name = o.peer_name.clone().unwrap_or_default();
+                let prev_blocked = blocked;
+                let outcome = match net::tls_handshake(stream, name.as_bytes(), &o, timeout) {
+                    Ok(tls) => Ok(tls),
+                    Err((code, _, msg)) => {
+                        if code == libc::ETIMEDOUT {
+                            vm.warn("stream_socket_enable_crypto(): SSL: Handshake timed out");
+                            restore(vm, backup);
+                            return Zval::Bool(false);
+                        }
+                        if !prev_blocked {
+                            // a non-blocking stream reports "not yet" as 0
+                            restore(vm, backup);
+                            return Zval::Long(0);
+                        }
+                        vm.warn(format!("stream_socket_enable_crypto(): {msg}"));
+                        Err(())
+                    }
+                };
+                match outcome {
+                    Ok(mut tls) => {
+                        let cert = o.capture_peer_cert.then(|| tls.peer_cert_pem()).flatten();
+                        let chain = o
+                            .capture_peer_cert_chain
+                            .then(|| tls.peer_chain_pem())
+                            .flatten();
+                        if let Some(pem) = &cert
+                            && let Some(c) = crate::builtins::openssl::cert_object_in(vm, pem)
+                            && let Some(ctx) = &ctx
+                        {
+                            crate::builtins::context::set_option_in(
+                                vm,
+                                ctx,
+                                b"ssl",
+                                b"peer_certificate",
+                                &c,
+                            );
+                        }
+                        if !connect_verification_policy(vm, &o, &mut tls, &name) {
+                            None
+                        } else {
+                            Some((Sock::Tls(Box::new(tls)), cert, chain))
+                        }
+                    }
+                    Err(()) => None,
+                }
+            }
+            Sock::Tcp(stream) => match net::tls_accept(stream, &o, timeout) {
+                Ok(tls) => {
                     let cert = o.capture_peer_cert.then(|| tls.peer_cert_pem()).flatten();
                     let chain = o
                         .capture_peer_cert_chain
                         .then(|| tls.peer_chain_pem())
                         .flatten();
-                    if let Some(pem) = &cert
-                        && let Some(c) = crate::builtins::openssl::cert_object_in(vm, pem)
-                        && let Some(ctx) = &ctx
-                    {
-                        crate::builtins::context::set_option_in(
-                            vm,
-                            ctx,
-                            b"ssl",
-                            b"peer_certificate",
-                            &c,
-                        );
-                    }
-                    if !connect_verification_policy(vm, &o, &mut tls, &name) {
-                        None
-                    } else {
-                        Some((Sock::Tls(Box::new(tls)), cert, chain))
-                    }
+                    Some((Sock::Tls(Box::new(tls)), cert, chain))
                 }
-                Err(()) => None,
-            }
-        }
-        Sock::Tcp(stream) => match net::tls_accept(stream, &o, timeout) {
-            Ok(tls) => {
-                let cert = o.capture_peer_cert.then(|| tls.peer_cert_pem()).flatten();
-                let chain = o
-                    .capture_peer_cert_chain
-                    .then(|| tls.peer_chain_pem())
-                    .flatten();
-                Some((Sock::Tls(Box::new(tls)), cert, chain))
-            }
-            Err(_) => None,
-        },
-        other => {
-            // not a TCP socket: restore and refuse
-            let Some(mut ms) = stream_of(vm, &v) else {
+                Err(_) => None,
+            },
+            other => {
+                // not a TCP socket: restore and refuse
+                let Some(mut ms) = stream_of(vm, &v) else {
+                    return Zval::Bool(false);
+                };
+                ms.data = StreamData::Net(NetSocket::new(other));
+                vm.warn("stream_socket_enable_crypto(): SSL is not supported on this stream");
                 return Zval::Bool(false);
-            };
-            ms.data = StreamData::Net(NetSocket::new(other));
-            vm.warn("stream_socket_enable_crypto(): SSL is not supported on this stream");
-            return Zval::Bool(false);
-        }
-    };
-    match result {
-        Some((sock, cert, chain)) => {
-            let Some(mut ms) = stream_of(vm, &v) else {
-                return Zval::Bool(false);
-            };
-            let mut net_sock = NetSocket::new(sock);
-            net_sock.peer_cert = cert;
-            net_sock.peer_chain = chain;
-            net_sock.tls_stream = true;
-            ms.data = StreamData::Net(net_sock);
-            Zval::Bool(true)
-        }
-        None => {
-            restore(vm, backup);
-            Zval::Bool(false)
+            }
+        };
+        match result {
+            Some((sock, cert, chain)) => {
+                let Some(mut ms) = stream_of(vm, &v) else {
+                    return Zval::Bool(false);
+                };
+                let mut net_sock = NetSocket::new(sock);
+                net_sock.peer_cert = cert;
+                net_sock.peer_chain = chain;
+                net_sock.tls_stream = true;
+                ms.data = StreamData::Net(net_sock);
+                Zval::Bool(true)
+            }
+            None => {
+                restore(vm, backup);
+                Zval::Bool(false)
+            }
         }
     }
 }

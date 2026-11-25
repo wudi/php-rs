@@ -4529,7 +4529,20 @@ fn prototype_in(ce: &Rc<ClassEntry>, lc: &ZStr, depth: u32) -> Option<Rc<ClassEn
     proto
 }
 fn func_module(vm: &mut Vm, f: &Func) -> Option<&'static str> {
-    let _ = vm;
+    if let FuncBody::Native(binding) = f.body {
+        return Some(binding.module);
+    }
+    if f.trait_scope.is_some() && matches!(f.body, FuncBody::Builtin(_)) {
+        if let Some((origin, _)) = f.declaration_origin() {
+            let declaring = crate::class::class_by_id(origin);
+            if declaring.is_internal() {
+                return vm
+                    .extension_registry()
+                    .class_owner(declaring.lcname.as_bytes());
+            }
+        }
+    }
+
     // an internal method belongs to its declaring class's module; one added to
     // a user class by the engine (enum `cases`) has none
     match f.scope {
@@ -4542,10 +4555,16 @@ fn func_module(vm: &mut Vm, f: &Func) -> Option<&'static str> {
                 return None;
             }
             ce.is_internal()
-                .then(|| super::stubs::module_name(ce.lcname.as_bytes()))
+                .then(|| vm.extension_registry().class_owner(ce.lcname.as_bytes()))
                 .flatten()
         }
-        None => super::stubs::module_name(&f.name.to_ascii_lowercase()),
+        None if matches!(f.body, FuncBody::Builtin(_)) => {
+            let name = f.name.to_ascii_lowercase();
+            vm.extension_registry()
+                .function_owner(&name)
+                .or_else(|| super::stubs::module_name(&name))
+        }
+        None => None,
     }
 }
 /// `_class_const_string`.
@@ -4705,7 +4724,7 @@ fn class_string(vm: &mut Vm, ce: &Rc<ClassEntry>, obj: Option<&ZObj>, indent: &s
     }
     if ce.is_internal() {
         s.push_str("<internal");
-        if let Some(m) = super::stubs::module_name(ce.lcname.as_bytes()) {
+        if let Some(m) = vm.extension_registry().class_owner(ce.lcname.as_bytes()) {
             s.push(':');
             s.push_str(m);
         }
@@ -5288,7 +5307,9 @@ fn rc_set_static_property_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 fn rc_get_extension_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     match get_class(&this(vm)) {
-        Some(c) if c.is_internal() => super::stubs::module_name(c.lcname.as_bytes())
+        Some(c) if c.is_internal() => vm
+            .extension_registry()
+            .class_owner(c.lcname.as_bytes())
             .map(|m| Zval::Str(ZStr::from_slice(m.as_bytes())))
             .unwrap_or(Zval::Bool(false)),
         _ => Zval::Bool(false),
@@ -5296,10 +5317,12 @@ fn rc_get_extension_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 }
 fn rc_get_extension(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     match get_class(&this(vm)) {
-        Some(c) if c.is_internal() => match super::stubs::module_name(c.lcname.as_bytes()) {
-            Some(m) => extension_object(vm, m),
-            None => Zval::Null,
-        },
+        Some(c) if c.is_internal() => {
+            match vm.extension_registry().class_owner(c.lcname.as_bytes()) {
+                Some(m) => extension_object(vm, m),
+                None => Zval::Null,
+            }
+        }
         _ => Zval::Null,
     }
 }
@@ -5828,8 +5851,9 @@ fn rex_construct_module(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.arg_error("TypeError", 1, "must be of type string");
         return Zval::Null;
     };
-    match module_by_name(&name) {
-        Some(m) => {
+    match vm.extension_registry().find(&name) {
+        Some(module) => {
+            let m = module.name;
             let o = this(vm);
             set_slot(&o, 0, Zval::Str(ZStr::from_slice(m.as_bytes())));
             data(&o, |d| d.ext = Some(m));
@@ -5840,16 +5864,6 @@ fn rex_construct_module(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         ),
     }
     Zval::Null
-}
-/// Known extension module names (`zend_module_entry.name`).
-fn module_by_name(name: &[u8]) -> Option<&'static str> {
-    // These modules have no declarations in the stub set.
-    const WITHOUT_STUBS: &[&str] = &["lexbor", "mysqlnd", "pdo_mysql", "Zend OPcache"];
-    super::stubs::module_names()
-        .iter()
-        .chain(WITHOUT_STUBS)
-        .find(|m| m.as_bytes().eq_ignore_ascii_case(name))
-        .copied()
 }
 fn rex_get_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     match data(&this(vm), |d| d.ext) {
@@ -5868,25 +5882,14 @@ fn rex_get_version(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return Zval::Null;
     };
-    // every module of the running build carries PHP's version
-    match module_version(m) {
+    // Report the same module version as phpversion().
+    match vm
+        .extension_registry()
+        .find(m.as_bytes())
+        .map(|module| module.version())
+    {
         Some(v) => Zval::from(v),
         None => Zval::Null,
-    }
-}
-/// `module->version` (`NO_VERSION_YET` renders as NULL).
-fn module_version(m: &str) -> Option<&'static str> {
-    match m {
-        "Core" | "standard" | "Reflection" | "SPL" | "date" | "pcre" | "json" | "mbstring"
-        | "iconv" | "hash" | "random" | "curl" | "sockets" | "filter" | "ctype" | "tokenizer"
-        | "uri" | "session" | "bz2" | "pcntl" | "sqlite3" | "fileinfo" | "gettext" | "pgsql"
-        | "libxml" | "SimpleXML" | "Phar" | "xmlreader" | "xmlwriter" | "xsl" | "ftp" | "ldap" => {
-            Some(super::constants::PHP_VERSION)
-        }
-        "mysqlnd" => Some(super::mysqli::mysqlnd_version()),
-        "lexbor" | "pdo_mysql" | "Zend OPcache" => Some(super::constants::PHP_VERSION),
-        "zip" => Some(super::zip::VERSION),
-        _ => None,
     }
 }
 /// Classes php-src's MINIT registers in a different order than its stub file
@@ -5907,6 +5910,17 @@ static CLASS_MOVE: &[(&str, &str, &str)] = &[
 ];
 /// Builtin classes of `m` in registration order.
 fn module_classes(vm: &mut Vm, m: &str) -> Vec<Rc<ClassEntry>> {
+    if let Some(module) = vm
+        .extension_registry()
+        .find(m.as_bytes())
+        .filter(|module| !module.is_builtin())
+    {
+        let definitions = module.classes;
+        return definitions
+            .iter()
+            .filter_map(|definition| vm.find_class_noload(definition.name.as_bytes()))
+            .collect();
+    }
     let mut names: Vec<&str> = super::stubs::class_order()
         .iter()
         .copied()
@@ -5953,10 +5967,7 @@ fn rex_get_functions(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         return empty();
     };
     let mut out = ZArray::new();
-    for n in super::stubs::func_order() {
-        if super::stubs::module_name(n.as_bytes()) != Some(m) {
-            continue;
-        }
+    for n in vm.extension_registry().function_names(m) {
         let Some(f) = vm.find_function(n.as_bytes()) else {
             continue;
         };
@@ -5975,12 +5986,9 @@ fn rex_get_constants(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         return empty();
     };
     let mut out = ZArray::new();
-    for (name, module) in super::stubs::const_order() {
-        if *module != m {
-            continue;
-        }
+    for name in vm.extension_registry().constant_names(m) {
         if let Some(v) = vm.lookup_constant(name.as_bytes(), true) {
-            out.set(Key::Str(ZStr::from(*name)), v);
+            out.set(Key::Str(ZStr::from(name)), v);
         }
     }
     Zval::arr(out)
@@ -5990,6 +5998,24 @@ fn rex_get_ini_entries(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         return empty();
     };
     let mut out = ZArray::new();
+    if let Some(module) = vm
+        .extension_registry()
+        .find(m.as_bytes())
+        .filter(|module| !module.is_builtin())
+    {
+        let entries = module.ini;
+        for entry in entries {
+            out.set(
+                Key::Str(ZStr::from(entry.name)),
+                vm.ini
+                    .get(entry.name.as_bytes())
+                    .cloned()
+                    .map(Zval::Str)
+                    .unwrap_or(Zval::Null),
+            );
+        }
+        return Zval::arr(out);
+    }
     for (name, module) in INI_MODULES {
         if *module != m {
             continue;
@@ -6049,9 +6075,12 @@ fn rex_get_dependencies(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         return empty();
     };
     let mut out = ZArray::new();
-    for (module, dep, rel) in DEP_RELS {
-        if *module == m {
-            out.set(Key::Str(ZStr::from(*dep)), Zval::from(*rel));
+    if let Some(module) = vm.extension_registry().find(m.as_bytes()) {
+        for dependency in module.dependencies {
+            out.set(
+                Key::Str(ZStr::from(dependency.name)),
+                Zval::from(dependency.kind.label()),
+            );
         }
     }
     Zval::arr(out)
@@ -6060,11 +6089,20 @@ fn rex_info(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return Zval::Null;
     };
+    if vm
+        .extension_registry()
+        .find(m.as_bytes())
+        .is_some_and(|module| !module.is_builtin())
+    {
+        super::phpinfo::print_custom_extension(vm, m.as_bytes());
+        return Zval::Null;
+    }
     // `php_info_print_module`: the module name, then its MINFO table
     let text = match m {
+        #[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
         "mysqlnd" => {
             let mut text = String::from("\nmysqlnd\n\n");
-            for cells in super::phpinfo::mysqlnd_rows() {
+            for cells in super::phpinfo::mysqlnd_rows(vm) {
                 text.push_str(&cells.join(" => "));
                 text.push('\n');
             }
@@ -6072,6 +6110,7 @@ fn rex_info(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         }
         "Reflection" => format!("\n{m}\n\nReflection => enabled\n"),
         "gettext" => format!("\n{m}\n\nGetText Support => enabled\n"),
+        #[cfg(feature = "ext-ldap")]
         "ldap" => format!(
             "\n{m}\n\nLDAP Support => enabled\nTotal Links => {}/unlimited\n\
              API Version => 3001\nVendor Name => OpenLDAP\nVendor Version => 20702\n\
@@ -6104,6 +6143,7 @@ fn rex_info(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             t
         }
         // ext/pgsql's PHP_MINFO_FUNCTION, live counters included
+        #[cfg(feature = "ext-pgsql")]
         "pgsql" => {
             let mut t = format!(
                 "\n{m}\n\nPostgreSQL Support => enabled\n\
@@ -6161,23 +6201,65 @@ fn rex_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 fn extension_string(vm: &mut Vm, m: &'static str, indent: &str) -> String {
     let mut s = format!(
         "{indent}Extension [ <persistent> extension #{} {m} ",
-        module_number(m)
+        vm.extension_registry()
+            .find(m.as_bytes())
+            .map_or(0, |module| module.module_number)
     );
-    match module_version(m) {
+    match vm
+        .extension_registry()
+        .find(m.as_bytes())
+        .map(|module| module.version())
+    {
         Some(v) => s.push_str(&format!("version {v} ] {{\n")),
         None => s.push_str("version <no_version> ] {\n"),
     }
-    let deps: Vec<&(&str, &str, &str)> = DEP_RELS.iter().filter(|d| d.0 == m).collect();
+    let deps = vm
+        .extension_registry()
+        .find(m.as_bytes())
+        .map_or(&[][..], |module| module.dependencies);
     if !deps.is_empty() {
         s.push_str("\n  - Dependencies {\n");
-        for (_, dep, rel) in deps {
-            s.push_str(&format!("{indent}    Dependency [ {dep} ({rel}) ]\n"));
+        for dependency in deps {
+            s.push_str(&format!(
+                "{indent}    Dependency [ {} ({}) ]\n",
+                dependency.name,
+                dependency.kind.label()
+            ));
         }
         s.push_str(&format!("{indent}  }}\n"));
     }
     let mut ini = String::new();
+    if let Some(module) = vm
+        .extension_registry()
+        .find(m.as_bytes())
+        .filter(|module| !module.is_builtin())
+    {
+        for entry in module.ini {
+            let value = vm
+                .ini
+                .get(entry.name.as_bytes())
+                .map(|value| value.to_string_lossy())
+                .unwrap_or_default();
+            let modifier = match entry.access.bits() {
+                1 => "USER",
+                2 => "PERDIR",
+                4 => "SYSTEM",
+                3 => "USER,PERDIR",
+                5 => "USER,SYSTEM",
+                6 => "PERDIR,SYSTEM",
+                7 => "ALL",
+                _ => "",
+            };
+            ini.push_str(&format!("    {indent}Entry [ {} <{modifier}> ]\n    {indent}  Current = '{value}'\n    {indent}}}\n", entry.name));
+        }
+    }
     for (name, module) in INI_MODULES {
-        if *module != m {
+        if *module != m
+            || vm
+                .extension_registry()
+                .find(m.as_bytes())
+                .is_some_and(|module| !module.is_builtin())
+        {
             continue;
         }
         let set = vm.ini.get(name.as_bytes()).cloned();
@@ -6210,14 +6292,10 @@ fn extension_string(vm: &mut Vm, m: &'static str, indent: &str) -> String {
         s.push_str(&ini);
         s.push_str(&format!("{indent}  }}\n"));
     }
-    let consts: Vec<(&str, &str)> = super::stubs::const_order()
-        .iter()
-        .filter(|(_, module)| *module == m)
-        .copied()
-        .collect();
+    let consts = vm.extension_registry().constant_names(m);
     let mut cs = String::new();
     let mut n = 0;
-    for (name, _) in &consts {
+    for name in &consts {
         let Some(v) = vm.lookup_constant(name.as_bytes(), true) else {
             continue;
         };
@@ -6235,10 +6313,7 @@ fn extension_string(vm: &mut Vm, m: &'static str, indent: &str) -> String {
         s.push_str(&format!("{indent}  }}\n"));
     }
     let mut funcs = String::new();
-    for name in super::stubs::func_order() {
-        if super::stubs::module_name(name.as_bytes()) != Some(m) {
-            continue;
-        }
+    for name in vm.extension_registry().function_names(m) {
         let Some(f) = vm.find_function(name.as_bytes()) else {
             continue;
         };
@@ -6264,24 +6339,6 @@ fn extension_string(vm: &mut Vm, m: &'static str, indent: &str) -> String {
     }
     s.push_str(&format!("{indent}}}\n"));
     s
-}
-/// `module->module_number` (the MINIT registration index of the reference build).
-fn module_number(m: &str) -> i64 {
-    match m {
-        "Core" => 0,
-        "date" => 1,
-        "pcre" => 4,
-        "standard" => 29,
-        "SPL" => 30,
-        "Reflection" => 47,
-        "gettext" => 22,
-        "pgsql" => 42,
-        "lexbor" => 13,
-        "mysqlnd" => 31,
-        "Zend OPcache" => 34,
-        "pdo_mysql" => 38,
-        _ => 0,
-    }
 }
 /// `zend_ini_entry->modifiable` as `_extension_string` spells it: the
 /// `PHP_INI_*` access level, not the display name.
@@ -6311,43 +6368,6 @@ fn const_string(name: &str, v: &Zval, indent: &str, deprecated: bool) -> String 
     };
     format!("{indent}Constant [ {flags} {ty} {name} ] {{ {text} }}\n")
 }
-/// `module->deps` (`zend_module_dep`) of the extensions we provide.
-static DEP_RELS: &[(&str, &str, &str)] = &[
-    ("standard", "uri", "Required"),
-    ("standard", "session", "Optional"),
-    ("SPL", "json", "Required"),
-    ("mbstring", "pcre", "Required"),
-    ("session", "spl", "Optional"),
-    // ext/pgsql's module_deps asks for pcre
-    ("pgsql", "pcre", "Required"),
-    // module_deps order from each ext's config.m4
-    ("dom", "libxml", "Required"),
-    ("dom", "lexbor", "Required"),
-    ("dom", "domxml", "Conflicts"),
-    ("simplexml", "libxml", "Required"),
-    ("simplexml", "spl", "Required"),
-    ("xmlreader", "dom", "Required"),
-    ("xmlreader", "libxml", "Required"),
-    ("xmlwriter", "libxml", "Required"),
-    ("xsl", "libxml", "Required"),
-    ("xsl", "dom", "Required"),
-    ("libxml", "standard", "Required"),
-    ("xml", "libxml", "Required"),
-    ("pdo", "spl", "Required"),
-    ("mysqli", "spl", "Required"),
-    ("mysqli", "mysqlnd", "Required"),
-    ("mysqlnd", "standard", "Required"),
-    ("pdo_mysql", "pdo", "Required"),
-    ("pdo_mysql", "mysqlnd", "Required"),
-    ("zip", "pcre", "Required"),
-    ("phar", "apc", "Optional"),
-    ("phar", "bz2", "Optional"),
-    ("phar", "openssl", "Optional"),
-    ("phar", "zlib", "Optional"),
-    ("phar", "standard", "Optional"),
-    ("phar", "hash", "Required"),
-    ("phar", "spl", "Required"),
-];
 /// `(ini directive, module)` in `EG(ini_directives)` order.
 static INI_MODULES: &[(&str, &str)] = &[
     ("highlight.comment", "Core"),
@@ -6865,7 +6885,7 @@ fn rconst_module(vm: &Vm) -> Option<Option<&'static str>> {
     if matches!(c.name.as_bytes(), b"STDIN" | b"STDOUT" | b"STDERR") {
         return Some(Some("Core"));
     }
-    Some(super::stubs::const_module(c.name.as_bytes()))
+    Some(vm.extension_registry().constant_owner(c.name.as_bytes()))
 }
 fn rconst_get_extension_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     match rconst_module(vm) {
@@ -7146,7 +7166,7 @@ fn attribute_object_ex(
     const IS_REPEATABLE: u32 = 128;
     if check_decl
         && flags & IS_REPEATABLE == 0
-        && !crate::builtins::classes::is_builtin_class(&name.to_ascii_lowercase())
+        && !crate::builtins::classes::is_builtin_class(vm, &name.to_ascii_lowercase())
         && attr_repeated(&this(vm)) == Some(true)
     {
         vm.plain_error(format!(

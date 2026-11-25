@@ -871,12 +871,14 @@ impl Vm {
                 }
                 // xsl_objects_write_property_with_validation: validate *after*
                 // the typed slot coerced the value, then put the old one back
+                #[cfg(feature = "ext-xsl")]
                 let old = o.props.borrow()[i].clone();
                 // the guard must drop before write_property_rejected re-borrows
                 let r = {
                     let mut props = o.props.borrow_mut();
                     self.assign_to_slot(&mut props[i], v)
                 };
+                #[cfg(feature = "ext-xsl")]
                 if crate::builtins::xsl::write_property_rejected(self, o, name, i) {
                     o.props.borrow_mut()[i] = old;
                     return None;
@@ -2784,12 +2786,36 @@ impl Vm {
             self.init_class_defaults(ce);
         }
         let props = ce.defaults.borrow().clone();
-        let extra = match ce.builtin.and_then(|b| b.create) {
+        let mut create = ce.builtin.and_then(|b| b.create);
+        if create.is_none()
+            && ce.builtin.is_some_and(|handlers| {
+                self.extension_registry()
+                    .class_definition(handlers.name.as_bytes())
+                    .is_some()
+            })
+        {
+            let mut parent = ce.parent.clone();
+            while let Some(class) = parent {
+                create = class.builtin.and_then(|handlers| handlers.create);
+                if create.is_some() {
+                    break;
+                }
+                parent = class.parent.clone();
+            }
+        }
+        let extra = match create {
             Some(create) => create(self, ce),
             None => Extra::None,
         };
         let o = ZObj::new(ce.clone(), props, extra);
-        if crate::builtins::intl::uconverter::is_callback_object(&o) {
+        let native_dtor = ce.builtin.is_some_and(|handlers| {
+            self.extension_registry()
+                .class_definition(handlers.name.as_bytes())
+                .is_some()
+        }) && o.native_destructor().is_some();
+        #[cfg(feature = "ext-intl")]
+        let native_dtor = native_dtor || crate::builtins::intl::uconverter::is_callback_object(&o);
+        if native_dtor {
             o.set_flag(crate::object::oflags::NATIVE_DTOR);
         }
         if crate::builtins::classobj::is_weakmap(&o) {
@@ -2908,6 +2934,7 @@ impl Vm {
             return None;
         }
         // the native state is not cloneable (a `CurlHandle` duphandles)
+        #[cfg(feature = "ext-curl")]
         if !plain && let Some(e) = crate::builtins::curl::clone_data(self, o) {
             let n = ZObj::new(ce.clone(), o.props.borrow().clone(), e);
             n.slot_flags.borrow_mut().clone_from(&o.slot_flags.borrow());
@@ -2958,7 +2985,14 @@ impl Vm {
             .map(Self::separate_clone_prop)
             .collect();
         let n = ZObj::new(ce.clone(), props, extra);
-        if !plain && crate::builtins::intl::uconverter::is_callback_object(&n) {
+        let native_dtor = ce.builtin.is_some_and(|handlers| {
+            self.extension_registry()
+                .class_definition(handlers.name.as_bytes())
+                .is_some()
+        }) && n.native_destructor().is_some();
+        #[cfg(feature = "ext-intl")]
+        let native_dtor = native_dtor || crate::builtins::intl::uconverter::is_callback_object(&n);
+        if !plain && native_dtor {
             n.set_flag(crate::object::oflags::NATIVE_DTOR);
         }
         if !plain && crate::builtins::classobj::is_weakmap(&n) {

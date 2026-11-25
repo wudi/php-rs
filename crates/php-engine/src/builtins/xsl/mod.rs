@@ -4,7 +4,7 @@
 //! SimpleXMLElement); this module owns the stylesheet, the parameter table and
 //! the per-transform state that libxslt needs to reach back into PHP.
 
-pub mod callbacks;
+pub use super::dom::xpath_callbacks as callbacks;
 pub(crate) mod ffi;
 mod methods;
 

@@ -399,8 +399,24 @@ fn get_cfg_var(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 fn ini_get(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
+    if !vm.extension_registry().ini_available(&n) {
+        return Zval::Bool(false);
+    }
+    if let Some(definition) = vm.extension_registry().ini_definition(&n) {
+        if !vm.native_ini.masters.contains_key(definition.name) {
+            return Zval::Bool(false);
+        }
+    }
     if let Some(v) = vm.ini.get(n.as_slice()) {
         return Zval::Str(v.clone());
+    }
+    if let Some(definition) = vm.extension_registry().ini_definition(&n) {
+        return Zval::Str(
+            definition
+                .default
+                .map(ZStr::from_slice)
+                .unwrap_or_else(ZStr::empty),
+        );
     }
     match ini_default(&n) {
         Some(v) => Zval::from(v),
@@ -412,44 +428,6 @@ fn ini_get(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 /// shortcut: only the modules we implement, and every directive is
 /// PHP_INI_ALL (access 7); upgrade when a test checks another module's list
 /// or a PHP_INI_SYSTEM directive's access.
-fn ini_module(n: &[u8]) -> &'static str {
-    let prefix = |p: &[u8]| n.starts_with(p);
-    if prefix(b"pcre.") {
-        "pcre"
-    } else if prefix(b"date.") {
-        "date"
-    } else if prefix(b"mbstring.") || prefix(b"iconv.") {
-        "mbstring"
-    } else if prefix(b"zlib.") {
-        "zlib"
-    } else if prefix(b"intl.") {
-        "intl"
-    } else if prefix(b"syslog.") {
-        "syslog"
-    } else if prefix(b"opcache.") {
-        "Zend OPcache"
-    } else if prefix(b"assert.") || prefix(b"zend.") || prefix(b"highlight.") {
-        "Core"
-    } else if prefix(b"session.") && !prefix(b"session.trans_sid_") {
-        // session.trans_sid_tags/hosts are ext/standard's entries
-        "session"
-    } else if prefix(b"bcmath.") {
-        "bcmath"
-    } else if prefix(b"cli.") {
-        "readline"
-    } else if prefix(b"exif.") {
-        "exif"
-    } else if prefix(b"sqlite3.") {
-        "sqlite3"
-    } else if prefix(b"pgsql.") {
-        "pgsql"
-    } else if prefix(b"phar.") {
-        "Phar"
-    } else {
-        "standard"
-    }
-}
-
 /// Every directive name we know, from the defaults table plus the live ini.
 fn ini_names(vm: &Vm) -> Vec<Vec<u8>> {
     let mut names: Vec<Vec<u8>> = INI_DEFAULTS
@@ -463,13 +441,25 @@ fn ini_names(vm: &Vm) -> Vec<Vec<u8>> {
         }
     }
     // ext/session and ext/exif register their own tables
-    let extra: Vec<Vec<u8>> = crate::builtins::session::ini_names()
-        .chain(crate::builtins::exif::ini_names())
-        .chain(crate::builtins::intl::common::ini_names())
+    let extra = crate::builtins::session::ini_names().chain(crate::builtins::exif::ini_names());
+    #[cfg(feature = "ext-intl")]
+    let extra = extra.chain(crate::builtins::intl::common::ini_names());
+    let extra: Vec<Vec<u8>> = extra
         .map(|n| n.as_bytes().to_vec())
         .filter(|n| !names.contains(n))
         .collect();
     names.extend(extra);
+    for module in vm.extension_registry().definitions() {
+        for ini in module.ini {
+            if vm.native_ini.masters.contains_key(ini.name)
+                && !names
+                    .iter()
+                    .any(|name| name.as_slice() == ini.name.as_bytes())
+            {
+                names.push(ini.name.as_bytes().to_vec());
+            }
+        }
+    }
     names
 }
 
@@ -484,30 +474,9 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let module = match ext {
         None => None,
         Some(e) => {
-            let known = [
-                "core",
-                "standard",
-                "date",
-                "pcre",
-                "reflection",
-                "spl",
-                "json",
-                "hash",
-                "curl",
-                "zlib",
-                "session",
-                "mbstring",
-                "exif",
-                "syslog",
-                "zend opcache",
-                "bcmath",
-                "sqlite3",
-                "intl",
-                "pgsql",
-                "phar",
-            ];
             let name = String::from_utf8_lossy(&e).to_ascii_lowercase();
-            if !known.contains(&name.as_str()) {
+            let recognized = vm.extension_registry().find(&e).is_some();
+            if !recognized {
                 vm.warn(format!(
                     "ini_get_all(): Extension \"{}\" cannot be found",
                     String::from_utf8_lossy(&e)
@@ -520,10 +489,41 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let mut names = ini_names(vm);
     names.sort();
     for n in names {
+        if !vm.extension_registry().ini_available(&n) {
+            continue;
+        }
         if let Some(m) = &module {
-            if ini_module(&n).to_ascii_lowercase() != *m {
+            let owner = vm.extension_registry().ini_module(&n).unwrap_or("standard");
+            if owner.to_ascii_lowercase() != *m {
                 continue;
             }
+        }
+        if let Some(definition) = vm.extension_registry().ini_definition(&n) {
+            let local = vm.ini.get(n.as_slice()).cloned();
+            let master = vm
+                .native_ini
+                .masters
+                .get(definition.name)
+                .cloned()
+                .flatten();
+            let value = local.map(Zval::Str).unwrap_or(Zval::Null);
+            let value = if details {
+                let mut entry = ZArray::new();
+                entry.set(
+                    Key::from("global_value"),
+                    master.map(Zval::Str).unwrap_or(Zval::Null),
+                );
+                entry.set(Key::from("local_value"), value);
+                entry.set(
+                    Key::from("access"),
+                    Zval::Long(definition.access.bits() as i64),
+                );
+                Zval::arr(entry)
+            } else {
+                value
+            };
+            out.set(Key::Str(ZStr::from_slice(&n)), value);
+            continue;
         }
         // sqlite3.extension_dir is declared with a NULL default, so it has no
         // value to report even though ini_get() shows ""
@@ -563,7 +563,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             } else if n.as_slice() == b"sqlite3.extension_dir"
                 || n.as_slice() == b"hard_timeout"
                 || n.as_slice() == b"ldap.max_links"
-                || crate::builtins::pgsql::is_system_ini(&n)
+                || pgsql_system_ini(&n)
             {
                 4 // PHP_INI_SYSTEM
             } else {
@@ -738,16 +738,28 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("ldap.max_links", "-1"),
 ];
 
+pub(crate) fn pgsql_system_ini(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"pgsql.allow_persistent"
+            | b"pgsql.max_persistent"
+            | b"pgsql.max_links"
+            | b"pgsql.auto_reset_persistent"
+    )
+}
+
 pub fn ini_default(n: &[u8]) -> Option<&'static str> {
     let hit = INI_DEFAULTS
         .iter()
         .find(|(k, _)| k.as_bytes() == n)
         .map(|(_, v)| *v);
     // session's own table holds the directives this one only lists a few of
-    hit.or_else(|| crate::builtins::session::ini_default(n))
-        .or_else(|| crate::builtins::exif::ini_default(n))
-        .or_else(|| crate::builtins::intl::common::ini_default(n))
-        .or_else(|| crate::builtins::phpinfo::ini_extra_default(n))
+    let hit = hit
+        .or_else(|| crate::builtins::session::ini_default(n))
+        .or_else(|| crate::builtins::exif::ini_default(n));
+    #[cfg(feature = "ext-intl")]
+    let hit = hit.or_else(|| crate::builtins::intl::common::ini_default(n));
+    hit.or_else(|| crate::builtins::phpinfo::ini_extra_default(n))
 }
 
 /// C `atoi`: what `get_int_val` applies to a string operand.
@@ -1159,6 +1171,13 @@ fn split_offset(name: &str) -> Option<(&str, &str)> {
 }
 
 pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
+    let name = name.trim();
+    let value = startup_value(vm, value);
+    startup_ini_parsed(vm, name, &value);
+}
+
+/// Evaluate a command-line INI value with php_ini_builder_define's quoting.
+pub fn startup_value(vm: &mut Vm, value: &str) -> String {
     // php_ini_builder_define: a value that does not start with an alnum or a
     // quote is written quoted, so the ini scanner never evaluates operators
     // in it (`-d arg_separator.input=&`).
@@ -1166,7 +1185,6 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
         None | Some(b'"' | b'\'') | Some(b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z'));
     // `-d "name = value"`: the ini scanner trims around the key but keeps the
     // leading whitespace of the value (only the trailing run is dropped)
-    let name = name.trim();
     let value = value.trim_end();
     // A value the builder quotes never reaches ST_VALUE's operators and keeps
     // its own quotes; everything else goes through the ini scanner.
@@ -1175,11 +1193,16 @@ pub fn startup_ini(vm: &mut Vm, name: &str, value: &str) {
     } else {
         String::from_utf8_lossy(&ini_eval(vm, value.as_bytes())).into_owned()
     };
-    startup_ini_parsed(vm, name, &value);
+    value
 }
 
 /// Apply a value already evaluated by the INI scanner (configuration files).
 pub fn startup_ini_parsed(vm: &mut Vm, name: &str, value: &str) {
+    // Startup parser directives are module loading events, not INI entries.
+    if name.eq_ignore_ascii_case("extension") || name.eq_ignore_ascii_case("zend_extension") {
+        return;
+    }
+
     // `php_ini_parser_cb` stores every directive in the configuration hash;
     // `name[offset]=value` (ZEND_INI_PARSER_POP_ENTRY) builds an array under
     // the bare name instead, and `ini_get` never sees it
@@ -1227,7 +1250,12 @@ pub fn startup_ini_parsed(vm: &mut Vm, name: &str, value: &str) {
         _ => {
             let mut a = [Zval::from(name), Zval::from(value)];
             let _ = ini_set_impl(vm, &mut a, true);
-            if vm.ini.get(name.as_bytes()).is_none() {
+            if vm.ini.get(name.as_bytes()).is_none()
+                && vm
+                    .extension_registry()
+                    .ini_definition(name.as_bytes())
+                    .is_none()
+            {
                 vm.ini.insert(ZStr::from(name), ZStr::from(value));
             }
             // main.c:2396: a set allow_url_include is deprecated
@@ -1395,12 +1423,37 @@ fn ini_set(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
+    if !vm.extension_registry().ini_available(&n) {
+        return Zval::Bool(false);
+    }
     let v = arg(a, 1);
     let vs = match &v {
         Zval::Null => ZStr::empty(),
         Zval::Bool(b) => ZStr::from(if *b { "1" } else { "" }),
         other => vm.to_zstr(other).unwrap_or_default(),
     };
+    if let Some(definition) = vm.extension_registry().ini_definition(&n) {
+        if !vm.native_ini.masters.contains_key(definition.name)
+            || (!startup && !definition.access.user())
+        {
+            return Zval::Bool(false);
+        }
+        let old = vm
+            .ini
+            .get(n.as_slice())
+            .cloned()
+            .unwrap_or_else(ZStr::empty);
+        let stage = if startup {
+            crate::extension::IniStage::Startup
+        } else {
+            crate::extension::IniStage::Runtime
+        };
+        return if crate::extension::declarations::modify_ini(vm, definition, Some(vs), stage) {
+            Zval::Str(old)
+        } else {
+            Zval::Bool(false)
+        };
+    }
     let old = match vm.ini.get(n.as_slice()) {
         Some(o) => Zval::Str(o.clone()),
         None => match ini_default(&n) {
@@ -1413,7 +1466,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         return Zval::Bool(false);
     }
     // PHP_INI_SYSTEM: only the ini file / -d at startup may set it
-    if !startup && crate::builtins::pgsql::is_system_ini(&n) {
+    if !startup && pgsql_system_ini(&n) {
         return Zval::Bool(false);
     }
     // ext/session's handlers run before the value is stored and may refuse it
@@ -1446,6 +1499,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         return Zval::Bool(false);
     }
     // ext/intl's OnUpdateStringUnempty refuses an empty default locale
+    #[cfg(feature = "ext-intl")]
     if n.starts_with(b"intl.")
         && !crate::builtins::intl::common::ini_handler(vm, &n, vs.as_bytes(), startup)
     {
@@ -1664,6 +1718,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         // OnUpdate_zlib_output_compression (zlib.c:1271): Off/On, else a
         // quantity; it may not coexist with output_handler, and at runtime
         // it fails once the headers are out
+        #[cfg(feature = "ext-zlib")]
         b"zlib.output_compression" => {
             let lower = vs.to_string_lossy().to_ascii_lowercase();
             let int_value = if lower == "off" {
@@ -1704,6 +1759,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut [Zval], startup: bool) -> Zval {
         }
         // OnUpdate_zlib_output_handler: a runtime change after the headers
         // went out is refused
+        #[cfg(feature = "ext-zlib")]
         b"zlib.output_handler" => {
             if !startup && vm.headers_sent {
                 vm.warn("ini_set(): Cannot change zlib.output_handler - headers already sent");
@@ -2020,6 +2076,18 @@ fn ini_deprecated_name(vm: &mut Vm, startup: bool, msg: &str) {
 /// shortcut: only the two trans-sid handlers, the only ones that report at
 /// deactivate time, are replayed; upgrade if another handler gains a warning
 pub(crate) fn ini_deactivate(vm: &mut Vm) {
+    vm.native_ini.closed = true;
+    for name in std::mem::take(&mut vm.native_ini.modified) {
+        if let Some(definition) = vm.extension_registry().ini_definition(name.as_bytes()) {
+            let master = vm.native_ini.masters.get(name).cloned().flatten();
+            crate::extension::declarations::modify_ini(
+                vm,
+                definition,
+                master,
+                crate::extension::IniStage::Shutdown,
+            );
+        }
+    }
     for (name, orig) in std::mem::take(&mut vm.ext.ini_modified_runtime) {
         let msg = match name.as_bytes() {
             b"session.trans_sid_hosts" if !orig.is_empty() => {
@@ -2057,6 +2125,26 @@ fn mb_encoding_changed_hook(vm: &mut Vm, n: &[u8]) {
 
 fn ini_restore(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
+    if !vm.extension_registry().ini_available(&n) {
+        return Zval::Null;
+    }
+    if let Some(definition) = vm.extension_registry().ini_definition(&n) {
+        if definition.access.user() && vm.native_ini.modified.contains(&definition.name) {
+            let master = vm
+                .native_ini
+                .masters
+                .get(definition.name)
+                .cloned()
+                .flatten();
+            crate::extension::declarations::modify_ini(
+                vm,
+                definition,
+                master,
+                crate::extension::IniStage::Restore,
+            );
+        }
+        return Zval::Null;
+    }
     vm.ini.remove(n.as_slice());
     // zend_restore_ini_entry puts the startup value back — what `-d` and the
     // ini file set (`PG(configuration_hash)`) — and a directive nothing
@@ -2069,6 +2157,7 @@ fn ini_restore(vm: &mut Vm, a: &mut [Zval]) -> Zval {
             None => return Zval::Null,
         },
     };
+    #[cfg(feature = "ext-intl")]
     if n == b"intl.default_locale" && startup.is_empty() {
         vm.ext.intl.default_locale = None;
     }
@@ -2099,8 +2188,8 @@ fn get_include_path(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Str(vm.include_path.clone())
 }
 
-/// `dl()` (ext/standard/dl.c:42). This build has no libdl support, so a load
-/// always fails, but the INI gate and the filename checks still report first.
+/// `dl()` (ext/standard/dl.c:42). The immutable extension registry supports
+/// startup loading; request-time loading retains the existing unsupported result.
 fn dl(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     let f = vm.zval_to_bytes_silent(&arg(a, 0));
     if !vm.ini_on(b"enable_dl") {
@@ -2118,8 +2207,8 @@ fn dl(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         vm.warn("dl(): Temporary module name should contain only filename");
         return Zval::Bool(false);
     }
-    // shortcut: built without libdl (php-src dl.c's #else branch); a real load
-    // always fails here, upgrade when dynamic modules must work
+    // Startup loading uses the php-rs ABI. Request-time mutation is not part
+    // of the immutable registry contract.
     vm.warn(format!(
         "dl(): Cannot dynamically load {} - dynamic modules are not supported",
         String::from_utf8_lossy(&f)
@@ -2428,26 +2517,27 @@ pub(crate) fn fpm_get_status(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-/// Module version reported by phpversion() for a lower-case extension name.
+/// Module version reported by phpversion(). Unlike the other module lookups,
+/// zend_get_module_version uses strlen(), so a NUL terminates the module name.
 pub fn extension_version(extension: &[u8]) -> Option<&'static str> {
-    match extension {
-        b"dom" => Some("20031129"),
-        b"mysqlnd" => Some(super::mysqli::mysqlnd_version()),
-        b"zip" => Some(super::zip::VERSION),
-        b"openssl" => Some(super::openssl::VERSION),
-        b"simplexml" => Some(super::simplexml::VERSION),
-        b"core" | b"standard" => Some(super::constants::PHP_VERSION),
-        _ => EXTENSIONS
-            .iter()
-            .any(|name| name.as_bytes().eq_ignore_ascii_case(extension))
-            .then_some(super::constants::PHP_VERSION),
-    }
+    let end = extension
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(extension.len());
+    super::extensions::find(&extension[..end]).map(|module| module.version())
 }
 
 fn phpversion(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if has_arg(a, 0) && !arg(a, 0).is_null() {
         let extension = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
-        return extension_version(&extension).map_or(Zval::Bool(false), Zval::from);
+        let end = extension
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(extension.len());
+        return vm
+            .extension_registry()
+            .find(&extension[..end])
+            .map_or(Zval::Bool(false), |module| Zval::from(module.version()));
     }
     Zval::from(super::constants::PHP_VERSION)
 }
@@ -2940,137 +3030,25 @@ fn getopt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 fn extension_loaded(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
-    Zval::Bool(matches!(
-        n.as_slice(),
-        b"core"
-            | b"standard"
-            | b"date"
-            | b"pcre"
-            | b"spl"
-            | b"json"
-            | b"reflection"
-            | b"random"
-            | b"hash"
-            | b"ctype"
-            | b"iconv"
-            | b"mbstring"
-            | b"curl"
-            | b"zlib"
-            | b"bcmath"
-            | b"bz2"
-            | b"pcntl"
-            | b"zip"
-            | b"exif"
-            | b"xml"
-            | b"uri"
-            | b"sqlite3"
-            | b"openssl"
-            | b"calendar"
-            | b"readline"
-            | b"sodium"
-            | b"fileinfo"
-            | b"gettext"
-            | b"gd"
-            | b"pdo_dblib"
-            | b"pdo_pgsql"
-            | b"intl"
-            | b"pgsql"
-            | b"pdo_mysql"
-            | b"mysqli"
-            | b"mysqlnd"
-            | b"dom"
-            | b"libxml"
-            | b"simplexml"
-            | b"xmlreader"
-            | b"xmlwriter"
-            | b"tokenizer"
-            | b"xsl"
-            | b"phar"
-            | b"ftp"
-            | b"ldap"
-            | b"session"
-    ))
+    let name = vm.zval_to_bytes_silent(&arg(a, 0));
+    Zval::Bool(vm.extension_registry().find(&name).is_some())
 }
 
-pub const EXTENSIONS: [&str; 66] = [
-    "Core",
-    "date",
-    "lexbor",
-    "openssl",
-    "pcre",
-    "sqlite3",
-    "zlib",
-    "bcmath",
-    "bz2",
-    "calendar",
-    "ctype",
-    "curl",
-    "dba",
-    "uri",
-    "json",
-    "mbstring",
-    "SPL",
-    "FFI",
-    "fileinfo",
-    "filter",
-    "ftp",
-    "gd",
-    "gettext",
-    "gmp",
-    "hash",
-    "iconv",
-    "intl",
-    "session",
-    "ldap",
-    "standard",
-    "libxml",
-    "mysqlnd",
-    "mysqli",
-    "odbc",
-    "Zend OPcache",
-    "pcntl",
-    "PDO",
-    "pdo_dblib",
-    "pdo_mysql",
-    "PDO_ODBC",
-    "pdo_pgsql",
-    "pdo_sqlite",
-    "pgsql",
-    "Phar",
-    "posix",
-    "random",
-    "readline",
-    "Reflection",
-    "exif",
-    "shmop",
-    "SimpleXML",
-    "snmp",
-    "soap",
-    "sockets",
-    "sodium",
-    "sysvmsg",
-    "sysvsem",
-    "sysvshm",
-    "tidy",
-    "tokenizer",
-    "dom",
-    "xml",
-    "xmlreader",
-    "xmlwriter",
-    "xsl",
-    "zip",
-];
+// Keep the existing Rust API available while callers move to the registry.
+pub use super::extensions::EXTENSIONS;
 
-/// `get_loaded_extensions()` (basic_functions.c): the module registry in
-/// MINIT order. php-rs implements a subset, so the reference build's registry
-/// is spelled out to keep the list and its order identical.
-fn get_loaded_extensions(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    if has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0)) {
-        // the only Zend extension the reference build loads
-        return Zval::arr([Zval::from("Zend OPcache")].into_iter().collect());
-    }
-    Zval::arr(EXTENSIONS.iter().map(|s| Zval::from(*s)).collect())
+/// `get_loaded_extensions()` (zend_builtin_functions.c): PHP modules in
+/// module_registry order, or the separate Zend extension list.
+fn get_loaded_extensions(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+    let zend = has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0));
+    Zval::arr(
+        vm.extension_registry()
+            .definitions()
+            .iter()
+            .filter(|module| !zend || module.is_zend_extension)
+            .map(|module| Zval::from(module.name))
+            .collect(),
+    )
 }
 
 fn getmypid(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
@@ -3158,154 +3136,23 @@ fn get_current_user(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 /// `get_extension_funcs()` (Zend/zend_builtin_functions.c:2263).
-/// shortcut: no per-module attribution, so every builtin is reported under
-/// every extension we ship; upgrade if a test lists one module's functions.
 fn get_extension_funcs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let n = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
-    // the stub's function table is the module's whole surface, so these
-    // need no attribution guesswork
-    if n == b"simplexml" || n == b"xmlwriter" || n == b"libxml" || n == b"tokenizer" {
-        let funcs = if n == b"simplexml" {
-            super::simplexml::FUNCS
-        } else if n == b"libxml" {
-            super::dom::libxml::FUNCS
-        } else if n == b"tokenizer" {
-            super::tokenizer::FUNCS
-        } else {
-            super::xmlwriter::FUNCS
-        };
-        return Zval::arr(
-            funcs
-                .iter()
-                .map(|(name, _)| Zval::Str(ZStr::from(*name)))
-                .collect::<ZArray>(),
-        );
-    }
-    if n == b"ldap" {
-        return Zval::arr(
-            super::ldap::FUNCS
-                .iter()
-                .map(|(name, _)| Zval::Str(ZStr::from(*name)))
-                .collect::<ZArray>(),
-        );
-    }
-    if n == b"readline"
-        || n == b"calendar"
-        || n == b"sodium"
-        || n == b"gettext"
-        || n == b"pgsql"
-        || n == b"mysqli"
-        || n == b"intl"
-        || n == b"dom"
-    {
-        let funcs: Vec<(&str, crate::func::BuiltinFn)> = if n == b"calendar" {
-            super::calendar::FUNCS.to_vec()
-        } else if n == b"sodium" {
-            super::sodium::FUNCS.to_vec()
-        } else if n == b"gettext" {
-            super::gettext::FUNCS.to_vec()
-        } else if n == b"pgsql" {
-            super::pgsql::FUNCS.to_vec()
-        } else if n == b"mysqli" {
-            super::mysqli::FUNCS.to_vec()
-        } else if n == b"intl" {
-            super::intl::all_funcs()
-        } else if n == b"dom" {
-            vec![
-                (
-                    "dom_import_simplexml",
-                    super::dom::dom_import_simplexml as crate::func::BuiltinFn,
-                ),
-                (
-                    "dom\\import_simplexml",
-                    super::dom::dom_import_simplexml_modern as crate::func::BuiltinFn,
-                ),
-            ]
-        } else {
-            super::readline::FUNCS.to_vec()
-        };
-        // `get_extension_funcs` reports declaration order, which for ext/pgsql
-        // is the stub's, not this table's
-        if n == b"pgsql" {
-            let mut names: Vec<&str> = super::stubs::func_order()
-                .iter()
-                .copied()
-                .filter(|f| super::stubs::module_name(f.as_bytes()) == Some("pgsql"))
-                .collect();
-            names.dedup();
-            return Zval::arr(
-                names
-                    .into_iter()
-                    .map(|name| Zval::Str(ZStr::from(name)))
-                    .collect::<ZArray>(),
-            );
-        }
-        return Zval::arr(
-            funcs
-                .iter()
-                .map(|(name, _)| Zval::Str(ZStr::from(*name)))
-                .collect::<ZArray>(),
-        );
-    }
-    // `zend` is Zend's alias for the Core module; every other name is looked
-    // up case-insensitively in the module registry.
-    let module = if n == b"zend" {
-        "Core"
+    let name = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
+    // Zend accepts this historical alias only for get_extension_funcs().
+    let name = if name == b"zend" {
+        b"Core".as_slice()
     } else {
-        match super::stubs::module_names()
-            .iter()
-            .find(|m| m.as_bytes().eq_ignore_ascii_case(&n))
-        {
-            Some(m) => m,
-            None => return Zval::Bool(false),
-        }
+        &name
     };
-    // Platform-gated declarations the stubs carry but the reference build
-    // does not register: Windows-only and ZTS-only. `chroot` is present in
-    // the pinned macOS reference (HAVE_CHROOT).
-    #[cfg(target_os = "macos")]
-    const ABSENT: [&str; 9] = [
-        "config_get_hash",
-        "sapi_windows_cp_conv",
-        "sapi_windows_cp_get",
-        "sapi_windows_cp_is_utf8",
-        "sapi_windows_cp_set",
-        "sapi_windows_generate_ctrl_event",
-        "sapi_windows_set_ctrl_handler",
-        "sapi_windows_vt100_support",
-        "zend_thread_id",
-    ];
-    #[cfg(not(target_os = "macos"))]
-    const ABSENT: [&str; 9] = [
-        "config_get_hash",
-        "sapi_windows_cp_conv",
-        "sapi_windows_cp_get",
-        "sapi_windows_cp_is_utf8",
-        "sapi_windows_cp_set",
-        "sapi_windows_generate_ctrl_event",
-        "sapi_windows_set_ctrl_handler",
-        "sapi_windows_vt100_support",
-        "zend_thread_id",
-    ];
-    // shortcut: declaration order, not CG(function_table) registration order;
-    // counts and membership match the reference, order differs for modules
-    // whose C MINIT registers out of stub order.
-    let names: Vec<&str> = super::stubs::func_order()
-        .iter()
-        .copied()
-        .filter(|f| super::stubs::module_name(f.as_bytes()) == Some(module))
-        .filter(|f| !ABSENT.contains(f))
-        .collect();
-    // a module with no functions at all returns false, not an empty array
-    if names.is_empty() {
+    let Some(module) = vm.extension_registry().find(name) else {
         return Zval::Bool(false);
+    };
+    let names = vm.extension_registry().function_names(module.name);
+    if names.is_empty() {
+        Zval::Bool(false)
+    } else {
+        Zval::arr(names.into_iter().map(Zval::from).collect())
     }
-    Zval::arr(
-        names
-            .into_iter()
-            .map(|n| Zval::Str(ZStr::from(n)))
-            .collect::<ZArray>(),
-    )
 }
 
 fn sys_get_temp_dir(vm: &mut Vm, _a: &mut [Zval]) -> Zval {

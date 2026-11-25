@@ -503,12 +503,14 @@ fn tz_object_zone(o: &ZObj) -> Option<TzRef> {
 }
 
 /// ext/intl's view of a `DateTimeZone`: (zone_type, name, utc offset seconds).
+#[cfg(feature = "ext-intl")]
 pub(crate) fn zone_parts(o: &ZObj) -> Option<(c_int, Vec<u8>, i64)> {
     tz_object_zone(o).map(|z| (z.kind, z.name(), z.offset))
 }
 
 /// ext/intl's view of a DateTime's own zone: `None` when the object is
 /// unconstructed, else (is_localtime, zone_type, name/abbreviation, offset).
+#[cfg(feature = "ext-intl")]
 pub(crate) fn datetime_zone_parts(o: &ZObj) -> Option<(bool, c_int, Vec<u8>, i64)> {
     o.native(|d: &mut DateData| {
         let t = unsafe { &*d.time.as_ref()?.0 };
@@ -520,6 +522,7 @@ pub(crate) fn datetime_zone_parts(o: &ZObj) -> Option<(bool, c_int, Vec<u8>, i64
 
 /// A DateTime/DateTimeImmutable's microseconds part, for ext/intl's
 /// `intl_datetime_decompose`.
+#[cfg(feature = "ext-intl")]
 pub(crate) fn datetime_micros(o: &ZObj) -> Option<i64> {
     o.native(|d: &mut DateData| d.time.as_ref().map(|t| unsafe { (*t.0).us }))
         .flatten()
@@ -3737,9 +3740,13 @@ fn internal_iter_construct(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 fn internal_iter_fetch(vm: &mut Vm) -> Option<ZObj> {
     let o = this_obj(vm)?;
+    #[cfg(feature = "ext-libxml")]
+    let dom_list = crate::builtins::dom::nodelist::is_list_iter(&o);
+    #[cfg(not(feature = "ext-libxml"))]
+    let dom_list = false;
     if o.native(|d: &mut PeriodIterData| d.period.is_some())
         .unwrap_or(false)
-        || crate::builtins::dom::nodelist::is_list_iter(&o)
+        || dom_list
         || crate::builtins::classobj::is_weakmap_iter(&o)
         || crate::builtins::pdo::is_pdo_iter(&o)
     {
@@ -3815,6 +3822,7 @@ fn internal_iter_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         return crate::builtins::classobj::weakmap_iter_current(&o);
     }
     // a DOMNodeList's iterator carries its own state (ext/dom/dom_iterators.c)
+    #[cfg(feature = "ext-libxml")]
     if crate::builtins::dom::nodelist::is_list_iter(&o) {
         return crate::builtins::dom::nodelist::iter_current(vm, &o);
     }
@@ -3831,6 +3839,7 @@ fn internal_iter_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if crate::builtins::classobj::is_weakmap_iter(&o) {
         return crate::builtins::classobj::weakmap_iter_key(&o);
     }
+    #[cfg(feature = "ext-libxml")]
     if crate::builtins::dom::nodelist::is_list_iter(&o) {
         return crate::builtins::dom::nodelist::iter_key(&o);
     }
@@ -3847,6 +3856,7 @@ fn internal_iter_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     if crate::builtins::classobj::is_weakmap_iter(&o) {
         return Zval::Bool(crate::builtins::classobj::weakmap_iter_valid(&o));
     }
+    #[cfg(feature = "ext-libxml")]
     if crate::builtins::dom::nodelist::is_list_iter(&o) {
         return Zval::Bool(crate::builtins::dom::nodelist::iter_valid(vm, &o));
     }
@@ -3864,6 +3874,7 @@ fn internal_iter_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         crate::builtins::classobj::weakmap_iter_next(&o);
         return Zval::Null;
     }
+    #[cfg(feature = "ext-libxml")]
     if crate::builtins::dom::nodelist::is_list_iter(&o) {
         crate::builtins::dom::nodelist::iter_next(vm, &o);
         return Zval::Null;
@@ -3883,10 +3894,12 @@ fn internal_iter_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         crate::builtins::classobj::weakmap_iter_rewind(&o);
         return Zval::Null;
     }
+    #[cfg(feature = "ext-libxml")]
     if crate::builtins::dom::nodelist::is_token_list_iter(&o) {
         crate::builtins::dom::nodelist::iter_rewind(vm, &o);
         return Zval::Null;
     }
+    #[cfg(feature = "ext-libxml")]
     if crate::builtins::dom::nodelist::is_list_iter(&o) {
         // the DOM iterator has no rewind func: `InternalIterator::rewind` only
         // allows it while no iteration has happened yet

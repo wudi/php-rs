@@ -24,6 +24,10 @@ impl Drop for Fpm {
 
 impl Fpm {
     fn start() -> Self {
+        Self::start_with_extensions(&[])
+    }
+
+    fn start_with_extensions(extensions: &[&Path]) -> Self {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -36,7 +40,13 @@ impl Fpm {
             "[global]\ndaemonize = no\nerror_log = {}/error.log\n[www]\nlisten = {}/fpm.sock\npm = static\npm.max_children = 1\npm.max_requests = 0\n",
             dir.display(), dir.display()
         )).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_php-fpm"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_php-fpm"));
+        for extension in extensions {
+            command
+                .arg("-d")
+                .arg(format!("extension={}", extension.display()));
+        }
+        let child = command
             .args(["-n", "-F", "-y"])
             .arg(&config)
             .stdout(Stdio::null())
@@ -254,4 +264,49 @@ echo "ok\n";
             "server connections after request {request}"
         );
     }
+}
+
+#[test]
+fn native_extensions_are_initialized_before_fpm_workers_and_reused_across_requests() {
+    let directory = std::env::temp_dir().join(format!("php-rs-fpm-native-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let library = directory.join("native.so");
+    let output = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC"])
+        .arg(if cfg!(target_os = "macos") {
+            "-dynamiclib"
+        } else {
+            "-shared"
+        })
+        .arg("-I")
+        .arg(root.join("include"))
+        .arg(root.join("crates/php-engine/tests/native/fixture.c"))
+        .arg("-o")
+        .arg(&library)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let fpm = Fpm::start_with_extensions(&[&library]);
+    let source = fpm.dir.join("native.php");
+    std::fs::write(
+        &source,
+        "<?php echo NativeDemo\\next(), ':', NativeDemo\\total(), ':', PHP_SAPI;",
+    )
+    .unwrap();
+    for expected in ["1:1:fpm-fcgi", "1:2:fpm-fcgi"] {
+        let (output, status) = fpm.request(&source);
+        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&output));
+        assert!(
+            String::from_utf8_lossy(&output).contains(expected),
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+    drop(fpm);
+    std::fs::remove_dir_all(directory).unwrap();
 }

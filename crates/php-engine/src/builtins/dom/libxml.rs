@@ -643,13 +643,46 @@ extern "C" fn generic_error(
     vm.docref_warning(&fname, &bytes);
 }
 
-/// `LIBXML_VERSION`/`LIBXML_DOTTED_VERSION`/`LIBXML_LOADED_VERSION` are
-/// registered by `ext/xml`'s `register()`, which shares the same dylib.
-pub fn register(_vm: &mut Vm) {
-    // `php_libxml_initialize` + RINIT: libxml2 opens files through PHP streams
-    // and reports its generic errors through PHP's warning machinery
-    unsafe { ffi::php_dom_shim_set_entity_loader(Some(entity_loader)) };
-    unsafe { ffi::php_dom_shim_set_io_reader(Some(streams_io_read)) };
-    unsafe { ffi::php_dom_shim_set_io_writer(Some(streams_io_write)) };
-    unsafe { ffi::php_dom_shim_set_fallback_error(Some(generic_error), std::ptr::null_mut()) };
+/// Initialize the shared native parser once and its thread-local callbacks once
+/// per worker thread. SimpleXML/XMLReader also need this without the DOM module.
+pub fn register(vm: &mut Vm) {
+    super::super::xml::register(vm);
+    static PROCESS: std::sync::Once = std::sync::Once::new();
+    PROCESS.call_once(|| unsafe {
+        ffi::php_dom_shim_init();
+        // The external entity loader and node-free hook are process-global.
+        ffi::php_dom_shim_set_entity_loader(Some(entity_loader));
+        ffi::php_dom_shim_set_deregister_hook(Some(super::forget_freed_node));
+    });
+    thread_local! {
+        static INITIALIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    INITIALIZED.with(|initialized| {
+        if initialized.replace(true) {
+            return;
+        }
+        unsafe {
+            ffi::php_dom_shim_set_io_reader(Some(streams_io_read));
+            ffi::php_dom_shim_set_io_writer(Some(streams_io_write));
+            ffi::php_dom_shim_set_fallback_error(Some(generic_error), std::ptr::null_mut());
+        }
+    });
+}
+
+pub fn rshutdown(vm: &mut Vm) {
+    // libxml.c releases the user entity-loader callback during RSHUTDOWN.
+    vm.ext.libxml.entity_loader = None;
+}
+
+pub fn post_deactivate(vm: &mut Vm) {
+    // libxml.c delays error/context cleanup until after resource destruction.
+    unsafe {
+        ffi::php_dom_shim_set_structured_errors(None, std::ptr::null_mut());
+        ffi::xmlResetLastError();
+        ffi::php_dom_shim_reset_request_error_buffer();
+    }
+    vm.ext.libxml.internal = false;
+    vm.ext.libxml.errors.clear();
+    vm.ext.libxml.last_rust_error = None;
+    vm.ext.libxml.streams_context = None;
 }

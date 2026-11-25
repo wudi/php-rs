@@ -587,11 +587,14 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     // A php-fpm child serves one request with one executor, then the next
     // request starts from a fresh one: reset_thread_state cleared the class
     // table, so a reused Vm would resolve stale ClassIds into an empty vec.
-    let mut executor = crate::worker::build_vm(&crate::worker::Job {
-        path: String::new(),
-        argv: Vec::new(),
-        ini: st.ini.clone(),
-    });
+    let mut executor = crate::worker::build_vm_for(
+        &crate::worker::Job {
+            path: String::new(),
+            argv: Vec::new(),
+            ini: st.ini.clone(),
+        },
+        "fpm-fcgi",
+    );
     let started = super::now();
     pool.counters.accepted.fetch_add(1, Ordering::Relaxed);
 
@@ -610,9 +613,6 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
         external: pipe_external.clone(),
         flush: pipe_flush.clone(),
     });
-    vm.sapi_name = "fpm-fcgi";
-    // the SAPI name decides the additional functions, so re-register them
-    php_engine::builtins::register(vm);
     vm.proto_num = 1000;
     vm.request_method = req.param(b"REQUEST_METHOD").unwrap_or_default().to_vec();
     vm.response_code = 200;

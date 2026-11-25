@@ -159,7 +159,13 @@ pub fn run_job(job: &Job) -> Outcome {
 }
 
 pub fn build_vm(job: &Job) -> php_engine::Vm {
-    let mut vm = php_engine::Vm::new();
+    build_vm_for(job, "cli")
+}
+
+pub(crate) fn build_vm_for(job: &Job, sapi: &'static str) -> php_engine::Vm {
+    let mut vm = php_engine::Vm::with_extensions(sapi, crate::native::registry())
+        .expect("validated startup extension registry");
+    crate::load_ini(&mut vm);
     vm.argv = job.argv.iter().map(|a| ZStr::from(a.as_str())).collect();
     // Zend applies ini values in registration order, not in `-d` order:
     // max_memory_limit is registered just before memory_limit and caps it,
@@ -203,3 +209,25 @@ pub fn build_vm(job: &Job) -> php_engine::Vm {
 //   * every `Vm` field built from those: frames, functions, classes,
 //     constants, `ob`, error handlers, `default_context`, ...
 //   * `BufWriter<Out>` is `Send`; it is the zvals that make `Vm` `!Send`.
+
+#[cfg(test)]
+mod sapi_construction_tests {
+    #[test]
+    fn fpm_installs_its_surface_before_startup_configuration() {
+        let _request = php_engine::RequestGuard::begin();
+        let mut vm = super::build_vm_for(
+            &super::Job {
+                path: String::new(),
+                argv: Vec::new(),
+                ini: vec![("disable_functions".into(), "fastcgi_finish_request".into())],
+            },
+            "fpm-fcgi",
+        );
+        assert_eq!(vm.sapi_name, "fpm-fcgi");
+        assert!(
+            matches!(vm.lookup_constant(b"PHP_SAPI", true), Some(php_engine::zval::Zval::Str(value)) if value.as_bytes() == b"fpm-fcgi")
+        );
+        assert!(vm.find_function(b"fastcgi_finish_request").is_none());
+        assert!(vm.find_function(b"fpm_get_status").is_some());
+    }
+}

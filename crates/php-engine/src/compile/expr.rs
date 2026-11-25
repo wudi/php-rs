@@ -3048,7 +3048,11 @@ impl<'e> Compiler<'e> {
             let lc = n.text.to_ascii_lowercase();
             let plain = n.kind != NameKind::Relative && !n.text.contains(&b'\\');
             let in_global_ns = self.ns.is_none() || n.kind == NameKind::FullyQualified;
-            if plain && lc == b"assert" && (in_global_ns || !self.use_fn.contains_key(&lc)) {
+            if plain
+                && lc == b"assert"
+                && self.env.function_is_builtin(b"assert")
+                && (in_global_ns || !self.use_fn.contains_key(&lc))
+            {
                 if let Some(args) = args {
                     return self.compile_assert(n, args, line);
                 }
@@ -3099,7 +3103,7 @@ impl<'e> Compiler<'e> {
         line: u32,
     ) -> CResult<Option<Operand>> {
         let simple = args.iter().all(|a| a.name.is_none() && !a.unpack);
-        if !simple {
+        if !simple || !self.env.function_is_builtin(lc) {
             return Ok(None);
         }
         match lc {
@@ -3527,7 +3531,7 @@ impl<'e> Compiler<'e> {
             return false;
         }
         let lc = primary.as_bytes().to_ascii_lowercase();
-        if self.declared_fns.iter().any(|(f, _)| *f == lc) || !self.env.function_exists(&lc) {
+        if self.declared_fns.iter().any(|(f, _)| *f == lc) || !self.env.function_is_builtin(&lc) {
             return false;
         }
         let n = args.len();

@@ -88,7 +88,12 @@ fn find_eocd(all: &[u8]) -> Option<usize> {
 }
 
 /// `phar_parse_zipfile`.
-pub fn parse_zipfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<Archive, String> {
+pub fn parse_zipfile(
+    all: &[u8],
+    fname: &[u8],
+    alias: Option<&[u8]>,
+    capabilities: super::Capabilities,
+) -> Result<Archive, String> {
     let prefix = |m: &str| {
         format!(
             "phar error: {m} in zip-based phar \"{}\"",
@@ -315,6 +320,9 @@ pub fn parse_zipfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
                 ));
             }
         }
+        if let Some(extension) = capabilities.missing_entry(e.flags) {
+            return Err(prefix(&format!("{extension} extension is required")));
+        }
         if e.filename == b".phar/alias.txt" && actual_alias.is_none() {
             actual_alias = Some(entry_content(all, &e, fname)?);
         }
@@ -458,11 +466,7 @@ pub fn flush_zip_stub(
             }
             e.uncompressed_filesize = content.len() as u32;
         }
-        let stored = match e.compression() {
-            PHAR_ENT_COMPRESSED_GZ => crate::builtins::zlib::deflate_raw(&content),
-            PHAR_ENT_COMPRESSED_BZ2 => crate::builtins::bz2::bzip_bytes(&content),
-            _ => content.clone(),
-        };
+        let stored = super::compress_for(e.flags, &content)?;
         e.compressed_filesize = if e.is_dir { 0 } else { stored.len() as u32 };
         if e.is_modified {
             e.timestamp = now;

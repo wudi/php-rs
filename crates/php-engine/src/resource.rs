@@ -47,20 +47,26 @@ pub enum StreamData {
     /// `php_stream_gzio_ops` (zlib_fopen_wrapper.c): a libz gzFile over a dup
     /// of the inner stream's descriptor. `direct` is gzdirect()'s answer:
     /// non-gzip input is copied through unchanged.
+    #[cfg(feature = "ext-zlib")]
     Gz(Box<crate::builtins::zlib::GzHandle>),
     /// zip:// and ZipArchive::getStream (ext/zip/zip_stream.c)
+    #[cfg(feature = "ext-zip")]
     Zip(Box<crate::builtins::zip::ZipStream>),
     /// `php_stream_bz2io_ops` (ext/bz2/bz2.c): a libbz2 BZFILE over a dup of
     /// the descriptor it was opened on.
+    #[cfg(feature = "ext-bz2")]
     Bz(Box<crate::builtins::bz2::BzHandle>),
     /// `php_stream_sqlite3_ops` (ext/sqlite3/sqlite3.c): a blob handle from
     /// SQLite3::openBlob().
+    #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
     SqliteBlob(Box<crate::builtins::sqlite3::BlobStream>),
     /// `pdo_pgsql_lob_stream_ops` (ext/pdo_pgsql/pgsql_driver.c): a large
     /// object handle from Pdo\Pgsql::lobOpen() or an OID-bound column.
+    #[cfg(feature = "ext-pdo-pgsql")]
     PgsqlLob(Box<crate::builtins::pdo_pgsql::LobStream>),
     /// `php_stream_pgsql_fd_ops` (ext/pgsql/pgsql.c): pg_socket()'s read-only
     /// handle. Only the descriptor and the blocking flag do anything.
+    #[cfg(feature = "ext-pgsql")]
     PgsqlLink(Box<crate::builtins::pgsql::PgsqlLinkStream>),
     /// `phar_ops` (ext/phar/stream.c): one entry of a phar archive
     Phar(Box<crate::builtins::phar::stream::PharStream>),
@@ -105,6 +111,22 @@ impl std::fmt::Display for StreamSeekError {
 impl std::error::Error for StreamSeekError {}
 
 impl StreamData {
+    pub(crate) fn is_gzip(&self) -> bool {
+        match self {
+            #[cfg(feature = "ext-zlib")]
+            Self::Gz(_) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_bzip2(&self) -> bool {
+        match self {
+            #[cfg(feature = "ext-bz2")]
+            Self::Bz(_) => true,
+            _ => false,
+        }
+    }
+
     /// The absolute target of a failed seek, exposed for ftell (streams.c:1448
     /// updates stream->position even when the ops->seek call fails).
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
@@ -150,7 +172,9 @@ impl StreamData {
                 *fpos = new.min(usize::MAX as u64) as usize;
                 Ok(new)
             }
+            #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
             StreamData::SqliteBlob(b) => b.seek(pos),
+            #[cfg(feature = "ext-pdo-pgsql")]
             StreamData::PgsqlLob(b) => b.seek(pos),
             _ => Err(std::io::Error::from_raw_os_error(libc::ESPIPE)),
         }
@@ -162,7 +186,9 @@ impl StreamData {
                 Some(f) => f.stream_position(),
                 None => Ok(*pos as u64),
             },
+            #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
             StreamData::SqliteBlob(b) => Ok(b.position().max(0) as u64),
+            #[cfg(feature = "ext-pdo-pgsql")]
             StreamData::PgsqlLob(b) => Ok(b.position().max(0) as u64),
             _ => Err(std::io::Error::from_raw_os_error(libc::ESPIPE)),
         }
@@ -349,6 +375,7 @@ impl Stream {
                 self.eof = true;
                 return Err(std::io::Error::from_raw_os_error(libc::EBADF));
             }
+            #[cfg(feature = "ext-zlib")]
             StreamData::Gz(g) => {
                 let data = g.read(n, vm);
                 self.eof |= g.eof();
@@ -360,6 +387,7 @@ impl Stream {
                     None => Err(std::io::Error::from_raw_os_error(libc::EIO)),
                 }
             }
+            #[cfg(feature = "ext-zip")]
             StreamData::Zip(z) => match z.read(n, vm) {
                 Some(b) => {
                     // php_zip_ops_read: a short read or 0 sets stream->eof
@@ -377,6 +405,7 @@ impl Stream {
                     Ok(0)
                 }
             },
+            #[cfg(feature = "ext-bz2")]
             StreamData::Bz(b) => {
                 let (bytes, failed) = b.read(n);
                 if bytes.is_empty() || b.eof {
@@ -403,6 +432,7 @@ impl Stream {
             },
             // php_sqlite3_stream_read flags eof as soon as the request reaches
             // the end of the blob, even when it also returns bytes
+            #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
             StreamData::SqliteBlob(b) => match b.read_into(&mut buf) {
                 Ok((k, at_end)) => {
                     self.eof |= at_end;
@@ -410,6 +440,7 @@ impl Stream {
                 }
                 Err(e) => Err(e),
             },
+            #[cfg(feature = "ext-pdo-pgsql")]
             StreamData::PgsqlLob(b) => match b.read_into(&mut buf) {
                 Ok((k, at_end)) => {
                     self.eof |= at_end;
@@ -481,7 +512,7 @@ impl Stream {
                                 super::builtins::streams::os_error_text(code)
                             ));
                         }
-                        if code != libc::EBADF && !matches!(self.data, StreamData::Gz(_)) {
+                        if code != libc::EBADF && !self.data.is_gzip() {
                             self.eof = true;
                         }
                         return Err(e);
@@ -658,7 +689,7 @@ impl Stream {
                                     super::builtins::streams::os_error_text(code)
                                 ));
                             }
-                            if code != libc::EBADF && !matches!(self.data, StreamData::Gz(_)) {
+                            if code != libc::EBADF && !self.data.is_gzip() {
                                 self.eof = true;
                             }
                             // a failed read with nothing buffered is fatal;
@@ -740,7 +771,7 @@ impl Stream {
                     ));
                 }
                 // plain_wrapper.c:480: every errno but EBADF sets eof
-                if code != libc::EBADF && !matches!(self.data, StreamData::Gz(_)) {
+                if code != libc::EBADF && !self.data.is_gzip() {
                     self.eof = true;
                 }
                 return Err(e);
@@ -1077,12 +1108,16 @@ impl Stream {
             }
         };
         match &mut self.data {
+            #[cfg(feature = "ext-zlib")]
             StreamData::Gz(g) => g.write(data),
+            #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
             StreamData::SqliteBlob(b) => b.write(data, vm),
+            #[cfg(feature = "ext-pdo-pgsql")]
             StreamData::PgsqlLob(b) => b.write(data),
             StreamData::Phar(p) => p.write(data),
             // a failed BZ2_bzwrite (-1) is a 0-byte write, not a notice: the
             // error surfaces through bzerror (SEQUENCE_ERROR after bzflush)
+            #[cfg(feature = "ext-bz2")]
             StreamData::Bz(b) => b.write(data).or(Some(0)),
             StreamData::User(us) => match us.write(vm, data) {
                 Some(n) => Some(n),
@@ -1308,6 +1343,7 @@ impl Stream {
             vm.warn(format!("{fname}(): Stream does not support seeking"));
             return false;
         }
+        #[cfg(feature = "ext-zlib")]
         if let StreamData::Gz(g) = &mut self.data {
             // php_gziop_seek: SEEK_END warns and fails; the gzFile's own
             // offset is the new stream position
@@ -1351,7 +1387,7 @@ impl Stream {
         }
         // the socket and BZip2 op sets have no seek (xp_socket.c, bz2.c); a
         // forward SEEK_CUR is emulated with reads (streams.c:1460)
-        if matches!(self.data, StreamData::Net(_) | StreamData::Bz(_)) {
+        if (matches!(self.data, StreamData::Net(_)) || self.data.is_bzip2()) {
             if orig_whence == 1 && offset >= 0 {
                 let mut left = offset;
                 while left > 0 {
@@ -1371,6 +1407,7 @@ impl Stream {
         self.writepos = 0;
         // php_sqlite3_stream_seek writes -1 through *newoffs on a failed seek,
         // so stream->position becomes -1 rather than staying put
+        #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
         if let StreamData::SqliteBlob(b) = &mut self.data {
             let ok = match whence {
                 0 => b.seek(SeekFrom::Start(abs as u64)).is_ok(),
@@ -1382,6 +1419,7 @@ impl Stream {
             }
             return ok;
         }
+        #[cfg(feature = "ext-pdo-pgsql")]
         if let StreamData::PgsqlLob(b) = &mut self.data {
             if b.seek(SeekFrom::Start(abs as u64)).is_err() {
                 return false;
@@ -1412,6 +1450,7 @@ impl Stream {
         // non-seekable ops set has seek == NULL, so _php_stream_seek fails
         // before ever touching the zip_file_t (a failed zip_fseek would poison
         // it: the following zip_fread returns -1).
+        #[cfg(feature = "ext-zip")]
         if let StreamData::Zip(z) = &mut self.data {
             if !z.seekable {
                 return false;
@@ -1464,19 +1503,23 @@ impl Stream {
             StreamData::File(f) | StreamData::Duplex(f) => Some(f.as_raw_fd()),
             StreamData::PipeRead(f) | StreamData::PipeWrite(f) => Some(f.as_raw_fd()),
             StreamData::Popen { file, .. } => Some(file.as_raw_fd()),
+            #[cfg(feature = "ext-zlib")]
             StreamData::Gz(g) => g.inner.as_raw_fd(),
             // the BZFILE owns a dup of the descriptor it was opened on
+            #[cfg(feature = "ext-bz2")]
             StreamData::Bz(_) => None,
             StreamData::Stdin => Some(0),
             StreamData::Stdout => Some(1),
             StreamData::Stderr => Some(2),
             // php_pgsql_fd_cast: the connection's socket, for stream_select
+            #[cfg(feature = "ext-pgsql")]
             StreamData::PgsqlLink(l) => Some(l.fd()),
             _ => None,
         }
     }
 
     /// A stdio cast spills php://temp, but php://memory has no FILE backing.
+    #[cfg(feature = "ext-curl")]
     pub(crate) fn stdio_fd(&mut self) -> Option<std::os::fd::RawFd> {
         match &self.data {
             StreamData::Memory { smax, .. } if *smax == usize::MAX => None,
@@ -1538,10 +1581,13 @@ impl Stream {
                 None => true, // memory.c: flush is a no-op
             },
             // php_gziop_flush: gzflush(Z_SYNC_FLUSH)
+            #[cfg(feature = "ext-zlib")]
             StreamData::Gz(g) => g.flush(),
             // php_zip_ops_flush: success without doing anything
+            #[cfg(feature = "ext-zip")]
             StreamData::Zip(_) => true,
             // php_bz2iop_flush: BZ2_bzflush is a stub that just returns 0
+            #[cfg(feature = "ext-bz2")]
             StreamData::Bz(_) => true,
             // phar_stream_flush: writes the archive back when it changed
             StreamData::Phar(p) => {
@@ -1603,31 +1649,32 @@ impl Stream {
 /// `PHP_STREAM_FLAG_SUPPRESS_ERRORS` is set on the memory and temp ops
 /// (memory.c:305, 566), so their EBADF failures stay silent.
 fn suppress_read_notice(d: &StreamData) -> bool {
-    matches!(
-        d,
-        StreamData::Gz(_)
-            | StreamData::Bz(_)
-            | StreamData::Memory { .. }
+    // php_zip_ops_read warns "Zip stream error:" itself.
+    #[cfg(feature = "ext-zip")]
+    if matches!(d, StreamData::Zip(_)) {
+        return true;
+    }
+    d.is_gzip()
+        || d.is_bzip2()
+        || matches!(
+            d,
+            StreamData::Memory { .. }
             | StreamData::Stdout
             | StreamData::Stderr
             | StreamData::Output
             // the user-space ops report nothing themselves (userspace.c:573)
             | StreamData::User(_)
-            // php_zip_ops_read warns "Zip stream error:" itself
-            | StreamData::Zip(_)
             | StreamData::Phar(_)
-    )
+        )
 }
 
 fn suppress_write_notice(d: &StreamData) -> bool {
-    matches!(
-        d,
-        StreamData::Memory { .. }
-            | StreamData::User(_)
-            | StreamData::Gz(_)
-            | StreamData::Bz(_)
-            | StreamData::Phar(_)
-    )
+    d.is_gzip()
+        || d.is_bzip2()
+        || matches!(
+            d,
+            StreamData::Memory { .. } | StreamData::User(_) | StreamData::Phar(_)
+        )
 }
 
 /// Create an anonymous temp file (like php_stream_fopen_tmporary_file):
@@ -1688,8 +1735,10 @@ pub enum ResourceKind {
     /// a `le_stream_filter` resource `stream_filter_append()` returned
     Filter(Rc<RefCell<crate::builtins::filters::Filter>>),
     /// zip_open()'s handle ("Zip Directory")
+    #[cfg(feature = "ext-zip")]
     ZipDir(Box<crate::builtins::zip::ZipDir>),
     /// zip_read()'s handle ("Zip Entry")
+    #[cfg(feature = "ext-zip")]
     ZipEntry(Box<crate::builtins::zip::ZipEntry>),
     Closed,
 }
@@ -1734,7 +1783,9 @@ impl Resource {
             ResourceKind::Bucket(_) => "userfilter.bucket",
             ResourceKind::Brigade(_) => "userfilter.bucket brigade",
             ResourceKind::Filter(_) => "stream filter",
+            #[cfg(feature = "ext-zip")]
             ResourceKind::ZipDir(_) => "Zip Directory",
+            #[cfg(feature = "ext-zip")]
             ResourceKind::ZipEntry(_) => "Zip Entry",
             ResourceKind::Closed => "Unknown",
         }

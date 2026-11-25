@@ -4,6 +4,7 @@
 pub mod array;
 pub mod bcmath;
 mod browscap;
+#[cfg(feature = "ext-bz2")]
 pub mod bz2;
 pub mod calendar;
 pub mod class_registry;
@@ -14,14 +15,18 @@ pub mod context;
 pub mod conv;
 pub mod crypt;
 pub mod csv;
+#[cfg(feature = "ext-curl")]
 pub mod curl;
 pub mod datetime;
+#[cfg(feature = "ext-libxml")]
 pub mod dom;
 pub mod enums;
 pub mod errfuncs;
 pub mod exceptions;
 pub mod exec;
 pub mod exif;
+mod extension_metadata;
+pub mod extensions;
 pub mod ffi;
 pub mod fiber;
 pub mod fileinfo;
@@ -31,7 +36,9 @@ pub mod fs;
 pub mod ftp;
 pub mod ftp_wrapper;
 pub mod funcs;
+#[cfg(feature = "ext-gd")]
 pub mod gd;
+#[cfg(feature = "ext-gettext")]
 pub mod gettext;
 pub mod gmp;
 pub mod hash;
@@ -41,20 +48,26 @@ pub mod html;
 pub mod http;
 pub mod iconv;
 pub mod ini;
+#[cfg(feature = "ext-intl")]
 pub mod intl;
 pub mod iptc;
 pub mod json;
 pub mod lazy;
+#[cfg(feature = "ext-ldap")]
 pub mod ldap;
+#[cfg(any(feature = "ext-pgsql", feature = "ext-pdo-pgsql"))]
 pub mod libpq;
 pub mod locale;
 pub mod mail;
 pub mod math;
 pub mod mb_tables;
+#[cfg(feature = "ext-mbstring")]
 pub mod mbregex;
 pub mod mbstring;
+#[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
 pub mod mysqli;
 pub mod netfuncs;
+#[cfg(feature = "ext-openssl")]
 pub mod openssl;
 pub mod output;
 pub mod pack;
@@ -64,25 +77,33 @@ pub mod password;
 pub mod pcntl;
 pub mod pcre;
 pub mod pdo;
+#[cfg(feature = "ext-pdo-dblib")]
 pub mod pdo_dblib;
+#[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
 pub mod pdo_mysql;
+#[cfg(feature = "ext-pdo-pgsql")]
 pub mod pdo_pgsql;
+#[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
 pub mod pdo_sqlite;
+#[cfg(feature = "ext-pgsql")]
 pub mod pgsql;
 pub mod phar;
 pub mod phonetic;
 pub mod phpinfo;
 pub mod posix;
 pub mod random;
+#[cfg(feature = "ext-readline")]
 pub mod readline;
 pub mod reflection;
 pub mod scanf;
 pub mod serialize;
 pub mod session;
 pub mod signature;
+#[cfg(feature = "ext-libxml")]
 pub mod simplexml;
 pub mod sockets;
 pub mod sockext;
+#[cfg(feature = "ext-sodium")]
 pub mod sodium;
 pub mod spl_array;
 pub mod spl_directory;
@@ -92,6 +113,7 @@ pub mod spl_heap;
 pub mod spl_iterators;
 pub mod spl_multiple;
 pub mod spl_storage;
+#[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
 pub mod sqlite3;
 pub mod streams;
 pub mod string;
@@ -119,15 +141,26 @@ pub mod url_scanner;
 pub mod userstream;
 pub mod uuencode;
 pub mod var;
+#[cfg(feature = "ext-libxml")]
 pub mod xml;
+mod xml_decode;
+#[cfg(feature = "ext-libxml")]
 mod xml_name_ranges;
+#[cfg(feature = "ext-libxml")]
 mod xml_names;
+#[cfg(feature = "ext-libxml")]
 pub mod xmlreader;
+#[cfg(feature = "ext-libxml")]
 pub mod xmlrw;
+#[cfg(feature = "ext-libxml")]
 pub mod xmlwriter;
+#[cfg(feature = "ext-xsl")]
 pub mod xsl;
+#[cfg(feature = "ext-zip")]
 pub mod zip;
+#[cfg(feature = "ext-zlib")]
 pub mod zlib;
+#[cfg(feature = "ext-zlib")]
 pub mod zlib_ob;
 
 use std::rc::Rc;
@@ -187,6 +220,7 @@ pub struct ExtState {
     /// mbstring's current language name (MBSTRG(language))
     pub mb_language: Option<&'static str>,
     /// MBSTRG(mb_regex_globals)
+    #[cfg(feature = "ext-mbstring")]
     pub mb_regex: mbregex::RegexState,
     /// last encoding name passed to a function taking $encoding
     /// (MBSTRG(last_used_encoding_name))
@@ -279,17 +313,24 @@ pub struct ExtState {
     /// the same entries with the class each name instantiates
     pub filter_classes: Vec<(ZStr, ZStr)>,
     /// ZLIBG(compression_coding): the encoding ob_gzhandler picked, 0 = none
+    #[cfg(feature = "ext-zlib")]
     pub compression_coding: i64,
     /// ZLIBG(output_compression) / ZLIBG(output_compression_default)
+    #[cfg(feature = "ext-zlib")]
     pub output_compression: i64,
+    #[cfg(feature = "ext-zlib")]
     pub output_compression_default: i64,
     /// ZLIBG(output_compression_level)
+    #[cfg(feature = "ext-zlib")]
     pub output_compression_level: i64,
     /// ZLIBG(output_handler)
+    #[cfg(feature = "ext-zlib")]
     pub zlib_output_handler: ZStr,
     /// ZLIBG(handler_registered)
+    #[cfg(feature = "ext-zlib")]
     pub zlib_handler_registered: bool,
     /// ZLIBG(ob_gzhandler): the shared deflate context of ob_gzhandler
+    #[cfg(feature = "ext-zlib")]
     pub ob_gzhandler_ctx: Option<zlib_ob::ObCtx>,
     /// BG(url_adapt_output_ex) / BG(url_adapt_session_ex)
     pub output_scanner: url_scanner::Scanner,
@@ -303,14 +344,18 @@ pub struct ExtState {
     pub gmp_rand: gmp::RandState,
     /// OPENSSL_G(errors): the 15-entry error ring `openssl_error_string()` pops
     /// from (php_openssl_store_errors, openssl.c:355)
+    #[cfg(feature = "ext-openssl")]
     pub openssl_errors: std::collections::VecDeque<u64>,
     /// INTL_G(...): ext/intl's global error, default locale and error knobs
+    #[cfg(feature = "ext-intl")]
     pub intl: intl::IntlState,
     /// `PGG(...)`: ext/pgsql's request state
+    #[cfg(feature = "ext-pgsql")]
     pub pgsql: pgsql::State,
     /// `PHAR_G(...)`: the archive cache and the two INI originals
     pub phar: phar::PharState,
     /// `LIBXML(error_list)` and the loader/context settings
+    #[cfg(feature = "ext-libxml")]
     pub libxml: dom::libxml::LibxmlState,
     /// ASSERTG(callback): what assert_options(ASSERT_CALLBACK) / the
     /// assert.callback ini entry set, None = unset
@@ -321,6 +366,7 @@ pub struct ExtState {
     /// which suppresses its deprecation
     pub assert_no_deprecate: u32,
     /// ext/ldap's `ZEND_BEGIN_MODULE_GLOBALS(ldap)` (ldap.c:71)
+    #[cfg(feature = "ext-ldap")]
     pub ldap: ldap::LdapState,
 }
 
@@ -333,6 +379,7 @@ impl Default for ExtState {
             preg_last_error: 0,
             mb_internal: None,
             mb_language: None,
+            #[cfg(feature = "ext-mbstring")]
             mb_regex: Default::default(),
             mb_last_encoding: None,
             mb_detect_order: None,
@@ -387,169 +434,47 @@ impl Default for ExtState {
             registered_filters: Vec::new(),
             browscap: None,
             filter_classes: Vec::new(),
+            #[cfg(feature = "ext-zlib")]
             compression_coding: 0,
+            #[cfg(feature = "ext-zlib")]
             output_compression: 0,
+            #[cfg(feature = "ext-zlib")]
             output_compression_default: 0,
+            #[cfg(feature = "ext-zlib")]
             output_compression_level: -1,
+            #[cfg(feature = "ext-zlib")]
             zlib_output_handler: ZStr::empty(),
+            #[cfg(feature = "ext-zlib")]
             zlib_handler_registered: false,
+            #[cfg(feature = "ext-zlib")]
             ob_gzhandler_ctx: None,
             output_scanner: url_scanner::Scanner::default(),
             session_scanner: url_scanner::Scanner::default(),
             session: session::SessionState::default(),
             ini_modified_runtime: Vec::new(),
             gmp_rand: Default::default(),
+            #[cfg(feature = "ext-openssl")]
             openssl_errors: std::collections::VecDeque::new(),
+            #[cfg(feature = "ext-intl")]
             intl: intl::IntlState::default(),
+            #[cfg(feature = "ext-pgsql")]
             pgsql: Default::default(),
             phar: Default::default(),
+            #[cfg(feature = "ext-libxml")]
             libxml: Default::default(),
             assert_callback: None,
             // active, bail, warning, exception (assert.c's ini defaults)
             assert_flags: [true, false, true, true],
             assert_no_deprecate: 0,
+            #[cfg(feature = "ext-ldap")]
             ldap: ldap::LdapState::default(),
         }
     }
 }
 
-/// Register every native function name.
-pub fn register(vm: &mut Vm) {
-    // the cli-server and FPM SAPIs add their own functions
-    // (server_additional_functions; the FastCGI build registers the same set)
-    if matches!(vm.sapi_name, "cli-server" | "fpm-fcgi") {
-        vm.builtin_fns
-            .insert(b"apache_request_headers", errfuncs::apache_request_headers);
-        vm.builtin_fns
-            .insert(b"getallheaders", errfuncs::apache_request_headers);
-        vm.builtin_fns.insert(
-            b"apache_response_headers",
-            errfuncs::apache_response_headers,
-        );
-    }
-    // FPM's own two: `fpm_main.c`'s additional_functions registers these and
-    // `apache_request_headers` (which is the same function as getallheaders)
-    if vm.sapi_name == "fpm-fcgi" {
-        vm.builtin_fns
-            .insert(b"fastcgi_finish_request", errfuncs::fastcgi_finish_request);
-        vm.builtin_fns
-            .insert(b"fpm_get_status", errfuncs::fpm_get_status);
-    }
-    let tables: &[&[(&str, BuiltinFn)]] = &[
-        string::FUNCS,
-        bcmath::FUNCS,
-        gmp::FUNCS,
-        highlight::FUNCS,
-        hash::FUNCS,
-        hashext::FUNCS,
-        crypt::FUNCS,
-        phonetic::FUNCS,
-        uuencode::FUNCS,
-        pack::FUNCS,
-        scanf::FUNCS,
-        html::FUNCS,
-        array::FUNCS,
-        bz2::FUNCS,
-        calendar::FUNCS,
-        var::FUNCS,
-        serialize::FUNCS,
-        math::FUNCS,
-        random::FUNCS,
-        datetime::FUNCS,
-        locale::FUNCS,
-        mbstring::FUNCS,
-        mysqli::FUNCS,
-        iconv::FUNCS,
-        mbregex::FUNCS,
-        output::FUNCS,
-        funcs::FUNCS,
-        classobj::FUNCS,
-        errfuncs::FUNCS,
-        phpinfo::FUNCS,
-        ini::FUNCS,
-        browscap::FUNCS,
-        constants::FUNCS,
-        json::FUNCS,
-        pcre::FUNCS,
-        exec::FUNCS,
-        context::FUNCS,
-        streams::FUNCS,
-        netfuncs::FUNCS,
-        mail::FUNCS,
-        sockets::FUNCS,
-        sockext::FUNCS,
-        csv::FUNCS,
-        fs::FUNCS,
-        ftp::FUNCS,
-        gettext::FUNCS,
-        http::FUNCS,
-        curl::FUNCS,
-        zlib::FUNCS,
-        filter::FUNCS,
-        session::FUNCS,
-        posix::FUNCS,
-        pcntl::FUNCS,
-        xml::FUNCS,
-        xmlreader::FUNCS,
-        xmlwriter::FUNCS,
-        zip::FUNCS,
-        exif::FUNCS,
-        iptc::FUNCS,
-        sqlite3::FUNCS,
-        pdo::FUNCS,
-        openssl::FUNCS,
-        password::FUNCS,
-        readline::FUNCS,
-        sodium::FUNCS,
-        fileinfo::FUNCS,
-        gd::FUNCS,
-        tokenizer::FUNCS,
-        intl::FUNCS,
-        intl::locale::FUNCS,
-        intl::collator::FUNCS,
-        intl::normalizer::FUNCS,
-        intl::grapheme::FUNCS,
-        intl::idn::FUNCS,
-        intl::formatter::FUNCS,
-        intl::calendar::FUNCS,
-        intl::timezone::FUNCS,
-        intl::dateformat::FUNCS,
-        intl::msgformat::FUNCS,
-        intl::transliterator::FUNCS,
-        intl::resourcebundle::FUNCS,
-        pgsql::FUNCS,
-        phar::objects::FUNCS,
-        ldap::FUNCS,
-    ];
-    for t in tables {
-        for (name, f) in t.iter() {
-            vm.builtin_fns.insert(name.as_bytes(), *f);
-        }
-    }
-    // `exit` / `die` are real functions (the `exit(...)` closure), and the
-    // compiler still lowers a direct call to the EXIT opcode
-    vm.builtin_fns.insert(b"exit", errfuncs::exit_fn);
-    vm.builtin_fns.insert(b"die", errfuncs::exit_fn);
-    constants::register(vm);
-    datetime::register(vm);
-    streams::register_stdio(vm);
-    pcre::register(vm);
-    mbregex::register(vm);
-    zlib::register(vm);
-    session::register(vm);
-    exif::register(vm);
-    xml::register(vm);
-    xmlreader::register(vm);
-    xmlwriter::register(vm);
-    openssl::register(vm);
-    sodium::register(vm);
-    gd::register(vm);
-    dom::register(vm);
-    simplexml::register(vm);
-    intl::register(vm);
-    phar::register(vm);
-    xsl::register(vm);
-    ftp::register(vm);
+/// Install the selected extensions' native handlers and VM-local declarations.
+pub fn register(vm: &mut Vm) -> Result<(), extensions::RegistryError> {
+    vm.extension_registry().clone().install(vm)
 }
 
 /// Builtin arguments whose runtime ZPP type differs from the generated stub

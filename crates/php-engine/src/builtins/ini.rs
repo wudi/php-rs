@@ -1038,6 +1038,7 @@ struct Parser<'a, 'b> {
     /// `process_sections`
     sections: bool,
     root: ZArray,
+    extensions: Option<Vec<Vec<u8>>>,
     peeked: Option<PE>,
 }
 
@@ -1365,6 +1366,11 @@ impl<'a, 'b> Parser<'a, 'b> {
     /// `ZEND_INI_PARSER_ENTRY`
     fn entry(&mut self, name: Vec<u8>, v: V) {
         let val = self.zval(v);
+        if name.eq_ignore_ascii_case(b"extension") {
+            if let (Some(extensions), Zval::Str(value)) = (&mut self.extensions, &val) {
+                extensions.push(value.as_bytes().to_vec());
+            }
+        }
         self.active().set(Key::from_bytes(&name), val);
     }
 
@@ -1449,6 +1455,27 @@ pub fn parse(
     mode: i64,
     filename: Option<&str>,
 ) -> Option<ZArray> {
+    parse_impl(vm, src, sections, mode, filename, false).map(|(root, _)| root)
+}
+
+/// Startup parser events preserve repeated extension= entries. PHP's public
+/// parse_ini_* functions retain their ordinary last-value-wins array behavior.
+pub fn parse_startup(
+    vm: &mut Vm,
+    src: &[u8],
+    filename: Option<&str>,
+) -> Option<(ZArray, Vec<Vec<u8>>)> {
+    parse_impl(vm, src, false, NORMAL, filename, true)
+}
+
+fn parse_impl(
+    vm: &mut Vm,
+    src: &[u8],
+    sections: bool,
+    mode: i64,
+    filename: Option<&str>,
+    extensions: bool,
+) -> Option<(ZArray, Vec<Vec<u8>>)> {
     if !matches!(mode, NORMAL | RAW | TYPED) {
         vm.warn("Invalid scanner mode");
         return None;
@@ -1460,13 +1487,14 @@ pub fn parse(
         section_key: None,
         sections,
         root: ZArray::new(),
+        extensions: extensions.then(Vec::new),
         peeked: None,
     };
     match p.statements() {
         Ok(()) => {
             // the last section's entries stay in BG(active_ini_file_section),
             // which already lives in the result
-            Some(p.root)
+            Some((p.root, p.extensions.unwrap_or_default()))
         }
         Err(msg) => {
             let line = p.line();

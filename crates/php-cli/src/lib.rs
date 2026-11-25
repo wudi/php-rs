@@ -4,6 +4,7 @@ pub mod cli;
 pub mod direct;
 pub mod fpm;
 pub mod mime_types;
+pub mod native;
 pub mod server;
 pub mod worker;
 
@@ -46,7 +47,7 @@ pub fn configure_ini(seq: &[(char, Option<String>)]) {
     let _ = INI_FILES.set((loaded, scanned));
 }
 
-fn load_ini(vm: &mut php_engine::Vm) {
+pub(crate) fn load_ini(vm: &mut php_engine::Vm) {
     use php_engine::{
         array::Key,
         zval::{ZStr, Zval},
@@ -82,7 +83,8 @@ fn load_ini(vm: &mut php_engine::Vm) {
 
 /// The VM every execution path starts from.
 pub fn build_vm(ini: &[(String, String)]) -> php_engine::Vm {
-    let mut vm = php_engine::Vm::new();
+    let mut vm = php_engine::Vm::with_extensions("cli", native::registry())
+        .expect("validated startup extension registry");
     load_ini(&mut vm);
     // Zend applies ini values in registration order, not in `-d` order:
     // max_memory_limit is registered just before memory_limit and caps it,

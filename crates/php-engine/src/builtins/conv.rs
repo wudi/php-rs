@@ -8,6 +8,7 @@
 //! big input is kept exactly.
 
 use crate::zval::Zval;
+#[cfg(feature = "ext-zlib")]
 use libz_sys as zlib_sys;
 
 pub enum Mode {
@@ -25,11 +26,13 @@ pub enum Mode {
     QpDecode {
         lbchars: Option<Vec<u8>>,
     },
+    #[cfg(feature = "ext-zlib")]
     ZlibDeflate {
         level: i64,
         window: i64,
         memory: i64,
     },
+    #[cfg(feature = "ext-zlib")]
     ZlibInflate {
         window: i64,
     },
@@ -40,6 +43,7 @@ pub struct Conv {
     /// the codec's carried state
     st: State,
     /// the zlib stream, for the stream filters
+    #[cfg(feature = "ext-zlib")]
     z: Option<ZState>,
     /// the `zError()` text of a failed zlib filter, reported as a notice
     pub error: Option<&'static str>,
@@ -78,6 +82,7 @@ enum State {
 
 /// `php_zlib_filter_data` (zlib_filter.c:26): the z_stream plus its fixed
 /// 0x8000 input/output buffers.
+#[cfg(feature = "ext-zlib")]
 struct ZState {
     // boxed: zlib keeps a back-pointer into the z_stream, so it may not move
     st: Box<super::zlib::ZStream>,
@@ -126,6 +131,7 @@ fn opt_str(params: &Zval, name: &str) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(feature = "ext-zlib")]
 fn opt_window(params: &Zval) -> Option<Zval> {
     let Zval::Arr(a) = params else { return None };
     a.get_str(b"window").map(|v| v.deref())
@@ -180,6 +186,7 @@ impl Conv {
     }
 
     /// `php_zlib_filter_create` (zlib_filter.c:318).
+    #[cfg(feature = "ext-zlib")]
     pub fn zlib(vm: &mut crate::vm::Vm, name: &str, params: &Zval) -> Option<Conv> {
         // php_error_docref(NULL, ...) prefixes the running function's name
         fn docref(vm: &mut crate::vm::Vm, msg: String) {
@@ -297,6 +304,7 @@ impl Conv {
                 lb_ptr: 0,
                 lb_cnt: 0,
             },
+            #[cfg(feature = "ext-zlib")]
             Mode::ZlibDeflate { .. } | Mode::ZlibInflate { .. } => State::Base64Dec {
                 urem: 0,
                 urem_nbits: 0,
@@ -304,7 +312,9 @@ impl Conv {
                 eos: false,
             },
         };
+        #[cfg(feature = "ext-zlib")]
         let z = match &mode {
+            #[cfg(feature = "ext-zlib")]
             Mode::ZlibDeflate {
                 level,
                 window,
@@ -320,6 +330,7 @@ impl Conv {
                 }
                 Some(ZState { st, finished: true })
             }
+            #[cfg(feature = "ext-zlib")]
             Mode::ZlibInflate { window } => {
                 let mut st = Box::new(super::zlib::ZStream::new(true));
                 if st.init_inflate(*window as i32) != 0 {
@@ -335,6 +346,7 @@ impl Conv {
         Conv {
             mode,
             st,
+            #[cfg(feature = "ext-zlib")]
             z,
             error: None,
             invalid_seq: false,
@@ -343,16 +355,24 @@ impl Conv {
 
     /// Whether this codec handles the PSFS close/flush flags itself.
     pub fn is_zlib(&self) -> bool {
-        matches!(
-            self.mode,
-            Mode::ZlibDeflate { .. } | Mode::ZlibInflate { .. }
-        )
+        #[cfg(feature = "ext-zlib")]
+        {
+            return matches!(
+                self.mode,
+                Mode::ZlibDeflate { .. } | Mode::ZlibInflate { .. }
+            );
+        }
+        #[cfg(not(feature = "ext-zlib"))]
+        false
     }
 
     /// As `convert`, but carrying the PSFS flags the zlib filters act on.
     pub fn convert_flags(&mut self, input: &[u8], out: &mut Vec<u8>, flags: i64) -> bool {
+        let _ = flags;
         match &self.mode {
+            #[cfg(feature = "ext-zlib")]
             Mode::ZlibDeflate { .. } => self.zlib_deflate(input, out, flags),
+            #[cfg(feature = "ext-zlib")]
             Mode::ZlibInflate { .. } => self.zlib_inflate(input, out, flags),
             _ => self.convert(input, out),
         }
@@ -377,7 +397,9 @@ impl Conv {
                 }
                 ok
             }
+            #[cfg(feature = "ext-zlib")]
             Mode::ZlibDeflate { .. } => self.zlib_deflate(input, out, 0),
+            #[cfg(feature = "ext-zlib")]
             Mode::ZlibInflate { .. } => self.zlib_inflate(input, out, 0),
         }
     }
@@ -389,7 +411,9 @@ impl Conv {
             Mode::Base64Decode => true,
             Mode::QpEncode { .. } => true,
             Mode::QpDecode { .. } => true,
+            #[cfg(feature = "ext-zlib")]
             Mode::ZlibDeflate { .. } => self.zlib_deflate(&[], out, 2),
+            #[cfg(feature = "ext-zlib")]
             Mode::ZlibInflate { .. } => self.zlib_inflate(&[], out, 2),
         }
     }
@@ -830,6 +854,7 @@ impl Conv {
     // ---- zlib (zlib_filter.c) --------------------------------------------
     /// zlib_filter.c:200: one `deflate` per <=0x8000 input chunk, then the
     /// flush pass when the stream is closing or flushing.
+    #[cfg(feature = "ext-zlib")]
     fn zlib_deflate(&mut self, input: &[u8], out: &mut Vec<u8>, flags: i64) -> bool {
         let Some(z) = &mut self.z else { return false };
         let closing = flags & 2 != 0;
@@ -891,6 +916,7 @@ impl Conv {
 
     /// zlib_filter.c:56: inflate each chunk, then a final Z_FINISH pass when
     /// the stream closes before Z_STREAM_END.
+    #[cfg(feature = "ext-zlib")]
     fn zlib_inflate(&mut self, input: &[u8], out: &mut Vec<u8>, flags: i64) -> bool {
         let Some(z) = &mut self.z else { return false };
         let closing = flags & 2 != 0;

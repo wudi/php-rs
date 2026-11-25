@@ -2254,6 +2254,7 @@ fn rii_valid_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 /// cached node is unset, where `SimpleXMLElement::current()` would throw. A
 /// subclass that overrides the Iterator methods is wrapped as a user iterator
 /// instead, and those overrides do run.
+#[cfg(feature = "ext-libxml")]
 fn sub_sxe_idle(o: &ZObj) -> bool {
     with_rii(o, |r| sub_at(r, r.level))
         .flatten()
@@ -2262,6 +2263,11 @@ fn sub_sxe_idle(o: &ZObj) -> bool {
                 && !user_iterator(&it.ce())
                 && crate::builtins::simplexml::iter_view(&it).is_none()
         })
+}
+
+#[cfg(not(feature = "ext-libxml"))]
+fn sub_sxe_idle(_o: &ZObj) -> bool {
+    false
 }
 
 fn rii_key_at(vm: &mut Vm, o: &ZObj) -> Zval {

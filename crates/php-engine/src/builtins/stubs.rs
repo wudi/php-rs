@@ -138,7 +138,30 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<F
             statics: Default::default(),
         });
     }
-    if let Some(src) = func_stub(lcname) {
+    if let Some(definition) = vm.extension_registry().function_declaration(lcname) {
+        let mut function = crate::extension::declarations::compile_function(definition)
+            .expect("validated native signature");
+        if let Some(module) = vm
+            .extension_registry()
+            .function_owner(lcname)
+            .and_then(|owner| vm.extension_registry().find(owner.as_bytes()))
+            .and_then(|definition| definition.native)
+        {
+            if let Some(binding) = module.binding(None, definition.name) {
+                Rc::make_mut(&mut function).body = FuncBody::Native(binding);
+            }
+        }
+        return function;
+    }
+
+    // A host module may use a name from an unselected builtin module. Its
+    // handler does not inherit the bundled php-src function's signature.
+    let custom = vm
+        .extension_registry()
+        .function_owner(lcname)
+        .and_then(|owner| vm.extension_registry().find(owner.as_bytes()))
+        .is_some_and(|definition| !definition.is_builtin());
+    if !custom && let Some(src) = func_stub(lcname) {
         let mut code = b"<?php ".to_vec();
         code.extend_from_slice(src.as_bytes());
         let debug = std::env::var("PHPRS_DEBUG").is_ok();

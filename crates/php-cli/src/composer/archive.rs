@@ -240,6 +240,9 @@ fn archive(root: &Path, options: Options) -> Result<ExitCode> {
         .permissions(fs::Permissions::from_mode(0o666))
         .tempfile_in(parent)?;
     match format {
+        #[cfg(not(feature = "ext-zip"))]
+        "zip" => return Err("ZIP archive creation requires the zip extension".into()),
+        #[cfg(feature = "ext-zip")]
         "zip" => php_engine::builtins::zip::write_archive(
             output.path(),
             entries.iter().map(|entry| {

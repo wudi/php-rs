@@ -109,108 +109,191 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::hashext::HASH_CONTEXT,
     &super::sockext::SOCKET,
     &super::sockext::ADDRESS_INFO,
+    #[cfg(feature = "ext-curl")]
     &super::curl::CURL_HANDLE,
+    #[cfg(feature = "ext-curl")]
     &super::curl::CURL_MULTI_HANDLE,
+    #[cfg(feature = "ext-curl")]
     &super::curl::CURL_SHARE_HANDLE,
+    #[cfg(feature = "ext-curl")]
     &super::curl::CURL_SHARE_PERSISTENT_HANDLE,
+    #[cfg(feature = "ext-curl")]
     &super::curl::CURLFILE,
+    #[cfg(feature = "ext-curl")]
     &super::curl::CURLSTRINGFILE,
     &super::fs::DIRECTORY,
     &super::filters::PHP_USER_FILTER,
     &super::filters::STREAM_BUCKET,
+    #[cfg(feature = "ext-zlib")]
     &super::zlib::INFLATE_CONTEXT,
+    #[cfg(feature = "ext-zlib")]
     &super::zlib::DEFLATE_CONTEXT,
     &super::bcmath::NUMBER,
     &super::gmp::GMP,
     &super::ffi::FFI,
     &super::session::SESSION_HANDLER,
+    #[cfg(feature = "ext-zip")]
     &super::zip::ZIP_ARCHIVE,
     &super::ftp::CONNECTION,
     &super::phar::objects::PHAR,
     &super::phar::objects::PHAR_DATA,
     &super::phar::objects::PHAR_FILE_INFO,
+    #[cfg(feature = "ext-xml")]
     &super::xml::XML_PARSER,
     &super::uri::RFC3986_URI,
     &super::uri::WHATWG_URL_CLASS,
     &super::uri::INVALID_URL_EXCEPTION_CLASS,
     &super::uri::VALIDATION_ERROR_CLASS,
+    #[cfg(feature = "ext-sqlite3")]
     &super::sqlite3::SQLITE3,
+    #[cfg(feature = "ext-sqlite3")]
     &super::sqlite3::SQLITE3_STMT,
+    #[cfg(feature = "ext-sqlite3")]
     &super::sqlite3::SQLITE3_RESULT,
     &super::pdo::PDO,
     &super::pdo::PDO_STATEMENT,
     &super::pdo::PDO_ROW,
+    #[cfg(feature = "ext-pdo-sqlite")]
     &super::pdo_sqlite::PDO_SQLITE,
+    #[cfg(feature = "ext-pdo-mysql")]
     &super::pdo_mysql::PDO_MYSQL,
+    #[cfg(feature = "ext-pdo-dblib")]
     &super::pdo_dblib::PDO_DBLIB,
+    #[cfg(feature = "ext-pdo-pgsql")]
     &super::pdo_pgsql::PDO_PGSQL,
+    #[cfg(feature = "ext-mysqli")]
     &super::mysqli::MYSQLI,
+    #[cfg(feature = "ext-mysqli")]
     &super::mysqli::MYSQLI_RESULT,
+    #[cfg(feature = "ext-mysqli")]
     &super::mysqli::MYSQLI_STMT,
+    #[cfg(feature = "ext-mysqli")]
     &super::mysqli::MYSQLI_DRIVER,
+    #[cfg(feature = "ext-mysqli")]
     &super::mysqli::MYSQLI_WARNING,
+    #[cfg(feature = "ext-mysqli")]
     &super::mysqli::MYSQLI_SQL_EXCEPTION,
+    #[cfg(feature = "ext-openssl")]
     &super::openssl::PKEY_CLASS,
+    #[cfg(feature = "ext-openssl")]
     &super::openssl::CERT_CLASS,
+    #[cfg(feature = "ext-openssl")]
     &super::openssl::CSR_CLASS,
     &super::fileinfo::FINFO,
+    #[cfg(feature = "ext-gd")]
     &super::gd::GD_IMAGE,
+    #[cfg(feature = "ext-gd")]
     &super::gd::GD_FONT,
     &super::tokenizer::PHP_TOKEN,
+    #[cfg(feature = "ext-pgsql")]
     &super::pgsql::PG_SQL_CONNECTION,
+    #[cfg(feature = "ext-pgsql")]
     &super::pgsql::PG_SQL_RESULT,
+    #[cfg(feature = "ext-pgsql")]
     &super::pgsql::PG_SQL_LOB,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_NODE,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_DOCUMENT,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_ELEMENT,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_ATTR,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_TEXT,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_COMMENT,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_CDATA,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_CHARACTERDATA,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_FRAGMENT,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_DOCUMENT_TYPE,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_ENTITY,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_NOTATION,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_ENTITY_REF,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_PI,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_NAMESPACE_NODE,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_NODE_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_DOCUMENT_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_FRAGMENT_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_CHARACTERDATA_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_TEXT_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_CDATA_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_COMMENT_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_PI_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_ATTR_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_DOCUMENT_TYPE_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_ENTITY_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_ENTITY_REF_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_NOTATION_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_NODELIST,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_NAMEDNODEMAP,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_XPATH,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_IMPLEMENTATION,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_XML_DOCUMENT,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_HTML_DOCUMENT,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_ELEMENT_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_HTMLELEMENT,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_NODELIST_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_NAMEDNODEMAP_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_DTD_NAMEDNODEMAP,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_HTML_COLLECTION,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_TOKEN_LIST,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_NAMESPACE_INFO,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_IMPLEMENTATION_MODERN,
+    #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_XPATH_MODERN,
+    #[cfg(feature = "ext-simplexml")]
     &super::simplexml::methods::SIMPLE_XML_ELEMENT,
+    #[cfg(feature = "ext-simplexml")]
     &super::simplexml::methods::SIMPLE_XML_ITERATOR,
+    #[cfg(feature = "ext-xmlreader")]
     &super::xmlreader::XML_READER,
+    #[cfg(feature = "ext-xmlwriter")]
     &super::xmlwriter::XML_WRITER,
+    #[cfg(feature = "ext-xsl")]
     &super::xsl::XSLT_PROCESSOR,
+    #[cfg(feature = "ext-ldap")]
     &super::ldap::CONNECTION,
+    #[cfg(feature = "ext-ldap")]
     &super::ldap::RESULT,
+    #[cfg(feature = "ext-ldap")]
     &super::ldap::RESULT_ENTRY,
 ];
 
@@ -219,16 +302,16 @@ fn registry() -> &'static [&'static BuiltinClass] {
 }
 
 pub fn find_builtin(lc: &[u8]) -> Option<&'static BuiltinClass> {
-    registry()
-        .iter()
-        .copied()
-        .find(|b| b.name.as_bytes() == lc)
-        // ext/intl keeps its own table (builtins/intl/classes.rs)
-        .or_else(|| super::intl::classes::find(lc))
+    let found = registry().iter().copied().find(|b| b.name.as_bytes() == lc);
+    #[cfg(feature = "ext-intl")]
+    let found = found.or_else(|| super::intl::classes::find(lc));
+    found
 }
 
-pub fn is_builtin_class(lc: &[u8]) -> bool {
-    stubs::class_stub(lc).is_some() || stubs::class_alias(lc).is_some()
+pub fn is_builtin_class(vm: &Vm, lc: &[u8]) -> bool {
+    vm.extension_registry().class_definition(lc).is_some()
+        || vm.extension_registry().symbol_available(lc)
+            && (stubs::class_stub(lc).is_some() || stubs::class_alias(lc).is_some())
 }
 
 fn not_implemented(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
@@ -305,6 +388,7 @@ fn alias_target(doc: &ZStr) -> Option<(ZStr, ZStr)> {
 /// The handler a method name maps to: this class's table, then the named
 /// alias target's table, then any table that declares the name.
 fn resolve_handler(
+    vm: &Vm,
     lc: &[u8],
     builtin: Option<&'static BuiltinClass>,
     target_ce: Option<&[u8]>,
@@ -317,6 +401,9 @@ fn resolve_handler(
     let target = target_ce.and_then(find_builtin);
     let tables = target.into_iter().chain(registry().iter().copied());
     for b in tables {
+        if !vm.extension_registry().symbol_available(b.name.as_bytes()) {
+            continue;
+        }
         if let Some((_, h)) = b.methods.iter().find(|(n, _)| n.as_bytes() == lc) {
             return Some(*h);
         }
@@ -326,6 +413,35 @@ fn resolve_handler(
 
 /// Compile and declare a builtin class from its stub.
 pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
+    if let Some(definition) = vm.extension_registry().class_definition(lc) {
+        let mut declaration = crate::extension::declarations::compile_class(definition)
+            .expect("registry validated native class declaration");
+        if let Some(module) = vm
+            .extension_registry()
+            .class_owner(lc)
+            .and_then(|owner| vm.extension_registry().find(owner.as_bytes()))
+            .and_then(|definition| definition.native)
+        {
+            for method in &mut Rc::make_mut(&mut declaration).methods {
+                if let Some(binding) =
+                    module.binding(Some(definition.handlers.name), &method.name.c_str())
+                {
+                    Rc::make_mut(method).body = crate::func::FuncBody::Native(binding);
+                }
+            }
+        }
+
+        let previous = vm.pending_builtin.replace(definition.handlers);
+        let class = vm.declare_class(&declaration, true);
+        vm.pending_builtin = previous;
+        // Registry order exposes internal declarations before materialization.
+        // User aliases still enter class_order through class_alias normally.
+        vm.class_order.retain(|name| name.as_bytes() != lc);
+        return class;
+    }
+    if !vm.extension_registry().symbol_available(lc) {
+        return None;
+    }
     // a stub `@alias`: the same class entry registered under a second name
     if let Some(target) = stubs::class_alias(lc) {
         let ce = match vm.classes.get(target.as_bytes()).cloned() {
@@ -375,6 +491,12 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         .or_else(|| cf.main.classes.first().cloned())?;
     let mut d = (*decl).clone();
     d.flags |= cflags::INTERNAL;
+    if lc == b"pdo" {
+        d.consts.retain(|constant| {
+            super::pdo::constant_module(constant.name.as_bytes())
+                .is_none_or(|module| vm.extension_registry().builtin_enabled(module.as_bytes()))
+        });
+    }
     resolve_cvalues(&mut d);
     let builtin = find_builtin(lc);
     // bind native method bodies
@@ -401,7 +523,7 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
                     Some((ce, m)) => (m.clone(), Some(ce.as_bytes())),
                     None => (lcm.clone(), None),
                 };
-                let h: BuiltinFn = resolve_handler(alias.as_bytes(), builtin, target_ce)
+                let h: BuiltinFn = resolve_handler(vm, alias.as_bytes(), builtin, target_ce)
                     .unwrap_or(not_implemented);
                 f.body = crate::func::FuncBody::Builtin(h);
             }
@@ -478,10 +600,12 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
         return None;
     }
     // sxe_property_read
+    #[cfg(feature = "ext-libxml")]
     if let Some(v) = super::simplexml::properties::read_property(vm, o, _name, _is) {
         return Some(v);
     }
     // dom_read_property: the dom_prop_handler tables
+    #[cfg(feature = "ext-libxml")]
     if let Some(v) = super::dom::registry::read_property(vm, o, _name) {
         return Some(v);
     }
@@ -490,6 +614,7 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
         return Some(v);
     }
     // mysqli's property handlers (mysqli_read_property); `$is` is BP_VAR_IS
+    #[cfg(feature = "ext-mysqli")]
     if let Some(v) = super::mysqli::read_property(vm, o, _name, _is) {
         return Some(v);
     }
@@ -497,9 +622,11 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
         return Some(v);
     }
     // xmlreader_read_property: the 14 virtual read handlers
+    #[cfg(feature = "ext-libxml")]
     if let Some(v) = super::xmlreader::read_property(vm, o, _name) {
         return Some(v);
     }
+    #[cfg(feature = "ext-zip")]
     if let Some(v) = super::zip::read_property(vm, o, _name) {
         return Some(v);
     }
@@ -519,19 +646,23 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
 /// `get_property_ptr_ptr` for handlers that hand back the location themselves
 /// (`None` = fall through to the default slot/dynamic lookup).
 pub(crate) fn property_location_hook(
-    vm: &mut Vm,
+    _vm: &mut Vm,
     o: &ZObj,
-    name: &ZStr,
-    mode: crate::vm::paths::FetchMode,
+    _name: &ZStr,
+    _mode: crate::vm::paths::FetchMode,
 ) -> Option<crate::vm::paths::Loc> {
+    #[cfg(feature = "ext-libxml")]
+    let (vm, name, mode) = (_vm, _name, _mode);
     if !o.ce().has_internal_handlers {
         return None;
     }
+    #[cfg(feature = "ext-libxml")]
     if let Some(l) = super::simplexml::properties::property_location(vm, o, name, mode) {
         return Some(l);
     }
     // `dom_get_property_ptr_ptr` returns NULL for every handler property, so
     // chains like `$element->classList->value = ...` read into a temporary.
+    #[cfg(feature = "ext-libxml")]
     if super::dom::is_dom_node(o)
         && super::dom::node::prop_handler(super::dom::kind_of(o), name.as_bytes()).is_some()
     {
@@ -540,7 +671,12 @@ pub(crate) fn property_location_hook(
         }
         return super::dom::registry::read_property(vm, o, name).map(crate::vm::paths::Loc::Temp);
     }
-    super::xsl::property_location(vm, o, name, mode)
+    #[cfg(feature = "ext-xsl")]
+    {
+        return super::xsl::property_location(vm, o, name, mode);
+    }
+    #[cfg(not(feature = "ext-xsl"))]
+    None
 }
 
 /// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
@@ -549,11 +685,13 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
         return None;
     }
     // sxe_property_get_adr is handled by `property_location_hook`
+    #[cfg(feature = "ext-libxml")]
     if super::simplexml::is_sxe(o) {
         let _ = (vm, name);
         return None;
     }
     // dom_get_property_ptr_ptr: a handler property has no ptr
+    #[cfg(feature = "ext-libxml")]
     if super::dom::registry::prop_ptr_has_no_slot(o, name) {
         let _ = vm;
         return None;
@@ -561,6 +699,7 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
     super::datetime::period_write_error(vm, o, name);
     // php_zip_get_property_ptr_ptr: a handler property has no ptr, so a
     // compound/by-ref write reaches the read-only error before the typed slot
+    #[cfg(feature = "ext-zip")]
     super::zip::write_property(vm, o, name);
     None
 }
@@ -570,9 +709,11 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
         return None;
     }
     // sxe_property_write
+    #[cfg(feature = "ext-libxml")]
     if let Some(r) = super::simplexml::properties::write_property(vm, o, _name, _v) {
         return Some(r);
     }
+    #[cfg(feature = "ext-libxml")]
     if let Some(r) = super::dom::registry::write_property(vm, o, _name, _v) {
         return Some(r);
     }
@@ -582,6 +723,7 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
     }
     // mysqli: every handler property but mysqli_driver::$report_mode is
     // read-only
+    #[cfg(feature = "ext-mysqli")]
     if let Some(r) = super::mysqli::write_property(vm, o, _name, _v) {
         return Some(r);
     }
@@ -589,10 +731,12 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
         return Some(r);
     }
     // xmlreader_write_property: a virtual property is read-only
+    #[cfg(feature = "ext-libxml")]
     if super::xmlreader::write_property(vm, o, _name) {
         return Some(None);
     }
     // php_zip_write_property: a handler property is read-only
+    #[cfg(feature = "ext-zip")]
     if super::zip::write_property(vm, o, _name) {
         return Some(None);
     }
@@ -628,12 +772,15 @@ pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
         return false;
     }
     // sxe_property_delete
+    #[cfg(feature = "ext-libxml")]
     if super::simplexml::properties::unset_property(vm, o, name) {
         return true;
     }
+    #[cfg(feature = "ext-libxml")]
     if super::dom::registry::unset_property(vm, o, name) {
         return true;
     }
+    #[cfg(feature = "ext-xsl")]
     if super::xsl::unset_property(vm, o, name) {
         return true;
     }
@@ -644,6 +791,7 @@ pub fn unset_property_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> bool {
         return true;
     }
     // xmlreader_unset_property
+    #[cfg(feature = "ext-libxml")]
     if super::xmlreader::unset_property(vm, o, name) {
         return true;
     }
@@ -659,6 +807,7 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
     if !o.ce().has_internal_handlers {
         return None;
     }
+    #[cfg(feature = "ext-libxml")]
     if let Some(r) = super::dom::registry::property_exists(o, name) {
         return Some(r);
     }
@@ -669,10 +818,12 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
         return Some(r);
     }
     // xmlreader_has_property with ZEND_PROPERTY_EXISTS
+    #[cfg(feature = "ext-libxml")]
     if let Some(r) = super::xmlreader::property_exists(vm, o, name) {
         return Some(r);
     }
     // php_zip_has_property: a handler property exists even when unreadable
+    #[cfg(feature = "ext-zip")]
     if super::zip::has_property(vm, o, name, false) == Some(true) {
         return Some(true);
     }
@@ -691,9 +842,11 @@ pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) ->
         return None;
     }
     // sxe_property_exists
+    #[cfg(feature = "ext-libxml")]
     if let Some(r) = super::simplexml::properties::has_property(vm, o, _name, _empty) {
         return Some(r);
     }
+    #[cfg(feature = "ext-libxml")]
     if let Some(r) = super::dom::registry::has_property(vm, o, _name, _empty) {
         return Some(r);
     }
@@ -702,6 +855,7 @@ pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) ->
     }
     // mysqli_object_has_property: a handler property exists even when its
     // read fails (a closed link, an unfetched result)
+    #[cfg(feature = "ext-mysqli")]
     if let Some(r) = super::mysqli::has_property(vm, o, _name, _empty) {
         return Some(r);
     }
@@ -709,9 +863,11 @@ pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) ->
         return Some(r);
     }
     // xmlreader_has_property with ISSET/NOT_EMPTY
+    #[cfg(feature = "ext-libxml")]
     if let Some(r) = super::xmlreader::has_property(vm, o, _name, _empty) {
         return Some(r);
     }
+    #[cfg(feature = "ext-zip")]
     if let Some(set) = super::zip::has_property(vm, o, _name, _empty) {
         return Some(set);
     }
@@ -753,6 +909,7 @@ pub enum NumWant {
 pub fn object_cast_number(vm: &mut Vm, o: &ZObj, want: NumWant) -> Option<Zval> {
     let lc = o.ce().lcname.as_bytes();
     // curl_cast_object: IS_LONG is the object handle
+    #[cfg(feature = "ext-curl")]
     if want == NumWant::Long
         && let Some(n) = super::curl::cast_object(o)
     {
@@ -772,6 +929,7 @@ pub fn object_cast_number(vm: &mut Vm, o: &ZObj, want: NumWant) -> Option<Zval> 
         return Some(Zval::Bool(super::bcmath::number_cast_bool(o)));
     }
     // sxe_object_cast_ex: the whole node set's text
+    #[cfg(feature = "ext-libxml")]
     if super::simplexml::is_sxe(o) {
         return super::simplexml::properties::cast_number(vm, o, want);
     }
@@ -788,16 +946,18 @@ pub fn object_bool_cast(o: &ZObj) -> bool {
     if lc == b"bcmath\\number" {
         return super::bcmath::number_cast_bool(o);
     }
+    #[cfg(feature = "ext-libxml")]
     if super::simplexml::is_sxe(o) {
         return super::simplexml::properties::cast_bool(o);
     }
     true
 }
 
-pub fn object_do_operation_number(vm: &mut Vm, o: &ZObj) -> Option<Num> {
+pub fn object_do_operation_number(_vm: &mut Vm, _o: &ZObj) -> Option<Num> {
     // `zendi_try_convert_scalar_to_number`: cast_object(_IS_NUMBER) decides.
-    if super::simplexml::is_sxe(o) {
-        return match super::simplexml::properties::cast_number(vm, o, NumWant::Number) {
+    #[cfg(feature = "ext-libxml")]
+    if super::simplexml::is_sxe(_o) {
+        return match super::simplexml::properties::cast_number(_vm, _o, NumWant::Number) {
             Some(Zval::Long(l)) => Some(Num::Long(l)),
             Some(Zval::Double(d)) => Some(Num::Double(d)),
             _ => None,
@@ -901,14 +1061,18 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
     if let Some(r) = super::datetime::compare(vm, a, b) {
         return Some(r);
     }
+    #[cfg(feature = "ext-intl")]
     if let Some(r) = super::intl::timezone::compare(vm, a, b) {
         return Some(r);
     }
+    #[cfg(any(feature = "ext-libxml", feature = "ext-intl"))]
     if let (Zval::Obj(x), Zval::Obj(y)) = (a, b) {
+        #[cfg(feature = "ext-libxml")]
         if let Some(r) = super::simplexml::properties::compare(x, y) {
             return Some(r);
         }
         // BreakIterator objects compare by text, not by (absent) properties
+        #[cfg(feature = "ext-intl")]
         if let Some(r) = super::intl::breakiter::compare(x, y) {
             return Some(r);
         }
@@ -978,6 +1142,7 @@ pub fn c_unserialize(vm: &mut Vm, o: &ZObj, buf: &[u8]) -> Option<bool> {
 pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
     // sxe_object_cast: `zend_std_cast_object_tostring` first, so a subclass's
     // own `__toString` wins over the element text
+    #[cfg(feature = "ext-libxml")]
     if super::simplexml::is_sxe(_o) {
         if _o.ce().magic.tostring.as_ref().is_some_and(|f| f.is_user()) {
             return None;
@@ -1015,22 +1180,27 @@ pub fn object_properties_hook(
     if for_debug && o.flags() & crate::object::oflags::LAZY_PROXY != 0 {
         return super::lazy::proxy_debug_info(o);
     }
+    #[cfg(feature = "ext-intl")]
     if for_debug && let Some(a) = super::intl::debug_props(o) {
         return Some(a);
     }
     // sxe_get_properties / sxe_get_debug_info
+    #[cfg(feature = "ext-libxml")]
     if super::simplexml::is_sxe(o) {
         return super::simplexml::properties::properties_for(vm, o);
     }
     // xmlreader_get_debug_info: std properties plus the readable virtual ones
+    #[cfg(feature = "ext-libxml")]
     if for_debug && let Some(a) = super::xmlreader::debug_props(vm, o) {
         return Some(a);
     }
+    #[cfg(feature = "ext-libxml")]
     if for_debug && super::dom::registry::is_debug_target(o) {
         // `dom_get_debug_info` duplicates the std properties before it reads
         // the handlers, then appends the handler values (later reads cache
         // wrappers such as `children` into the object, not into this array).
         let std = super::var::debug_props_std(vm, o);
+        #[cfg(feature = "ext-libxml")]
         if let Some(v) = super::dom::registry::debug_props(vm, o) {
             let mut a = ZArray::new();
             for (k, val, _) in std {
@@ -1064,12 +1234,14 @@ pub fn object_properties_hook(
     // `mysqli_object_get_debug_info` is only wired to `get_debug_info`, so
     // just DEBUG sees the virtual property table; every other purpose falls
     // through to `zend_std_get_properties_for` (declared + dynamic slots).
+    #[cfg(feature = "ext-mysqli")]
     if for_debug && let Some(a) = super::mysqli::object_properties(vm, o) {
         return Some(a);
     }
     if let Some(a) = super::bcmath::number_properties(vm, o, for_debug) {
         return Some(a);
     }
+    #[cfg(feature = "ext-zip")]
     if let Some(a) = super::zip::object_properties(vm, o, for_debug) {
         return Some(a);
     }
@@ -1136,6 +1308,7 @@ pub fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Zval
 
 /// `dom_modern_nodelist_read_dimension`, `dom_modern_nodemap_read_dimension`
 /// and `dom_html_collection_read_dimension`.
+#[cfg(feature = "ext-libxml")]
 fn modern_list_read(vm: &mut Vm, o: &ZObj, d: &Zval, quiet: bool) -> Zval {
     use super::dom::nodelist as nl;
     match nl::modern_offset(vm, o, d, quiet) {
@@ -1157,6 +1330,7 @@ fn modern_list_read(vm: &mut Vm, o: &ZObj, d: &Zval, quiet: bool) -> Zval {
 
 /// `dom_nodelist_read_dimension` / `dom_nodemap_read_dimension`, shared by
 /// reads and write fetches.
+#[cfg(feature = "ext-libxml")]
 fn legacy_list_read(vm: &mut Vm, o: &ZObj, d: &Zval) -> Zval {
     use super::dom::nodelist as nl;
     let index = match d.deref() {
@@ -1192,6 +1366,7 @@ fn legacy_list_read(vm: &mut Vm, o: &ZObj, d: &Zval) -> Zval {
 }
 
 /// `dom_modern_nodelist_has_dimension` and its map/collection siblings.
+#[cfg(feature = "ext-libxml")]
 fn modern_list_isset(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> bool {
     use super::dom::nodelist as nl;
     let exists = match nl::modern_offset(vm, o, d, true) {
@@ -1217,9 +1392,11 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
         return Some(v);
     }
     // sxe_dimension_read
+    #[cfg(feature = "ext-libxml")]
     if let Some(v) = super::simplexml::properties::dim_read(vm, o, d, is) {
         return Some(v);
     }
+    #[cfg(feature = "ext-libxml")]
     if super::dom::nodelist::is_token_list(o) {
         return Some(
             super::dom::nodelist::token_offset(vm, o, d, is).map_or(Zval::Null, |index| {
@@ -1229,10 +1406,12 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
     }
     // dom_modern_nodelist / dom_modern_nodemap / dom_html_collection
     // read_dimension: a rejected offset is a TypeError, not a null result
+    #[cfg(feature = "ext-libxml")]
     if super::dom::nodelist::is_modern_list(o) {
         return Some(modern_list_read(vm, o, d, is));
     }
     // dom_nodelist / dom_namednodemap read_dimension: `$list[0]`
+    #[cfg(feature = "ext-libxml")]
     if super::dom::nodelist::is_list(o) {
         return Some(legacy_list_read(vm, o, d));
     }
@@ -1240,6 +1419,7 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
         return Some(v);
     }
     // resourcebundle_array_get: read_dimension on a plain (non-ArrayAccess) object
+    #[cfg(feature = "ext-intl")]
     if let Some(v) = super::intl::resourcebundle::dim_read(vm, o, d, is) {
         return Some(v);
     }
@@ -1287,14 +1467,17 @@ pub fn dim_write_fetch_hook(
         return Some(value);
     }
     if d.is_none() {
+        #[cfg(feature = "ext-intl")]
         if let Some(v) = super::intl::resourcebundle::dim_write_none(vm, o) {
             return Some(v);
         }
     }
     // sxe_dimension_read in a write context
+    #[cfg(feature = "ext-libxml")]
     if let Some(v) = super::simplexml::properties::dim_write_fetch(vm, o, d, mode) {
         return Some(v);
     }
+    #[cfg(feature = "ext-libxml")]
     if super::dom::nodelist::is_token_list(o) {
         let Some(d) = d else {
             vm.plain_error("Cannot append to Dom\\TokenList");
@@ -1308,6 +1491,7 @@ pub fn dim_write_fetch_hook(
     }
     // `$list[0]->textContent = ...`: a write fetch must not reach the
     // "Cannot use object of type DOMNodeList as array" error
+    #[cfg(feature = "ext-libxml")]
     if super::dom::nodelist::is_modern_list(o) {
         let Some(d) = d else {
             vm.plain_error(format!("Cannot append to {}", o.class_name().c_str()));
@@ -1315,6 +1499,7 @@ pub fn dim_write_fetch_hook(
         };
         return Some(modern_list_read(vm, o, d, false));
     }
+    #[cfg(feature = "ext-libxml")]
     if super::dom::nodelist::is_list(o) {
         let Some(d) = d else {
             vm.plain_error(format!(
@@ -1372,6 +1557,7 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
         return true;
     }
     // sxe_dimension_write
+    #[cfg(feature = "ext-libxml")]
     if super::simplexml::properties::dim_write(vm, o, d, v) {
         return true;
     }
@@ -1406,6 +1592,7 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
 pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bool> {
     // ResourceBundle overrides read_dimension only: zend_std_has_dimension
     // finds no offsetExists function and reports the object as non-array
+    #[cfg(feature = "ext-intl")]
     if super::intl::resourcebundle::is_resourcebundle(o) {
         vm.throw_error(
             "Error",
@@ -1417,6 +1604,7 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
         return Some(false);
     }
     // sxe_dimension_exists
+    #[cfg(feature = "ext-libxml")]
     if let Some(r) = super::simplexml::properties::dim_isset(vm, o, d, empty) {
         return Some(r);
     }
@@ -1444,6 +1632,7 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
         };
         return Some(super::spl_storage::has_dim(vm, o, &key, empty));
     }
+    #[cfg(feature = "ext-libxml")]
     if super::dom::nodelist::is_token_list(o) {
         let Some(index) = super::dom::nodelist::token_offset(vm, o, d, true) else {
             return Some(false);
@@ -1455,10 +1644,12 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
             !item.is_null()
         });
     }
+    #[cfg(feature = "ext-libxml")]
     if super::dom::nodelist::is_modern_list(o) {
         return Some(modern_list_isset(vm, o, d, empty));
     }
     // `dom_nodelist_has_dimension` / `dom_nodemap_has_dimension`
+    #[cfg(feature = "ext-libxml")]
     if super::dom::nodelist::is_list(o) {
         // a non-numeric string names nothing on a NodeList (and is ignored);
         // on a NamedNodeMap it asks the named lookup
@@ -1477,6 +1668,7 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
                     ..
                 }) => Some(crate::vm::ops::dval_to_lval_cap(f)),
                 None => {
+                    #[cfg(feature = "ext-libxml")]
                     if super::dom::nodelist::is_legacy_named_map(o) {
                         let found =
                             !super::dom::nodelist::named_item(vm, o, st.as_bytes(), None).is_null();
@@ -1503,6 +1695,7 @@ pub fn dim_isset_hook(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> Option<bo
 
 pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
     // sxe_dimension_delete
+    #[cfg(feature = "ext-libxml")]
     if super::simplexml::properties::dim_unset(vm, o, d) {
         return true;
     }
@@ -1527,12 +1720,46 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
 }
 
 pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    if let Some(definition) = o.ce().builtin.and_then(|handlers| {
+        vm.extension_registry()
+            .class_definition(handlers.name.as_bytes())
+    }) {
+        let mut candidate = Some(definition);
+        let mut parent = o.ce().parent.clone();
+        while let Some(definition) = candidate {
+            if let Some(clone) = definition.clone {
+                return clone(vm, o);
+            }
+            if definition.handlers.create.is_some() {
+                break;
+            }
+            let Some(class) = parent else {
+                break;
+            };
+            candidate = class.builtin.and_then(|handlers| {
+                vm.extension_registry()
+                    .class_definition(handlers.name.as_bytes())
+            });
+            parent = class.parent.clone();
+        }
+        if matches!(*o.extra.borrow(), Extra::None) {
+            return Some(Extra::None);
+        }
+        vm.plain_error(format!(
+            "Trying to clone an uncloneable object of class {}",
+            o.ce().name.c_str()
+        ));
+        return None;
+    }
+    #[cfg(feature = "ext-curl")]
     if let Some(e) = super::curl::clone_data(vm, o) {
         return Some(e);
     }
+    #[cfg(feature = "ext-libxml")]
     if let Some(e) = super::simplexml::properties::clone_data(o) {
         return Some(e);
     }
+    #[cfg(feature = "ext-libxml")]
     if let Some(e) = super::dom::registry::clone_data(vm, o) {
         return Some(e);
     }
@@ -1578,33 +1805,43 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     if let Some(e) = super::spl_directory::clone_data(o) {
         return Some(e);
     }
+    #[cfg(feature = "ext-intl")]
     if let Some(e) = super::intl::clone_data(vm, o) {
         return vm.exception.is_none().then_some(e);
     }
+    #[cfg(feature = "ext-intl")]
     if let Some(e) = super::intl::calendar::clone_data(vm, o) {
         return Some(e);
     }
+    #[cfg(feature = "ext-intl")]
     if let Some(e) = super::intl::timezone::clone_data(vm, o) {
         return Some(e);
     }
+    #[cfg(feature = "ext-intl")]
     if let Some(e) = super::intl::formatter::clone_data(vm, o) {
         return Some(e);
     }
+    #[cfg(feature = "ext-intl")]
     if let Some(e) = super::intl::dateformat::clone_data(vm, o) {
         return Some(e);
     }
+    #[cfg(feature = "ext-intl")]
     if let Some(e) = super::intl::datepatterngenerator::clone_data(vm, o) {
         return Some(e);
     }
+    #[cfg(feature = "ext-intl")]
     if let Some(e) = super::intl::msgformat::clone_data(vm, o) {
         return Some(e);
     }
+    #[cfg(feature = "ext-intl")]
     if let Some(e) = super::intl::spoofchecker::clone_data(vm, o) {
         return Some(e);
     }
+    #[cfg(feature = "ext-intl")]
     if let Some(e) = super::intl::transliterator::clone_data(vm, o) {
         return Some(e);
     }
+    #[cfg(feature = "ext-intl")]
     if let Some(e) = super::intl::breakiter::clone_data(vm, o) {
         return Some(e);
     }
@@ -1654,9 +1891,11 @@ pub fn native_iterate(
     f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool,
 ) -> Option<()> {
     // ResourceBundle's getIterator() is an InternalIterator with its own cursor
+    #[cfg(feature = "ext-intl")]
     if super::intl::resourcebundle::is_rb_iter(it) {
         super::intl::resourcebundle::iter_call(vm, it, b"rewind");
         loop {
+            #[cfg(feature = "ext-intl")]
             if vm.exception.is_some() || !super::intl::resourcebundle::iter_valid(vm, it) {
                 break;
             }

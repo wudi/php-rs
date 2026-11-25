@@ -63,6 +63,7 @@ impl Transfer {
 type Co = Coroutine<ContextTransfer, ContextTransfer, ContextTransfer, DefaultStack>;
 
 pub struct FiberData {
+    owner: u64,
     status: Status,
     call: Option<Call>,
     /// `fci.function_name`: what `ReflectionFiber::getCallable` returns
@@ -95,8 +96,9 @@ impl Drop for FiberData {
     }
 }
 
-fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
+fn create(vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(FiberData {
+        owner: vm.request_identity,
         status: Status::Init,
         call: None,
         callable: Zval::Null,
@@ -782,6 +784,47 @@ pub fn destroy(vm: &mut Vm, o: &ZObj) {
             Some(cur) => crate::vm::errors::set_previous(&cur, &prev),
             None => vm.exception = Some(prev),
         }
+    }
+}
+
+/// Return through suspended native stacks without executing PHP finally/catch
+/// blocks. C callbacks receive bailout from the host operation and must return
+/// normally; no Rust forced unwind may cross their C frames.
+pub(crate) fn abandon_suspended(vm: &mut Vm) {
+    let fibers: Vec<_> = crate::object::live_objects()
+        .into_iter()
+        .filter(|object| {
+            if !object
+                .ce()
+                .builtin
+                .is_some_and(|builtin| std::ptr::eq(builtin, &FIBER))
+            {
+                return false;
+            }
+            object
+                .native::<FiberData, _>(|data| {
+                    data.owner == vm.request_identity && data.status == Status::Suspended
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    if fibers.is_empty() {
+        return;
+    }
+    if vm.frames.is_empty() {
+        vm.frames.push(Frame::new(vm.dummy_func(), None));
+    }
+    for fiber in fibers {
+        with_fiber(&fiber, |data| data.destroyed = true);
+        let _ = switch_into_ex(
+            vm,
+            &fiber,
+            Transfer {
+                value: Zval::Null,
+                error: false,
+            },
+            false,
+        );
     }
 }
 

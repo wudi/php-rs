@@ -44,7 +44,6 @@ use node::class_for_node_in_doc;
 pub mod document;
 pub mod ffi;
 mod html5;
-pub(super) use html5::decode_xml_source;
 pub mod libxml;
 pub mod methods;
 pub mod node;
@@ -52,6 +51,7 @@ pub mod nodelist;
 pub mod registry;
 pub mod serialize;
 pub mod xpath;
+pub mod xpath_callbacks;
 
 pub use ffi::*;
 
@@ -1691,23 +1691,10 @@ pub fn xpath_docref(o: &ZObj) -> Option<Rc<DocRef>> {
     xpath::xpath_docref(o)
 }
 
-/// `dom_import_simplexml` / `Dom\import_simplexml`: hand the SimpleXML view's
-/// `xmlNodePtr` to a dom wrapper around the *same* `Rc<DocRef>`, so both
-/// extensions see one tree.
-pub fn register(vm: &mut crate::vm::Vm) {
-    unsafe {
-        ffi::php_dom_shim_init();
-        ffi::php_dom_shim_set_deregister_hook(Some(forget_freed_node));
-    }
-    vm.builtin_fns
-        .insert(b"dom_import_simplexml", dom_import_simplexml);
-    vm.builtin_fns
-        .insert(b"dom\\import_simplexml", dom_import_simplexml_modern);
-    for (name, f) in libxml::FUNCS {
-        vm.builtin_fns.insert(name.as_bytes(), *f);
-    }
-    libxml::register(vm);
-}
+pub const FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
+    ("dom_import_simplexml", dom_import_simplexml),
+    ("dom\\import_simplexml", dom_import_simplexml_modern),
+];
 
 pub(crate) fn dom_import_simplexml(vm: &mut crate::vm::Vm, a: &mut [Zval]) -> Zval {
     import_simplexml_common(vm, a, false)

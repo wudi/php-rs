@@ -944,6 +944,7 @@ unsafe extern "C" {
     /// The always-installed handler for messages outside a parse context.
     pub fn php_dom_shim_set_fallback_error(cb: Option<ErrorCb>, user: *mut c_void);
     pub fn php_dom_shim_clear_global_error_handler();
+    pub fn php_dom_shim_reset_request_error_buffer();
     pub fn php_dom_shim_push_errors(ctxt: xmlParserCtxtPtr, cb: Option<ErrorCb>, user: *mut c_void);
     /// The same, with a NULL callback context (libxml2 calls back per
     /// fragment, as ext/libxml's `xmlReadMemory` path sees it).
@@ -1165,4 +1166,21 @@ unsafe extern "C" {
     pub fn php_dom_shim_free_entity(node: xmlNodePtr);
     pub fn php_dom_shim_dtd_unlink_entities(dtd: xmlDtdPtr);
     pub fn php_dom_shim_sync_entity_ref(reference: xmlNodePtr) -> xmlNodePtr;
+}
+
+// Shared XPath value-stack bridge (third_party/dom/xpath_compat.c).
+unsafe extern "C" {
+    pub fn php_dom_shim_context_function(ctxt: *mut c_void) -> *const xmlChar;
+    pub fn php_dom_shim_context_function_uri(ctxt: *mut c_void) -> *const xmlChar;
+    pub fn php_dom_shim_xpath_type(o: xmlXPathObjectPtr) -> c_int;
+    pub fn php_dom_shim_xpath_string(o: xmlXPathObjectPtr) -> *const xmlChar;
+    pub fn php_dom_shim_xpath_number(o: xmlXPathObjectPtr) -> f64;
+    pub fn php_dom_shim_xpath_bool(o: xmlXPathObjectPtr) -> c_int;
+    pub fn php_dom_shim_xpath_nodeset_count(o: xmlXPathObjectPtr) -> c_int;
+    pub fn php_dom_shim_xpath_nodeset_node(o: xmlXPathObjectPtr, i: c_int) -> xmlNodePtr;
+    pub fn php_dom_shim_value_pop(ctxt: *mut c_void) -> xmlXPathObjectPtr;
+    pub fn php_dom_shim_value_push(ctxt: *mut c_void, o: xmlXPathObjectPtr);
+    pub fn php_dom_shim_new_string(s: *const xmlChar) -> xmlXPathObjectPtr;
+    pub fn php_dom_shim_new_boolean(b: c_int) -> xmlXPathObjectPtr;
+    pub fn php_dom_shim_new_nodeset(n: xmlNodePtr) -> xmlXPathObjectPtr;
 }

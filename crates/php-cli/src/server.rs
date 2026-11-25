@@ -1200,7 +1200,9 @@ fn mime_type(ext: &[u8]) -> Option<&'static str> {
 
 /// A `Vm` with the command line's ini applied, output and stderr captured.
 fn build_vm(ini: Vec<(String, String)>, sapi: &'static str) -> Vm {
-    let mut vm = Vm::new_for(sapi);
+    let mut vm = Vm::with_extensions(sapi, crate::native::registry())
+        .expect("validated startup extension registry");
+    crate::load_ini(&mut vm);
     vm.cache_source = true;
     // the cli-server SAPI has no HARDCODED_INI and no sapi_cli_ini_defaults,
     // so it sees the core defaults: html errors on, no implicit flush

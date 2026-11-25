@@ -289,6 +289,7 @@ pub struct ObBuffer {
     pub disabled: bool,
     /// the `zlib output compression` handler's `php_zlib_context`
     // boxed: zlib keeps a back-pointer into the z_stream, so it may not move
+    #[cfg(feature = "ext-zlib")]
     pub gz_ctx: Option<Box<crate::builtins::zlib_ob::ObCtx>>,
 }
 
@@ -332,6 +333,8 @@ pub struct ServerRequest {
 }
 
 pub struct Vm {
+    pub(crate) request_identity: u64,
+    pub(crate) abandoning: bool,
     pub frames: Vec<Frame>,
     pub functions: HashMap<ZStr, Rc<Func>>,
     /// user functions in declaration order (get_defined_functions)
@@ -510,7 +513,7 @@ pub struct Vm {
     /// (`zend_assign_to_property_reference`'s prop_info)
     pub ref_prop: Option<Rc<crate::class::PropInfo>>,
     /// lowercase builtin function name -> handler
-    pub builtin_fns: HashMap<&'static [u8], crate::func::BuiltinFn>,
+    pub builtin_fns: HashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>,
     pub cwd: ZStr,
     /// `PG(open_basedir)` as the checks see it: the expanded form
     /// `OnUpdateBaseDir` stored, or None when the ini entry is authoritative
@@ -530,6 +533,10 @@ pub struct Vm {
     /// cached closures for first-class callables of builtin functions
     pub rand: crate::builtins::random::RandState,
     pub ext: crate::builtins::ExtState,
+    extensions: std::sync::Arc<crate::builtins::extensions::ExtensionRegistry>,
+    pub(crate) extension_lifecycle: crate::builtins::extensions::RequestLifecycle,
+    extension_states: crate::extension::RequestStates,
+    pub(crate) native_ini: crate::extension::declarations::IniState,
     pub halt_offsets: HashMap<ZStr, usize>,
     /// a fatal error stack trace collector (8.5 fatal_error_backtraces)
     pub in_shutdown: bool,
@@ -563,14 +570,29 @@ pub(crate) struct Env<'a> {
 
 impl crate::compile::CompileEnv for Env<'_> {
     fn class_exists(&self, lcname: &[u8]) -> bool {
-        self.vm.classes.contains_key(lcname) || crate::builtins::classes::is_builtin_class(lcname)
+        self.vm.classes.contains_key(lcname)
+            || crate::builtins::classes::is_builtin_class(self.vm, lcname)
     }
     fn function_exists(&self, lcname: &[u8]) -> bool {
         self.vm.functions.contains_key(lcname) || self.vm.builtin_fns.contains_key(lcname)
     }
     fn function_is_builtin(&self, lcname: &[u8]) -> bool {
+        // Dedicated opcodes implement bundled PHP semantics, not arbitrary
+        // host handlers that reuse a disabled builtin's name.
+        if self
+            .vm
+            .extension_registry()
+            .function_owner(lcname)
+            .and_then(|owner| self.vm.extension_registry().find(owner.as_bytes()))
+            .is_some_and(|module| !module.is_builtin())
+        {
+            return false;
+        }
         match self.vm.functions.get(lcname) {
-            Some(f) => matches!(f.body, crate::func::FuncBody::Builtin(_)),
+            Some(f) => matches!(
+                f.body,
+                crate::func::FuncBody::Builtin(_) | crate::func::FuncBody::Native(_)
+            ),
             None => self.vm.builtin_fns.contains_key(lcname),
         }
     }
@@ -649,6 +671,27 @@ impl crate::compile::CompileEnv for StubEnv {
     }
 }
 
+impl Drop for Vm {
+    fn drop(&mut self) {
+        struct Invalidate(u64);
+        impl Drop for Invalidate {
+            fn drop(&mut self) {
+                crate::extension::native::invalidate_request(self.0);
+            }
+        }
+        let _invalidate = Invalidate(self.request_identity);
+        let _persistent = crate::mem::pause();
+        self.abandoning = true;
+        self.bailout = true;
+        self.exiting = true;
+        self.delayed_oom = None;
+        let _ = crate::mem::take_overflow();
+        self.timer.shutdown();
+        crate::builtins::fiber::abandon_suspended(self);
+        self.extension_states.close();
+    }
+}
+
 impl Vm {
     pub fn new() -> Vm {
         Vm::new_for("cli")
@@ -657,11 +700,34 @@ impl Vm {
     /// A `Vm` for the named SAPI: `sapi_module.name` decides which constants
     /// and functions exist (`PHP_SAPI`, `getallheaders`).
     pub fn new_for(sapi: &'static str) -> Vm {
+        Self::with_extensions(sapi, crate::builtins::extensions::shared_registry())
+            .expect("default extension registry must contain Core")
+    }
+
+    /// Construct a request with a host-selected, shared immutable registry.
+    /// Selection is validated before allocating any VM/request state.
+    pub fn with_extensions(
+        sapi: &'static str,
+        extensions: std::sync::Arc<crate::builtins::extensions::ExtensionRegistry>,
+    ) -> Result<Vm, crate::builtins::extensions::RegistryError> {
+        if !extensions.builtin_enabled(b"Core") {
+            return Err(crate::builtins::extensions::RegistryError::MissingCore);
+        }
         // a fresh engine: `gc_reset()` starts the collector's clock. The CLI
         // applies `-d` values after building the Vm, so `zend.enable_gc=0`
         // still overrides the reset's default.
         crate::vm::gc::reset();
+        static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request_identity = NEXT_REQUEST
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |id| id.checked_add(1),
+            )
+            .expect("VM identity space exhausted");
         let mut vm = Vm {
+            request_identity,
+            abandoning: false,
             frames: Vec::new(),
             functions: HashMap::new(),
             user_function_order: Vec::new(),
@@ -760,6 +826,10 @@ impl Vm {
             realpath_cache: indexmap::IndexMap::new(),
             rand: Default::default(),
             ext: Default::default(),
+            extensions,
+            extension_lifecycle: Default::default(),
+            extension_states: Default::default(),
+            native_ini: Default::default(),
             halt_offsets: HashMap::new(),
             in_shutdown: false,
             strict_types_main: false,
@@ -784,7 +854,10 @@ impl Vm {
         vm.cwd = std::env::current_dir()
             .map(|p| ZStr::from(p.to_string_lossy().into_owned()))
             .unwrap_or_default();
-        crate::builtins::register(&mut vm);
+        if let Err(error) = crate::builtins::register(&mut vm) {
+            vm.shutdown();
+            return Err(error);
+        }
         // REGISTER_INI_ENTRIES: memory_limit starts at its default before any
         // `-d` value; OnChangeMemoryLimit then applies it
         let _ = crate::builtins::errfuncs::ini_set_impl(
@@ -801,7 +874,36 @@ impl Vm {
                 true,
             );
         }
-        vm
+        Ok(vm)
+    }
+
+    pub fn extension_registry(
+        &self,
+    ) -> &std::sync::Arc<crate::builtins::extensions::ExtensionRegistry> {
+        &self.extensions
+    }
+
+    /// Get this VM's state for a loaded module. The returned handle can be
+    /// cloned before callback reentry; shutdown invalidates all retained values.
+    pub fn extension_state(
+        &mut self,
+        name: &[u8],
+    ) -> Result<std::rc::Rc<crate::extension::RequestState>, crate::extension::StateError> {
+        let module = self
+            .extensions
+            .find(name)
+            .ok_or_else(|| {
+                crate::extension::StateError::UnknownModule(
+                    String::from_utf8_lossy(name).into_owned(),
+                )
+            })?
+            .name;
+        let order = self
+            .extensions
+            .activation_order()
+            .position(|entry| entry.name == module)
+            .unwrap();
+        self.extension_states.get(module, order)
     }
 
     // ---- lookup -------------------------------------------------------------------------
@@ -1411,6 +1513,44 @@ impl Vm {
         self.exit_status
     }
 
+    /// Initialize one request before compiling or executing PHP. A temporary
+    /// global frame lets startup hooks access globals without a user script.
+    /// Repeated calls preserve the request, including router/target execution.
+    /// Failure reports the startup error and leaves cleanup to `shutdown`.
+    pub fn start_request(&mut self) -> bool {
+        #[cfg(feature = "ext-libxml")]
+        let _vm_guard = crate::builtins::xmlrw::VmGuard::enter(self);
+        let first = self.extension_lifecycle.needs_startup();
+        if first {
+            if self.frames.is_empty() {
+                let mut frame = Frame::new(self.dummy_func(), None);
+                frame.flags = fflags::MAIN | fflags::NESTED;
+                self.frames.push(frame);
+            }
+            self.init_superglobals();
+            self.create_jit_globals();
+            self.mark_sym_watermark();
+            crate::mem::calibrate();
+            self.output_activated = true;
+            self.start_timeout();
+        }
+        if let Err(error) = self.extensions.clone().request_start(self) {
+            if self.exception.is_none() && !self.bailout && !self.exiting {
+                self.throw_error("Error", error.to_string());
+            }
+            if self.exception.is_some() && !self.exiting {
+                self.uncaught_exception();
+            }
+            return false;
+        }
+        if first {
+            #[cfg(feature = "ext-zlib")]
+            self.start_zlib_output();
+            self.start_output_handler();
+        }
+        self.exception.is_none() && !self.bailout && !self.exiting
+    }
+
     /// `php_lint_script`: parse and compile `path` without running it, so
     /// compile-time checks (not just the parser's) reject the file like
     /// `php -l`. Returns the exit status: 0 or 255.
@@ -1434,7 +1574,11 @@ impl Vm {
         // `zend_compile_file` reports a compile error through zend_error_cb;
         // a parse error arrives as a ParseError the lint path reports with
         // `zend_exception_error(EG(exception), E_ERROR)` (main.c:2838)
-        self.output_activated = true;
+        self.main_file = ZStr::from_slice(filename);
+        self.main_finished = false;
+        if !self.start_request() {
+            return self.exit_status;
+        }
         let _ = self.compile_source(src, filename, false);
         if self.exception.is_some() && !self.bailout {
             self.uncaught_exception_with(E::PARSE);
@@ -1481,20 +1625,8 @@ impl Vm {
     ) -> Option<Zval> {
         // libxml I/O callbacks (XMLWriter's stream output) need the VM while a
         // native object is freed mid-script, when no builtin guard is active.
+        #[cfg(feature = "ext-libxml")]
         let _vm_guard = crate::builtins::xmlrw::VmGuard::enter(self);
-        // a second script in the same request (the cli-server router followed
-        // by its target): the finished router frame leaves its symbol table
-        // behind, and the target attaches to it by name
-        // (zend_attach_symbol_table)
-        let carried = match self.frames.last() {
-            Some(f) if f.flags & fflags::MAIN != 0 => {
-                let syms = self.frame_symbols(0);
-                self.frames.clear();
-                Some(syms)
-            }
-            _ => None,
-        };
-        self.main_finished = false;
         self.main_file = ZStr::from(abs.to_string());
         // the main script is opened through VCWD_REALPATH, so its absolute
         // name and every directory above it enter BG(realpath_cache)
@@ -1505,9 +1637,9 @@ impl Vm {
             }
             crate::builtins::fs::realpath_cache_add(self, absb, absb, false);
         }
-        // main.c:1946: request startup arms `max_execution_time` before the
-        // script runs, so a slow compile counts against it too
-        self.start_timeout();
+        if !self.start_request() {
+            return None;
+        }
         if !direct {
             self.included.insert(ZStr::from(abs.to_string()));
             self.included_order.push(ZStr::from(abs.to_string()));
@@ -1520,9 +1652,14 @@ impl Vm {
         // classes and traits exist before the main script. We have no separate
         // startup: run it once, before the request's auto_prepend_file.
         let preload = self.ini_script(b"opcache.preload");
+        let startup_usage = crate::mem::snapshot_usage();
         let mut ret = None;
         match self.compile_source(src, abs.as_bytes(), direct) {
             Some(oa) => {
+                // Preserve the startup/router global table while replacing its
+                // frame with the compiled script's CV layout.
+                let carried = self.frame_symbols(0);
+                self.frames.clear();
                 let main = Rc::new(Func {
                     name: ZStr::empty(),
                     scope: None,
@@ -1542,26 +1679,13 @@ impl Vm {
                 let mut f = Frame::new(main, Some(oa.clone()));
                 f.flags = fflags::MAIN | fflags::NESTED;
                 self.frames.push(f);
-                match carried {
-                    Some(syms) => self.attach_symbols(syms),
-                    None => {
-                        self.init_superglobals();
-                        self.create_jit_globals();
-                    }
-                }
+                self.main_finished = false;
+                self.attach_symbols(carried);
+                self.create_jit_globals();
                 self.mark_sym_watermark();
-                // the engine's own footprint (compiler, stub tables, globals)
-                // is outside the counter, as Zend's persistent allocations are
-                crate::mem::calibrate();
-                // main.c:1898: php_output_activate() runs at request startup,
-                // before any module RINIT, so writes from here on send headers
-                self.output_activated = true;
-                // ext/session's RINIT runs after the superglobals exist and
-                // before the script starts (session.auto_start)
-                crate::builtins::session::rinit(self);
-                // zlib RINIT runs before main.c starts `output_handler`
-                self.start_zlib_output();
-                self.start_output_handler();
+                // Exclude compiler/frame bookkeeping without erasing PHP data
+                // allocated by RINIT or by the preceding router script.
+                crate::mem::calibrate_preserving(startup_usage);
                 if !self.preload_done {
                     self.preload_done = true;
                     if let Some(p) = &preload {
@@ -1655,6 +1779,7 @@ impl Vm {
     }
 
     /// zlib RINIT: `zlib.output_compression` starts the internal handler,    /// then `zlib.output_handler` (if any) goes on top of it (zlib.c:1389).
+    #[cfg(feature = "ext-zlib")]
     fn start_zlib_output(&mut self) {
         if crate::builtins::zlib_ob::compression_wanted(self) {
             let size = self.ext.output_compression.max(0) as usize;
@@ -2106,7 +2231,11 @@ impl Vm {
 
     /// Request shutdown: shutdown functions, destructors, output flush.
     pub fn shutdown(&mut self) {
+        if !self.extension_lifecycle.begin_shutdown() {
+            return;
+        }
         // destructors here free native objects (XMLWriter flushes its stream)
+        #[cfg(feature = "ext-libxml")]
         let _vm_guard = crate::builtins::xmlrw::VmGuard::enter(self);
         let fatal = self.bailout;
         self.bailout = false;
@@ -2128,8 +2257,7 @@ impl Vm {
         // were still under it
         self.timer.shutdown();
         // main.c:1999: extension RSHUTDOWN runs after the output buffers are gone
-        crate::builtins::session::rshutdown(self);
-        crate::builtins::pcntl::rshutdown(self);
+        self.extensions.clone().request_shutdown(self);
         // php_output_deactivate() sends the headers even when the script
         // produced no output, so a registered header callback still runs
         // (main/output.c:181)
@@ -2141,6 +2269,8 @@ impl Vm {
         // insertion order (zend_execute_API.c:277): a stream's write chain is
         // flushed and its user filters run their closing flush + onClose()
         self.close_resources();
+        self.extensions.clone().post_request_shutdown(self);
+        self.extension_states.close();
         use std::io::Write;
         let _ = self.out.flush();
     }
@@ -2419,6 +2549,10 @@ impl Vm {
 
     /// Run queued destructors (objects whose last reference went away).
     pub fn run_dtors(&mut self) {
+        if self.abandoning {
+            while !crate::object::take_dtor_queue().is_empty() {}
+            return;
+        }
         self.gc_safepoint();
         loop {
             let q = crate::object::take_dtor_queue();
@@ -2443,6 +2577,9 @@ impl Vm {
 
     /// Destruction hooks for native objects.
     pub fn native_dtor(&mut self, o: &ZObj) {
+        if self.abandoning {
+            return;
+        }
         if let Some(dtor) = o.ce().magic.dtor.clone() {
             self.call_destructor(o, &dtor);
         }
@@ -2452,7 +2589,7 @@ impl Vm {
     }
 
     pub fn call_destructor(&mut self, o: &ZObj, d: &Rc<Func>) {
-        if self.bailout {
+        if self.bailout || self.abandoning {
             return;
         }
         // zend_objects_destroy_object: only callable from an accessible scope;

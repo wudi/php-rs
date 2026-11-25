@@ -5,6 +5,67 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = [
+    "ext-openssl",
+    "ftp-tls",
+    "ext-zlib",
+    "ext-bz2",
+    "ext-mbstring",
+    "ext-soap",
+    "ext-libxml",
+    "ext-dom",
+    "ext-simplexml",
+    "ext-xml",
+    "ext-xmlreader",
+    "ext-xmlwriter",
+    "ext-xsl",
+    "ext-curl",
+    "ext-zip",
+    "ext-intl",
+    "ext-gd",
+    "ext-sodium",
+    "ext-gettext",
+    "ext-ldap",
+    "ext-readline",
+    "ext-pdo-dblib",
+    "ext-pdo-pgsql",
+    "ext-pgsql",
+    "ext-sqlite3",
+    "ext-pdo-sqlite",
+    "ext-mysqli",
+    "ext-pdo-mysql",
+]
+native-openssl = ["dep:openssl", "dep:openssl-sys"]
+ext-openssl = ["native-openssl"]
+ftp-tls = ["native-openssl"]
+ext-zlib = ["dep:flate2", "dep:libz-sys"]
+ext-bz2 = ["dep:bzip2-sys"]
+ext-mbstring = ["dep:onig", "dep:onig_sys"]
+ext-soap = ["ext-libxml"]
+ext-libxml = []
+ext-dom = ["ext-libxml"]
+ext-simplexml = ["ext-libxml"]
+ext-xml = ["ext-libxml"]
+ext-xmlreader = ["ext-dom"]
+ext-xmlwriter = ["ext-libxml"]
+ext-xsl = ["ext-dom"]
+ext-curl = ["dep:curl", "dep:curl-sys"]
+ext-zip = []
+ext-intl = []
+ext-gd = []
+ext-sodium = []
+ext-gettext = []
+ext-ldap = []
+ext-readline = []
+ext-pdo-dblib = []
+ext-pdo-pgsql = []
+ext-pgsql = []
+ext-sqlite3 = ["dep:libsqlite3-sys"]
+ext-pdo-sqlite = ["dep:libsqlite3-sys"]
+ext-mysqli = ["native-openssl"]
+ext-pdo-mysql = ["native-openssl"]
+
 [dependencies]
 php-ast = { path = "../php-ast" }
 php-lexer = { path = "../php-lexer" }
@@ -26,8 +87,8 @@ pcre2-sys = "0.2"
 jsonschema = { version = "=0.58.3", default-features = false }
 regex = "1"
 serde_json = "1"
-curl = "=0.4.51"
-curl-sys = "=0.4.91"
+curl = { version = "=0.4.51", optional = true }
+curl-sys = { version = "=0.4.91", optional = true }
 md-5 = "0.11.0"
 sha1 = "0.11.0"
 sha2 = "0.11.1"
@@ -37,29 +98,28 @@ md2 = "0.11.0"
 allthehashes = "0.1.3"
 murmur3 = "0.5.2"
 xxhash-rust = { version = "0.8.19", features = ["xxh32", "xxh64", "xxh3"] }
-onig = "6.5.3"
-onig_sys = { version = "69.9.3", default-features = false }
+onig = { version = "6.5.3", optional = true }
+onig_sys = { version = "69.9.3", default-features = false, optional = true }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "io-util"] }
-tokio-rustls = "0.26.6"
-rustls-native-certs = "0.8.5"
-rustls-pemfile = "2.2.0"
-flate2 = { version = "1.1.10", default-features = false, features = ["zlib"] }
-libz-sys = "1.1.30"
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib"], optional = true }
+libz-sys = { version = "1.1.30", optional = true }
 getrandom = "0.4"
 rand_pcg = "0.10.2"
 rand_xoshiro = "0.8.1"
 num-bigint = "0.5.1"
 num-integer = "0.1.47"
 num-traits = "0.2.19"
-bzip2-sys = "0.1.13"
-openssl = "0.10.81"
-openssl-sys = "0.9.117"
+bzip2-sys = { version = "0.1.13", optional = true }
+openssl = { version = "0.10.81", optional = true }
+openssl-sys = { version = "0.9.117", optional = true }
 # raw SQLite bindings only (the prebuilt 3.14 bindings, no bundled build); the
 # library itself is the system one — build.rs points the linker at Homebrew's
 # so SQLite3::version() reports what the reference PHP links
-libsqlite3-sys = { version = "0.28", features = ["bundled_bindings"] }
+libsqlite3-sys = { version = "0.28", features = ["bundled_bindings"], optional = true }
 
 [dev-dependencies]
+# Creates compressed fixtures even when the engine codec is compiled out.
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib"] }
 # cross-checks the in-repo Mt19937 against a reference implementation
 rand_mt = "6.1.0"
 

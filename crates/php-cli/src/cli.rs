@@ -21,6 +21,10 @@ pub struct Cli {
           value_parser = BoolishValueParser::new(), default_missing_value = "true")]
     pub interactive: Vec<bool>,
 
+    /// Show information about one loaded extension
+    #[arg(long = "ri", value_name = "extension")]
+    pub extension_info: Option<String>,
+
     /// No configuration (ini) files will be used
     #[arg(short = 'n', long = "no-php-ini", action = ArgAction::Append, num_args = 0,
           value_parser = BoolishValueParser::new(), default_missing_value = "true")]
@@ -241,7 +245,12 @@ pub fn sequence(m: &ArgMatches) -> Vec<(char, Option<String>)> {
             ev.push((i, c, Some(v)));
         }
     }
-    for (id, c) in [("ini_path", 'c'), ("server", 'S'), ("docroot", 't')] {
+    for (id, c) in [
+        ("ini_path", 'c'),
+        ("server", 'S'),
+        ("docroot", 't'),
+        ("extension_info", 'M'),
+    ] {
         if let Some(v) = m.get_one::<String>(id) {
             ev.push((first_index(m, id), c, Some(v.clone())));
         }

@@ -4566,7 +4566,7 @@ fn svg_dimensions(bytes: &[u8]) -> Option<((u32, String), (u32, String))> {
         return None;
     }
     let bytes = &bytes[..bytes.len().min(MAX_SVG_PROBE_BYTES)];
-    let text = super::dom::decode_xml_source(bytes, None, false)?;
+    let text = super::xml_decode::decode_xml_source(bytes, None, false)?;
     let has_dtd = text.contains("<!DOCTYPE") || text.contains("<!doctype");
     // DTD validation walks entity dependencies recursively before the reader's
     // expansion counter takes effect. Bound the potential recursion separately.
@@ -4897,6 +4897,7 @@ fn handle_swf(bytes: &[u8]) -> Option<GfxInfo> {
 }
 
 /// `php_handle_swc`: the body after the 8-byte header is zlib-compressed.
+#[cfg(feature = "ext-zlib")]
 fn handle_swc(bytes: &[u8]) -> Option<GfxInfo> {
     use flate2::{Decompress, FlushDecompress, Status};
 
@@ -5521,7 +5522,22 @@ fn emit_getimagesize(
         2 => (handle_jpeg(vm, bytes, info.take()), None),
         3 => (handle_png(bytes), None),
         4 => (handle_swf(bytes), None),
-        13 => (handle_swc(bytes), None),
+        13 => {
+            #[cfg(feature = "ext-zlib")]
+            if vm.extension_registry().builtin_enabled(b"zlib") {
+                (handle_swc(bytes), None)
+            } else {
+                let name = vm.current_function_name();
+                vm.notice(format!("{name}(): The image is a compressed SWF file, but you do not have a static version of the zlib extension enabled"));
+                (None, None)
+            }
+            #[cfg(not(feature = "ext-zlib"))]
+            {
+                let name = vm.current_function_name();
+                vm.notice(format!("{name}(): The image is a compressed SWF file, but you do not have a static version of the zlib extension enabled"));
+                (None, None)
+            }
+        }
         5 => (handle_psd(bytes), None),
         6 => (handle_bmp(bytes), None),
         7 => (handle_tiff(bytes, false), None),
