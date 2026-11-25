@@ -8,11 +8,13 @@
 #![forbid(unsafe_code)]
 
 use std::cell::Cell;
+use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::rc::{Rc, Weak};
 
 use hashbrown::HashTable;
 
+use crate::array_storage::{ArraySlot, SlotRead};
 use crate::zval::{ZStr, Zval};
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -143,10 +145,27 @@ pub(crate) struct BucketToken {
     position: usize,
 }
 
-#[derive(Clone)]
 pub struct Bucket {
-    pub key: Key,
-    pub val: Zval,
+    key: ArraySlot<Key>,
+    val: ArraySlot<Zval>,
+}
+
+/// Stable key/value versions tied to the existing containing array owner.
+/// No PHP owner is added and no storage borrow guard escapes.
+pub struct EntryRead<'a> {
+    key: SlotRead<Key>,
+    value: SlotRead<Zval>,
+    owner: PhantomData<&'a ZArray>,
+}
+
+impl EntryRead<'_> {
+    pub fn key(&self) -> &Key {
+        &self.key
+    }
+
+    pub fn value(&self) -> &Zval {
+        &self.value
+    }
 }
 
 pub struct ZArray {
@@ -203,8 +222,8 @@ impl Clone for ZArray {
                 .data
                 .iter()
                 .map(|b| Bucket {
-                    key: b.key.clone(),
-                    val: dup_bucket_val(source, &b.val),
+                    key: ArraySlot::new(b.key.clone()),
+                    val: ArraySlot::new(dup_bucket_val(source, &b.val)),
                 })
                 .collect(),
             index: self.index.clone(),
@@ -270,7 +289,7 @@ impl Drop for ZArray {
         self.bucket_storage = None;
         // no nested table: the default glue is one frame deep, so skip the
         // stack allocation (the common case)
-        if !self.data.iter().any(|b| matches!(b.val, Z::Arr(_))) {
+        if !self.data.iter().any(|b| matches!(&*b.val, Z::Arr(_))) {
             return;
         }
         let mut stack: Vec<std::vec::IntoIter<Bucket>> =
@@ -278,7 +297,7 @@ impl Drop for ZArray {
         while let Some(it) = stack.last_mut() {
             match it.next() {
                 // key drops before the value, as the glue drops fields
-                Some(Bucket { key: _, val }) => match val {
+                Some(Bucket { key: _, val }) => match val.into_inner() {
                     Z::Arr(rc) => match Rc::try_unwrap(rc) {
                         Ok(mut a) => {
                             a.index = None; // the table dies before its buckets
@@ -435,8 +454,8 @@ impl ZArray {
             .into_iter()
             .enumerate()
             .map(|(i, v)| Bucket {
-                key: Key::Int(i as i64),
-                val: v,
+                key: ArraySlot::new(Key::Int(i as i64)),
+                val: ArraySlot::new(v),
             })
             .collect();
         ZArray {
@@ -524,7 +543,7 @@ impl ZArray {
 
     pub(crate) fn bucket_value_mut(&mut self, token: &BucketToken) -> Option<&mut Zval> {
         let position = self.token_position(token)?;
-        Some(&mut self.data[position].val)
+        Some(self.data[position].val.exclusive_mut())
     }
 
     /// `zend_hash_sort_internal`: hash chains are unusable until the sort
@@ -680,7 +699,7 @@ impl ZArray {
             Some(ix) => {
                 let h = hash_key(k);
                 let data = &self.data;
-                ix.find(h, |&p| data[p as usize].key == *k)
+                ix.find(h, |&p| *data[p as usize].key == *k)
                     .map(|&p| p as usize)
             }
         }
@@ -695,14 +714,14 @@ impl ZArray {
         let data = &self.data;
         ix.find(
             h,
-            |&p| matches!(&data[p as usize].key, Key::Str(s) if s.as_bytes() == k),
+            |&p| matches!(&*data[p as usize].key, Key::Str(s) if s.as_bytes() == k),
         )
         .map(|&p| p as usize)
     }
 
     #[inline]
     pub fn get(&self, k: &Key) -> Option<&Zval> {
-        self.find_pos(k).map(|p| &self.data[p].val)
+        self.find_pos(k).map(|p| &*self.data[p].val)
     }
     #[inline]
     pub fn get_int(&self, i: i64) -> Option<&Zval> {
@@ -710,7 +729,7 @@ impl ZArray {
     }
     /// Exact string-key lookup (no numeric normalization).
     pub fn get_str(&self, k: &[u8]) -> Option<&Zval> {
-        self.find_str_pos(k).map(|p| &self.data[p].val)
+        self.find_str_pos(k).map(|p| &*self.data[p].val)
     }
 
     /// Inspect a value without exporting a borrow of the bucket. Only return
@@ -745,11 +764,11 @@ impl ZArray {
     #[inline]
     pub fn get_mut(&mut self, k: &Key) -> Option<&mut Zval> {
         let p = self.find_pos(k)?;
-        Some(&mut self.data[p].val)
+        Some(self.data[p].val.exclusive_mut())
     }
     pub fn get_str_mut(&mut self, k: &[u8]) -> Option<&mut Zval> {
         let p = self.find_str_pos(k)?;
-        Some(&mut self.data[p].val)
+        Some(self.data[p].val.exclusive_mut())
     }
 
     // ---- insertion ----------------------------------------------------------
@@ -780,7 +799,7 @@ impl ZArray {
                 Some(k) => self
                     .data
                     .iter()
-                    .position(|b| b.key == k)
+                    .position(|b| *b.key == k)
                     .unwrap_or(self.data.len()) as u32,
                 None => self.data.len() as u32,
             };
@@ -837,7 +856,10 @@ impl ZArray {
         self.maybe_compact();
         let p = self.data.len();
         let h = hash_key(&key);
-        self.data.push(Bucket { key, val });
+        self.data.push(Bucket {
+            key: ArraySlot::new(key),
+            val: ArraySlot::new(val),
+        });
         let data = &self.data;
         self.index
             .as_mut()
@@ -850,7 +872,7 @@ impl ZArray {
     /// Insert or overwrite; returns the slot.
     pub fn set(&mut self, k: Key, v: Zval) -> &mut Zval {
         let p = self.lookup_or_insert(k, Zval::Null).0;
-        let slot = &mut self.data[p].val;
+        let slot = self.data[p].val.exclusive_mut();
         *slot = v;
         slot
     }
@@ -870,13 +892,13 @@ impl ZArray {
                     while (self.data.len() as i64) < i {
                         let hole = self.data.len() as i64;
                         self.data.push(Bucket {
-                            key: Key::Int(hole),
-                            val: Zval::Undef,
+                            key: ArraySlot::new(Key::Int(hole)),
+                            val: ArraySlot::new(Zval::Undef),
                         });
                     }
                     self.data.push(Bucket {
-                        key: Key::Int(i),
-                        val: default,
+                        key: ArraySlot::new(Key::Int(i)),
+                        val: ArraySlot::new(default),
                     });
                     self.n_live += 1;
                     return (self.data.len() - 1, true);
@@ -895,13 +917,13 @@ impl ZArray {
         if !inserted {
             return None;
         }
-        let slot = &mut self.data[p].val;
+        let slot = self.data[p].val.exclusive_mut();
         *slot = v;
         Some(slot)
     }
 
     pub fn entry_at_pos_mut(&mut self, p: usize) -> &mut Zval {
-        &mut self.data[p].val
+        self.data[p].val.exclusive_mut()
     }
 
     // ---- removal ------------------------------------------------------------
@@ -918,7 +940,7 @@ impl ZArray {
                 e.remove();
             }
         }
-        let old = std::mem::replace(&mut self.data[p].val, Zval::Undef);
+        let old = self.data[p].val.replace(Zval::Undef);
         self.n_live -= 1;
         // the internal pointer moves past a deleted current element
         if self.ip as usize == p {
@@ -974,13 +996,13 @@ impl ZArray {
         self.data
             .iter()
             .filter(|b| !b.val.is_undef())
-            .map(|b| (&b.key, &b.val))
+            .map(|b| (&*b.key, &*b.val))
     }
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&Key, &mut Zval)> {
         self.data
             .iter_mut()
             .filter(|b| !b.val.is_undef())
-            .map(|b| (&b.key, &mut b.val))
+            .map(|b| (&*b.key, b.val.exclusive_mut()))
     }
     pub fn keys(&self) -> impl Iterator<Item = &Key> {
         self.iter().map(|(k, _)| k)
@@ -1044,14 +1066,41 @@ impl ZArray {
         self.data
             .get(p)
             .filter(|b| !b.val.is_undef())
-            .map(|b| (&b.key, &b.val))
+            .map(|b| (&*b.key, &*b.val))
     }
     #[inline]
     pub fn entry_at_mut(&mut self, p: usize) -> Option<(&Key, &mut Zval)> {
         self.data
             .get_mut(p)
             .filter(|b| !b.val.is_undef())
-            .map(|b| (&b.key, &mut b.val))
+            .map(|b| (&*b.key, b.val.exclusive_mut()))
+    }
+
+    /// Read stable versions without copying PHP owners. The containing array
+    /// must remain alive and exclusively borrowed for this transitional API.
+    ///
+    /// ```compile_fail
+    /// use php_engine::{array::ZArray, zval::Zval};
+    /// let mut array = ZArray::from_list(vec![Zval::Long(1)]);
+    /// let entry = array.read_entry_at(0).unwrap();
+    /// drop(array);
+    /// assert!(matches!(entry.value(), Zval::Long(1)));
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use php_engine::{array::ZArray, zval::Zval};
+    /// let mut array = ZArray::from_list(vec![Zval::Long(1)]);
+    /// let entry = array.read_entry_at(0).unwrap();
+    /// array.take_entries();
+    /// assert!(matches!(entry.value(), Zval::Long(1)));
+    /// ```
+    pub fn read_entry_at(&mut self, p: usize) -> Option<EntryRead<'_>> {
+        let bucket = self.data.get_mut(p).filter(|b| !b.val.is_undef())?;
+        Some(EntryRead {
+            key: bucket.key.read(),
+            value: bucket.val.read(),
+            owner: PhantomData,
+        })
     }
 
     // ---- internal pointer (current/next/reset/end) --------------------------
@@ -1125,7 +1174,7 @@ impl ZArray {
         self.splice_map = splice_map;
         data.into_iter()
             .filter(|b| !b.val.is_undef())
-            .map(|b| (b.key, b.val))
+            .map(|b| (b.key.into_inner(), b.val.into_inner()))
             .collect()
     }
 
@@ -1158,7 +1207,90 @@ impl std::iter::FromIterator<(Key, Zval)> for ZArray {
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<ZArray>() == 160);
+    assert!(size_of::<Bucket>() == 32);
+    assert!(size_of::<ArraySlot<Key>>() == 16);
+    assert!(size_of::<ArraySlot<Zval>>() == 16);
 };
+
+#[cfg(test)]
+mod entry_read_tests {
+    use super::*;
+    use crate::zval::ZRef;
+
+    #[test]
+    fn promotion_does_not_charge_php_heap_or_copy_nested_array_owner() {
+        crate::mem::calibrate();
+        let base = crate::mem::usage_now();
+        let child = Rc::new(ZArray::from_list(vec![Zval::Long(1)]));
+        let mut array = ZArray::from_list(vec![Zval::Arr(child.clone())]);
+        let before = crate::mem::usage_now();
+        assert!(before > base);
+        let entry = array.read_entry_at(0).unwrap();
+        assert_eq!(crate::mem::usage_now(), before);
+        assert_eq!(Rc::strong_count(&child), 2);
+        assert!(matches!(entry.value(), Zval::Arr(a) if Rc::ptr_eq(a, &child)));
+        drop(entry);
+        drop(array);
+        assert_eq!(Rc::strong_count(&child), 1);
+    }
+
+    #[test]
+    fn versions_preserve_php_owners_and_reuse_metadata() {
+        let key = ZStr::from_slice(b"owned-key");
+        let reference = ZRef::new(Zval::Long(1));
+        let mut array = ZArray::new();
+        array.set(Key::Str(key.clone()), Zval::Ref(reference.clone()));
+        let (entry, allocated) = crate::mem::measure_untracked(|| array.read_entry_at(0).unwrap());
+        assert!(allocated > 0);
+        assert_eq!(key.rc_count(), 2);
+        assert_eq!(reference.refcount(), 2);
+        assert!(matches!(entry.key(), Key::Str(k) if ZStr::ptr_eq(k, &key)));
+        assert!(matches!(entry.value(), Zval::Ref(r) if ZRef::ptr_eq(r, &reference)));
+        drop(entry);
+        let (entry, allocated) = crate::mem::measure_untracked(|| array.read_entry_at(0).unwrap());
+        assert_eq!(allocated, 0);
+        drop(entry);
+        assert_eq!(key.rc_count(), 2);
+        assert_eq!(reference.refcount(), 2);
+
+        // A PHP array copy duplicates the payload owners, even if the source
+        // has already promoted its storage for a Rust read.
+        let copy = array.clone();
+        assert_eq!(key.rc_count(), 3);
+        assert_eq!(reference.refcount(), 3);
+        drop(copy);
+        let entries = array.take_entries();
+        assert_eq!(key.rc_count(), 2);
+        assert_eq!(reference.refcount(), 2);
+        drop(entries);
+        assert_eq!(key.rc_count(), 1);
+        assert_eq!(reference.refcount(), 1);
+    }
+
+    #[test]
+    fn promoted_entries_remain_mutable_after_read_ends() {
+        let mut array = ZArray::from_list(vec![Zval::Long(1)]);
+        drop(array.read_entry_at(0).unwrap());
+        *array.get_mut(&Key::Int(0)).unwrap() = Zval::Long(2);
+        assert!(matches!(array.get_int(0), Some(Zval::Long(2))));
+        assert!(matches!(array.remove(&Key::Int(0)), Some(Zval::Long(2))));
+        assert!(array.read_entry_at(0).is_none());
+    }
+
+    #[test]
+    fn promoted_nested_arrays_keep_iterative_cleanup() {
+        let leaf = ZRef::new(Zval::Long(1));
+        let mut value = Zval::Ref(leaf.clone());
+        for _ in 0..16_384 {
+            let mut array = ZArray::from_list(vec![value]);
+            drop(array.read_entry_at(0).unwrap());
+            value = Zval::arr(array);
+        }
+        assert_eq!(leaf.refcount(), 2);
+        drop(value);
+        assert_eq!(leaf.refcount(), 1);
+    }
+}
 
 #[cfg(test)]
 mod bucket_token_tests {

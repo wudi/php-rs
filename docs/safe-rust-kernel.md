@@ -224,8 +224,9 @@ also retires it. Taking only its current value leaves that slot identity live.
 Native bucket offset reuse remains a separate operation.
 
 The current slot requires mutable access to its inline representation, obtained
-through Arguments' short storage borrow. Before array integration, prove safe
-detachment of inline values through shared array owners for GC. A Cell-backed
+through Arguments' short storage borrow. Before migrating arrays to shared
+interior mutation, prove safe detachment of inline values through shared array
+owners for GC. A Cell-backed
 representation with an owned, unwind-restoring state guard is a candidate;
 it is not yet implemented. Array read APIs must use owned reads or constrained
 queries rather than returning references into mutable interior storage. Verify
@@ -268,6 +269,27 @@ snapshots without adding PHP copies or another intermediate Vec. Another
 uses `contains_key`: 95 external bucket-borrow sites migrated in this batch.
 The snapshot API has a compile-fail test for both key and value escapes.
 Actual rustc diagnostics confirm that returning either input borrow is rejected.
+
+Array buckets now use a dedicated `ArraySlot<T>` for both keys and values.
+Unlike stable writable cells, these slots only distinguish inline payloads
+from immutable read versions; native buffer/offset locations remain separate.
+Promotion moves a payload into uncharged Rust `Rc<T>` metadata and shares that
+outer owner without cloning the PHP payload. COW duplication still copies keys
+and values into fresh inline slots, using the existing `dup_bucket_val` rule.
+Ordinary queries do not promote storage. The actual integrated bucket remains
+32 bytes, each key/value slot 16 bytes, and the array header 160 bytes on 64-bit
+targets, enforced by compile-time assertions.
+
+The transitional `read_entry_at` requires `&mut ZArray` to install metadata.
+Its `EntryRead` binds both immutable versions to that containing owner, and
+compile-fail examples prevent dropping or modifying the owner while reading.
+Private metadata handles alone are not additional PHP GC roots. This API does
+not yet enable reads through shared array owners or across their mutations.
+Exclusive mutation requires a uniquely held version; extracting an unaliased
+version moves its payload. A shared extraction would explicitly copy the
+payload. The next body/API migration must preserve owner lifetimes, detach
+storage before callback cleanup, and resolve native bucket positions anew;
+this representation change alone does not remove GC's shared-array unsafe.
 
 Complex borrowed loops still need immutable metadata views rather than an
 extra PHP owner. Examples include trace formatting across warnings, named
@@ -919,6 +941,38 @@ with a release build. Record commands, revision, counts and failures in local lo
   1045/192 output bytes. The test container was removed; isolated Cargo/target
   caches, binaries and logs remain under the documented test setup and
   `target/safe-kernel/stage13-*`. Shared array storage is still not implemented.
+- Versioned-bucket CPU samples use the same executable path, with candidate
+  restoration hash-verified. Best-of-five ns/iteration, displaced values to
+  versioned buckets: empty loop 16.68 to 16.27; calls 145.79 to 147.09; array
+  reads 52.78 to 53.10; array writes 71.95 to 72.88; reference-array writes
+  112.64 to 109.33; property reads 53.97 to 55.08; property writes 67.48 to
+  67.81; property-dimension writes 165.46 to 169.61; dynamic writes 87.78 to
+  90.25; static writes 115.96 to 113.79; cyclic GC 2732.05 to 2721.45. These
+  samples include small regressions and do not establish general performance
+  neutrality or memory bounds. Logs remain under `target/safe-kernel/stage14-*`.
+- Versioned-bucket macOS gates: 797 Rust tests passed (2 ignored), all 17
+  optimized native ABI tests passed, default/reduced-provider checks have zero
+  warnings, and all 1060 local differential cases plus 119 warm HTTP responses
+  matched. Tests verify unchanged string/reference/nested-array owner counts,
+  unchanged charged PHP memory during promotion, metadata reuse, fresh COW
+  payload owners, move extraction, mutation after read release, and iterative
+  cleanup through 16,384 promoted array levels. Two compile-fail examples
+  enforce the owner lifetime and mutation exclusion.
+  Against the saved displaced-value binary, all 803 SPL verdicts remain
+  identical (795/5/2/1). Zend's 5436 tests report 5272/31/130/3 versus
+  5270/33/130/3; only two known random deprecated-attribute tests changed.
+  Standard array's 852 tests report 826/17/9/0 versus 827/16/9/0; only
+  `array_rand.phpt` changed. Three repeat probes per binary confirm both
+  alternate pass/fail, with identical exit 0 and output preceding the final
+  two randomly sampled keys. No new deterministic suite failure was found.
+  This checkpoint integrates key/value storage, but shared-body mutation and
+  safe GC detachment are still pending.
+- Versioned-bucket Linux release compilation has zero warnings. All four new
+  optimized entry-read tests pass, including real PHP heap accounting and
+  deep iterative cleanup; the actual integrated layout assertions hold on
+  Linux rustc 1.100.0 as well as macOS rustc 1.97.1. All 119 Linux warm HTTP
+  responses match the pinned reference. The isolated test container was
+  removed, retaining its Cargo/target caches and saved release binary.
 - Remaining work is active: VM/array writable locations, final GC array detachment, explicit memory accounting,
   safe suspension ownership, C-style Rust ports including fileinfo, and
   narrowing all ABI exceptions. This checkpoint does not establish an
