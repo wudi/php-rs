@@ -5,6 +5,7 @@
 
 use super::icu::{self, U_ZERO_ERROR};
 use super::{error_reset, set_custom_msg, set_error_code};
+use crate::args::Arguments as CallArgs;
 use crate::array::ZArray;
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
@@ -57,7 +58,7 @@ fn set_obj(o: &ZObj, code: i32, msg: Option<String>) {
     });
 }
 
-fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
+fn fetch(vm: &mut Vm, a: &CallArgs) -> Option<ZObj> {
     error_reset(vm);
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
@@ -236,7 +237,7 @@ fn make(vm: &mut Vm, id: &[u8], direction: i64) -> Option<Zval> {
     Some(Zval::Obj(o))
 }
 
-fn create_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_fn(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let id = vm.zval_to_bytes_silent(&arg(a, 0));
     let dir = if has_arg(a, 1) {
         to_long(&arg(a, 1))
@@ -258,7 +259,7 @@ fn create_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `transliterator_create_from_rules`: the synthetic id is "RulesTransPHP".
-fn create_from_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_from_rules(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let rules = vm.zval_to_bytes_silent(&arg(a, 0));
     let dir = if has_arg(a, 1) {
         to_long(&arg(a, 1))
@@ -324,7 +325,7 @@ fn create_from_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn create_inverse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_inverse(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -345,7 +346,7 @@ fn create_inverse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Obj(no)
 }
 
-fn list_ids(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn list_ids(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let mut status: i32 = U_ZERO_ERROR;
     let en = unsafe { icu::utrans_openIDs(&mut status) };
@@ -377,7 +378,7 @@ fn list_ids(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 /// `transliterator_transliterate` (transliterator_methods.c:256).
-fn transliterate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn transliterate(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let is_method = vm.this().is_some();
     // the procedural form takes the transliterator (or an id string) first
     let (target, s, base) = if is_method {
@@ -523,7 +524,7 @@ fn transliterate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_code(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);
@@ -531,7 +532,7 @@ fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(obj_code(&o) as i64)
 }
 
-fn get_error_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);

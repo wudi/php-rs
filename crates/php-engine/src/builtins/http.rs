@@ -1,5 +1,6 @@
 //! ext/standard/http_fopen_wrapper.c: the `http://` and `https://` wrapper.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::context::{get_option, notify, notify_progress_increment, notify_progress_init};
@@ -1335,7 +1336,7 @@ fn visible(o: &ZObj, key: &[u8], scope: Option<&Rc<crate::class::ClassEntry>>) -
     check_protected(&decl, scope)
 }
 
-fn http_build_query(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn http_build_query(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let data = arg(a, 0);
     let (table, ty) = match &data {
         Zval::Arr(x) => (x.clone(), None),
@@ -1378,20 +1379,20 @@ fn http_build_query(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- http_get_last_response_headers / http_clear_last_response_headers ----
 
-fn get_last_response_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_last_response_headers(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     match &vm.ext.last_http_headers {
         Some(v) => v.clone(),
         None => Zval::Null,
     }
 }
 
-fn clear_last_response_headers(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn clear_last_response_headers(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     vm.ext.last_http_headers = None;
     Zval::Null
 }
 
 /// `get_headers` (ext/standard/url.c:690): the http wrapper's data set.
-fn get_headers(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_headers(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let url = vm.zval_to_bytes_silent(&arg(a, 0));
     if url.contains(&0) {
         vm.arg_value_error(1, "must not contain any null bytes");
@@ -1462,7 +1463,7 @@ const REQUEST_PARSE_BODY_OPTIONS: &[&str] = &[
     "upload_max_filesize",
 ];
 
-fn request_parse_body(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn request_parse_body(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let opt = if has_arg(args, 0) {
         arg(args, 0)
     } else {

@@ -28,6 +28,7 @@
 
 #![allow(non_snake_case)]
 
+use crate::args::Arguments as CallArgs;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -1932,7 +1933,7 @@ struct ConnArgs {
     flags: i64,
 }
 
-fn parse_conn_args(vm: &mut Vm, args: &[Zval], off: usize, with_flags: bool) -> ConnArgs {
+fn parse_conn_args(vm: &mut Vm, args: &CallArgs, off: usize, with_flags: bool) -> ConnArgs {
     let opt_s = |vm: &mut Vm, i: usize| -> Option<Vec<u8>> {
         let v = arg(args, off + i);
         match v {
@@ -2647,7 +2648,7 @@ fn free_result(r: &ResState) {
 /// The connection a `mysqli_*` function/method operates on: `$this` for the
 /// method form, argument 0 for the function form. `begin` is where the
 /// *other* arguments start (0 for methods, 1 for functions).
-fn conn_this(vm: &mut Vm, args: &[Zval], check: Status) -> Option<(ZObj, Rc<Conn>, usize)> {
+fn conn_this(vm: &mut Vm, args: &CallArgs, check: Status) -> Option<(ZObj, Rc<Conn>, usize)> {
     let (o, c, begin) = if vm.this().is_some() {
         let o = this_obj(vm)?;
         let c = link_of(&o)?;
@@ -2665,13 +2666,13 @@ fn conn_this(vm: &mut Vm, args: &[Zval], check: Status) -> Option<(ZObj, Rc<Conn
     Some((o, c, begin))
 }
 
-fn conn_arg(vm: &mut Vm, args: &[Zval], check: Status) -> Option<(ZObj, Rc<Conn>)> {
+fn conn_arg(vm: &mut Vm, args: &CallArgs, check: Status) -> Option<(ZObj, Rc<Conn>)> {
     conn_this(vm, args, check).map(|(o, c, _)| (o, c))
 }
 
 // ---- connections -------------------------------------------------------------
 
-fn mysqli_connect_impl(vm: &mut Vm, args: &mut [Zval], in_ctor: bool) -> Zval {
+fn mysqli_connect_impl(vm: &mut Vm, args: &mut CallArgs, in_ctor: bool) -> Zval {
     if in_ctor {
         let Some(o) = this_obj(vm) else {
             return Zval::Null;
@@ -2729,7 +2730,7 @@ fn mysqli_connect_impl(vm: &mut Vm, args: &mut [Zval], in_ctor: bool) -> Zval {
     }
 }
 
-fn mysqli_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // `mysqli::connect()` is the same as the constructor minus the "twice"
     // check: it connects an already-initialized `$this` and returns bool
     if vm.this().is_some() {
@@ -2763,11 +2764,11 @@ fn mysqli_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     mysqli_connect_impl(vm, args, false)
 }
 
-fn mysqli_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     mysqli_connect_impl(vm, args, true)
 }
 
-fn mysqli_real_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_real_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((o, mut c, begin)) = conn_this(vm, args, Status::Initialized) else {
         return Zval::Null;
     };
@@ -2787,11 +2788,11 @@ fn mysqli_real_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_init_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn mysqli_init_fn(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     php_mysqli_init(vm)
 }
 
-fn mysqli_init_method(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn mysqli_init_method(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2806,7 +2807,7 @@ fn mysqli_init_method(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn mysqli_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((o, c)) = conn_arg(vm, args, Status::Initialized) else {
         return Zval::Null;
     };
@@ -2816,23 +2817,23 @@ fn mysqli_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_connect_errno(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn mysqli_connect_errno(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Long(STATE.with(|s| s.borrow().connect_errno))
 }
 
-fn mysqli_connect_error(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn mysqli_connect_error(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     match STATE.with(|s| s.borrow().connect_error.clone()) {
         Some(m) => zstr(&m),
         None => Zval::Null,
     }
 }
 
-fn mysqli_report_fn(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_report_fn(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     set_report_mode(to_long(&arg(args, 0)));
     Zval::Bool(true)
 }
 
-fn mysqli_get_client_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn mysqli_get_client_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     // `php_error_docref(NULL, E_DEPRECATED, ...)` names the function. The
     // stub's optional parameter is always filled in, so the real count is
     // what distinguishes "no argument" from "NULL passed".
@@ -2848,15 +2849,15 @@ fn mysqli_get_client_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     zstr(&client_info())
 }
 
-fn mysqli_get_client_version(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn mysqli_get_client_version(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Long(client_version())
 }
 
-fn mysqli_thread_safe(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn mysqli_thread_safe(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_get_links_stats(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn mysqli_get_links_stats(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut a = ZArray::new();
     let (links, act, inact) = STATE.with(|s| {
         let s = s.borrow();
@@ -2891,7 +2892,7 @@ fn mysqli_escaped(c: &Conn, s: &[u8]) -> Vec<u8> {
     out
 }
 
-fn mysqli_real_escape_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_real_escape_string(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -2899,7 +2900,7 @@ fn mysqli_real_escape_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zstr(&mysqli_escaped(&c, &s))
 }
 
-fn mysqli_real_escape_string_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_real_escape_string_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c)) = conn_arg(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -2910,7 +2911,7 @@ fn mysqli_real_escape_string_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 // ---- queries -----------------------------------------------------------------
 
 /// The shared body of `mysqli_query()` / `mysqli::query()`.
-fn query_impl(vm: &mut Vm, args: &mut [Zval], off: usize, o: &ZObj, c: &Rc<Conn>) -> Zval {
+fn query_impl(vm: &mut Vm, args: &mut CallArgs, off: usize, o: &ZObj, c: &Rc<Conn>) -> Zval {
     let sql = vm.zval_to_bytes_silent(&arg(args, off));
     if sql.is_empty() {
         vm.arg_value_error(if off == 0 { 1 } else { 2 }, "must not be empty");
@@ -2998,14 +2999,14 @@ fn enable_multi_query(c: &Conn) {
     }
 }
 
-fn mysqli_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_query(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((o, c)) = conn_arg(vm, args, Status::Valid) else {
         return Zval::Null;
     };
     query_impl(vm, args, 1, &o, &c)
 }
 
-fn mysqli_query_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_query_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((o, c)) = this_link(vm) else {
         return Zval::Null;
     };
@@ -3015,7 +3016,7 @@ fn mysqli_query_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     query_impl(vm, args, 0, &o, &c)
 }
 
-fn mysqli_real_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_real_query(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3031,7 +3032,7 @@ fn mysqli_real_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_multi_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_multi_query(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3055,7 +3056,7 @@ fn mysqli_multi_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_more_results(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_more_results(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3063,7 +3064,7 @@ fn mysqli_more_results(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     bool_z(unsafe { ffi::mysql_more_results(c.h()) } != 0)
 }
 
-fn mysqli_next_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_next_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, _begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3080,7 +3081,7 @@ fn mysqli_next_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_store_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_store_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let begin: usize = if vm.this().is_some() { 0 } else { 1 };
     // `$mode` is ignored but deprecated
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
@@ -3102,7 +3103,7 @@ fn mysqli_store_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     v
 }
 
-fn mysqli_use_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_use_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, _begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3131,7 +3132,7 @@ fn mysqli_use_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn mysqli_reap_async_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_reap_async_query(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, _begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3157,7 +3158,7 @@ fn mysqli_reap_async_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     take_result(vm, &c, mode, b"n/a")
 }
 
-fn mysqli_select_db(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_select_db(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3171,7 +3172,7 @@ fn mysqli_select_db(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_change_user(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_change_user(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3210,7 +3211,7 @@ fn mysqli_change_user(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     bool_z(rc == 0)
 }
 
-fn mysqli_autocommit(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_autocommit(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3223,17 +3224,17 @@ fn mysqli_autocommit(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_commit(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_commit(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     mysqli_commit_or_rollback(vm, args, true)
 }
 
-fn mysqli_rollback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_rollback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     mysqli_commit_or_rollback(vm, args, false)
 }
 
 /// `mysqlnd_conn_data::tx_commit_or_rollback`: `COMMIT /*name*\/ AND CHAIN
 /// NO RELEASE` built from the flags.
-fn mysqli_commit_or_rollback(vm: &mut Vm, args: &mut [Zval], commit: bool) -> Zval {
+fn mysqli_commit_or_rollback(vm: &mut Vm, args: &mut CallArgs, commit: bool) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3281,7 +3282,7 @@ fn mysqli_commit_or_rollback(vm: &mut Vm, args: &mut [Zval], commit: bool) -> Zv
     Zval::Bool(true)
 }
 
-fn mysqli_begin_transaction(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_begin_transaction(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3360,7 +3361,7 @@ fn tx_name_comment(vm: &mut Vm, name: &[u8]) -> Vec<u8> {
     out
 }
 
-fn mysqli_savepoint_stmt(vm: &mut Vm, args: &mut [Zval], keyword: &[u8]) -> Zval {
+fn mysqli_savepoint_stmt(vm: &mut Vm, args: &mut CallArgs, keyword: &[u8]) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3379,11 +3380,11 @@ fn mysqli_savepoint_stmt(vm: &mut Vm, args: &mut [Zval], keyword: &[u8]) -> Zval
     Zval::Bool(true)
 }
 
-fn mysqli_savepoint(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_savepoint(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     mysqli_savepoint_stmt(vm, args, b"SAVEPOINT")
 }
 
-fn mysqli_release_savepoint(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_release_savepoint(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     mysqli_savepoint_stmt(vm, args, b"RELEASE SAVEPOINT")
 }
 
@@ -3392,12 +3393,12 @@ fn mysqli_release_savepoint(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// The shared prologue of every `mysqli_*($link, ...)` that only reads a
 /// connection value. `off` is the index of the first argument after `$link`
 /// for the method form (0) or the function form (1).
-fn conn_read(vm: &mut Vm, args: &[Zval]) -> Option<(Rc<Conn>, usize)> {
+fn conn_read(vm: &mut Vm, args: &CallArgs) -> Option<(Rc<Conn>, usize)> {
     let (_, c, begin) = conn_this(vm, args, Status::Valid)?;
     Some((c, begin))
 }
 
-fn mysqli_affected_rows(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_affected_rows(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
@@ -3407,21 +3408,21 @@ fn mysqli_affected_rows(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn mysqli_insert_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_insert_id(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
     long_or_str(c.insert_id() as u64)
 }
 
-fn mysqli_errno(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_errno(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
     Zval::Long(c.err.borrow().code as i64)
 }
 
-fn mysqli_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_error(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
@@ -3429,7 +3430,7 @@ fn mysqli_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zstr(&m)
 }
 
-fn mysqli_sqlstate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_sqlstate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
@@ -3437,56 +3438,56 @@ fn mysqli_sqlstate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zstr(if s.is_empty() { b"00000" } else { &s })
 }
 
-fn mysqli_field_count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_field_count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
     Zval::Long(c.field_count())
 }
 
-fn mysqli_warning_count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_warning_count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
     Zval::Long(c.warning_count())
 }
 
-fn mysqli_thread_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_thread_id(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
     Zval::Long((unsafe { ffi::mysql_thread_id(c.h()) }) as i64)
 }
 
-fn mysqli_get_proto_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_get_proto_info(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
     Zval::Long((unsafe { ffi::pdo_mysql_shim_proto_info(c.h()) }) as i64)
 }
 
-fn mysqli_get_server_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_get_server_info(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
     zstr(&cstr_bytes(unsafe { ffi::mysql_get_server_info(c.h()) }))
 }
 
-fn mysqli_get_server_version(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_get_server_version(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
     Zval::Long((unsafe { ffi::mysql_get_server_version(c.h()) }) as i64)
 }
 
-fn mysqli_get_host_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_get_host_info(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
     zstr(&c.host_info())
 }
 
-fn mysqli_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_info(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
@@ -3496,14 +3497,14 @@ fn mysqli_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn mysqli_character_set_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_character_set_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
     zstr(&c.charset.borrow())
 }
 
-fn mysqli_error_list(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_error_list(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
@@ -3518,7 +3519,7 @@ fn mysqli_error_list(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn mysqli_stat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stat(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
@@ -3530,7 +3531,7 @@ fn mysqli_stat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn mysqli_ping(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_ping(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
@@ -3540,7 +3541,7 @@ fn mysqli_ping(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     bool_z(rc == 0)
 }
 
-fn mysqli_kill(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_kill(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let pid = to_long(&arg(args, begin));
     if pid <= 0 {
@@ -3561,7 +3562,7 @@ fn mysqli_kill(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_refresh(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_refresh(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let opts = to_long(&arg(args, begin)) as c_uint;
     let Some((_o, c, _)) = conn_this(vm, args, Status::Initialized) else {
@@ -3570,7 +3571,7 @@ fn mysqli_refresh(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     bool_z(unsafe { ffi::mysql_refresh(c.h(), opts) } == 0)
 }
 
-fn mysqli_dump_debug_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_dump_debug_info(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
@@ -3613,14 +3614,14 @@ fn charset_object(vm: &mut Vm, c: &Conn) -> Zval {
     Zval::Obj(o)
 }
 
-fn mysqli_get_charset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_get_charset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((c, _)) = conn_read(vm, args) else {
         return Zval::Null;
     };
     charset_object(vm, &c)
 }
 
-fn mysqli_set_charset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_set_charset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3666,7 +3667,7 @@ fn option_wants(option: i64) -> u8 {
     }
 }
 
-fn mysqli_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_options(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Initialized) else {
         return Zval::Null;
     };
@@ -3764,7 +3765,7 @@ fn mysqli_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn mysqli_ssl_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_ssl_set(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Initialized) else {
         return Zval::Null;
     };
@@ -3795,7 +3796,7 @@ fn mysqli_ssl_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_debug(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_debug(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // `mysql_debug` writes to the client library's own trace; the reference
     // build has mysqlnd, whose MYSQLI_DEBUG_TRACE_ENABLED is 0, so the option
     // string is ignored and nothing is traced.
@@ -3803,7 +3804,7 @@ fn mysqli_debug(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_thread_safe_fn(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn mysqli_thread_safe_fn(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
@@ -3825,7 +3826,7 @@ fn stmt_init_on(vm: &mut Vm, c: &Rc<Conn>) -> Zval {
     }
 }
 
-fn mysqli_stmt_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, _begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3869,7 +3870,7 @@ fn prepare_on(vm: &mut Vm, c: &Rc<Conn>, sql: &[u8]) -> Zval {
     }
 }
 
-fn mysqli_prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_prepare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -3877,7 +3878,7 @@ fn mysqli_prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     prepare_on(vm, &c, &sql)
 }
 
-fn mysqli_stmt_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -3934,7 +3935,7 @@ fn mysqli_stmt_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// The statement a `mysqli_stmt_*` function/method operates on: `$this` for
 /// the method form, argument 0 for the function form. `begin` is where the
 /// *other* arguments start (0 for methods, 1 for functions).
-fn stmt_this(vm: &mut Vm, args: &[Zval], check: Status) -> Option<(ZObj, Rc<StmtState>, usize)> {
+fn stmt_this(vm: &mut Vm, args: &CallArgs, check: Status) -> Option<(ZObj, Rc<StmtState>, usize)> {
     let (o, s, begin) = if vm.this().is_some() {
         let o = this_obj(vm)?;
         let s = stmt_of(&o)?;
@@ -3953,7 +3954,7 @@ fn stmt_this(vm: &mut Vm, args: &[Zval], check: Status) -> Option<(ZObj, Rc<Stmt
 }
 
 /// `mysqli_stmt_bind_param`'s shared body.
-fn bind_param_on(vm: &mut Vm, args: &mut [Zval], begin: usize, s: &Rc<StmtState>) -> Zval {
+fn bind_param_on(vm: &mut Vm, args: &mut CallArgs, begin: usize, s: &Rc<StmtState>) -> Zval {
     let types = vm.zval_to_bytes_silent(&arg(args, begin));
     let nvars = args.len().saturating_sub(begin + 1);
     if types.is_empty() {
@@ -3989,7 +3990,7 @@ fn bind_param_on(vm: &mut Vm, args: &mut [Zval], begin: usize, s: &Rc<StmtState>
         };
         bound.push(BoundParam {
             ty,
-            value: args[begin + 1 + i].clone(),
+            value: (*args.at(begin + 1 + i)).clone(),
         });
     }
     *s.params.borrow_mut() = Some(bound);
@@ -3997,7 +3998,7 @@ fn bind_param_on(vm: &mut Vm, args: &mut [Zval], begin: usize, s: &Rc<StmtState>
     Zval::Bool(true)
 }
 
-fn mysqli_stmt_bind_param(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_bind_param(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4006,7 +4007,7 @@ fn mysqli_stmt_bind_param(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `mysqli_stmt_bind_result`'s shared body.
-fn bind_result_on(vm: &mut Vm, args: &mut [Zval], begin: usize, s: &Rc<StmtState>) -> Zval {
+fn bind_result_on(vm: &mut Vm, args: &mut CallArgs, begin: usize, s: &Rc<StmtState>) -> Zval {
     let nvars = args.len().saturating_sub(begin);
     let field_count = (unsafe { ffi::mysql_stmt_field_count(s.h()) }) as usize;
     if nvars != field_count {
@@ -4016,13 +4017,13 @@ fn bind_result_on(vm: &mut Vm, args: &mut [Zval], begin: usize, s: &Rc<StmtState
         );
         return Zval::Null;
     }
-    let vars: Vec<Zval> = (0..nvars).map(|i| args[begin + i].clone()).collect();
+    let vars: Vec<Zval> = (0..nvars).map(|i| (*args.at(begin + i)).clone()).collect();
     *s.bind_result.borrow_mut() = Some(vars);
     s.has_bind_result.set(true);
     Zval::Bool(true)
 }
 
-fn mysqli_stmt_bind_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_bind_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4215,7 +4216,7 @@ struct ShimBind {
     bytes: Vec<u8>,
 }
 
-fn mysqli_stmt_execute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_execute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4350,7 +4351,7 @@ fn stmt_get_result(vm: &mut Vm, s: &Rc<StmtState>) -> Zval {
     }
 }
 
-fn mysqli_stmt_store_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_store_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4362,14 +4363,14 @@ fn mysqli_stmt_store_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn mysqli_stmt_get_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_get_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
     stmt_get_result(vm, &s)
 }
 
-fn mysqli_stmt_result_metadata(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_result_metadata(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4398,7 +4399,7 @@ fn mysqli_stmt_result_metadata(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn mysqli_stmt_fetch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_fetch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4523,7 +4524,7 @@ fn write_bound_results(
     let _ = vm;
 }
 
-fn mysqli_stmt_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4543,7 +4544,7 @@ fn mysqli_stmt_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_stmt_free_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_free_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4556,7 +4557,7 @@ fn mysqli_stmt_free_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn mysqli_stmt_reset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_reset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4573,7 +4574,7 @@ fn mysqli_stmt_reset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_stmt_prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_prepare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, begin)) = stmt_this(vm, args, Status::Initialized) else {
         return Zval::Null;
     };
@@ -4599,7 +4600,7 @@ fn mysqli_stmt_prepare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_stmt_attr_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_attr_set(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4653,7 +4654,7 @@ fn mysqli_stmt_attr_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn mysqli_stmt_attr_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_attr_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4671,7 +4672,7 @@ fn mysqli_stmt_attr_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn mysqli_stmt_data_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_data_seek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4691,7 +4692,7 @@ fn mysqli_stmt_data_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn mysqli_stmt_send_long_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_send_long_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4737,7 +4738,7 @@ fn mysqli_stmt_send_long_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn stmt_num_prop(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stmt_num_prop(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4750,11 +4751,11 @@ fn stmt_num_prop(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     long_or_str(unsafe { ffi::mysql_stmt_num_rows(h) })
 }
 
-fn mysqli_stmt_num_rows(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_num_rows(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     stmt_num_prop(vm, args)
 }
 
-fn mysqli_stmt_affected_rows(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_affected_rows(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4764,35 +4765,35 @@ fn mysqli_stmt_affected_rows(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn mysqli_stmt_insert_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_insert_id(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
     long_or_str(unsafe { ffi::mysql_stmt_insert_id(s.h()) })
 }
 
-fn mysqli_stmt_param_count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_param_count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
     Zval::Long((unsafe { ffi::mysql_stmt_param_count(s.h()) }) as i64)
 }
 
-fn mysqli_stmt_field_count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_field_count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
     Zval::Long((unsafe { ffi::mysql_stmt_field_count(s.h()) }) as i64)
 }
 
-fn mysqli_stmt_errno(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_errno(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Initialized) else {
         return Zval::Null;
     };
     Zval::Long(s.err.borrow().code as i64)
 }
 
-fn mysqli_stmt_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_error(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Initialized) else {
         return Zval::Null;
     };
@@ -4800,7 +4801,7 @@ fn mysqli_stmt_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zstr(&m)
 }
 
-fn mysqli_stmt_sqlstate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_sqlstate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4808,7 +4809,7 @@ fn mysqli_stmt_sqlstate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zstr(if st.is_empty() { b"00000" } else { &st })
 }
 
-fn stmt_error_list(vm: &mut Vm, args: &mut [Zval], check: Status) -> Zval {
+fn stmt_error_list(vm: &mut Vm, args: &mut CallArgs, check: Status) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, check) else {
         return Zval::Null;
     };
@@ -4823,18 +4824,18 @@ fn stmt_error_list(vm: &mut Vm, args: &mut [Zval], check: Status) -> Zval {
     Zval::arr(out)
 }
 
-fn mysqli_stmt_error_list(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_error_list(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     stmt_error_list(vm, args, Status::Initialized)
 }
 
-fn mysqli_stmt_more_results(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_more_results(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
     bool_z(unsafe { ffi::pdo_mysql_shim_stmt_more_results(s.h()) } != 0)
 }
 
-fn mysqli_stmt_next_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_next_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4859,7 +4860,7 @@ fn warnings_object(vm: &mut Vm, list: Vec<Warning>) -> Zval {
     }
 }
 
-fn mysqli_get_warnings(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_get_warnings(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, _begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4869,7 +4870,7 @@ fn mysqli_get_warnings(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     warnings_object(vm, get_warnings(&c))
 }
 
-fn mysqli_stmt_get_warnings(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_stmt_get_warnings(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -4884,7 +4885,7 @@ fn mysqli_stmt_get_warnings(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn warning_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn warning_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -4905,7 +4906,7 @@ fn warning_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn warning_construct(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn warning_construct(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     vm.plain_error("Cannot directly construct mysqli_warning");
     Zval::Null
 }
@@ -4923,7 +4924,7 @@ fn sqlstate_of(ex: &ZObj) -> Zval {
     ex.props.borrow()[slot].deref()
 }
 
-fn exception_get_sql_state(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn exception_get_sql_state(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -4940,7 +4941,7 @@ fn exception_get_sql_state(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 /// The result a `mysqli_*($result, ...)` function/method operates on: `$this`
 /// for the method form, argument 0 for the function form. `begin` is where the
 /// *other* arguments start (0 for methods, 1 for functions).
-fn result_this(vm: &mut Vm, args: &[Zval]) -> Option<(ZObj, Rc<ResState>, usize)> {
+fn result_this(vm: &mut Vm, args: &CallArgs) -> Option<(ZObj, Rc<ResState>, usize)> {
     let (o, r, begin) = if vm.this().is_some() {
         let o = this_obj(vm)?;
         let r = res_of(&o)?;
@@ -4959,7 +4960,7 @@ fn result_this(vm: &mut Vm, args: &[Zval]) -> Option<(ZObj, Rc<ResState>, usize)
     Some((o, r, begin))
 }
 
-fn fetch_common(vm: &mut Vm, args: &mut [Zval], mode: Option<i64>) -> Zval {
+fn fetch_common(vm: &mut Vm, args: &mut CallArgs, mode: Option<i64>) -> Zval {
     let _begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let Some((_o, r, begin)) = result_this(vm, args) else {
         return Zval::Null;
@@ -4988,19 +4989,19 @@ fn fetch_common(vm: &mut Vm, args: &mut [Zval], mode: Option<i64>) -> Zval {
     }
 }
 
-fn mysqli_fetch_assoc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_fetch_assoc(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fetch_common(vm, args, Some(FETCH_ASSOC))
 }
 
-fn mysqli_fetch_row(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_fetch_row(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fetch_common(vm, args, Some(FETCH_NUM))
 }
 
-fn mysqli_fetch_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_fetch_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fetch_common(vm, args, None)
 }
 
-fn mysqli_fetch_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_fetch_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let mode = if has_arg(args, begin) {
         to_long(&arg(args, begin))
@@ -5029,7 +5030,7 @@ fn mysqli_fetch_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn mysqli_fetch_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_fetch_column(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let col = if has_arg(args, begin) {
         to_long(&arg(args, begin))
@@ -5063,7 +5064,7 @@ fn mysqli_fetch_column(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-fn mysqli_fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_fetch_object(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // `Z_PARAM_CLASS` resolves the class name before `MYSQLI_FETCH_RESOURCE`,
     // so an unclosed-but-invalid-vs-closed ordering follows the C
     let begin: usize = if vm.this().is_some() { 0 } else { 1 };
@@ -5119,7 +5120,7 @@ fn mysqli_fetch_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     fetch_object_into(vm, &r, class.as_deref(), begin + 1, ctor_args)
 }
 
-fn mysqli_fetch_field_direct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_fetch_field_direct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let idx = to_long(&arg(args, begin));
     if idx < 0 {
@@ -5143,7 +5144,7 @@ fn mysqli_fetch_field_direct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     field_object(vm, &f)
 }
 
-fn mysqli_fetch_fields(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_fetch_fields(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let Some((_o, r, _begin)) = result_this(vm, args) else {
         return Zval::Null;
@@ -5157,7 +5158,7 @@ fn mysqli_fetch_fields(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn mysqli_fetch_field(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_fetch_field(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let Some((_o, r, _begin)) = result_this(vm, args) else {
         return Zval::Null;
@@ -5179,7 +5180,7 @@ fn mysqli_fetch_field(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     field_object(vm, &f)
 }
 
-fn mysqli_fetch_lengths(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_fetch_lengths(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let Some((_o, r, _begin)) = result_this(vm, args) else {
         return Zval::Null;
@@ -5195,7 +5196,7 @@ fn mysqli_fetch_lengths(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn mysqli_num_fields(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_num_fields(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let Some((_o, r, _begin)) = result_this(vm, args) else {
         return Zval::Null;
@@ -5203,7 +5204,7 @@ fn mysqli_num_fields(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(r.field_count() as i64)
 }
 
-fn mysqli_num_rows(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_num_rows(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let Some((_o, r, _begin)) = result_this(vm, args) else {
         return Zval::Null;
@@ -5219,7 +5220,7 @@ fn mysqli_num_rows(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     long_or_str(r.num_rows.get())
 }
 
-fn mysqli_field_tell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_field_tell(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let Some((_o, r, _begin)) = result_this(vm, args) else {
         return Zval::Null;
@@ -5227,7 +5228,7 @@ fn mysqli_field_tell(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(r.field_pos() as i64)
 }
 
-fn mysqli_field_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_field_seek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let idx = to_long(&arg(args, begin));
     if idx < 0 {
@@ -5255,7 +5256,7 @@ fn mysqli_field_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_data_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_data_seek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let offset = to_long(&arg(args, begin));
     if offset < 0 {
@@ -5289,7 +5290,7 @@ fn mysqli_data_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn mysqli_free_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_free_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _begin: usize = if vm.this().is_some() { 0 } else { 1 };
     let Some((_o, r, _begin)) = result_this(vm, args) else {
         return Zval::Null;
@@ -5298,7 +5299,7 @@ fn mysqli_free_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn mysqli_result_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_result_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -5500,7 +5501,7 @@ pub fn iter_call(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
     }
 }
 
-fn result_get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn result_get_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -5552,7 +5553,7 @@ fn close_stmt_and_copy_errors(s: &Rc<StmtState>, c: &Conn) {
 
 /// `mysqli_execute_query()`: prepare, bind every `$params` value as a string,
 /// execute, and hand back a buffered result; the statement is closed.
-fn mysqli_execute_query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_execute_query(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -5834,11 +5835,11 @@ static STAT_NAMES: &[&str] = &[
     "bytes_received_real_data_ps",
 ];
 
-fn mysqli_get_client_stats(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn mysqli_get_client_stats(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::arr(stats_table(None))
 }
 
-fn mysqli_get_connection_stats(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_get_connection_stats(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, c, _begin)) = conn_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
@@ -5847,7 +5848,7 @@ fn mysqli_get_connection_stats(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- poll ---------------------------------------------------------------------
 
-fn mysqli_poll(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mysqli_poll(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // `mysqli_poll()` waits on mysqlnd's per-connection socket, which
     // libmysql does not expose. The observed behaviour is reproduced instead:
     // every connection with an async query in flight has its response ready
@@ -5933,7 +5934,7 @@ fn mysqli_poll(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
     let count = ready.len() as i64;
-    if let Some(Zval::Ref(r)) = args.get_mut(0) {
+    if let Some(Zval::Ref(r)) = args.get(0).as_deref() {
         let mut arr = ZArray::new();
         for v in ready {
             arr.push(v);
@@ -5941,7 +5942,7 @@ fn mysqli_poll(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         r.set(Zval::arr(arr));
     }
     clear_array_arg(args, 1);
-    if let Some(slot) = args.get_mut(2) {
+    if let Some(slot) = args.get(2).as_deref() {
         if let Zval::Ref(r) = slot {
             let mut arr = ZArray::new();
             for v in dont {
@@ -5954,8 +5955,8 @@ fn mysqli_poll(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// Replace an array argument with an empty array (the by-ref out-parameters).
-fn clear_array_arg(args: &mut [Zval], i: usize) {
-    if let Some(slot) = args.get_mut(i) {
+fn clear_array_arg(args: &mut CallArgs, i: usize) {
+    if let Some(slot) = args.get(i).as_deref() {
         if let Zval::Ref(r) = slot {
             r.set(Zval::arr(ZArray::new()));
         }

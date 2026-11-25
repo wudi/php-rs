@@ -1,6 +1,7 @@
 //! `SimpleXMLElement` methods and the class registration
 //! (`ext/simplexml/simplexml.c`).
 
+use crate::args::Arguments as CallArgs;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -78,9 +79,9 @@ fn this_sxe(vm: &mut Vm) -> Option<ZObj> {
 }
 
 /// `zend_parse_parameters(none)`: the stub arginfo already checked the count.
-fn no_args(_vm: &mut Vm, _a: &mut [Zval]) {}
+fn no_args(_vm: &mut Vm, _a: &mut CallArgs) {}
 
-fn opt_ns(a: &[Zval]) -> (Option<Vec<u8>>, bool) {
+fn opt_ns(a: &CallArgs) -> (Option<Vec<u8>>, bool) {
     let ns = match arg(a, 0) {
         Zval::Str(s) if !s.is_empty() => Some(s.as_bytes().to_vec()),
         _ => None,
@@ -92,7 +93,7 @@ fn opt_ns(a: &[Zval]) -> (Option<Vec<u8>>, bool) {
 // ---- construction ---------------------------------------------------------------------------
 
 /// `SimpleXMLElement::__construct`.
-fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -164,7 +165,7 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 // ---- serialisation --------------------------------------------------------------------------
 
 /// `SimpleXMLElement::asXML(?string $filename = null)`: the alias `saveXML`.
-fn as_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn as_xml(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -251,7 +252,7 @@ fn as_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `SimpleXMLElement::__toString`: `sxe_object_cast_ex(IS_STRING)`.
-fn to_string(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn to_string(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Str(ZStr::empty());
     };
@@ -262,7 +263,7 @@ fn to_string(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 /// `SimpleXMLElement::__debugInfo`: `sxe_get_prop_hash(is_debug=1)`.
-fn debug_info(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn debug_info(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -314,7 +315,7 @@ fn add_namespaces(node: *mut ffi::xmlNode, recursive: bool, arr: &mut crate::arr
 }
 
 /// `SimpleXMLElement::getNamespaces(bool $recursive = false)`.
-fn get_namespaces(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_namespaces(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -386,7 +387,7 @@ fn add_registered_namespaces(
 }
 
 /// `SimpleXMLElement::getDocNamespaces(bool $recursive = false, bool $fromRoot = true)`.
-fn get_doc_namespaces(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_doc_namespaces(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -414,7 +415,7 @@ fn get_doc_namespaces(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `SimpleXMLElement::registerXPathNamespace(prefix, namespace)`.
-fn register_xpath_namespace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn register_xpath_namespace(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -457,7 +458,7 @@ fn xpath_type_name(t: i32) -> &'static str {
 }
 
 /// `SimpleXMLElement::xpath(string $expression)`.
-fn xpath(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn xpath(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -578,7 +579,7 @@ fn xpath(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 // ---- children / attributes ------------------------------------------------------------------
 
 /// `SimpleXMLElement::children(?string $namespaceOrPrefix = null, bool $isPrefix = false)`.
-fn children(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn children(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -605,7 +606,7 @@ fn children(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `SimpleXMLElement::attributes(?string $namespaceOrPrefix = null, bool $isPrefix = false)`.
-fn attributes(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn attributes(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -632,7 +633,7 @@ fn attributes(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `SimpleXMLElement::getName()`.
-fn get_name(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_name(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -649,7 +650,7 @@ fn get_name(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 // ---- mutation -------------------------------------------------------------------------------
 
 /// `SimpleXMLElement::addChild(qualifiedName, value = null, namespace = null)`.
-fn add_child(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn add_child(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -759,7 +760,7 @@ fn split_qname(qname: &[u8]) -> (Option<Vec<u8>>, Vec<u8>) {
 }
 
 /// `SimpleXMLElement::addAttribute(qualifiedName, value, namespace = null)`.
-fn add_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn add_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -848,7 +849,7 @@ fn count_helper(vm: &mut Vm, o: &ZObj) -> i64 {
 }
 
 /// `SimpleXMLElement::count()`.
-fn count(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn count(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -862,7 +863,7 @@ fn count(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 /// `SimpleXMLElement::rewind()`.
-fn rewind(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn rewind(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -875,7 +876,7 @@ fn rewind(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 /// `SimpleXMLElement::valid()`.
-fn valid(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn valid(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -884,7 +885,7 @@ fn valid(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 /// `SimpleXMLElement::current()`.
-fn current(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn current(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -897,7 +898,7 @@ fn current(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 /// `SimpleXMLElement::key()`.
-fn key(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn key(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -934,7 +935,7 @@ fn move_forward(vm: &mut Vm, o: &ZObj) {
 }
 
 /// `SimpleXMLElement::next()`.
-fn next(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn next(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -946,7 +947,7 @@ fn next(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 /// `SimpleXMLElement::hasChildren()`.
-fn has_children(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn has_children(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };
@@ -976,7 +977,7 @@ fn has_children(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 }
 
 /// `SimpleXMLElement::getChildren()`.
-fn get_children(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_children(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_sxe(vm) else {
         return Zval::Null;
     };

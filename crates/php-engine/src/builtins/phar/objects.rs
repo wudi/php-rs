@@ -3,6 +3,7 @@
 //! Messages and the order of checks follow phar_object.c verbatim: the phpt
 //! suite asserts `PharException` text byte for byte.
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -31,7 +32,7 @@ fn archive(vm: &mut Vm) -> Option<Rc<RefCell<Archive>>> {
     pstream::this_archive(vm)
 }
 
-fn bytes(vm: &mut Vm, args: &[Zval], i: usize) -> Vec<u8> {
+fn bytes(vm: &mut Vm, args: &CallArgs, i: usize) -> Vec<u8> {
     match args.get(i) {
         Some(v) => vm.zval_to_bytes_silent(&v.deref()),
         None => Vec::new(),
@@ -101,7 +102,7 @@ fn cache_contents(ar: &mut Archive, err: &mut Option<String>) {
 // ---- construction ------------------------------------------------------------------------
 
 /// `Phar::__construct` / `PharData::__construct`.
-fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -211,12 +212,12 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- static methods ----------------------------------------------------------------------
 
-fn api_version(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn api_version(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let _ = vm;
     Zval::from(super::API_VERSION)
 }
 
-fn can_compress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn can_compress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let method = if has_arg(args, 0) {
         crate::vm::ops::to_long(&arg(args, 0))
     } else {
@@ -229,11 +230,11 @@ fn can_compress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn can_write(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn can_write(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::Bool(!readonly(vm))
 }
 
-fn get_supported_compression(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_supported_compression(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut arr = crate::array::ZArray::new();
     if super::zlib_loaded(vm) {
         arr.push(Zval::from("GZ"));
@@ -244,7 +245,7 @@ fn get_supported_compression(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(arr)
 }
 
-fn get_supported_signatures(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_supported_signatures(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut arr = crate::array::ZArray::new();
     for n in ["MD5", "SHA-1", "SHA-256", "SHA-512"] {
         arr.push(Zval::from(n));
@@ -257,7 +258,7 @@ fn get_supported_signatures(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(arr)
 }
 
-fn create_default_stub(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn create_default_stub(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let index = if has_arg(args, 0) && !arg(args, 0).is_null() {
         bytes(vm, args, 0)
     } else {
@@ -304,7 +305,7 @@ pub fn default_stub(index: &[u8], web: &[u8]) -> ZStr {
     ZStr::new(filled.into_bytes())
 }
 
-fn running(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn running(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let return_phar = !has_arg(args, 0) || crate::vm::ops::truthy(&arg(args, 0));
     match pstream::current(vm) {
         Some(a) => {
@@ -326,7 +327,7 @@ fn running(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn is_valid_phar_filename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn is_valid_phar_filename(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let fname = bytes(vm, args, 0);
     let executable = !has_arg(args, 1) || crate::vm::ops::truthy(&arg(args, 1));
     vm.ext.phar.cwd = vm.cwd.as_bytes().to_vec();
@@ -341,7 +342,7 @@ fn is_valid_phar_filename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(info.ok)
 }
 
-fn unlink_archive(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn unlink_archive(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let fname = bytes(vm, args, 0);
     if fname.is_empty() {
         throw_phar(vm, "Unknown phar archive \"\"");
@@ -375,7 +376,7 @@ fn unlink_archive(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn load_phar(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn load_phar(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let fname = bytes(vm, args, 0);
     let alias = if has_arg(args, 1) && !arg(args, 1).is_null() {
         Some(bytes(vm, args, 1))
@@ -392,7 +393,7 @@ fn load_phar(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `Phar::mapPhar`: the running file is the archive.
-fn map_phar(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn map_phar(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let alias = if has_arg(args, 0) && !arg(args, 0).is_null() {
         Some(bytes(vm, args, 0))
     } else {
@@ -415,24 +416,24 @@ fn map_phar(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn intercept_file_funcs(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn intercept_file_funcs(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     // the file functions already route `phar://` through the wrapper, so the
     // interceptor has nothing left to install
     let _ = vm;
     Zval::Null
 }
 
-fn mount(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn mount(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let _ = vm;
     Zval::Null
 }
 
-fn mung_server(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn mung_server(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let _ = vm;
     Zval::Null
 }
 
-fn web_phar(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn web_phar(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let _ = vm;
     Zval::Null
 }
@@ -443,7 +444,7 @@ fn read_only_write_error(vm: &mut Vm, msg: &str) {
     throw_unexpected(vm, msg);
 }
 
-fn get_stub(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_stub(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -488,7 +489,7 @@ fn get_stub(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::from_slice(&raw[..halt]))
 }
 
-fn set_stub(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_stub(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -571,14 +572,14 @@ fn apply_stub(vm: &mut Vm, a: &Rc<RefCell<Archive>>, stub: &[u8]) {
     }
 }
 
-fn get_signature(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_signature(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
     pstream::signature_array(&a.borrow())
 }
 
-fn set_signature_algorithm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_signature_algorithm(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -623,14 +624,14 @@ fn set_signature_algorithm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn get_modified(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_modified(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
     Zval::Bool(a.borrow().is_modified)
 }
 
-fn is_file_format(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn is_file_format(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -644,7 +645,7 @@ fn is_file_format(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-fn is_compressed(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn is_compressed(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -658,7 +659,7 @@ fn is_compressed(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-fn is_writable(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn is_writable(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -675,7 +676,7 @@ fn is_writable(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_alias(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_alias(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -686,7 +687,7 @@ fn get_alias(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn get_path(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_path(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -694,7 +695,7 @@ fn get_path(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::from_slice(&f))
 }
 
-fn get_version(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_version(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -702,7 +703,7 @@ fn get_version(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::from(v)
 }
 
-fn set_alias(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_alias(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -754,7 +755,7 @@ fn set_alias(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn start_buffering(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn start_buffering(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -762,14 +763,14 @@ fn start_buffering(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn is_buffering(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn is_buffering(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
     Zval::Bool(a.borrow().donotflush)
 }
 
-fn stop_buffering(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn stop_buffering(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -782,7 +783,7 @@ fn stop_buffering(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn count(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn count(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -790,7 +791,7 @@ fn count(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Long(n as i64)
 }
 
-fn delete(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn delete(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -825,14 +826,14 @@ fn delete(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn has_metadata(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn has_metadata(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
     Zval::Bool(a.borrow().metadata.is_some())
 }
 
-fn get_metadata(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_metadata(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -853,7 +854,7 @@ fn get_metadata(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     v
 }
 
-fn metadata_options(vm: &mut Vm, args: &mut [Zval]) -> Option<Rc<crate::array::ZArray>> {
+fn metadata_options(vm: &mut Vm, args: &mut CallArgs) -> Option<Rc<crate::array::ZArray>> {
     if has_arg(args, 0) && !arg(args, 0).is_null() {
         let v = arg(args, 0);
         let _ = vm;
@@ -864,7 +865,7 @@ fn metadata_options(vm: &mut Vm, args: &mut [Zval]) -> Option<Rc<crate::array::Z
     None
 }
 
-fn set_metadata(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_metadata(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -885,7 +886,7 @@ fn set_metadata(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn del_metadata(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn del_metadata(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -905,7 +906,7 @@ fn del_metadata(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn offset_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -927,7 +928,7 @@ fn offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn offset_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -986,7 +987,7 @@ fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn offset_set(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -1045,7 +1046,7 @@ fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn offset_unset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -1128,7 +1129,7 @@ fn add_file(vm: &mut Vm, a: &Rc<RefCell<Archive>>, name: &[u8], content: &[u8]) 
     do_flush(vm, a);
 }
 
-fn add_empty_dir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn add_empty_dir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -1173,7 +1174,7 @@ fn now_secs() -> u32 {
         .unwrap_or(0)
 }
 
-fn add_file_php(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn add_file_php(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -1207,7 +1208,7 @@ fn add_file_php(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn add_from_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn add_from_string(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -1217,7 +1218,7 @@ fn add_from_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn copy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn copy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -1304,7 +1305,7 @@ fn compression_available(vm: &mut Vm, flags: u32, scope: &str) -> bool {
     true
 }
 
-fn compress_files(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn compress_files(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -1373,7 +1374,7 @@ fn compress_files(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn decompress_files(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn decompress_files(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -1408,17 +1409,17 @@ fn decompress_files(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn compress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn compress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     whole_archive_compression(vm, args, true)
 }
 
-fn decompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn decompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     whole_archive_compression(vm, args, false)
 }
 
 /// `Phar::compress` / `Phar::decompress`, which convert the archive to a
 /// companion file and hand back a new object.
-fn whole_archive_compression(vm: &mut Vm, args: &mut [Zval], compress: bool) -> Zval {
+fn whole_archive_compression(vm: &mut Vm, args: &mut CallArgs, compress: bool) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -1756,15 +1757,15 @@ fn default_ext(is_zip: bool, is_tar: bool, is_data: bool, flags: u32) -> Vec<u8>
     s.to_vec()
 }
 
-fn convert_to_executable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn convert_to_executable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     convert_format(vm, args, false)
 }
 
-fn convert_to_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn convert_to_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     convert_format(vm, args, true)
 }
 
-fn convert_format(vm: &mut Vm, args: &mut [Zval], to_data: bool) -> Zval {
+fn convert_format(vm: &mut Vm, args: &mut CallArgs, to_data: bool) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -1867,7 +1868,7 @@ fn convert_format(vm: &mut Vm, args: &mut [Zval], to_data: bool) -> Zval {
 
 // ---- buildFromDirectory / buildFromIterator ----------------------------------------------
 
-fn build_from_directory(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn build_from_directory(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -1918,7 +1919,7 @@ fn build_from_directory(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn build_from_iterator(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn build_from_iterator(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -2084,7 +2085,7 @@ fn add_file_quiet(a: &Rc<RefCell<Archive>>, name: &[u8], content: &[u8]) {
 
 // ---- setDefaultStub ----------------------------------------------------------------------
 
-fn set_default_stub(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_default_stub(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -2121,7 +2122,7 @@ fn set_default_stub(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- extractTo ---------------------------------------------------------------------------
 
-fn extract_to(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn extract_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
@@ -2281,7 +2282,7 @@ fn entry_raw(a: &Rc<RefCell<Archive>>, name: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-fn fi_get_content(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn fi_get_content(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
@@ -2308,7 +2309,7 @@ fn fi_get_content(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     }
 }
 
-fn fi_get_size(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn fi_get_size(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
@@ -2325,7 +2326,7 @@ fn fi_get_size(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     }
 }
 
-fn fi_get_compressed_size(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn fi_get_compressed_size(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
@@ -2336,7 +2337,7 @@ fn fi_get_compressed_size(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     }
 }
 
-fn fi_get_crc32(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn fi_get_crc32(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
@@ -2347,7 +2348,7 @@ fn fi_get_crc32(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     }
 }
 
-fn fi_is_crc_checked(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn fi_is_crc_checked(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
@@ -2355,7 +2356,7 @@ fn fi_is_crc_checked(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(ok)
 }
 
-fn fi_get_phar_flags(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn fi_get_phar_flags(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
@@ -2363,7 +2364,7 @@ fn fi_get_phar_flags(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Long(flags as i64)
 }
 
-fn fi_is_compressed(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fi_is_compressed(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
@@ -2375,7 +2376,7 @@ fn fi_is_compressed(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(flags & PHAR_ENT_COMPRESSION_MASK != PHAR_ENT_COMPRESSED_NONE)
 }
 
-fn fi_has_metadata(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn fi_has_metadata(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
@@ -2383,7 +2384,7 @@ fn fi_has_metadata(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(has)
 }
 
-fn fi_get_metadata(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fi_get_metadata(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
@@ -2400,7 +2401,7 @@ fn fi_get_metadata(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
-fn fi_set_metadata(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fi_set_metadata(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
@@ -2421,7 +2422,7 @@ fn fi_set_metadata(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn fi_del_metadata(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn fi_del_metadata(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
@@ -2438,7 +2439,7 @@ fn fi_del_metadata(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn fi_chmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fi_chmod(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
@@ -2463,7 +2464,7 @@ fn fi_chmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn fi_compress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fi_compress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
@@ -2517,7 +2518,7 @@ fn fi_compress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn fi_decompress(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn fi_decompress(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
@@ -2564,7 +2565,7 @@ fn set_entry_compression(
     Ok(())
 }
 
-fn fi_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fi_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2640,7 +2641,7 @@ const ARCHIVE_METHODS: &[(&str, BuiltinFn)] = &[
     ("webphar", web_phar),
 ];
 
-fn noop(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn noop(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::Null
 }
 

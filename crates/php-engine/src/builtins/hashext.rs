@@ -2,6 +2,7 @@
 //! `HashContext`. Algorithms come from the `allthehashes` crate; the ones it
 //! lacks (murmur3, xxhash) use their own crates.
 
+use crate::args::Arguments as CallArgs;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -258,22 +259,22 @@ fn hmac(algo: &str, block: usize, key: &[u8], data: &[u8]) -> Vec<u8> {
     digest(algo, &msg)
 }
 
-fn s(vm: &mut Vm, args: &[Zval], i: usize) -> Vec<u8> {
-    match args.get(i) {
+fn s(vm: &mut Vm, args: &CallArgs, i: usize) -> Vec<u8> {
+    match args.get(i).as_deref() {
         Some(Zval::Str(s)) => s.to_vec(),
         Some(v) => vm.zval_to_bytes_silent(v),
         None => Vec::new(),
     }
 }
 
-fn raw_flag(args: &[Zval], i: usize) -> bool {
+fn raw_flag(args: &CallArgs, i: usize) -> bool {
     has_arg(args, i) && crate::vm::ops::truthy(&arg(args, i))
 }
 
 /// Resolve the algorithm argument, raising the documented ValueError.
 fn fetch(
     vm: &mut Vm,
-    args: &[Zval],
+    args: &CallArgs,
     crypto_only: bool,
     argno: usize,
 ) -> Option<(&'static str, usize, usize)> {
@@ -300,11 +301,12 @@ fn fetch(
     }
 }
 
-fn hash(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hash(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((algo, ..)) = fetch(vm, args, false, 1) else {
         return Zval::Null;
     };
-    let data = match args.get(1) {
+    let data_arg = args.get(1);
+    let data = match data_arg.as_deref() {
         Some(Zval::Str(data)) => Cow::Borrowed(data.as_bytes()),
         value => Cow::Owned(value.map_or_else(Vec::new, |v| vm.zval_to_bytes_silent(v))),
     };
@@ -319,7 +321,7 @@ fn hash(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     out(digest_opts(algo, &data, &o), raw_flag(args, 2))
 }
 
-fn hash_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hash_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((algo, ..)) = fetch(vm, args, false, 1) else {
         return Zval::Null;
     };
@@ -338,7 +340,7 @@ fn hash_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn hash_hmac(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hash_hmac(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((algo, _, block)) = fetch(vm, args, true, 1) else {
         return Zval::Null;
     };
@@ -347,7 +349,7 @@ fn hash_hmac(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     out(hmac(algo, block, &key, &data), raw_flag(args, 3))
 }
 
-fn hash_hmac_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hash_hmac_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((algo, _, block)) = fetch(vm, args, true, 1) else {
         return Zval::Null;
     };
@@ -363,11 +365,11 @@ fn hash_hmac_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn hash_algos(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn hash_algos(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::arr(ALGOS.iter().map(|a| Zval::from(a.0)).collect())
 }
 
-fn hash_hmac_algos(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn hash_hmac_algos(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::arr(
         ALGOS
             .iter()
@@ -432,7 +434,7 @@ fn pbkdf2(
     v
 }
 
-fn hash_pbkdf2(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hash_pbkdf2(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((algo, digest_size, block)) = fetch(vm, args, true, 1) else {
         return Zval::Null;
     };
@@ -469,7 +471,7 @@ fn hash_pbkdf2(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(v))
 }
 
-fn hash_hkdf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hash_hkdf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((algo, digest_size, block)) = fetch(vm, args, true, 1) else {
         return Zval::Null;
     };
@@ -512,7 +514,7 @@ fn hash_hkdf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(out))
 }
 
-fn hash_equals(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hash_equals(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // strict strings only: no coercion, null is rejected (ext/hash/hash.c:1119)
     for i in 0..2 {
         let v = arg(args, i).clone();
@@ -566,7 +568,7 @@ fn with_ctx<R>(o: &ZObj, f: impl FnOnce(&mut HashCtx) -> R) -> Option<R> {
     o.native::<RefCell<HashCtx>, R>(|c| f(&mut c.borrow_mut()))
 }
 
-fn hash_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hash_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((algo, _, block)) = fetch(vm, args, false, 1) else {
         return Zval::Null;
     };
@@ -614,7 +616,7 @@ fn hash_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(ctx)
 }
 
-fn ctx_from(vm: &mut Vm, args: &[Zval]) -> Option<ZObj> {
+fn ctx_from(vm: &mut Vm, args: &CallArgs) -> Option<ZObj> {
     let o = match arg(args, 0).deref() {
         Zval::Obj(o) if with_ctx(&o, |_| ()).is_some() => o,
         _ => {
@@ -630,7 +632,7 @@ fn ctx_from(vm: &mut Vm, args: &[Zval]) -> Option<ZObj> {
     Some(o)
 }
 
-fn hash_update(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hash_update(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ctx_from(vm, args) else {
         return Zval::Null;
     };
@@ -646,7 +648,7 @@ fn ctx_digest(c: &HashCtx) -> Vec<u8> {
     }
 }
 
-fn hash_final(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hash_final(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ctx_from(vm, args) else {
         return Zval::Null;
     };
@@ -659,7 +661,7 @@ fn hash_final(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     out(d, raw)
 }
 
-fn hash_copy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hash_copy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ctx_from(vm, args) else {
         return Zval::Null;
     };
@@ -686,7 +688,7 @@ fn hash_copy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(copy)
 }
 
-fn hash_update_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hash_update_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ctx_from(vm, args) else {
         return Zval::Null;
     };
@@ -722,7 +724,7 @@ fn hash_update_stream(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(n)
 }
 
-fn hash_update_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hash_update_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ctx_from(vm, args) else {
         return Zval::Null;
     };
@@ -736,7 +738,7 @@ fn hash_update_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn hash_context_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn hash_context_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let o = match vm.this() {
         Some(o) => o,
         None => return Zval::Null,
@@ -814,7 +816,7 @@ pub fn clone_ctx(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     }))))
 }
 
-fn hash_context_debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn hash_context_debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let algo = vm
         .this()
         .and_then(|o| with_ctx(&o, |c| c.algo))
@@ -824,7 +826,7 @@ fn hash_context_debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn hash_context_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hash_context_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -925,7 +927,7 @@ fn hash_context_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn hash_context_construct(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn hash_context_construct(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     vm.throw_error(
         "Error",
         "Illegal call to private/final constructor".to_string(),
@@ -1011,7 +1013,7 @@ fn mhash_algo(arg: &Zval) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn mhash(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mhash(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_, algo)) = mhash_algo(&arg(args, 0)) else {
         return Zval::Bool(false);
     };
@@ -1032,18 +1034,18 @@ fn mhash(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(d))
 }
 
-fn mhash_get_hash_name(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mhash_get_hash_name(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     match mhash_algo(&arg(args, 0)) {
         Some((name, _)) => Zval::from(name),
         None => Zval::Bool(false),
     }
 }
 
-fn mhash_count(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn mhash_count(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Long(MHASH_TO_HASH.len() as i64 - 1)
 }
 
-fn mhash_get_block_size(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mhash_get_block_size(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // the C code reports `ops->digest_size`
     match mhash_algo(&arg(args, 0)).and_then(|(_, a)| algo_info(a.as_bytes())) {
         Some((_, digest_size, ..)) => Zval::Long(digest_size as i64),
@@ -1053,7 +1055,7 @@ fn mhash_get_block_size(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `mhash_keygen_s2k`: OpenSSL's EVP_BytesToKey-style salt derivation, repeated
 /// `i` times with `i` leading NUL bytes.
-fn mhash_keygen_s2k(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mhash_keygen_s2k(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let bytes = match &arg(args, 3) {
         Zval::Long(l) => *l,
         _ => 0,

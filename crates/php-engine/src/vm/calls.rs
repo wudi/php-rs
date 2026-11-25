@@ -1,6 +1,8 @@
 //! Calls: INIT_*/SEND_*/DO_FCALL, RECV, RETURN, callables, and calling
 //! user code from builtins.
 
+#![forbid(unsafe_code)]
+
 use std::rc::Rc;
 
 use super::objects::MethodLookup;
@@ -1429,7 +1431,7 @@ impl Vm {
         // output (e.g. a trigger_error warning) is still produced.
         if self.delayed_oom.is_some() && matches!(call.func.body, FuncBody::User(_)) {
             let mut f = Frame::new(call.func.clone(), None);
-            f.args = call.args.clone();
+            f.args = call.args.clone().into();
             f.num_args = f.args.len() as u32;
             f.this = call.this.clone();
             f.call_line = self.frames[fi].line();
@@ -1640,7 +1642,7 @@ impl Vm {
                     f.closure = Some(c);
                 }
                 f.num_args = args.len() as u32;
-                f.args = args;
+                f.args = args.into();
                 f.named_extra = call.named.take();
                 f.call_line = self.frames.get(fi).map(|x| x.line()).unwrap_or(0);
                 if call.is_ctor {
@@ -1686,8 +1688,9 @@ impl Vm {
                         return None;
                     }
                 }
-                let args_ptr: *mut [Zval] = &mut self.frames[idx].args[..];
-                let r = h(self, unsafe { &mut *args_ptr });
+                let mut args = self.frames[idx].args.share();
+                let r = h(self, &mut args);
+                drop(args);
                 // `ZEND_VM_FCALL_INTERRUPT_CHECK` runs after the internal
                 // call, with its frame still on the stack for the trace. An
                 // earlier queued OOM is reported here, not before the call.
@@ -1755,7 +1758,7 @@ impl Vm {
                 // only a constructor frame keeps its args alive; an extra clone
                 // here would postpone the args' release past `$this`'s
                 let ctor_args = if self.frames[idx].ctor_this.is_some() {
-                    self.frames[idx].args.clone()
+                    self.frames[idx].args.to_vec()
                 } else {
                     Vec::new()
                 };
@@ -1807,9 +1810,16 @@ impl Vm {
     pub(crate) fn release_failed_ctor(&mut self, o: &ZObj, fi: usize) {
         o.set_flag(crate::object::oflags::DESTRUCTOR_CALLED);
         if let Some(caller) = self.frames.get_mut(fi) {
-            for v in caller.slots.iter_mut().chain(caller.args.iter_mut()) {
+            for v in &mut caller.slots {
                 if matches!(v, Zval::Obj(x) if crate::object::ZObj::ptr_eq(x, o)) {
                     *v = Zval::Undef;
+                }
+            }
+            for i in 0..caller.args.len() {
+                if caller.args.get(i).is_some_and(
+                    |v| matches!(&*v, Zval::Obj(x) if crate::object::ZObj::ptr_eq(x, o)),
+                ) {
+                    drop(caller.args.replace(i, Zval::Undef));
                 }
             }
         }
@@ -2096,7 +2106,7 @@ impl Vm {
             }
         }
         for i in 0..n.min(nparams) {
-            if self.frames[idx].args[i].is_undef() {
+            if self.frames[idx].args.at(i).is_undef() {
                 let p = &func.params[i];
                 if crate::builtins::zpp_unknown_default(p) {
                     self.throw_error(
@@ -2119,7 +2129,7 @@ impl Vm {
                         let Some(v) = v else {
                             return false;
                         };
-                        self.frames[idx].args[i] = v;
+                        drop(self.frames[idx].args.replace(i, v));
                     }
                     None => {
                         self.throw_error(
@@ -2176,7 +2186,7 @@ impl Vm {
             }
             // ZPP's NUL check runs after the coercion, before the native body
             if bundled && crate::builtins::zpp_path_arg(func, i + 1) {
-                if let Zval::Str(s) = self.frames[idx].args[i].deref() {
+                if let Zval::Str(s) = self.frames[idx].args.at(i).deref() {
                     if s.as_bytes().contains(&0) {
                         self.arg_value_error(i + 1, "must not contain any null bytes");
                         return false;
@@ -2196,7 +2206,7 @@ impl Vm {
                 (None, None) => continue,
             };
             // already the declared type: skip the coercion/error scaffolding
-            if over.is_none() && t.accepts_scalar(self.frames[idx].args[i].ty()) {
+            if over.is_none() && t.accepts_scalar(self.frames[idx].args.at(i).ty()) {
                 continue;
             }
             // the declared arginfo type, for the null deprecation message
@@ -2205,7 +2215,7 @@ impl Vm {
             let declared = p.ty.as_ref().map(|d| d.to_string_plain());
             // the frame keeps the arg: a trace rendered by the type error
             // below reads it
-            let v = self.frames[idx].args[i].clone();
+            let v = self.frames[idx].args.at(i).to_value();
             let declared_native_ref = by_ref && !bundled;
             let dereferenced;
             let checked = if declared_native_ref
@@ -2235,7 +2245,7 @@ impl Vm {
                         (&v, &nv),
                         (Zval::Obj(a), Zval::Obj(b)) if crate::object::ZObj::ptr_eq(a, b)
                     );
-                    let old = std::mem::replace(&mut self.frames[idx].args[i], nv);
+                    let old = self.frames[idx].args.replace(i, nv).unwrap().into_value();
                     if same {
                         if let Zval::Obj(o) = old {
                             o.drop_borrow();
@@ -2333,7 +2343,7 @@ impl Vm {
             _ => {
                 // variadic: collect the remaining args. The frame keeps them
                 // too, like Zend's extra-arg slots (`func_get_args` reads them).
-                let extra = self.frames[fi].args.clone();
+                let extra = self.frames[fi].args.to_vec();
                 // keep the names on the frame so backtraces still list them
                 let named = self.frames[fi].named_extra.clone();
                 let mut arr = ZArray::new();
@@ -2749,10 +2759,15 @@ impl Vm {
 
     /// Positional values plus the running builtin's extra named parameters
     /// (`Z_PARAM_VARIADIC_WITH_NAMED`).
-    pub fn with_extra_named(&self, positional: &[Zval]) -> ZArray {
+    pub fn with_extra_named<I>(&self, positional: I) -> ZArray
+    where
+        I: IntoIterator,
+        I::Item: std::borrow::Borrow<Zval>,
+    {
         let mut a = ZArray::new();
-        for (i, v) in positional.iter().enumerate() {
-            a.set(Key::Int(i as i64), v.clone());
+        for (i, v) in positional.into_iter().enumerate() {
+            let value: &Zval = std::borrow::Borrow::borrow(&v);
+            a.set(Key::Int(i as i64), value.clone());
         }
         if let Some(n) = self.frames.last().and_then(|f| f.named_extra.as_deref()) {
             for (k, v) in n.iter() {

@@ -3,6 +3,7 @@
 //! two ext/standard callbacks that collect the result (`basic_functions.c`).
 
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -1509,7 +1510,7 @@ fn mode_of(_vm: &mut Vm, v: &Zval) -> i64 {
     crate::vm::ops::to_long(v)
 }
 
-fn parse_ini_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn parse_ini_string(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let src = vm.zval_to_bytes_silent(&arg(args, 0));
     let sections = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     let mode = if has_arg(args, 2) {
@@ -1523,7 +1524,7 @@ fn parse_ini_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn parse_ini_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn parse_ini_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     if path.is_empty() {
         vm.arg_value_error(1, "must not be empty");

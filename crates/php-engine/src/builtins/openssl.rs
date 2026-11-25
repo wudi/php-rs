@@ -8,6 +8,7 @@
 
 #![allow(non_camel_case_types, non_snake_case)]
 
+use crate::args::Arguments as CallArgs;
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
 use std::rc::Rc;
 
@@ -355,15 +356,15 @@ fn warn(vm: &mut Vm, msg: impl AsRef<str>) {
     vm.warn(format!("{name}(): {}", msg.as_ref()));
 }
 
-fn bytes_of(vm: &mut Vm, args: &[Zval], i: usize) -> Vec<u8> {
-    match args.get(i) {
+fn bytes_of(vm: &mut Vm, args: &CallArgs, i: usize) -> Vec<u8> {
+    match args.get(i).as_deref() {
         Some(Zval::Str(s)) => s.to_vec(),
         Some(v) => vm.zval_to_bytes_silent(v),
         None => Vec::new(),
     }
 }
 
-fn long_of(args: &[Zval], i: usize, default: i64) -> i64 {
+fn long_of(args: &CallArgs, i: usize, default: i64) -> i64 {
     match args.get(i) {
         Some(v) if !v.is_undef() => crate::vm::ops::to_long(&v.deref()),
         _ => default,
@@ -371,8 +372,8 @@ fn long_of(args: &[Zval], i: usize, default: i64) -> i64 {
 }
 
 /// `ZEND_TRY_ASSIGN_REF_*`: assign an out parameter, ignoring a non-reference.
-fn set_ref(args: &[Zval], i: usize, v: Zval) {
-    if let Some(Zval::Ref(r)) = args.get(i) {
+fn set_ref(args: &CallArgs, i: usize, v: Zval) {
+    if let Some(Zval::Ref(r)) = args.get(i).as_deref() {
         r.set(v);
     }
 }
@@ -738,7 +739,7 @@ fn new_cipher_ctx() -> Option<*mut sys::EVP_CIPHER_CTX> {
 
 // ---- openssl_encrypt / openssl_decrypt ---------------------------------------------------------------
 
-fn openssl_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_encrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = bytes_of(vm, args, 0);
     let method = bytes_of(vm, args, 1);
     let password = bytes_of(vm, args, 2);
@@ -754,7 +755,7 @@ fn openssl_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .map(|f| f.num_args as usize)
         .unwrap_or(args.len());
     let tag_arg = if nargs >= 6 {
-        args.get(5).cloned()
+        args.get(5).as_deref().cloned()
     } else {
         None
     };
@@ -816,14 +817,14 @@ fn openssl_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(result)
 }
 
-fn openssl_decrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_decrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = bytes_of(vm, args, 0);
     let method = bytes_of(vm, args, 1);
     let password = bytes_of(vm, args, 2);
     let options = long_of(args, 3, 0);
     let iv = bytes_of(vm, args, 4);
     // `s!` — null means no tag
-    let tag = match args.get(5) {
+    let tag = match args.get(5).as_deref() {
         Some(Zval::Null) | None => None,
         Some(Zval::Str(s)) => Some(s.to_vec()),
         Some(v) => Some(vm.zval_to_bytes_silent(&v.deref())),
@@ -876,7 +877,7 @@ fn openssl_decrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn openssl_cipher_iv_length(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_cipher_iv_length(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let method = bytes_of(vm, args, 0);
     if method.is_empty() {
         vm.arg_value_error(1, "must not be empty");
@@ -891,7 +892,7 @@ fn openssl_cipher_iv_length(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(len as i64)
 }
 
-fn openssl_cipher_key_length(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_cipher_key_length(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let method = bytes_of(vm, args, 0);
     if method.is_empty() {
         vm.arg_value_error(1, "must not be empty");
@@ -922,7 +923,7 @@ extern "C" fn md_name_alias_cb(name: *const ObjName, arg: *mut c_void) {
     out.push(s.to_bytes().to_vec());
 }
 
-fn openssl_get_md_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_get_md_methods(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let aliases = has_arg(args, 0) && crate::vm::ops::truthy(&arg(args, 0));
     let mut names: Vec<Vec<u8>> = Vec::new();
     let cb = if aliases {
@@ -962,7 +963,7 @@ extern "C" fn cipher_alias_all_cb(cipher: *mut sys::EVP_CIPHER, arg: *mut c_void
     unsafe { EVP_CIPHER_names_do_all(cipher, cipher_alias_cb, arg) };
 }
 
-fn openssl_get_cipher_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_get_cipher_methods(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let aliases = has_arg(args, 0) && crate::vm::ops::truthy(&arg(args, 0));
     let mut names: Vec<Vec<u8>> = Vec::new();
     let cb = if aliases {
@@ -982,7 +983,7 @@ fn openssl_get_cipher_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(ZArray::from_list(names.into_iter().map(zs).collect()))
 }
 
-fn openssl_get_curve_names(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn openssl_get_curve_names(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut curves: Vec<EcBuiltinCurve> = Vec::new();
     let n = unsafe { EC_get_builtin_curves(std::ptr::null_mut(), 0) };
     curves.reserve(n);
@@ -1008,7 +1009,7 @@ fn openssl_get_curve_names(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 // ---- digest / pbkdf2 / random ------------------------------------------------------------------------
 
-fn openssl_digest(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_digest(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = bytes_of(vm, args, 0);
     let method = bytes_of(vm, args, 1);
     let raw = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
@@ -1039,7 +1040,7 @@ fn openssl_digest(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_pbkdf2(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_pbkdf2(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let password = bytes_of(vm, args, 0);
     let salt = bytes_of(vm, args, 1);
     let key_length = long_of(args, 2, 0);
@@ -1081,7 +1082,7 @@ fn openssl_pbkdf2(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_random_pseudo_bytes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_random_pseudo_bytes(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let len = long_of(args, 0, 0);
     if len <= 0 {
         vm.arg_value_error(1, "must be greater than 0");
@@ -1106,7 +1107,7 @@ fn openssl_random_pseudo_bytes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(buf)
 }
 
-fn openssl_error_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn openssl_error_string(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     store_errors(vm);
     match vm.ext.openssl_errors.pop_front() {
         Some(code) if code != 0 => zs(copy_err_string(code).into_bytes()),
@@ -1114,7 +1115,7 @@ fn openssl_error_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_get_cert_locations(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn openssl_get_cert_locations(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut a = ZArray::new();
     let push_str = |a: &mut ZArray, k: &str, p: *const c_char| {
         let v = if p.is_null() {
@@ -2622,8 +2623,8 @@ fn pkey_from_zval(
 
 // ---- openssl_pkey_* --------------------------------------------------------------------------------
 
-fn openssl_pkey_new(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let opts = match args.first() {
+fn openssl_pkey_new(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let opts = match args.first().as_deref() {
         Some(Zval::Arr(a)) => Some(a.clone()),
         _ => None,
     };
@@ -2745,13 +2746,13 @@ fn bio_mem(bio: *mut sys::BIO) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(p as *const u8, len as usize) }.to_vec()
 }
 
-fn openssl_pkey_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let key_arg = args.first().cloned().unwrap_or(Zval::Null);
-    let pass = match args.get(2) {
+fn openssl_pkey_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let key_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
+    let pass = match args.get(2).as_deref() {
         Some(Zval::Str(s)) => Some(s.to_vec()),
         _ => None,
     };
-    let opts = match args.get(3) {
+    let opts = match args.get(3).as_deref() {
         Some(Zval::Arr(a)) => Some(a.clone()),
         _ => None,
     };
@@ -2776,14 +2777,14 @@ fn openssl_pkey_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_pkey_export_to_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let key_arg = args.first().cloned().unwrap_or(Zval::Null);
+fn openssl_pkey_export_to_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let key_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     let filename = bytes_of(vm, args, 1);
-    let pass = match args.get(2) {
+    let pass = match args.get(2).as_deref() {
         Some(Zval::Str(s)) => Some(s.to_vec()),
         _ => None,
     };
-    let opts = match args.get(3) {
+    let opts = match args.get(3).as_deref() {
         Some(Zval::Arr(a)) => Some(a.clone()),
         _ => None,
     };
@@ -2810,16 +2811,16 @@ fn openssl_pkey_export_to_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(write_openssl_file_arg(vm, &filename, &bytes, false, 2))
 }
 
-fn openssl_pkey_get_public(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let v = args.first().cloned().unwrap_or(Zval::Null);
+fn openssl_pkey_get_public(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let v = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     match pkey_from_zval(vm, &v, true, None, 1) {
         Some(k) => new_pkey_obj(vm, k, false),
         None => Zval::Bool(false),
     }
 }
 
-fn openssl_pkey_get_private(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let v = args.first().cloned().unwrap_or(Zval::Null);
+fn openssl_pkey_get_private(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let v = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     // the C initialises $passphrase to "" (never NULL) when it is omitted, so an encrypted
     // key fails cleanly instead of hitting OpenSSL's interactive tty prompt
     let nargs = vm
@@ -2827,7 +2828,7 @@ fn openssl_pkey_get_private(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .last()
         .map(|f| f.num_args as usize)
         .unwrap_or(args.len());
-    let pass = match args.get(1) {
+    let pass = match args.get(1).as_deref() {
         Some(Zval::Str(s)) => Some(s.to_vec()),
         _ if nargs < 2 => Some(Vec::new()),
         _ => None,
@@ -2838,7 +2839,7 @@ fn openssl_pkey_get_private(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_pkey_free(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn openssl_pkey_free(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     // Zend's implementation only validates the argument.
     Zval::Null
 }
@@ -2893,8 +2894,8 @@ fn utf8_param(pkey: *mut sys::EVP_PKEY, name: &CStr) -> Option<Vec<u8>> {
     (ok > 0).then(|| buf[..len.min(buf.len())].to_vec())
 }
 
-fn openssl_pkey_get_details(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Some((pkey, _)) = args.first().and_then(pkey_of) else {
+fn openssl_pkey_get_details(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let Some((pkey, _)) = args.first().as_deref().and_then(pkey_of) else {
         return Zval::Bool(false);
     };
     let bio = unsafe { sys::BIO_new(sys::BIO_s_mem()) };
@@ -3061,9 +3062,9 @@ fn pkey_derive(
     Some(out)
 }
 
-fn openssl_pkey_derive(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let pub_arg = args.first().cloned().unwrap_or(Zval::Null);
-    let priv_arg = args.get(1).cloned().unwrap_or(Zval::Null);
+fn openssl_pkey_derive(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let pub_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
+    let priv_arg = args.get(1).as_deref().cloned().unwrap_or(Zval::Null);
     if vm.frames.last().map(|f| f.num_args as usize) == Some(3) {
         vm.deprecated(format!(
             "{}(): the $key_length parameter is deprecated as it is either ignored or truncates the key",
@@ -3093,9 +3094,9 @@ fn openssl_pkey_derive(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_dh_compute_key(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_dh_compute_key(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let pub_str = bytes_of(vm, args, 0);
-    let Some((pkey, _)) = args.get(1).and_then(pkey_of) else {
+    let Some((pkey, _)) = args.get(1).as_deref().and_then(pkey_of) else {
         return Zval::Bool(false);
     };
     if unsafe { EVP_PKEY_get_base_id(pkey) } != EVP_PKEY_DH {
@@ -3174,9 +3175,9 @@ fn setup_rsa_padding(
     true
 }
 
-fn openssl_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_sign(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = bytes_of(vm, args, 0);
-    let key_arg = args.get(2).cloned().unwrap_or(Zval::Null);
+    let key_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
     let padding = long_of(args, 4, 0);
     let Some(pkey) = pkey_from_zval(vm, &key_arg, false, Some(b""), 3) else {
         if vm.exception.is_none() {
@@ -3187,9 +3188,9 @@ fn openssl_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         return Zval::Bool(false);
     };
-    let md = md_from_arg(vm, args.get(3));
+    let md = md_from_arg(vm, args.get(3).as_deref());
     let can_default_digest = true;
-    let method_is_zero = match args.get(3) {
+    let method_is_zero = match args.get(3).as_deref() {
         Some(Zval::Str(_)) => false,
         Some(v) => crate::vm::ops::to_long(&v.deref()) == 0,
         None => false,
@@ -3257,13 +3258,13 @@ fn openssl_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn openssl_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_verify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = bytes_of(vm, args, 0);
     let sig = bytes_of(vm, args, 1);
-    let key_arg = args.get(2).cloned().unwrap_or(Zval::Null);
+    let key_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
     let padding = long_of(args, 4, 0);
-    let md = md_from_arg(vm, args.get(3));
-    let method_is_zero = match args.get(3) {
+    let md = md_from_arg(vm, args.get(3).as_deref());
+    let method_is_zero = match args.get(3).as_deref() {
         Some(Zval::Str(_)) => false,
         Some(v) => crate::vm::ops::to_long(&v.deref()) == 0,
         None => false,
@@ -3351,7 +3352,7 @@ fn set_rsa_padding_and_digest(
 
 fn rsa_op(
     vm: &mut Vm,
-    args: &mut [Zval],
+    args: &mut CallArgs,
     public: bool,
     encrypt: bool,
     init: unsafe extern "C" fn(*mut sys::EVP_PKEY_CTX) -> c_int,
@@ -3364,9 +3365,9 @@ fn rsa_op(
     ) -> c_int,
 ) -> Zval {
     let data = bytes_of(vm, args, 0);
-    let key_arg = args.get(2).cloned().unwrap_or(Zval::Null);
+    let key_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
     let padding = long_of(args, 3, RSA_PKCS1_PADDING as i64);
-    let digest = match args.get(4) {
+    let digest = match args.get(4).as_deref() {
         Some(Zval::Str(s)) => {
             if s.as_bytes().contains(&0) {
                 vm.arg_value_error(5, "must not contain any null bytes");
@@ -3456,7 +3457,7 @@ fn rsa_op(
     }
 }
 
-fn openssl_private_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_private_encrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     rsa_op(
         vm,
         args,
@@ -3467,7 +3468,7 @@ fn openssl_private_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
-fn openssl_private_decrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_private_decrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     rsa_op(
         vm,
         args,
@@ -3478,7 +3479,7 @@ fn openssl_private_decrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
-fn openssl_public_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_public_encrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     rsa_op(
         vm,
         args,
@@ -3489,7 +3490,7 @@ fn openssl_public_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
-fn openssl_public_decrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_public_decrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     rsa_op(
         vm,
         args,
@@ -3523,11 +3524,11 @@ fn x509_export_bytes(vm: &mut Vm, cert: *mut sys::X509, notext: bool) -> Option<
     Some(out)
 }
 
-fn openssl_x509_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let cert_arg = args.first().cloned().unwrap_or(Zval::Null);
+fn openssl_x509_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let cert_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     let notext = args
         .get(2)
-        .map(|v| crate::vm::ops::truthy(v))
+        .map(|v| crate::vm::ops::truthy(&v))
         .unwrap_or(true);
     let Some(cert) = x509_from_param(&cert_arg, vm) else {
         warn(vm, "X.509 Certificate cannot be retrieved");
@@ -3617,12 +3618,12 @@ fn write_openssl_file_arg(
     false
 }
 
-fn openssl_x509_export_to_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let cert_arg = args.first().cloned().unwrap_or(Zval::Null);
+fn openssl_x509_export_to_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let cert_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     let filename = bytes_of(vm, args, 1);
     let notext = args
         .get(2)
-        .map(|v| crate::vm::ops::truthy(v))
+        .map(|v| crate::vm::ops::truthy(&v))
         .unwrap_or(true);
     let Some(cert) = x509_from_param(&cert_arg, vm) else {
         warn(vm, "X.509 Certificate cannot be retrieved");
@@ -3639,15 +3640,15 @@ fn openssl_x509_export_to_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(write_openssl_file(vm, &filename, &bytes, true))
 }
 
-fn openssl_x509_fingerprint(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let cert_arg = args.first().cloned().unwrap_or(Zval::Null);
-    let method = match args.get(1) {
+fn openssl_x509_fingerprint(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let cert_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
+    let method = match args.get(1).as_deref() {
         Some(Zval::Str(s)) => s.to_vec(),
         _ => b"sha1".to_vec(),
     };
     let raw = args
         .get(2)
-        .map(|v| crate::vm::ops::truthy(v))
+        .map(|v| crate::vm::ops::truthy(&v))
         .unwrap_or(false);
     let Some(cert) = x509_from_param(&cert_arg, vm) else {
         warn(vm, "X.509 Certificate cannot be retrieved");
@@ -3680,8 +3681,8 @@ fn openssl_x509_fingerprint(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_x509_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let cert_arg = args.first().cloned().unwrap_or(Zval::Null);
+fn openssl_x509_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let cert_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     let Some(cert) = x509_from_param(&cert_arg, vm) else {
         warn(vm, "X.509 Certificate cannot be retrieved");
         return Zval::Bool(false);
@@ -3692,13 +3693,13 @@ fn openssl_x509_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_cert_obj(vm, cert)
 }
 
-fn openssl_x509_free(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn openssl_x509_free(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-fn openssl_x509_check_private_key(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let cert_arg = args.first().cloned().unwrap_or(Zval::Null);
-    let key_arg = args.get(1).cloned().unwrap_or(Zval::Null);
+fn openssl_x509_check_private_key(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let cert_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
+    let key_arg = args.get(1).as_deref().cloned().unwrap_or(Zval::Null);
     let Some(cert) = x509_from_param(&cert_arg, vm) else {
         return Zval::Bool(false);
     };
@@ -3714,9 +3715,9 @@ fn openssl_x509_check_private_key(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     ret
 }
 
-fn openssl_x509_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let cert_arg = args.first().cloned().unwrap_or(Zval::Null);
-    let key_arg = args.get(1).cloned().unwrap_or(Zval::Null);
+fn openssl_x509_verify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let cert_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
+    let key_arg = args.get(1).as_deref().cloned().unwrap_or(Zval::Null);
     let Some(cert) = x509_from_param(&cert_arg, vm) else {
         return Zval::Long(-1);
     };
@@ -4105,11 +4106,11 @@ fn san_print(bio: *mut sys::BIO, ext: *mut sys::X509_EXTENSION) -> Option<()> {
     }
 }
 
-fn openssl_x509_parse(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let cert_arg = args.first().cloned().unwrap_or(Zval::Null);
+fn openssl_x509_parse(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let cert_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     let short = args
         .get(1)
-        .map(|v| crate::vm::ops::truthy(v))
+        .map(|v| crate::vm::ops::truthy(&v))
         .unwrap_or(true);
     let Some(cert) = x509_from_param(&cert_arg, vm) else {
         return Zval::Bool(false);
@@ -4183,14 +4184,14 @@ fn setup_verify(vm: &mut Vm, calist: Option<&Rc<ZArray>>) -> Option<*mut sys::X5
     Some(store)
 }
 
-fn openssl_x509_checkpurpose(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let cert_arg = args.first().cloned().unwrap_or(Zval::Null);
+fn openssl_x509_checkpurpose(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let cert_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     let purpose = long_of(args, 1, 0) as c_int;
-    let calist = match args.get(2) {
+    let calist = match args.get(2).as_deref() {
         Some(Zval::Arr(a)) => Some(a.clone()),
         _ => None,
     };
-    let untrusted = match args.get(3) {
+    let untrusted = match args.get(3).as_deref() {
         Some(Zval::Str(s)) => Some(s.to_vec()),
         _ => None,
     };
@@ -4517,8 +4518,8 @@ fn write_headers(vm: &mut Vm, out: *mut sys::BIO, headers: Option<&Rc<ZArray>>) 
     true
 }
 
-fn headers_arg(args: &[Zval], i: usize) -> Option<Rc<ZArray>> {
-    match args.get(i) {
+fn headers_arg(args: &CallArgs, i: usize) -> Option<Rc<ZArray>> {
+    match args.get(i).as_deref() {
         Some(Zval::Arr(a)) => Some(a.clone()),
         _ => None,
     }
@@ -4527,8 +4528,8 @@ fn headers_arg(args: &[Zval], i: usize) -> Option<Rc<ZArray>> {
 /// A `?string` path argument; empty means "not given" in the C (`p!` yields an
 /// empty buffer, which `if (p7bfilename)` treats as absent only for NULL —
 /// an empty string is still a path, and BIO_new_file reports the failed open).
-fn path_arg(args: &[Zval], i: usize) -> Option<Vec<u8>> {
-    match args.get(i) {
+fn path_arg(args: &CallArgs, i: usize) -> Option<Vec<u8>> {
+    match args.get(i).as_deref() {
         Some(Zval::Str(s)) => Some(s.to_vec()),
         Some(Zval::Null) | None => None,
         Some(v) => Some(vm_bytes(v)),
@@ -4542,7 +4543,7 @@ fn vm_bytes(v: &Zval) -> Vec<u8> {
     }
 }
 
-fn openssl_pkcs7_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_pkcs7_verify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let filename = bytes_of(vm, args, 0);
     let mut flags = long_of(args, 1, 0);
     let signers_filename = path_arg(args, 2);
@@ -4705,10 +4706,10 @@ fn openssl_pkcs7_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_pkcs7_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_pkcs7_encrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let infilename = bytes_of(vm, args, 0);
     let outfilename = bytes_of(vm, args, 1);
-    let certs_arg = args.get(2).cloned().unwrap_or(Zval::Null);
+    let certs_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
     let headers = headers_arg(args, 3);
     let flags = long_of(args, 4, 0);
     let cipherid = long_of(args, 5, 5);
@@ -4764,7 +4765,7 @@ fn openssl_pkcs7_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_pkcs7_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_pkcs7_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = bytes_of(vm, args, 0);
     unsafe {
         // BIO_s_mem(): the C writes the input into a fresh memory BIO.
@@ -4818,11 +4819,11 @@ fn openssl_pkcs7_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_pkcs7_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_pkcs7_sign(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let infilename = bytes_of(vm, args, 0);
     let outfilename = bytes_of(vm, args, 1);
-    let cert_arg = args.get(2).cloned().unwrap_or(Zval::Null);
-    let key_arg = args.get(3).cloned().unwrap_or(Zval::Null);
+    let cert_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
+    let key_arg = args.get(3).as_deref().cloned().unwrap_or(Zval::Null);
     let headers = headers_arg(args, 4);
     let flags = long_of(args, 5, PKCS7_DETACHED);
     let extracertsfilename = path_arg(args, 6);
@@ -4935,11 +4936,11 @@ fn openssl_pkcs7_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     ret
 }
 
-fn openssl_pkcs7_decrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_pkcs7_decrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let infilename = bytes_of(vm, args, 0);
     let outfilename = bytes_of(vm, args, 1);
-    let cert_arg = args.get(2).cloned().unwrap_or(Zval::Null);
-    let key_arg = match args.get(3) {
+    let cert_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
+    let key_arg = match args.get(3).as_deref() {
         Some(Zval::Null) | None => cert_arg.clone(),
         Some(v) => v.clone(),
     };
@@ -4997,7 +4998,7 @@ fn openssl_pkcs7_decrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_cms_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_cms_verify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let filename = bytes_of(vm, args, 0);
     let flags = long_of(args, 1, 0);
     let signers_filename = path_arg(args, 2);
@@ -5168,10 +5169,10 @@ fn openssl_cms_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_cms_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_cms_encrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let infilename = bytes_of(vm, args, 0);
     let outfilename = bytes_of(vm, args, 1);
-    let certs_arg = args.get(2).cloned().unwrap_or(Zval::Null);
+    let certs_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
     let headers = headers_arg(args, 3);
     let flags = long_of(args, 4, 0);
     let encoding = long_of(args, 5, ENCODING_SMIME);
@@ -5263,7 +5264,7 @@ fn openssl_cms_encrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_cms_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_cms_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = bytes_of(vm, args, 0);
     unsafe {
         // BIO_s_mem(): the C writes the input into a fresh memory BIO.
@@ -5317,11 +5318,11 @@ fn openssl_cms_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_cms_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_cms_sign(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let infilename = bytes_of(vm, args, 0);
     let outfilename = bytes_of(vm, args, 1);
-    let cert_arg = args.get(2).cloned().unwrap_or(Zval::Null);
-    let key_arg = args.get(3).cloned().unwrap_or(Zval::Null);
+    let cert_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
+    let key_arg = args.get(3).as_deref().cloned().unwrap_or(Zval::Null);
     let headers = headers_arg(args, 4);
     let flags = long_of(args, 5, 0);
     let encoding = long_of(args, 6, ENCODING_SMIME);
@@ -5475,11 +5476,11 @@ fn openssl_cms_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     ret
 }
 
-fn openssl_cms_decrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_cms_decrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let infilename = bytes_of(vm, args, 0);
     let outfilename = bytes_of(vm, args, 1);
-    let cert_arg = args.get(2).cloned().unwrap_or(Zval::Null);
-    let key_arg = match args.get(3) {
+    let cert_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
+    let key_arg = match args.get(3).as_deref() {
         Some(Zval::Null) | None => cert_arg.clone(),
         Some(v) => v.clone(),
     };
@@ -5545,17 +5546,17 @@ fn openssl_cms_decrypt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- CSR ------------------------------------------------------------------------------------------
 
-fn openssl_csr_new(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let dn = match args.first() {
+fn openssl_csr_new(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let dn = match args.first().as_deref() {
         Some(Zval::Arr(a)) => a.clone(),
         _ => return Zval::Bool(false),
     };
     let key_arg = args.get(1).map(|v| v.deref()).unwrap_or(Zval::Null);
-    let opts = match args.get(2) {
+    let opts = match args.get(2).as_deref() {
         Some(Zval::Arr(a)) => Some(a.clone()),
         _ => None,
     };
-    let attribs = match args.get(3) {
+    let attribs = match args.get(3).as_deref() {
         Some(Zval::Arr(a)) => Some(a.clone()),
         _ => None,
     };
@@ -5829,11 +5830,11 @@ fn csr_make(
     }
 }
 
-fn openssl_csr_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let csr_arg = args.first().cloned().unwrap_or(Zval::Null);
+fn openssl_csr_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let csr_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     let notext = args
         .get(2)
-        .map(|v| crate::vm::ops::truthy(v))
+        .map(|v| crate::vm::ops::truthy(&v))
         .unwrap_or(true);
     let Some(csr) = csr_from_param(&csr_arg, vm) else {
         warn(vm, "X.509 Certificate Signing Request cannot be retrieved");
@@ -5872,12 +5873,12 @@ fn csr_export_bytes(vm: &mut Vm, csr: *mut sys::X509_REQ, notext: bool) -> Optio
     Some(out)
 }
 
-fn openssl_csr_export_to_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let csr_arg = args.first().cloned().unwrap_or(Zval::Null);
+fn openssl_csr_export_to_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let csr_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     let filename = bytes_of(vm, args, 1);
     let notext = args
         .get(2)
-        .map(|v| crate::vm::ops::truthy(v))
+        .map(|v| crate::vm::ops::truthy(&v))
         .unwrap_or(true);
     let Some(csr) = csr_from_param(&csr_arg, vm) else {
         warn(vm, "X.509 Certificate Signing Request cannot be retrieved");
@@ -5894,11 +5895,11 @@ fn openssl_csr_export_to_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(write_openssl_file(vm, &filename, &bytes, true))
 }
 
-fn openssl_csr_get_subject(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let csr_arg = args.first().cloned().unwrap_or(Zval::Null);
+fn openssl_csr_get_subject(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let csr_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     let short = args
         .get(1)
-        .map(|v| crate::vm::ops::truthy(v))
+        .map(|v| crate::vm::ops::truthy(&v))
         .unwrap_or(true);
     // the C returns false without a warning here (php_openssl_csr_from_param is silent)
     let Some(csr) = csr_from_param(&csr_arg, vm) else {
@@ -5914,8 +5915,8 @@ fn openssl_csr_get_subject(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn openssl_csr_get_public_key(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let csr_arg = args.first().cloned().unwrap_or(Zval::Null);
+fn openssl_csr_get_public_key(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let csr_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     let Some(csr) = csr_from_param(&csr_arg, vm) else {
         return Zval::Bool(false);
     };
@@ -5939,17 +5940,17 @@ fn openssl_csr_get_public_key(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_pkey_obj(vm, pkey, false)
 }
 
-fn openssl_csr_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let csr_arg = args.first().cloned().unwrap_or(Zval::Null);
-    let ca_arg = args.get(1).cloned().unwrap_or(Zval::Null);
-    let key_arg = args.get(2).cloned().unwrap_or(Zval::Null);
+fn openssl_csr_sign(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let csr_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
+    let ca_arg = args.get(1).as_deref().cloned().unwrap_or(Zval::Null);
+    let key_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
     let days = long_of(args, 3, 0);
-    let opts = match args.get(4) {
+    let opts = match args.get(4).as_deref() {
         Some(Zval::Arr(a)) => Some(a.clone()),
         _ => None,
     };
     let serial = long_of(args, 5, 0);
-    let serial_hex = match args.get(6) {
+    let serial_hex = match args.get(6).as_deref() {
         Some(Zval::Str(s)) => Some(s.to_vec()),
         _ => None,
     };
@@ -6133,14 +6134,14 @@ unsafe extern "C" {
 
 // ---- PKCS#12 ---------------------------------------------------------------------------------------
 
-fn openssl_pkcs12_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let cert_arg = args.first().cloned().unwrap_or(Zval::Null);
-    let key_arg = args.get(2).cloned().unwrap_or(Zval::Null);
-    let pass = match args.get(3) {
+fn openssl_pkcs12_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let cert_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
+    let key_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
+    let pass = match args.get(3).as_deref() {
         Some(Zval::Str(s)) => s.to_vec(),
         _ => Vec::new(),
     };
-    let opts = match args.get(4) {
+    let opts = match args.get(4).as_deref() {
         Some(Zval::Arr(a)) => Some(a.clone()),
         _ => None,
     };
@@ -6263,15 +6264,15 @@ fn pkcs12_bytes(
     }
 }
 
-fn openssl_pkcs12_export_to_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let cert_arg = args.first().cloned().unwrap_or(Zval::Null);
+fn openssl_pkcs12_export_to_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let cert_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     let filename = bytes_of(vm, args, 1);
-    let key_arg = args.get(2).cloned().unwrap_or(Zval::Null);
-    let pass = match args.get(3) {
+    let key_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
+    let pass = match args.get(3).as_deref() {
         Some(Zval::Str(s)) => s.to_vec(),
         _ => Vec::new(),
     };
-    let opts = match args.get(4) {
+    let opts = match args.get(4).as_deref() {
         Some(Zval::Arr(a)) => Some(a.clone()),
         _ => None,
     };
@@ -6300,9 +6301,9 @@ fn openssl_pkcs12_export_to_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(write_openssl_file(vm, &filename, &bytes, true))
 }
 
-fn openssl_pkcs12_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_pkcs12_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = bytes_of(vm, args, 0);
-    let pass = match args.get(2) {
+    let pass = match args.get(2).as_deref() {
         Some(Zval::Str(s)) => s.to_vec(),
         _ => Vec::new(),
     };
@@ -6441,10 +6442,10 @@ fn spki_pubkey(vm: &mut Vm, spki: *mut NetscapeSpki) -> Option<*mut sys::EVP_PKE
     }
 }
 
-fn openssl_spki_new(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_spki_new(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let challenge = bytes_of(vm, args, 1);
     let algo = long_of(args, 2, 4);
-    let key_arg = args.first().cloned().unwrap_or(Zval::Null);
+    let key_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     let Some(pkey) = pkey_from_zval(vm, &key_arg, false, Some(&challenge), 1) else {
         if vm.exception.is_none() {
             warn(vm, "Unable to use supplied private key");
@@ -6501,7 +6502,7 @@ fn openssl_spki_new(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn openssl_spki_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_spki_verify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = bytes_of(vm, args, 0);
     let Some((spki, _)) = spki_decode(vm, &data, "Unable to decode supplied SPKAC") else {
         return Zval::Bool(false);
@@ -6522,7 +6523,7 @@ fn openssl_spki_verify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     ret
 }
 
-fn openssl_spki_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_spki_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = bytes_of(vm, args, 0);
     let Some((spki, _)) = spki_decode(vm, &data, "Unable to decode supplied SPKAC") else {
         return Zval::Bool(false);
@@ -6546,7 +6547,7 @@ fn openssl_spki_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     ret
 }
 
-fn openssl_spki_export_challenge(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_spki_export_challenge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = bytes_of(vm, args, 0);
     let Some((spki, _)) = spki_decode(vm, &data, "Unable to decode SPKAC") else {
         return Zval::Bool(false);
@@ -6570,9 +6571,9 @@ fn openssl_spki_export_challenge(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- seal / open -----------------------------------------------------------------------------------
 
-fn openssl_seal(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_seal(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = bytes_of(vm, args, 0);
-    let pubkeys = match args.get(3) {
+    let pubkeys = match args.get(3).as_deref() {
         Some(Zval::Arr(a)) => a.clone(),
         _ => return Zval::Bool(false),
     };
@@ -6674,7 +6675,7 @@ fn openssl_seal(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                         arr.push(zs(v[..eksl[i].max(0) as usize].to_vec()));
                     }
                     set_ref(args, 2, Zval::arr(arr));
-                    if let Some(Zval::Ref(_)) = args.get(5) {
+                    if let Some(Zval::Ref(_)) = args.get(5).as_deref() {
                         set_ref(args, 5, zs(iv_buf[..iv_len].to_vec()));
                     }
                     out = Zval::Long(total as i64);
@@ -6698,12 +6699,12 @@ fn free_pkeys(keys: &mut Vec<*mut sys::EVP_PKEY>) {
     }
 }
 
-fn openssl_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn openssl_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = bytes_of(vm, args, 0);
     let ekey = bytes_of(vm, args, 2);
-    let key_arg = args.get(3).cloned().unwrap_or(Zval::Null);
+    let key_arg = args.get(3).as_deref().cloned().unwrap_or(Zval::Null);
     let method = bytes_of(vm, args, 4);
-    let iv = match args.get(5) {
+    let iv = match args.get(5).as_deref() {
         Some(Zval::Str(s)) => Some(s.to_vec()),
         _ => None,
     };

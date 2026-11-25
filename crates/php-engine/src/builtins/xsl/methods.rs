@@ -1,5 +1,6 @@
 //! The `XSLTProcessor` methods (`ext/xsl/xsltprocessor.c`).
 
+use crate::args::Arguments as CallArgs;
 use std::os::raw::{c_char, c_int, c_void};
 use std::rc::Rc;
 
@@ -130,7 +131,7 @@ fn store_sheet(o: &ZObj, sheet: ffi::xsltStylesheetPtr, has_keys: bool) {
 }
 
 /// `PHP_METHOD(XSLTProcessor, importStylesheet)`.
-pub fn import_stylesheet(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn import_stylesheet(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(this) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -466,7 +467,7 @@ fn root_class(ce: &Rc<ClassEntry>) -> Rc<ClassEntry> {
     cur
 }
 
-pub fn transform_to_doc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn transform_to_doc(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(this) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -539,7 +540,7 @@ pub fn transform_to_doc(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn transform_to_uri(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn transform_to_uri(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(this) = this_obj(vm) else {
         return Zval::Long(-1);
     };
@@ -577,7 +578,7 @@ pub fn transform_to_uri(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn transform_to_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn transform_to_xml(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(this) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -603,7 +604,7 @@ pub fn transform_to_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 // ---- parameters ----------------------------------------------------------------------------
 
 /// `PHP_METHOD(XSLTProcessor, setParameter)`.
-pub fn set_parameter(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn set_parameter(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(this) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -674,7 +675,7 @@ pub fn set_parameter(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-pub fn get_parameter(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn get_parameter(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(this) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -693,7 +694,7 @@ pub fn get_parameter(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn remove_parameter(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn remove_parameter(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(this) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -711,13 +712,13 @@ pub fn remove_parameter(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- callbacks and settings ----------------------------------------------------------------
 
-pub fn has_exslt_support(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn has_exslt_support(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let _ = vm;
     Zval::Bool(true)
 }
 
 /// `PHP_METHOD(XSLTProcessor, registerPHPFunctions)`.
-pub fn register_php_functions(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn register_php_functions(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(this) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -746,7 +747,7 @@ pub fn register_php_functions(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `PHP_METHOD(XSLTProcessor, registerPHPFunctionNS)`.
-pub fn register_php_function_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn register_php_function_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(this) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -770,7 +771,7 @@ pub fn register_php_function_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-pub fn set_profiling(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn set_profiling(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(this) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -785,7 +786,7 @@ pub fn set_profiling(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-pub fn set_security_prefs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn set_security_prefs(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(this) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -801,7 +802,7 @@ pub fn set_security_prefs(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(old)
 }
 
-pub fn get_security_prefs(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn get_security_prefs(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(this) = this_obj(vm) else {
         return Zval::Bool(false);
     };

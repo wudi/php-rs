@@ -8,6 +8,7 @@
 use super::mb_tables::Kind;
 use super::mbstring::{self, Enc};
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -413,8 +414,8 @@ include!("iconv_translit.rs");
 
 // ------------------------------------------------------------ user functions
 
-fn bytes_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Vec<u8> {
-    match a.get(i) {
+fn bytes_arg(vm: &mut Vm, a: &CallArgs, i: usize) -> Vec<u8> {
+    match a.get(i).as_deref() {
         Some(Zval::Str(s)) => s.to_vec(),
         Some(v) => vm.zval_to_bytes_silent(v),
         None => Vec::new(),
@@ -423,7 +424,7 @@ fn bytes_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Vec<u8> {
 
 /// The `$encoding` argument of the character functions. `None` means the
 /// length check already warned.
-fn charset_arg(vm: &mut Vm, a: &[Zval], i: usize) -> Option<Vec<u8>> {
+fn charset_arg(vm: &mut Vm, a: &CallArgs, i: usize) -> Option<Vec<u8>> {
     // ZPP "s!": omitted OR explicit null both mean "use the internal
     // encoding" (iconv.c: charset == NULL -> get_internal_encoding())
     if has_arg(a, i) && !arg(a, i).is_null() {
@@ -566,7 +567,7 @@ fn strpos_impl(
     Ok(found)
 }
 
-fn iconv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn iconv(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let from = bytes_arg(vm, a, 0);
     let to = bytes_arg(vm, a, 1);
     let input = bytes_arg(vm, a, 2);
@@ -585,7 +586,7 @@ fn iconv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn iconv_strlen(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn iconv_strlen(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let Some(enc) = charset_arg(vm, a, 1) else {
         return Zval::Bool(false);
@@ -599,7 +600,7 @@ fn iconv_strlen(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn iconv_substr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn iconv_substr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let offset = to_long(&arg(a, 1));
     let len = match a.get(2).map(|v| v.deref()) {
@@ -618,7 +619,7 @@ fn iconv_substr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn iconv_strpos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn iconv_strpos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let hay = bytes_arg(vm, a, 0);
     let needle = bytes_arg(vm, a, 1);
     let mut offset = to_long(&arg(a, 2));
@@ -654,7 +655,7 @@ fn iconv_strpos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn iconv_strrpos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn iconv_strrpos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let hay = bytes_arg(vm, a, 0);
     let needle = bytes_arg(vm, a, 1);
     if needle.is_empty() {
@@ -673,8 +674,8 @@ fn iconv_strrpos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn iconv_get_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let t = match a.first() {
+fn iconv_get_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
+    let t = match a.first().as_deref() {
         Some(Zval::Str(s)) => s.to_ascii_lowercase(),
         _ => ZStr::from("all"),
     };
@@ -1171,7 +1172,7 @@ fn finish(mut d: Decoded, scan: u32, cont: bool, out_enc: Enc) -> Decoded {
     d
 }
 
-fn iconv_mime_decode(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn iconv_mime_decode(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let mode = match a.get(1).map(|v| v.deref()) {
         Some(Zval::Null) | None => 0,
@@ -1188,7 +1189,7 @@ fn iconv_mime_decode(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(d.out))
 }
 
-fn iconv_mime_decode_headers(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn iconv_mime_decode_headers(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let mode = match a.get(1).map(|v| v.deref()) {
         Some(Zval::Null) | None => 0,
@@ -1478,7 +1479,7 @@ fn mime_encode(
     Ok(out)
 }
 
-fn iconv_mime_encode(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn iconv_mime_encode(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let fname = bytes_arg(vm, a, 0);
     let fval = bytes_arg(vm, a, 1);
     let mut in_charset = get_internal_encoding(vm);
@@ -1545,7 +1546,7 @@ fn iconv_mime_encode(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn iconv_set_encoding(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn iconv_set_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let t = bytes_arg(vm, a, 0);
     let charset = bytes_arg(vm, a, 1);
     if charset.len() >= CSNMAXLEN {

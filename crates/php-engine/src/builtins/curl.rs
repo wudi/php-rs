@@ -9,6 +9,7 @@
 //! returns the wrong length, so replaying buffered chunks afterwards cannot
 //! match PHP.
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int, c_long, c_void};
@@ -556,7 +557,7 @@ fn is_curl(o: &ZObj) -> bool {
 }
 
 /// Argument `n` as a CurlHandle, or the engine's type error.
-fn handle_arg(vm: &mut Vm, args: &[Zval], n: usize) -> Option<ZObj> {
+fn handle_arg(vm: &mut Vm, args: &CallArgs, n: usize) -> Option<ZObj> {
     match arg(args, n - 1) {
         Zval::Obj(o) if is_curl(&o) => Some(o),
         other => {
@@ -1506,7 +1507,7 @@ fn install_callbacks(e: &mut Easy2<CurlData>) {
     setopt_ptr(e, curl_sys::CURLOPT_HEADERDATA, inner);
 }
 
-fn curl_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = new_handle(vm) else {
         return Zval::Bool(false);
     };
@@ -1534,7 +1535,7 @@ fn curl_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// `curl_copy_handle`: libcurl copies the options (`curl_easy_duphandle`), PHP
 /// copies the write and header handlers. The curl crate's callbacks stay with
 /// the fresh handle, so they keep delivering into the copy's own handler.
-fn curl_copy_handle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_copy_handle(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(src) = handle_arg(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1650,7 +1651,7 @@ fn copy_handlers(vm: &mut Vm, src: &ZObj, dst: &ZObj) {
     }
 }
 
-fn curl_setopt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_setopt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = handle_arg(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1660,7 +1661,7 @@ fn curl_setopt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(ok && vm.exception.is_none())
 }
 
-fn curl_setopt_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_setopt_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = handle_arg(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -1685,7 +1686,7 @@ fn curl_setopt_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn curl_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_exec(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = handle_arg(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -2218,7 +2219,7 @@ fn getinfo_all(easy: &Easy2<CurlData>) -> ZArray {
     a
 }
 
-fn curl_getinfo(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_getinfo(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = handle_arg(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -2318,14 +2319,14 @@ fn slist_info(easy: &Easy2<CurlData>, info: curl_sys::CURLINFO) -> Zval {
     Zval::arr(a)
 }
 
-fn curl_errno(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_errno(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = handle_arg(vm, args, 1) else {
         return Zval::Long(0);
     };
     Zval::Long(with_easy(&o, |e| e.get_ref().errno as i64).unwrap_or(0))
 }
 
-fn curl_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_error(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = handle_arg(vm, args, 1) else {
         return Zval::from("");
     };
@@ -2356,7 +2357,7 @@ fn curl_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
-fn curl_strerror(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_strerror(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let code = vm.to_long_cast(&arg(args, 0)) as curl_sys::CURLcode;
     let p = unsafe { curl_sys::curl_easy_strerror(code) };
     if p.is_null() {
@@ -2365,7 +2366,7 @@ fn curl_strerror(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::from(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
 }
 
-fn curl_reset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_reset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = handle_arg(vm, args, 1) else {
         return Zval::Null;
     };
@@ -2411,7 +2412,7 @@ fn curl_reset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn curl_escape(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_escape(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = handle_arg(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -2419,7 +2420,7 @@ fn curl_escape(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::from(with_easy(&o, |e| e.url_encode(&s)).unwrap_or_default())
 }
 
-fn curl_unescape(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_unescape(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = handle_arg(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -2428,7 +2429,7 @@ fn curl_unescape(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::from(with_easy(&o, |e| e.url_decode(&text)).unwrap_or_default())
 }
 
-fn curl_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = handle_arg(vm, args, 1) else {
         return Zval::Null;
     };
@@ -2472,7 +2473,7 @@ fn c_str<'a>(p: *const c_char) -> &'a str {
     }
 }
 
-fn curl_version(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn curl_version(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let d = unsafe { curl_sys::curl_version_info(curl_sys::CURLVERSION_NOW) };
     if d.is_null() {
         return Zval::Bool(false);
@@ -2601,7 +2602,7 @@ fn is_multi(o: &ZObj) -> bool {
     matches!(&*o.extra.borrow(), Extra::Native(b) if b.is::<MultiData>())
 }
 
-fn multi_arg(vm: &mut Vm, args: &[Zval], n: usize) -> Option<ZObj> {
+fn multi_arg(vm: &mut Vm, args: &CallArgs, n: usize) -> Option<ZObj> {
     match arg(args, n - 1) {
         Zval::Obj(o) if is_multi(&o) => Some(o),
         other => {
@@ -2617,14 +2618,14 @@ fn multi_arg(vm: &mut Vm, args: &[Zval], n: usize) -> Option<ZObj> {
     }
 }
 
-fn curl_multi_init(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn curl_multi_init(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(ce) = vm.find_class(b"CurlMultiHandle") else {
         return Zval::Bool(false);
     };
     Zval::Obj(vm.instantiate_raw(&ce))
 }
 
-fn curl_multi_add_handle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_multi_add_handle(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let (Some(m), Some(h)) = (multi_arg(vm, args, 1), handle_arg(vm, args, 2)) else {
         return Zval::Long(0);
     };
@@ -2645,7 +2646,7 @@ fn curl_multi_add_handle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(code)
 }
 
-fn curl_multi_remove_handle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_multi_remove_handle(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let (Some(m), Some(h)) = (multi_arg(vm, args, 1), handle_arg(vm, args, 2)) else {
         return Zval::Long(0);
     };
@@ -2732,7 +2733,7 @@ extern "C" fn server_push(
     0
 }
 
-fn curl_multi_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_multi_exec(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(m) = multi_arg(vm, args, 1) else {
         return Zval::Long(0);
     };
@@ -2748,7 +2749,7 @@ fn curl_multi_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     for h in &handles {
         with_easy(h, |e| verify_handlers(vm, e, true));
     }
-    let mut running = if let Some(Zval::Ref(r)) = args.get(1) {
+    let mut running = if let Some(Zval::Ref(r)) = args.get(1).as_deref() {
         vm.to_long_cast(&r.borrow()) as i32
     } else {
         0
@@ -2804,13 +2805,13 @@ fn curl_multi_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         d.handle = None;
         attach_easy(&h, easy);
     }
-    if let Some(Zval::Ref(r)) = args.get(1) {
+    if let Some(Zval::Ref(r)) = args.get(1).as_deref() {
         r.set(Zval::Long(running as i64));
     }
     Zval::Long(code)
 }
 
-fn curl_multi_select(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_multi_select(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(m) = multi_arg(vm, args, 1) else {
         return Zval::Long(-1);
     };
@@ -2843,7 +2844,7 @@ fn curl_multi_select(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(numfds as i64)
 }
 
-fn curl_multi_getcontent(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_multi_getcontent(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(h) = handle_arg(vm, args, 1) else {
         return Zval::Null;
     };
@@ -2854,7 +2855,7 @@ fn curl_multi_getcontent(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn curl_multi_info_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_multi_info_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(m) = multi_arg(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -2876,7 +2877,7 @@ fn curl_multi_info_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             _ => return Zval::Bool(false),
         }
     };
-    if let Some(Zval::Ref(r)) = args.get(1) {
+    if let Some(Zval::Ref(r)) = args.get(1).as_deref() {
         r.set(Zval::Long(queued as i64));
     }
     let handle = with_multi(&m, |d| {
@@ -2898,14 +2899,14 @@ fn curl_multi_info_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn curl_multi_errno(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_multi_errno(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(m) = multi_arg(vm, args, 1) else {
         return Zval::Long(0);
     };
     Zval::Long(with_multi(&m, |d| d.errno as i64).unwrap_or(0))
 }
 
-fn curl_multi_strerror(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_multi_strerror(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let code = vm.to_long_cast(&arg(args, 0)) as curl_sys::CURLMcode;
     let p = unsafe { curl_sys::curl_multi_strerror(code) };
     if p.is_null() {
@@ -2914,7 +2915,7 @@ fn curl_multi_strerror(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::from(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
 }
 
-fn curl_multi_setopt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_multi_setopt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(m) = multi_arg(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -2972,7 +2973,7 @@ fn curl_multi_setopt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(code == curl_sys::CURLM_OK)
 }
 
-fn curl_multi_get_handles(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_multi_get_handles(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(m) = multi_arg(vm, args, 1) else {
         return Zval::new_arr();
     };
@@ -2984,7 +2985,7 @@ fn curl_multi_get_handles(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn curl_multi_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_multi_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(m) = multi_arg(vm, args, 1) else {
         return Zval::Null;
     };
@@ -3039,7 +3040,7 @@ fn is_share(o: &ZObj) -> bool {
     matches!(&*o.extra.borrow(), Extra::Native(b) if b.is::<ShareData>())
 }
 
-fn share_arg(vm: &mut Vm, args: &[Zval], n: usize) -> Option<ZObj> {
+fn share_arg(vm: &mut Vm, args: &CallArgs, n: usize) -> Option<ZObj> {
     match arg(args, n - 1) {
         Zval::Obj(o) if is_share(&o) && !is_persistent_share(&o) => Some(o),
         other => {
@@ -3059,21 +3060,21 @@ fn is_persistent_share(o: &ZObj) -> bool {
     with_share(o, |d| d.persistent).unwrap_or(false)
 }
 
-fn curl_share_init(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn curl_share_init(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(ce) = vm.find_class(b"CurlShareHandle") else {
         return Zval::Bool(false);
     };
     Zval::Obj(vm.instantiate_raw(&ce))
 }
 
-fn curl_share_close(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_share_close(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(_o) = share_arg(vm, args, 1) else {
         return Zval::Null;
     };
     Zval::Null
 }
 
-fn curl_share_setopt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_share_setopt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(sh) = share_arg(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -3092,14 +3093,14 @@ fn curl_share_setopt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(code == curl_sys::CURLSHE_OK)
 }
 
-fn curl_share_errno(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_share_errno(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(sh) = share_arg(vm, args, 1) else {
         return Zval::Long(0);
     };
     Zval::Long(with_share(&sh, |d| d.errno as i64).unwrap_or(0))
 }
 
-fn curl_share_strerror(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_share_strerror(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let code = vm.to_long_cast(&arg(args, 0)) as curl_sys::CURLSHcode;
     let p = unsafe { curl_sys::curl_share_strerror(code) };
     if p.is_null() {
@@ -3108,7 +3109,7 @@ fn curl_share_strerror(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::from(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
 }
 
-fn curl_share_init_persistent(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_share_init_persistent(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(arr) = arg(args, 0).as_arr().cloned() else {
         vm.arg_type_error(1, "must be of type array");
         return Zval::Null;
@@ -3191,7 +3192,7 @@ fn curl_share_init_persistent(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- file upload objects ----------------------------------------------------------------------
 
-fn curl_file_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_file_create(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = vm.find_class(b"CURLFile") else {
         return Zval::Bool(false);
     };
@@ -3201,7 +3202,7 @@ fn curl_file_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `curlfile_ctor`: name always, mime/postname only when given.
-fn curlfile_init(vm: &mut Vm, o: &ZObj, args: &[Zval]) {
+fn curlfile_init(vm: &mut Vm, o: &ZObj, args: &CallArgs) {
     let scope = vm.find_class(b"CURLFile");
     let scope = scope.as_ref();
     let name = vm.to_zstr(&arg(args, 0)).unwrap_or_else(ZStr::empty);
@@ -3216,7 +3217,7 @@ fn curlfile_init(vm: &mut Vm, o: &ZObj, args: &[Zval]) {
     }
 }
 
-fn curlfile_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curlfile_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -3232,17 +3233,17 @@ fn curlfile_get_prop(vm: &mut Vm, name: &str) -> Zval {
     vm.read_property(&o, &ZStr::from(name), scope.as_ref(), false)
 }
 
-fn curlfile_get_filename(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn curlfile_get_filename(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     curlfile_get_prop(vm, "name")
 }
-fn curlfile_get_mimetype(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn curlfile_get_mimetype(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     curlfile_get_prop(vm, "mime")
 }
-fn curlfile_get_postfilename(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn curlfile_get_postfilename(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     curlfile_get_prop(vm, "postname")
 }
 
-fn curlfile_set_prop(vm: &mut Vm, args: &mut [Zval], name: &str) -> Zval {
+fn curlfile_set_prop(vm: &mut Vm, args: &mut CallArgs, name: &str) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -3252,14 +3253,14 @@ fn curlfile_set_prop(vm: &mut Vm, args: &mut [Zval], name: &str) -> Zval {
     Zval::Null
 }
 
-fn curlfile_set_mimetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curlfile_set_mimetype(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     curlfile_set_prop(vm, args, "mime")
 }
-fn curlfile_set_postfilename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curlfile_set_postfilename(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     curlfile_set_prop(vm, args, "postname")
 }
 
-fn curlstringfile_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curlstringfile_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -3278,7 +3279,7 @@ fn curlstringfile_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn curl_upkeep(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_upkeep(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(h) = handle_arg(vm, args, 1) else {
         return Zval::Bool(false);
     };
@@ -3288,7 +3289,7 @@ fn curl_upkeep(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(code == 0)
 }
 
-fn curl_pause(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn curl_pause(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(h) = handle_arg(vm, args, 1) else {
         return Zval::Long(-1);
     };

@@ -10,6 +10,7 @@
 use super::icu::{self, U_ZERO_ERROR};
 use super::timezone::{utf8_of, utf16_of};
 use super::{U_ILLEGAL_ARGUMENT_ERROR, error_reset, set_custom_msg, set_error_code};
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::builtins::{BuiltinClass, arg, has_arg};
 use crate::func::BuiltinFn;
@@ -100,7 +101,7 @@ fn set_obj(o: &ZObj, code: i32, msg: Option<String>) {
 }
 
 /// `CALENDAR_METHOD_INIT_VARS` + `CALENDAR_METHOD_FETCH_OBJECT`.
-fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
+fn fetch(vm: &mut Vm, a: &CallArgs) -> Option<ZObj> {
     error_reset(vm);
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
@@ -376,7 +377,7 @@ fn process_tz(vm: &mut Vm, v: &Zval, outside: Option<&ZObj>) -> Option<Vec<u8>> 
 
 // ---- factories ---------------------------------------------------------------------------
 
-fn construct(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     vm.throw_error(
         "IntlException",
         "An object of this type cannot be created with the new operator",
@@ -384,7 +385,7 @@ fn construct(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn create_instance(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_instance(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(id) = process_tz(vm, &arg(a, 0), None) else {
         return Zval::Null;
@@ -435,12 +436,12 @@ fn open_cal(vm: &mut Vm, id: &[u8], locale: &[u8], kind: i32, msg: &str) -> Zval
     }
 }
 
-fn get_now(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_now(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     error_reset(vm);
     Zval::Double(unsafe { icu::ucal_getNow() })
 }
 
-fn get_available_locales(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_available_locales(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let mut out = ZArray::new();
     let n = unsafe { icu::ucal_countAvailable() };
@@ -452,7 +453,7 @@ fn get_available_locales(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn get_keyword_values_for_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_keyword_values_for_locale(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let key = icu::cstring(&vm.zval_to_bytes_silent(&arg(a, 0)));
     let locale = icu::cstring(&vm.zval_to_bytes_silent(&arg(a, 1)));
@@ -469,7 +470,7 @@ fn get_keyword_values_for_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `intlcal_from_date_time`.
-fn from_date_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn from_date_time(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let date = match arg(a, 0).deref() {
         Zval::Obj(o) => o.clone(),
@@ -577,7 +578,7 @@ fn is_date_constructed(o: &ZObj) -> bool {
 }
 
 /// `intlcal_to_date_time`.
-fn to_date_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn to_date_time(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -688,7 +689,7 @@ fn to_date_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 /// `_php_intlcal_field_uec_ret_in32t_method`: `Calendar::*` taking a status.
 fn field_status_get(
     vm: &mut Vm,
-    a: &mut [Zval],
+    a: &mut CallArgs,
     msg: &str,
     f: impl FnOnce(*mut icu::UCalendar, i32, &mut i32) -> i32,
 ) -> Zval {
@@ -710,13 +711,13 @@ fn field_status_get(
     Zval::Long(r as i64)
 }
 
-fn get(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     field_status_get(vm, a, "Call to ICU method has failed", |c, f, s| unsafe {
         icu::ucal_get(c, f, s)
     })
 }
 
-fn get_limit(vm: &mut Vm, a: &mut [Zval], kind: i32) -> Zval {
+fn get_limit(vm: &mut Vm, a: &mut CallArgs, kind: i32) -> Zval {
     field_status_get(
         vm,
         a,
@@ -725,26 +726,26 @@ fn get_limit(vm: &mut Vm, a: &mut [Zval], kind: i32) -> Zval {
     )
 }
 
-fn get_actual_maximum(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_actual_maximum(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_limit(vm, a, LIMIT_ACTUAL_MAXIMUM)
 }
-fn get_actual_minimum(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_actual_minimum(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_limit(vm, a, LIMIT_ACTUAL_MINIMUM)
 }
-fn get_greatest_minimum(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_greatest_minimum(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_limit(vm, a, LIMIT_GREATEST_MINIMUM)
 }
-fn get_least_maximum(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_least_maximum(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_limit(vm, a, LIMIT_LEAST_MAXIMUM)
 }
-fn get_maximum(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_maximum(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_limit(vm, a, LIMIT_MAXIMUM)
 }
-fn get_minimum(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_minimum(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     get_limit(vm, a, LIMIT_MINIMUM)
 }
 
-fn field_difference(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn field_difference(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let when = to_double(&arg(a, base));
     let field = to_long(&arg(a, base + 1));
@@ -764,7 +765,7 @@ fn field_difference(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(r as i64)
 }
 
-fn get_day_of_week_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_day_of_week_type(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let dow = to_long(&arg(a, base));
     let Some(dow) = dow_ok(vm, dow, base + 1) else {
@@ -783,7 +784,7 @@ fn get_day_of_week_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(r as i64)
 }
 
-fn get_weekend_transition(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_weekend_transition(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let dow = to_long(&arg(a, base));
     let Some(dow) = dow_ok(vm, dow, base + 1) else {
@@ -802,7 +803,7 @@ fn get_weekend_transition(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(r as i64)
 }
 
-fn get_first_day_of_week(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_first_day_of_week(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -814,7 +815,7 @@ fn get_first_day_of_week(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(r as i64)
 }
 
-fn get_minimal_days_in_first_week(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_minimal_days_in_first_week(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -826,7 +827,7 @@ fn get_minimal_days_in_first_week(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(r as i64)
 }
 
-fn get_repeated_wall_time_option(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_repeated_wall_time_option(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -834,7 +835,7 @@ fn get_repeated_wall_time_option(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { icu::ucal_getAttribute(cal, ATTR_REPEATED_WALL_TIME) } as i64)
 }
 
-fn get_skipped_wall_time_option(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_skipped_wall_time_option(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -842,7 +843,7 @@ fn get_skipped_wall_time_option(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { icu::ucal_getAttribute(cal, ATTR_SKIPPED_WALL_TIME) } as i64)
 }
 
-fn get_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_locale(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let ty = to_long(&arg(a, base));
     if ty != LOCALE_ACTUAL && ty != LOCALE_VALID {
@@ -865,7 +866,7 @@ fn get_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(cstr_at(p)))
 }
 
-fn get_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_time(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -879,7 +880,7 @@ fn get_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Double(t)
 }
 
-fn set_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_time(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let t = to_double(&arg(a, base));
     let Some(o) = fetch(vm, a) else {
@@ -895,7 +896,7 @@ fn set_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn get_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_time_zone(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -915,7 +916,7 @@ fn get_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_type(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -923,7 +924,7 @@ fn get_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(cal_type(cal)))
 }
 
-fn in_daylight_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn in_daylight_time(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -937,7 +938,7 @@ fn in_daylight_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(r != 0)
 }
 
-fn is_lenient(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_lenient(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -945,7 +946,7 @@ fn is_lenient(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { icu::ucal_getAttribute(cal, ATTR_LENIENT) } != 0)
 }
 
-fn is_set(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_set(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let field = to_long(&arg(a, base));
     if !field_ok(vm, field, base + 1) {
@@ -958,7 +959,7 @@ fn is_set(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { icu::ucal_isSet(cal, field as i32) } != 0)
 }
 
-fn is_weekend(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_weekend(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let has_date = has_arg(a, base) && !arg(a, base).is_null();
     let date = if has_date {
@@ -985,8 +986,8 @@ fn is_weekend(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(r != 0)
 }
 
-fn other_cal(vm: &mut Vm, a: &[Zval], base: usize) -> Option<ZObj> {
-    match a.get(base) {
+fn other_cal(vm: &mut Vm, a: &CallArgs, base: usize) -> Option<ZObj> {
+    match a.get(base).as_deref() {
         Some(Zval::Obj(o)) => Some(o.clone()),
         _ => {
             let _ = vm;
@@ -1004,7 +1005,7 @@ fn other_constructed(vm: &mut Vm, other: &ZObj, base: usize) -> bool {
     true
 }
 
-fn equals(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn equals(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let Some(other) = other_cal(vm, a, base) else {
         return Zval::Null;
@@ -1032,7 +1033,7 @@ fn equals(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `_php_intlcal_before_after`.
-fn before_after(vm: &mut Vm, a: &mut [Zval], before: bool) -> Zval {
+fn before_after(vm: &mut Vm, a: &mut CallArgs, before: bool) -> Zval {
     let base = super::common_base(vm);
     let Some(other) = other_cal(vm, a, base) else {
         return Zval::Null;
@@ -1056,15 +1057,15 @@ fn before_after(vm: &mut Vm, a: &mut [Zval], before: bool) -> Zval {
     Zval::Bool(r)
 }
 
-fn before(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn before(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     before_after(vm, a, true)
 }
 
-fn after(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn after(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     before_after(vm, a, false)
 }
 
-fn is_equivalent_to(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_equivalent_to(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let Some(other) = other_cal(vm, a, base) else {
         return Zval::Null;
@@ -1082,7 +1083,7 @@ fn is_equivalent_to(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- mutators ------------------------------------------------------------------------------
 
-fn add(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn add(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let field = to_long(&arg(a, base));
     let amount = to_long(&arg(a, base + 1));
@@ -1105,7 +1106,7 @@ fn add(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn roll(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn roll(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let field = to_long(&arg(a, base));
     let Some(o) = fetch(vm, a) else {
@@ -1139,7 +1140,7 @@ fn roll(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn clear(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn clear(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
@@ -1157,7 +1158,7 @@ fn clear(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn set(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let n = num_args(vm).saturating_sub(base);
     let mut vals = [0i32; 6];
@@ -1208,7 +1209,7 @@ fn set_fields(cal: *mut icu::UCalendar, vals: &[i32]) {
     }
 }
 
-fn set_date(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_date(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let mut vals = [0i32; 3];
     for (i, slot) in vals.iter_mut().enumerate() {
@@ -1225,7 +1226,7 @@ fn set_date(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn set_date_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_date_time(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let mut vals = [0i32; 5];
     for (i, slot) in vals.iter_mut().enumerate() {
@@ -1261,7 +1262,7 @@ fn set_date_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn set_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_time_zone(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let tzarg = arg(a, base);
     let Some(o) = fetch(vm, a) else {
@@ -1280,7 +1281,7 @@ fn set_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn set_first_day_of_week(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_first_day_of_week(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let dow = to_long(&arg(a, base));
     let Some(dow) = dow_ok(vm, dow, base + 1) else {
@@ -1294,7 +1295,7 @@ fn set_first_day_of_week(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn set_lenient(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_lenient(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let b = crate::vm::ops::truthy(&arg(a, base));
     let Some(o) = fetch(vm, a) else {
@@ -1305,7 +1306,7 @@ fn set_lenient(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn set_minimal_days_in_first_week(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_minimal_days_in_first_week(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let days = to_long(&arg(a, base));
     if !(1..=7).contains(&days) {
@@ -1320,7 +1321,7 @@ fn set_minimal_days_in_first_week(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn set_repeated_wall_time_option(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_repeated_wall_time_option(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let option = to_long(&arg(a, base));
     if option != WALLTIME_FIRST && option != WALLTIME_LAST {
@@ -1338,7 +1339,7 @@ fn set_repeated_wall_time_option(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn set_skipped_wall_time_option(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_skipped_wall_time_option(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let option = to_long(&arg(a, base));
     if option != WALLTIME_FIRST && option != WALLTIME_LAST && option != WALLTIME_NEXT_VALID {
@@ -1356,7 +1357,7 @@ fn set_skipped_wall_time_option(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_code(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);
@@ -1364,7 +1365,7 @@ fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(obj_code(&o) as i64)
 }
 
-fn get_error_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);
@@ -1399,7 +1400,7 @@ fn adopt_php_time_zone(vm: &mut Vm, cal: *mut icu::UCalendar) -> bool {
 }
 
 /// `_php_intlgregcal_constructor_body`: returns false on a failed construction.
-fn greg_body(vm: &mut Vm, a: &mut [Zval], o: &ZObj) -> bool {
+fn greg_body(vm: &mut Vm, a: &mut CallArgs, o: &ZObj) -> bool {
     // the >2-argument deprecation ran before ZPP (builtins::pre_zpp_deprecation)
     let n = num_args(vm);
     if n > 6 {
@@ -1518,7 +1519,7 @@ fn greg_body(vm: &mut Vm, a: &mut [Zval], o: &ZObj) -> bool {
 
 /// The `Z_PARAM_*` type check a stub does not describe (the gregorian
 /// constructor's params are untyped in the stub).
-fn coerce_manual(vm: &mut Vm, a: &[Zval], i: usize, m: u32) -> Option<Zval> {
+fn coerce_manual(vm: &mut Vm, a: &CallArgs, i: usize, m: u32) -> Option<Zval> {
     let v = arg(a, i);
     let func = vm.frames.last()?.func.clone();
     let strict = vm.frame_strict(vm.frames.len() - 1);
@@ -1526,12 +1527,12 @@ fn coerce_manual(vm: &mut Vm, a: &[Zval], i: usize, m: u32) -> Option<Zval> {
 }
 
 /// `zend_parse_parameters("lll|lll")`.
-fn coerce_manual_long(vm: &mut Vm, a: &[Zval], i: usize) -> Option<i64> {
+fn coerce_manual_long(vm: &mut Vm, a: &CallArgs, i: usize) -> Option<i64> {
     let v = coerce_manual(vm, a, i, mask::LONG)?;
     Some(to_long(&v))
 }
 
-fn gregorian_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn gregorian_construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -1546,7 +1547,7 @@ fn gregorian_construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     if ok { Zval::Bool(true) } else { Zval::Null }
 }
 
-fn greg_create_instance(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn greg_create_instance(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = new_greg(vm) else {
         return Zval::Null;
     };
@@ -1559,7 +1560,7 @@ fn greg_create_instance(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `IntlGregorianCalendar::createFromDate` / `createFromDateTime`: the same
 /// body minus the argument-variant handling.
-fn greg_from(vm: &mut Vm, a: &mut [Zval], nvals: usize, second: bool) -> Zval {
+fn greg_from(vm: &mut Vm, a: &mut CallArgs, nvals: usize, second: bool) -> Zval {
     error_reset(vm);
     let mut vals = [0i32; 6];
     for (i, slot) in vals.iter_mut().enumerate().take(nvals) {
@@ -1612,21 +1613,21 @@ fn greg_from(vm: &mut Vm, a: &mut [Zval], nvals: usize, second: bool) -> Zval {
     }
 }
 
-fn create_from_date(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_from_date(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     greg_from(vm, a, 3, false)
 }
 
-fn create_from_date_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_from_date_time(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     greg_from(vm, a, 5, true)
 }
 
-fn greg_cal_of(vm: &mut Vm, a: &[Zval]) -> Option<(*mut icu::UCalendar, ZObj)> {
+fn greg_cal_of(vm: &mut Vm, a: &CallArgs) -> Option<(*mut icu::UCalendar, ZObj)> {
     let o = fetch(vm, a)?;
     let cal = cal_of(&o).unwrap_or(std::ptr::null_mut());
     Some((cal, o))
 }
 
-fn set_gregorian_change(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_gregorian_change(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let date = to_double(&arg(a, base));
     let Some((cal, o)) = greg_cal_of(vm, a) else {
@@ -1641,7 +1642,7 @@ fn set_gregorian_change(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn get_gregorian_change(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_gregorian_change(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some((cal, _o)) = greg_cal_of(vm, a) else {
         return Zval::Null;
     };
@@ -1649,7 +1650,7 @@ fn get_gregorian_change(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Double(unsafe { icu::ucal_getGregorianChange(cal, &mut status) })
 }
 
-fn is_leap_year(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_leap_year(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let year = to_long(&arg(a, base));
     if int32_arg(vm, year, base + 1).is_none() {

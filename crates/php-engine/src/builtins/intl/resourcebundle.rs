@@ -6,6 +6,7 @@
 //! table the child is handed over to a new ResourceBundle instead (the parent
 //! then holds no child).
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::icu::{self, U_ZERO_ERROR};
@@ -101,7 +102,7 @@ fn check(vm: &mut Vm, o: &ZObj, msg: &str) -> bool {
 
 /// `RESOURCEBUNDLE_METHOD_FETCH_OBJECT`: global reset, object error reset, then
 /// the unconstructed check.
-fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
+fn fetch(vm: &mut Vm, a: &CallArgs) -> Option<ZObj> {
     error_reset(vm);
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
@@ -357,7 +358,7 @@ fn array_fetch(
 
 /// `ResourceBundle::get` / `resourcebundle_get`: argument parsing, then the
 /// shared fetch.
-fn get(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let offset = arg(a, base);
     let fallback = !has_arg(a, base + 1) || crate::vm::ops::truthy(&arg(a, base + 1));
@@ -490,7 +491,7 @@ fn ctor(
 }
 
 /// The three constructor arguments, already coerced by the stub.
-fn ctor_args(vm: &Vm, a: &mut [Zval], base: usize) -> (Option<Vec<u8>>, Option<Vec<u8>>, bool) {
+fn ctor_args(vm: &Vm, a: &mut CallArgs, base: usize) -> (Option<Vec<u8>>, Option<Vec<u8>>, bool) {
     let sarg = |i: usize| match arg(a, base + i).deref() {
         Zval::Null | Zval::Undef => None,
         v => Some(vm.zval_to_bytes_silent(&v)),
@@ -499,7 +500,7 @@ fn ctor_args(vm: &Vm, a: &mut [Zval], base: usize) -> (Option<Vec<u8>>, Option<V
     (sarg(0), sarg(1), fallback)
 }
 
-fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -515,7 +516,7 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `resourcebundle_create` / `ResourceBundle::create`: a fresh object, or null.
-fn create_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_fn(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let (locale, bundle, fallback) = ctor_args(vm, a, 0);
     let Some(ce) = vm.find_class(b"ResourceBundle") else {
         return Zval::Null;
@@ -529,7 +530,7 @@ fn create_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- the rest of the class surface -----------------------------------------------------
 
-fn count(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn count(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -537,7 +538,7 @@ fn count(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `resourcebundle_locales` / `ResourceBundle::getLocales`.
-fn locales(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn locales(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let name = match arg(a, 0).deref() {
         Zval::Null | Zval::Undef => Vec::new(),
@@ -586,7 +587,7 @@ fn locales(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::arr(items.into_iter().collect())
 }
 
-fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_code(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);
@@ -594,7 +595,7 @@ fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(obj_code(&o) as i64)
 }
 
-fn get_error_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);
@@ -753,7 +754,7 @@ pub fn iter_call(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
 }
 
 /// `ResourceBundle::getIterator` / `resourcebundle_get_iterator`.
-fn get_iterator(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_iterator(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(rb) = vm.this() else {
         return Zval::Null;
     };

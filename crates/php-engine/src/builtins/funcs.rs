@@ -1,6 +1,7 @@
 //! Function handling (`ext/standard/basic_functions.c`, Zend builtins)
 //! plus the Closure and Generator classes.
 
+use crate::args::Arguments as CallArgs;
 use std::borrow::Cow;
 use std::rc::Rc;
 
@@ -13,7 +14,7 @@ use crate::vm::closure::ClosureData;
 use crate::vm::generator::GenState;
 use crate::zval::{ZStr, Zval};
 
-fn func_get_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn func_get_args(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let ex = vm.caller_frame();
     if ex.is_some_and(|fi| vm.caller_is_code_frame(fi)) {
         vm.plain_error("func_get_args() cannot be called from the global scope");
@@ -28,7 +29,7 @@ fn func_get_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn func_num_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn func_num_args(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let ex = vm.caller_frame();
     if ex.is_some_and(|fi| vm.caller_is_code_frame(fi)) {
         vm.plain_error("func_num_args() must be called from a function context");
@@ -40,7 +41,7 @@ fn func_num_args(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(ex.map_or(-1, |fi| vm.frames[fi].num_args as i64))
 }
 
-fn func_get_arg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn func_get_arg(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let n = crate::vm::ops::to_long(&arg(args, 0));
     if n < 0 {
         vm.arg_value_error(1, "must be greater than or equal to 0");
@@ -65,12 +66,12 @@ fn func_get_arg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn function_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn function_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(args, 0));
     Zval::Bool(vm.find_function(&n).is_some())
 }
 
-fn is_callable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn is_callable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let syntax_only = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     let mut name = ZStr::empty();
@@ -92,7 +93,7 @@ fn is_callable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         vm.is_callable(&v, Some(&mut name))
     };
     if args.len() > 2 {
-        if let Zval::Ref(r) = &args[2] {
+        if let Zval::Ref(r) = &(*args.at(2)) {
             r.set(Zval::Str(crate::vm::calls::callable_name(&v)));
         }
     }
@@ -334,9 +335,9 @@ fn resolve_callback_param(vm: &mut Vm, fi: usize, cb: &Zval) -> Option<crate::vm
     call
 }
 
-fn call_user_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn call_user_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let cb = arg(args, 0);
-    let rest: Vec<Zval> = args[1..].iter().map(|v| v.deref()).collect();
+    let rest: Vec<Zval> = args.slice(1..).iter().map(|v| v.deref()).collect();
     // ZPP for the `callable` parameter already resolved it; resolve again only
     // if it was not validated (e.g. forwarded from a dynamic call)
     let fi = vm.caller_frame_idx();
@@ -360,14 +361,14 @@ fn call_user_func(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .and_then(|f| f.named_extra.as_ref())
         .is_some_and(|n| !n.is_empty())
     {
-        let packed = vm.with_extra_named(&args[1..]);
+        let packed = vm.with_extra_named(&args.slice(1..));
         return vm.invoke_call_named(call, &packed).unwrap_or(Zval::Null);
     }
     // `invoke_call` wraps by-ref parameters and warns
     vm.invoke_call(call, rest).unwrap_or(Zval::Null)
 }
 
-fn call_user_func_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn call_user_func_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let cb = arg(args, 0);
     let Zval::Arr(a) = arg(args, 1) else {
         return Zval::Null;
@@ -383,7 +384,7 @@ fn call_user_func_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     vm.invoke_call_named(call, &a).unwrap_or(Zval::Null)
 }
 
-fn forward_static_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn forward_static_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // basic_functions.c:1554: the caller must be inside a class scope
     let fi = vm.caller_frame_idx();
     if vm.frames[fi].scope.is_none() {
@@ -391,7 +392,7 @@ fn forward_static_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
     let cb = arg(args, 0);
-    let rest: Vec<Zval> = args[1..].iter().map(|v| v.deref()).collect();
+    let rest: Vec<Zval> = args.slice(1..).iter().map(|v| v.deref()).collect();
     let Some(mut call) = resolve_callback_param(vm, fi, &cb) else {
         return Zval::Null;
     };
@@ -410,7 +411,7 @@ fn forward_static_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     vm.invoke_call(call, rest).unwrap_or(Zval::Null)
 }
 
-fn forward_static_call_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn forward_static_call_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // the array form applies the same called-scope rule as the variadic one
     let cb = arg(args, 0);
     let Zval::Arr(params) = arg(args, 1) else {
@@ -432,7 +433,7 @@ fn forward_static_call_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     vm.invoke_call_named(call, &params).unwrap_or(Zval::Null)
 }
 
-fn get_defined_functions(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_defined_functions(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     // `$exclude_disabled` has no effect, but passing it is still deprecated
     if vm.frames.last().map(|f| f.num_args) == Some(1) {
         vm.deprecated(
@@ -456,11 +457,11 @@ fn get_defined_functions(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn get_included_files(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_included_files(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::arr(vm.included_order.iter().cloned().map(Zval::Str).collect())
 }
 
-fn get_defined_vars(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_defined_vars(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if vm.forbid_dynamic_call() {
         return Zval::Null;
     }
@@ -707,7 +708,7 @@ fn func_uses_this(f: &crate::func::Func) -> bool {
     }
 }
 
-fn closure_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn closure_bind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(c) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -719,7 +720,7 @@ fn closure_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     closure_bind_impl(vm, &c, arg(args, 1), scope)
 }
 
-fn closure_bind_to(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn closure_bind_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(c) = vm.this() else {
         return Zval::Null;
     };
@@ -731,7 +732,7 @@ fn closure_bind_to(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     closure_bind_impl(vm, &c, arg(args, 0), scope)
 }
 
-fn closure_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn closure_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(c) = vm.this() else {
         return Zval::Null;
     };
@@ -791,7 +792,7 @@ fn closure_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         magic_name: None,
         extra_named: false,
     });
-    let rest: Vec<Zval> = args[1..].to_vec();
+    let rest: Vec<Zval> = args.slice(1..).to_vec();
     let fi = vm.caller_frame_idx();
     let Some(call) = vm.callable_to_call(fi, &Zval::Obj(tmp), false) else {
         return Zval::Null;
@@ -808,7 +809,7 @@ fn closure_call(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     vm.invoke_call(call, rest).unwrap_or(Zval::Null)
 }
 
-fn closure_from_callable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn closure_from_callable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let cb = arg(args, 0);
     if let Zval::Obj(o) = &cb {
         if o.ce().lcname.as_bytes() == b"closure" {
@@ -841,7 +842,7 @@ fn closure_from_callable(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `Closure::__invoke`, also the handler of `zend_get_closure_invoke_method`'s
 /// trampoline (reflection): the running `$this` is the closure.
-pub(crate) fn closure_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn closure_invoke(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(c) = vm.this() else {
         return Zval::Null;
     };
@@ -863,7 +864,7 @@ pub(crate) fn closure_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     vm.invoke_call(call, args.to_vec()).unwrap_or(Zval::Null)
 }
 
-fn closure_get_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn closure_get_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let fi = vm.caller_frame_idx();
     // `getCurrent`: the calling function must be a closure, and a fake
     // closure (first-class callable / fromCallable) does not count
@@ -886,7 +887,7 @@ fn closure_get_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 /// the collected arguments (zend_closures.c:290). The engine's `__call`
 /// dispatch has already folded the caller's arguments into the second
 /// parameter, so the frame's arguments are exactly the two Zend passes on.
-pub(crate) fn closure_call_magic(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn closure_call_magic(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((scope, is_static)) = vm
         .frames
         .last()
@@ -932,7 +933,7 @@ fn gen_this(vm: &Vm) -> ZObj {
 }
 
 /// `Generator::__debugInfo`: the function name, `Class::method` when scoped.
-fn gen_debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn gen_debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let g = gen_this(vm);
     let Some(f) = Vm::gen_func(&g) else {
         return Zval::arr(ZArray::new());
@@ -953,7 +954,7 @@ fn gen_debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn gen_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn gen_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let g = gen_this(vm);
     vm.gen_ensure_initialized(&g);
     vm.gen_refresh_current(&g);
@@ -963,7 +964,7 @@ fn gen_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Vm::gen_current(&g).0.deref()
 }
 
-fn gen_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn gen_key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let g = gen_this(vm);
     vm.gen_ensure_initialized(&g);
     vm.gen_refresh_current(&g);
@@ -973,13 +974,13 @@ fn gen_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Vm::gen_current(&g).1
 }
 
-fn gen_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn gen_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let g = gen_this(vm);
     vm.gen_next(&g);
     Zval::Null
 }
 
-fn gen_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn gen_valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let g = gen_this(vm);
     vm.gen_ensure_initialized(&g);
     // valid() calls zend_generator_get_current, which resumes an aborted
@@ -988,7 +989,7 @@ fn gen_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(vm.exception.is_none() && Vm::gen_state(&g) != GenState::Finished)
 }
 
-fn gen_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn gen_rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let g = gen_this(vm);
     vm.gen_ensure_initialized(&g);
     if Vm::gen_mark_advanced_peek(&g) {
@@ -1000,7 +1001,7 @@ fn gen_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn gen_send(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gen_send(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let g = gen_this(vm);
     let v = arg(args, 0);
     if Vm::gen_state(&g) == GenState::Created {
@@ -1017,7 +1018,7 @@ fn gen_send(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Vm::gen_current(&g).0.deref()
 }
 
-fn gen_throw(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gen_throw(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let g = gen_this(vm);
     let Zval::Obj(ex) = arg(args, 0) else {
         return Zval::Null;
@@ -1045,7 +1046,7 @@ fn gen_throw(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Vm::gen_current(&g).0.deref()
 }
 
-fn gen_get_return(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn gen_get_return(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let g = gen_this(vm);
     // getReturn() starts the generator (zend_generators.c:1090)
     vm.gen_ensure_initialized(&g);
@@ -1243,8 +1244,9 @@ pub fn version_cmp(orig1: &[u8], orig2: &[u8]) -> i32 {
     compare
 }
 
-fn version_compare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let bytes = |i| match args.get(i) {
+fn version_compare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let inputs = [args.get(0), args.get(1), args.get(2)];
+    let bytes = |i: usize| match inputs[i].as_deref() {
         Some(Zval::Str(value)) => Cow::Borrowed(value.as_bytes()),
         _ => Cow::Owned(vm.zval_to_bytes_silent(&arg(args, i))),
     };

@@ -1,6 +1,7 @@
 //! ext/standard file.c: fgetcsv/fputcsv and string.c: str_getcsv.
 //! A port of `php_fgetcsv` (file.c:1837) with its state machine.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::{arg, has_arg};
@@ -56,7 +57,7 @@ fn char_arg(vm: &mut Vm, v: Option<Zval>, arg_num: usize) -> Result<Option<u8>, 
 
 // ---- fgetcsv -------------------------------------------------------------------------------
 
-fn fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fgetcsv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     // num_args snapshotted before default fill (ZEND_NUM_ARGS semantics)
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
@@ -119,7 +120,7 @@ fn fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// arg i or None when not passed (used for defaulting).
-fn arg2(args: &[Zval], i: usize) -> Option<Zval> {
+fn arg2(args: &CallArgs, i: usize) -> Option<Zval> {
     args.get(i).filter(|v| !v.is_undef()).map(|v| v.deref())
 }
 
@@ -128,7 +129,7 @@ fn arg2(args: &[Zval], i: usize) -> Option<Zval> {
 /// omitted — the arginfo default "\" is cosmetic — so the omitted case must
 /// deprecate even when the vm filled it. `escape_idx` is the escape slot
 /// (4 for str_getcsv, 5 for fputcsv, 5 for fgetcsv counting $length).
-fn csv_escape_arg(args: &[Zval], nargs: usize, escape_idx: usize) -> Option<Zval> {
+fn csv_escape_arg(args: &CallArgs, nargs: usize, escape_idx: usize) -> Option<Zval> {
     if nargs <= escape_idx - 1 {
         None
     } else {
@@ -328,7 +329,7 @@ fn is_space(c: u8) -> bool {
 
 // ---- fputcsv -------------------------------------------------------------------------------
 
-fn fputcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fputcsv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     // num_args snapshotted before default fill (ZEND_NUM_ARGS semantics)
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
@@ -419,7 +420,7 @@ pub(crate) fn build_csv_line(
 
 // ---- str_getcsv ----------------------------------------------------------------------------
 
-fn str_getcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn str_getcsv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let string = vm.zval_to_bytes_silent(&arg(args, 0));
     // C's ZPP has no default for escape (basic_functions Z_PARAM_STR), so the
     // omitted case deprecates even though the arginfo default is filled

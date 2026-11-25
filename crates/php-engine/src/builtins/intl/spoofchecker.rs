@@ -4,6 +4,7 @@
 
 use super::icu::{self, U_ZERO_ERROR};
 use super::{error_reset, set_custom_msg, set_error_code};
+use crate::args::Arguments as CallArgs;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -55,7 +56,7 @@ fn create(_vm: &mut Vm, _ce: &std::rc::Rc<crate::class::ClassEntry>) -> Extra {
 }
 
 /// `Spoofchecker::__construct` (spoofchecker_create.c:24).
-fn construct(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -97,7 +98,7 @@ fn set_obj(o: &ZObj, code: i32, msg: Option<String>) {
     });
 }
 
-fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
+fn fetch(vm: &mut Vm, a: &CallArgs) -> Option<ZObj> {
     error_reset(vm);
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
@@ -147,10 +148,10 @@ fn warn_status(vm: &mut Vm, code: i32) {
     vm.warn(format!("{}(): ({code}) {name}", vm.current_function_name()));
 }
 
-fn is_suspicious(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_suspicious(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let text = vm.zval_to_bytes_silent(&arg(a, base));
-    let err_ref = match a.get(base + 1) {
+    let err_ref = match a.get(base + 1).as_deref() {
         Some(Zval::Ref(r)) => Some(r.clone()),
         _ => None,
     };
@@ -189,11 +190,11 @@ fn is_suspicious(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(ret != 0)
 }
 
-fn are_confusable(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn are_confusable(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let s1 = vm.zval_to_bytes_silent(&arg(a, base));
     let s2 = vm.zval_to_bytes_silent(&arg(a, base + 1));
-    let err_ref = match a.get(base + 2) {
+    let err_ref = match a.get(base + 2).as_deref() {
         Some(Zval::Ref(r)) => Some(r.clone()),
         _ => None,
     };
@@ -230,7 +231,7 @@ fn are_confusable(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(ret != 0)
 }
 
-fn set_allowed_locales(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_allowed_locales(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let locales = vm.zval_to_bytes_silent(&arg(a, base));
     let Some(o) = fetch(vm, a) else {
@@ -249,7 +250,7 @@ fn set_allowed_locales(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn set_checks(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_checks(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let checks = to_long(&arg(a, base));
     let Some(o) = fetch(vm, a) else {
@@ -267,7 +268,7 @@ fn set_checks(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn set_restriction_level(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_restriction_level(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let level = to_long(&arg(a, base));
     if ![
@@ -296,7 +297,7 @@ fn set_restriction_level(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn set_allowed_chars(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_allowed_chars(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let pattern = vm.zval_to_bytes_silent(&arg(a, base));
     let option = if has_arg(a, base + 1) {

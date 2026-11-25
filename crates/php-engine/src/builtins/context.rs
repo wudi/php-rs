@@ -7,6 +7,7 @@
 //! `FILE_NO_DEFAULT_CONTEXT`.
 
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::resource::{ContextData, ResourceKind, make_resource};
@@ -138,7 +139,7 @@ pub fn default_context(vm: &mut Vm) -> Zval {
 
 /// `php_stream_context_from_zval`: the context argument when it is a context
 /// resource, else the default one unless `no_default`.
-pub fn resolve(vm: &mut Vm, args: &[Zval], i: usize, no_default: bool) -> Zval {
+pub fn resolve(vm: &mut Vm, args: &CallArgs, i: usize, no_default: bool) -> Zval {
     if has_arg(args, i) {
         let v = arg(args, i);
         if v.is_null() {
@@ -434,7 +435,7 @@ fn decode(vm: &mut Vm, v: &Zval) -> Option<Zval> {
     }
 }
 
-fn stream_context_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_context_create(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let c = make_resource(
         vm,
         ResourceKind::Context(ContextData {
@@ -460,7 +461,7 @@ fn stream_context_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     c
 }
 
-fn stream_context_get_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_context_get_options(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(c) = decode(vm, &v) else {
         return Zval::Bool(false);
@@ -477,7 +478,7 @@ fn stream_context_get_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `stream_context_get_params` (streamsfuncs.c:1107): the params the context
 /// was built with, in insertion order, plus `options`.
-fn stream_context_get_params(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_context_get_params(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(c) = decode(vm, &v) else {
         return Zval::Bool(false);
@@ -497,7 +498,7 @@ fn stream_context_get_params(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn stream_context_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_context_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // the C check is ZEND_NUM_ARGS() == 2; the filled default would
     // otherwise make the 2-arg call look like 3
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
@@ -556,7 +557,7 @@ fn stream_context_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn stream_context_set_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_context_set_options(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let o = arg(args, 1);
     let Some(c) = decode(vm, &v) else {
@@ -568,7 +569,7 @@ fn stream_context_set_options(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn stream_context_set_params(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_context_set_params(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let p = arg(args, 1);
     let Some(c) = decode(vm, &v) else {
@@ -580,7 +581,7 @@ fn stream_context_set_params(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn stream_context_get_default(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_context_get_default(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let c = default_context(vm);
     if has_arg(args, 0) {
         let o = arg(args, 0);
@@ -591,7 +592,7 @@ fn stream_context_get_default(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     c
 }
 
-fn stream_context_set_default(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_context_set_default(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let o = arg(args, 0);
     let c = default_context(vm);
     if !parse_options(vm, &c, &o) {

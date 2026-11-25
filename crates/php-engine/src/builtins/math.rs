@@ -1,6 +1,7 @@
 //! ext/standard/math.c.
 
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::array::ZArray;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -197,11 +198,11 @@ pub fn strtol_base(s: &[u8], base: i64) -> i64 {
     if neg { -v } else { v }
 }
 
-fn num_arg(args: &[Zval], i: usize) -> Zval {
+fn num_arg(args: &CallArgs, i: usize) -> Zval {
     arg(args, i)
 }
 
-fn abs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn abs(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     match num_arg(args, 0) {
         Zval::Long(l) => {
             if l == i64::MIN {
@@ -218,14 +219,14 @@ fn abs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn ceil(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ceil(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Double(to_double(&num_arg(args, 0)).ceil())
 }
-fn floor(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn floor(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Double(to_double(&num_arg(args, 0)).floor())
 }
 
-fn round(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn round(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = num_arg(args, 0);
     let places = if has_arg(args, 1) {
         to_long(&arg(args, 1))
@@ -258,87 +259,87 @@ fn round(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn f1(args: &[Zval], f: fn(f64) -> f64) -> Zval {
+fn f1(args: &CallArgs, f: fn(f64) -> f64) -> Zval {
     Zval::Double(f(to_double(&arg(args, 0))))
 }
 
-fn sqrt(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sqrt(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::sqrt)
 }
-fn sin(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sin(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::sin)
 }
-fn cos(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn cos(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::cos)
 }
-fn tan(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn tan(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::tan)
 }
-fn asin(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn asin(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::asin)
 }
-fn acos(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn acos(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::acos)
 }
-fn atan(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn atan(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::atan)
 }
-fn sinh(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sinh(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::sinh)
 }
-fn cosh(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn cosh(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::cosh)
 }
-fn tanh(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn tanh(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::tanh)
 }
-fn asinh(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn asinh(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::asinh)
 }
-fn acosh(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn acosh(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::acosh)
 }
-fn atanh(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn atanh(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::atanh)
 }
-fn exp(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn exp(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::exp)
 }
-fn expm1(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn expm1(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::exp_m1)
 }
-fn log10(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn log10(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::log10)
 }
-fn log2(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn log2(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::log2)
 }
-fn log1p(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn log1p(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     f1(a, f64::ln_1p)
 }
 // math.c:736 rounds differently from f64::to_radians: (deg / 180) * PI
-fn deg2rad(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn deg2rad(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Double((to_double(&arg(a, 0)) / 180.0) * std::f64::consts::PI)
 }
 // math.c:749 is (rad / PI) * 180, not f64::to_degrees
-fn rad2deg(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn rad2deg(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Double((to_double(&arg(a, 0)) / std::f64::consts::PI) * 180.0)
 }
 
-fn atan2(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn atan2(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Double(to_double(&arg(a, 0)).atan2(to_double(&arg(a, 1))))
 }
-fn hypot(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn hypot(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Double(to_double(&arg(a, 0)).hypot(to_double(&arg(a, 1))))
 }
-fn fmod(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn fmod(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Double(to_double(&arg(a, 0)) % to_double(&arg(a, 1)))
 }
-fn fdiv(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn fdiv(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Double(to_double(&arg(a, 0)) / to_double(&arg(a, 1)))
 }
 
-fn log(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn log(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let x = to_double(&arg(a, 0));
     if has_arg(a, 1) {
         let b = to_double(&arg(a, 1));
@@ -360,22 +361,22 @@ fn log(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Double(x.ln())
 }
 
-fn pi(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn pi(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::Double(std::f64::consts::PI)
 }
 
-fn pow(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn pow(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     vm.binary_op(crate::opcode::Opcode::Pow, &arg(a, 0), &arg(a, 1))
 }
 
 /// `fpow()` (math.c:1432): the C library's pow(), no integer result.
-fn fpow(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn fpow(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let b = vm.to_double_cast(&arg(a, 0));
     let e = vm.to_double_cast(&arg(a, 1));
     Zval::Double(b.powf(e))
 }
 
-fn intdiv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn intdiv(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let x = to_long(&arg(a, 0));
     let y = to_long(&arg(a, 1));
     if y == 0 {
@@ -392,17 +393,17 @@ fn intdiv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(x / y)
 }
 
-fn is_nan(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_nan(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Bool(to_double(&arg(a, 0)).is_nan())
 }
-fn is_finite(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_finite(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Bool(to_double(&arg(a, 0)).is_finite())
 }
-fn is_infinite(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_infinite(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Bool(to_double(&arg(a, 0)).is_infinite())
 }
 
-fn minmax(vm: &mut Vm, args: &[Zval], max: bool) -> Zval {
+fn minmax(vm: &mut Vm, args: &CallArgs, max: bool) -> Zval {
     let name = if max { "max" } else { "min" };
     let vals: Vec<Zval> = if args.len() == 1 {
         match arg(args, 0) {
@@ -434,10 +435,10 @@ fn minmax(vm: &mut Vm, args: &[Zval], max: bool) -> Zval {
     best
 }
 
-fn max(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn max(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     minmax(vm, a, true)
 }
-fn min(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn min(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     minmax(vm, a, false)
 }
 
@@ -504,29 +505,29 @@ fn base_to_dec(vm: &mut Vm, s: &[u8], base: u32, fname: &str) -> Zval {
     }
 }
 
-fn bindec(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn bindec(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
     base_to_dec(vm, &s, 2, "bindec")
 }
-fn hexdec(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn hexdec(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
     base_to_dec(vm, &s, 16, "hexdec")
 }
-fn octdec(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn octdec(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
     base_to_dec(vm, &s, 8, "octdec")
 }
-fn decbin(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn decbin(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::str(format!("{:b}", to_long(&arg(a, 0)) as u64))
 }
-fn dechex(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn dechex(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::str(format!("{:x}", to_long(&arg(a, 0)) as u64))
 }
-fn decoct(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn decoct(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::str(format!("{:o}", to_long(&arg(a, 0)) as u64))
 }
 
-fn base_convert(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn base_convert(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = vm.zval_to_bytes_silent(&arg(a, 0)).to_ascii_lowercase();
     let from = to_long(&arg(a, 1));
     let to = to_long(&arg(a, 2));
@@ -570,7 +571,7 @@ fn base_convert(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn array_sum_dummy(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn array_sum_dummy(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::arr(ZArray::new())
 }
 

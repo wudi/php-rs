@@ -3,6 +3,7 @@
 //! the work; this is PHP's argument validation, the `IntlIterator` results
 //! (`IntlTimeZone::createEnumeration`) and the timezone id round-trips.
 
+use crate::args::Arguments as CallArgs;
 use std::ffi::c_char;
 
 use super::icu::{self, U_ZERO_ERROR};
@@ -103,7 +104,7 @@ fn set_obj(o: &ZObj, code: i32, msg: Option<String>) {
 }
 
 /// `TIMEZONE_METHOD_INIT_VARS` + `TIMEZONE_METHOD_FETCH_OBJECT`.
-fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
+fn fetch(vm: &mut Vm, a: &CallArgs) -> Option<ZObj> {
     error_reset(vm);
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
@@ -238,7 +239,7 @@ fn cstr_at(p: *const std::os::raw::c_char) -> Vec<u8> {
 
 // ---- globals --------------------------------------------------------------------------
 
-fn construct(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     vm.throw_error(
         "IntlException",
         "An object of this type cannot be created with the new operator",
@@ -246,7 +247,7 @@ fn construct(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn create_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_time_zone(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let id = vm.zval_to_bytes_silent(&arg(a, 0));
     if id_arg(vm, &id).is_none() {
@@ -259,7 +260,7 @@ fn create_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn from_date_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn from_date_time_zone(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Zval::Obj(o) = arg(a, 0).deref() else {
         return Zval::Null;
@@ -294,17 +295,17 @@ fn from_date_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn create_default(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn create_default(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     error_reset(vm);
     make_zone(vm, b"", ZoneKind::Default).unwrap_or(Zval::Null)
 }
 
-fn get_gmt(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_gmt(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     error_reset(vm);
     make_zone(vm, b"", ZoneKind::Gmt).unwrap_or(Zval::Null)
 }
 
-fn get_unknown(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_unknown(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     error_reset(vm);
     make_zone(vm, b"", ZoneKind::Unknown).unwrap_or(Zval::Null)
 }
@@ -315,7 +316,7 @@ fn enumeration_result(vm: &mut Vm, e: *mut icu::UEnumeration) -> Zval {
     super::iterator::from_enumeration(vm, e)
 }
 
-fn create_enumeration(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_enumeration(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let mut status: i32 = U_ZERO_ERROR;
     let e = match arg(a, 0).deref() {
@@ -343,7 +344,7 @@ fn create_enumeration(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     enumeration_result(vm, e)
 }
 
-fn count_equivalent_ids(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn count_equivalent_ids(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let id = vm.zval_to_bytes_silent(&arg(a, 0));
     let Some(u) = id_arg(vm, &id) else {
@@ -353,7 +354,7 @@ fn count_equivalent_ids(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(n as i64)
 }
 
-fn create_time_zone_id_enumeration(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_time_zone_id_enumeration(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let zt = to_long(&arg(a, 0));
     if !(ZONE_TYPE_ANY..=ZONE_TYPE_CANONICAL_LOCATION).contains(&zt) {
@@ -395,7 +396,7 @@ fn create_time_zone_id_enumeration(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     enumeration_result(vm, e)
 }
 
-fn get_canonical_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_canonical_id(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let id = vm.zval_to_bytes_silent(&arg(a, 0));
     let Some(u) = id_arg(vm, &id) else {
@@ -421,13 +422,13 @@ fn get_canonical_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         Some(v) => v,
         None => return Zval::Bool(false),
     };
-    if let Some(Zval::Ref(r)) = a.get(1) {
+    if let Some(Zval::Ref(r)) = a.get(1).as_deref() {
         vm.assign_to_typed_ref(r, Zval::Bool(sysid != 0));
     }
     Zval::Str(ZStr::new(out))
 }
 
-fn get_region(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_region(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let id = vm.zval_to_bytes_silent(&arg(a, 0));
     let Some(u) = id_arg(vm, &id) else {
@@ -453,7 +454,7 @@ fn get_region(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(s))
 }
 
-fn get_tz_data_version(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_tz_data_version(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let mut status: i32 = U_ZERO_ERROR;
     let p = unsafe { icu::ucal_getTZDataVersion(&mut status) };
@@ -463,7 +464,7 @@ fn get_tz_data_version(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(cstr_at(p)))
 }
 
-fn get_equivalent_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_equivalent_id(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let id = vm.zval_to_bytes_silent(&arg(a, 0));
     let index = to_long(&arg(a, 1));
@@ -490,7 +491,7 @@ fn get_equivalent_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_iana_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_iana_id(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let id = vm.zval_to_bytes_silent(&arg(a, 0));
     let Some(u) = id_arg(vm, &id) else {
@@ -516,7 +517,7 @@ fn get_iana_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_id(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -526,22 +527,22 @@ fn get_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(zone_id(&o).unwrap_or_default().into_bytes()))
 }
 
-fn use_daylight_time(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn use_daylight_time(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
     Zval::Bool(unsafe { icu::phprs_tz_use_daylight_time(zone_of(&o)) } != 0)
 }
 
-fn get_offset(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_offset(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let date = vm.to_double_cast(&arg(a, base));
     let local = crate::vm::ops::truthy(&arg(a, base + 1));
-    let raw_ref = match a.get(base + 2) {
+    let raw_ref = match a.get(base + 2).as_deref() {
         Some(Zval::Ref(r)) => Some(r.clone()),
         _ => None,
     };
-    let dst_ref = match a.get(base + 3) {
+    let dst_ref = match a.get(base + 3).as_deref() {
         Some(Zval::Ref(r)) => Some(r.clone()),
         _ => None,
     };
@@ -574,18 +575,18 @@ fn get_offset(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn get_raw_offset(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_raw_offset(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
     Zval::Long(i64::from(unsafe { icu::phprs_tz_raw_offset(zone_of(&o)) }))
 }
 
-fn has_same_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn has_same_rules(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
-    let other = match a.get(super::common_base(vm)) {
+    let other = match a.get(super::common_base(vm)).as_deref() {
         Some(Zval::Obj(x)) => x.clone(),
         _ => return Zval::Null,
     };
@@ -601,7 +602,7 @@ fn has_same_rules(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { icu::phprs_tz_has_same_rules(zone_of(&o), zone_of(&other)) } != 0)
 }
 
-fn get_display_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_display_name(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let daylight = crate::vm::ops::truthy(&arg(a, base));
     let style = if has_arg(a, base + 1) {
@@ -654,14 +655,14 @@ fn get_display_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_dst_savings(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_dst_savings(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
     Zval::Long(i64::from(unsafe { icu::phprs_tz_dst_savings(zone_of(&o)) }))
 }
 
-fn to_date_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn to_date_time_zone(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -710,7 +711,7 @@ fn to_date_time_zone(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Obj(z)
 }
 
-fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_code(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);
@@ -718,7 +719,7 @@ fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(obj_code(&o) as i64)
 }
 
-fn get_error_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);
@@ -733,7 +734,7 @@ fn get_error_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     })
 }
 
-fn get_windows_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_windows_id(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     set_error_code(vm, U_ZERO_ERROR);
     let id = vm.zval_to_bytes_silent(&arg(a, 0));
     let Some(u) = id_arg(vm, &id) else {
@@ -763,7 +764,7 @@ fn get_windows_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_id_for_windows_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_id_for_windows_id(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     set_error_code(vm, U_ZERO_ERROR);
     let id = vm.zval_to_bytes_silent(&arg(a, 0));
     let Some(u) = id_arg(vm, &id) else {

@@ -11,6 +11,7 @@
 
 #![allow(non_camel_case_types, non_snake_case)]
 
+use crate::args::Arguments as CallArgs;
 use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
@@ -540,7 +541,7 @@ unsafe extern "C" fn sasl_interact(
 /// (`_php_sasl_setdefs`).
 fn filled_opt(
     vm: &mut Vm,
-    args: &[Zval],
+    args: &CallArgs,
     i: usize,
     ld: *mut c_void,
     option: c_int,
@@ -674,21 +675,21 @@ impl Drop for EntryData {
 // ---- argument helpers ----------------------------------------------------------------------
 
 /// A `LDAP\Connection` argument, or None after the engine's TypeError.
-fn link_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZObj> {
+fn link_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<ZObj> {
     typed_obj(vm, args, i, b"ldap\\connection", "LDAP\\Connection")
 }
 
-fn result_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZObj> {
+fn result_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<ZObj> {
     typed_obj(vm, args, i, b"ldap\\result", "LDAP\\Result")
 }
 
-fn entry_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZObj> {
+fn entry_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<ZObj> {
     typed_obj(vm, args, i, b"ldap\\resultentry", "LDAP\\ResultEntry")
 }
 
 /// The class argument the generated arginfo names; the stub's own ZPP runs
 /// first, so this only fires for a subclass the stub let through.
-fn typed_obj(vm: &mut Vm, args: &[Zval], i: usize, lc: &[u8], name: &str) -> Option<ZObj> {
+fn typed_obj(vm: &mut Vm, args: &CallArgs, i: usize, lc: &[u8], name: &str) -> Option<ZObj> {
     let v = arg(args, i);
     if let Zval::Obj(o) = &v
         && o.ce().lcname.as_bytes() == lc
@@ -850,7 +851,7 @@ unsafe fn berval_str(bv: *const Berval) -> ZStr {
 }
 
 /// The `?string` argument at `i`: absent and null are both None.
-fn opt_bytes(vm: &mut Vm, args: &[Zval], i: usize) -> Option<Vec<u8>> {
+fn opt_bytes(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<Vec<u8>> {
     if !has_arg(args, i) {
         return None;
     }
@@ -891,7 +892,7 @@ fn berval_arg(v: &mut Vec<u8>) -> *mut Berval {
 
 // ---- connect / bind ------------------------------------------------------------------------
 
-fn ldap_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_connect(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // ZEND_NUM_ARGS(): the count the caller passed, before stub defaults were
     // filled in (ldap_connect($uri) must not look like the deprecated 2-arg form)
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
@@ -986,7 +987,7 @@ fn is_ldap_url(s: &[u8]) -> bool {
         .any(|p| s.len() > p.len() && s[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
 }
 
-fn ldap_unbind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_unbind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -999,7 +1000,7 @@ fn ldap_unbind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn ldap_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_bind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1035,7 +1036,7 @@ fn ldap_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn ldap_bind_ext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_bind_ext(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1083,7 +1084,7 @@ fn ldap_bind_ext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_result(vm, res)
 }
 
-fn ldap_sasl_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_sasl_bind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1170,7 +1171,7 @@ fn ldap_sasl_bind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 // ---- search --------------------------------------------------------------------------------
 
 /// `php_ldap_do_search` (ldap.c:1613).
-fn do_search(vm: &mut Vm, args: &mut [Zval], scope: c_int) -> Zval {
+fn do_search(vm: &mut Vm, args: &mut CallArgs, scope: c_int) -> Zval {
     let link = arg(args, 0);
     let base = arg(args, 1);
     let filter = arg(args, 2);
@@ -1350,7 +1351,7 @@ fn do_search_parallel(
     timelimit: c_int,
     deref: c_int,
     scope: c_int,
-    args: &mut [Zval],
+    args: &mut CallArgs,
 ) -> Zval {
     let num_links = links.len();
     if num_links == 0 {
@@ -1552,21 +1553,21 @@ fn set_opts(ld: *mut c_void, size: c_int, time: c_int, deref: c_int) -> (c_int, 
     old
 }
 
-fn ldap_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_search(vm, args, SCOPE_BASE)
 }
 
-fn ldap_list(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_list(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_search(vm, args, SCOPE_ONELEVEL)
 }
 
-fn ldap_search(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_search(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_search(vm, args, SCOPE_SUBTREE)
 }
 
 // ---- results and entries --------------------------------------------------------------------
 
-fn ldap_free_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_free_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = result_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1578,7 +1579,7 @@ fn ldap_free_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn ldap_count_entries(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_count_entries(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1594,7 +1595,7 @@ fn ldap_count_entries(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { ldapc_count_entries(ld, res) } as i64)
 }
 
-fn ldap_count_references(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_count_references(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1610,15 +1611,15 @@ fn ldap_count_references(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { ldapc_count_references(ld, res) } as i64)
 }
 
-fn ldap_first_entry(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_first_entry(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     first_like(vm, args, false)
 }
 
-fn ldap_first_reference(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_first_reference(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     first_like(vm, args, true)
 }
 
-fn first_like(vm: &mut Vm, args: &mut [Zval], reference: bool) -> Zval {
+fn first_like(vm: &mut Vm, args: &mut CallArgs, reference: bool) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1644,15 +1645,15 @@ fn first_like(vm: &mut Vm, args: &mut [Zval], reference: bool) -> Zval {
     new_entry(vm, e, arg(args, 1))
 }
 
-fn ldap_next_entry(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_next_entry(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     next_like(vm, args, false)
 }
 
-fn ldap_next_reference(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_next_reference(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     next_like(vm, args, true)
 }
 
-fn next_like(vm: &mut Vm, args: &mut [Zval], reference: bool) -> Zval {
+fn next_like(vm: &mut Vm, args: &mut CallArgs, reference: bool) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1685,7 +1686,7 @@ fn next_like(vm: &mut Vm, args: &mut [Zval], reference: bool) -> Zval {
 
 /// `ldap_get_entries` (ldap.c:1918): "count", one array per entry holding the
 /// lowercased attributes, an index list, "count" and "dn".
-fn ldap_get_entries(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_get_entries(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1774,7 +1775,7 @@ fn entry_to_array(ld: *mut c_void, entry: *mut c_void, lower_keys: bool) -> (Zva
     (Zval::arr(e), num_attrib)
 }
 
-fn ldap_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_get_attributes(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1790,7 +1791,7 @@ fn ldap_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     entry_to_array(ld, e, false).0
 }
 
-fn ldap_first_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_first_attribute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1812,7 +1813,7 @@ fn ldap_first_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn ldap_next_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_next_attribute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1844,7 +1845,7 @@ fn ldap_next_attribute(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn ldap_get_values_len(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_get_values_len(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1883,7 +1884,7 @@ fn ldap_get_values_len(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn ldap_get_dn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_get_dn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1902,7 +1903,7 @@ fn ldap_get_dn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn ldap_explode_dn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_explode_dn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let dn = vm.zval_to_bytes_silent(&arg(args, 0));
     let with_attrib = to_long(&arg(args, 1));
     let Some(dn_c) = cstr_arg(vm, &dn, 1) else {
@@ -1927,7 +1928,7 @@ fn ldap_explode_dn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn ldap_dn2ufn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_dn2ufn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let dn = vm.zval_to_bytes_silent(&arg(args, 0));
     let Some(dn_c) = cstr_arg(vm, &dn, 1) else {
         return Zval::Null;
@@ -2047,7 +2048,7 @@ fn ldap_value_default(vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
 /// `PHP_LD_FULL_ADD` (ldap.c:2140).
 
 /// `php_ldap_do_modify` (ldap.c:2147).
-fn do_modify(vm: &mut Vm, args: &mut [Zval], oper: c_int, ext: bool) -> Zval {
+fn do_modify(vm: &mut Vm, args: &mut CallArgs, oper: c_int, ext: bool) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2181,32 +2182,32 @@ fn do_modify(vm: &mut Vm, args: &mut [Zval], oper: c_int, ext: bool) -> Zval {
     new_result(vm, res)
 }
 
-fn ldap_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_modify(vm, args, FULL_ADD, false)
 }
-fn ldap_add_ext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_add_ext(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_modify(vm, args, FULL_ADD, true)
 }
-fn ldap_mod_replace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_mod_replace(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_modify(vm, args, MOD_REPLACE, false)
 }
-fn ldap_mod_replace_ext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_mod_replace_ext(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_modify(vm, args, MOD_REPLACE, true)
 }
-fn ldap_mod_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_mod_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_modify(vm, args, MOD_ADD, false)
 }
-fn ldap_mod_add_ext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_mod_add_ext(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_modify(vm, args, MOD_ADD, true)
 }
-fn ldap_mod_del(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_mod_del(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_modify(vm, args, MOD_DELETE, false)
 }
-fn ldap_mod_del_ext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_mod_del_ext(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_modify(vm, args, MOD_DELETE, true)
 }
 
-fn do_delete(vm: &mut Vm, args: &mut [Zval], ext: bool) -> Zval {
+fn do_delete(vm: &mut Vm, args: &mut CallArgs, ext: bool) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2249,10 +2250,10 @@ fn do_delete(vm: &mut Vm, args: &mut [Zval], ext: bool) -> Zval {
     new_result(vm, res)
 }
 
-fn ldap_delete(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_delete(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_delete(vm, args, false)
 }
-fn ldap_delete_ext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_delete_ext(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_delete(vm, args, true)
 }
 
@@ -2265,7 +2266,7 @@ const BATCH_REPLACE: i64 = 0x03;
 
 /// `ldap_modify_batch` (ldap.c:2604): every entry is validated before any is
 /// applied, and the messages name the option keys verbatim.
-fn ldap_modify_batch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_modify_batch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2441,7 +2442,7 @@ fn ldap_modify_batch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn ldap_rename_impl(vm: &mut Vm, args: &mut [Zval], ext: bool) -> Zval {
+fn ldap_rename_impl(vm: &mut Vm, args: &mut CallArgs, ext: bool) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2514,16 +2515,16 @@ fn ldap_rename_impl(vm: &mut Vm, args: &mut [Zval], ext: bool) -> Zval {
     new_result(vm, res)
 }
 
-fn ldap_rename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_rename(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     ldap_rename_impl(vm, args, false)
 }
-fn ldap_rename_ext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_rename_ext(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     ldap_rename_impl(vm, args, true)
 }
 
 // ---- errors ---------------------------------------------------------------------------------
 
-fn ldap_errno(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_errno(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2533,11 +2534,11 @@ fn ldap_errno(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(lderrno(ld) as i64)
 }
 
-fn ldap_err2str(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_err2str(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::from(err_string(to_long(&arg(args, 0)) as c_int))
 }
 
-fn ldap_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_error(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2547,7 +2548,7 @@ fn ldap_error(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::from(err_string(lderrno(ld)))
 }
 
-fn ldap_compare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_compare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2630,7 +2631,7 @@ impl Drop for Controls {
 }
 
 /// Parse the `?array $controls` argument at `i`. None after reporting an error.
-fn controls_arg(vm: &mut Vm, args: &[Zval], i: usize, ld: *mut c_void) -> Option<Controls> {
+fn controls_arg(vm: &mut Vm, args: &CallArgs, i: usize, ld: *mut c_void) -> Option<Controls> {
     if !has_arg(args, i) {
         return Some(Controls::empty());
     }
@@ -3359,7 +3360,7 @@ const STR_OPTS: &[c_int] = &[
 /// `LDAP_OPT_NETWORK_TIMEOUT` / `LDAP_OPT_TIMEOUT`: a `struct timeval`.
 const TIMEVAL_OPTS: &[c_int] = &[20485, 20482];
 
-fn ldap_get_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_get_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // a NULL connection reads the library's global options
     let ldap = match arg(args, 0) {
         Zval::Null => ptr::null_mut(),
@@ -3429,7 +3430,7 @@ fn ldap_get_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     // `ZEND_TRY_ASSIGN_REF_LONG(retval, val)`: the third argument is by
     // reference, so read the slot un-dereferenced
     if has_arg(args, 2)
-        && let Zval::Ref(r) = args[2].clone()
+        && let Zval::Ref(r) = (*args.at(2)).clone()
     {
         r.set(out);
     }
@@ -3441,7 +3442,7 @@ const TLS_CTX_OPTS: &[c_int] = &[24582, 24587, 24583, 24603];
 /// The TLS file options, which also reset the context when set.
 const TLS_FILE_OPTS: &[c_int] = &[24579, 24578, 24580, 24584, 24581, 24585, 24592, 24590];
 
-fn ldap_set_option(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ldap = match arg(args, 0) {
         Zval::Null => ptr::null_mut(),
         _ => {
@@ -3559,19 +3560,20 @@ fn option_string(vm: &mut Vm, v: &Zval) -> Option<CString> {
 // ---- parse result / reference / exop --------------------------------------------------------
 
 /// `ZEND_TRY_ASSIGN_REF_*`: write an output argument through its reference.
-fn set_out(args: &mut [Zval], i: usize, v: Zval) {
-    if let Some(slot) = args.get_mut(i) {
-        let target = slot.clone();
+fn set_out(args: &mut CallArgs, i: usize, v: Zval) {
+    if let Some(slot) = args.get(i) {
+        let target = slot.to_value();
+        drop(slot);
         match target {
             Zval::Ref(r) => {
                 r.set(v);
             }
-            _ => *slot = v,
+            _ => drop(args.replace(i, v)),
         }
     }
 }
 
-fn ldap_parse_result(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_parse_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3682,7 +3684,7 @@ fn referrals_array(refs: *mut *mut c_char) -> ZArray {
     a
 }
 
-fn ldap_parse_reference(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_parse_reference(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3703,7 +3705,7 @@ fn ldap_parse_reference(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn ldap_parse_exop(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_parse_exop(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3768,7 +3770,7 @@ fn ldap_parse_exop(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn ldap_start_tls(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_start_tls(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3833,7 +3835,7 @@ fn tls_newctx(ld: *mut c_void) -> c_int {
     unsafe { ldapc_set_option(ld, OPT_X_TLS_NEWCTX, &val as *const c_int as *const c_void) }
 }
 
-fn ldap_set_rebind_proc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_set_rebind_proc(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -3852,7 +3854,7 @@ fn ldap_set_rebind_proc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 // ---- escape ---------------------------------------------------------------------------------
 
 /// `ldap_escape` (ldap.c:3946).
-fn ldap_escape(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_escape(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let value = vm.zval_to_bytes_silent(&arg(args, 0));
     let ignore = if has_arg(args, 1) {
         vm.zval_to_bytes_silent(&arg(args, 1))
@@ -3905,7 +3907,7 @@ fn ldap_escape(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- extended operations -------------------------------------------------------------------
 
-fn do_exop(vm: &mut Vm, args: &mut [Zval], force_sync: bool) -> Zval {
+fn do_exop(vm: &mut Vm, args: &mut CallArgs, force_sync: bool) -> Zval {
     let nargs = vm.frames.last().map(|f| f.num_args as usize).unwrap_or(0);
     if !force_sync && nargs > 4 {
         vm.deprecated(
@@ -4043,15 +4045,15 @@ fn do_exop(vm: &mut Vm, args: &mut [Zval], force_sync: bool) -> Zval {
     new_result(vm, res)
 }
 
-fn ldap_exop(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_exop(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_exop(vm, args, false)
 }
-fn ldap_exop_sync(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_exop_sync(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     do_exop(vm, args, true)
 }
 
 /// `ldap_exop_passwd` (ldap.c:4165).
-fn ldap_exop_passwd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_exop_passwd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -4211,7 +4213,7 @@ fn ldap_exop_passwd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     result
 }
 
-fn ldap_exop_whoami(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ldap_exop_whoami(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
     };

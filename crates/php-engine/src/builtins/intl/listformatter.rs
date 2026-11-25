@@ -4,6 +4,7 @@
 
 use super::icu::{self, U_ZERO_ERROR};
 use super::{error_reset, set_custom_msg, set_error_code};
+use crate::args::Arguments as CallArgs;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -56,7 +57,7 @@ fn set_obj(o: &ZObj, code: i32, msg: Option<String>) {
     });
 }
 
-fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
+fn fetch(vm: &mut Vm, a: &CallArgs) -> Option<ZObj> {
     error_reset(vm);
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
@@ -177,7 +178,7 @@ fn utf8_of(s: &[u16]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -254,7 +255,7 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn format(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn format(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let arr = match arg(a, base) {
         Zval::Arr(x) => x,
@@ -334,7 +335,7 @@ fn format(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_code(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);
@@ -342,7 +343,7 @@ fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(obj_code(&o) as i64)
 }
 
-fn get_error_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);

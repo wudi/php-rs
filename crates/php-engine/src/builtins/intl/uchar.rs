@@ -4,6 +4,7 @@
 //! string and returns a string result when the caller gave a string.
 
 use super::icu::{self, U_ZERO_ERROR};
+use crate::args::Arguments as CallArgs;
 use crate::array::ZArray;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -18,7 +19,7 @@ const CP_MAX: i64 = 0x10FFFF;
 
 /// `parse_code_point_param`: the code point, plus whether the caller passed a
 /// string (some methods then answer with a UTF-8 string instead of an int).
-fn parse_cp(vm: &mut Vm, a: &[Zval]) -> Option<(i64, bool)> {
+fn parse_cp(vm: &mut Vm, a: &CallArgs) -> Option<(i64, bool)> {
     let v = arg(a, 0);
     let (cp, from_string) = match v {
         Zval::Str(s) => {
@@ -66,7 +67,7 @@ fn utf8_of_cp(cp: i64) -> Vec<u8> {
 
 /// The shared body of `IC_CHAR_METHOD_CHAR` (charMirror/tolower/…): a string
 /// in gives a string out.
-fn char_method(vm: &mut Vm, a: &[Zval], f: impl Fn(i32) -> i32) -> Zval {
+fn char_method(vm: &mut Vm, a: &CallArgs, f: impl Fn(i32) -> i32) -> Zval {
     super::error_reset(vm);
     let Some((cp, from_string)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -81,7 +82,7 @@ fn char_method(vm: &mut Vm, a: &[Zval], f: impl Fn(i32) -> i32) -> Zval {
 
 macro_rules! bool_method {
     ($name:ident, $f:ident) => {
-        fn $name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+        fn $name(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             super::error_reset(vm);
             let Some((cp, _)) = parse_cp(vm, a) else {
                 return Zval::Null;
@@ -120,7 +121,7 @@ bool_method!(is_id_ignorable, u_isIDIgnorable);
 bool_method!(is_java_id_start, u_isJavaIDStart);
 bool_method!(is_java_id_part, u_isJavaIDPart);
 
-fn chr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn chr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, _)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -128,7 +129,7 @@ fn chr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(utf8_of_cp(cp)))
 }
 
-fn ord(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn ord(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, _)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -136,7 +137,7 @@ fn ord(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(cp)
 }
 
-fn has_binary_property(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn has_binary_property(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, _)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -145,7 +146,7 @@ fn has_binary_property(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(unsafe { icu::u_hasBinaryProperty(cp as i32, prop as i32) } != 0)
 }
 
-fn get_int_property_value(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_int_property_value(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, _)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -154,17 +155,17 @@ fn get_int_property_value(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { icu::u_getIntPropertyValue(cp as i32, prop as i32) } as i64)
 }
 
-fn get_int_property_min_value(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_int_property_min_value(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     Zval::Long(unsafe { icu::u_getIntPropertyMinValue(to_long(&arg(a, 0)) as i32) } as i64)
 }
 
-fn get_int_property_max_value(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_int_property_max_value(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     Zval::Long(unsafe { icu::u_getIntPropertyMaxValue(to_long(&arg(a, 0)) as i32) } as i64)
 }
 
-fn get_numeric_value(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_numeric_value(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, _)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -172,7 +173,7 @@ fn get_numeric_value(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Double(unsafe { icu::u_getNumericValue(cp as i32) })
 }
 
-fn get_block_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_block_code(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, _)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -180,7 +181,7 @@ fn get_block_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { icu::ublock_getCode(cp as i32) } as i64)
 }
 
-fn get_combining_class(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_combining_class(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, _)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -188,7 +189,7 @@ fn get_combining_class(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { icu::u_getCombiningClass(cp as i32) } as i64)
 }
 
-fn char_direction(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn char_direction(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, _)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -196,7 +197,7 @@ fn char_direction(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { icu::u_charDirection(cp as i32) } as i64)
 }
 
-fn char_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn char_type(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, _)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -204,7 +205,7 @@ fn char_type(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { icu::u_charType(cp as i32) } as i64)
 }
 
-fn char_digit_value(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn char_digit_value(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, _)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -212,23 +213,23 @@ fn char_digit_value(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { icu::u_charDigitValue(cp as i32) } as i64)
 }
 
-fn char_mirror(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn char_mirror(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     char_method(vm, a, |c| unsafe { icu::u_charMirror(c) })
 }
-fn to_lower(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn to_lower(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     char_method(vm, a, |c| unsafe { icu::u_tolower(c) })
 }
-fn to_upper(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn to_upper(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     char_method(vm, a, |c| unsafe { icu::u_toupper(c) })
 }
-fn to_title(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn to_title(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     char_method(vm, a, |c| unsafe { icu::u_totitle(c) })
 }
-fn get_bidi_paired_bracket(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_bidi_paired_bracket(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     char_method(vm, a, |c| unsafe { icu::u_getBidiPairedBracket(c) })
 }
 
-fn fold_case(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn fold_case(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, from_string)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -246,7 +247,7 @@ fn fold_case(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn digit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn digit(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, _)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -264,7 +265,7 @@ fn digit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(r as i64)
 }
 
-fn for_digit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn for_digit(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let d = to_long(&arg(a, 0));
     let radix = if has_arg(a, 1) {
@@ -275,7 +276,7 @@ fn for_digit(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { icu::u_forDigit(d as i32, radix as i8) } as i64)
 }
 
-fn char_age(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn char_age(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, _)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -291,7 +292,7 @@ fn char_age(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     )
 }
 
-fn get_unicode_version(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_unicode_version(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let mut version = [0u8; 4];
     unsafe { icu::u_getUnicodeVersion(version.as_mut_ptr()) };
@@ -303,7 +304,7 @@ fn get_unicode_version(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     )
 }
 
-fn char_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn char_name(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, _)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -335,7 +336,7 @@ fn char_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(buf))
 }
 
-fn char_from_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn char_from_name(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     let choice = if has_arg(a, 1) {
@@ -353,7 +354,7 @@ fn char_from_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(r as i64)
 }
 
-fn get_property_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_property_name(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let prop = to_long(&arg(a, 0));
     let choice = if has_arg(a, 1) {
@@ -375,14 +376,14 @@ fn get_property_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ))
 }
 
-fn get_property_enum(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_property_enum(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let alias = vm.zval_to_bytes_silent(&arg(a, 0));
     let c = icu::cstring(&alias);
     Zval::Long(unsafe { icu::u_getPropertyEnum(c.as_ptr()) } as i64)
 }
 
-fn get_property_value_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_property_value_name(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let prop = to_long(&arg(a, 0));
     let value = to_long(&arg(a, 1));
@@ -405,7 +406,7 @@ fn get_property_value_name(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ))
 }
 
-fn get_property_value_enum(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_property_value_enum(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let prop = to_long(&arg(a, 0));
     let name = vm.zval_to_bytes_silent(&arg(a, 1));
@@ -413,7 +414,7 @@ fn get_property_value_enum(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { icu::u_getPropertyValueEnum(prop as i32, c.as_ptr()) } as i64)
 }
 
-fn get_fc_nfkc_closure(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_fc_nfkc_closure(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some((cp, _)) = parse_cp(vm, a) else {
         return Zval::Null;
@@ -442,7 +443,7 @@ fn get_fc_nfkc_closure(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 /// `enumCharTypes`: the callback sees `(start, limit, type)` per contiguous
 /// range. ICU's own walk is reproduced here rather than through the C
 /// callback, which would need an FFI trampoline.
-fn enum_char_types(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn enum_char_types(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let cb = arg(a, 0);
     // Z_PARAM_FUNC resolves the callable once, before the walk starts; doing
@@ -485,12 +486,12 @@ fn enum_char_types(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `enumCharNames`: `u_charName` over the range, calling back per character
 /// that has a name.
-fn enum_char_names(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn enum_char_names(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
-    let Some((start, _)) = parse_cp(vm, &[arg(a, 0)]) else {
+    let Some((start, _)) = parse_cp(vm, &CallArgs::from([arg(a, 0)])) else {
         return Zval::Bool(false);
     };
-    let Some((limit, _)) = parse_cp(vm, &[arg(a, 1)]) else {
+    let Some((limit, _)) = parse_cp(vm, &CallArgs::from([arg(a, 1)])) else {
         return Zval::Bool(false);
     };
     let cb = arg(a, 2);

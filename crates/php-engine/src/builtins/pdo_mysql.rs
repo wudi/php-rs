@@ -30,6 +30,7 @@
 
 #![allow(non_snake_case)]
 
+use crate::args::Arguments as CallArgs;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
@@ -2829,7 +2830,7 @@ fn mysql_handle(db: &Rc<Db>) -> Option<Rc<MysqlDb>> {
 }
 
 /// `Pdo\Mysql::getWarningCount` (pdo_mysql.c).
-fn get_warning_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_warning_count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some((o, db)) = db_this(vm) else {
         return Zval::Null;
     };

@@ -5,6 +5,7 @@
 //! state objects PHP exposes as raw strings need local help: libsodium's
 //! `*_statebytes()` sizes an aligned scratch buffer that is copied in and out.
 
+use crate::args::Arguments as CallArgs;
 use std::ffi::c_void;
 
 use super::arg;
@@ -389,7 +390,7 @@ unsafe extern "C" {
 // ------------------------------------------------------------------ helpers
 
 /// Argument bytes (dereffed); ZPP has already coerced the declared string type.
-fn bytes(a: &[Zval], i: usize) -> ZStr {
+fn bytes(a: &CallArgs, i: usize) -> ZStr {
     match arg(a, i) {
         Zval::Str(s) => s,
         _ => ZStr::empty(),
@@ -455,19 +456,20 @@ fn trunc_nul(mut v: Vec<u8>) -> Vec<u8> {
 }
 
 /// `sodium_memzero`/`sodium_increment`/`sodium_add` take the zval itself.
-fn ref_replace(a: &mut [Zval], i: usize, v: Zval) {
-    match a.get_mut(i) {
-        Some(Zval::Ref(r)) => {
-            r.set(v);
+fn ref_replace(a: &mut CallArgs, i: usize, v: Zval) {
+    if let Some(slot) = a.get(i) {
+        match &*slot {
+            Zval::Ref(r) => {
+                r.set(v);
+            }
+            _ => drop(a.replace(i, v)),
         }
-        Some(slot) => *slot = v,
-        None => {}
     }
 }
 
 // -------------------------------------------------------------------- utils
 
-fn sodium_memzero(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_memzero(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if !matches!(arg(a, 0), Zval::Str(_)) {
         return fail(vm, "a PHP string is required");
     }
@@ -475,7 +477,7 @@ fn sodium_memzero(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn sodium_increment(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_increment(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Str(s) = arg(a, 0) else {
         return fail(vm, "a PHP string is required");
     };
@@ -485,7 +487,7 @@ fn sodium_increment(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn sodium_add(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_add(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Str(s) = arg(a, 0) else {
         return fail(vm, "PHP strings are required");
     };
@@ -503,7 +505,7 @@ fn sodium_add(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn sodium_memcmp(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_memcmp(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let b1 = bytes(a, 0);
     let b2 = bytes(a, 1);
     if b1.as_bytes().len() != b2.as_bytes().len() {
@@ -522,7 +524,7 @@ fn sodium_memcmp(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     })
 }
 
-fn sodium_compare(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_compare(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let b1 = bytes(a, 0);
     let b2 = bytes(a, 1);
     if b1.as_bytes().len() != b2.as_bytes().len() {
@@ -541,7 +543,7 @@ fn sodium_compare(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     })
 }
 
-fn sodium_bin2hex(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_bin2hex(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let _ = vm;
     let bin = bytes(a, 0);
     let mut hex = vec![0u8; bin.as_bytes().len() * 2 + 1];
@@ -557,7 +559,7 @@ fn sodium_bin2hex(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(hex)
 }
 
-fn sodium_hex2bin(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_hex2bin(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let hex = bytes(a, 0);
     let ignore = cstr(bytes(a, 1).as_bytes());
     let bin_len = hex.len() / 2;
@@ -592,7 +594,7 @@ fn base64_variant(vm: &mut Vm, variant: i64) -> bool {
     true
 }
 
-fn sodium_bin2base64(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_bin2base64(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let bin = bytes(a, 0);
     let variant = zval_long(&arg(a, 1));
     if !base64_variant(vm, variant) {
@@ -612,7 +614,7 @@ fn sodium_bin2base64(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(trunc_nul(b64))
 }
 
-fn sodium_base642bin(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_base642bin(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let b64 = bytes(a, 0);
     let variant = zval_long(&arg(a, 1));
     if !base64_variant(vm, variant) {
@@ -641,7 +643,7 @@ fn sodium_base642bin(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(bin)
 }
 
-fn sodium_pad(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_pad(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let unpadded = bytes(a, 0);
     let blocksize = zval_long(&arg(a, 1));
     if blocksize <= 0 {
@@ -673,7 +675,7 @@ fn sodium_pad(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(buf)
 }
 
-fn sodium_unpad(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_unpad(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let padded = bytes(a, 0);
     let blocksize = zval_long(&arg(a, 1));
     if blocksize <= 0 {
@@ -700,7 +702,7 @@ fn sodium_unpad(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ------------------------------------------------------------------ hashing
 
-fn sodium_crypto_shorthash(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_shorthash(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let msg = bytes(a, 0);
     let key = bytes(a, 1);
     if !need_len(
@@ -727,7 +729,7 @@ fn sodium_crypto_shorthash(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(h)
 }
 
-fn sodium_crypto_generichash(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_generichash(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let msg = bytes(a, 0);
     let key = bytes(a, 1);
     let hash_len = if super::has_arg(a, 2) {
@@ -764,7 +766,7 @@ fn sodium_crypto_generichash(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(h)
 }
 
-fn sodium_crypto_generichash_init(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_generichash_init(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let key = bytes(a, 0);
     let hash_len = if super::has_arg(a, 1) {
         zval_long(&arg(a, 1))
@@ -794,7 +796,7 @@ fn sodium_crypto_generichash_init(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(state_bytes(&buf, n).to_vec())
 }
 
-fn sodium_crypto_generichash_update(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_generichash_update(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Str(state) = arg(a, 0) else {
         return arg_fail(vm, 1, "must be a reference to a state");
     };
@@ -819,7 +821,7 @@ fn sodium_crypto_generichash_update(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn sodium_crypto_generichash_final(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_generichash_final(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Str(state) = arg(a, 0) else {
         return arg_fail(vm, 1, "must be a reference to a state");
     };
@@ -855,35 +857,35 @@ fn keygen(vm: &mut Vm, n: usize) -> Zval {
     out(k)
 }
 
-fn sodium_crypto_auth_keygen(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_auth_keygen(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     keygen(vm, AUTH_KEYBYTES)
 }
 
-fn sodium_crypto_generichash_keygen(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_generichash_keygen(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     keygen(vm, 32)
 }
 
-fn sodium_crypto_kdf_keygen(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_kdf_keygen(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     keygen(vm, KDF_KEYBYTES)
 }
 
-fn sodium_crypto_secretbox_keygen(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_secretbox_keygen(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     keygen(vm, SECRETBOX_KEYBYTES)
 }
 
-fn sodium_crypto_shorthash_keygen(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_shorthash_keygen(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     keygen(vm, SHORTHASH_KEYBYTES)
 }
 
-fn sodium_crypto_stream_keygen(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_stream_keygen(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     keygen(vm, STREAM_KEYBYTES)
 }
 
-fn sodium_crypto_stream_xchacha20_keygen(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_stream_xchacha20_keygen(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     keygen(vm, STREAM_XCHACHA_KEYBYTES)
 }
 
-fn sodium_crypto_auth(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_auth(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let msg = bytes(a, 0);
     let key = bytes(a, 1);
     if !need_len(
@@ -910,7 +912,7 @@ fn sodium_crypto_auth(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(mac)
 }
 
-fn sodium_crypto_auth_verify(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_auth_verify(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mac = bytes(a, 0);
     let msg = bytes(a, 1);
     let key = bytes(a, 2);
@@ -938,7 +940,7 @@ fn sodium_crypto_auth_verify(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ------------------------------------------------------------------ secretbox
 
-fn sodium_crypto_secretbox(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_secretbox(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let msg = bytes(a, 0);
     let nonce = bytes(a, 1);
     let key = bytes(a, 2);
@@ -973,7 +975,7 @@ fn sodium_crypto_secretbox(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(c)
 }
 
-fn sodium_crypto_secretbox_open(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_secretbox_open(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let c = bytes(a, 0);
     let nonce = bytes(a, 1);
     let key = bytes(a, 2);
@@ -1013,7 +1015,7 @@ fn sodium_crypto_secretbox_open(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ------------------------------------------------------------------------ box
 
-fn sodium_crypto_box_keypair(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_box_keypair(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut kp = vec![0u8; BOX_KEYPAIRBYTES];
     let (sk, pk) = kp.split_at_mut(BOX_SECRETKEYBYTES);
     if unsafe { crypto_box_keypair(pk.as_mut_ptr(), sk.as_mut_ptr()) } != 0 {
@@ -1022,7 +1024,7 @@ fn sodium_crypto_box_keypair(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     out(kp)
 }
 
-fn sodium_crypto_box_seed_keypair(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_box_seed_keypair(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let seed = bytes(a, 0);
     if !need_len(
         vm,
@@ -1044,7 +1046,7 @@ fn sodium_crypto_box_seed_keypair(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(kp)
 }
 
-fn sodium_crypto_box_keypair_from_secretkey_and_publickey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_box_keypair_from_secretkey_and_publickey(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let sk = bytes(a, 0);
     let pk = bytes(a, 1);
     if !need_len(
@@ -1068,7 +1070,7 @@ fn sodium_crypto_box_keypair_from_secretkey_and_publickey(vm: &mut Vm, a: &mut [
     out(kp)
 }
 
-fn sodium_crypto_box_secretkey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_box_secretkey(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let kp = bytes(a, 0);
     if !need_len(
         vm,
@@ -1082,7 +1084,7 @@ fn sodium_crypto_box_secretkey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(keypair_parts(&kp).0.to_vec())
 }
 
-fn sodium_crypto_box_publickey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_box_publickey(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let kp = bytes(a, 0);
     if !need_len(
         vm,
@@ -1096,7 +1098,7 @@ fn sodium_crypto_box_publickey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(keypair_parts(&kp).1.to_vec())
 }
 
-fn sodium_crypto_box_publickey_from_secretkey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_box_publickey_from_secretkey(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let sk = bytes(a, 0);
     if !need_len(
         vm,
@@ -1112,7 +1114,7 @@ fn sodium_crypto_box_publickey_from_secretkey(vm: &mut Vm, a: &mut [Zval]) -> Zv
     out(pk)
 }
 
-fn sodium_crypto_box(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_box(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let msg = bytes(a, 0);
     let nonce = bytes(a, 1);
     let kp = bytes(a, 2);
@@ -1149,7 +1151,7 @@ fn sodium_crypto_box(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(c)
 }
 
-fn sodium_crypto_box_open(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_box_open(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let c = bytes(a, 0);
     let nonce = bytes(a, 1);
     let kp = bytes(a, 2);
@@ -1189,7 +1191,7 @@ fn sodium_crypto_box_open(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(m)
 }
 
-fn sodium_crypto_box_seal(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_box_seal(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let msg = bytes(a, 0);
     let pk = bytes(a, 1);
     if !need_len(
@@ -1216,7 +1218,7 @@ fn sodium_crypto_box_seal(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(c)
 }
 
-fn sodium_crypto_box_seal_open(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_box_seal_open(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let c = bytes(a, 0);
     let kp = bytes(a, 1);
     if !need_len(
@@ -1250,7 +1252,7 @@ fn sodium_crypto_box_seal_open(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ----------------------------------------------------------------------- sign
 
-fn sodium_crypto_sign_keypair(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_sign_keypair(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut kp = vec![0u8; SIGN_KEYPAIRBYTES];
     let (sk, pk) = kp.split_at_mut(SIGN_SECRETKEYBYTES);
     if unsafe { crypto_sign_keypair(pk.as_mut_ptr(), sk.as_mut_ptr()) } != 0 {
@@ -1259,7 +1261,7 @@ fn sodium_crypto_sign_keypair(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     out(kp)
 }
 
-fn sodium_crypto_sign_seed_keypair(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_sign_seed_keypair(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let seed = bytes(a, 0);
     if !need_len(
         vm,
@@ -1281,7 +1283,7 @@ fn sodium_crypto_sign_seed_keypair(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(kp)
 }
 
-fn sodium_crypto_sign_keypair_from_secretkey_and_publickey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_sign_keypair_from_secretkey_and_publickey(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let sk = bytes(a, 0);
     let pk = bytes(a, 1);
     if !need_len(
@@ -1305,7 +1307,7 @@ fn sodium_crypto_sign_keypair_from_secretkey_and_publickey(vm: &mut Vm, a: &mut 
     out(kp)
 }
 
-fn sodium_crypto_sign_publickey_from_secretkey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_sign_publickey_from_secretkey(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let sk = bytes(a, 0);
     if !need_len(
         vm,
@@ -1323,7 +1325,7 @@ fn sodium_crypto_sign_publickey_from_secretkey(vm: &mut Vm, a: &mut [Zval]) -> Z
     out(pk)
 }
 
-fn sodium_crypto_sign_secretkey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_sign_secretkey(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let kp = bytes(a, 0);
     if !need_len(
         vm,
@@ -1337,7 +1339,7 @@ fn sodium_crypto_sign_secretkey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(kp.as_bytes()[..SIGN_SECRETKEYBYTES].to_vec())
 }
 
-fn sodium_crypto_sign_publickey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_sign_publickey(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let kp = bytes(a, 0);
     if !need_len(
         vm,
@@ -1351,7 +1353,7 @@ fn sodium_crypto_sign_publickey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(kp.as_bytes()[SIGN_SECRETKEYBYTES..].to_vec())
 }
 
-fn sodium_crypto_sign(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_sign(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let msg = bytes(a, 0);
     let sk = bytes(a, 1);
     if !need_len(
@@ -1381,7 +1383,7 @@ fn sodium_crypto_sign(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(sm)
 }
 
-fn sodium_crypto_sign_open(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_sign_open(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let sm = bytes(a, 0);
     let pk = bytes(a, 1);
     if !need_len(
@@ -1411,7 +1413,7 @@ fn sodium_crypto_sign_open(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(m)
 }
 
-fn sodium_crypto_sign_detached(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_sign_detached(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let msg = bytes(a, 0);
     let sk = bytes(a, 1);
     if !need_len(
@@ -1444,7 +1446,7 @@ fn sodium_crypto_sign_detached(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(sig)
 }
 
-fn sodium_crypto_sign_verify_detached(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_sign_verify_detached(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let sig = bytes(a, 0);
     let msg = bytes(a, 1);
     let pk = bytes(a, 2);
@@ -1469,7 +1471,7 @@ fn sodium_crypto_sign_verify_detached(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     })
 }
 
-fn sodium_crypto_sign_ed25519_sk_to_curve25519(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_sign_ed25519_sk_to_curve25519(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let sk = bytes(a, 0);
     if !need_len(
         vm,
@@ -1489,7 +1491,7 @@ fn sodium_crypto_sign_ed25519_sk_to_curve25519(vm: &mut Vm, a: &mut [Zval]) -> Z
     out(ecdh)
 }
 
-fn sodium_crypto_sign_ed25519_pk_to_curve25519(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_sign_ed25519_pk_to_curve25519(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let pk = bytes(a, 0);
     if !need_len(
         vm,
@@ -1511,7 +1513,7 @@ fn sodium_crypto_sign_ed25519_pk_to_curve25519(vm: &mut Vm, a: &mut [Zval]) -> Z
 
 // --------------------------------------------------------------------- stream
 
-fn sodium_crypto_stream(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_stream(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let len = zval_long(&arg(a, 0));
     let nonce = bytes(a, 1);
     let key = bytes(a, 2);
@@ -1548,7 +1550,7 @@ fn sodium_crypto_stream(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(c)
 }
 
-fn sodium_crypto_stream_xor(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_stream_xor(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let msg = bytes(a, 0);
     let nonce = bytes(a, 1);
     let key = bytes(a, 2);
@@ -1583,7 +1585,7 @@ fn sodium_crypto_stream_xor(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(c)
 }
 
-fn sodium_crypto_stream_xchacha20(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_stream_xchacha20(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let len = zval_long(&arg(a, 0));
     let nonce = bytes(a, 1);
     let key = bytes(a, 2);
@@ -1620,7 +1622,7 @@ fn sodium_crypto_stream_xchacha20(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(c)
 }
 
-fn sodium_crypto_stream_xchacha20_xor(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_stream_xchacha20_xor(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let msg = bytes(a, 0);
     let nonce = bytes(a, 1);
     let key = bytes(a, 2);
@@ -1655,7 +1657,7 @@ fn sodium_crypto_stream_xchacha20_xor(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(c)
 }
 
-fn sodium_crypto_stream_xchacha20_xor_ic(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_stream_xchacha20_xor_ic(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let msg = bytes(a, 0);
     let nonce = bytes(a, 1);
     let ic = zval_long(&arg(a, 2));
@@ -1694,7 +1696,7 @@ fn sodium_crypto_stream_xchacha20_xor_ic(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // --------------------------------------------------------------------- pwhash
 
-fn sodium_crypto_pwhash(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_pwhash(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let hash_len = zval_long(&arg(a, 0));
     let passwd = bytes(a, 1);
     let salt = bytes(a, 2);
@@ -1768,7 +1770,7 @@ fn sodium_crypto_pwhash(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(h)
 }
 
-fn sodium_crypto_pwhash_str(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_pwhash_str(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let passwd = bytes(a, 0);
     let opslimit = zval_long(&arg(a, 1));
     let memlimit = zval_long(&arg(a, 2));
@@ -1814,7 +1816,7 @@ fn sodium_crypto_pwhash_str(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(trunc_nul(h))
 }
 
-fn sodium_crypto_pwhash_str_verify(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_pwhash_str_verify(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let hash = bytes(a, 0);
     let passwd = bytes(a, 1);
     if passwd.len() as u64 >= 0xffffffff {
@@ -1834,7 +1836,7 @@ fn sodium_crypto_pwhash_str_verify(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     })
 }
 
-fn sodium_crypto_pwhash_str_needs_rehash(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_pwhash_str_needs_rehash(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let _ = vm;
     let hash = bytes(a, 0);
     let opslimit = zval_long(&arg(a, 1));
@@ -1846,7 +1848,7 @@ fn sodium_crypto_pwhash_str_needs_rehash(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     })
 }
 
-fn sodium_crypto_pwhash_scryptsalsa208sha256(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_pwhash_scryptsalsa208sha256(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let hash_len = zval_long(&arg(a, 0));
     let passwd = bytes(a, 1);
     let salt = bytes(a, 2);
@@ -1905,7 +1907,7 @@ fn sodium_crypto_pwhash_scryptsalsa208sha256(vm: &mut Vm, a: &mut [Zval]) -> Zva
     out(h)
 }
 
-fn sodium_crypto_pwhash_scryptsalsa208sha256_str(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_pwhash_scryptsalsa208sha256_str(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let passwd = bytes(a, 0);
     let opslimit = zval_long(&arg(a, 1));
     let memlimit = zval_long(&arg(a, 2));
@@ -1949,7 +1951,7 @@ fn sodium_crypto_pwhash_scryptsalsa208sha256_str(vm: &mut Vm, a: &mut [Zval]) ->
     out(h)
 }
 
-fn sodium_crypto_pwhash_scryptsalsa208sha256_str_verify(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_pwhash_scryptsalsa208sha256_str_verify(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let hash = bytes(a, 0);
     let passwd = bytes(a, 1);
     if passwd.is_empty() {
@@ -2139,7 +2141,7 @@ enum LongCheck {
 
 fn aead_encrypt(
     vm: &mut Vm,
-    a: &mut [Zval],
+    a: &mut CallArgs,
     npub_len: usize,
     key_len: usize,
     abytes: usize,
@@ -2186,7 +2188,7 @@ fn aead_encrypt(
 
 fn aead_decrypt(
     vm: &mut Vm,
-    a: &mut [Zval],
+    a: &mut CallArgs,
     npub_len: usize,
     key_len: usize,
     abytes: usize,
@@ -2240,11 +2242,11 @@ fn aead_decrypt(
     out(m)
 }
 
-fn sodium_crypto_aead_aes256gcm_is_available(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_aes256gcm_is_available(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::Bool(unsafe { crypto_aead_aes256gcm_is_available() != 0 })
 }
 
-fn sodium_crypto_aead_aes256gcm_encrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_aes256gcm_encrypt(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     aead_encrypt(
         vm,
         a,
@@ -2261,7 +2263,7 @@ fn sodium_crypto_aead_aes256gcm_encrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     )
 }
 
-fn sodium_crypto_aead_aes256gcm_decrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_aes256gcm_decrypt(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     aead_decrypt(
         vm,
         a,
@@ -2275,11 +2277,11 @@ fn sodium_crypto_aead_aes256gcm_decrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     )
 }
 
-fn sodium_crypto_aead_aes256gcm_keygen(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_aes256gcm_keygen(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     keygen(vm, AEAD_AES256GCM_KEYBYTES)
 }
 
-fn sodium_crypto_aead_aegis128l_encrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_aegis128l_encrypt(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     aead_encrypt(
         vm,
         a,
@@ -2293,7 +2295,7 @@ fn sodium_crypto_aead_aegis128l_encrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     )
 }
 
-fn sodium_crypto_aead_aegis128l_decrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_aegis128l_decrypt(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     aead_decrypt(
         vm,
         a,
@@ -2307,14 +2309,14 @@ fn sodium_crypto_aead_aegis128l_decrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     )
 }
 
-fn sodium_crypto_aead_aegis128l_keygen(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_aegis128l_keygen(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let _ = vm;
     let mut k = vec![0u8; AEAD_AEGIS128L_KEYBYTES];
     unsafe { crypto_aead_aegis128l_keygen(k.as_mut_ptr()) };
     out(k)
 }
 
-fn sodium_crypto_aead_aegis256_encrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_aegis256_encrypt(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     aead_encrypt(
         vm,
         a,
@@ -2328,7 +2330,7 @@ fn sodium_crypto_aead_aegis256_encrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     )
 }
 
-fn sodium_crypto_aead_aegis256_decrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_aegis256_decrypt(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     aead_decrypt(
         vm,
         a,
@@ -2342,14 +2344,14 @@ fn sodium_crypto_aead_aegis256_decrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     )
 }
 
-fn sodium_crypto_aead_aegis256_keygen(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_aegis256_keygen(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let _ = vm;
     let mut k = vec![0u8; AEAD_AEGIS256_KEYBYTES];
     unsafe { crypto_aead_aegis256_keygen(k.as_mut_ptr()) };
     out(k)
 }
 
-fn sodium_crypto_aead_chacha20poly1305_encrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_chacha20poly1305_encrypt(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     aead_encrypt(
         vm,
         a,
@@ -2363,7 +2365,7 @@ fn sodium_crypto_aead_chacha20poly1305_encrypt(vm: &mut Vm, a: &mut [Zval]) -> Z
     )
 }
 
-fn sodium_crypto_aead_chacha20poly1305_decrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_chacha20poly1305_decrypt(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     aead_decrypt(
         vm,
         a,
@@ -2377,11 +2379,11 @@ fn sodium_crypto_aead_chacha20poly1305_decrypt(vm: &mut Vm, a: &mut [Zval]) -> Z
     )
 }
 
-fn sodium_crypto_aead_chacha20poly1305_keygen(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_chacha20poly1305_keygen(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     keygen(vm, AEAD_CHACHA_KEYBYTES)
 }
 
-fn sodium_crypto_aead_chacha20poly1305_ietf_encrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_chacha20poly1305_ietf_encrypt(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     aead_encrypt(
         vm,
         a,
@@ -2395,7 +2397,7 @@ fn sodium_crypto_aead_chacha20poly1305_ietf_encrypt(vm: &mut Vm, a: &mut [Zval])
     )
 }
 
-fn sodium_crypto_aead_chacha20poly1305_ietf_decrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_chacha20poly1305_ietf_decrypt(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     aead_decrypt(
         vm,
         a,
@@ -2409,11 +2411,11 @@ fn sodium_crypto_aead_chacha20poly1305_ietf_decrypt(vm: &mut Vm, a: &mut [Zval])
     )
 }
 
-fn sodium_crypto_aead_chacha20poly1305_ietf_keygen(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_chacha20poly1305_ietf_keygen(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     keygen(vm, AEAD_CHACHA_IETF_KEYBYTES)
 }
 
-fn sodium_crypto_aead_xchacha20poly1305_ietf_encrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_xchacha20poly1305_ietf_encrypt(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     aead_encrypt(
         vm,
         a,
@@ -2427,7 +2429,7 @@ fn sodium_crypto_aead_xchacha20poly1305_ietf_encrypt(vm: &mut Vm, a: &mut [Zval]
     )
 }
 
-fn sodium_crypto_aead_xchacha20poly1305_ietf_decrypt(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_xchacha20poly1305_ietf_decrypt(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     aead_decrypt(
         vm,
         a,
@@ -2441,13 +2443,13 @@ fn sodium_crypto_aead_xchacha20poly1305_ietf_decrypt(vm: &mut Vm, a: &mut [Zval]
     )
 }
 
-fn sodium_crypto_aead_xchacha20poly1305_ietf_keygen(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_aead_xchacha20poly1305_ietf_keygen(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     keygen(vm, AEAD_XCHACHA_KEYBYTES)
 }
 
 // ------------------------------------------------------------------------ kx
 
-fn sodium_crypto_kx_seed_keypair(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_kx_seed_keypair(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let seed = bytes(a, 0);
     if !need_len(
         vm,
@@ -2477,7 +2479,7 @@ fn sodium_crypto_kx_seed_keypair(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(kp)
 }
 
-fn sodium_crypto_kx_keypair(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_kx_keypair(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut kp = vec![0u8; KX_KEYPAIRBYTES];
     let (sk, pk) = kp.split_at_mut(KX_SECRETKEYBYTES);
     unsafe { randombytes_buf(sk.as_mut_ptr().cast(), KX_SECRETKEYBYTES) };
@@ -2487,7 +2489,7 @@ fn sodium_crypto_kx_keypair(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     out(kp)
 }
 
-fn sodium_crypto_kx_secretkey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_kx_secretkey(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let kp = bytes(a, 0);
     if !need_len(
         vm,
@@ -2501,7 +2503,7 @@ fn sodium_crypto_kx_secretkey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(kp.as_bytes()[..KX_SECRETKEYBYTES].to_vec())
 }
 
-fn sodium_crypto_kx_publickey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_kx_publickey(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let kp = bytes(a, 0);
     if !need_len(
         vm,
@@ -2515,7 +2517,7 @@ fn sodium_crypto_kx_publickey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(kp.as_bytes()[KX_SECRETKEYBYTES..].to_vec())
 }
 
-fn kx_session_keys(vm: &mut Vm, a: &mut [Zval], client: bool) -> Zval {
+fn kx_session_keys(vm: &mut Vm, a: &mut CallArgs, client: bool) -> Zval {
     let kp = bytes(a, 0);
     let peer_pk = bytes(a, 1);
     if !need_len(
@@ -2573,17 +2575,17 @@ fn kx_session_keys(vm: &mut Vm, a: &mut [Zval], client: bool) -> Zval {
     Zval::arr(arr)
 }
 
-fn sodium_crypto_kx_client_session_keys(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_kx_client_session_keys(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     kx_session_keys(vm, a, true)
 }
 
-fn sodium_crypto_kx_server_session_keys(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_kx_server_session_keys(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     kx_session_keys(vm, a, false)
 }
 
 // ----------------------------------------------------------------------- kdf
 
-fn sodium_crypto_kdf_derive_from_key(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_kdf_derive_from_key(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let subkey_len = zval_long(&arg(a, 0));
     let subkey_id = zval_long(&arg(a, 1));
     let ctx = bytes(a, 2);
@@ -2634,11 +2636,11 @@ fn secretstream_statebytes() -> usize {
     unsafe { crypto_secretstream_xchacha20poly1305_statebytes() }
 }
 
-fn sodium_crypto_secretstream_xchacha20poly1305_keygen(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_secretstream_xchacha20poly1305_keygen(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     keygen(vm, SECRETSTREAM_KEYBYTES)
 }
 
-fn sodium_crypto_secretstream_xchacha20poly1305_init_push(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_secretstream_xchacha20poly1305_init_push(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let key = bytes(a, 0);
     if !need_len(
         vm,
@@ -2668,7 +2670,7 @@ fn sodium_crypto_secretstream_xchacha20poly1305_init_push(vm: &mut Vm, a: &mut [
     Zval::arr(arr)
 }
 
-fn sodium_crypto_secretstream_xchacha20poly1305_push(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_secretstream_xchacha20poly1305_push(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Str(state) = arg(a, 0) else {
         return arg_fail(vm, 1, "must be a reference to a state");
     };
@@ -2717,7 +2719,7 @@ fn sodium_crypto_secretstream_xchacha20poly1305_push(vm: &mut Vm, a: &mut [Zval]
     out(c)
 }
 
-fn sodium_crypto_secretstream_xchacha20poly1305_init_pull(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_secretstream_xchacha20poly1305_init_pull(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let header = bytes(a, 0);
     let key = bytes(a, 1);
     if !need_len(
@@ -2750,7 +2752,7 @@ fn sodium_crypto_secretstream_xchacha20poly1305_init_pull(vm: &mut Vm, a: &mut [
     out(state_bytes(&buf, n).to_vec())
 }
 
-fn sodium_crypto_secretstream_xchacha20poly1305_pull(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_secretstream_xchacha20poly1305_pull(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Str(state) = arg(a, 0) else {
         return arg_fail(vm, 1, "must be a reference to a state");
     };
@@ -2792,7 +2794,7 @@ fn sodium_crypto_secretstream_xchacha20poly1305_pull(vm: &mut Vm, a: &mut [Zval]
     Zval::arr(arr)
 }
 
-fn sodium_crypto_secretstream_xchacha20poly1305_rekey(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_secretstream_xchacha20poly1305_rekey(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Str(state) = arg(a, 0) else {
         return arg_fail(vm, 1, "must be a reference to a state");
     };
@@ -2809,7 +2811,7 @@ fn sodium_crypto_secretstream_xchacha20poly1305_rekey(vm: &mut Vm, a: &mut [Zval
 
 // ------------------------------------------------------------------ ristretto
 
-fn sodium_crypto_scalarmult(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_scalarmult(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let n = bytes(a, 0);
     let p = bytes(a, 1);
     if !need_len(
@@ -2836,7 +2838,7 @@ fn sodium_crypto_scalarmult(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(q)
 }
 
-fn sodium_crypto_scalarmult_ristretto255(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_scalarmult_ristretto255(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let n = bytes(a, 0);
     let p = bytes(a, 1);
     if !need_len(
@@ -2864,7 +2866,7 @@ fn sodium_crypto_scalarmult_ristretto255(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(q)
 }
 
-fn sodium_crypto_scalarmult_ristretto255_base(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_scalarmult_ristretto255_base(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let n = bytes(a, 0);
     if !need_len(
         vm,
@@ -2882,7 +2884,7 @@ fn sodium_crypto_scalarmult_ristretto255_base(vm: &mut Vm, a: &mut [Zval]) -> Zv
     out(q)
 }
 
-fn sodium_crypto_core_ristretto255_add(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_core_ristretto255_add(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let p = bytes(a, 0);
     let q = bytes(a, 1);
     if !need_len(
@@ -2910,7 +2912,7 @@ fn sodium_crypto_core_ristretto255_add(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(r)
 }
 
-fn sodium_crypto_core_ristretto255_sub(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_core_ristretto255_sub(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let p = bytes(a, 0);
     let q = bytes(a, 1);
     if !need_len(
@@ -2938,7 +2940,7 @@ fn sodium_crypto_core_ristretto255_sub(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out(r)
 }
 
-fn sodium_crypto_core_ristretto255_from_hash(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_core_ristretto255_from_hash(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = bytes(a, 0);
     if !need_len(
         vm,
@@ -2956,7 +2958,7 @@ fn sodium_crypto_core_ristretto255_from_hash(vm: &mut Vm, a: &mut [Zval]) -> Zva
     out(r)
 }
 
-fn sodium_crypto_core_ristretto255_is_valid_point(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_core_ristretto255_is_valid_point(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = bytes(a, 0);
     if !need_len(
         vm,
@@ -2970,13 +2972,13 @@ fn sodium_crypto_core_ristretto255_is_valid_point(vm: &mut Vm, a: &mut [Zval]) -
     Zval::Bool(unsafe { crypto_core_ristretto255_is_valid_point(s.as_bytes().as_ptr()) != 0 })
 }
 
-fn sodium_crypto_core_ristretto255_random(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_core_ristretto255_random(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut r = vec![0u8; RISTRETTO_BYTES];
     unsafe { crypto_core_ristretto255_random(r.as_mut_ptr()) };
     out(r)
 }
 
-fn sodium_crypto_core_ristretto255_scalar_add(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_core_ristretto255_scalar_add(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let p = bytes(a, 0);
     let q = bytes(a, 1);
     if !need_len(
@@ -3005,7 +3007,7 @@ fn sodium_crypto_core_ristretto255_scalar_add(vm: &mut Vm, a: &mut [Zval]) -> Zv
     out(r)
 }
 
-fn sodium_crypto_core_ristretto255_scalar_sub(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_core_ristretto255_scalar_sub(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let p = bytes(a, 0);
     let q = bytes(a, 1);
     if !need_len(
@@ -3034,7 +3036,7 @@ fn sodium_crypto_core_ristretto255_scalar_sub(vm: &mut Vm, a: &mut [Zval]) -> Zv
     out(r)
 }
 
-fn sodium_crypto_core_ristretto255_scalar_mul(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_core_ristretto255_scalar_mul(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let x = bytes(a, 0);
     let y = bytes(a, 1);
     if !need_len(
@@ -3063,7 +3065,7 @@ fn sodium_crypto_core_ristretto255_scalar_mul(vm: &mut Vm, a: &mut [Zval]) -> Zv
     out(r)
 }
 
-fn sodium_crypto_core_ristretto255_scalar_complement(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_core_ristretto255_scalar_complement(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = bytes(a, 0);
     if !need_len(
         vm,
@@ -3079,7 +3081,7 @@ fn sodium_crypto_core_ristretto255_scalar_complement(vm: &mut Vm, a: &mut [Zval]
     out(r)
 }
 
-fn sodium_crypto_core_ristretto255_scalar_invert(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_core_ristretto255_scalar_invert(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = bytes(a, 0);
     if !need_len(
         vm,
@@ -3098,7 +3100,7 @@ fn sodium_crypto_core_ristretto255_scalar_invert(vm: &mut Vm, a: &mut [Zval]) ->
     out(r)
 }
 
-fn sodium_crypto_core_ristretto255_scalar_negate(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_core_ristretto255_scalar_negate(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = bytes(a, 0);
     if !need_len(
         vm,
@@ -3114,13 +3116,13 @@ fn sodium_crypto_core_ristretto255_scalar_negate(vm: &mut Vm, a: &mut [Zval]) ->
     out(r)
 }
 
-fn sodium_crypto_core_ristretto255_scalar_random(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn sodium_crypto_core_ristretto255_scalar_random(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut r = vec![0u8; RISTRETTO_SCALARBYTES];
     unsafe { crypto_core_ristretto255_scalar_random(r.as_mut_ptr()) };
     out(r)
 }
 
-fn sodium_crypto_core_ristretto255_scalar_reduce(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn sodium_crypto_core_ristretto255_scalar_reduce(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = bytes(a, 0);
     if !need_len(
         vm,

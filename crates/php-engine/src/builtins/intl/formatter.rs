@@ -5,6 +5,7 @@
 //! around parsing.
 
 use super::icu::{self, U_ZERO_ERROR};
+use crate::args::Arguments as CallArgs;
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
@@ -70,7 +71,7 @@ fn set_obj(o: &ZObj, code: i32, msg: Option<String>) {
 }
 
 /// `FORMATTER_METHOD_INIT_VARS` + `FORMATTER_METHOD_FETCH_OBJECT`.
-fn fetch(vm: &mut Vm, a: &[Zval]) -> Option<ZObj> {
+fn fetch(vm: &mut Vm, a: &CallArgs) -> Option<ZObj> {
     super::error_reset(vm);
     let o = super::common_obj(vm, a)?;
     set_obj(&o, U_ZERO_ERROR, None);
@@ -194,7 +195,7 @@ fn utf8_of(s: &[u16]) -> Option<Vec<u8>> {
 // ---- construction ---------------------------------------------------------------------
 
 /// `numfmt_ctor` (formatter_main.c:26).
-fn ctor(vm: &mut Vm, o: &ZObj, a: &[Zval]) -> bool {
+fn ctor(vm: &mut Vm, o: &ZObj, a: &CallArgs) -> bool {
     let locale = vm.zval_to_bytes_silent(&arg(a, 0));
     let style = to_long(&arg(a, 1));
     let pattern = if has_arg(a, 2) && !arg(a, 2).is_null() {
@@ -287,7 +288,7 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &[Zval]) -> bool {
     true
 }
 
-fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -303,7 +304,7 @@ fn construct(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `numfmt_create` / `NumberFormatter::create`.
-fn create_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn create_fn(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some(ce) = vm.find_class(b"NumberFormatter") else {
         return Zval::Null;
@@ -319,7 +320,7 @@ fn create_fn(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- formatting -----------------------------------------------------------------------
 
-fn format(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn format(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let num = arg(a, base);
     let mut type_ = if has_arg(a, base + 1) {
@@ -458,7 +459,7 @@ fn format(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn format_currency(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn format_currency(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let amount = vm.to_double_cast(&arg(a, base));
     let currency = vm.zval_to_bytes_silent(&arg(a, base + 1));
@@ -560,7 +561,7 @@ fn utf16_offset_to_utf8(u: &[u16], pos: i32) -> i32 {
     }
 }
 
-fn parse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn parse(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let s = vm.zval_to_bytes_silent(&arg(a, base));
     let type_ = if has_arg(a, base + 1) {
@@ -569,7 +570,7 @@ fn parse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         TYPE_DOUBLE
     };
     // the by-ref $offset is read before the object is fetched
-    let offset_ref = match a.get(base + 2) {
+    let offset_ref = match a.get(base + 2).as_deref() {
         Some(Zval::Ref(r)) => Some(r.clone()),
         _ => None,
     };
@@ -651,14 +652,14 @@ fn parse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out
 }
 
-fn parse_currency(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn parse_currency(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let s = vm.zval_to_bytes_silent(&arg(a, base));
-    let currency_ref = match a.get(base + 1) {
+    let currency_ref = match a.get(base + 1).as_deref() {
         Some(Zval::Ref(r)) => Some(r.clone()),
         _ => None,
     };
-    let offset_ref = match a.get(base + 2) {
+    let offset_ref = match a.get(base + 2).as_deref() {
         Some(Zval::Ref(r)) => Some(r.clone()),
         _ => None,
     };
@@ -732,7 +733,7 @@ fn parse_currency(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- attributes -----------------------------------------------------------------------
 
-fn get_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let attr = to_long(&arg(a, base));
     let Some(o) = fetch(vm, a) else {
@@ -763,7 +764,7 @@ fn get_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     out
 }
 
-fn set_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let attr = to_long(&arg(a, base));
     let value = arg(a, base + 1);
@@ -786,7 +787,7 @@ fn set_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn get_text_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_text_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let attr = to_long(&arg(a, base));
     let Some(o) = fetch(vm, a) else {
@@ -817,7 +818,7 @@ fn get_text_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn set_text_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_text_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let attr = to_long(&arg(a, base));
     let value = vm.zval_to_bytes_silent(&arg(a, base + 1));
@@ -842,7 +843,7 @@ fn set_text_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn get_symbol(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_symbol(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let symbol = to_long(&arg(a, base));
     if !(0..SYMBOL_COUNT).contains(&symbol) {
@@ -874,7 +875,7 @@ fn get_symbol(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn set_symbol(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_symbol(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let symbol = to_long(&arg(a, base));
     let value = vm.zval_to_bytes_silent(&arg(a, base + 1));
@@ -903,7 +904,7 @@ fn set_symbol(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn get_pattern(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_pattern(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(o) = fetch(vm, a) else {
         return Zval::Null;
     };
@@ -928,7 +929,7 @@ fn get_pattern(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn set_pattern(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn set_pattern(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let value = vm.zval_to_bytes_silent(&arg(a, base));
     let Some(o) = fetch(vm, a) else {
@@ -982,7 +983,7 @@ fn set_pattern(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn get_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_locale(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let base = super::common_base(vm);
     let type_ = if has_arg(a, base) {
         to_long(&arg(a, base))
@@ -1008,7 +1009,7 @@ fn get_locale(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `numfmt_get_error_code` / `numfmt_get_error_message`: they do not reset
 /// the object's error, only the global one.
-fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_code(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);
@@ -1016,7 +1017,7 @@ fn get_error_code(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Long(obj_code(&o) as i64)
 }
 
-fn get_error_message(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn get_error_message(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     super::error_reset(vm);
     let Some(o) = super::common_obj(vm, a) else {
         return Zval::Bool(false);

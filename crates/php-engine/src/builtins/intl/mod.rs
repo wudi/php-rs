@@ -10,6 +10,7 @@
 pub mod icu;
 
 use super::ExtState;
+use crate::args::Arguments as CallArgs;
 use crate::array::ZArray;
 use crate::object::ZObj;
 use crate::zval::{ZStr, Zval};
@@ -288,7 +289,7 @@ pub use classes::clone_data;
 
 /// `zend_parse_method_parameters`'s object slot: `$this` for a method, the
 /// first argument for the procedural alias.
-pub fn common_obj(vm: &crate::vm::Vm, a: &[Zval]) -> Option<crate::object::ZObj> {
+pub fn common_obj(vm: &crate::vm::Vm, a: &CallArgs) -> Option<crate::object::ZObj> {
     match vm.this() {
         Some(o) => Some(o),
         None => match a.first()?.deref() {

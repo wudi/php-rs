@@ -4,6 +4,7 @@
 //! and whose stored objects are the sub-iterators, so the element list and its
 //! insertion order come straight from the storage.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg, this_obj};
@@ -68,7 +69,7 @@ fn call_it(vm: &mut Vm, it: &ZObj, method: &[u8]) -> Option<Zval> {
     vm.call_method_by_name(&Zval::Obj(it.clone()), method, vec![])
 }
 
-fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_mi(vm) else {
         return Zval::Null;
     };
@@ -80,14 +81,14 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn get_flags(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_flags(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_mi(vm) else {
         return Zval::Null;
     };
     with_mi(&o, |d| Zval::Long(d.flags)).unwrap_or(Zval::Null)
 }
 
-fn set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_flags(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_mi(vm) else {
         return Zval::Null;
     };
@@ -99,7 +100,7 @@ fn set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn attach_iterator(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn attach_iterator(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_mi(vm) else {
         return Zval::Null;
     };
@@ -133,7 +134,7 @@ fn attach_iterator(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn detach_iterator(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn detach_iterator(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_mi(vm) else {
         return Zval::Null;
     };
@@ -148,7 +149,7 @@ fn detach_iterator(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn contains_iterator(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn contains_iterator(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_mi(vm) else {
         return Zval::Null;
     };
@@ -158,14 +159,14 @@ fn contains_iterator(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(with_mi(&o, |d| d.items.iter().any(|(x, _)| ZObj::ptr_eq(x, &it))).unwrap_or(false))
 }
 
-fn count_iterators(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn count_iterators(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_mi(vm) else {
         return Zval::Null;
     };
     Zval::Long(with_mi(&o, |d| d.items.len() as i64).unwrap_or(0))
 }
 
-fn rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_mi(vm) else {
         return Zval::Null;
     };
@@ -178,7 +179,7 @@ fn rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_mi(vm) else {
         return Zval::Null;
     };
@@ -191,7 +192,7 @@ fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_mi(vm) else {
         return Zval::Null;
     };
@@ -278,14 +279,14 @@ fn get_all(vm: &mut Vm, o: &ZObj, current: bool) -> Zval {
     Zval::Arr(Rc::new(out))
 }
 
-fn current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_mi(vm) else {
         return Zval::Null;
     };
     get_all(vm, &o, true)
 }
 
-fn key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_mi(vm) else {
         return Zval::Null;
     };
@@ -294,7 +295,7 @@ fn key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 /// `__debugInfo` is `SplObjectStorage::__debugInfo`, so the member is mangled
 /// with the parent class name even though the object is a MultipleIterator.
-fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_mi(vm) else {
         return Zval::Arr(Rc::new(ZArray::new()));
     };

@@ -1,5 +1,6 @@
 //! Native reflection support (`ext/reflection/php_reflection.c`).
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
@@ -372,7 +373,7 @@ pub(crate) fn target_names(flags: u32) -> String {
 /// `getAttributes()` method, then `reflection_attribute_factory`.
 fn attrs(
     vm: &mut Vm,
-    args: &[Zval],
+    args: &CallArgs,
     xs: &[AttrDecl],
     file: Option<&ZStr>,
     tgt: u32,
@@ -461,7 +462,7 @@ fn attrs(
     Zval::arr(out)
 }
 
-fn rc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let name = match arg(args, 0) {
         Zval::Str(s) => s,
         // `reflection_class_object_ctor` keeps the instance only for
@@ -490,12 +491,12 @@ fn rc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
-fn rc_get_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     get_class(&this(vm))
         .map(|ce| Zval::Str(ce.name.clone()))
         .unwrap_or(Zval::Null)
 }
-fn rc_has_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_has_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
     };
@@ -506,7 +507,7 @@ fn rc_has_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let obj = data(&this(vm), |d| d.obj.clone());
     Zval::Bool(lookup_method(&ce, &name, obj.as_ref()).is_some())
 }
-fn rc_has_property(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_has_property(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
     };
@@ -531,13 +532,13 @@ fn visible_prop(ce: &Rc<ClassEntry>, name: &[u8]) -> Option<Rc<PropInfo>> {
         .filter(|p| p.flags & acc::PRIVATE == 0 || p.ce == ce.id)
         .cloned()
 }
-fn rc_has_constant(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_has_constant(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let found = get_class(&this(vm)).is_some_and(|ce| {
         str_arg(arg(args, 0)).is_some_and(|n| ce.consts.contains_key(n.as_bytes()))
     });
     Zval::Bool(found)
 }
-fn rc_get_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_get_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -600,7 +601,7 @@ fn from_zend_flags(m: u32) -> u32 {
 fn method_matches(f: &Func, filter: u32) -> bool {
     f.flags & filter != 0
 }
-fn rc_get_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_get_methods(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
@@ -650,7 +651,7 @@ fn rc_get_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rc_new_instance(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_new_instance(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     rc_new_instance_impl(vm, args.to_vec())
 }
 /// Shared by `newInstance` and `newInstanceArgs`: a non-public constructor
@@ -705,7 +706,7 @@ fn rc_new_instance_impl(vm: &mut Vm, params: Vec<Zval>) -> Zval {
     }
     Zval::Obj(o)
 }
-fn rc_new_instance_args(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_new_instance_args(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -754,7 +755,7 @@ fn rc_new_instance_args(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     rc_new_instance_impl(vm, params.values().map(|v| v.deref()).collect())
 }
-fn rc_new_instance_without_constructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_new_instance_without_constructor(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -781,7 +782,7 @@ fn rc_new_instance_without_constructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => Zval::Null,
     }
 }
-fn rc_get_constants(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_get_constants(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
@@ -821,7 +822,7 @@ fn constant_object(vm: &mut Vm, ce: Rc<ClassEntry>, name: ZStr, k: Rc<ClassConst
     data(&o, |d| d.k = Some((ce, k)));
     Zval::Obj(o)
 }
-fn rc_get_reflection_constants(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_get_reflection_constants(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
@@ -842,7 +843,7 @@ fn rc_get_reflection_constants(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rc_get_reflection_constant(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_get_reflection_constant(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
     };
@@ -855,7 +856,7 @@ fn rc_get_reflection_constant(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         None => Zval::Bool(false),
     }
 }
-fn rc_get_constant(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_get_constant(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -879,7 +880,7 @@ fn k_with<T>(vm: &Vm, f: impl FnOnce(&Rc<ClassEntry>, &Rc<ClassConst>) -> T) -> 
     let o = this(vm);
     data(&o, |d| d.k.as_ref().map(|(ce, k)| f(ce, k)))
 }
-fn rcc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rcc_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let cname = match arg(args, 0) {
         Zval::Str(s) => s,
         Zval::Obj(o) => o.class_name().clone(),
@@ -918,7 +919,7 @@ fn rcc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 /// ReflectionEnumUnitCase::__construct: the class-constant constructor, then
 /// the "is a case" check.
-fn ren_unit_case_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ren_unit_case_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     rcc_construct(vm, args);
     if vm.exception.is_some() {
         return Zval::Null;
@@ -938,7 +939,7 @@ fn ren_unit_case_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
-fn ren_backed_case_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ren_backed_case_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     ren_unit_case_construct(vm, args);
     if vm.exception.is_some() {
         return Zval::Null;
@@ -973,22 +974,22 @@ fn rcc_prop_name(vm: &mut Vm) -> Option<ZStr> {
         Some(_) => Some(n),
     }
 }
-fn rcc_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match rcc_prop_name(vm) {
         Some(n) => Zval::Str(n),
         None => Zval::Null,
     }
 }
-fn rcc_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_class(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     k_with(vm, |ce, _| Zval::Str(ce.name.clone())).unwrap_or(Zval::Null)
 }
-fn rcc_declaring_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_declaring_class(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match k_with(vm, |_, k| k.ce) {
         Some(id) => class_object(vm, crate::class::class_by_id(id)),
         None => Zval::Null,
     }
 }
-fn rcc_doc(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_doc(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     k_with(vm, |_, k| {
         k.doc.clone().map(Zval::Str).unwrap_or(Zval::Bool(false))
     })
@@ -997,19 +998,19 @@ fn rcc_doc(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 fn rcc_vis(vm: &mut Vm, bit: u32) -> Zval {
     Zval::Bool(k_with(vm, |_, k| k.flags & acc::PPP_MASK == bit).unwrap_or(false))
 }
-fn rcc_public(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_public(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     rcc_vis(vm, acc::PUBLIC)
 }
-fn rcc_private(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_private(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     rcc_vis(vm, acc::PRIVATE)
 }
-fn rcc_protected(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_protected(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     rcc_vis(vm, acc::PROTECTED)
 }
-fn rcc_final(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_final(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(k_with(vm, |_, k| k.flags & acc::FINAL != 0).unwrap_or(false))
 }
-fn rcc_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_modifiers(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Long(
         k_with(vm, |_, k| {
             (zend_flags(k.flags) & (zf::FINAL | zf::PPP_MASK)) as i64
@@ -1017,29 +1018,29 @@ fn rcc_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         .unwrap_or(0),
     )
 }
-fn rcc_is_enum_case(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_is_enum_case(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(k_with(vm, |_, k| k.flags & acc::CASE != 0).unwrap_or(false))
 }
-fn rcc_has_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_has_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(k_with(vm, |_, k| k.ty.is_some()).unwrap_or(false))
 }
-fn rcc_get_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_get_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match k_with(vm, |_, k| k.ty.clone()).flatten() {
         Some(t) => named_type(vm, &t),
         None => Zval::Null,
     }
 }
-fn rcc_is_deprecated(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_is_deprecated(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(k_with(vm, |_, k| k.flags & acc::DEPRECATED != 0).unwrap_or(false))
 }
-fn rcc_get_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_get_value(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let (ce, k) = match k_with(vm, |ce, k| (ce.clone(), k.clone())) {
         Some(x) => x,
         None => return Zval::Null,
     };
     vm.const_value(&ce, &k).unwrap_or(Zval::Null)
 }
-fn rcc_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rcc_get_attributes(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(xs) = k_with(vm, |_, k| k.attrs.clone()) else {
         return empty();
     };
@@ -1056,7 +1057,7 @@ fn rcc_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     )
 }
 
-fn rc_get_property(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_get_property(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(mut ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -1125,7 +1126,7 @@ fn rc_get_property(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     );
     Zval::Null
 }
-fn rc_get_properties(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_get_properties(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
@@ -1167,7 +1168,7 @@ fn rc_get_properties(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 /// `is_ignorable_reference`: rc=1 non-array refs are just future placements.
-fn rref_from_array_element(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rref_from_array_element(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Arr(a) = arg(args, 0) else {
         vm.arg_error(
             "TypeError",
@@ -1211,7 +1212,7 @@ fn rref_from_array_element(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     data(&o, |d| d.ref_ = Some(r.clone()));
     Zval::Obj(o)
 }
-fn rref_get_id(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rref_get_id(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(r) = data(&this(vm), |d| d.ref_.clone()) else {
         return Zval::Null;
     };
@@ -1227,7 +1228,7 @@ fn rref_get_id(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             .into_bytes(),
     ))
 }
-fn rc_is_instantiable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_is_instantiable(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
     };
@@ -1278,7 +1279,7 @@ pub fn debug_info(o: &ZObj) -> Option<ZArray> {
     Some(a)
 }
 
-fn rc_is_cloneable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_is_cloneable(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
     };
@@ -1294,7 +1295,7 @@ fn rc_is_cloneable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         ),
     }
 }
-fn rc_implements_interface(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_implements_interface(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
     };
@@ -1328,7 +1329,7 @@ fn rc_implements_interface(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
 }
-fn rc_is_subclass_of(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_is_subclass_of(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
     };
@@ -1356,7 +1357,7 @@ fn rc_is_subclass_of(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 /// `reflection_class_new_lazy` (php_reflection.c 5269).
-fn rc_new_lazy(vm: &mut Vm, args: &mut [Zval], strategy: u8, is_reset: bool) -> Zval {
+fn rc_new_lazy(vm: &mut Vm, args: &mut CallArgs, strategy: u8, is_reset: bool) -> Zval {
     use crate::builtins::lazy;
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
@@ -1443,20 +1444,20 @@ fn rc_new_lazy(vm: &mut Vm, args: &mut [Zval], strategy: u8, is_reset: bool) -> 
     };
     if is_reset { Zval::Null } else { Zval::Obj(o) }
 }
-fn rc_new_lazy_ghost(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_new_lazy_ghost(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     rc_new_lazy(vm, args, crate::builtins::lazy::STRATEGY_GHOST, false)
 }
-fn rc_new_lazy_proxy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_new_lazy_proxy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     rc_new_lazy(vm, args, crate::builtins::lazy::STRATEGY_PROXY, false)
 }
-fn rc_reset_lazy_ghost(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_reset_lazy_ghost(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     rc_new_lazy(vm, args, crate::builtins::lazy::STRATEGY_GHOST, true)
 }
-fn rc_reset_lazy_proxy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_reset_lazy_proxy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     rc_new_lazy(vm, args, crate::builtins::lazy::STRATEGY_PROXY, true)
 }
 /// The `Z_PARAM_OBJ_OF_CLASS(object, ce)` argument of the lazy methods.
-fn rc_lazy_arg(vm: &mut Vm, args: &[Zval], ce: &Rc<ClassEntry>) -> Option<ZObj> {
+fn rc_lazy_arg(vm: &mut Vm, args: &CallArgs, ce: &Rc<ClassEntry>) -> Option<ZObj> {
     let Zval::Obj(o) = arg(args, 0) else {
         vm.arg_error(
             "TypeError",
@@ -1483,7 +1484,7 @@ fn rc_lazy_arg(vm: &mut Vm, args: &[Zval], ce: &Rc<ClassEntry>) -> Option<ZObj> 
     }
     Some(o)
 }
-fn rc_is_uninitialized_lazy_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_is_uninitialized_lazy_object(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
     };
@@ -1492,7 +1493,7 @@ fn rc_is_uninitialized_lazy_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     Zval::Bool(crate::builtins::lazy::is_lazy_uninit(&o))
 }
-fn rc_initialize_lazy_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_initialize_lazy_object(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -1509,7 +1510,7 @@ fn rc_initialize_lazy_object(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Null
     }
 }
-fn rc_mark_lazy_object_as_initialized(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_mark_lazy_object_as_initialized(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -1525,7 +1526,7 @@ fn rc_mark_lazy_object_as_initialized(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Zval::Null
     }
 }
-fn rc_get_lazy_initializer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_get_lazy_initializer(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -1540,7 +1541,7 @@ fn rc_get_lazy_initializer(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .unwrap_or(Zval::Null)
 }
 
-fn rc_is_instance(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_is_instance(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Bool(false);
     };
@@ -1552,14 +1553,14 @@ fn rc_is_instance(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
 }
-fn rc_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_get_attributes(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_class(&this(vm)).map_or_else(empty, |ce| {
         let file = ce.filename.clone();
         attrs(vm, args, &ce.attrs, file.as_ref(), target::CLASS, Some(&ce))
     })
 }
 
-fn ro_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ro_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         vm.arg_error("TypeError", 1, "must be of type object");
         return Zval::Null;
@@ -1576,7 +1577,7 @@ fn ro_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `instantiate_reflection_method`.
-fn rm_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rm_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let target = match vm.this() {
         Some(t) => t,
         None => {
@@ -1691,7 +1692,7 @@ fn rm_construct_with(
     });
     Zval::Obj(o)
 }
-fn rm_create_from_method_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rm_create_from_method_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(s) = str_arg(arg(args, 0)) else {
         vm.arg_error("TypeError", 1, "must be of type string");
         return Zval::Null;
@@ -1716,24 +1717,24 @@ fn rm_create_from_method_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     rm_construct_with(vm, &target, &cname, &mname, None)
 }
-fn rm_get_declaring_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rm_get_declaring_class(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match get_func(&this(vm)).and_then(|f| f.scope) {
         Some(id) => class_object(vm, crate::class::class_by_id(id)),
         None => Zval::Null,
     }
 }
-fn fa_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     get_func(&this(vm))
         .map(|f| Zval::Str(f.name.clone()))
         .unwrap_or(Zval::Null)
 }
-fn fa_nparams(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_nparams(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Long(get_func(&this(vm)).map_or(0, |f| f.params.len() as i64))
 }
-fn fa_required(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_required(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Long(get_func(&this(vm)).map_or(0, |f| f.required as i64))
 }
-fn fa_parameters(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_parameters(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return empty();
     };
@@ -1744,34 +1745,34 @@ fn fa_parameters(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn fa_return_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_return_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     get_func(&this(vm))
         .filter(|f| !f.is_tentative_return())
         .and_then(|f| f.ret_type.as_ref().map(|t| named_type(vm, t)))
         .unwrap_or(Zval::Null)
 }
-fn fa_has_return_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_has_return_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(
         get_func(&this(vm)).is_some_and(|f| f.ret_type.is_some() && !f.is_tentative_return()),
     )
 }
-fn fa_tentative_return_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_tentative_return_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     get_func(&this(vm))
         .filter(|f| f.is_tentative_return())
         .and_then(|f| f.ret_type.as_ref().map(|t| named_type(vm, t)))
         .unwrap_or(Zval::Null)
 }
-fn fa_has_tentative_return_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_has_tentative_return_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_func(&this(vm)).is_some_and(|f| f.is_tentative_return() && f.ret_type.is_some()))
 }
-fn rm_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rm_invoke(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     reflection_method_invoke(vm, args, true)
 }
-fn rm_invoke_args(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rm_invoke_args(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     reflection_method_invoke(vm, args, false)
 }
 /// `reflection_method_invoke`.
-fn reflection_method_invoke(vm: &mut Vm, args: &mut [Zval], variadic: bool) -> Zval {
+fn reflection_method_invoke(vm: &mut Vm, args: &mut CallArgs, variadic: bool) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return Zval::Null;
     };
@@ -1828,7 +1829,7 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut [Zval], variadic: bool) -> Z
     };
     let mut named_params = None;
     let call_args: Vec<Zval> = if variadic {
-        args[1..].to_vec()
+        args.slice(1..).to_vec()
     } else {
         match arg(args, 1) {
             // `zend_call_function` receives the array as named_params and
@@ -1925,7 +1926,7 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut [Zval], variadic: bool) -> Z
     }
     vm.call_method_func(o, f, call_args).unwrap_or(Zval::Null)
 }
-fn rm_get_closure(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rm_get_closure(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return Zval::Null;
     };
@@ -1976,12 +1977,12 @@ fn doc_of(o: &ZObj) -> Option<ZStr> {
         d.class.as_ref().and_then(|c| c.doc.clone())
     })
 }
-fn doc_comment(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn doc_comment(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     doc_of(&this(vm))
         .map(Zval::Str)
         .unwrap_or(Zval::Bool(false))
 }
-fn fa_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fa_attrs(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_func(&this(vm)).map_or_else(empty, |f| {
         // internal functions have no filename: the trace keeps `[internal function]`
         let file = f.op_array().map(|oa| oa.filename.clone());
@@ -2003,31 +2004,31 @@ fn fa_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn rm_vis(vm: &mut Vm, bit: u32) -> Zval {
     Zval::Bool(get_func(&this(vm)).is_some_and(|f| f.flags & acc::PPP_MASK == bit))
 }
-fn rm_public(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rm_public(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     rm_vis(vm, acc::PUBLIC)
 }
-fn rm_private(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rm_private(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     rm_vis(vm, acc::PRIVATE)
 }
-fn rm_protected(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rm_protected(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     rm_vis(vm, acc::PROTECTED)
 }
-fn rm_static(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rm_static(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_func(&this(vm)).is_some_and(|f| f.is_static()))
 }
 fn flag_method(vm: &mut Vm, bit: u32) -> Zval {
     Zval::Bool(get_func(&this(vm)).is_some_and(|f| f.flags & bit != 0))
 }
-fn rm_final(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rm_final(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     flag_method(vm, acc::FINAL)
 }
-fn rm_abstract(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rm_abstract(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     flag_method(vm, acc::ABSTRACT | acc::IMPLICIT_ABSTRACT)
 }
-fn rm_is_constructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rm_is_constructor(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     flag_method(vm, acc::CTOR)
 }
-fn rm_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rm_modifiers(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Long(
         get_func(&this(vm))
             .map(|f| {
@@ -2038,7 +2039,7 @@ fn rm_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     )
 }
 
-fn rf_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rf_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let (name, obj) = match arg(args, 0) {
         Zval::Str(s) => (s, None),
         Zval::Obj(o) if o.ce().lcname.as_bytes() == b"closure" => (o.class_name().clone(), Some(o)),
@@ -2067,7 +2068,7 @@ fn rf_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
-fn rf_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rf_invoke(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return Zval::Null;
     };
@@ -2107,7 +2108,7 @@ fn rf_invoke(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
 }
-fn rf_invoke_args(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rf_invoke_args(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a = match arg(args, 0) {
         // `zend_call_function` copies each element as-is, so references survive
         Zval::Arr(a) => a,
@@ -2132,9 +2133,9 @@ fn rf_invoke_args(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         };
     }
     let rest: Vec<Zval> = a.values().cloned().collect();
-    rf_invoke(vm, &mut rest.into_iter().collect::<Vec<_>>())
+    rf_invoke(vm, &mut CallArgs::from(rest))
 }
-fn rf_get_closure(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rf_get_closure(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return Zval::Null;
     };
@@ -2148,36 +2149,36 @@ fn with_param<T>(vm: &Vm, f: impl FnOnce(&crate::func::ParamInfo) -> T) -> Optio
     let o = this(vm);
     get_func(&o).and_then(|fun| get_param(&o).and_then(|i| fun.params.get(i).map(f)))
 }
-fn rp_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     with_param(vm, |p| Zval::Str(p.name.clone())).unwrap_or(Zval::Null)
 }
-fn rp_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let ty = with_param(vm, |p| p.ty.clone()).flatten();
     ty.as_ref().map(|t| named_type(vm, t)).unwrap_or(Zval::Null)
 }
-fn rp_has_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_has_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(with_param(vm, |p| p.ty.is_some()).unwrap_or(false))
 }
-fn rp_by_ref(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_by_ref(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(with_param(vm, |p| p.by_ref).unwrap_or(false))
 }
-fn rp_can_pass_by_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_can_pass_by_value(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(with_param(vm, |p| !p.by_ref || p.prefer_ref).unwrap_or(false))
 }
-fn rp_variadic(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_variadic(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(with_param(vm, |p| p.variadic).unwrap_or(false))
 }
-fn rp_promoted(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_promoted(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(with_param(vm, |p| p.promoted != 0).unwrap_or(false))
 }
-fn rp_position(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_position(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Long(get_param(&this(vm)).unwrap_or(0) as i64)
 }
-fn rp_optional(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_optional(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let required = get_func(&this(vm)).map_or(0, |f| f.required as usize);
     Zval::Bool(get_param(&this(vm)).is_some_and(|i| i >= required))
 }
-fn rp_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rp_attrs(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let file = get_func(&this(vm)).and_then(|f| f.op_array().map(|oa| oa.filename.clone()));
     with_param(vm, |p| p.attrs.clone()).map_or_else(empty, |a| {
         let scope = get_func(&this(vm)).and_then(|f| f.scope.map(crate::class::class_by_id));
@@ -2191,7 +2192,7 @@ fn rp_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         )
     })
 }
-fn rp_declaring_function(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_declaring_function(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return Zval::Null;
     };
@@ -2220,13 +2221,13 @@ fn rp_declaring_function(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     });
     Zval::Obj(o)
 }
-fn rp_declaring_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_declaring_class(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match get_func(&this(vm)).and_then(|f| f.scope) {
         Some(id) => class_object(vm, crate::class::class_by_id(id)),
         None => Zval::Null,
     }
 }
-fn rp_default_available(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_default_available(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(!no_parameter_default(vm))
 }
 /// `get_parameter_default` returning FAILURE: no default at all, or an
@@ -2244,7 +2245,7 @@ fn no_parameter_default(vm: &mut Vm) -> bool {
     // userland arginfo on an internal function has no fetchable default
     !has || f.flags & acc::USER_ARG_INFO != 0
 }
-fn rp_default(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_default(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     if no_parameter_default(vm) {
         vm.throw_error(
             "ReflectionException",
@@ -2263,7 +2264,7 @@ fn rp_default(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
 }
 /// `isDefaultValueConstant`: the default is a `const`/`Class::CONST` fetch.
-fn rp_default_is_constant(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_default_is_constant(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     use crate::constexpr::CExpr;
     if no_parameter_default(vm) {
         vm.throw_error(
@@ -2281,7 +2282,7 @@ fn rp_default_is_constant(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     .unwrap_or(false);
     Zval::Bool(is_const)
 }
-fn rp_default_constant_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_default_constant_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     use crate::constexpr::CExpr;
     if no_parameter_default(vm) {
         vm.throw_error(
@@ -2313,7 +2314,7 @@ fn rp_default_constant_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     name.map(Zval::Str).unwrap_or(Zval::Null)
 }
 
-fn rprop_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rprop_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut obj = None;
     let cname = match arg(args, 0) {
         Zval::Str(s) => s,
@@ -2391,19 +2392,19 @@ fn prop_ref_name(o: &ZObj) -> Option<ZStr> {
         _ => None,
     }
 }
-fn rprop_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     prop_ref_name(&this(vm))
         .map(Zval::Str)
         .unwrap_or(Zval::Null)
 }
-fn rprop_mangled_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_mangled_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let o = this(vm);
     match get_prop(&o) {
         Some(p) => Zval::Str(crate::vm::objects::mangle_prop_name(&p)),
         None => prop_ref_name(&o).map(Zval::Str).unwrap_or(Zval::Null),
     }
 }
-fn rprop_declaring_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_declaring_class(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let ce = match get_prop(&this(vm)) {
         Some(p) => crate::class::class_by_id(p.ce),
         None => match get_class(&this(vm)) {
@@ -2413,7 +2414,7 @@ fn rprop_declaring_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     };
     class_object(vm, ce)
 }
-fn rprop_get_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rprop_get_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(p) = get_prop(&this(vm)) else {
         // a dynamic property (`ref->prop == NULL`): read it by name
         let (Zval::Obj(o), Some(ce)) = (arg(args, 0), get_class(&this(vm))) else {
@@ -2478,7 +2479,7 @@ fn static_value(vm: &mut Vm, id: crate::class::ClassId, p: &PropInfo) -> Zval {
     }
     v
 }
-fn rprop_set_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rprop_set_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(p) = get_prop(&this(vm)) else {
         return Zval::Null;
     };
@@ -2543,16 +2544,16 @@ fn rprop_set_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     vm.write_property_scoped(&target, &name, value, Some(&decl), false);
     Zval::Null
 }
-fn rprop_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match get_prop(&this(vm)).and_then(|p| p.ty.clone()) {
         Some(t) => named_type(vm, &t),
         None => Zval::Null,
     }
 }
-fn rprop_has_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_has_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.ty.is_some()))
 }
-fn rprop_is_static(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_is_static(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.is_static()))
 }
 fn rprop_vis(vm: &mut Vm, bit: u32) -> Zval {
@@ -2562,43 +2563,43 @@ fn rprop_vis(vm: &mut Vm, bit: u32) -> Zval {
         None => bit == acc::PUBLIC,
     })
 }
-fn rprop_public(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_public(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     rprop_vis(vm, acc::PUBLIC)
 }
-fn rprop_private(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_private(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     rprop_vis(vm, acc::PRIVATE)
 }
-fn rprop_protected(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_protected(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     rprop_vis(vm, acc::PROTECTED)
 }
-fn rprop_is_default(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_is_default(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some())
 }
-fn rprop_is_dynamic(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_is_dynamic(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_none())
 }
-fn rprop_is_promoted(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_is_promoted(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.flags & acc::PROMOTED != 0))
 }
-fn rprop_is_readonly(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_is_readonly(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.is_readonly()))
 }
-fn rprop_is_virtual(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_is_virtual(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.is_virtual()))
 }
-fn rprop_private_set(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_private_set(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.flags & PPP_SET_MASK == acc::PRIVATE_SET))
 }
-fn rprop_protected_set(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_protected_set(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.flags & PPP_SET_MASK == acc::PROTECTED_SET))
 }
-fn rprop_is_final(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_is_final(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.flags & acc::FINAL != 0))
 }
-fn rprop_is_abstract(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_is_abstract(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.flags & acc::ABSTRACT != 0))
 }
-fn rprop_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_modifiers(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     const KEEP: u32 = zf::PPP_MASK
         | zf::PPP_SET_MASK
         | zf::STATIC
@@ -2613,7 +2614,7 @@ fn rprop_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             .unwrap_or(zf::PUBLIC as i64),
     )
 }
-fn rprop_has_default(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_has_default(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(p) = get_prop(&this(vm)) else {
         return Zval::Bool(false);
     };
@@ -2641,7 +2642,7 @@ fn rprop_has_default(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             .is_some_and(|v| !v.is_undef()),
     )
 }
-fn rprop_default_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_default_value(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     const MSG: &str = "ReflectionProperty::getDefaultValue() for a property without a default value is deprecated, use ReflectionProperty::hasDefaultValue() to check if the default value exists";
     let Some(p) = get_prop(&this(vm)) else {
         // dynamic property: no property_info at all
@@ -2667,7 +2668,7 @@ fn rprop_default_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         }
     }
 }
-fn rprop_attrs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rprop_attrs(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     get_prop(&this(vm)).map_or_else(empty, |p| {
         let ce = crate::class::class_by_id(p.ce);
         let file = ce.filename.clone();
@@ -2695,7 +2696,7 @@ fn effective_prop(vm: &Vm, name: &ZStr, o: &ZObj) -> Option<Rc<PropInfo>> {
 }
 /// The object argument of a reflection property method, checked against
 /// `intern->ce`.
-fn prop_object(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZObj> {
+fn prop_object(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<ZObj> {
     let Zval::Obj(o) = arg(args, i) else {
         let ce = get_class(&this(vm))?;
         vm.arg_error(
@@ -2724,7 +2725,7 @@ fn prop_object(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZObj> {
     }
     Some(o)
 }
-fn rprop_get_raw_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rprop_get_raw_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let name = prop_ref_name(&this(vm)).unwrap_or_default();
     let Some(o) = prop_object(vm, args, 0) else {
         return Zval::Null;
@@ -2771,7 +2772,7 @@ fn rprop_get_raw_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
-fn rprop_set_raw_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rprop_set_raw_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let name = prop_ref_name(&this(vm)).unwrap_or_default();
     let Some(o) = prop_object(vm, args, 0) else {
         return Zval::Null;
@@ -2866,7 +2867,7 @@ fn lazy_compatible(vm: &mut Vm, p: Option<Rc<PropInfo>>, name: &ZStr, method: &s
     }
     true
 }
-fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     use crate::builtins::lazy;
     const M: &str = "setRawValueWithoutLazyInitialization";
     let name = prop_ref_name(&this(vm)).unwrap_or_default();
@@ -2923,7 +2924,7 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
-fn rprop_skip_lazy_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rprop_skip_lazy_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     use crate::builtins::lazy;
     const M: &str = "skipLazyInitialization";
     let name = prop_ref_name(&this(vm)).unwrap_or_default();
@@ -2959,7 +2960,7 @@ fn rprop_skip_lazy_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
-fn rprop_is_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rprop_is_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = prop_object(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2978,7 +2979,7 @@ fn rprop_is_lazy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             .is_some_and(|f| f & crate::object::SLOT_LAZY != 0),
     )
 }
-fn rprop_is_initialized(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rprop_is_initialized(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let p = get_prop(&this(vm));
     if let Some(p) = &p {
         if p.is_static() {
@@ -3046,7 +3047,7 @@ fn rprop_is_initialized(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             .is_some_and(|v| !v.is_undef()),
     )
 }
-fn rprop_get_settable_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_get_settable_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(p) = get_prop(&this(vm)) else {
         return Zval::Null;
     };
@@ -3088,10 +3089,10 @@ fn hook_method(vm: &mut Vm, p: &PropInfo, kind: usize) -> Zval {
     let ce = crate::class::class_by_id(h.scope.unwrap_or(p.ce));
     method_object(vm, ce, h.clone())
 }
-fn rprop_has_hooks(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_has_hooks(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.has_hooks()))
 }
-fn rprop_get_hooks(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_get_hooks(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(p) = get_prop(&this(vm)) else {
         return empty();
     };
@@ -3104,13 +3105,13 @@ fn rprop_get_hooks(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rprop_has_hook(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rprop_has_hook(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(kind) = hook_kind(vm, &arg(args, 0)) else {
         return Zval::Null;
     };
     Zval::Bool(get_prop(&this(vm)).is_some_and(|p| p.hooks[kind].is_some()))
 }
-fn rprop_get_hook(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rprop_get_hook(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(kind) = hook_kind(vm, &arg(args, 0)) else {
         return Zval::Null;
     };
@@ -3122,7 +3123,7 @@ fn rprop_get_hook(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 fn attr_value(vm: &Vm) -> Option<(ZStr, Rc<Vec<(Option<ZStr>, crate::constexpr::CExpr)>>)> {
     data(&this(vm), |d| d.attr.clone())
 }
-fn rnt_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rnt_string(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match data(&this(vm), |d| d.ty.clone()) {
         Some(t) => Zval::Str(ZStr::new(
             t.to_string_resolved(None, None, None, true).into_bytes(),
@@ -3130,12 +3131,12 @@ fn rnt_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => Zval::Null,
     }
 }
-fn rt_allows_null(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rt_allows_null(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(data(&this(vm), |d| {
         d.ty.as_ref().is_some_and(|t| t.allows_null())
     }))
 }
-fn rnt_get_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rnt_get_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match data(&this(vm), |d| (d.ty.clone(), d.legacy)) {
         (Some(t), legacy) => {
             let mut t = t;
@@ -3149,14 +3150,14 @@ fn rnt_get_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         (None, _) => Zval::Null,
     }
 }
-fn rnt_is_builtin(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rnt_is_builtin(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(data(&this(vm), |d| {
         d.ty.as_ref()
             .is_some_and(|t| t.classes.is_empty() && t.mask & mask::STATIC == 0)
     }))
 }
 /// `ReflectionUnionType::getTypes` / `ReflectionIntersectionType::getTypes`.
-fn rty_get_types(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rty_get_types(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(t) = data(&this(vm), |d| d.ty.clone()) else {
         return empty();
     };
@@ -3209,7 +3210,7 @@ fn rty_get_types(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn ra_construct(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn ra_construct(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     // the stub declares `private function __construct()` with no body, but the
     // C handler runs first and throws before any argument check
     vm.throw_error(
@@ -3218,13 +3219,13 @@ fn ra_construct(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     );
     Zval::Null
 }
-fn ra_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn ra_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     attr_value(vm).map(|x| Zval::Str(x.0)).unwrap_or(Zval::Null)
 }
-fn ra_target(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn ra_target(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Long(data(&this(vm), |d| d.attr_target) as i64)
 }
-fn ra_is_repeated(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn ra_is_repeated(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(attr_repeated(&this(vm)).unwrap_or(false))
 }
 /// `zend_is_attribute_repeated` over the declaration's list.
@@ -3240,7 +3241,7 @@ fn attr_repeated(o: &ZObj) -> Option<bool> {
         )
     })
 }
-fn ra_args(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn ra_args(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some((_, exprs)) = attr_value(vm) else {
         return empty();
     };
@@ -3259,7 +3260,7 @@ fn ra_args(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rex_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rex_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if has_arg(args, 0) {
         crate::vm::errors::set_ex_prop(&this(vm), crate::vm::errors::EX_MESSAGE, arg(args, 0));
     }
@@ -3400,10 +3401,10 @@ pub static REFLECTION_FUNCTION_ABSTRACT: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
-fn fa_is_internal(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_is_internal(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_func(&this(vm)).is_some_and(|f| !f.is_user()))
 }
-fn fa_is_user_defined(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_is_user_defined(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_func(&this(vm)).is_some_and(|f| f.is_user()))
 }
 pub static REFLECTION_METHOD: BuiltinClass = BuiltinClass {
@@ -4926,7 +4927,7 @@ fn print_string(vm: &mut Vm, text: String) -> Zval {
     let _ = vm;
     Zval::Str(ZStr::new(text.into_bytes()))
 }
-fn rc_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_to_string(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -4934,7 +4935,7 @@ fn rc_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let s = class_string(vm, &ce, obj.as_ref(), "");
     print_string(vm, s)
 }
-fn rm_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rm_to_string(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return Zval::Null;
     };
@@ -4942,14 +4943,14 @@ fn rm_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let s = function_string(vm, &f, ce.as_ref(), "");
     print_string(vm, s)
 }
-fn rf_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rf_to_string(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return Zval::Null;
     };
     let s = function_string(vm, &f, None, "");
     print_string(vm, s)
 }
-fn rprop_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rprop_to_string(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let o = this(vm);
     let Some(name) = prop_ref_name(&o) else {
         return Zval::Null;
@@ -4964,7 +4965,7 @@ fn rprop_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     };
     print_string(vm, s)
 }
-fn rcc_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rcc_to_string(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let pair = data(&this(vm), |d| d.k.clone());
     let Some((ce, k)) = pair else {
         return Zval::Null;
@@ -4976,7 +4977,7 @@ fn rcc_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let s = class_const_string(vm, &name, &k, "");
     print_string(vm, s)
 }
-fn rp_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_to_string(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return Zval::Null;
     };
@@ -4987,34 +4988,34 @@ fn rp_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 
 // ---- class metadata --------------------------------------------------------------------------
 
-fn rc_is_internal(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_is_internal(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| c.is_internal()))
 }
-fn rc_is_user_defined(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_is_user_defined(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| !c.is_internal()))
 }
-fn rc_is_interface(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_is_interface(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| c.is_interface()))
 }
-fn rc_is_trait(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_is_trait(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| c.is_trait()))
 }
-fn rc_is_enum(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_is_enum(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| c.is_enum()))
 }
-fn rc_is_abstract(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_is_abstract(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| c.is_abstract()))
 }
-fn rc_is_final(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_is_final(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| c.is_final()))
 }
-fn rc_is_readonly(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_is_readonly(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| c.flags & cflags::READONLY != 0))
 }
-fn rc_is_anonymous(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_is_anonymous(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| c.flags & cflags::ANON != 0))
 }
-fn rc_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_modifiers(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     // ZEND_ACC_FINAL 32, ZEND_ACC_EXPLICIT_ABSTRACT_CLASS 64, ZEND_ACC_READONLY_CLASS 65536
     Zval::Long(get_class(&this(vm)).map_or(0, |c| {
         let mut m = 0;
@@ -5030,7 +5031,7 @@ fn rc_modifiers(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         m
     }))
 }
-fn rc_is_iterable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_is_iterable(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     // interfaces, traits and abstract classes are never "iterable"
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| {
         !c.is_interface()
@@ -5039,7 +5040,7 @@ fn rc_is_iterable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             && (is_iterator_like(&c) || c.is_subclass_of_name(b"traversable"))
     }))
 }
-fn rc_get_file_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_file_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match get_class(&this(vm)) {
         Some(c) if !c.is_internal() => c
             .filename
@@ -5049,19 +5050,19 @@ fn rc_get_file_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         _ => Zval::Bool(false),
     }
 }
-fn rc_get_start_line(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_start_line(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match get_class(&this(vm)) {
         Some(c) if !c.is_internal() => Zval::Long(c.line_start as i64),
         _ => Zval::Bool(false),
     }
 }
-fn rc_get_end_line(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_end_line(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match get_class(&this(vm)) {
         Some(c) if !c.is_internal() => Zval::Long(c.line_end as i64),
         _ => Zval::Bool(false),
     }
 }
-fn rc_get_constructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_constructor(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -5073,13 +5074,13 @@ fn rc_get_constructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     method_object(vm, ce, f)
 }
-fn rc_get_parent_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_parent_class(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match get_class(&this(vm)).and_then(|c| c.parent.clone()) {
         Some(p) => class_object(vm, p),
         None => Zval::Bool(false),
     }
 }
-fn rc_get_interfaces(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_interfaces(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
@@ -5089,7 +5090,7 @@ fn rc_get_interfaces(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rc_get_interface_names(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_interface_names(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
@@ -5100,7 +5101,7 @@ fn rc_get_interface_names(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             .collect(),
     )
 }
-fn rc_get_traits(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_traits(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
@@ -5110,7 +5111,7 @@ fn rc_get_traits(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rc_get_trait_names(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_trait_names(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
@@ -5121,7 +5122,7 @@ fn rc_get_trait_names(vm: &mut Vm, _: &mut [Zval]) -> Zval {
             .collect(),
     )
 }
-fn rc_get_trait_aliases(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_trait_aliases(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
@@ -5131,7 +5132,7 @@ fn rc_get_trait_aliases(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rc_get_static_properties(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_static_properties(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
@@ -5163,7 +5164,7 @@ fn rc_get_static_properties(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rc_get_default_properties(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_default_properties(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
@@ -5196,7 +5197,7 @@ fn rc_get_default_properties(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rc_get_static_property_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_get_static_property_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -5253,7 +5254,7 @@ fn rc_get_static_property_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
 }
-fn rc_set_static_property_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rc_set_static_property_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -5305,7 +5306,7 @@ fn rc_set_static_property_value(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
-fn rc_get_extension_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_extension_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match get_class(&this(vm)) {
         Some(c) if c.is_internal() => vm
             .extension_registry()
@@ -5315,7 +5316,7 @@ fn rc_get_extension_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         _ => Zval::Bool(false),
     }
 }
-fn rc_get_extension(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_extension(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match get_class(&this(vm)) {
         Some(c) if c.is_internal() => {
             match vm.extension_registry().class_owner(c.lcname.as_bytes()) {
@@ -5326,10 +5327,10 @@ fn rc_get_extension(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         _ => Zval::Null,
     }
 }
-fn rc_in_namespace(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_in_namespace(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| c.name.contains(&b'\\')))
 }
-fn rc_get_namespace_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_namespace_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(c) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -5338,7 +5339,7 @@ fn rc_get_namespace_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => Zval::Str(ZStr::new(Vec::new())),
     }
 }
-fn rc_get_short_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rc_get_short_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(c) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -5354,25 +5355,25 @@ fn rc_get_short_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => Zval::Str(ZStr::from_slice(&c.name[after..])),
     }
 }
-fn fa_get_file_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_get_file_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match get_func(&this(vm)).and_then(|f| f.op_array().map(|o| o.filename.clone())) {
         Some(f) => Zval::Str(f),
         None => Zval::Bool(false),
     }
 }
-fn fa_get_start_line(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_get_start_line(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match get_func(&this(vm)).filter(|f| f.is_user()) {
         Some(f) => Zval::Long(f.line_start as i64),
         None => Zval::Bool(false),
     }
 }
-fn fa_get_end_line(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_get_end_line(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match get_func(&this(vm)).filter(|f| f.is_user()) {
         Some(f) => Zval::Long(f.line_end as i64),
         None => Zval::Bool(false),
     }
 }
-fn fa_get_extension_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_get_extension_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match get_func(&this(vm)) {
         Some(f) if !f.is_user() => func_module(vm, &f)
             .map(|m| Zval::Str(ZStr::from_slice(m.as_bytes())))
@@ -5380,7 +5381,7 @@ fn fa_get_extension_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         _ => Zval::Bool(false),
     }
 }
-fn fa_get_extension(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_get_extension(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match get_func(&this(vm)) {
         Some(f) if !f.is_user() => match func_module(vm, &f) {
             Some(m) => extension_object(vm, m),
@@ -5389,7 +5390,7 @@ fn fa_get_extension(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         _ => Zval::Null,
     }
 }
-fn fa_in_namespace(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_in_namespace(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     // a closure is not inside a namespace
     Zval::Bool(
         get_func(&this(vm)).is_some_and(|f| {
@@ -5397,7 +5398,7 @@ fn fa_in_namespace(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         }),
     )
 }
-fn fa_get_namespace_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_get_namespace_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return Zval::Null;
     };
@@ -5410,7 +5411,7 @@ fn fa_get_namespace_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => Zval::Str(ZStr::new(Vec::new())),
     }
 }
-fn fa_get_short_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_get_short_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return Zval::Null;
     };
@@ -5427,7 +5428,7 @@ fn fa_get_short_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         .unwrap_or(0);
     Zval::Str(ZStr::from_slice(&f.name[after..]))
 }
-fn fa_get_static_variables(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_get_static_variables(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return empty();
     };
@@ -5464,7 +5465,7 @@ fn fa_get_static_variables(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn fa_get_closure_this(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_get_closure_this(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match data(&this(vm), |d| d.obj.clone()) {
         Some(c) => match Vm::closure_data(&c, |d| d.this.clone()) {
             Some(Some(t)) => Zval::Obj(t),
@@ -5473,7 +5474,7 @@ fn fa_get_closure_this(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => Zval::Null,
     }
 }
-fn fa_get_closure_scope_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_get_closure_scope_class(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let scope = match data(&this(vm), |d| d.obj.clone()) {
         Some(c) => Vm::closure_data(&c, |d| d.scope.clone()).flatten(),
         None => None,
@@ -5488,7 +5489,7 @@ fn fa_get_closure_scope_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => Zval::Null,
     }
 }
-fn fa_get_closure_called_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_get_closure_called_class(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let c = match data(&this(vm), |d| d.obj.clone()) {
         Some(c) => c,
         None => return Zval::Null,
@@ -5500,7 +5501,7 @@ fn fa_get_closure_called_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => Zval::Null,
     }
 }
-fn fa_get_closure_used_variables(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn fa_get_closure_used_variables(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
         return empty();
     };
@@ -5524,12 +5525,12 @@ fn fa_get_closure_used_variables(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rm_has_prototype(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rm_has_prototype(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let o = this(vm);
     let lookup = data(&o, |d| d.lookup.clone());
     Zval::Bool(get_func(&o).is_some_and(|f| prototype_of(&f, lookup.as_ref()).is_some()))
 }
-fn rm_get_prototype(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rm_get_prototype(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let o = this(vm);
     let Some(f) = get_func(&o) else {
         return Zval::Null;
@@ -5554,16 +5555,16 @@ fn rm_get_prototype(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 }
 /// `setAccessible()` has had no effect since PHP 8.1; the `#[\Deprecated]`
 /// attribute on the stub produces the notice.
-fn set_accessible(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_accessible(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if !matches!(arg(args, 0), Zval::Bool(_)) {
         vm.arg_error("TypeError", 1, "must be of type bool");
     }
     Zval::Null
 }
-fn rm_is_destructor(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rm_is_destructor(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_func(&this(vm)).is_some_and(|f| f.name.eq_ignore_ascii_case(b"__destruct")))
 }
-fn rp_get_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_get_class(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     // the stub's #[\Deprecated] emits the deprecation
     let ty = with_param(vm, |p| p.ty.clone()).flatten();
     let name = match &ty {
@@ -5622,7 +5623,7 @@ fn rp_get_class(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     };
     class_object(vm, ce)
 }
-fn rp_allows_null(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_allows_null(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     // `!ZEND_TYPE_IS_SET(type) || ZEND_TYPE_ALLOW_NULL(type)`
     Zval::Bool(with_param(vm, |p| p.ty.as_ref().is_none_or(|t| t.allows_null())).unwrap_or(false))
 }
@@ -5630,7 +5631,7 @@ fn rp_allows_null(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 fn pure_mask_without_null(t: &TypeDecl) -> u32 {
     t.mask & !mask::NULL
 }
-fn rp_is_array(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_is_array(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     // the stub's #[\Deprecated] emits the deprecation
     Zval::Bool(
         with_param(vm, |p| {
@@ -5642,7 +5643,7 @@ fn rp_is_array(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         .unwrap_or(false),
     )
 }
-fn rp_is_callable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rp_is_callable(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     // the stub's #[\Deprecated] emits the deprecation
     Zval::Bool(
         with_param(vm, |p| {
@@ -5652,7 +5653,7 @@ fn rp_is_callable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         .unwrap_or(false),
     )
 }
-fn rp_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rp_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // $function: function name | [class|object, method] | closure/invokable object
     let (f, obj, ce) = match arg(args, 0) {
         Zval::Str(s) => match vm.find_function(s.strip_prefix(b"\\").unwrap_or(&s)) {
@@ -5804,7 +5805,7 @@ fn rp_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- Reflection::getModifierNames / ReflectionExtension --------------------------------------
 
-fn reflection_get_modifier_names(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn reflection_get_modifier_names(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(m) = (match arg(args, 0) {
         Zval::Long(l) => Some(l as u32),
         _ => None,
@@ -5846,7 +5847,7 @@ fn reflection_get_modifier_names(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn rex_construct_module(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rex_construct_module(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(name) = str_arg(arg(args, 0)) else {
         vm.arg_error("TypeError", 1, "must be of type string");
         return Zval::Null;
@@ -5865,20 +5866,20 @@ fn rex_construct_module(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
-fn rex_get_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rex_get_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match data(&this(vm), |d| d.ext) {
         Some(m) => Zval::Str(ZStr::from_slice(m.as_bytes())),
         None => Zval::Null,
     }
 }
-fn rex_is_persistent(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rex_is_persistent(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let _ = vm;
     Zval::Bool(true)
 }
-fn rex_in_php(_vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rex_in_php(_vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
-fn rex_get_version(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rex_get_version(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return Zval::Null;
     };
@@ -5941,7 +5942,7 @@ fn module_classes(vm: &mut Vm, m: &str) -> Vec<Rc<ClassEntry>> {
         .filter_map(|n| vm.find_class_noload(n.to_ascii_lowercase().as_bytes()))
         .collect()
 }
-fn rex_get_class_names(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rex_get_class_names(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return empty();
     };
@@ -5951,7 +5952,7 @@ fn rex_get_class_names(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rex_get_classes(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rex_get_classes(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return empty();
     };
@@ -5962,7 +5963,7 @@ fn rex_get_classes(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rex_get_functions(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rex_get_functions(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return empty();
     };
@@ -5981,7 +5982,7 @@ fn rex_get_functions(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rex_get_constants(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rex_get_constants(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return empty();
     };
@@ -5993,7 +5994,7 @@ fn rex_get_constants(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rex_get_ini_entries(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rex_get_ini_entries(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return empty();
     };
@@ -6070,7 +6071,7 @@ static NULL_INI_DEFAULTS: &[&str] = &[
     "filter.default_flags",
     "sqlite3.extension_dir",
 ];
-fn rex_get_dependencies(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rex_get_dependencies(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return empty();
     };
@@ -6085,7 +6086,7 @@ fn rex_get_dependencies(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn rex_info(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rex_info(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return Zval::Null;
     };
@@ -6190,7 +6191,7 @@ fn rex_info(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     vm.output_write(text.as_bytes());
     Zval::Null
 }
-fn rex_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rex_to_string(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(m) = data(&this(vm), |d| d.ext) else {
         return Zval::Null;
     };
@@ -6482,7 +6483,7 @@ static INI_MODULES: &[(&str, &str)] = &[
 
 // ---- ReflectionGenerator / ReflectionFiber / ReflectionConstant -------------------------------
 
-fn rgen_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rgen_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     match arg(args, 0) {
         Zval::Obj(o) if o.ce().lcname.as_bytes() == b"generator" => {
             let me = this(vm);
@@ -6494,7 +6495,7 @@ fn rgen_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
-fn rgen_get_function(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rgen_get_function(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(g) = data(&this(vm), |d| d.obj.clone()) else {
         return Zval::Null;
     };
@@ -6520,13 +6521,13 @@ fn rgen_get_function(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     });
     Zval::Obj(o)
 }
-fn rgen_is_closed(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rgen_is_closed(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(g) = data(&this(vm), |d| d.obj.clone()) else {
         return Zval::Bool(false);
     };
     Zval::Bool(Vm::gen_state(&g) == crate::vm::generator::GenState::Finished)
 }
-fn rgen_get_this(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rgen_get_this(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(g) = data(&this(vm), |d| d.obj.clone()) else {
         return Zval::Null;
     };
@@ -6547,13 +6548,13 @@ fn rgen_open(vm: &mut Vm) -> Option<ZObj> {
     }
     Some(g)
 }
-fn rgen_get_executing_generator(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rgen_get_executing_generator(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match rgen_open(vm) {
         Some(g) => Zval::Obj(Vm::gen_innermost(&g)),
         None => Zval::Null,
     }
 }
-fn rgen_get_executing_line(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rgen_get_executing_line(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match rgen_open(vm) {
         // `generator->execute_data->opline->lineno`
         Some(g) => match Vm::gen_frame(vm, &g) {
@@ -6563,7 +6564,7 @@ fn rgen_get_executing_line(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => Zval::Null,
     }
 }
-fn rgen_get_executing_file(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rgen_get_executing_file(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match rgen_open(vm) {
         Some(g) => match Vm::gen_frame(vm, &g).and_then(|f| f.oa.clone()) {
             Some(oa) => Zval::Str(oa.filename.clone()),
@@ -6572,7 +6573,7 @@ fn rgen_get_executing_file(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => Zval::Null,
     }
 }
-fn rgen_get_trace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rgen_get_trace(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let opts = if has_arg(args, 0) {
         crate::vm::ops::to_long(&arg(args, 0))
     } else {
@@ -6586,7 +6587,7 @@ fn rgen_get_trace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(vm.debug_backtrace_from(&stack, opts & 1 != 0, opts & 2 != 0))
 }
 
-fn rconst_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rconst_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(name) = str_arg(arg(args, 0)) else {
         vm.arg_error("TypeError", 1, "must be of type string");
         return Zval::Null;
@@ -6630,18 +6631,18 @@ fn rconst_entry(vm: &Vm) -> Option<crate::vm::Constant> {
         None => vm.constants.get(&name).cloned(),
     }
 }
-fn rconst_get_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rconst_get_value(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(c) = rconst_entry(vm) else {
         return Zval::Null;
     };
     c.value
 }
-fn rconst_get_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rconst_get_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     data(&this(vm), |d| d.gconst.clone())
         .map(Zval::Str)
         .unwrap_or(Zval::Null)
 }
-fn rconst_is_deprecated(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rconst_is_deprecated(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(c) = rconst_entry(vm) else {
         return Zval::Bool(false);
     };
@@ -6651,7 +6652,7 @@ fn rconst_is_deprecated(vm: &mut Vm, _: &mut [Zval]) -> Zval {
 
 // ---- ReflectionEnum / ReflectionEnumUnitCase / ReflectionFiber ---------------------------------
 
-fn ren_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ren_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     rc_construct(vm, args);
     let ce = get_class(&this(vm));
     match ce {
@@ -6666,14 +6667,14 @@ fn ren_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         None => Zval::Null,
     }
 }
-fn ren_has_case(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ren_has_case(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let (Some(ce), Some(name)) = (get_class(&this(vm)), str_arg(arg(args, 0))) else {
         vm.arg_error("TypeError", 1, "must be of type string");
         return Zval::Null;
     };
     Zval::Bool(matches!(ce.consts.get(name.as_bytes()), Some(k) if k.flags & acc::CASE != 0))
 }
-fn ren_get_case(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ren_get_case(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -6725,7 +6726,7 @@ fn enum_case_object(
     data(&o, |d| d.k = Some((ce, k)));
     Zval::Obj(o)
 }
-fn ren_get_cases(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn ren_get_cases(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return empty();
     };
@@ -6738,10 +6739,10 @@ fn ren_get_cases(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
     Zval::arr(out)
 }
-fn ren_is_backed(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn ren_is_backed(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(get_class(&this(vm)).is_some_and(|c| c.enum_backing != 0))
 }
-fn ren_get_backing_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn ren_get_backing_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(ce) = get_class(&this(vm)) else {
         return Zval::Null;
     };
@@ -6751,13 +6752,13 @@ fn ren_get_backing_type(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     let t = TypeDecl::simple(ce.enum_backing);
     type_object(vm, &t, false)
 }
-fn ren_get_enum(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn ren_get_enum(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match k_with(vm, |ce, _| ce.clone()) {
         Some(ce) => class_object(vm, ce),
         None => Zval::Null,
     }
 }
-fn ren_get_backing_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn ren_get_backing_value(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some((ce, k)) = k_with(vm, |ce, k| (ce.clone(), k.clone())) else {
         return Zval::Null;
     };
@@ -6767,7 +6768,7 @@ fn ren_get_backing_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     }
 }
 
-fn rfib_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rfib_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     match arg(args, 0) {
         Zval::Obj(o) if o.ce().lcname.as_bytes() == b"fiber" => {
             let me = this(vm);
@@ -6777,7 +6778,7 @@ fn rfib_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     Zval::Null
 }
-fn rfib_get_fiber(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rfib_get_fiber(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     data(&this(vm), |d| d.obj.clone())
         .map(Zval::Obj)
         .unwrap_or(Zval::Null)
@@ -6798,7 +6799,7 @@ fn rfib_open(vm: &mut Vm) -> Option<ZObj> {
     }
     Some(f)
 }
-fn rfib_get_trace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rfib_get_trace(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let opts = if has_arg(args, 0) {
         crate::vm::ops::to_long(&arg(args, 0))
     } else {
@@ -6816,7 +6817,7 @@ fn rfib_prev_user(vm: &Vm, f: &ZObj) -> Option<crate::vm::Frame> {
     let stack = crate::builtins::fiber::fiber_frames(vm, f);
     stack.iter().rev().skip(1).find(|fr| fr.is_user()).cloned()
 }
-fn rfib_get_executing_line(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rfib_get_executing_line(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = rfib_open(vm) else {
         return Zval::Null;
     };
@@ -6825,7 +6826,7 @@ fn rfib_get_executing_line(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => Zval::Null,
     }
 }
-fn rfib_get_executing_file(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rfib_get_executing_file(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = rfib_open(vm) else {
         return Zval::Null;
     };
@@ -6834,7 +6835,7 @@ fn rfib_get_executing_file(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => Zval::Null,
     }
 }
-fn rfib_get_callable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rfib_get_callable(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     use crate::builtins::fiber::Status;
     let Some(f) = data(&this(vm), |d| d.obj.clone()) else {
         return Zval::Null;
@@ -6849,7 +6850,7 @@ fn rfib_get_callable(vm: &mut Vm, _: &mut [Zval]) -> Zval {
     crate::builtins::fiber::fiber_callable(&f)
 }
 
-fn rconst_get_short_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rconst_get_short_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(name) = data(&this(vm), |d| d.gconst.clone()) else {
         return Zval::Null;
     };
@@ -6860,7 +6861,7 @@ fn rconst_get_short_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         .unwrap_or(0);
     Zval::Str(ZStr::from_slice(&name[after..]))
 }
-fn rconst_get_namespace_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rconst_get_namespace_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(name) = data(&this(vm), |d| d.gconst.clone()) else {
         return Zval::Null;
     };
@@ -6869,7 +6870,7 @@ fn rconst_get_namespace_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         None => Zval::Str(ZStr::new(Vec::new())),
     }
 }
-fn rconst_get_file_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rconst_get_file_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match rconst_entry(vm).and_then(|c| c.filename) {
         Some(f) => Zval::Str(f),
         None => Zval::Bool(false),
@@ -6887,7 +6888,7 @@ fn rconst_module(vm: &Vm) -> Option<Option<&'static str>> {
     }
     Some(vm.extension_registry().constant_owner(c.name.as_bytes()))
 }
-fn rconst_get_extension_name(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rconst_get_extension_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match rconst_module(vm) {
         Some(Some(m)) => Zval::Str(ZStr::from_slice(m.as_bytes())),
         _ => Zval::Bool(false),
@@ -6902,13 +6903,13 @@ fn extension_object(vm: &mut Vm, m: &'static str) -> Zval {
     data(&o, |d| d.ext = Some(m));
     Zval::Obj(o)
 }
-fn rconst_get_extension(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rconst_get_extension(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     match rconst_module(vm) {
         Some(Some(m)) => extension_object(vm, m),
         _ => Zval::Null,
     }
 }
-fn rconst_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn rconst_to_string(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(name) = data(&this(vm), |d| d.gconst.clone()) else {
         return Zval::Null;
     };
@@ -6934,7 +6935,7 @@ fn rconst_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
         ),
     )
 }
-fn rconst_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rconst_get_attributes(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(c) = rconst_entry(vm) else {
         return empty();
     };
@@ -6953,7 +6954,7 @@ fn rconst_get_attributes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     attrs(vm, args, &list, c.filename.as_ref(), target::CONST, None)
 }
 
-fn ra_new_instance(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn ra_new_instance(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some((name, exprs)) = attr_value(vm) else {
         return Zval::Null;
     };
@@ -7287,7 +7288,7 @@ fn attr_arg_text(vm: &mut Vm, e: &crate::constexpr::CExpr) -> String {
         _ => cexpr_text(e, 0, Some(vm)),
     }
 }
-fn ra_to_string(vm: &mut Vm, _: &mut [Zval]) -> Zval {
+fn ra_to_string(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some((name, _)) = attr_value(vm) else {
         return Zval::Null;
     };
@@ -7439,7 +7440,7 @@ pub static REFLECTION_ENUM_UNIT_CASE: BuiltinClass = BuiltinClass {
 };
 /// `ReflectionZendExtension::__construct`: no zend extension is loaded, so
 /// every name (NUL bytes included) is reported as missing.
-fn rzendext_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rzendext_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let name = match arg(args, 0) {
         Zval::Str(s) => s,
         v => {

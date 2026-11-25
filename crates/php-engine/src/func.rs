@@ -1,6 +1,7 @@
 //! Functions (`zend_function`): user op arrays and builtin handlers, with
 //! their arginfo.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use crate::class::ClassId;
@@ -107,7 +108,7 @@ impl ParamInfo {
 
 /// Builtin handler: receives the coerced arguments; `this`/scope come from
 /// the current (internal) frame. Errors are raised through the VM.
-pub type BuiltinFn = fn(&mut Vm, &mut [Zval]) -> Zval;
+pub type BuiltinFn = fn(&mut Vm, &mut CallArgs) -> Zval;
 
 pub enum FuncBody {
     User(Rc<OpArray>),

@@ -1,4 +1,5 @@
 //! A statically linked Rust extension shared by two isolated embedded requests.
+use php_engine::args::Arguments as CallArgs;
 use std::cell::Cell;
 use std::sync::{
     Arc,
@@ -34,7 +35,7 @@ fn start(vm: &mut Vm) -> Result<(), String> {
     Ok(())
 }
 
-fn greeting(vm: &mut Vm, _arguments: &mut [Zval]) -> Zval {
+fn greeting(vm: &mut Vm, _arguments: &mut CallArgs) -> Zval {
     vm.extension_registry()
         .process_state::<HostStats>(b"greeting")
         .unwrap()

@@ -6,6 +6,9 @@
 //! the same warning text. Numeric tag values keep C's types (`unsigned`,
 //! `int`, `float`, `double`) because the output formatting depends on them.
 
+#![forbid(unsafe_code)]
+
+use crate::args::Arguments as CallArgs;
 use std::cell::RefMut;
 
 use super::string::php_sprintf;
@@ -1547,7 +1550,7 @@ impl<'a> ImageInfo<'a> {
     }
 
     /// `exif_iif_add_fmt`.
-    fn add_fmt(&mut self, vm: &mut Vm, section: usize, name: &str, fmt: &str, args: &[Zval]) {
+    fn add_fmt(&mut self, vm: &mut Vm, section: usize, name: &str, fmt: &str, args: &CallArgs) {
         if let Some(out) = php_sprintf(vm, fmt.as_bytes(), args, 0) {
             self.push_data(
                 section,
@@ -4078,9 +4081,9 @@ fn ini(vm: &Vm, name: &[u8], default: &[u8]) -> Vec<u8> {
     }
 }
 
-fn exif_read_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn exif_read_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let file = arg(args, 0);
-    let sections_needed = match args.get(1) {
+    let sections_needed = match args.get(1).as_deref() {
         None | Some(Zval::Null) => None,
         Some(v) => {
             let s = match vm.to_zstr(&v.deref()) {
@@ -4177,7 +4180,7 @@ fn exif_read_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             SECTION_COMPUTED,
             "html",
             "width=\"%d\" height=\"%d\"",
-            &[Zval::Long(width as i64), Zval::Long(height as i64)],
+            &CallArgs::from([Zval::Long(width as i64), Zval::Long(height as i64)]),
         );
         info.add_int(SECTION_COMPUTED, "Height", height as i64);
         info.add_int(SECTION_COMPUTED, "Width", width as i64);
@@ -4195,7 +4198,7 @@ fn exif_read_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             SECTION_COMPUTED,
             "FocalLength",
             "%4.1Fmm",
-            &[Zval::Double(fl as f64)],
+            &CallArgs::from([Zval::Double(fl as f64)]),
         );
         if info.ccd_width != 0.0 {
             let v = (fl / info.ccd_width * 35.0 + 0.5) as i32;
@@ -4204,7 +4207,7 @@ fn exif_read_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 SECTION_COMPUTED,
                 "35mmFocalLength",
                 "%dmm",
-                &[Zval::Long(v as i64)],
+                &CallArgs::from([Zval::Long(v as i64)]),
             );
         }
     }
@@ -4215,7 +4218,7 @@ fn exif_read_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             SECTION_COMPUTED,
             "CCDWidth",
             "%dmm",
-            &[Zval::Long(v as i64)],
+            &CallArgs::from([Zval::Long(v as i64)]),
         );
     }
     if info.exposure_time > 0.0 {
@@ -4227,7 +4230,7 @@ fn exif_read_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 SECTION_COMPUTED,
                 "ExposureTime",
                 "%0.3F s (1/%d)",
-                &[Zval::Double(et as f64), Zval::Long(recip as i64)],
+                &CallArgs::from([Zval::Double(et as f64), Zval::Long(recip as i64)]),
             );
         } else {
             info.add_fmt(
@@ -4235,7 +4238,7 @@ fn exif_read_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 SECTION_COMPUTED,
                 "ExposureTime",
                 "%0.3F s",
-                &[Zval::Double(et as f64)],
+                &CallArgs::from([Zval::Double(et as f64)]),
             );
         }
     }
@@ -4246,7 +4249,7 @@ fn exif_read_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             SECTION_COMPUTED,
             "ApertureFNumber",
             "f/%.1F",
-            &[Zval::Double(a as f64)],
+            &CallArgs::from([Zval::Double(a as f64)]),
         );
     }
     if info.distance != 0.0 {
@@ -4259,7 +4262,7 @@ fn exif_read_data(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 SECTION_COMPUTED,
                 "FocusDistance",
                 "%0.2Fm",
-                &[Zval::Double(d as f64)],
+                &CallArgs::from([Zval::Double(d as f64)]),
             );
         }
     }
@@ -4349,7 +4352,7 @@ fn truthy(v: &Zval) -> bool {
     }
 }
 
-fn exif_thumbnail(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn exif_thumbnail(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let file = arg(args, 0);
     let mut info = ImageInfo::new();
     info.read_thumbnail = true;
@@ -4410,13 +4413,13 @@ fn exif_thumbnail(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let h = info.thumbnail.height;
     let ft = info.thumbnail.filetype;
     if let Some(v) = args.get(1) {
-        set_ref(v, Zval::Long(w as i64));
+        set_ref(&v, Zval::Long(w as i64));
     }
     if let Some(v) = args.get(2) {
-        set_ref(v, Zval::Long(h as i64));
+        set_ref(&v, Zval::Long(h as i64));
     }
     if let Some(v) = args.get(3) {
-        set_ref(v, Zval::Long(ft as i64));
+        set_ref(&v, Zval::Long(ft as i64));
     }
     Zval::Str(ZStr::new(data))
 }
@@ -4428,7 +4431,7 @@ fn set_ref(v: &Zval, val: Zval) {
     }
 }
 
-fn exif_tagname(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn exif_tagname(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // the stub's `int` arginfo already did ZPP
     let tag = match arg(args, 0) {
         Zval::Long(l) => l,
@@ -4443,7 +4446,7 @@ fn exif_tagname(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn exif_imagetype(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn exif_imagetype(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(path) = vm.to_zstr(&v) else {
         return Zval::Bool(false);
@@ -4669,12 +4672,12 @@ fn svg_dimension(value: &str) -> Option<(u32, String)> {
     Some((dimension, unit.to_owned()))
 }
 
-fn image_type_to_mime_type_fn(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn image_type_to_mime_type_fn(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let t = crate::vm::ops::to_long(&arg(args, 0)) as i32;
     Zval::from(image_type_to_mime_type(t))
 }
 
-fn image_type_to_extension(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn image_type_to_extension(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let t = crate::vm::ops::to_long(&arg(args, 0));
     let inc_dot = if args.len() > 1 {
         crate::vm::ops::truthy(&arg(args, 1))
@@ -5601,7 +5604,7 @@ fn emit_getimagesize(
     Zval::arr(arr)
 }
 
-fn getimagesize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn getimagesize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let name = vm.to_zstr(&arg(args, 0));
     let Some(name) = name else {
         return Zval::Null;
@@ -5632,7 +5635,7 @@ fn getimagesize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn getimagesizefromstring(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn getimagesizefromstring(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = vm.to_zstr(&arg(args, 0));
     let Some(data) = data else {
         return Zval::Null;
@@ -5651,39 +5654,55 @@ fn getimagesizefromstring(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `ZEND_TRY_ASSIGN_REF`: write through the caller's reference when the
 /// argument is by-ref, otherwise just update the local slot.
-fn write_output_arg(vm: &mut Vm, args: &mut [Zval], idx: usize, v: Zval) {
-    let Some(slot) = args.get_mut(idx) else {
+fn write_output_arg(vm: &mut Vm, args: &mut CallArgs, idx: usize, v: Zval) {
+    if !replace_output_arg(args, idx, v) {
         return;
-    };
-    let p = match slot {
-        Zval::Ref(r) => r.0.val.as_ptr(),
-        slot => slot as *mut Zval,
-    };
-    vm.assign_to_slot(p, v);
+    }
     // zend_try_array_init() releases the old value synchronously, before the
     // builtin continues to open or inspect the image.
     vm.run_dtors();
 }
 
-fn try_init_output_array(vm: &mut Vm, args: &mut [Zval], idx: usize, v: Zval) -> bool {
-    let Some(slot) = args.get_mut(idx) else {
+fn replace_output_arg(args: &CallArgs, idx: usize, v: Zval) -> bool {
+    let Some(slot) = args.get(idx) else {
         return false;
     };
-    let p = match slot {
-        Zval::Ref(r) => r.0.val.as_ptr(),
-        slot => slot as *mut Zval,
+    let v = v.unref();
+    match &*slot {
+        Zval::Ref(r) => drop(r.set(v.clone())),
+        _ => drop(args.replace(idx, v.clone())),
+    }
+    drop(slot);
+    drop(v);
+    true
+}
+
+fn try_init_output_array(vm: &mut Vm, args: &mut CallArgs, idx: usize, v: Zval) -> bool {
+    let Some(slot) = args.get(idx) else {
+        return false;
     };
     // zend_try_array_init() destroys the previous value while the output zval
     // is NULL. A destructor that reads the same referenced variable observes
     // null, and a thrown exception prevents the new array from being stored.
-    let old = unsafe { std::mem::replace(&mut *p, Zval::Null) };
-    drop(old);
-    vm.run_dtors();
-    if vm.exception.is_some() {
-        return false;
+    if let Zval::Ref(r) = &*slot {
+        drop(r.set(Zval::Null));
+        vm.run_dtors();
+        if vm.exception.is_some() {
+            return false;
+        }
+        let v = v.unref();
+        drop(r.set(v.clone()));
+        drop(v);
+        true
+    } else {
+        drop(slot);
+        drop(args.replace(idx, Zval::Null));
+        vm.run_dtors();
+        if vm.exception.is_some() {
+            return false;
+        }
+        replace_output_arg(args, idx, v)
     }
-    vm.assign_to_slot(p, v);
-    true
 }
 
 /// One byte through the stream: `php_stream_getc` (None at EOF/error).

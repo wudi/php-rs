@@ -3,6 +3,7 @@
 //! dow,easter,cal_unix,calendar}.c).
 
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -579,11 +580,11 @@ fn from_jd(cal: i64, jd: i64) -> (i32, i32, i32) {
     }
 }
 
-fn long_arg(args: &[Zval], i: usize) -> i64 {
+fn long_arg(args: &CallArgs, i: usize) -> i64 {
     crate::vm::ops::to_long(&arg(args, i))
 }
 
-fn cal_days_in_month(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn cal_days_in_month(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let cal = long_arg(args, 0);
     let month = long_arg(args, 1);
     let year = long_arg(args, 2);
@@ -619,7 +620,7 @@ fn cal_days_in_month(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(sdn_next - sdn_start)
 }
 
-fn cal_to_jd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn cal_to_jd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let cal = long_arg(args, 0);
     let month = long_arg(args, 1);
     let day = long_arg(args, 2);
@@ -643,7 +644,7 @@ fn cal_to_jd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(to_jd(cal, year as i32, month as i32, day as i32))
 }
 
-fn cal_from_jd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn cal_from_jd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let jd = long_arg(args, 0);
     let cal = long_arg(args, 1);
     if cal < 0 || cal >= CAL_NUM_CALS {
@@ -689,36 +690,36 @@ fn cal_from_jd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn jdtogregorian(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn jdtogregorian(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let (year, month, day) = sdn_to_gregorian(long_arg(args, 0));
     Zval::str(format!("{month}/{day}/{year}"))
 }
 
-fn gregoriantojd(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gregoriantojd(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let month = long_arg(args, 0) as i32;
     let day = long_arg(args, 1) as i32;
     let year = long_arg(args, 2) as i32;
     Zval::Long(gregorian_to_sdn(year, month, day))
 }
 
-fn jdtojulian(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn jdtojulian(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let (year, month, day) = sdn_to_julian(long_arg(args, 0));
     Zval::str(format!("{month}/{day}/{year}"))
 }
 
-fn juliantojd(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn juliantojd(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let month = long_arg(args, 0) as i32;
     let day = long_arg(args, 1) as i32;
     let year = long_arg(args, 2) as i32;
     Zval::Long(julian_to_sdn(year, month, day))
 }
 
-fn jdtofrench(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn jdtofrench(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let (year, month, day) = sdn_to_french(long_arg(args, 0));
     Zval::str(format!("{month}/{day}/{year}"))
 }
 
-fn frenchtojd(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn frenchtojd(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let month = long_arg(args, 0) as i32;
     let day = long_arg(args, 1) as i32;
     let year = long_arg(args, 2) as i32;
@@ -779,7 +780,7 @@ fn heb_number_to_chars(mut n: i64, fl: i64) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn jdtojewish(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn jdtojewish(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let jd = long_arg(args, 0);
     let hebrew = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     let flags = long_arg(args, 2);
@@ -802,7 +803,7 @@ fn jdtojewish(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(out))
 }
 
-fn jewishtojd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn jewishtojd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let month = long_arg(args, 0);
     let day = long_arg(args, 1);
     let year = long_arg(args, 2);
@@ -813,7 +814,7 @@ fn jewishtojd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(jewish_to_sdn(year as i32, month as i32, day as i32))
 }
 
-fn jddayofweek(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn jddayofweek(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let day = day_of_week(long_arg(args, 0));
     let mode = if has_arg(args, 1) {
         long_arg(args, 1)
@@ -827,7 +828,7 @@ fn jddayofweek(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn jdmonthname(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn jdmonthname(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let jd = long_arg(args, 0);
     let mode = long_arg(args, 1);
     let name = match mode {
@@ -863,7 +864,7 @@ fn jdmonthname(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::from(name)
 }
 
-fn jdtounix(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn jdtounix(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let uday = long_arg(args, 0);
     const SECS_PER_DAY: i64 = 24 * 3600;
     if uday < 2440588 || (uday - 2440588) > i64::MAX / SECS_PER_DAY {
@@ -876,7 +877,7 @@ fn jdtounix(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long((uday - 2440588) * SECS_PER_DAY)
 }
 
-fn unixtojd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn unixtojd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ts = if !has_arg(args, 0) || arg(args, 0).is_null() {
         unsafe { libc::time(std::ptr::null_mut()) }
     } else {
@@ -898,7 +899,7 @@ fn unixtojd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     ))
 }
 
-fn cal_easter(vm: &mut Vm, args: &mut [Zval], gm: bool) -> Zval {
+fn cal_easter(vm: &mut Vm, args: &mut CallArgs, gm: bool) -> Zval {
     let mut year_is_null = true;
     let mut year = 0i64;
     let mut method = CAL_EASTER_DEFAULT;
@@ -988,11 +989,11 @@ fn cal_easter(vm: &mut Vm, args: &mut [Zval], gm: bool) -> Zval {
     }
 }
 
-fn easter_date(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn easter_date(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     cal_easter(vm, args, true)
 }
 
-fn easter_days(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn easter_days(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     cal_easter(vm, args, false)
 }
 
@@ -1053,7 +1054,7 @@ fn cal_info_one(cal: i64) -> Zval {
     Zval::arr(out)
 }
 
-fn cal_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn cal_info(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let cal = if has_arg(args, 0) {
         long_arg(args, 0)
     } else {

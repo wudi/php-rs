@@ -1,6 +1,7 @@
 //! Builtin classes: lazy loading from stubs, native method binding, and the
 //! object-handler hook points used by the VM.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::{BuiltinClass, stubs};
@@ -314,7 +315,7 @@ pub fn is_builtin_class(vm: &Vm, lc: &[u8]) -> bool {
             && (stubs::class_stub(lc).is_some() || stubs::class_alias(lc).is_some())
 }
 
-fn not_implemented(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn not_implemented(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let name = vm.current_function_name();
     vm.plain_error(format!("{name}() is not implemented in php-rs"));
     Zval::Null

@@ -6,6 +6,7 @@
 //! order. The virtual properties are answered from libxml on every read, so
 //! they have no backing slot and no storage of their own.
 
+use crate::args::Arguments as CallArgs;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
 use std::rc::Rc;
@@ -141,7 +142,7 @@ fn peek(ptr: *const ffi::xmlChar) -> Vec<u8> {
     }
 }
 
-fn opt_bytes(vm: &Vm, args: &[Zval], i: usize) -> Option<Vec<u8>> {
+fn opt_bytes(vm: &Vm, args: &CallArgs, i: usize) -> Option<Vec<u8>> {
     match arg(args, i).deref() {
         Zval::Null | Zval::Undef => None,
         v => Some(cbuf(&vm.zval_to_bytes_silent(&v))),
@@ -149,7 +150,7 @@ fn opt_bytes(vm: &Vm, args: &[Zval], i: usize) -> Option<Vec<u8>> {
 }
 
 /// ZPP's `p` type: the argument's raw bytes may not contain a null byte.
-fn nul_arg(vm: &mut Vm, args: &[Zval], i: usize) -> bool {
+fn nul_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> bool {
     let Zval::Str(s) = arg(args, i).deref() else {
         return false;
     };
@@ -166,7 +167,7 @@ fn given_empty(s: &Option<Vec<u8>>) -> bool {
     matches!(s, Some(b) if b == b"\0")
 }
 
-fn long_arg(args: &[Zval], i: usize) -> i64 {
+fn long_arg(args: &CallArgs, i: usize) -> i64 {
     if has_arg(args, i) {
         to_long(&arg(args, i))
     } else {
@@ -459,7 +460,7 @@ pub fn wants_this(f: &crate::func::Func) -> bool {
 
 // ---- methods ---------------------------------------------------------------------------------
 
-fn m_close(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn m_close(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     if let Some(o) = this_obj(vm) {
         free_state(&o);
     }
@@ -469,7 +470,7 @@ fn m_close(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 /// `php_xmlreader_string_arg`.
 fn string_arg(
     vm: &mut Vm,
-    a: &mut [Zval],
+    a: &mut CallArgs,
     f: impl Fn(ffi::xmlTextReaderPtr, *const ffi::xmlChar) -> *mut ffi::xmlChar,
 ) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
@@ -491,13 +492,13 @@ fn string_arg(
     }
 }
 
-fn m_get_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_get_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     string_arg(vm, a, |p, n| unsafe {
         ffi::xmlTextReaderGetAttribute(p, n)
     })
 }
 
-fn m_get_attribute_no(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_get_attribute_no(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let pos = long_arg(a, 0);
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
@@ -513,7 +514,7 @@ fn m_get_attribute_no(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn m_get_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_get_attribute_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     if name.is_empty() {
         vm.arg_value_error(1, "must not be empty");
@@ -544,7 +545,7 @@ fn m_get_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn m_get_parser_property(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_get_parser_property(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let prop = long_arg(a, 0);
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
@@ -562,7 +563,7 @@ fn m_get_parser_property(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(r != 0)
 }
 
-fn m_is_valid(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn m_is_valid(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
     };
@@ -570,13 +571,13 @@ fn m_is_valid(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(!p.is_null() && unsafe { ffi::xmlTextReaderIsValid(p) } == 1)
 }
 
-fn m_lookup_namespace(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_lookup_namespace(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     string_arg(vm, a, |p, n| unsafe {
         ffi::xmlTextReaderLookupNamespace(p, n)
     })
 }
 
-fn m_move_to_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_move_to_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     if name.is_empty() {
         vm.arg_value_error(1, "must not be empty");
@@ -591,7 +592,7 @@ fn m_move_to_attribute(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     )
 }
 
-fn m_move_to_attribute_no(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_move_to_attribute_no(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let pos = long_arg(a, 0);
     let Some(o) = this_obj(vm) else {
         return Zval::Bool(false);
@@ -600,7 +601,7 @@ fn m_move_to_attribute_no(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(!p.is_null() && unsafe { ffi::xmlTextReaderMoveToAttributeNo(p, pos as c_int) } == 1)
 }
 
-fn m_move_to_attribute_ns(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_move_to_attribute_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     if name.is_empty() {
         vm.arg_value_error(1, "must not be empty");
@@ -636,19 +637,19 @@ fn no_arg_bool(vm: &mut Vm, f: unsafe extern "C" fn(ffi::xmlTextReaderPtr) -> c_
     Zval::Bool(!p.is_null() && unsafe { f(p) } == 1)
 }
 
-fn m_move_to_element(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn m_move_to_element(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     no_arg_bool(vm, ffi::xmlTextReaderMoveToElement)
 }
 
-fn m_move_to_first_attribute(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn m_move_to_first_attribute(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     no_arg_bool(vm, ffi::xmlTextReaderMoveToFirstAttribute)
 }
 
-fn m_move_to_next_attribute(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn m_move_to_next_attribute(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     no_arg_bool(vm, ffi::xmlTextReaderMoveToNextAttribute)
 }
 
-fn m_read(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn m_read(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -661,7 +662,7 @@ fn m_read(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Bool(r == 1)
 }
 
-fn m_next(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_next(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = opt_bytes(vm, a, 0);
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
@@ -703,30 +704,30 @@ fn no_arg_string(
     }
 }
 
-fn m_read_inner_xml(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn m_read_inner_xml(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     no_arg_string(vm, ffi::xmlTextReaderReadInnerXml)
 }
 
-fn m_read_outer_xml(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn m_read_outer_xml(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     no_arg_string(vm, ffi::xmlTextReaderReadOuterXml)
 }
 
-fn m_read_string(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn m_read_string(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     no_arg_string(vm, ffi::xmlTextReaderReadString)
 }
 
 // ---- loading ---------------------------------------------------------------------------------
 
-fn m_open(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_open(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     from_uri(vm, a, false)
 }
 
-fn m_from_uri(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_from_uri(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     from_uri(vm, a, true)
 }
 
 /// `xml_reader_from_uri`.
-fn from_uri(vm: &mut Vm, a: &mut [Zval], throw: bool) -> Zval {
+fn from_uri(vm: &mut Vm, a: &mut CallArgs, throw: bool) -> Zval {
     let source = vm.zval_to_bytes_silent(&arg(a, 0));
     let encoding = opt_bytes(vm, a, 1);
     let options = long_arg(a, 2);
@@ -787,16 +788,16 @@ fn enc_ptr(e: Option<*const c_char>) -> *const c_char {
     e.unwrap_or(ptr::null())
 }
 
-fn m_xml(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_xml(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     from_string(vm, a, false)
 }
 
-fn m_from_string(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_from_string(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     from_string(vm, a, true)
 }
 
 /// `xml_reader_from_string`.
-fn from_string(vm: &mut Vm, a: &mut [Zval], throw: bool) -> Zval {
+fn from_string(vm: &mut Vm, a: &mut CallArgs, throw: bool) -> Zval {
     let source = vm.zval_to_bytes_silent(&arg(a, 0));
     let encoding = opt_bytes(vm, a, 1);
     let options = long_arg(a, 2);
@@ -878,7 +879,7 @@ fn from_string(vm: &mut Vm, a: &mut [Zval], throw: bool) -> Zval {
     }
 }
 
-fn m_from_stream(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_from_stream(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let v = arg(a, 0);
     let Zval::Resource(r) = &v else {
         vm.arg_type_error(
@@ -948,7 +949,7 @@ fn get_relaxng(vm: &mut Vm, source: &[u8], from_file: bool) -> ffi::xmlRelaxNGPt
 }
 
 /// `php_xmlreader_set_relaxng_schema`.
-fn set_relaxng(vm: &mut Vm, a: &mut [Zval], from_file: bool) -> Zval {
+fn set_relaxng(vm: &mut Vm, a: &mut CallArgs, from_file: bool) -> Zval {
     let source = opt_bytes(vm, a, 0);
     if given_empty(&source) {
         vm.arg_value_error(1, "must not be empty");
@@ -994,15 +995,15 @@ fn set_relaxng(vm: &mut Vm, a: &mut [Zval], from_file: bool) -> Zval {
     }
 }
 
-fn m_set_relaxng_schema(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_set_relaxng_schema(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     set_relaxng(vm, a, true)
 }
 
-fn m_set_relaxng_schema_source(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_set_relaxng_schema_source(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     set_relaxng(vm, a, false)
 }
 
-fn m_set_schema(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_set_schema(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let source = opt_bytes(vm, a, 0);
     if given_empty(&source) {
         vm.arg_value_error(1, "must not be empty");
@@ -1031,7 +1032,7 @@ fn m_set_schema(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn m_set_parser_property(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_set_parser_property(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let prop = long_arg(a, 0);
     let value = truthy(&arg(a, 1));
     let Some(o) = this_obj(vm) else {
@@ -1052,7 +1053,7 @@ fn m_set_parser_property(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- expand ----------------------------------------------------------------------------------
 
-fn m_expand(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn m_expand(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut docp = ptr::null_mut();
     let mut base_doc: Option<Rc<DocRef>> = None;
     let base = arg(a, 0);

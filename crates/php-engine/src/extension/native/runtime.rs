@@ -1,4 +1,5 @@
 use super::{ClassHooks, NativeModule, abi, context};
+use crate::args::Arguments as CallArgs;
 use crate::extension::{
     IniStage, ProcessContext, ProcessData, ProcessState, RequestState, RetainedValue,
 };
@@ -157,7 +158,7 @@ fn report_status(vm: &mut Vm, module: &NativeModule, status: u32) {
         ));
     }
 }
-pub(crate) fn dispatch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub(crate) fn dispatch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let function = vm.frame().func.clone();
     let crate::func::FuncBody::Native(binding) = function.body else {
         vm.plain_error("Native callback binding is unavailable");

@@ -4,6 +4,7 @@
 //! `traverse_pointer`, a removed node ends the iteration, while pushes and
 //! other removals are seen live.
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -174,7 +175,7 @@ pub(crate) fn value_of(o: &ZObj, id: u64) -> Option<Zval> {
 
 // ---- methods --------------------------------------------------------------------------------
 
-fn push(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn push(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     if let Some(o) = this_dll(vm) {
         with_dll(&o, |d| d.push(v));
@@ -182,7 +183,7 @@ fn push(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn unshift(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn unshift(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     if let Some(o) = this_dll(vm) {
         with_dll(&o, |d| {
@@ -194,7 +195,7 @@ fn unshift(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn pop(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn pop(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Null;
     };
@@ -207,7 +208,7 @@ fn pop(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn shift(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn shift(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Null;
     };
@@ -223,7 +224,7 @@ fn shift(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn top(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn top(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Null;
     };
@@ -236,7 +237,7 @@ fn top(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn bottom(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn bottom(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Null;
     };
@@ -249,14 +250,14 @@ fn bottom(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Long(0);
     };
     Zval::Long(with_dll(&o, |d| d.items.len() as i64).unwrap_or(0))
 }
 
-fn is_empty(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn is_empty(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Bool(true);
     };
@@ -268,7 +269,7 @@ fn is_empty(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(n == 0)
 }
 
-fn set_iterator_mode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_iterator_mode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let value = crate::vm::ops::to_long(&arg(args, 0));
     let Some(o) = this_dll(vm) else {
         return Zval::Long(0);
@@ -292,14 +293,14 @@ fn set_iterator_mode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_iterator_mode(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_iterator_mode(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Long(0);
     };
     Zval::Long(with_dll(&o, |d| d.flags).unwrap_or(0))
 }
 
-fn offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn offset_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let index = crate::vm::ops::to_long(&arg(args, 0));
     let Some(o) = this_dll(vm) else {
         return Zval::Bool(false);
@@ -307,7 +308,7 @@ fn offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(with_dll(&o, |d| index >= 0 && index < d.items.len() as i64).unwrap_or(false))
 }
 
-fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn offset_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let index = crate::vm::ops::to_long(&arg(args, 0));
     let Some(o) = this_dll(vm) else {
         return Zval::Null;
@@ -327,7 +328,7 @@ fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn offset_set(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let index = arg(args, 0);
     let value = arg(args, 1);
     let Some(o) = this_dll(vm) else {
@@ -352,7 +353,7 @@ fn offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn offset_unset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let index = crate::vm::ops::to_long(&arg(args, 0));
     let Some(o) = this_dll(vm) else {
         return Zval::Null;
@@ -375,7 +376,7 @@ fn offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let index = crate::vm::ops::to_long(&arg(args, 0));
     let value = arg(args, 1);
     let Some(o) = this_dll(vm) else {
@@ -402,7 +403,7 @@ fn add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Null;
     };
@@ -416,7 +417,7 @@ fn rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Null;
     };
@@ -429,14 +430,14 @@ fn current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Long(0);
     };
     Zval::Long(with_dll(&o, |d| d.pos).unwrap_or(0))
 }
 
-fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Null;
     };
@@ -451,7 +452,7 @@ fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn prev(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn prev(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Null;
     };
@@ -466,14 +467,14 @@ fn prev(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Bool(false);
     };
     Zval::Bool(with_dll(&o, |d| d.cur.is_some()).unwrap_or(false))
 }
 
-fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Arr(Rc::new(ZArray::new()));
     };
@@ -500,7 +501,7 @@ fn mangled(name: &[u8]) -> Key {
     Key::Str(ZStr::new(k))
 }
 
-fn serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Null;
     };
@@ -527,7 +528,7 @@ fn serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Str(s)
 }
 
-fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Null;
     };
@@ -571,7 +572,7 @@ fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Null;
     };
@@ -591,7 +592,7 @@ fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Arr(Rc::new(out))
 }
 
-fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
         return Zval::Null;
     };

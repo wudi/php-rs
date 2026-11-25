@@ -6,6 +6,7 @@
  * in `gmp_fact`, the MPZ MT19937 stream) match the reference build.
  */
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use num_bigint::{BigInt, BigUint, Sign};
@@ -1451,7 +1452,7 @@ fn parse_into_mpz(vm: &mut Vm, v: &Zval, argno: u32, is_operator: bool) -> Optio
 }
 
 /// One `GMP|string|int` parameter (ZPP argument `i + 1`).
-fn mpz_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Option<BigInt> {
+fn mpz_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<BigInt> {
     let v = arg(args, i);
     match parse_into_mpz(vm, &v, i as u32 + 1, false) {
         Some(n) => Some(n),
@@ -1468,7 +1469,7 @@ fn mpz_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Option<BigInt> {
 }
 
 /// `Z_PARAM_LONG`: weak coercion of scalars (`zend_parse_arg_long_slow`).
-fn long_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Option<i64> {
+fn long_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<i64> {
     let v = arg(args, i);
     match v {
         Zval::Long(l) => Some(l),
@@ -1519,7 +1520,7 @@ fn pname_plain(p: &str) -> String {
 }
 
 /// `Z_PARAM_BOOL` for gmp_setbit's `$value`.
-fn bool_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Option<bool> {
+fn bool_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<bool> {
     let v = arg(args, i);
     Some(match v {
         Zval::Bool(b) => b,
@@ -1549,7 +1550,7 @@ fn bit_index(vm: &mut Vm, idx: i64, argno: usize) -> Option<u64> {
 }
 
 /// `GMP_ROUND_*` validation shared by gmp_div_q/qr/r.
-fn rounding_mode(vm: &mut Vm, args: &[Zval]) -> Option<i64> {
+fn rounding_mode(vm: &mut Vm, args: &CallArgs) -> Option<i64> {
     if !super::has_arg(args, 2) {
         return Some(0);
     }
@@ -1603,7 +1604,7 @@ fn import_export_flags(vm: &mut Vm, size: i64, options: i64) -> Option<(i32, i32
 
 macro_rules! binop_fn {
     ($name:ident, $body:expr) => {
-        fn $name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+        fn $name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             let Some(a) = mpz_arg(vm, args, 0) else {
                 return Zval::Null;
             };
@@ -1616,7 +1617,7 @@ macro_rules! binop_fn {
     };
 }
 
-fn gmp_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1643,39 +1644,39 @@ fn gcd(a: &BigInt, b: &BigInt) -> BigInt {
     num_integer::Integer::gcd(a, b)
 }
 
-fn gmp_neg(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_neg(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
     new_gmp(vm, -a)
 }
-fn gmp_abs(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_abs(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
     new_gmp(vm, a.abs())
 }
-fn gmp_com(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_com(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
     new_gmp(vm, -a - 1u32)
 }
-fn gmp_nextprime(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_nextprime(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
     new_gmp(vm, nextprime(&a))
 }
 
-fn gmp_intval(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_intval(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
     Zval::Long(mpz_get_si(&a))
 }
 
-fn gmp_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_sign(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1686,7 +1687,7 @@ fn gmp_sign(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-fn gmp_cmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_cmp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1700,7 +1701,7 @@ fn gmp_cmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-fn gmp_strval(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_strval(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1719,7 +1720,7 @@ fn gmp_strval(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(strval_str(&a, base))
 }
 
-fn gmp_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let mut arg_str: Option<ZStr> = None;
     let mut arg_l: i64 = 0;
@@ -1800,7 +1801,7 @@ fn verify_base(vm: &mut Vm, base: i64, argno: usize) -> bool {
     true
 }
 
-fn gmp_div_qr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_div_qr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1824,7 +1825,7 @@ fn gmp_div_qr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `mpz_div_q`: quotient rounded toward -inf.
-fn gmp_div_q(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_div_q(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1846,7 +1847,7 @@ fn gmp_div_q(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_gmp(vm, q)
 }
 
-fn gmp_div_r(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_div_r(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1868,7 +1869,7 @@ fn gmp_div_r(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_gmp(vm, r)
 }
 
-fn gmp_mod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_mod(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1882,7 +1883,7 @@ fn gmp_mod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_gmp(vm, mpz_mod(&a, &b))
 }
 
-fn gmp_divexact(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_divexact(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1897,7 +1898,7 @@ fn gmp_divexact(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_gmp(vm, a / b)
 }
 
-fn gmp_fact(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_fact(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1909,7 +1910,7 @@ fn gmp_fact(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_gmp(vm, fac_ui(mpz_get_ui(&a)))
 }
 
-fn gmp_binomial(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_binomial(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(n) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1923,7 +1924,7 @@ fn gmp_binomial(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_gmp(vm, bin_ui(&n, k as u64))
 }
 
-fn gmp_sqrt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_sqrt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1934,7 +1935,7 @@ fn gmp_sqrt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_gmp(vm, mpz_root(&a, 2))
 }
 
-fn gmp_sqrtrem(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_sqrtrem(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1955,7 +1956,7 @@ fn two_gmps(vm: &mut Vm, a: BigInt, b: BigInt) -> Zval {
     Zval::arr(out)
 }
 
-fn gmp_root(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_root(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1973,7 +1974,7 @@ fn gmp_root(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_gmp(vm, mpz_root(&a, nth as u64))
 }
 
-fn gmp_rootrem(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_rootrem(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -1992,7 +1993,7 @@ fn gmp_rootrem(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     two_gmps(vm, r, rem)
 }
 
-fn gmp_pow(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_pow(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2006,7 +2007,7 @@ fn gmp_pow(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_gmp(vm, pow_ui(&a, e as u64))
 }
 
-fn gmp_powm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_powm(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(b) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2027,21 +2028,21 @@ fn gmp_powm(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_gmp(vm, powm(&b, &e, &m))
 }
 
-fn gmp_perfect_square(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_perfect_square(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
     Zval::Bool(perfect_square(&a))
 }
 
-fn gmp_perfect_power(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_perfect_power(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
     Zval::Bool(perfect_power(&a))
 }
 
-fn gmp_prob_prime(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_prob_prime(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2056,7 +2057,7 @@ fn gmp_prob_prime(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(probab_prime_p(&a, reps))
 }
 
-fn gmp_gcdext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_gcdext(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2074,7 +2075,7 @@ fn gmp_gcdext(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn gmp_invert(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_invert(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2091,16 +2092,16 @@ fn gmp_invert(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn gmp_jacobi(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_jacobi(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     symbol(vm, args)
 }
-fn gmp_legendre(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_legendre(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     symbol(vm, args)
 }
-fn gmp_kronecker(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_kronecker(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     symbol(vm, args)
 }
-fn symbol(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn symbol(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2110,7 +2111,7 @@ fn symbol(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(jacobi(&a, &b) as i64)
 }
 
-fn gmp_hamdist(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_hamdist(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2120,14 +2121,14 @@ fn gmp_hamdist(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(mpz_hamdist(&a, &b))
 }
 
-fn gmp_popcount(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_popcount(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
     Zval::Long(mpz_popcount(&a))
 }
 
-fn gmp_scan0(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_scan0(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2140,7 +2141,7 @@ fn gmp_scan0(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(scan0(&a, s))
 }
 
-fn gmp_scan1(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_scan1(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2153,7 +2154,7 @@ fn gmp_scan1(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(scan1(&a, s))
 }
 
-fn gmp_testbit(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_testbit(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2167,7 +2168,7 @@ fn gmp_testbit(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `gmp_setbit`/`gmp_clrbit`: the first parameter is a bare `GMP`.
-fn bit_store(vm: &mut Vm, args: &mut [Zval], set: bool) -> Zval {
+fn bit_store(vm: &mut Vm, args: &mut CallArgs, set: bool) -> Zval {
     let v = arg(args, 0);
     let o = match &v {
         Zval::Obj(o) if is_gmp(o) => o.clone(),
@@ -2191,7 +2192,7 @@ fn bit_store(vm: &mut Vm, args: &mut [Zval], set: bool) -> Zval {
     Zval::Null
 }
 
-fn gmp_setbit(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_setbit(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let set = if super::has_arg(args, 2) {
         match bool_arg(vm, args, 2) {
             Some(b) => b,
@@ -2203,11 +2204,11 @@ fn gmp_setbit(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     bit_store(vm, args, set)
 }
 
-fn gmp_clrbit(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_clrbit(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     bit_store(vm, args, false)
 }
 
-fn gmp_import(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_import(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = match arg(args, 0) {
         Zval::Str(s) => s,
         other => {
@@ -2246,7 +2247,7 @@ fn gmp_import(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_gmp(vm, n)
 }
 
-fn gmp_export(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(n) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2287,7 +2288,7 @@ fn random_state(vm: &mut Vm) -> &mut RandState {
     &mut vm.ext.gmp_rand
 }
 
-fn gmp_random_seed(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_random_seed(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(seed) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2295,7 +2296,7 @@ fn gmp_random_seed(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn gmp_random_bits(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_random_bits(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(bits) = long_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2308,7 +2309,7 @@ fn gmp_random_bits(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     new_gmp(vm, n)
 }
 
-fn gmp_random_range(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_random_range(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(min) = mpz_arg(vm, args, 0) else {
         return Zval::Null;
     };
@@ -2574,7 +2575,7 @@ pub fn bw_not(vm: &mut Vm, a: &Zval) -> Option<Zval> {
 }
 
 /// `GMP::__serialize`: index 0 is the base-16 value, index 1 the properties.
-fn gmp_serialize_method(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn gmp_serialize_method(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
@@ -2605,7 +2606,7 @@ fn gmp_serialize_method(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 /// `GMP::__unserialize`.
-fn gmp_unserialize_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_unserialize_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let arr = match arg(args, 0) {
         Zval::Arr(a) => a,
         other => {
@@ -2675,7 +2676,7 @@ fn load_props_checked(vm: &mut Vm, o: &ZObj, props: &Rc<ZArray>) {
     }
 }
 
-fn gmp_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmp_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };

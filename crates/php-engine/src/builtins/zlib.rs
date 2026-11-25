@@ -6,6 +6,7 @@
 //! is a real `gzFile` from `gzdopen()` on a dup of the inner stream's
 //! descriptor, mirroring `php_stream_gzopen` (zlib_fopen_wrapper.c).
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -29,15 +30,15 @@ const ENC_ANY: i64 = 0x2f;
 /// does not define
 pub const MAX_MEM_LEVEL: i32 = 9;
 
-fn s(vm: &mut Vm, args: &[Zval], i: usize) -> Vec<u8> {
-    match args.get(i) {
+fn s(vm: &mut Vm, args: &CallArgs, i: usize) -> Vec<u8> {
+    match args.get(i).as_deref() {
         Some(Zval::Str(s)) => s.to_vec(),
         Some(v) => vm.zval_to_bytes_silent(v),
         None => Vec::new(),
     }
 }
 
-fn input_string(vm: &Vm, args: &[Zval], i: usize) -> ZStr {
+fn input_string(vm: &Vm, args: &CallArgs, i: usize) -> ZStr {
     match arg(args, i) {
         Zval::Str(s) => s,
         v => ZStr::new(vm.zval_to_bytes_silent(&v)),
@@ -285,7 +286,7 @@ pub fn gzip_bytes(data: &[u8]) -> Vec<u8> {
 
 /// PHP_ZLIB_ENCODE_FUNC (zlib.c:703): `$data`, then either `($level,
 /// $encoding)` (default-encoding functions) or `($encoding, $level)`.
-fn encode_func(vm: &mut Vm, args: &mut [Zval], default_encoding: i64) -> Zval {
+fn encode_func(vm: &mut Vm, args: &mut CallArgs, default_encoding: i64) -> Zval {
     let data = input_string(vm, args, 0);
     let (level, encoding) = if default_encoding != 0 {
         let level = if has_arg(args, 1) {
@@ -337,7 +338,7 @@ fn encode_func(vm: &mut Vm, args: &mut [Zval], default_encoding: i64) -> Zval {
     }
 }
 
-fn decode_func(vm: &mut Vm, args: &mut [Zval], encoding: i64) -> Zval {
+fn decode_func(vm: &mut Vm, args: &mut CallArgs, encoding: i64) -> Zval {
     let data = s(vm, args, 0);
     let max_len = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
@@ -358,28 +359,28 @@ fn decode_func(vm: &mut Vm, args: &mut [Zval], encoding: i64) -> Zval {
     }
 }
 
-fn zlib_encode_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn zlib_encode_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     encode_func(vm, args, 0)
 }
-fn gzdeflate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gzdeflate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     encode_func(vm, args, ENC_RAW)
 }
-fn gzencode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gzencode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     encode_func(vm, args, ENC_GZIP)
 }
-fn gzcompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gzcompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     encode_func(vm, args, ENC_DEFLATE)
 }
-fn zlib_decode_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn zlib_decode_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     decode_func(vm, args, ENC_ANY)
 }
-fn gzinflate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gzinflate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     decode_func(vm, args, ENC_RAW)
 }
-fn gzdecode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gzdecode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     decode_func(vm, args, ENC_GZIP)
 }
-fn gzuncompress(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gzuncompress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     decode_func(vm, args, ENC_DEFLATE)
 }
 
@@ -465,7 +466,7 @@ fn opt_long(options: &Option<Zval>, key: &[u8], default: i64) -> i64 {
     }
 }
 
-fn inflate_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn inflate_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let encoding = crate::vm::ops::to_long(&arg(args, 0));
     let options = if has_arg(args, 1) {
         Some(arg(args, 1).clone())
@@ -523,7 +524,7 @@ fn inflate_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(ctx)
 }
 
-fn deflate_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn deflate_init(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let encoding = crate::vm::ops::to_long(&arg(args, 0));
     let options = if has_arg(args, 1) {
         Some(arg(args, 1).clone())
@@ -588,7 +589,7 @@ fn deflate_init(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 const FLUSH_NAMES: &str = "must be one of ZLIB_NO_FLUSH, ZLIB_PARTIAL_FLUSH, ZLIB_SYNC_FLUSH, ZLIB_FULL_FLUSH, ZLIB_BLOCK, or ZLIB_FINISH";
 
-fn ctx_arg(vm: &mut Vm, args: &[Zval], class: &str) -> Option<ZObj> {
+fn ctx_arg(vm: &mut Vm, args: &CallArgs, class: &str) -> Option<ZObj> {
     match arg(args, 0).deref() {
         Zval::Obj(o) if with_ctx(&o, |_| ()).is_some() => Some(o),
         v => {
@@ -601,7 +602,7 @@ fn ctx_arg(vm: &mut Vm, args: &[Zval], class: &str) -> Option<ZObj> {
     }
 }
 
-fn inflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn inflate_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ctx_arg(vm, args, "InflateContext") else {
         return Zval::Null;
     };
@@ -694,7 +695,7 @@ fn inflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn deflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn deflate_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ctx_arg(vm, args, "DeflateContext") else {
         return Zval::Null;
     };
@@ -759,7 +760,7 @@ fn deflate_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn inflate_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn inflate_get_status(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ctx_arg(vm, args, "InflateContext") else {
         return Zval::Null;
     };
@@ -769,7 +770,7 @@ fn inflate_get_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn inflate_get_read_len(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn inflate_get_read_len(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = ctx_arg(vm, args, "InflateContext") else {
         return Zval::Null;
     };
@@ -963,7 +964,7 @@ pub fn gz_open(
     Some(s)
 }
 
-fn gzopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gzopen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     let mode = if has_arg(args, 1) {
         vm.zval_to_bytes_silent(&arg(args, 1))
@@ -977,7 +978,7 @@ fn gzopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn readgzfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn readgzfile(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     let use_include_path = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     let Some(mut stream) = gz_open(vm, &path, b"rb", use_include_path, "readgzfile") else {
@@ -994,7 +995,7 @@ fn readgzfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(total)
 }
 
-fn gzfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gzfile(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     let use_include_path = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     let Some(mut stream) = gz_open(vm, &path, b"rb", use_include_path, "gzfile") else {
@@ -1015,7 +1016,7 @@ fn gzfile(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `zlib_get_coding_type()`: the encoding `zlib.output_compression` picked.
-fn zlib_get_coding_type(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn zlib_get_coding_type(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     // zlib.c:592 reads ZLIBG(compression_coding) only: the getter never probes
     // HTTP_ACCEPT_ENCODING itself
     match vm.ext.compression_coding {
@@ -1027,7 +1028,7 @@ fn zlib_get_coding_type(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 /// `ob_gzhandler()` called directly (zlib.c:523): the legacy inline form of
 /// the output handler, sharing its context with the buffer handler.
-fn ob_gzhandler(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ob_gzhandler(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = s(vm, args, 0);
     let flags = crate::vm::ops::to_long(&arg(args, 1));
     let Some(encoding) = super::zlib_ob::encoding(vm) else {

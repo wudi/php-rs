@@ -144,6 +144,11 @@ reports those as `stale`, not `failed`. Known cases:
   failure. Use a 60 s timeout before believing it.
 - `tests/cases/exec/proc_open.php` — pre-existing intermittent flake, unrelated
   to any change. Re-run before investigating.
+- `tests/cases/openssl/pkey.php` — the generated EC key's x/y/d byte lengths
+  are random too: minimal big-endian encoding can be 31 rather than 32 bytes.
+  Independent runs can differ even though no key material is printed. Confirmed
+  with both the unchanged checkpoint and reference; inspect the actual diff and
+  rerun rather than treating these lengths as deterministic metadata.
 - `ext/zip/tests/bug64342_0.phpt` — echoes `md5(uniqid())`; each interpreter
   prints a different random name (both match the test's own EXPECTF), so the
   differential comparison can never pass. Not a php-rs bug.

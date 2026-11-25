@@ -7,6 +7,7 @@
 //! work unchanged.
 
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::builtins::streams::os_error_text;
 use crate::func::BuiltinFn;
 use crate::net::{self, Family, NetSocket, Sock};
@@ -201,8 +202,8 @@ fn timeout_arg(secs: f64) -> Option<std::time::Duration> {
         .then(|| std::time::Duration::from_secs_f64(secs))
 }
 
-fn timeout_or_default(vm: &Vm, args: &[Zval], i: usize) -> f64 {
-    match args.get(i).map(Zval::deref) {
+fn timeout_or_default(vm: &Vm, args: &CallArgs, i: usize) -> f64 {
+    match args.get(i).as_deref().map(Zval::deref) {
         Some(Zval::Null) | None => vm
             .ini
             .get(b"default_socket_timeout".as_slice())
@@ -217,8 +218,8 @@ fn timeout_or_default(vm: &Vm, args: &[Zval], i: usize) -> f64 {
 const TIMEOUT_MAX: f64 = u64::MAX as f64 / 1000000.0;
 
 /// Assign a by-ref argument, ignoring a non-reference (ZEND_TRY_ASSIGN_REF).
-fn set_ref(args: &[Zval], i: usize, v: Zval) {
-    if let Some(Zval::Ref(r)) = args.get(i) {
+fn set_ref(args: &CallArgs, i: usize, v: Zval) {
+    if let Some(Zval::Ref(r)) = args.get(i).as_deref() {
         r.set(v);
     }
 }
@@ -616,7 +617,7 @@ fn nodelay(ctx: &Option<Zval>) -> bool {
     })
 }
 
-fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_socket_client(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let addr = vm.zval_to_bytes_silent(&arg(args, 0));
     if vm.sandbox.is_some() {
         let host = crate::sandbox::extract_url_host(&addr);
@@ -766,7 +767,7 @@ fn unix_name(vm: &mut Vm, name: &[u8]) -> Vec<u8> {
     name.to_vec()
 }
 
-fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_socket_server(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let addr = vm.zval_to_bytes_silent(&arg(args, 0));
     let flags = if has_arg(args, 3) {
         crate::vm::ops::to_long(&arg(args, 3))
@@ -782,7 +783,7 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Some(ctx)
     };
     let shown = shown_name(&addr);
-    let fail = |vm: &mut Vm, args: &mut [Zval], code: i32, msg: &str| -> Zval {
+    let fail = |vm: &mut Vm, args: &mut CallArgs, code: i32, msg: &str| -> Zval {
         vm.warn(format!(
             "stream_socket_server(): Unable to connect to {shown} ({})",
             err_or_unknown(msg)
@@ -831,7 +832,7 @@ fn stream_socket_server(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `stream_socket_accept`.  The peer name comes from the listener's own ops
 /// (`xp_socket.c`'s ACCEPT copies the netstream data, then fills the client's).
-fn stream_socket_accept(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_socket_accept(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let timeout = timeout_or_default(vm, args, 1);
     if !timeout.is_finite() {
@@ -886,7 +887,7 @@ fn stream_socket_accept(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `stream_socket_get_name`: the text address, or false.
-fn stream_socket_get_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_socket_get_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let peer = crate::vm::ops::truthy(&arg(args, 1));
     let Some(s) = stream_of(vm, &v) else {
@@ -907,7 +908,7 @@ fn stream_socket_get_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `stream_socket_sendto`.
-fn stream_socket_sendto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_socket_sendto(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let data = vm.zval_to_bytes_silent(&arg(args, 1));
     let addr = if has_arg(args, 3) {
@@ -951,7 +952,7 @@ fn stream_socket_sendto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `stream_socket_recvfrom`.
-fn stream_socket_recvfrom(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_socket_recvfrom(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let n = crate::vm::ops::to_long(&arg(args, 1));
     if n <= 0 {
@@ -982,7 +983,7 @@ fn stream_socket_recvfrom(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `stream_socket_shutdown`.
-fn stream_socket_shutdown(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_socket_shutdown(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     // the parameter parser validates $stream before the body checks $mode
     let Some(mut s) = stream_of(vm, &v) else {
@@ -1004,7 +1005,7 @@ fn stream_socket_shutdown(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `stream_socket_pair`: a socketpair(2) turned into two streams.
-fn stream_socket_pair(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_socket_pair(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let domain = crate::vm::ops::to_long(&arg(args, 0)) as libc::c_int;
     let kind = crate::vm::ops::to_long(&arg(args, 1)) as libc::c_int;
     let proto = crate::vm::ops::to_long(&arg(args, 2)) as libc::c_int;
@@ -1071,7 +1072,7 @@ fn quoted_name(b: &[u8]) -> String {
 }
 
 /// `fsockopen` / `pfsockopen` (ext/standard/fsock.c).
-fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
+fn fsockopen_impl(vm: &mut Vm, args: &mut CallArgs, persistent: bool) -> Zval {
     let host = vm.zval_to_bytes_silent(&arg(args, 0));
     if vm.sandbox.is_some() {
         let extracted = crate::sandbox::extract_url_host(&host);
@@ -1194,17 +1195,17 @@ fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
     }
 }
 
-fn fsockopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fsockopen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fsockopen_impl(vm, args, false)
 }
 
-fn pfsockopen(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn pfsockopen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fsockopen_impl(vm, args, true)
 }
 
 /// `stream_set_blocking` (streamsfuncs.c): only the socket ops implement
 /// PHP_STREAM_OPTION_BLOCKING, so any other stream answers false.
-fn stream_set_blocking(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_set_blocking(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let block = crate::vm::ops::truthy(&arg(args, 1));
     let Some(mut s) = stream_of(vm, &v) else {
@@ -1241,7 +1242,7 @@ fn stream_set_blocking(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `stream_set_timeout`: `PHP_STREAM_OPTION_READ_TIMEOUT`, sockets only.
-fn stream_set_timeout(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_set_timeout(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let secs = crate::vm::ops::to_long(&arg(args, 1));
     let usecs = if has_arg(args, 2) {
@@ -1265,7 +1266,7 @@ fn stream_set_timeout(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `stream_get_transports`.
-fn stream_get_transports(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn stream_get_transports(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut a = crate::array::ZArray::new();
     for t in [
         "tcp", "udp", "unix", "udg", "ssl", "tls", "tlsv1.0", "tlsv1.1", "tlsv1.2", "tlsv1.3",
@@ -1282,7 +1283,7 @@ fn stream_get_transports(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 /// `stream_socket_enable_crypto` (ext/standard/streamsfuncs.c:1497): run the
 /// TLS handshake on an already-connected `tcp://` stream (the transport was
 /// created without `enable_on_connect`).
-fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = args.first().map(|a| a.deref()).unwrap_or(Zval::Null);
     let enable = crate::vm::ops::truthy(&arg(args, 1));
     let kind_arg = args.get(2).map(|v| v.deref());

@@ -7,6 +7,7 @@
 //! `PS_SERIALIZER_ENCODE/DECODE_FUNC` call `php_var_serialize` /
 //! `php_var_unserialize`.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
@@ -2635,7 +2636,7 @@ pub fn rshutdown(vm: &mut Vm) {
 // Userspace functions
 // =====================================================================================
 
-fn arg_str(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZStr> {
+fn arg_str(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<ZStr> {
     if !has_arg(args, i) {
         return None;
     }
@@ -2647,7 +2648,7 @@ fn arg_str(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZStr> {
 }
 
 /// `Z_PARAM_PATH`: ZPP rejects embedded nulls before the function runs.
-fn path_arg(vm: &mut Vm, args: &[Zval], i: usize) -> Option<ZStr> {
+fn path_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Option<ZStr> {
     let s = arg_str(vm, args, i)?;
     if s.as_bytes().contains(&0) {
         vm.arg_value_error(i + 1, "must not contain any null bytes");
@@ -2674,14 +2675,14 @@ fn can_change(vm: &mut Vm, setting: &str, check_cookies: bool) -> bool {
 
 /// `zend_alter_ini_entry(name, ..., PHP_INI_USER, PHP_INI_STAGE_RUNTIME)`.
 fn alter_ini(vm: &mut Vm, name: &str, value: &[u8]) -> bool {
-    let mut a = [Zval::from(name), Zval::Str(ZStr::from_slice(value))];
+    let mut a = CallArgs::from([Zval::from(name), Zval::Str(ZStr::from_slice(value))]);
     !matches!(
         super::errfuncs::ini_set_impl(vm, &mut a, false),
         Zval::Bool(false)
     )
 }
 
-fn session_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn session_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let name = path_arg(vm, args, 0);
     if name.is_some() && !can_change(vm, "name", false) {
         return Zval::Bool(false);
@@ -2693,7 +2694,7 @@ fn session_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(cur)
 }
 
-fn session_module_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn session_module_name(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let name = arg_str(vm, args, 0);
     if name.is_some() && !can_change(vm, "save handler module", false) {
         return Zval::Bool(false);
@@ -2720,7 +2721,7 @@ fn session_module_name(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     cur
 }
 
-fn session_save_path(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn session_save_path(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let name = path_arg(vm, args, 0);
     if name.is_some() && !can_change(vm, "save path", false) {
         return Zval::Bool(false);
@@ -2732,7 +2733,7 @@ fn session_save_path(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     cur
 }
 
-fn session_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn session_id(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let name = arg_str(vm, args, 0);
     if name.is_some() && !can_change(vm, "ID", true) {
         return Zval::Bool(false);
@@ -2752,7 +2753,7 @@ fn session_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     cur
 }
 
-fn session_create_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn session_create_id(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let prefix = path_arg(vm, args, 0).unwrap_or_default();
     if vm.exception.is_some() {
         return Zval::Null;
@@ -2807,7 +2808,7 @@ fn session_create_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn session_regenerate_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn session_regenerate_id(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let del = matches!(arg(args, 0), Zval::Bool(true));
     if vm.ext.session.status != Status::Active {
         already_started_error(
@@ -2926,7 +2927,7 @@ fn session_regenerate_id(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn session_decode_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn session_decode_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = vm.zval_to_bytes_silent(&arg(args, 0));
     if vm.ext.session.status != Status::Active {
         warn_str(
@@ -2938,18 +2939,18 @@ fn session_decode_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(session_decode(vm, &data))
 }
 
-fn session_encode_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn session_encode_fn(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     match session_encode(vm) {
         Some(s) => Zval::Str(s),
         None => Zval::Bool(false),
     }
 }
 
-fn session_destroy_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn session_destroy_fn(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Bool(session_destroy(vm))
 }
 
-fn session_unset(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn session_unset(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if vm.ext.session.status != Status::Active {
         return Zval::Bool(false);
     }
@@ -2963,7 +2964,7 @@ fn session_unset(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn session_gc_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn session_gc_fn(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if vm.ext.session.status != Status::Active {
         warn_str(
             vm,
@@ -2979,7 +2980,7 @@ fn session_gc_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn session_write_close(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn session_write_close(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if vm.ext.session.status != Status::Active {
         return Zval::Bool(false);
     }
@@ -2987,7 +2988,7 @@ fn session_write_close(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn session_abort_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn session_abort_fn(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if vm.ext.session.status != Status::Active {
         return Zval::Bool(false);
     }
@@ -2995,7 +2996,7 @@ fn session_abort_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn session_reset_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn session_reset_fn(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if vm.ext.session.status != Status::Active {
         return Zval::Bool(false);
     }
@@ -3003,11 +3004,11 @@ fn session_reset_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn session_status_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn session_status_fn(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Long(vm.ext.session.status as i64)
 }
 
-fn session_register_shutdown_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn session_register_shutdown_fn(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     register_write_close(vm);
     Zval::Null
 }
@@ -3030,7 +3031,7 @@ fn register_write_close(vm: &mut Vm) {
     }
 }
 
-fn session_cache_limiter(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn session_cache_limiter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let limiter = arg_str(vm, args, 0);
     if limiter.is_some() {
         if vm.ext.session.status == Status::Active {
@@ -3056,7 +3057,7 @@ fn session_cache_limiter(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     cur
 }
 
-fn session_cache_expire(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn session_cache_expire(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let given = has_arg(args, 0) && !arg(args, 0).is_null();
     if given {
         if vm.ext.session.status == Status::Active {
@@ -3083,7 +3084,7 @@ fn session_cache_expire(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(cur)
 }
 
-fn session_get_cookie_params(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn session_get_cookie_params(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let st = &vm.ext.session;
     let mut a = ZArray::new();
     a.set(Key::from_bytes(b"lifetime"), Zval::Long(st.cookie_lifetime));
@@ -3105,7 +3106,7 @@ fn session_get_cookie_params(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn session_set_cookie_params(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn session_set_cookie_params(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let first = arg(args, 0);
     if !vm.ext.session.use_cookies {
         warn_str(
@@ -3267,7 +3268,7 @@ fn zval_is_true(v: &Zval) -> bool {
     }
 }
 
-fn session_start(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn session_start(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if vm.ext.session.status == Status::Active {
         already_started_error(
             vm,
@@ -3378,7 +3379,7 @@ fn set_user_handler(vm: &mut Vm) {
     vm.ext.session.set_handler = false;
 }
 
-fn session_set_save_handler(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn session_set_save_handler(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let nargs = args.iter().take_while(|v| !v.is_undef()).count();
     if nargs <= 2 {
         // the OOP form: an object implementing SessionHandlerInterface
@@ -3555,7 +3556,7 @@ fn with_default_mod<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> T) -> T {
     r
 }
 
-fn sh_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn sh_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = vm.zval_to_bytes_silent(&arg(args, 0));
     let name = vm.zval_to_bytes_silent(&arg(args, 1));
     if !sanity(vm) {
@@ -3576,7 +3577,7 @@ fn sh_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(ok)
 }
 
-fn sh_close(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn sh_close(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if !sanity_open(vm) {
         // PS_SANITY_CHECK_IS_OPEN returns false; an exception makes it moot
         return Zval::Bool(false);
@@ -3595,7 +3596,7 @@ fn sh_close(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }))
 }
 
-fn sh_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn sh_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let key = vm.zval_to_bytes_silent(&arg(args, 0));
     if !sanity_open(vm) {
         // PS_SANITY_CHECK_IS_OPEN returns false; an exception makes it moot
@@ -3610,7 +3611,7 @@ fn sh_read(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn sh_write(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn sh_write(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let key = vm.zval_to_bytes_silent(&arg(args, 0));
     let val = vm.zval_to_bytes_silent(&arg(args, 1));
     if !sanity_open(vm) {
@@ -3625,7 +3626,7 @@ fn sh_write(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }))
 }
 
-fn sh_destroy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn sh_destroy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let key = vm.zval_to_bytes_silent(&arg(args, 0));
     if !sanity_open(vm) {
         // PS_SANITY_CHECK_IS_OPEN returns false; an exception makes it moot
@@ -3639,7 +3640,7 @@ fn sh_destroy(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }))
 }
 
-fn sh_gc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn sh_gc(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let max = crate::vm::ops::to_long(&arg(args, 0));
     if !sanity_open(vm) {
         // PS_SANITY_CHECK_IS_OPEN returns false; an exception makes it moot
@@ -3656,7 +3657,7 @@ fn sh_gc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn sh_create_sid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn sh_create_sid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if !sanity(vm) {
         return Zval::Null;
     }

@@ -1,5 +1,6 @@
 //! Class/object functions (Zend builtins, SPL helpers).
 
+use crate::args::Arguments as CallArgs;
 use std::rc::{Rc, Weak};
 
 use super::{BuiltinClass, arg, has_arg};
@@ -11,7 +12,7 @@ use crate::vm::Vm;
 use crate::vm::objects::unmangle;
 use crate::zval::{ZRef, ZStr, Zval};
 
-fn sensitive_value_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn sensitive_value_ctor(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -22,13 +23,13 @@ fn sensitive_value_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn sensitive_value_get(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn sensitive_value_get(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     vm.this()
         .and_then(|o| o.props.borrow().first().cloned())
         .unwrap_or(Zval::Null)
 }
 
-fn sensitive_value_debug(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn sensitive_value_debug(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::new_arr()
 }
 
@@ -54,7 +55,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn weakref_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn weakref_create(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0).deref() else {
         return Zval::Null;
     };
@@ -94,7 +95,7 @@ fn weakref_create(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(r)
 }
 
-fn weakref_get(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn weakref_get(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -138,7 +139,7 @@ pub static WEAK_REFERENCE: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-fn weakref_ctor(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn weakref_ctor(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     // zend_weakrefs.c: weakref_constructor
     vm.plain_error(
         "Direct instantiation of WeakReference is not allowed, use WeakReference::create instead",
@@ -325,7 +326,7 @@ fn not_contained(vm: &mut Vm, o: &ZObj) {
     ));
 }
 
-fn weakmap_offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn weakmap_offset_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(map) = vm.this() else {
         return Zval::Null;
     };
@@ -346,7 +347,7 @@ fn weakmap_offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn weakmap_offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn weakmap_offset_set(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(map) = vm.this() else {
         return Zval::Null;
     };
@@ -355,7 +356,7 @@ fn weakmap_offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn weakmap_offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn weakmap_offset_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(map) = vm.this() else {
         return Zval::Bool(false);
     };
@@ -370,7 +371,7 @@ fn weakmap_offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(found)
 }
 
-fn weakmap_offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn weakmap_offset_unset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(map) = vm.this() else {
         return Zval::Null;
     };
@@ -386,7 +387,7 @@ fn weakmap_offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn weakmap_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn weakmap_count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(map) = vm.this() else {
         return Zval::Long(0);
     };
@@ -551,7 +552,7 @@ pub fn is_weakmap_iter(o: &ZObj) -> bool {
     }
 }
 
-fn weakmap_get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn weakmap_get_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(map) = vm.this() else {
         return Zval::Null;
     };
@@ -652,7 +653,7 @@ fn set_prop(o: &ZObj, i: usize, v: Zval) {
 }
 
 /// `Attribute::__construct`: `$flags` defaults to `Attribute::TARGET_ALL`.
-fn attribute_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn attribute_ctor(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let flags = match args.first().map(|v| v.deref()) {
         None => 127,
         Some(Zval::Long(l)) => l,
@@ -675,8 +676,8 @@ fn attribute_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// `?string` coercion for the `Deprecated`/`NoDiscard` constructors
 /// (`Z_PARAM_STR_OR_NULL`): strict types reject a non-string outright, weak
 /// mode only accepts scalars the engine can convert silently.
-fn attr_str_arg(vm: &mut Vm, class: &str, args: &[Zval], i: usize, name: &str) -> Option<Zval> {
-    let v = match args.get(i) {
+fn attr_str_arg(vm: &mut Vm, class: &str, args: &CallArgs, i: usize, name: &str) -> Option<Zval> {
+    let v = match args.get(i).as_deref() {
         Some(Zval::Undef) | None => return Some(Zval::Null),
         Some(v) => v.deref(),
     };
@@ -706,7 +707,7 @@ fn attr_str_arg(vm: &mut Vm, class: &str, args: &[Zval], i: usize, name: &str) -
 
 /// `Deprecated::__construct(?string $message = null, ?string $since = null)`;
 /// both properties are readonly, so a repeat call throws.
-fn deprecated_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn deprecated_ctor(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -722,7 +723,7 @@ fn deprecated_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// `NoDiscard::__construct(?string $message = null)`.
-fn nodiscard_ctor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn nodiscard_ctor(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
@@ -759,7 +760,7 @@ fn set_readonly_prop(vm: &mut Vm, o: &ZObj, slot: usize, name: &str, v: Zval) ->
 
 /// `ReturnTypeWillChange`/`AllowDynamicProperties`/`SensitiveParameter`/`Override`
 /// take no parameters and store nothing.
-fn noop_attr_ctor(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn noop_attr_ctor(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
@@ -783,7 +784,7 @@ fn caller_scope(vm: &Vm) -> Option<Rc<ClassEntry>> {
     vm.frames[fi].scope.clone()
 }
 
-fn get_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_class(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if !has_arg(args, 0) {
         match caller_scope(vm) {
             Some(s) => {
@@ -812,7 +813,7 @@ fn get_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_parent_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_parent_class(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ce = if !has_arg(args, 0) {
         vm.deprecated("Calling get_parent_class() without arguments is deprecated");
         caller_scope(vm)
@@ -843,7 +844,7 @@ fn get_parent_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_called_class(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_called_class(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let fi = vm.caller_frame_idx();
     match vm.frames[fi].called_scope.clone() {
         Some(c) => Zval::Str(c.name.clone()),
@@ -869,7 +870,7 @@ fn shadowed_unmangled(
     }
 }
 
-fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -1012,7 +1013,7 @@ fn get_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn get_mangled_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_mangled_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -1031,7 +1032,7 @@ fn get_mangled_object_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn get_class_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_class_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ce = match arg(args, 0).deref() {
         Zval::Obj(o) => o.ce().clone(),
         Zval::Str(s) => match vm.find_class(&s) {
@@ -1084,7 +1085,7 @@ fn get_class_vars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn get_class_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_class_methods(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // Z_PARAM_OBJ_OR_CLASS_NAME: the message names the given value's type
     let given = arg(args, 0);
     let ce = match &given {
@@ -1125,7 +1126,7 @@ fn get_class_methods(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn method_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn method_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let m = vm.zval_to_bytes_silent(&arg(args, 1)).to_ascii_lowercase();
     let ce = match arg(args, 0) {
         Zval::Obj(o) => o.ce().clone(),
@@ -1168,8 +1169,9 @@ fn method_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-fn property_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    if let [Zval::Obj(object), Zval::Str(name), ..] = args
+fn property_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    if let (Some(object_arg), Some(name_arg)) = (args.get(0), args.get(1))
+        && let (Zval::Obj(object), Zval::Str(name)) = (&*object_arg, &*name_arg)
         && crate::vm::objects::plain_stdclass(object)
     {
         // Match the standard dynamic property lookup, including null values
@@ -1217,7 +1219,7 @@ fn property_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-fn class_exists_kind(vm: &mut Vm, args: &[Zval], kind: u8) -> Zval {
+fn class_exists_kind(vm: &mut Vm, args: &CallArgs, kind: u8) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(args, 0));
     let autoload = !has_arg(args, 1) || crate::vm::ops::truthy(&arg(args, 1));
     let ce = if autoload {
@@ -1236,7 +1238,7 @@ fn class_exists_kind(vm: &mut Vm, args: &[Zval], kind: u8) -> Zval {
     })
 }
 
-fn class_exists(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn class_exists(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     let autoload = !has_arg(a, 1) || crate::vm::ops::truthy(&arg(a, 1));
     let ce = if autoload {
@@ -1246,17 +1248,17 @@ fn class_exists(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     };
     Zval::Bool(ce.is_some_and(|c| !c.is_interface() && !c.is_trait()))
 }
-fn interface_exists(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn interface_exists(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     class_exists_kind(vm, a, 1)
 }
-fn trait_exists(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn trait_exists(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     class_exists_kind(vm, a, 2)
 }
-fn enum_exists(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn enum_exists(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     class_exists_kind(vm, a, 3)
 }
 
-fn is_a_impl(vm: &mut Vm, args: &[Zval], subclass_only: bool) -> Zval {
+fn is_a_impl(vm: &mut Vm, args: &CallArgs, subclass_only: bool) -> Zval {
     let v = arg(args, 0);
     let cname = vm.zval_to_bytes_silent(&arg(args, 1));
     let allow_string = if has_arg(args, 2) {
@@ -1281,10 +1283,10 @@ fn is_a_impl(vm: &mut Vm, args: &[Zval], subclass_only: bool) -> Zval {
     Zval::Bool(ce.instance_of(&target))
 }
 
-fn is_a(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_a(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_a_impl(vm, a, false)
 }
-fn is_subclass_of(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn is_subclass_of(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_a_impl(vm, a, true)
 }
 
@@ -1299,7 +1301,7 @@ fn declared_name(key: &ZStr, ce: &ClassEntry) -> Zval {
     }
 }
 
-fn get_declared_classes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_declared_classes(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     // internal classes in MINIT order, whether or not this request has loaded
     // them (`EG(class_table)` after MINIT)
     let mut names: Vec<Zval> = crate::builtins::class_registry::CLASSES
@@ -1324,7 +1326,7 @@ fn get_declared_classes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(ZArray::from_list(names))
 }
 
-fn get_declared_interfaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_declared_interfaces(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut names: Vec<Zval> = crate::builtins::class_registry::INTERFACES
         .iter()
         .filter(|name| vm.extension_registry().symbol_available(name.as_bytes()))
@@ -1354,7 +1356,7 @@ fn get_declared_interfaces(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(ZArray::from_list(names))
 }
 
-fn get_declared_traits(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_declared_traits(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut names: Vec<Zval> = vm
         .extension_registry()
         .class_names_by_kind(php_ast::ClassKind::Trait)
@@ -1371,7 +1373,7 @@ fn get_declared_traits(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(ZArray::from_list(names))
 }
 
-fn class_rel(vm: &mut Vm, args: &[Zval], which: u8) -> Zval {
+fn class_rel(vm: &mut Vm, args: &CallArgs, which: u8) -> Zval {
     let ce = match arg(args, 0) {
         Zval::Obj(o) => o.ce().clone(),
         Zval::Str(s) => {
@@ -1438,24 +1440,24 @@ fn class_rel(vm: &mut Vm, args: &[Zval], which: u8) -> Zval {
     Zval::arr(out)
 }
 
-fn class_implements(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn class_implements(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     class_rel(vm, a, 0)
 }
-fn class_parents(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn class_parents(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     class_rel(vm, a, 1)
 }
-fn class_uses(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn class_uses(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     class_rel(vm, a, 2)
 }
 
-fn spl_object_id(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn spl_object_id(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     match arg(a, 0) {
         Zval::Obj(o) => Zval::Long(o.handle() as i64),
         _ => Zval::Null,
     }
 }
 
-fn spl_object_hash(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn spl_object_hash(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     match arg(a, 0) {
         Zval::Obj(o) => Zval::str(format!("{:032x}", o.handle())),
         _ => Zval::Null,
@@ -1558,7 +1560,7 @@ fn resolve_autoloader(vm: &mut Vm, cb: &Zval) -> Option<Autoloader> {
     })
 }
 
-fn spl_autoload_register(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn spl_autoload_register(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if !has_arg(a, 0) || arg(a, 0).is_null() {
         // the default `spl_autoload` loader
         let Some(func) = vm.find_function(b"spl_autoload") else {
@@ -1603,7 +1605,7 @@ fn spl_autoload_register(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn spl_autoload_unregister(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn spl_autoload_unregister(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let cb = arg(a, 0);
     if matches!(cb.deref(), Zval::Str(s) if s.as_bytes().eq_ignore_ascii_case(b"spl_autoload_call"))
     {
@@ -1620,13 +1622,13 @@ fn spl_autoload_unregister(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(vm.autoloaders.len() != before)
 }
 
-fn spl_autoload_functions(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn spl_autoload_functions(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::arr(ZArray::from_list(
         vm.autoloaders.iter().map(|l| l.display.clone()).collect(),
     ))
 }
 
-fn spl_autoload_call(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn spl_autoload_call(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     vm.find_class(&n);
     Zval::Null
@@ -1634,7 +1636,7 @@ fn spl_autoload_call(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 /// `spl_autoload`: try `<lc_name><ext>` for each comma-separated extension
 /// through include_path, stopping once the class exists.
-fn spl_autoload(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn spl_autoload(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(name) = vm.to_zstr(&arg(a, 0)) else {
         return Zval::Null;
     };
@@ -1661,7 +1663,7 @@ fn spl_autoload(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn spl_autoload_extensions(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn spl_autoload_extensions(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if let Zval::Str(s) = arg(a, 0) {
         if has_arg(a, 0) {
             vm.autoload_extensions = Some(s.clone());
@@ -1674,7 +1676,7 @@ fn spl_autoload_extensions(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     )
 }
 
-fn spl_classes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn spl_classes(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     const NAMES: &[&str] = &[
         "AppendIterator",
         "ArrayIterator",
@@ -1741,7 +1743,7 @@ fn spl_classes(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn iterator_to_array(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn iterator_to_array(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let preserve = !has_arg(a, 1) || crate::vm::ops::truthy(&arg(a, 1));
     match arg(a, 0) {
         Zval::Arr(arr) => {
@@ -1797,7 +1799,7 @@ fn iterator_to_array(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn iterator_count(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn iterator_count(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     match arg(a, 0) {
         Zval::Arr(arr) => Zval::Long(arr.len() as i64),
         Zval::Obj(o) => {
@@ -1815,7 +1817,7 @@ fn iterator_count(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn iterator_apply(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn iterator_apply(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(a, 0) else {
         return Zval::Null;
     };
@@ -1848,7 +1850,7 @@ fn class_kind_name(ce: &crate::class::ClassEntry) -> &'static str {
     }
 }
 
-fn class_alias(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn class_alias(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let orig = vm.zval_to_bytes_silent(&arg(a, 0));
     let alias = vm.zval_to_bytes_silent(&arg(a, 1));
     let autoload = !has_arg(a, 2) || crate::vm::ops::truthy(&arg(a, 2));
@@ -1923,7 +1925,7 @@ fn class_alias(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn get_object_vars_dummy(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn get_object_vars_dummy(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
@@ -1937,7 +1939,7 @@ pub fn obj_class(o: &ZObj) -> Rc<ClassEntry> {
 }
 
 /// `clone(object $object, array $withProperties = [])` (PHP 8.5).
-fn clone_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn clone_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };

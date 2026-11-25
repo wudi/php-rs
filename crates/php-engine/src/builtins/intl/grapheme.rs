@@ -4,6 +4,7 @@
 //! paths, offset bookkeeping and the returned byte ranges.
 
 use super::icu::{self, U_ZERO_ERROR};
+use crate::args::Arguments as CallArgs;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -203,7 +204,7 @@ fn set_error(vm: &mut Vm, msg: &str) {
 
 // ---- strlen ---------------------------------------------------------------------------
 
-fn strlen(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn strlen(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
     if ascii_check(&s).is_some() {
         return Zval::Long(s.len() as i64);
@@ -424,7 +425,7 @@ fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|p| p + from)
 }
 
-fn parse_offset(vm: &mut Vm, a: &[Zval], haystack_len: usize) -> Option<i64> {
+fn parse_offset(vm: &mut Vm, a: &CallArgs, haystack_len: usize) -> Option<i64> {
     let l = if has_arg(a, 2) {
         to_long(&arg(a, 2))
     } else {
@@ -439,7 +440,7 @@ fn parse_offset(vm: &mut Vm, a: &[Zval], haystack_len: usize) -> Option<i64> {
 
 /// The `?string $locale` parameter both families end with; it sits at a
 /// different index in each signature.
-fn locale_arg_at(vm: &Vm, a: &[Zval], i: usize) -> Vec<u8> {
+fn locale_arg_at(vm: &Vm, a: &CallArgs, i: usize) -> Vec<u8> {
     if has_arg(a, i) {
         vm.zval_to_bytes_silent(&arg(a, i))
     } else {
@@ -447,24 +448,24 @@ fn locale_arg_at(vm: &Vm, a: &[Zval], i: usize) -> Vec<u8> {
     }
 }
 
-fn locale_arg(vm: &Vm, a: &[Zval]) -> Vec<u8> {
+fn locale_arg(vm: &Vm, a: &CallArgs) -> Vec<u8> {
     locale_arg_at(vm, a, 3)
 }
 
-fn strpos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn strpos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     do_strpos(vm, a, false, false)
 }
-fn stripos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn stripos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     do_strpos(vm, a, true, false)
 }
-fn strrpos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn strrpos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     do_strpos(vm, a, false, true)
 }
-fn strripos(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn strripos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     do_strpos(vm, a, true, true)
 }
 
-fn do_strpos(vm: &mut Vm, a: &mut [Zval], ignore_case: bool, last: bool) -> Zval {
+fn do_strpos(vm: &mut Vm, a: &mut CallArgs, ignore_case: bool, last: bool) -> Zval {
     let haystack = vm.zval_to_bytes_silent(&arg(a, 0));
     let needle = vm.zval_to_bytes_silent(&arg(a, 1));
     let Some(l) = parse_offset(vm, a, haystack.len()) else {
@@ -564,7 +565,7 @@ fn strrpos_ascii(haystack: &[u8], needle: &[u8], offset: i32) -> i64 {
 
 // ---- substr ---------------------------------------------------------------------------
 
-fn substr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn substr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
     let lstart = to_long(&arg(a, 1));
     let no_length = !has_arg(a, 2) || arg(a, 2).is_null();
@@ -714,14 +715,14 @@ fn substr_ascii(s: &[u8], f: i32, l: i32) -> (Option<Vec<u8>>, usize) {
 
 // ---- strstr family --------------------------------------------------------------------
 
-fn strstr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn strstr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     do_strstr(vm, a, false)
 }
-fn stristr(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn stristr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     do_strstr(vm, a, true)
 }
 
-fn do_strstr(vm: &mut Vm, a: &mut [Zval], ignore_case: bool) -> Zval {
+fn do_strstr(vm: &mut Vm, a: &mut CallArgs, ignore_case: bool) -> Zval {
     let haystack = vm.zval_to_bytes_silent(&arg(a, 0));
     let needle = vm.zval_to_bytes_silent(&arg(a, 1));
     let part = crate::vm::ops::truthy(&arg(a, 2));
@@ -775,7 +776,7 @@ fn do_strstr(vm: &mut Vm, a: &mut [Zval], ignore_case: bool) -> Zval {
 
 // ---- extract / str_split --------------------------------------------------------------
 
-fn extract(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn extract(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
     let size = to_long(&arg(a, 1));
     let etype = if has_arg(a, 2) {
@@ -792,8 +793,8 @@ fn extract(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         lstart += s.len() as i64;
     }
     // the by-ref parameter must be read without dereferencing
-    let next_ref = match a.get(4) {
-        Some(Zval::Ref(r)) if !a[4].is_undef() => Some(r.clone()),
+    let next_ref = match a.get(4).as_deref() {
+        Some(Zval::Ref(r)) if !(*a.at(4)).is_undef() => Some(r.clone()),
         _ => None,
     };
     if let Some(r) = &next_ref {
@@ -950,7 +951,7 @@ fn extract_iter(etype: i64, bi: *mut icu::UBreakIterator, size: i32, pstr: &[u8]
     }
 }
 
-fn str_split(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn str_split(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let s = vm.zval_to_bytes_silent(&arg(a, 0));
     let split_len = if has_arg(a, 1) {
         to_long(&arg(a, 1))
@@ -1026,7 +1027,7 @@ fn str_split(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 
 // ---- levenshtein ----------------------------------------------------------------------
 
-fn levenshtein(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn levenshtein(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut s1 = vm.zval_to_bytes_silent(&arg(a, 0));
     let mut s2 = vm.zval_to_bytes_silent(&arg(a, 1));
     let cost_ins = if has_arg(a, 2) {

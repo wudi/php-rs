@@ -1,6 +1,7 @@
 //! ext/standard/iptc.c: `iptcembed()` / `iptcparse()`.
 
 use super::arg;
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -126,7 +127,7 @@ impl Cursor<'_> {
     }
 }
 
-fn iptcembed(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn iptcembed(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut iptcdata = vm.zval_to_bytes_silent(&arg(a, 0));
     let jpeg_file = vm.zval_to_bytes_silent(&arg(a, 1));
     let spool = crate::vm::ops::to_long(&arg(a, 2));
@@ -219,7 +220,7 @@ fn iptcembed(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `iptcparse`.
-fn iptcparse(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn iptcparse(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let b = vm.zval_to_bytes_silent(&arg(a, 0));
     let n = b.len();
     let mut inx = 0usize;

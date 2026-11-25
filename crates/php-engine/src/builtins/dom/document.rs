@@ -6,6 +6,7 @@
 //! `validateOnParse`/`resolveExternals`/`preserveWhiteSpace`/`substituteEntities`
 //! switches as parser options, parse, then take `ctxt->myDoc`.
 
+use crate::args::Arguments as CallArgs;
 use std::os::raw::{c_char, c_int, c_void};
 
 use super::node::*;
@@ -503,7 +504,7 @@ pub fn ensure_doc(vm: &mut Vm, o: &ZObj) -> *mut ffi::xmlDoc {
     doc
 }
 
-pub fn arg_v(vm: &mut Vm, a: &[Zval], i: usize) -> Vec<u8> {
+pub fn arg_v(vm: &mut Vm, a: &CallArgs, i: usize) -> Vec<u8> {
     zstr_bytes(vm, &arg(a, i))
 }
 

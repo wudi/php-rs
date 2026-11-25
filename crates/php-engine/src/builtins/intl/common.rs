@@ -2,6 +2,7 @@
 //! entries and the module's own registration.
 
 use super::{error_message, icu, set_custom_msg, set_error_code};
+use crate::args::Arguments as CallArgs;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -9,21 +10,21 @@ use crate::zval::{ZStr, Zval};
 
 use super::super::arg;
 
-pub fn intl_get_error_code(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn intl_get_error_code(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::Long(vm.ext.intl.error.code as i64)
 }
 
-pub fn intl_get_error_message(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+pub fn intl_get_error_message(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::from(error_message(vm))
 }
 
 /// `U_FAILURE(code)`: positive codes are errors, zero and the negative
 /// warnings are not.
-pub fn intl_is_failure(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn intl_is_failure(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Bool(to_long(&arg(a, 0)) > 0)
 }
 
-pub fn intl_error_name(_vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn intl_error_name(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::from(icu::error_name(to_long(&arg(a, 0)) as i32))
 }
 

@@ -1,12 +1,13 @@
 //! ext/standard/md5.c, sha1.c, crc32.c, base64.c and quoted_printable.c.
 
 use super::{arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
-fn s(vm: &mut Vm, args: &[Zval], i: usize) -> Vec<u8> {
-    match args.get(i) {
+fn s(vm: &mut Vm, args: &CallArgs, i: usize) -> Vec<u8> {
+    match args.get(i).as_deref() {
         Some(Zval::Str(s)) => s.to_vec(),
         Some(v) => vm.zval_to_bytes_silent(v),
         None => Vec::new(),
@@ -37,11 +38,11 @@ pub(crate) fn hex(v: &[u8]) -> Vec<u8> {
     out
 }
 
-fn raw_flag(args: &[Zval]) -> bool {
+fn raw_flag(args: &CallArgs) -> bool {
     has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1))
 }
 
-fn md5(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn md5(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let d = md5_digest(&s(vm, args, 0));
     if raw_flag(args) {
         zs(d.to_vec())
@@ -50,7 +51,7 @@ fn md5(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn sha1(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn sha1(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let d = sha1_digest(&s(vm, args, 0));
     if raw_flag(args) {
         zs(d.to_vec())
@@ -59,15 +60,15 @@ fn sha1(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn md5_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn md5_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     file_hash(vm, args, false)
 }
 
-fn sha1_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn sha1_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     file_hash(vm, args, true)
 }
 
-fn file_hash(vm: &mut Vm, args: &mut [Zval], sha: bool) -> Zval {
+fn file_hash(vm: &mut Vm, args: &mut CallArgs, sha: bool) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(args, 0));
     // Z_PARAM_PATH: the stream wrapper rejects an empty path
     if name.is_empty() {
@@ -102,11 +103,11 @@ fn file_hash(vm: &mut Vm, args: &mut [Zval], sha: bool) -> Zval {
 }
 
 /// ext/standard/crc32.c (the zlib polynomial, as crc32fast computes it)
-fn crc32(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn crc32(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Long(crc32fast::hash(&s(vm, args, 0)) as i64)
 }
 
-fn base64_encode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn base64_encode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     use base64::Engine;
     zs(base64::engine::general_purpose::STANDARD
         .encode(s(vm, args, 0))
@@ -183,7 +184,7 @@ pub fn base64_decode(st: &[u8], strict: bool) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn base64_decode_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn base64_decode_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let strict = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
     match base64_decode(&s(vm, args, 0), strict) {
         Some(v) => zs(v),
@@ -192,7 +193,7 @@ fn base64_decode_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// ext/standard/quot_print.c
-fn quoted_printable_encode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn quoted_printable_encode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(qp_encode_pub(&s(vm, args, 0)))
 }
 
@@ -242,7 +243,7 @@ pub(crate) fn qp_encode_pub(st: &[u8]) -> Vec<u8> {
     out
 }
 
-fn quoted_printable_decode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn quoted_printable_decode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(qp_decode_pub(&s(vm, args, 0)))
 }
 

@@ -1,3 +1,4 @@
+use php_engine::args::Arguments as CallArgs;
 use php_engine::class::ClassEntry;
 use php_engine::extension::{
     ClassDefinition, ExtensionDefinition, ExtensionRegistry, NativeClassHandlers, RegistryError,
@@ -26,8 +27,8 @@ fn finalize(vm: &mut Vm, object: &ZObj) {
 fn create(_vm: &mut Vm, _class: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(Counter(0)))
 }
-fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Zval::Long(value) = args[0].deref() else {
+fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let Zval::Long(value) = args.at(0).deref() else {
         panic!("uncoerced constructor")
     };
     vm.this()
@@ -36,8 +37,8 @@ fn construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .unwrap();
     Zval::Null
 }
-fn increment(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let Zval::Long(delta) = args[0].deref() else {
+fn increment(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let Zval::Long(delta) = args.at(0).deref() else {
         panic!("uncoerced reference")
     };
     let value = vm
@@ -48,12 +49,12 @@ fn increment(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             counter.0
         })
         .unwrap();
-    if let Zval::Ref(reference) = &args[0] {
+    if let Zval::Ref(reference) = &*args.at(0) {
         reference.set(Zval::Long(value));
     }
     Zval::Long(value)
 }
-fn kind(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn kind(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::from("native")
 }
 fn clone_counter(_vm: &mut Vm, object: &ZObj) -> Option<Extra> {

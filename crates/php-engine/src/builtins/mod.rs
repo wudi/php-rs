@@ -163,6 +163,7 @@ pub mod zlib;
 #[cfg(feature = "ext-zlib")]
 pub mod zlib_ob;
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use crate::array::ZArray;
@@ -793,13 +794,13 @@ pub fn zpp_skipped(func: &crate::func::Func) -> bool {
 
 /// Helper: argument `i` or Null if absent.
 #[inline]
-pub fn arg(args: &[Zval], i: usize) -> Zval {
+pub fn arg(args: &CallArgs, i: usize) -> Zval {
     args.get(i).map(|v| v.deref()).unwrap_or(Zval::Null)
 }
 
 /// Helper: is argument `i` passed (and not a skipped optional)?
 #[inline]
-pub fn has_arg(args: &[Zval], i: usize) -> bool {
+pub fn has_arg(args: &CallArgs, i: usize) -> bool {
     args.get(i).is_some_and(|v| !v.is_undef())
 }
 

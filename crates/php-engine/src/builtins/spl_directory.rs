@@ -8,6 +8,7 @@
 //! state, so `getFilename()`, `getPath()` and the directory iterator all read
 //! the same fields the C code does.
 
+use crate::args::Arguments as CallArgs;
 use std::os::unix::ffi::OsStrExt;
 use std::rc::Rc;
 
@@ -471,7 +472,7 @@ fn glob_path_split(m: &[u8]) -> Vec<u8> {
 }
 
 /// `spl_filesystem_object_construct`.
-fn fs_construct(vm: &mut Vm, args: &mut [Zval], ctor_flags: i64) -> Zval {
+fn fs_construct(vm: &mut Vm, args: &mut CallArgs, ctor_flags: i64) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -670,7 +671,7 @@ fn file_type_name(mode: i64) -> &'static str {
     }
 }
 
-fn info_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn info_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -700,7 +701,7 @@ fn entry_basename(d: &mut FsData) -> Vec<u8> {
     }
 }
 
-fn get_path(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_path(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -711,7 +712,7 @@ fn get_path(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn get_filename(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_filename(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -731,7 +732,7 @@ fn get_filename(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn get_basename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_basename(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -758,7 +759,7 @@ fn get_basename(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn get_extension(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_extension(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -784,7 +785,7 @@ fn get_extension(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn get_pathname(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_pathname(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -809,7 +810,7 @@ fn stat_method(vm: &mut Vm, kind: StatKind) -> Zval {
 
 macro_rules! stat_fns {
     ($($name:ident => $kind:ident),* $(,)?) => {
-        $(fn $name(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+        $(fn $name(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
             stat_method(vm, StatKind::$kind)
         })*
     };
@@ -833,7 +834,7 @@ stat_fns! {
     is_link => IsLink,
 }
 
-fn get_link_target(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_link_target(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -873,7 +874,7 @@ fn get_link_target(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn get_real_path(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_real_path(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -905,12 +906,12 @@ fn get_real_path(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn to_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn to_string(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     get_pathname(vm, _args)
 }
 
 /// `zend_parse_arg_class` for the "|C" of setFileClass/setInfoClass.
-fn parse_class_arg(vm: &mut Vm, args: &[Zval], base: &str, default: &str) -> Option<Rc<str>> {
+fn parse_class_arg(vm: &mut Vm, args: &CallArgs, base: &str, default: &str) -> Option<Rc<str>> {
     if !has_arg(args, 0) {
         return Some(Rc::from(default));
     }
@@ -936,7 +937,7 @@ fn parse_class_arg(vm: &mut Vm, args: &[Zval], base: &str, default: &str) -> Opt
     ))
 }
 
-fn set_file_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_file_class(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -946,7 +947,7 @@ fn set_file_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn set_info_class(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_info_class(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -973,7 +974,7 @@ fn create_info_of(vm: &mut Vm, path: &[u8], class: &str) -> Option<Zval> {
     Some(Zval::Obj(o))
 }
 
-fn get_file_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_file_info(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -989,7 +990,7 @@ fn get_file_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// The "|C!" of getFileInfo/getPathInfo.
-fn info_class_arg(vm: &mut Vm, args: &mut [Zval], o: &ZObj) -> Option<String> {
+fn info_class_arg(vm: &mut Vm, args: &mut CallArgs, o: &ZObj) -> Option<String> {
     if !has_arg(args, 0) || matches!(arg(args, 0), Zval::Null) {
         return with_fs(o, |d| d.info_class.to_string());
     }
@@ -1011,7 +1012,7 @@ fn info_class_arg(vm: &mut Vm, args: &mut [Zval], o: &ZObj) -> Option<String> {
     Some(String::from_utf8_lossy(ce.unwrap().name.as_bytes()).into_owned())
 }
 
-fn get_path_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_path_info(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1030,7 +1031,7 @@ fn get_path_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     create_info_of(vm, &dir, &class).unwrap_or(Zval::Null)
 }
 
-fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1131,14 +1132,14 @@ fn mangle(name: &str, class: &str) -> Vec<u8> {
     format!("\0{class}\0{name}").into_bytes()
 }
 
-fn bad_state_ex(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn bad_state_ex(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     vm.plain_error("The parent constructor was not called: the object is in an invalid state");
     Zval::Null
 }
 
 // ---- DirectoryIterator ----------------------------------------------------------------------
 
-fn dir_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn dir_rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1161,7 +1162,7 @@ fn dir_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn dir_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn dir_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1176,7 +1177,7 @@ fn dir_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn dir_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn dir_valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1190,7 +1191,7 @@ fn dir_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn dir_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn dir_key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1204,7 +1205,7 @@ fn dir_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn dir_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn dir_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1215,7 +1216,7 @@ fn dir_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn dir_is_dot(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn dir_is_dot(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1229,7 +1230,7 @@ fn dir_is_dot(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn dir_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn dir_seek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1267,7 +1268,7 @@ fn dir_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn dir_to_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn dir_to_string(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1286,11 +1287,11 @@ fn dir_to_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 // ---- FilesystemIterator ---------------------------------------------------------------------
 
-fn fs_dir_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fs_dir_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fs_construct(vm, args, DIT_CTOR_FLAGS | SPL_FILE_DIR_SKIPDOTS)
 }
 
-fn fs_get_flags(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn fs_get_flags(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1305,7 +1306,7 @@ fn fs_get_flags(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn fs_set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fs_set_flags(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1322,11 +1323,11 @@ fn fs_set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn fs_dir_rewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fs_dir_rewind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     dir_rewind(vm, args)
 }
 
-fn fs_dir_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn fs_dir_key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1345,7 +1346,7 @@ fn fs_dir_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn fs_dir_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn fs_dir_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1374,11 +1375,11 @@ fn fs_dir_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 // ---- RecursiveDirectoryIterator -------------------------------------------------------------
 
-fn rdi_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rdi_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fs_construct(vm, args, DIT_CTOR_FLAGS)
 }
 
-fn rdi_has_children(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rdi_has_children(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1408,7 +1409,7 @@ fn rdi_has_children(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn rdi_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rdi_get_children(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1455,7 +1456,7 @@ fn rdi_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Obj(sub)
 }
 
-fn rdi_get_sub_path(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rdi_get_sub_path(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1466,7 +1467,7 @@ fn rdi_get_sub_path(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn rdi_get_sub_pathname(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rdi_get_sub_pathname(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1495,11 +1496,11 @@ fn join_entry(directory: &[u8], separator: u8, name: &[u8]) -> ZStr {
 
 // ---- GlobIterator ---------------------------------------------------------------------------
 
-fn glob_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn glob_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fs_construct(vm, args, DIT_CTOR_FLAGS | DIT_CTOR_GLOB)
 }
 
-fn glob_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn glob_count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1865,7 +1866,7 @@ fn open_stream(
     Some((z, ZStr::from_slice(opened)))
 }
 
-fn file_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1894,7 +1895,7 @@ fn file_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn temp_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn temp_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1929,7 +1930,7 @@ fn temp_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn file_rewind_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_rewind_m(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1937,7 +1938,7 @@ fn file_rewind_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn file_eof(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_eof(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1950,7 +1951,7 @@ fn file_eof(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn file_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1972,7 +1973,7 @@ fn file_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn file_fgets(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_fgets(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -1991,7 +1992,7 @@ fn file_fgets(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn file_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2017,14 +2018,14 @@ fn file_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn file_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
     with_fs(&o, |d| Zval::Long(d.current_line_num)).unwrap_or(Zval::Null)
 }
 
-fn file_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2044,7 +2045,7 @@ fn file_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn file_set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_set_flags(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2053,14 +2054,14 @@ fn file_set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn file_get_flags(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_get_flags(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
     with_fs(&o, |d| Zval::Long(d.flags & SPL_FILE_OBJECT_MASK)).unwrap_or(Zval::Null)
 }
 
-fn file_set_max_line_len(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_set_max_line_len(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2073,19 +2074,19 @@ fn file_set_max_line_len(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn file_get_max_line_len(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_get_max_line_len(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
     with_fs(&o, |d| Zval::Long(d.max_line_len)).unwrap_or(Zval::Null)
 }
 
-fn file_has_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_has_children(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _ = vm;
     Zval::Bool(false)
 }
 
-fn file_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_get_children(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _ = vm;
     Zval::Null
 }
@@ -2118,7 +2119,7 @@ fn csv_escape(vm: &mut Vm, v: Option<Zval>, argno: usize, d: &FsData) -> Option<
 
 /// `SplFileObject::fscanf`: read the next line, then `php_sscanf_internal`
 /// over it (spl_directory.c:2574).
-fn file_fscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_fscanf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2134,14 +2135,14 @@ fn file_fscanf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     };
     let fmt = vm.zval_to_bytes_silent(&arg(args, 0));
     let vars = if args.len() > 1 {
-        Some(&args[1..])
+        Some(&args.slice(1..))
     } else {
         None
     };
     super::scanf::scan_internal(vm, &line, &fmt, vars)
 }
 
-fn file_fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_fgetcsv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2190,7 +2191,7 @@ fn file_fgetcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .unwrap_or(Zval::Bool(false))
 }
 
-fn file_fputcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_fputcsv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2249,7 +2250,7 @@ fn file_fputcsv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn file_set_csv_control(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_set_csv_control(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2290,7 +2291,7 @@ fn file_set_csv_control(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn file_get_csv_control(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_get_csv_control(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2311,7 +2312,7 @@ fn file_get_csv_control(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn file_flock(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_flock(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2364,7 +2365,7 @@ fn file_flock(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn file_fflush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_fflush(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2377,7 +2378,7 @@ fn file_fflush(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn file_ftell(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_ftell(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2393,7 +2394,7 @@ fn file_ftell(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn file_fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_fseek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2413,7 +2414,7 @@ fn file_fseek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn file_fgetc(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_fgetc(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2438,7 +2439,7 @@ fn file_fgetc(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn file_fpassthru(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_fpassthru(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2460,7 +2461,7 @@ fn file_fpassthru(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(n as i64)
 }
 
-fn file_fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_fwrite(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2484,7 +2485,7 @@ fn file_fwrite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn file_fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_fread(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2505,7 +2506,7 @@ fn file_fread(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn file_fstat(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_fstat(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2524,7 +2525,7 @@ fn file_fstat(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn file_ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_ftruncate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2551,7 +2552,7 @@ fn file_ftruncate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn file_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn file_seek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2583,7 +2584,7 @@ fn file_seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn file_to_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn file_to_string(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2639,7 +2640,7 @@ const INFO_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
     ("_bad_state_ex", bad_state_ex),
 ];
 
-fn open_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn open_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
     };
@@ -2707,7 +2708,7 @@ const DIR_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
     ("__tostring", dir_to_string),
 ];
 
-fn dir_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn dir_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     fs_construct(vm, args, 0)
 }
 

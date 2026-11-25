@@ -3,6 +3,7 @@
 //! the `realpath`/`getcwd` handling around the libintl calls; catalog lookup,
 //! plural forms, domain binding and codeset conversion are libintl's.
 
+use crate::args::Arguments as CallArgs;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong};
 
 use super::arg;
@@ -121,7 +122,7 @@ fn translated(p: *mut c_char, input: &CString, full: &[u8]) -> Zval {
     taken(p).unwrap_or_else(|| Zval::Str(ZStr::new(full.to_vec())))
 }
 
-fn textdomain(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn textdomain(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let domain = match arg(a, 0) {
         Zval::Str(s) => Some(s.to_vec()),
         _ => None,
@@ -144,7 +145,7 @@ fn textdomain(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     taken(r).unwrap_or_else(|| Zval::Str(ZStr::empty()))
 }
 
-fn gettext(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn gettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let msgid = bytes_arg(vm, &arg(a, 0));
     if let Some(e) = check_msgid_len(msgid.len()) {
         len_error(vm, 1, e);
@@ -154,7 +155,7 @@ fn gettext(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     translated(unsafe { libintl_gettext(c.as_ptr()) }, &c, &msgid)
 }
 
-fn dgettext(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn dgettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let domain = bytes_arg(vm, &arg(a, 0));
     if let Some(e) = check_domain_len(domain.len()) {
         len_error(vm, 1, e);
@@ -173,7 +174,7 @@ fn dgettext(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     )
 }
 
-fn dcgettext(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn dcgettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let domain = bytes_arg(vm, &arg(a, 0));
     if let Some(e) = check_domain_len(domain.len()) {
         len_error(vm, 1, e);
@@ -212,7 +213,7 @@ fn realpath(vm: &Vm, p: &[u8]) -> Option<Vec<u8>> {
         .map(|p| p.as_os_str().as_bytes().to_vec())
 }
 
-fn bindtextdomain(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn bindtextdomain(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let domain = bytes_arg(vm, &arg(a, 0));
     if let Some(e) = check_domain_len(domain.len()) {
         len_error(vm, 1, e);
@@ -245,7 +246,7 @@ fn bindtextdomain(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     taken(unsafe { libintl_bindtextdomain(cd.as_ptr(), ct.as_ptr()) }).unwrap_or(Zval::Bool(false))
 }
 
-fn ngettext(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn ngettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let m1 = bytes_arg(vm, &arg(a, 0));
     if let Some(e) = check_msgid_len(m1.len()) {
         len_error(vm, 1, e);
@@ -262,7 +263,7 @@ fn ngettext(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         .unwrap_or_else(|| Zval::Str(ZStr::new(m1)))
 }
 
-fn dngettext(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn dngettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let domain = bytes_arg(vm, &arg(a, 0));
     if let Some(e) = check_domain_len(domain.len()) {
         len_error(vm, 1, e);
@@ -284,7 +285,7 @@ fn dngettext(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         .unwrap_or_else(|| Zval::Str(ZStr::new(m1)))
 }
 
-fn dcngettext(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn dcngettext(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let domain = bytes_arg(vm, &arg(a, 0));
     if let Some(e) = check_domain_len(domain.len()) {
         len_error(vm, 1, e);
@@ -311,7 +312,7 @@ fn dcngettext(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         .unwrap_or_else(|| Zval::Str(ZStr::new(m1)))
 }
 
-fn bind_textdomain_codeset(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn bind_textdomain_codeset(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let domain = bytes_arg(vm, &arg(a, 0));
     if let Some(e) = check_domain_len(domain.len()) {
         len_error(vm, 1, e);

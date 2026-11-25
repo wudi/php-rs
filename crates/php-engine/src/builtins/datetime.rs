@@ -6,6 +6,7 @@
 //! the reference does and `format()`/`diff()` compute identically. This
 //! module is the PHP-side object model on top of it.
 
+use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -1359,7 +1360,7 @@ fn time_of(o: &ZObj) -> Option<TimeBox> {
 
 // ---- DateTime methods --------------------------------------------------------
 
-fn date_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1406,11 +1407,11 @@ fn new_date_of(vm: &mut Vm, ce: Option<Rc<ClassEntry>>, immutable: bool) -> Opti
     }
 }
 
-fn date_create_from_format_m(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_create_from_format_m(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     date_create_from_format_impl(vm, args, false)
 }
 
-fn date_create_from_timestamp_m(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_create_from_timestamp_m(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let immutable = vm
         .frames
         .last()
@@ -1427,7 +1428,7 @@ fn date_create_from_timestamp_m(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 /// `DateTime::createFromImmutable` / `createFromInterface` and their
 /// `DateTimeImmutable` counterparts: clone the source date's time.
-fn date_create_from_other(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_create_from_other(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let immutable = called_class(vm).is_some_and(|c| is_immutable(&c));
     let name = vm.current_function_name();
     let lcname = name.to_ascii_lowercase();
@@ -1632,7 +1633,7 @@ pub fn period_internal_prop(n: &[u8]) -> bool {
 }
 
 /// `__serialize`: the `date`/`timezone_type`/`timezone` array plus custom props.
-fn date_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn date_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -1648,7 +1649,7 @@ fn date_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn date_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -1725,7 +1726,7 @@ fn initialize_from_hash(vm: &mut Vm, o: &ZObj, a: &ZArray) -> bool {
     true
 }
 
-fn date_format_m(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_format_m(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -1743,7 +1744,7 @@ fn date_format_m(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(date_format(&fmt, t.t(), t.t().is_localtime != 0)))
 }
 
-fn date_get_timestamp(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn date_get_timestamp(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -1766,7 +1767,7 @@ fn date_get_timestamp(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(ts)
 }
 
-fn date_get_microsecond(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn date_get_microsecond(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -1780,7 +1781,7 @@ fn date_get_microsecond(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn date_get_timezone(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn date_get_timezone(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -1800,7 +1801,7 @@ fn date_get_timezone(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Obj(tzo)
 }
 
-fn date_get_offset(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn date_get_offset(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -1828,7 +1829,7 @@ fn date_get_offset(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 /// `DateTime::modify` / `DateTimeImmutable::modify`.
-fn date_modify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_modify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -1958,7 +1959,7 @@ fn clone_date(vm: &mut Vm, o: &ZObj) -> ZObj {
     n
 }
 
-fn interval_arg(vm: &mut Vm, args: &mut [Zval], idx: usize) -> Option<RelBox> {
+fn interval_arg(vm: &mut Vm, args: &mut CallArgs, idx: usize) -> Option<RelBox> {
     let v = arg(args, idx);
     let Zval::Obj(o) = v else {
         return None;
@@ -1982,15 +1983,15 @@ fn interval_wall(o: &ZObj) -> bool {
     o.native(|d: &mut IntervalData| d.wall).unwrap_or(false)
 }
 
-fn date_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     date_add_sub(vm, args, false)
 }
 
-fn date_sub(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_sub(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     date_add_sub(vm, args, true)
 }
 
-fn date_add_sub(vm: &mut Vm, args: &mut [Zval], sub: bool) -> Zval {
+fn date_add_sub(vm: &mut Vm, args: &mut CallArgs, sub: bool) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -2042,7 +2043,7 @@ fn date_add_sub(vm: &mut Vm, args: &mut [Zval], sub: bool) -> Zval {
     }
 }
 
-fn date_diff(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_diff(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -2077,7 +2078,7 @@ fn date_diff(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(iv)
 }
 
-fn date_set_timestamp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_set_timestamp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -2105,7 +2106,7 @@ fn date_set_timestamp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn date_set_timezone(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_set_timezone(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -2144,7 +2145,7 @@ fn date_set_timezone(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn date_set_date(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_set_date(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -2177,7 +2178,7 @@ fn date_set_date(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn date_set_time(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_set_time(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -2219,7 +2220,7 @@ fn date_set_time(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn date_set_isodate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_set_isodate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -2257,7 +2258,7 @@ fn date_set_isodate(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn date_set_microsecond(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_set_microsecond(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_date(vm) else {
         return Zval::Null;
     };
@@ -2294,7 +2295,7 @@ fn date_set_microsecond(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- DateTimeZone methods ----------------------------------------------------
 
-fn tz_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn tz_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2366,7 +2367,7 @@ fn tz_ref_from_parsed(t: &tl::timelib_time) -> TzRef {
     z
 }
 
-fn tz_get_name(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn tz_get_name(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2380,7 +2381,7 @@ fn tz_get_name(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn tz_get_offset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn tz_get_offset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2388,7 +2389,7 @@ fn tz_get_offset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// The procedural `timezone_offset_get()` takes the zone object as argument #1.
-fn timezone_offset_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn timezone_offset_get_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -2425,7 +2426,7 @@ fn offset_of(vm: &mut Vm, o: &ZObj, dt: &Zval) -> Zval {
     }
 }
 
-fn tz_get_location(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn tz_get_location(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2459,7 +2460,7 @@ fn location_of(vm: &mut Vm, o: &ZObj) -> Zval {
 }
 
 /// `timezone_transitions_get`.
-fn tz_get_transitions(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn tz_get_transitions(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2467,7 +2468,7 @@ fn tz_get_transitions(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// The zone object comes from `$this` or, procedurally, from argument #1.
-fn transitions_of(vm: &mut Vm, o: &ZObj, args: &[Zval]) -> Zval {
+fn transitions_of(vm: &mut Vm, o: &ZObj, args: &CallArgs) -> Zval {
     let o = o.clone();
     check_tz_init(vm, &o);
     if vm.exception.is_some() {
@@ -2630,7 +2631,7 @@ fn transitions_of(vm: &mut Vm, o: &ZObj, args: &[Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn tz_list_identifiers(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn tz_list_identifiers(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let what = if has_arg(args, 0) {
         crate::vm::ops::to_long(&arg(args, 0))
     } else {
@@ -2690,7 +2691,7 @@ fn check_id_allowed(id: &[u8], what: i64) -> bool {
     })
 }
 
-fn tz_list_abbreviations(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn tz_list_abbreviations(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut out = ZArray::new();
     let mut entry = unsafe { tl::timelib_timezone_abbreviations_list() };
     if entry.is_null() {
@@ -2723,7 +2724,7 @@ fn tz_list_abbreviations(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 // ---- DateInterval methods ----------------------------------------------------
 
-fn interval_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn interval_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2801,7 +2802,7 @@ fn strtointerval(
     (b, e, p, r, err)
 }
 
-fn interval_format(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn interval_format(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2809,7 +2810,7 @@ fn interval_format(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// The interval comes from `$this` or, procedurally, from argument #1.
-fn interval_format_of(vm: &mut Vm, o: &ZObj, args: &[Zval]) -> Zval {
+fn interval_format_of(vm: &mut Vm, o: &ZObj, args: &CallArgs) -> Zval {
     let o = o.clone();
     check_interval_init(vm, &o);
     if vm.exception.is_some() {
@@ -2877,7 +2878,7 @@ fn interval_format_impl(fmt: &[u8], t: &tl::timelib_rel_time) -> Vec<u8> {
     out
 }
 
-fn interval_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn interval_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2899,7 +2900,7 @@ fn interval_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn interval_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn interval_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2999,7 +3000,7 @@ fn interval_from_hash(vm: &mut Vm, o: &ZObj, a: &ZArray) {
     });
 }
 
-fn tz_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn tz_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -3015,7 +3016,7 @@ fn tz_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn tz_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn tz_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -3046,7 +3047,7 @@ fn tz_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn interval_create_from_date_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn interval_create_from_date_string(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let s = vm
         .to_zstr(&arg(args, 0))
         .map(|s| s.as_bytes().to_vec())
@@ -3091,7 +3092,7 @@ fn interval_create_from_date_string(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 
 // ---- DatePeriod --------------------------------------------------------------
 
-fn period_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn period_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -3158,7 +3159,7 @@ fn period_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 }
 
 /// The `(string [, int])` overload of `DatePeriod::__construct`.
-fn period_construct_from_string(vm: &mut Vm, o: &ZObj, args: &[Zval]) -> Zval {
+fn period_construct_from_string(vm: &mut Vm, o: &ZObj, args: &CallArgs) -> Zval {
     let v = arg(args, 0);
     // "s|l" coerces any scalar, but takes one to two arguments
     let scalar = has_arg(args, 0)
@@ -3302,7 +3303,7 @@ fn period_from_iso(vm: &mut Vm, o: &ZObj, func: &str, s: &[u8]) -> bool {
     true
 }
 
-fn period_create_from_iso(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn period_create_from_iso(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let o = match called_class(vm) {
         Some(ce) => match vm.instantiate(&ce) {
             Some(o) => o,
@@ -3330,7 +3331,7 @@ fn period_create_from_iso(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn period_get_start(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn period_get_start(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -3344,7 +3345,7 @@ fn period_get_start(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Obj(d)
 }
 
-fn period_get_end(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn period_get_end(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -3359,7 +3360,7 @@ fn period_get_end(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn period_get_interval(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn period_get_interval(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -3376,7 +3377,7 @@ fn period_get_interval(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Obj(iv)
 }
 
-fn period_get_recurrences(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn period_get_recurrences(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -3393,7 +3394,7 @@ fn period_get_recurrences(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(n)
 }
 
-fn period_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn period_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -3421,7 +3422,7 @@ fn period_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 }
 
 /// `DateTime::__set_state` / `DateTimeImmutable::__set_state`.
-fn date_set_state(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_set_state(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let immutable = called_class(vm).is_some_and(|c| is_immutable(&c));
     let name: &[u8] = if immutable {
         b"DateTimeImmutable"
@@ -3447,7 +3448,7 @@ fn date_set_state(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn tz_set_state(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn tz_set_state(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let o = instantiate_tz(vm);
     let Zval::Arr(a) = arg(args, 0) else {
         return Zval::Null;
@@ -3474,7 +3475,7 @@ fn tz_set_state(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn interval_set_state(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn interval_set_state(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let o = instantiate_interval(vm);
     let Zval::Arr(a) = arg(args, 0) else {
         return Zval::Null;
@@ -3483,7 +3484,7 @@ fn interval_set_state(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn period_set_state(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn period_set_state(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let o = instantiate_period(vm);
     let Zval::Arr(a) = arg(args, 0) else {
         return Zval::Null;
@@ -3495,7 +3496,7 @@ fn period_set_state(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn period_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn period_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -3721,7 +3722,7 @@ fn period_iter_valid(vm: &mut Vm, o: &ZObj) -> bool {
     }
 }
 
-fn period_get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn period_get_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(p) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -3733,7 +3734,7 @@ fn period_get_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Obj(it)
 }
 
-fn internal_iter_construct(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn internal_iter_construct(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     vm.throw_error("Error", "Cannot manually construct InternalIterator");
     Zval::Null
 }
@@ -3811,7 +3812,7 @@ fn period_iter_next(vm: &mut Vm, o: &ZObj) {
     o.native(|d: &mut PeriodIterData| d.index += 1);
 }
 
-fn internal_iter_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn internal_iter_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
@@ -3829,7 +3830,7 @@ fn internal_iter_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     period_iter_current(vm, &o)
 }
 
-fn internal_iter_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn internal_iter_key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
@@ -3846,7 +3847,7 @@ fn internal_iter_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     period_iter_key(vm, &o)
 }
 
-fn internal_iter_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn internal_iter_valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
@@ -3863,7 +3864,7 @@ fn internal_iter_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(period_iter_valid(vm, &o))
 }
 
-fn internal_iter_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn internal_iter_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
@@ -3883,7 +3884,7 @@ fn internal_iter_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn internal_iter_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn internal_iter_rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = internal_iter_fetch(vm) else {
         return Zval::Null;
     };
@@ -3954,15 +3955,15 @@ pub static INTERNAL_ITERATOR: BuiltinClass = BuiltinClass {
 
 // ---- plain functions ---------------------------------------------------------
 
-fn date_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     date_impl(vm, args, false)
 }
 
-fn gmdate_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmdate_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     date_impl(vm, args, true)
 }
 
-fn date_impl(vm: &mut Vm, args: &mut [Zval], gmt: bool) -> Zval {
+fn date_impl(vm: &mut Vm, args: &mut CallArgs, gmt: bool) -> Zval {
     let fmt = match vm.to_zstr(&arg(args, 0)) {
         Some(s) => s.as_bytes().to_vec(),
         None => return Zval::Str(ZStr::empty()),
@@ -4082,7 +4083,7 @@ pub(crate) fn format_local(fmt: &[u8], ts: i64, tz: &[u8]) -> Vec<u8> {
 }
 
 /// `php_strftime`: format through libc, like the reference does.
-fn strftime_impl(vm: &mut Vm, args: &mut [Zval], gmt: bool) -> Zval {
+fn strftime_impl(vm: &mut Vm, args: &mut CallArgs, gmt: bool) -> Zval {
     // the stub's #[\Deprecated] attribute emits the deprecation
     let fmt = vm
         .to_zstr(&arg(args, 0))
@@ -4170,7 +4171,7 @@ fn ini_float(vm: &Vm, name: &str, default: f64) -> f64 {
 }
 
 /// `php_do_date_sunrise_sunset`.
-fn sun_rise_set(vm: &mut Vm, args: &mut [Zval], sunset: bool) -> Zval {
+fn sun_rise_set(vm: &mut Vm, args: &mut CallArgs, sunset: bool) -> Zval {
     let time = crate::vm::ops::to_long(&arg(args, 0));
     let retformat = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
@@ -4179,7 +4180,7 @@ fn sun_rise_set(vm: &mut Vm, args: &mut [Zval], sunset: bool) -> Zval {
     };
     let flt = |i: usize, ini: &str, def: f64| -> f64 {
         match args.get(i) {
-            Some(v) if !v.is_null() && !v.is_undef() => crate::vm::ops::to_double(v),
+            Some(v) if !v.is_null() && !v.is_undef() => crate::vm::ops::to_double(&v),
             _ => ini_float(vm, ini, def),
         }
     };
@@ -4268,15 +4269,15 @@ fn sun_rise_set(vm: &mut Vm, args: &mut [Zval], sunset: bool) -> Zval {
     Zval::Double(n)
 }
 
-fn date_sunrise_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_sunrise_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     sun_rise_set(vm, args, false)
 }
 
-fn date_sunset_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_sunset_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     sun_rise_set(vm, args, true)
 }
 
-fn date_sun_info_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_sun_info_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let time = crate::vm::ops::to_long(&arg(args, 0));
     let latitude = crate::vm::ops::to_double(&arg(args, 1));
     let longitude = crate::vm::ops::to_double(&arg(args, 2));
@@ -4359,7 +4360,7 @@ fn date_sun_info_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn gettimeofday_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gettimeofday_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let as_float = has_arg(args, 0) && crate::vm::ops::truthy(&arg(args, 0));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4386,15 +4387,15 @@ fn gettimeofday_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn strftime_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strftime_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     strftime_impl(vm, args, false)
 }
 
-fn gmstrftime_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmstrftime_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     strftime_impl(vm, args, true)
 }
 
-fn strtotime_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strtotime_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let s = match vm.to_zstr(&arg(args, 0)) {
         Some(s) => s,
         None => return Zval::Bool(false),
@@ -4432,15 +4433,15 @@ fn strtotime_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(ts)
 }
 
-fn mktime_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn mktime_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     mktime_impl(vm, args, false)
 }
 
-fn gmmktime_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn gmmktime_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     mktime_impl(vm, args, true)
 }
 
-fn mktime_impl(vm: &mut Vm, args: &mut [Zval], gmt: bool) -> Zval {
+fn mktime_impl(vm: &mut Vm, args: &mut CallArgs, gmt: bool) -> Zval {
     let mut now = TimeBox::new();
     let tzi = if gmt {
         std::ptr::null_mut()
@@ -4490,7 +4491,7 @@ fn mktime_impl(vm: &mut Vm, args: &mut [Zval], gmt: bool) -> Zval {
 
 /// `strptime` (ext/standard/datetime.c:33): libc's strptime, with the tm
 /// fields and the unparsed tail.
-fn strptime_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strptime_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ts = vm
         .to_zstr(&arg(args, 0))
         .map(|s| s.as_bytes().to_vec())
@@ -4541,7 +4542,7 @@ fn strptime_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn checkdate_fn(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn checkdate_fn(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let m = crate::vm::ops::to_long(&arg(args, 0));
     let d = crate::vm::ops::to_long(&arg(args, 1));
     let y = crate::vm::ops::to_long(&arg(args, 2));
@@ -4551,7 +4552,7 @@ fn checkdate_fn(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn date_default_timezone_set_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_default_timezone_set_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let zone = vm
         .to_zstr(&arg(args, 0))
         .map(|s| s.as_bytes().to_vec())
@@ -4567,7 +4568,7 @@ fn date_default_timezone_set_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(true)
 }
 
-fn idate_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn idate_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let fmt = vm
         .to_zstr(&arg(args, 0))
         .map(|s| s.as_bytes().to_vec())
@@ -4631,7 +4632,7 @@ fn idate_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(r)
 }
 
-fn localtime_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn localtime_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ts = if has_arg(args, 0) && !arg(args, 0).is_null() {
         crate::vm::ops::to_long(&arg(args, 0))
     } else {
@@ -4668,7 +4669,7 @@ fn localtime_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn getdate_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn getdate_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ts = if has_arg(args, 0) && !arg(args, 0).is_null() {
         crate::vm::ops::to_long(&arg(args, 0))
     } else {
@@ -4825,7 +4826,7 @@ fn parsed_time_array(
     Zval::arr(a)
 }
 
-fn date_parse_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_parse_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let s = vm
         .to_zstr(&arg(args, 0))
         .map(|s| s.as_bytes().to_vec())
@@ -4838,7 +4839,7 @@ fn date_parse_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     r
 }
 
-fn date_parse_from_format_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_parse_from_format_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let fmt = vm
         .to_zstr(&arg(args, 0))
         .map(|s| s.as_bytes().to_vec())
@@ -4862,11 +4863,11 @@ fn date_parse_from_format_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     r
 }
 
-fn date_default_timezone_get_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn date_default_timezone_get_fn(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Str(ZStr::new(default_timezone(vm)))
 }
 
-fn timezone_open_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn timezone_open_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let name = vm
         .to_zstr(&arg(args, 0))
         .map(|s| s.as_bytes().to_vec())
@@ -4884,14 +4885,14 @@ fn timezone_open_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn timezone_transitions_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn timezone_transitions_get_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
-    transitions_of(vm, &o, args.get(1..).unwrap_or_default())
+    transitions_of(vm, &o, &args.slice(1..))
 }
 
-fn timezone_location_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn timezone_location_get_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // the procedural form receives the zone as argument #1
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
@@ -4899,14 +4900,14 @@ fn timezone_location_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     location_of(vm, &o)
 }
 
-fn date_get_last_errors_fn(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn date_get_last_errors_fn(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     match &vm.ext.date_last_errors {
         Some(a) => Zval::arr(a.clone()),
         None => Zval::Bool(false),
     }
 }
 
-fn timezone_name_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn timezone_name_get_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -4920,7 +4921,7 @@ fn timezone_name_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn timezone_name_from_abbr_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn timezone_name_from_abbr_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let abbr = vm
         .to_zstr(&arg(args, 0))
         .map(|s| s.as_bytes().to_vec())
@@ -4944,20 +4945,20 @@ fn timezone_name_from_abbr_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn timezone_version_get_fn(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn timezone_version_get_fn(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let db = unsafe { &*builtin_db() };
     Zval::Str(ZStr::new(cstr_bytes(db.version)))
 }
 
-fn timezone_identifiers_list_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn timezone_identifiers_list_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     tz_list_identifiers(vm, args)
 }
 
-fn timezone_abbreviations_list_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn timezone_abbreviations_list_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     tz_list_abbreviations(vm, args)
 }
 
-fn date_format_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_format_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -4975,7 +4976,7 @@ fn date_format_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(date_format(&fmt, t.t(), t.t().is_localtime != 0)))
 }
 
-fn date_timestamp_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_timestamp_get_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -4992,7 +4993,7 @@ fn date_timestamp_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(t.t().sse)
 }
 
-fn date_offset_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_offset_get_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -5019,7 +5020,7 @@ fn date_offset_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn date_timezone_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_timezone_get_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -5039,15 +5040,15 @@ fn date_timezone_get_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(tzo)
 }
 
-fn date_create_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_create_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     date_create_impl(vm, args, false)
 }
 
-fn date_create_immutable_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_create_immutable_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     date_create_impl(vm, args, true)
 }
 
-fn date_create_impl(vm: &mut Vm, args: &mut [Zval], immutable: bool) -> Zval {
+fn date_create_impl(vm: &mut Vm, args: &mut CallArgs, immutable: bool) -> Zval {
     let s = if has_arg(args, 0) {
         vm.to_zstr(&arg(args, 0))
             .map(|s| s.as_bytes().to_vec())
@@ -5070,15 +5071,15 @@ fn date_create_impl(vm: &mut Vm, args: &mut [Zval], immutable: bool) -> Zval {
     }
 }
 
-fn date_create_from_format_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_create_from_format_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     date_create_from_format_impl(vm, args, false)
 }
 
-fn date_create_immutable_from_format_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_create_immutable_from_format_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     date_create_from_format_impl(vm, args, true)
 }
 
-fn date_create_from_format_impl(vm: &mut Vm, args: &mut [Zval], immutable: bool) -> Zval {
+fn date_create_from_format_impl(vm: &mut Vm, args: &mut CallArgs, immutable: bool) -> Zval {
     let fmt = vm
         .to_zstr(&arg(args, 0))
         .map(|s| s.as_bytes().to_vec())
@@ -5107,7 +5108,7 @@ fn date_create_from_format_impl(vm: &mut Vm, args: &mut [Zval], immutable: bool)
     }
 }
 
-fn date_modify_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_modify_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -5147,7 +5148,7 @@ fn date_modify_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn date_add_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_add_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -5179,7 +5180,7 @@ fn date_add_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn date_sub_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_sub_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -5219,7 +5220,7 @@ fn date_sub_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn date_diff_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_diff_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(a) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -5250,7 +5251,7 @@ fn date_diff_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(iv)
 }
 
-fn date_timestamp_set_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_timestamp_set_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -5268,7 +5269,7 @@ fn date_timestamp_set_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn date_timezone_set_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_timezone_set_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -5291,7 +5292,7 @@ fn date_timezone_set_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn date_date_set_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_date_set_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -5314,7 +5315,7 @@ fn date_date_set_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn date_time_set_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_time_set_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -5346,7 +5347,7 @@ fn date_time_set_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn date_isodate_set_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_isodate_set_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
@@ -5374,14 +5375,14 @@ fn date_isodate_set_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn date_interval_format_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_interval_format_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(o) = arg(args, 0) else {
         return Zval::Null;
     };
-    interval_format_of(vm, &o, args.get(1..).unwrap_or_default())
+    interval_format_of(vm, &o, &args.slice(1..))
 }
 
-fn date_interval_create_from_date_string_fn(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn date_interval_create_from_date_string_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let s = vm
         .to_zstr(&arg(args, 0))
         .map(|s| s.as_bytes().to_vec())

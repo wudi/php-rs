@@ -4,6 +4,7 @@
 //! `php_filter_call`/`php_zval_filter` are ported as `filter_call`/`zval_filter`;
 //! the per-filter bodies keep the C names so the two can be diffed side by side.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::{arg, has_arg};
@@ -1536,7 +1537,7 @@ fn get_storage(vm: &mut Vm, arg: i64) -> Result<Option<Zval>, ()> {
     })
 }
 
-fn filter_has_var(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn filter_has_var(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let input_type = to_long(&arg(a, 0));
     let var = vm.zval_to_bytes_silent(&arg(a, 1));
     match get_storage(vm, input_type) {
@@ -1546,7 +1547,7 @@ fn filter_has_var(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-fn filter_input(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn filter_input(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let fetch_from = to_long(&arg(a, 0));
     let var = vm.zval_to_bytes_silent(&arg(a, 1));
     let filter = if has_arg(a, 2) {
@@ -1618,7 +1619,7 @@ fn filter_input(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ret
 }
 
-fn filter_var(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn filter_var(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let filter = if has_arg(a, 1) {
         to_long(&arg(a, 1))
     } else {
@@ -1646,7 +1647,7 @@ fn filter_var(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     ret
 }
 
-fn filter_input_array(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn filter_input_array(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let fetch_from = to_long(&arg(a, 0));
     let (op_ht, op_long) = if !has_arg(a, 1) {
         (None, FILTER_DEFAULT)
@@ -1673,7 +1674,7 @@ fn filter_input_array(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     filter_array_handler(vm, &input, op_ht.as_ref(), op_long, add_empty).unwrap_or(Zval::Null)
 }
 
-fn filter_var_array(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn filter_var_array(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Arr(input) = arg(a, 0) else {
         return Zval::Null;
     };
@@ -1694,11 +1695,11 @@ fn filter_var_array(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     filter_array_handler(vm, &input, op_ht.as_ref(), op_long, add_empty).unwrap_or(Zval::Null)
 }
 
-fn filter_list(_vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn filter_list(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::arr(FILTER_LIST.iter().map(|(n, _)| Zval::from(*n)).collect())
 }
 
-fn filter_id(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn filter_id(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = vm.zval_to_bytes_silent(&arg(a, 0));
     match FILTER_LIST.iter().find(|(n, _)| n.as_bytes() == name) {
         Some((_, id)) => Zval::Long(*id),

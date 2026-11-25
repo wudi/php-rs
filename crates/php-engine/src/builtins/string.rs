@@ -1,5 +1,6 @@
 //! ext/standard/string.c and friends.
 
+use crate::args::Arguments as CallArgs;
 use std::borrow::Cow;
 
 use super::{arg, has_arg};
@@ -10,8 +11,8 @@ use crate::vm::ops::to_long;
 use crate::zval::{ZStr, Zval};
 
 #[inline]
-fn s(args: &[Zval], i: usize) -> ZStr {
-    match args.get(i) {
+fn s(args: &CallArgs, i: usize) -> ZStr {
+    match args.get(i).as_deref() {
         Some(Zval::Str(s)) => s.clone(),
         Some(Zval::Ref(r)) => match r.get() {
             Zval::Str(s) => s,
@@ -22,7 +23,7 @@ fn s(args: &[Zval], i: usize) -> ZStr {
 }
 
 #[inline]
-fn l(args: &[Zval], i: usize, def: i64) -> i64 {
+fn l(args: &CallArgs, i: usize, def: i64) -> i64 {
     if has_arg(args, i) {
         to_long(&arg(args, i))
     } else {
@@ -31,7 +32,7 @@ fn l(args: &[Zval], i: usize, def: i64) -> i64 {
 }
 
 #[inline]
-fn b(args: &[Zval], i: usize, def: bool) -> bool {
+fn b(args: &CallArgs, i: usize, def: bool) -> bool {
     if has_arg(args, i) {
         crate::vm::ops::truthy(&arg(args, i))
     } else {
@@ -43,7 +44,7 @@ fn zs(v: Vec<u8>) -> Zval {
     Zval::Str(ZStr::new(v))
 }
 
-fn strlen(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strlen(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Long(s(args, 0).len() as i64)
 }
 
@@ -96,19 +97,19 @@ pub fn url_decode(st: &[u8], plus: bool) -> Vec<u8> {
     out
 }
 
-fn urlencode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn urlencode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(url_encode(&s(args, 0), false))
 }
 
-fn rawurlencode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rawurlencode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(url_encode(&s(args, 0), true))
 }
 
-fn urldecode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn urldecode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(url_decode(&s(args, 0), true))
 }
 
-fn rawurldecode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rawurldecode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(url_decode(&s(args, 0), false))
 }
 
@@ -337,7 +338,7 @@ fn just_path<'a>(ret: &mut UrlParts<'a>, s: &'a [u8], sp: usize) {
     }
 }
 
-fn parse_url(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn parse_url(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let input = arg(args, 0);
     let url = match &input {
         Zval::Str(s) => Cow::Borrowed(s.as_bytes()),
@@ -399,7 +400,7 @@ fn parse_url(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Arr(std::rc::Rc::new(a))
 }
 
-fn strtok(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strtok(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let str = s(args, 0);
     // $token defaults to null: an omitted arg is NULL after the default
     // fill, and C (string.c) uses tok=NULL -> tok=str, keeping the state
@@ -461,7 +462,7 @@ fn string_overflow(vm: &mut Vm, nmemb: u64, size: u64, l: u64) {
     );
 }
 
-fn str_repeat(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn str_repeat(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let n = l(args, 1, 0);
     if n < 0 {
@@ -499,7 +500,7 @@ fn substr_range(len: usize, start: i64, length: Option<i64>) -> (usize, usize) {
     (start as usize, end.max(start) as usize)
 }
 
-fn substr(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn substr(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let start = l(args, 1, 0);
     let length = if has_arg(args, 2) && !arg(args, 2).is_null() {
@@ -540,7 +541,7 @@ fn offset_arg(vm: &mut Vm, len: usize, off: i64, argno: usize) -> Option<usize> 
     Some(o as usize)
 }
 
-fn strpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
+fn strpos_impl(vm: &mut Vm, args: &CallArgs, ci: bool) -> Zval {
     let h = s(args, 0);
     let n = s(args, 1);
     let Some(off) = offset_arg(vm, h.len(), l(args, 2, 0), 3) else {
@@ -557,14 +558,14 @@ fn strpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
     }
 }
 
-fn strpos(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strpos(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     strpos_impl(vm, args, false)
 }
-fn stripos(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stripos(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     strpos_impl(vm, args, true)
 }
 
-fn strrpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
+fn strrpos_impl(vm: &mut Vm, args: &CallArgs, ci: bool) -> Zval {
     let h = s(args, 0);
     let n = s(args, 1);
     let search = |until| {
@@ -606,44 +607,44 @@ fn strrpos_impl(vm: &mut Vm, args: &[Zval], ci: bool) -> Zval {
     }
 }
 
-fn strrpos(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strrpos(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     strrpos_impl(vm, args, false)
 }
-fn strripos(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strripos(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     strrpos_impl(vm, args, true)
 }
 
-fn str_contains(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn str_contains(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(find(&s(args, 0), &s(args, 1), 0).is_some())
 }
-fn str_starts_with(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn str_starts_with(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(s(args, 0).starts_with(&s(args, 1)))
 }
-fn str_ends_with(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn str_ends_with(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(s(args, 0).ends_with(&s(args, 1)))
 }
 
-fn strtolower(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strtolower(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(s(args, 0).as_bytes().to_ascii_lowercase())
 }
-fn strtoupper(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strtoupper(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(s(args, 0).as_bytes().to_ascii_uppercase())
 }
-fn ucfirst(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ucfirst(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut v = s(args, 0).to_vec();
     if let Some(c) = v.first_mut() {
         *c = c.to_ascii_uppercase();
     }
     zs(v)
 }
-fn lcfirst(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn lcfirst(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut v = s(args, 0).to_vec();
     if let Some(c) = v.first_mut() {
         *c = c.to_ascii_lowercase();
     }
     zs(v)
 }
-fn ucwords(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ucwords(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut v = s(args, 0).to_vec();
     let delims: Vec<u8> = if has_arg(args, 1) {
         s(args, 1).to_vec()
@@ -701,7 +702,7 @@ pub fn char_mask(vm: &mut Vm, m: &[u8]) -> [bool; 256] {
     mask
 }
 
-fn trim_impl(vm: &mut Vm, args: &[Zval], left: bool, right: bool) -> Zval {
+fn trim_impl(vm: &mut Vm, args: &CallArgs, left: bool, right: bool) -> Zval {
     let st = s(args, 0);
     let mask = if has_arg(args, 1) {
         let m = s(args, 1);
@@ -728,13 +729,13 @@ fn trim_impl(vm: &mut Vm, args: &[Zval], left: bool, right: bool) -> Zval {
     zs(st[a..e].to_vec())
 }
 
-fn trim(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn trim(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     trim_impl(vm, args, true, true)
 }
-fn ltrim(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ltrim(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     trim_impl(vm, args, true, false)
 }
-fn rtrim(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rtrim(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     trim_impl(vm, args, false, true)
 }
 
@@ -797,7 +798,7 @@ fn str_replace_one(
     Some(out)
 }
 
-fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
+fn str_replace_impl(vm: &mut Vm, args: &mut CallArgs, ci: bool) -> Zval {
     let search = arg(args, 0);
     let replace = arg(args, 1);
     let subject = arg(args, 2);
@@ -875,21 +876,21 @@ fn str_replace_impl(vm: &mut Vm, args: &mut [Zval], ci: bool) -> Zval {
         }
     };
     if args.len() > 3 {
-        if let Zval::Ref(rf) = &args[3] {
+        if let Zval::Ref(rf) = &(*args.at(3)) {
             rf.set(Zval::Long(count));
         }
     }
     r
 }
 
-fn str_replace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn str_replace(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     str_replace_impl(vm, args, false)
 }
-fn str_ireplace(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn str_ireplace(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     str_replace_impl(vm, args, true)
 }
 
-fn str_pad(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn str_pad(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let len = l(args, 1, 0);
     let pad = if has_arg(args, 2) {
@@ -931,7 +932,7 @@ fn str_pad(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn str_split(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn str_split(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let n = l(args, 1, 1);
     if n < 1 {
@@ -944,7 +945,7 @@ fn str_split(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(st.chunks(n as usize).map(|c| zs(c.to_vec())).collect())
 }
 
-fn explode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn explode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let sep = s(args, 0);
     let st = s(args, 1);
     let limit = if has_arg(args, 2) {
@@ -988,7 +989,7 @@ fn explode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(parts.into_iter().map(zs).collect())
 }
 
-fn implode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn implode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a0 = arg(args, 0);
     let fname = vm.current_function_name();
     let both = format!(
@@ -1055,7 +1056,7 @@ fn isnewline(c: u8) -> bool {
     c == b'\n' || c == b'\r'
 }
 
-fn hebrev(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hebrev(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let max_chars = if has_arg(args, 1) { l(args, 1, 0) } else { 0 };
     let str_len = st.len();
@@ -1182,7 +1183,7 @@ fn hebrev(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn utf8_encode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn utf8_encode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let mut out = Vec::with_capacity(st.len() * 2);
     for &c in st.as_bytes() {
@@ -1263,7 +1264,7 @@ fn next_utf8_char(st: &[u8], pos: usize) -> (u32, usize, bool) {
     }
 }
 
-fn utf8_decode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn utf8_decode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let mut out = Vec::with_capacity(st.len());
     let mut i = 0;
@@ -1275,7 +1276,7 @@ fn utf8_decode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn strrev(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strrev(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut v = s(args, 0).to_vec();
     v.reverse();
     zs(v)
@@ -1301,11 +1302,11 @@ fn bin_ncmp(a: &[u8], b: &[u8], n: usize) -> i64 {
     (l1 > l2) as i64 - (l1 < l2) as i64
 }
 
-fn strcmp(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strcmp(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Long(bin_ncmp(&s(args, 0), &s(args, 1), usize::MAX))
 }
 
-fn strcasecmp(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strcasecmp(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a = s(args, 0);
     let c = s(args, 1);
     let n = a.len().min(c.len());
@@ -1322,7 +1323,7 @@ fn strcasecmp(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-fn strncmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strncmp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let n = l(args, 2, 0);
     if n < 0 {
         vm.arg_value_error(3, "must be greater than or equal to 0");
@@ -1331,7 +1332,7 @@ fn strncmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(bin_ncmp(&s(args, 0), &s(args, 1), n as usize))
 }
 
-fn strncasecmp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strncasecmp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let n = l(args, 2, 0);
     if n < 0 {
         vm.arg_value_error(3, "must be greater than or equal to 0");
@@ -1489,14 +1490,14 @@ pub fn strnatcmp_ex(a: &[u8], b: &[u8], fold: bool) -> i32 {
     }
 }
 
-fn strnatcmp(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strnatcmp(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Long(strnatcmp_ex(&s(args, 0), &s(args, 1), false) as i64)
 }
-fn strnatcasecmp(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strnatcasecmp(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Long(strnatcmp_ex(&s(args, 0), &s(args, 1), true) as i64)
 }
 
-fn substr_count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn substr_count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let h = s(args, 0);
     let n = s(args, 1);
     if n.is_empty() {
@@ -1535,7 +1536,7 @@ fn substr_count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(c)
 }
 
-fn strstr_impl(args: &[Zval], ci: bool) -> Zval {
+fn strstr_impl(args: &CallArgs, ci: bool) -> Zval {
     let h = s(args, 0);
     let n = s(args, 1);
     let before = b(args, 2, false);
@@ -1557,13 +1558,13 @@ fn strstr_impl(args: &[Zval], ci: bool) -> Zval {
     }
 }
 
-fn strstr(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strstr(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     strstr_impl(args, false)
 }
-fn stristr(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stristr(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     strstr_impl(args, true)
 }
-fn strrchr(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strrchr(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let h = s(args, 0);
     let n = s(args, 1);
     let c = n.first().copied().unwrap_or(0);
@@ -1578,7 +1579,7 @@ fn strrchr(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn chr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn chr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let n = l(args, 0, 0);
     if !(0..=255).contains(&n) {
         vm.deprecated(
@@ -1590,7 +1591,7 @@ fn chr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(vec![(n & 0xff) as u8])
 }
 
-fn ord(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ord(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     if st.len() != 1 {
         if st.is_empty() {
@@ -1605,7 +1606,7 @@ fn ord(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(st.first().copied().unwrap_or(0) as i64)
 }
 
-fn nl2br(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn nl2br(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let xhtml = b(args, 1, true);
     let br: &[u8] = if xhtml { b"<br />" } else { b"<br>" };
@@ -1674,7 +1675,7 @@ pub fn htmlspecialchars_bytes(st: &[u8], flags: i64, double_encode: bool) -> Vec
     out
 }
 
-fn htmlspecialchars_decode(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn htmlspecialchars_decode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     const DOCTYPE_MASK: i64 = 48;
     let st = s(args, 0);
     let flags = l(args, 1, 3 | 8);
@@ -2121,9 +2122,10 @@ fn write_upload(_filename: &[u8], data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn parse_str(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn parse_str(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let input = s(args, 0);
-    let Some(Zval::Ref(r)) = args.get(1) else {
+    let output = args.get(1);
+    let Some(Zval::Ref(r)) = output.as_deref() else {
         return Zval::Null;
     };
     // zend_try_array_init always installs a fresh array, discarding any
@@ -2134,7 +2136,7 @@ fn parse_str(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn addslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn addslashes(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(addslashes_str(s(args, 0).as_bytes()))
 }
 
@@ -2153,7 +2155,7 @@ pub(crate) fn addslashes_str(st: &[u8]) -> Vec<u8> {
     out
 }
 
-fn stripslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stripslashes(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let mut out = Vec::with_capacity(st.len());
     let mut i = 0;
@@ -2173,7 +2175,7 @@ fn stripslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn strtr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     // shortcut for empty string, before any warning
     if st.is_empty() {
@@ -2257,7 +2259,7 @@ fn strtr(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(st.iter().map(|&c| map[c as usize]).collect())
 }
 
-fn substr_replace(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let subj = arg(args, 0);
     let rep = arg(args, 1);
     let start = arg(args, 2);
@@ -2353,7 +2355,7 @@ fn substr_replace(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn wordwrap(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn wordwrap(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let text = s(args, 0);
     let width = l(args, 1, 75);
     let brk = if has_arg(args, 2) {
@@ -2442,7 +2444,7 @@ fn wordwrap(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn chunk_split(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn chunk_split(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let n = l(args, 1, 76);
     let end = if has_arg(args, 2) {
@@ -2479,7 +2481,7 @@ fn chunk_split(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn str_increment(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn str_increment(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     if st.is_empty() {
         vm.arg_value_error(1, "must not be empty");
@@ -2509,7 +2511,7 @@ fn str_increment(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(v)
 }
 
-fn str_decrement(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn str_decrement(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     if st.is_empty() {
         vm.arg_value_error(1, "must not be empty");
@@ -2554,7 +2556,7 @@ fn str_decrement(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(v)
 }
 
-fn bin2hex(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bin2hex(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let hex = b"0123456789abcdef";
     let mut out = Vec::with_capacity(st.len() * 2);
@@ -2565,7 +2567,7 @@ fn bin2hex(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn hex2bin(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn hex2bin(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     if st.len() % 2 != 0 {
         vm.warn("hex2bin(): Hexadecimal input string must have an even length");
@@ -2666,7 +2668,7 @@ pub fn conv_fp(format: u8, num: f64, precision: usize, dec_point: u8) -> (Vec<u8
     )
 }
 
-pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option<Vec<u8>> {
+pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &CallArgs, extra: i64) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(fmt.len() + 16);
     let mut i = 0;
     let mut currarg = 0usize;
@@ -2773,7 +2775,7 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                     max_missing = max_missing.max(wn as i64);
                     continue;
                 }
-                match args[wn].deref() {
+                match (*args.at(wn)).deref() {
                     Zval::Long(w) if (0..=i32::MAX as i64).contains(&w) => width = w as usize,
                     Zval::Long(_) => {
                         vm.value_error("Width must be between 0 and 2147483647");
@@ -2815,7 +2817,7 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
                         max_missing = max_missing.max(pn as i64);
                         continue;
                     }
-                    match args[pn].deref() {
+                    match (*args.at(pn)).deref() {
                         Zval::Long(p) if (-1..=i32::MAX as i64).contains(&p) => precision = p,
                         Zval::Long(_) => {
                             vm.value_error("Precision must be between -1 and 2147483647");
@@ -2890,7 +2892,7 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
             vm.value_error("Precision -1 is only supported for %g, %G, %h and %H");
             return None;
         }
-        let v = args[an].deref();
+        let v = (*args.at(an)).deref();
         match spec {
             b's' => {
                 let st = vm.to_zstr(&v)?;
@@ -3099,17 +3101,17 @@ pub fn php_sprintf(vm: &mut Vm, fmt: &[u8], args: &[Zval], extra: i64) -> Option
     Some(out)
 }
 
-fn sprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn sprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let f = s(args, 0);
-    match php_sprintf(vm, &f, &args[1..], 1) {
+    match php_sprintf(vm, &f, &args.slice(1..), 1) {
         Some(o) => zs(o),
         None => Zval::Null,
     }
 }
 
-fn printf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn printf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let f = s(args, 0);
-    match php_sprintf(vm, &f, &args[1..], 1) {
+    match php_sprintf(vm, &f, &args.slice(1..), 1) {
         Some(o) => {
             let n = o.len();
             vm.echo_bytes(&o);
@@ -3119,25 +3121,25 @@ fn printf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn vsprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn vsprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let f = s(args, 0);
     let a: Vec<Zval> = match arg(args, 1) {
         Zval::Arr(a) => a.values().cloned().collect(),
         _ => Vec::new(),
     };
-    match php_sprintf(vm, &f, &a, -1) {
+    match php_sprintf(vm, &f, &CallArgs::from(a), -1) {
         Some(o) => zs(o),
         None => Zval::Null,
     }
 }
 
-fn vprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn vprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let f = s(args, 0);
     let a: Vec<Zval> = match arg(args, 1) {
         Zval::Arr(a) => a.values().cloned().collect(),
         _ => Vec::new(),
     };
-    match php_sprintf(vm, &f, &a, -1) {
+    match php_sprintf(vm, &f, &CallArgs::from(a), -1) {
         Some(o) => {
             let n = o.len();
             vm.echo_bytes(&o);
@@ -3147,7 +3149,7 @@ fn vprintf(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn number_format(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn number_format(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let num = arg(args, 0);
     let dec = l(args, 1, 0);
     let dp = if has_arg(args, 2) && !arg(args, 2).is_null() {
@@ -3249,7 +3251,7 @@ pub fn number_format_bytes(num: f64, dec: i64, dp: &[u8], ts: &[u8]) -> Vec<u8> 
     out
 }
 
-fn str_word_count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn str_word_count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let fmt = l(args, 1, 0);
     let extra = if has_arg(args, 2) {
@@ -3326,12 +3328,12 @@ fn similar_text_impl(a: &[u8], b: &[u8]) -> usize {
     max + similar_text_impl(&a[..pa], &b[..pb]) + similar_text_impl(&a[pa + max..], &b[pb + max..])
 }
 
-fn similar_text(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn similar_text(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a = s(args, 0);
     let c = s(args, 1);
     let sim = similar_text_impl(&a, &c);
     if args.len() > 2 {
-        if let Zval::Ref(r) = &args[2] {
+        if let Zval::Ref(r) = &(*args.at(2)) {
             let pct = if a.len() + c.len() == 0 {
                 0.0
             } else {
@@ -3343,7 +3345,7 @@ fn similar_text(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(sim as i64)
 }
 
-fn levenshtein(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn levenshtein(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a = s(args, 0);
     let c = s(args, 1);
     let ins = l(args, 2, 1);
@@ -3376,11 +3378,11 @@ fn levenshtein(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(p1[c.len()])
 }
 
-fn ucwords_dummy(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn ucwords_dummy(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(s(args, 0).to_vec())
 }
 
-fn strpbrk(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strpbrk(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let cl = s(args, 1);
     if cl.is_empty() {
@@ -3393,7 +3395,7 @@ fn strpbrk(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn spn_impl(args: &[Zval], accept: bool) -> Zval {
+fn spn_impl(args: &CallArgs, accept: bool) -> Zval {
     let st = s(args, 0);
     let m = s(args, 1);
     let len = st.len() as i64;
@@ -3438,14 +3440,14 @@ fn spn_impl(args: &[Zval], accept: bool) -> Zval {
     Zval::Long(n as i64)
 }
 
-fn strspn(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strspn(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     spn_impl(args, true)
 }
-fn strcspn(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strcspn(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     spn_impl(args, false)
 }
 
-fn substr_compare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn substr_compare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let h = s(args, 0);
     let n = s(args, 1);
     let off = l(args, 2, 0);
@@ -3489,7 +3491,7 @@ fn substr_compare(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     })
 }
 
-fn quotemeta(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn quotemeta(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let mut out = Vec::new();
     for &c in st.iter() {
@@ -3501,7 +3503,7 @@ fn quotemeta(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn addcslashes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn addcslashes(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let m = s(args, 1);
     let mask = char_mask(vm, &m);
@@ -3530,7 +3532,7 @@ fn addcslashes(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn stripcslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn stripcslashes(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let mut out = Vec::new();
     let mut i = 0;
@@ -3580,7 +3582,7 @@ fn stripcslashes(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn strip_tags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn strip_tags(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let allow = match args.get(1).map(|v| v.deref()) {
         Some(Zval::Arr(a)) => {
@@ -3877,7 +3879,7 @@ pub(crate) fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>, allow_tag_spaces: b
     rp
 }
 
-fn str_word_dummy(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn str_word_dummy(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
@@ -3887,7 +3889,7 @@ thread_local! {
     static PREV_TV: std::cell::Cell<(i64, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-fn uniqid(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn uniqid(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     use std::time::{SystemTime, UNIX_EPOCH};
     PREV_TV.with(|p| {
         loop {
@@ -3912,7 +3914,7 @@ fn uniqid(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(out)
 }
 
-fn str_rot13(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn str_rot13(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(s(args, 0)
         .iter()
         .map(|c| match c {
@@ -3923,11 +3925,11 @@ fn str_rot13(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
         .collect())
 }
 
-fn str_word_count_unused(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn str_word_count_unused(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-fn count_chars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn count_chars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let mode = l(args, 1, 0);
     let mut counts = [0i64; 256];
@@ -3958,7 +3960,7 @@ fn count_chars(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn str_shuffle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn str_shuffle(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut v = s(args, 0).to_vec();
     // php_binary_string_shuffle() over the default engine
     let mut src = super::random::GlobalEngine;
@@ -3968,7 +3970,7 @@ fn str_shuffle(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zs(v)
 }
 
-fn md5_dummy(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn md5_dummy(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 

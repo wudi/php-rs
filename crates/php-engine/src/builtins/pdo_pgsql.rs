@@ -7,6 +7,7 @@
 //! in this module, because the pgsql scanner (dollar quoting, `??` escapes,
 //! `E''` strings) is driver-specific behaviour.
 
+use crate::args::Arguments as CallArgs;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
@@ -2387,7 +2388,7 @@ fn pgsql_this(vm: &mut Vm) -> Option<(Rc<Db>, Rc<PgsqlDb>)> {
     Some((db, sh))
 }
 
-pub fn escape_identifier(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn escape_identifier(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = enter(vm);
     let Some((_db, sh)) = pgsql_this(vm) else {
         return Zval::Null;
@@ -2576,7 +2577,7 @@ fn copy_query(
     q
 }
 
-fn copy_common(vm: &mut Vm, args: &mut [Zval], kind: CopyKind) -> Zval {
+fn copy_common(vm: &mut Vm, args: &mut CallArgs, kind: CopyKind) -> Zval {
     let _g = enter(vm);
     let Some((db, sh)) = pgsql_this(vm) else {
         return Zval::Null;
@@ -2730,23 +2731,23 @@ enum CopyKind {
     ToFile,
 }
 
-pub fn copy_from_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn copy_from_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     copy_common(vm, args, CopyKind::FromArray)
 }
 
-pub fn copy_from_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn copy_from_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     copy_common(vm, args, CopyKind::FromFile)
 }
 
-pub fn copy_to_array(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn copy_to_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     copy_common(vm, args, CopyKind::ToArray)
 }
 
-pub fn copy_to_file(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn copy_to_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     copy_common(vm, args, CopyKind::ToFile)
 }
 
-pub fn lob_create(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+pub fn lob_create(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = enter(vm);
     let Some((_db, sh)) = pgsql_this(vm) else {
         return Zval::Null;
@@ -2760,7 +2761,7 @@ pub fn lob_create(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-pub fn lob_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn lob_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = enter(vm);
     let oid_str = vm.zval_to_bytes_silent(&arg(args, 0));
     let mode_str = if has_arg(args, 1) {
@@ -2786,7 +2787,7 @@ pub fn lob_open(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-pub fn lob_unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn lob_unlink(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = enter(vm);
     let oid_str = vm.zval_to_bytes_silent(&arg(args, 0));
     let oid = atol(&oid_str) as c_uint;
@@ -2801,7 +2802,7 @@ pub fn lob_unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(false)
 }
 
-pub fn get_notify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn get_notify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _g = enter(vm);
     let Some((db, sh)) = pgsql_this(vm) else {
         return Zval::Null;
@@ -2887,7 +2888,7 @@ pub fn get_notify(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-pub fn get_pid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+pub fn get_pid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let _g = enter(vm);
     let Some((_db, sh)) = pgsql_this(vm) else {
         return Zval::Null;
@@ -2895,7 +2896,7 @@ pub fn get_pid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(unsafe { PQbackendPID(sh.conn.get()) } as i64)
 }
 
-pub fn set_notice_callback(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+pub fn set_notice_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_db, sh)) = pgsql_this(vm) else {
         return Zval::Null;
     };

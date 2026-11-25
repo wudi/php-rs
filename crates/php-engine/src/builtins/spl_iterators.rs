@@ -4,6 +4,7 @@
 //! `spl_recursive_it_object` (RecursiveIteratorIterator / RecursiveTreeIterator).
 //! Both forward their work to the wrapped inner iterator by name.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::pcre::Pce;
@@ -370,7 +371,7 @@ fn vm_str(v: &Zval) -> Vec<u8> {
 
 // ---- spl_dual_it_construct ------------------------------------------------------------------
 
-fn dit_construct(vm: &mut Vm, args: &mut [Zval], dit_type: i32) {
+fn dit_construct(vm: &mut Vm, args: &mut CallArgs, dit_type: i32) {
     let Some(this) = this_obj(vm) else { return };
     let base = vm.current_function_name();
     let base = base.split("::").next().unwrap_or("").to_string();
@@ -468,7 +469,7 @@ fn dit_construct(vm: &mut Vm, args: &mut [Zval], dit_type: i32) {
                 && !o.ce().is_subclass_of_name(b"iterator")
                 && let Some(name) = args.get(1).filter(|v| !v.is_null())
             {
-                let n = vm.to_zstr(name).unwrap_or_default();
+                let n = vm.to_zstr(&name).unwrap_or_default();
                 let ok = vm
                     .find_class(&n)
                     .filter(|t| o.ce().instance_of(t) && t.is_subclass_of_name(b"traversable"));
@@ -524,69 +525,69 @@ fn generator_open(vm: &mut Vm, inner: &ZObj) -> bool {
 
 // ---- IteratorIterator -----------------------------------------------------------------------
 
-fn construct_iterator_iterator(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct_iterator_iterator(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     dit_construct(vm, args, DIT_ITERATOR_ITERATOR);
     Zval::Null
 }
 
-fn construct_filter(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     dit_construct(vm, args, DIT_DEFAULT);
     Zval::Null
 }
 
-fn construct_callback_filter(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct_callback_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     dit_construct(vm, args, DIT_CALLBACK_FILTER);
     Zval::Null
 }
 
-fn construct_recursive_callback_filter(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct_recursive_callback_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     dit_construct(vm, args, DIT_RECURSIVE_CALLBACK_FILTER);
     Zval::Null
 }
 
-fn construct_limit(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct_limit(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     dit_construct(vm, args, DIT_LIMIT);
     Zval::Null
 }
 
-fn construct_caching(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct_caching(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     dit_construct(vm, args, DIT_CACHING);
     Zval::Null
 }
 
-fn construct_recursive_caching(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct_recursive_caching(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     dit_construct(vm, args, DIT_RECURSIVE_CACHING);
     Zval::Null
 }
 
-fn construct_norewind(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct_norewind(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     dit_construct(vm, args, DIT_NOREWIND);
     Zval::Null
 }
 
-fn construct_infinite(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct_infinite(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     dit_construct(vm, args, DIT_INFINITE);
     Zval::Null
 }
 
-fn construct_regex(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct_regex(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     dit_construct(vm, args, DIT_REGEX);
     Zval::Null
 }
 
-fn construct_recursive_regex(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn construct_recursive_regex(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     dit_construct(vm, args, DIT_RECURSIVE_REGEX);
     Zval::Null
 }
 
-fn get_inner_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_inner_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
     with_dit(&o, |d| d.inner.clone()).unwrap_or(Zval::Null)
 }
 
-fn ii_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ii_rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -597,14 +598,14 @@ fn ii_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn ii_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ii_valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
     Zval::Bool(with_dit(&o, |d| !d.current_data.is_undef()).unwrap_or(false))
 }
 
-fn ii_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ii_key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -614,7 +615,7 @@ fn ii_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         .unwrap_or(Zval::Null)
 }
 
-fn ii_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ii_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -623,7 +624,7 @@ fn ii_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         .unwrap_or(Zval::Null)
 }
 
-fn ii_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn ii_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -658,7 +659,7 @@ fn filter_fetch(vm: &mut Vm, this: &ZObj) {
     with_dit(this, dit_free);
 }
 
-fn filter_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn filter_rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -667,7 +668,7 @@ fn filter_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn filter_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn filter_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -676,7 +677,7 @@ fn filter_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn has_children_inner(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn has_children_inner(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -701,7 +702,7 @@ fn make_child(vm: &mut Vm, ce: &Rc<ClassEntry>, args: Vec<Zval>) -> Zval {
     Zval::Obj(n)
 }
 
-fn get_children_inner(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_children_inner(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -718,7 +719,7 @@ fn get_children_inner(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     make_child(vm, &ce, vec![children])
 }
 
-fn recursive_callback_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn recursive_callback_get_children(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -740,7 +741,7 @@ fn recursive_callback_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     make_child(vm, &ce, vec![children, cb.unwrap_or(Zval::Null)])
 }
 
-fn callback_accept(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn callback_accept(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -767,7 +768,7 @@ fn callback_accept(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 // ---- ParentIterator -------------------------------------------------------------------------
 
-fn parent_accept(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn parent_accept(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     has_children_inner(vm, args)
 }
 
@@ -829,7 +830,7 @@ fn limit_seek(vm: &mut Vm, d: &mut DitData, pos: i64) {
     }
 }
 
-fn limit_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn limit_rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -841,7 +842,7 @@ fn limit_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn limit_valid_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn limit_valid_m(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -854,7 +855,7 @@ fn limit_valid_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     )
 }
 
-fn limit_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn limit_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -867,7 +868,7 @@ fn limit_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn limit_seek_m(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn limit_seek_m(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let pos = to_long(&arg(args, 0));
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
@@ -879,7 +880,7 @@ fn limit_seek_m(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn limit_get_position(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn limit_get_position(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -961,7 +962,7 @@ fn caching_next(vm: &mut Vm, this: &ZObj) {
     with_dit(this, |d| dit_next(vm, d, false));
 }
 
-fn caching_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn caching_rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -973,14 +974,14 @@ fn caching_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn caching_valid_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn caching_valid_m(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
     Zval::Bool(with_dit(&o, |d| d.caching_flags & CIT_VALID != 0).unwrap_or(false))
 }
 
-fn caching_next_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn caching_next_m(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -988,7 +989,7 @@ fn caching_next_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn caching_has_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn caching_has_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1010,7 +1011,7 @@ fn cit_cache_error(vm: &mut Vm, this: &ZObj) -> bool {
     false
 }
 
-fn caching_to_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn caching_to_string(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1040,7 +1041,7 @@ fn caching_to_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     )
 }
 
-fn caching_offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn caching_offset_set(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let key = sym_key(&arg(args, 0));
     let val = arg(args, 1);
     let Some(o) = checked_dit(vm) else {
@@ -1057,7 +1058,7 @@ fn caching_offset_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn caching_offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn caching_offset_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let key = sym_key(&arg(args, 0));
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
@@ -1079,7 +1080,7 @@ fn caching_offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn caching_offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn caching_offset_unset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let key = sym_key(&arg(args, 0));
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
@@ -1095,7 +1096,7 @@ fn caching_offset_unset(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn caching_offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn caching_offset_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let key = sym_key(&arg(args, 0));
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
@@ -1106,7 +1107,7 @@ fn caching_offset_exists(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(with_dit(&o, |d| d.zcache.contains_key(&key)).unwrap_or(false))
 }
 
-fn caching_get_cache(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn caching_get_cache(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1116,14 +1117,14 @@ fn caching_get_cache(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Arr(with_dit(&o, |d| d.zcache.clone()).unwrap())
 }
 
-fn caching_get_flags(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn caching_get_flags(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
     Zval::Long(with_dit(&o, |d| d.caching_flags).unwrap_or(0))
 }
 
-fn caching_set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn caching_set_flags(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let flags = to_long(&arg(args, 0));
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
@@ -1156,7 +1157,7 @@ fn caching_set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn caching_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn caching_count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1166,14 +1167,14 @@ fn caching_count(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Long(with_dit(&o, |d| d.zcache.len() as i64).unwrap_or(0))
 }
 
-fn recursive_caching_has_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn recursive_caching_has_children(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
     Zval::Bool(with_dit(&o, |d| !d.zchildren.is_undef()).unwrap_or(false))
 }
 
-fn recursive_caching_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn recursive_caching_get_children(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1185,18 +1186,18 @@ fn recursive_caching_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 // ---- NoRewindIterator / InfiniteIterator ----------------------------------------------------
 
-fn norewind_rewind(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn norewind_rewind(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-fn norewind_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn norewind_valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
     Zval::Bool(with_dit(&o, |d| dit_valid(vm, d)).unwrap_or(false))
 }
 
-fn norewind_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn norewind_key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1208,7 +1209,7 @@ fn norewind_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn norewind_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn norewind_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1218,7 +1219,7 @@ fn norewind_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         .unwrap_or(Zval::Null)
 }
 
-fn norewind_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn norewind_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1226,7 +1227,7 @@ fn norewind_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn infinite_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn infinite_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1294,7 +1295,7 @@ fn append_fetch(vm: &mut Vm, d: &mut DitData) {
     dit_fetch(vm, d, false);
 }
 
-fn construct_append(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn construct_append(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(this) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -1323,7 +1324,7 @@ fn construct_append(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn append_append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn append_append(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let it = arg(args, 0);
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
@@ -1362,7 +1363,7 @@ fn append_append(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn append_current_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn append_current_m(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1373,7 +1374,7 @@ fn append_current_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn append_rewind_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn append_rewind_m(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1386,14 +1387,14 @@ fn append_rewind_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn append_valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn append_valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
     Zval::Bool(with_dit(&o, |d| !d.current_data.is_undef()).unwrap_or(false))
 }
 
-fn append_next_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn append_next_m(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1406,7 +1407,7 @@ fn append_next_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn append_get_iterator_index(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn append_get_iterator_index(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1417,7 +1418,7 @@ fn append_get_iterator_index(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn append_get_array_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn append_get_array_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1429,7 +1430,7 @@ fn append_get_array_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 // ---- RegexIterator --------------------------------------------------------------------------
 
-fn regex_get_regex(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn regex_get_regex(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1440,14 +1441,14 @@ fn regex_get_regex(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     )
 }
 
-fn regex_get_mode(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn regex_get_mode(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
     Zval::Long(with_dit(&o, |d| d.regex_mode).unwrap_or(0))
 }
 
-fn regex_set_mode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn regex_set_mode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mode = to_long(&arg(args, 0));
     if !(0..REGIT_MODE_MAX).contains(&mode) {
         vm.arg_value_error(1, REGEX_MODE_MSG);
@@ -1460,14 +1461,14 @@ fn regex_set_mode(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn regex_get_flags(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn regex_get_flags(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
     Zval::Long(with_dit(&o, |d| d.regex_flags).unwrap_or(0))
 }
 
-fn regex_set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn regex_set_flags(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let flags = to_long(&arg(args, 0));
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
@@ -1476,14 +1477,14 @@ fn regex_set_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn regex_get_preg_flags(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn regex_get_preg_flags(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
     Zval::Long(with_dit(&o, |d| d.regex_preg_flags).unwrap_or(0))
 }
 
-fn regex_set_preg_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn regex_set_preg_flags(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let flags = to_long(&arg(args, 0));
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
@@ -1492,7 +1493,7 @@ fn regex_set_preg_flags(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn regex_accept(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn regex_accept(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1574,7 +1575,7 @@ fn regex_accept(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     ret
 }
 
-fn recursive_regex_accept(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn recursive_regex_accept(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1594,7 +1595,7 @@ fn recursive_regex_accept(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn recursive_regex_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn recursive_regex_get_children(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_dit(vm) else {
         return Zval::Null;
     };
@@ -1631,20 +1632,20 @@ fn recursive_regex_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 
 // ---- EmptyIterator --------------------------------------------------------------------------
 
-fn empty_noop(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn empty_noop(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
-fn empty_valid(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn empty_valid(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Bool(false)
 }
-fn empty_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn empty_key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     vm.throw_error(
         "BadMethodCallException",
         "Accessing the key of an EmptyIterator",
     );
     Zval::Null
 }
-fn empty_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn empty_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     vm.throw_error(
         "BadMethodCallException",
         "Accessing the value of an EmptyIterator",
@@ -2149,7 +2150,7 @@ fn rii_rewind_ex(vm: &mut Vm, o: &ZObj) {
     rii_move_forward(vm, o);
 }
 
-fn rii_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rii_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(this) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2235,7 +2236,7 @@ fn rii_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn rii_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rii_rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_rii(vm) else {
         return Zval::Null;
     };
@@ -2243,7 +2244,7 @@ fn rii_rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn rii_valid_m(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rii_valid_m(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_rii(vm) else {
         return Zval::Null;
     };
@@ -2288,21 +2289,21 @@ fn rii_current_at(vm: &mut Vm, o: &ZObj) -> Zval {
         .unwrap_or(Zval::Null)
 }
 
-fn rii_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rii_key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_rii(vm) else {
         return Zval::Null;
     };
     rii_key_at(vm, &o)
 }
 
-fn rii_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rii_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_rii(vm) else {
         return Zval::Null;
     };
     rii_current_at(vm, &o)
 }
 
-fn rii_next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rii_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_rii(vm) else {
         return Zval::Null;
     };
@@ -2348,14 +2349,14 @@ pub(crate) fn fe_call(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Zval> {
     vm.call_method_by_name(&Zval::Obj(o.clone()), name, Vec::new())
 }
 
-fn rii_get_depth(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rii_get_depth(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_rii(vm) else {
         return Zval::Null;
     };
     Zval::Long(cur_level(&o) as i64)
 }
 
-fn rii_get_sub_iterator(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rii_get_sub_iterator(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2386,7 +2387,7 @@ fn rii_get_sub_iterator(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn rii_get_inner_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rii_get_inner_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_rii(vm) else {
         return Zval::Null;
     };
@@ -2399,7 +2400,7 @@ fn rii_get_inner_iterator(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
-fn rii_set_max_depth(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rii_set_max_depth(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let d = if has_arg(args, 0) {
         to_long(&arg(args, 0))
     } else {
@@ -2418,7 +2419,7 @@ fn rii_set_max_depth(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn rii_get_max_depth(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rii_get_max_depth(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_rii(vm) else {
         return Zval::Null;
     };
@@ -2428,7 +2429,7 @@ fn rii_get_max_depth(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn rii_call_has_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rii_call_has_children(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2444,7 +2445,7 @@ fn rii_call_has_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     call_sub(vm, &o, b"haschildren").unwrap_or(Zval::Bool(false))
 }
 
-fn rii_call_get_children(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rii_call_get_children(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_rii(vm) else {
         return Zval::Null;
     };
@@ -2491,7 +2492,7 @@ fn tree_entry(vm: &mut Vm, o: &ZObj) -> Option<ZStr> {
     vm.to_zstr(&data)
 }
 
-fn tree_current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn tree_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2521,7 +2522,7 @@ fn tree_postfix(o: &ZObj) -> ZStr {
     with_rii(o, |r| r.postfix.clone()).unwrap_or_else(ZStr::empty)
 }
 
-fn tree_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn tree_key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = checked_rii(vm) else {
         return Zval::Null;
     };
@@ -2542,7 +2543,7 @@ fn tree_key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(s))
 }
 
-fn tree_get_prefix(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn tree_get_prefix(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2553,7 +2554,7 @@ fn tree_get_prefix(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Str(tree_prefix(vm, &o))
 }
 
-fn tree_set_postfix(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn tree_set_postfix(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = match &arg(args, 0) {
         Zval::Str(s) => s.clone(),
         x => vm.to_zstr(x).unwrap_or_default(),
@@ -2566,7 +2567,7 @@ fn tree_set_postfix(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn tree_get_postfix(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn tree_get_postfix(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2577,7 +2578,7 @@ fn tree_get_postfix(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Str(tree_postfix(&o))
 }
 
-fn tree_set_prefix_part(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn tree_set_prefix_part(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let part = to_long(&arg(args, 0));
     let v = match &arg(args, 1) {
         Zval::Str(s) => s.clone(),
@@ -2595,7 +2596,7 @@ fn tree_set_prefix_part(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn tree_get_entry(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn tree_get_entry(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
@@ -2606,13 +2607,13 @@ fn tree_get_entry(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Str(tree_entry(vm, &o).unwrap_or_else(ZStr::empty))
 }
 
-fn noop(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn noop(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
 // ---- registry -------------------------------------------------------------------------------
 
-type H = fn(&mut Vm, &mut [Zval]) -> Zval;
+type H = fn(&mut Vm, &mut CallArgs) -> Zval;
 
 const II_METHODS: &[(&str, H)] = &[
     ("__construct", construct_iterator_iterator),

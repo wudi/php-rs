@@ -419,8 +419,11 @@ fn zval_key(v: &Zval, out: &mut Vec<Key>) {
 }
 
 fn frame_children(f: &crate::vm::Frame, out: &mut Vec<Key>) {
-    for v in f.slots.iter().chain(f.args.iter()) {
+    for v in &f.slots {
         zval_key(v, out);
+    }
+    for v in &f.args {
+        zval_key(&v, out);
     }
     if let Some(t) = &f.this {
         out.push(Key::Obj(t.as_ptr()));

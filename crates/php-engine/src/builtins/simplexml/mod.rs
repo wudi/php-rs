@@ -23,6 +23,7 @@
 
 #![allow(non_camel_case_types, dead_code)]
 
+use crate::args::Arguments as CallArgs;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -347,7 +348,7 @@ pub fn wrap_doc(
 
 use crate::builtins::arg;
 
-fn arg_class(vm: &mut Vm, a: &[Zval]) -> Option<Rc<crate::class::ClassEntry>> {
+fn arg_class(vm: &mut Vm, a: &CallArgs) -> Option<Rc<crate::class::ClassEntry>> {
     match arg(a, 1) {
         Zval::Null => vm.find_class(b"SimpleXMLElement"),
         Zval::Obj(o) => Some(o.ce().clone()),
@@ -369,7 +370,7 @@ fn arg_class(vm: &mut Vm, a: &[Zval]) -> Option<Rc<crate::class::ClassEntry>> {
     }
 }
 
-pub fn load_string(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn load_string(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let data = dom::zstr_bytes(vm, &arg(a, 0));
     if data.len() > std::os::raw::c_int::MAX as usize {
         vm.arg_value_error(1, "is too long");
@@ -404,7 +405,7 @@ pub fn load_string(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     }
 }
 
-pub fn load_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn load_file(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let name = dom::zstr_bytes(vm, &arg(a, 0));
     let ns = dom::zstr_bytes(vm, &arg(a, 3));
     let options = crate::vm::ops::to_long(&arg(a, 2));
@@ -440,7 +441,7 @@ pub fn load_file(vm: &mut Vm, a: &mut [Zval]) -> Zval {
 }
 
 /// `simplexml_import_dom`: wrap the *same* `xmlNodePtr` the dom object holds.
-pub fn import_dom(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+pub fn import_dom(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let v = arg(a, 0);
     let Zval::Obj(obj) = &v else {
         vm.arg_type_error(1, "must be of type object");

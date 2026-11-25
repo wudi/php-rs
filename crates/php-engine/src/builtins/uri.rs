@@ -3,6 +3,7 @@
 //! RFC 3986 uses fluent-uri for syntax and Rust component handling to preserve
 //! PHP's raw and normalized representations. WHATWG URLs use lexbor.
 
+use crate::args::Arguments as CallArgs;
 use std::cell::Cell;
 use std::ffi::{CStr, c_void};
 use std::os::raw::{c_char, c_uint};
@@ -268,8 +269,8 @@ fn assign_ref(vm: &mut Vm, slot: &Zval, v: &Zval) -> bool {
 /// The by-ref `&$errors` / `&$softErrors` argument was passed by the caller.
 /// `prepare_builtin_args` always fills the stub's `null` default, so presence
 /// has to be read off the zval kind rather than off the argument count.
-fn want_errors(args: &[Zval], idx: usize) -> bool {
-    matches!(args.get(idx), Some(Zval::Ref(_)))
+fn want_errors(args: &CallArgs, idx: usize) -> bool {
+    matches!(args.get(idx).as_deref(), Some(Zval::Ref(_)))
 }
 
 /// `Z_CE_P(ZEND_THIS)` for a static call, `Z_OBJCE_P(ZEND_THIS)` otherwise.
@@ -1136,7 +1137,7 @@ fn to_string_method(vm: &mut Vm, mode: Mode) -> Zval {
     }
 }
 
-fn equals_impl(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn equals_impl(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
@@ -1170,7 +1171,7 @@ fn equals_impl(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(sa == sb)
 }
 
-fn serialize_method(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn serialize_method(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
@@ -1190,7 +1191,7 @@ fn serialize_method(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     )
 }
 
-fn unserialize_method(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+fn unserialize_method(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
@@ -1240,7 +1241,7 @@ fn unserialize_method(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn debug_info_method(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn debug_info_method(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
@@ -1318,7 +1319,7 @@ pub(crate) fn http_parser_accepts(vm: &mut Vm, path: &[u8], parser: HttpParser) 
     }
 }
 
-fn rfc_parse_static(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rfc_parse_static(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = bytes_of(&arg(args, 0));
     let base = rfc_base(&arg(args, 1));
     let Some(parsed) = rfc_parse(vm, &data, base.as_ref(), true) else {
@@ -1327,7 +1328,7 @@ fn rfc_parse_static(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     rfc_finish(vm, parsed)
 }
 
-fn rfc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rfc_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
@@ -1347,7 +1348,7 @@ fn rfc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn rfc_resolve(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn rfc_resolve(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
@@ -1367,7 +1368,7 @@ fn rfc_resolve(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 macro_rules! readers {
     ($($f:ident => ($c:expr, $m:expr)),* $(,)?) => {
         $(
-            fn $f(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+            fn $f(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
                 read_component(vm, $c, $m)
             }
         )*
@@ -1377,7 +1378,7 @@ macro_rules! readers {
 macro_rules! writers {
     ($($f:ident => $c:expr),* $(,)?) => {
         $(
-            fn $f(vm: &mut Vm, a: &mut [Zval]) -> Zval {
+            fn $f(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                 let v = arg(a, 0);
                 write_component(vm, $c, v)
             }
@@ -1432,11 +1433,11 @@ writers! {
     w_with_fragment => Comp::Fragment,
 }
 
-fn wg_equals(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn wg_equals(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     equals_impl(vm, args)
 }
 
-fn wg_parse_static(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn wg_parse_static(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // `php_uri_instantiate_uri` creates the result object before parsing, so
     // any validation errors built during the parse get later handles.
     let Some(ce) = called_class(vm, WHATWG_URL) else {
@@ -1451,7 +1452,7 @@ fn wg_parse_static(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let r = wg_parse(vm, &data, base, true, want);
     if want {
         if let Some(e) = &r.errors {
-            if !assign_ref(vm, &args[2], e) {
+            if !assign_ref(vm, &(*args.at(2)), e) {
                 return Zval::Null;
             }
         }
@@ -1463,7 +1464,7 @@ fn wg_parse_static(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn wg_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn wg_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
@@ -1483,7 +1484,7 @@ fn wg_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     if want {
         if let Some(e) = &r.errors {
-            if !assign_ref(vm, &args[2], e) {
+            if !assign_ref(vm, &(*args.at(2)), e) {
                 return Zval::Null;
             }
         }
@@ -1505,7 +1506,7 @@ fn wg_base_ptr(z: &Zval) -> Option<*const ffi::LxbUrl> {
     .filter(|p| !p.is_null())
 }
 
-fn wg_resolve(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn wg_resolve(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
@@ -1523,7 +1524,7 @@ fn wg_resolve(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
     if want {
         if let Some(e) = &r.errors {
-            if !assign_ref(vm, &args[1], e) {
+            if !assign_ref(vm, &(*args.at(1)), e) {
                 return Zval::Null;
             }
         }
@@ -1535,7 +1536,7 @@ fn wg_resolve(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Obj(o)
 }
 
-fn w_to_ascii_string(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn w_to_ascii_string(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
@@ -1546,7 +1547,7 @@ fn w_to_ascii_string(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(s))
 }
 
-fn w_to_unicode_string(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn w_to_unicode_string(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
@@ -1560,7 +1561,7 @@ fn w_to_unicode_string(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
 // ---- exception / enum classes -----------------------------------------------------------
 
 /// `Uri\WhatWg\InvalidUrlException::__construct`.
-fn invalid_url_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn invalid_url_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
@@ -1621,7 +1622,7 @@ fn is_list_of_validation_errors(vm: &mut Vm, a: &ZArray) -> bool {
 }
 
 /// `Uri\WhatWg\UrlValidationError::__construct`.
-fn validation_error_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn validation_error_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
@@ -1685,11 +1686,11 @@ pub static RFC3986_URI: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-fn r_to_string(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn r_to_string(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     to_string_method(vm, Mode::Ascii)
 }
 
-fn r_to_raw_string(vm: &mut Vm, _a: &mut [Zval]) -> Zval {
+fn r_to_raw_string(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     to_string_method(vm, Mode::Raw)
 }
 

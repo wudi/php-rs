@@ -151,6 +151,38 @@ Append stores the allocated key/identity once; resolving it again must not appen
 another element. Arrays need safe interior mutation for collector dismantling;
 do not cast a shared Rc payload to mutable storage.
 
+Source confirmation: `zend_undefined_index_write` and `slow_index_convert_w`
+(`Zend/zend_execute.c`, pinned revision, around lines 2527 and 2716) explicitly
+increment the HashTable refcount around diagnostics and require the decremented
+count to be exactly one. These diagnostic pins are part of Zend's contract and
+must affect COW/validity checks. Rust-only read views must not add another PHP
+owner. The existing `array_offset_capture.php` and
+`offset_float_handler_destroys.php` cases cover capture/replacement during these
+callbacks. Re-lookup after diagnostics is required; never reuse an earlier bucket
+address after deletion/reinsertion.
+
+The next implementation experiment is a promotable slot representation:
+`Inline(Zval)` for ordinary buckets and a stable shared cell when a writable
+location escapes. First prove its size/alignment remain compatible with the
+current 16-byte value field. A compile-only prototype using the actual Zval
+type confirms the proposed enum is 16 bytes with 8-byte alignment on this
+64-bit macOS build; this is not yet an integration or other-target guarantee.
+Inline reads may borrow the immutable table;
+promoted reads retain immutable value versions, as Arguments does. COW copies
+must copy the value into a fresh slot, including `dup_bucket_val`'s reference
+unwrapping rule, rather than sharing the writable cell. Deletion must retire a
+cell and leave an independent tombstone; a late write to an old handle must not
+resurrect that bucket or silently bind to a reinserted key.
+
+Frame and declared-property locations can initially use checked owner identity
+plus slot index, with short VM-owned read/update operations. This may preserve
+their hot Vec storage instead of putting every CV/property in a separate Rc.
+Reacquire the location after each callback, and retain exact backing owners where
+Zend does. The prototype must demonstrate the diagnostic guards and dynamic
+property deletion/reinsertion behavior before this choice is adopted. If layout
+cannot be preserved, introduce explicit allocation tickets for changed owners;
+do not waive the OOM/usage gates.
+
 Migrate basic frame/reference locations, array writes, object/static properties,
 then assignment/compound/incdec/unset consumers. Remove `Loc::Ptr`, `follow` raw
 pointer APIs and `Keep` manual drops only after every consumer has migrated.
@@ -192,7 +224,21 @@ pointer headers and `#[global_allocator]` only after coverage is complete.
 
 Native-stack suspension currently retains Rust call chains, including builtin
 and destructor callbacks. Saving PHP frames alone does not replace that contract.
-First make suspension an explicit execution result and introduce owned
+
+First prototype an owned-state transfer with a scoped execution wrapper: a boxed
+VmState belongs to exactly the running wrapper, a suspended wrapper holds None,
+and resume/suspend explicitly transfer ownership of that box. Each coroutine's
+wrapper borrows its Yielder directly from the coroutine entry closure rather
+than storing a raw yielder pointer in FiberData. Safe VM operations must end
+field borrows before switching; the preceding slot/argument work establishes
+that prerequisite. This may retain native stacks without a full CPS rewrite.
+Prove nested/out-of-order switches, ordinary and GC fibers, panic/disposal paths,
+stack/error-reporting restoration and all C callback captures. In particular,
+foreign callbacks must reach the currently active wrapper and reject an inactive
+one; do not assume a pointer captured by an earlier foreign call stays active.
+
+If that prototype cannot express the required lifetimes safely, make suspension
+an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
 records the next action and owned values, never a borrowed VM field.
 
@@ -203,14 +249,46 @@ handler must either produce a continuation or complete synchronously under a
 documented non-suspending contract matching PHP. Do not reject currently supported
 suspension merely to satisfy the type checker.
 
-Prototype the driver on ordinary calls, then PHP fibers, then suspended native
+Prototype any continuation driver on ordinary calls, then PHP fibers, then suspended native
 callbacks and GC destructor fibers. Preserve reflection/backtraces, exception
 propagation, stack-limit semantics, bailout and abandoned-request cleanup.
 Delete raw `ContextTransfer.vm` and stored yielder pointers when all suspension
 paths use the driver. Retain a native-stack dependency only if its safe API can
 support the resulting ownership model without first-party pointer workarounds.
 
-### 7. Close the external ABI boundary and enforce it
+### 7. Replace C-style Rust ports, including fileinfo
+
+The fileinfo implementation is a Rust port, not a linked libmagic provider:
+`third_party/fileinfo/` contains the magic database and license, and build.rs
+does not compile a fileinfo C implementation. Its internal `unsafe extern "C"`
+functions are not exempt merely because their names or signatures look foreign.
+The same rule applies to any other Rust algorithm inside an FFI-heavy module.
+
+Replace `magic_set`'s Rust-owned raw pointers with an owned MagicState handle:
+typed rule-database ownership, Vec continuation levels, byte buffers and owned
+saved-output values. Replace database allocation/reallocation and pointer-linked
+rule traversal with checked ranges and indices. Decode the v19 database's fixed
+432-byte wire records with checked byte access; do not cast arbitrary database
+bytes into Rust structs or access Rust unions unsafely. Reuse the current rule
+algorithms and database rather than substituting a different MIME detector.
+
+Convert buffer, CDF, output, formatting, named/indirect matching and detector
+APIs to references, owned results and bounded slices. Safe DER/text/encoding
+parsers already present should remain the core of their adapters. Remove unused
+C-shaped internal export wrappers after checking actual call sites. Keep only
+genuine PCRE2, OS I/O/time and C formatting/numeric-conversion boundaries unsafe.
+The blanket unsafe-op allowance in fileinfo must disappear.
+
+Preserve native allocation accounting: the old state/database/buffer allocations
+often use libc malloc and bypass PHP request accounting. Their safe Rust
+replacements must not accidentally become PHP heap charges. Keep the FinfoObj
+handle pointer-sized and release any state borrow before stream-wrapper or PHP
+diagnostic callbacks. Reentrant reconstruction/flag changes require explicit
+state identity and lifetime handling. Establish a complete fileinfo-suite
+baseline before changing this subsystem, then compare per-test verdicts and
+custom databases, CDF/DER/binary probes, errors, flags and stream callbacks.
+
+### 8. Close the external ABI boundary and enforce it
 
 Move unavoidable ABI operations into small adapters with ownership/lifetime
 contracts. Rust computation and request-value manipulation outside those adapters
@@ -249,7 +327,7 @@ with a release build. Record commands, revision, counts and failures in local lo
 - Baseline at `dd577bce`: `cargo build --release` passed with zero warnings;
   `cargo test` passed (738 tests); `tests/run.sh` reported 1050 passed, 0 failed,
   0 skipped. Logs and the unchanged binary are in `target/safe-kernel/`.
-- Stage 1 implemented, validation in progress: safe `ReadPin<T>` guards and
+- Stage 1 implemented and verified: safe `ReadPin<T>` guards and
   scoped root suppression replace manual Drop-field extraction and Keep pin
   destruction. Ordinary clones retain root notifications. Checked indexing replaces
   executor unchecked indexing, truthiness is safe, and static binding owns its
@@ -276,6 +354,34 @@ with a release build. Record commands, revision, counts and failures in local lo
   checkpoint: empty loop 18.87 to 17.17; calls 147.66 to 148.73; array reads 56.52
   to 55.24; property reads 52.98 to 54.67. These are local samples, not a claim of
   statistical significance. Broader performance checks remain a final gate.
-- Remaining work is active: shared builtin arguments, writable locations, GC,
-  explicit memory accounting, continuation-based suspension, and narrowing all
-  ABI exceptions. This checkpoint does not establish an unsafe-free kernel.
+- Stage 2 implemented and verified: independently owned Arguments storage
+  replaces the aliased mutable frame slice passed to Rust builtin handlers.
+  Owned read views do not add PHP value owners, replacement releases values
+  outside storage borrows, and explicit sharing preserves live backtraces.
+  Frame snapshots remain value copies. The C extension ABI is unchanged;
+  native-frame identity now uses stable argument-store identity. EXIF output
+  arguments also use safe replacements. `args`, `vm::calls`, and
+  `builtins::exif` now forbid unsafe code.
+- Stage 2 gates: 751 Rust tests passed (2 ignored), 17 optimized native ABI
+  tests passed, all 1053 local differential cases and 92 warm-cache HTTP
+  responses matched. Default release and provider-disabled CLI builds have
+  zero warnings. The 5432-test Zend baseline and candidate both reported
+  5270 passed, 32 failed, 130 skipped, 0 stale. Four individual verdicts changed
+  due to documented random output, recursive-fiber OOM allocation variability,
+  and stack-limit wording. Both newly failing tests were reproduced with the
+  original executable; no new deterministic failure was found.
+- The first stage-2 local-suite run hit randomized OpenSSL EC coordinate
+  lengths (31 versus 32 bytes). The same mismatch was reproduced with the
+  saved stage-1 executable and documented in AGENTS.md. The test was retained;
+  a complete rerun passed.
+- Expanded opcode benchmark, best of three (ns/iteration), stage 1 to stage 2:
+  empty loop 17.84 to 17.09; ordinary calls 147.95 to 147.58; builtin calls
+  131.57 to 178.91; count fast path 40.09 to 39.37; array reads 52.63 to 53.39;
+  property reads 54.57 to 54.97. Shared argument bookkeeping has a material
+  cost on ordinary builtin calls (about 36% in this microbenchmark). It remains
+  a measured optimization target; safety and parity do not imply performance
+  neutrality. Logs and saved binaries remain in `target/safe-kernel/`.
+- Remaining work is active: writable locations, GC, explicit memory accounting,
+  safe suspension ownership, C-style Rust ports including fileinfo, and
+  narrowing all ABI exceptions. This checkpoint does not establish an
+  unsafe-free kernel.

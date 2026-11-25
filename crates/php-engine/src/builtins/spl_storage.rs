@@ -6,6 +6,7 @@
 //! logical position and is only reset by `rewind`/`seek` and the bulk
 //! operations, exactly like the C code.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg, this_obj};
@@ -185,7 +186,7 @@ pub(crate) fn load_members(vm: &mut Vm, o: &ZObj, members: &Rc<ZArray>) {
 
 // ---- methods --------------------------------------------------------------------------------
 
-fn attach(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn attach(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Null;
     };
@@ -203,7 +204,7 @@ fn attach(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn detach(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn detach(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Null;
     };
@@ -221,7 +222,7 @@ fn detach(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn contains(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn contains(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Bool(false);
     };
@@ -234,7 +235,7 @@ fn contains(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Long(0);
     };
@@ -258,7 +259,7 @@ fn count(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(with_storage(&o, |d| d.items.len() as i64).unwrap_or(0))
 }
 
-fn add_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn add_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Long(0);
     };
@@ -283,7 +284,7 @@ fn add_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(with_storage(&o, |d| d.items.len() as i64).unwrap_or(0))
 }
 
-fn remove_all(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn remove_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Long(0);
     };
@@ -346,7 +347,7 @@ fn walk_with_appends(
     drop_keys
 }
 
-fn remove_all_except(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn remove_all_except(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Long(0);
     };
@@ -370,28 +371,28 @@ fn remove_all_except(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(with_storage(&o, |d| d.items.len() as i64).unwrap_or(0))
 }
 
-fn rewind(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if let Some(o) = this_storage(vm) {
         with_storage(&o, |d| d.index = 0);
     }
     Zval::Null
 }
 
-fn valid(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Bool(false);
     };
     Zval::Bool(with_storage(&o, |d| d.index < d.items.len()).unwrap_or(false))
 }
 
-fn key(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Long(0);
     };
     Zval::Long(with_storage(&o, |d| d.index as i64).unwrap_or(0))
 }
 
-fn current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Null;
     };
@@ -408,14 +409,14 @@ fn current(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn next(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if let Some(o) = this_storage(vm) {
         with_storage(&o, |d| d.index += 1);
     }
     Zval::Null
 }
 
-fn get_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Null;
     };
@@ -424,7 +425,7 @@ fn get_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         .unwrap_or(Zval::Null)
 }
 
-fn set_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn set_info(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Null;
     };
@@ -437,7 +438,7 @@ fn set_info(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn seek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Null;
     };
@@ -457,7 +458,7 @@ fn seek(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn get_hash(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn get_hash(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(obj) = want_object(vm, 1, &arg(args, 0)) else {
         return Zval::Null;
     };
@@ -465,7 +466,7 @@ fn get_hash(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::str(format!("{:016x}0000000000000000", obj.handle()))
 }
 
-fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn offset_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Null;
     };
@@ -484,7 +485,7 @@ fn offset_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn debug_info(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Arr(Rc::new(ZArray::new()));
     };
@@ -525,7 +526,7 @@ fn pairs_array(o: &ZObj) -> Rc<ZArray> {
     Rc::new(a)
 }
 
-fn serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Null;
     };
@@ -556,7 +557,7 @@ fn serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Str(ZStr::new(out))
 }
 
-fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Null;
     };
@@ -655,7 +656,7 @@ fn unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Null;
     };
@@ -667,7 +668,7 @@ fn php_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::Arr(Rc::new(out))
 }
 
-fn php_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
         return Zval::Null;
     };

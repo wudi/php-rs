@@ -1,3 +1,4 @@
+use php_engine::args::Arguments as CallArgs;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::env;
@@ -364,15 +365,20 @@ pub(super) fn register(vm: &mut Vm) {
         .insert(b"phprs_composer_query".as_slice().into(), query);
 }
 
-fn query(vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let argument = |index| match args.get(index) {
-        Some(Zval::Str(value)) => std::str::from_utf8(value.as_ref()).unwrap_or_default(),
-        _ => "",
-    };
-    let service = argument(0);
-    let operation = argument(1);
-    let key = argument(2);
-    let relative = matches!(args.get(3), Some(Zval::Bool(true)));
+fn query(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    fn argument(value: Option<&Zval>) -> &str {
+        match value {
+            Some(Zval::Str(value)) => std::str::from_utf8(value.as_ref()).unwrap_or_default(),
+            _ => "",
+        }
+    }
+    let service_value = args.get(0);
+    let operation_value = args.get(1);
+    let key_value = args.get(2);
+    let service = argument(service_value.as_deref());
+    let operation = argument(operation_value.as_deref());
+    let key = argument(key_value.as_deref());
+    let relative = matches!(args.get(3).as_deref(), Some(Zval::Bool(true)));
     let context = CURRENT.with(|current| current.borrow().clone());
     let result = (|| {
         let context = context.ok_or("no active Composer callback context")?;

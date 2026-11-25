@@ -4,6 +4,7 @@
 //! a number is `mag × 10^-scale` with a sign, `n_len` is the integer-digit
 //! count, and every function reproduces the C code's scale handling exactly.
 
+use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 
 use num_bigint::{BigInt, Sign};
@@ -759,7 +760,7 @@ fn bc_sub(a: &Bc, b: &Bc, scale_min: usize) -> Bc {
 // ---- scale helpers ------------------------------------------------------------------------
 
 /// the `?int $scale` parameter: None means the INI default.
-fn get_scale(vm: &mut Vm, args: &[Zval], i: usize, argno: usize) -> Option<usize> {
+fn get_scale(vm: &mut Vm, args: &CallArgs, i: usize, argno: usize) -> Option<usize> {
     if !has_arg(args, i) || arg(args, i).deref().is_null() {
         return Some(vm_scale(vm) as usize);
     }
@@ -783,7 +784,7 @@ fn vm_scale(vm: &Vm) -> i64 {
 
 fn simple_binop(
     vm: &mut Vm,
-    args: &mut [Zval],
+    args: &mut CallArgs,
     f: fn(&Bc, &Bc, usize) -> Option<Bc>,
     argno: usize,
 ) -> Zval {
@@ -807,19 +808,19 @@ fn simple_binop(
     }
 }
 
-fn bcadd(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bcadd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     simple_binop(vm, args, |a, b, s| Some(bc_add(a, b, s)), 3)
 }
-fn bcsub(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bcsub(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     simple_binop(vm, args, |a, b, s| Some(bc_sub(a, b, s)), 3)
 }
-fn bcmul(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bcmul(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     simple_binop(vm, args, |a, b, s| Some(bc_mul(a, b, s)), 3)
 }
-fn bcdiv(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bcdiv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     simple_binop(vm, args, bc_div, 3)
 }
-fn bcmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bcmod(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(scale) = get_scale(vm, args, 2, 3) else {
         return Zval::Null;
     };
@@ -840,7 +841,7 @@ fn bcmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     }
 }
-fn bcdivmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bcdivmod(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(scale) = get_scale(vm, args, 2, 3) else {
         return Zval::Null;
     };
@@ -884,7 +885,7 @@ fn exponent_long(vm: &mut Vm, e: &Bc, argno: usize) -> Option<i64> {
     Some(if e.neg { -(v as i64) } else { v as i64 })
 }
 
-fn bcpow(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bcpow(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(scale) = get_scale(vm, args, 2, 3) else {
         return Zval::Null;
     };
@@ -912,7 +913,7 @@ fn bcpow(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn bcpowmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bcpowmod(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(scale) = get_scale(vm, args, 3, 4) else {
         return Zval::Null;
     };
@@ -953,7 +954,7 @@ fn bcpowmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn bcsqrt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bcsqrt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(scale) = get_scale(vm, args, 1, 2) else {
         return Zval::Null;
     };
@@ -970,7 +971,7 @@ fn bcsqrt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn bccomp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bccomp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(scale) = get_scale(vm, args, 2, 3) else {
         return Zval::Null;
     };
@@ -985,13 +986,13 @@ fn bccomp(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(a.0.cmp(&b.0, scale) as i64)
 }
 
-fn bcfloor(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bcfloor(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     floor_ceil(vm, args, true)
 }
-fn bcceil(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bcceil(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     floor_ceil(vm, args, false)
 }
-fn floor_ceil(vm: &mut Vm, args: &mut [Zval], is_floor: bool) -> Zval {
+fn floor_ceil(vm: &mut Vm, args: &mut CallArgs, is_floor: bool) -> Zval {
     let Some((a, _)) = parse_str(&arg_str(&arg(args, 0))) else {
         vm.arg_value_error(1, "is not well-formed");
         return Zval::Null;
@@ -999,7 +1000,7 @@ fn floor_ceil(vm: &mut Vm, args: &mut [Zval], is_floor: bool) -> Zval {
     zstr(vm, &bc_floor_ceil(&a, is_floor), 0)
 }
 
-fn bcround(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bcround(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let precision = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
     } else {
@@ -1025,7 +1026,7 @@ fn bcround(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zstr(vm, &r, rs)
 }
 
-fn bcscale(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn bcscale(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let old = vm_scale(vm);
     if has_arg(args, 0) && !arg(args, 0).deref().is_null() {
         let l = crate::vm::ops::to_long(&arg(args, 0));
@@ -1463,7 +1464,7 @@ pub fn number_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
 /// (weak coercion for floats/bools); errors with Zend's message otherwise.
 fn method_operand(
     vm: &mut Vm,
-    args: &[Zval],
+    args: &CallArgs,
     i: usize,
     argno: usize,
     pname: &str,
@@ -1533,7 +1534,7 @@ fn method_operand(
     }
 }
 
-fn method_scale(vm: &mut Vm, args: &[Zval], i: usize, argno: usize) -> Option<(usize, bool)> {
+fn method_scale(vm: &mut Vm, args: &CallArgs, i: usize, argno: usize) -> Option<(usize, bool)> {
     if !has_arg(args, i) || arg(args, i).deref().is_null() {
         return Some((0, true));
     }
@@ -1571,7 +1572,7 @@ fn method_scale(vm: &mut Vm, args: &[Zval], i: usize, argno: usize) -> Option<(u
     }
 }
 
-fn calc_method(vm: &mut Vm, args: &mut [Zval], code: crate::opcode::Opcode) -> Zval {
+fn calc_method(vm: &mut Vm, args: &mut CallArgs, code: crate::opcode::Opcode) -> Zval {
     use crate::opcode::Opcode;
     let Some((n, nfs)) = method_operand(
         vm,
@@ -1673,26 +1674,26 @@ fn calc_method(vm: &mut Vm, args: &mut [Zval], code: crate::opcode::Opcode) -> Z
     }
 }
 
-fn number_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn number_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     calc_method(vm, args, crate::opcode::Opcode::Add)
 }
-fn number_sub(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn number_sub(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     calc_method(vm, args, crate::opcode::Opcode::Sub)
 }
-fn number_mul(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn number_mul(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     calc_method(vm, args, crate::opcode::Opcode::Mul)
 }
-fn number_div(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn number_div(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     calc_method(vm, args, crate::opcode::Opcode::Div)
 }
-fn number_mod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn number_mod(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     calc_method(vm, args, crate::opcode::Opcode::Mod)
 }
-fn number_pow(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn number_pow(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     calc_method(vm, args, crate::opcode::Opcode::Pow)
 }
 
-fn number_divmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn number_divmod(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((n, nfs)) = method_operand(vm, args, 0, 1, "num") else {
         return Zval::Null;
     };
@@ -1730,7 +1731,7 @@ fn afs_max(this: &ZObj, nfs: usize) -> usize {
     number_scale(this).max(nfs)
 }
 
-fn number_powmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn number_powmod(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((e, _)) = method_operand(vm, args, 0, 1, "exponent") else {
         return Zval::Null;
     };
@@ -1775,7 +1776,7 @@ fn number_powmod(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn number_sqrt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn number_sqrt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((scale, is_null)) = method_scale(vm, args, 0, 1) else {
         return Zval::Null;
     };
@@ -1819,7 +1820,7 @@ fn number_sqrt(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn number_compare_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn number_compare_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((n, _)) = method_operand(vm, args, 0, 1, "num") else {
         return Zval::Null;
     };
@@ -1834,10 +1835,10 @@ fn number_compare_method(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(a.cmp(&n, scale) as i64)
 }
 
-fn number_floor(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn number_floor(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     floor_ceil_method(vm, true)
 }
-fn number_ceil(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn number_ceil(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     floor_ceil_method(vm, false)
 }
 fn floor_ceil_method(vm: &mut Vm, is_floor: bool) -> Zval {
@@ -1852,7 +1853,7 @@ fn floor_ceil_method(vm: &mut Vm, is_floor: bool) -> Zval {
     }
 }
 
-fn number_round(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn number_round(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let precision = if has_arg(args, 0) {
         crate::vm::ops::to_long(&arg(args, 0))
     } else {
@@ -1882,14 +1883,14 @@ fn number_round(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn number_tostring(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn number_tostring(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
     Zval::Str(value_str(vm, &this))
 }
 
-fn number_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn number_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };
@@ -1898,7 +1899,7 @@ fn number_serialize(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn number_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn number_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let fail = |vm: &mut Vm| -> Zval {
         // zend_throw_exception_ex(NULL, ...): the base Exception class
         vm.throw_error(
@@ -1943,7 +1944,7 @@ fn number_unserialize(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn number_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn number_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(this) = vm.this() else {
         return Zval::Null;
     };

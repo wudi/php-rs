@@ -91,6 +91,16 @@ their declared spelling while lookup remains case-insensitive. Custom handlers
 never inherit a same-named builtin's opcode or native argument-parsing shortcuts.
 `with_tables` remains the untyped registration path.
 
+Rust handlers receive `&mut Vm` and `&mut args::Arguments`. `get` returns an
+owned read view: retain that view when borrowing a value across PHP callbacks.
+It shares the argument's storage without incrementing the PHP value's refcount.
+Use `to_value` to copy a PHP value or `deref` to read through references. Writes
+through a PHP reference use its `ZRef`; `replace` and `take` instead replace or
+consume the argument slot itself. Frame/handler views observe the same slot
+updates, while cloning arguments makes an owning snapshot. This replaces the
+old mutable-slice Rust handler API; embedded Rust modules must be recompiled.
+The external C ABI and its opaque handles are unchanged.
+
 `with_constants` takes immutable `ConstantDefinition`/`ConstantValue` records.
 Values include binary strings and nested arrays with integer/string keys. Registry
 validation rejects conflicting names, cyclic arrays and append overflow; each VM

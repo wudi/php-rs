@@ -1,6 +1,7 @@
 //! Exception / Error / ErrorException (`zend_exceptions.c`).
 
 use super::{BuiltinClass, arg, has_arg};
+use crate::args::Arguments as CallArgs;
 use crate::object::ZObj;
 use crate::vm::Vm;
 use crate::vm::errors::*;
@@ -27,7 +28,7 @@ fn update_prop_checked(vm: &mut Vm, o: &ZObj, slot: usize, name: &[u8], v: Zval)
 
 /// `zend_update_exception_properties` (zend_exceptions.c:335): message, code
 /// and previous, in that order; a throwing hook stops the chain.
-fn exc_construct_base(vm: &mut Vm, args: &mut [Zval], previous: Option<Zval>) -> bool {
+fn exc_construct_base(vm: &mut Vm, args: &mut CallArgs, previous: Option<Zval>) -> bool {
     let o = this(vm);
     if has_arg(args, 0) && !update_prop_checked(vm, &o, EX_MESSAGE, b"message", arg(args, 0)) {
         return false;
@@ -64,13 +65,13 @@ fn exc_construct_base(vm: &mut Vm, args: &mut [Zval], previous: Option<Zval>) ->
     true
 }
 
-fn exc_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn exc_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let prev = has_arg(args, 2).then(|| arg(args, 2));
     exc_construct_base(vm, args, prev);
     Zval::Null
 }
 
-fn error_exception_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn error_exception_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // ErrorException::__construct (zend_exceptions.c:403): the shared
     // update first (previous is argument 6), then severity/file/line
     let prev = has_arg(args, 5).then(|| arg(args, 5));
@@ -99,14 +100,14 @@ fn error_exception_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Null
 }
 
-fn get_severity(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_severity(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     ex_prop(&this(vm), 7)
 }
 
-fn get_message(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_message(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     ex_prop(&this(vm), EX_MESSAGE)
 }
-fn get_code(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_code(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     // `Exception::getCode` is `zend_read_property_ex` scoped to the exception
     // base (`i_get_exception_base`), not to the object's own class. A subclass
     // scope misses the protected `code` and reads a dynamic property instead,
@@ -129,20 +130,20 @@ fn exception_base(vm: &mut Vm, o: &crate::object::ZObj) -> std::rc::Rc<crate::cl
     };
     vm.find_class_noload(name).unwrap_or_else(|| ce.clone())
 }
-fn get_file(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_file(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     ex_prop(&this(vm), EX_FILE)
 }
-fn get_line(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_line(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     ex_prop(&this(vm), EX_LINE)
 }
-fn get_trace(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_trace(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     ex_prop(&this(vm), EX_TRACE)
 }
-fn get_previous(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_previous(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     ex_prop(&this(vm), EX_PREVIOUS)
 }
 
-fn get_trace_as_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn get_trace_as_string(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let o = this(vm);
     match ex_prop(&o, EX_TRACE) {
         Zval::Arr(a) => Zval::Str(ZStr::new(trace_to_bytes(vm, &a))),
@@ -156,7 +157,7 @@ fn get_trace_as_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     }
 }
 
-fn wakeup(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn wakeup(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     // `Exception::__wakeup`'s CHECK_EXC_TYPE (zend_exceptions.c:397): `message`
     // must be a string and `code` a long or a string. Anything else is unset,
     // so a later read warns instead of returning the bad value (gh25299).
@@ -187,7 +188,7 @@ fn unset_ex_prop(o: &crate::object::ZObj, slot: usize) {
 }
 
 /// Exception::__toString: the chain from the innermost previous outwards.
-fn to_string(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn to_string(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let start = this(vm);
     let mut s: Vec<u8> = Vec::new();
     let mut cur = Some(start.clone());
