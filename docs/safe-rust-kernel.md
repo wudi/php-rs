@@ -276,10 +276,33 @@ their PHP values can change callback-visible refcounts and COW. An additional
 layout-only model uses `KeySlot::Inline(Key) | Read(Rc<Key>)` beside the current
 16-byte ValueSlot shape; compile-time assertions retain 16 bytes for each slot
 and 32 bytes for the bucket. This is a layout proof, not an integrated storage
-implementation. Before adoption, displaced inline values should also be
-returned without allocating a new immutable-read Rc merely to destroy them;
-keep ValueRead's 8-byte read representation separate from the displaced-value
-representation. Shared/read versions still need their existing ownership rules.
+implementation. Displaced inline values now move out without allocating a new
+immutable-read Rc merely to destroy them. `args::DisplacedValue` is a separate
+16-byte return value; `ValueRead` remains 8 bytes and ValueSlot remains 16.
+`Arguments::replace` returns `Option<DisplacedValue>` rather than an Argument
+read view. Drop it after the storage borrow, or consume it with `into_value()`;
+promoted values retain their existing version and consumption only copies a
+PHP value when another reader still holds that version. SlotHandle's already
+version-backed replacement API is unchanged.
+
+The allocation regression uses the existing `mem::measure_untracked` with its
+returned old value retained until after measurement. Before the change it
+detects 48 bytes of new metadata for an inline replacement on macOS; after the
+change it detects zero, for both inline and previously read values. It also
+checks PHP reference ownership and aliased-reader consumption. A separate native
+payload test verifies that replacement is visible before cleanup, and cleanup
+can read and replace the same argument storage after the borrow has ended.
+
+Array read versions also need an owner-lifetime contract. The collector relies
+on PHP strong counts and internal graph edges; sharing a ValueRead's outer Rc
+does not add a PHP root. Do not export an unbounded metadata read from an array
+and assume that it roots the containing table. A lifetime-bounded read wrapper
+can associate the version with the operation's existing real container owner/pin
+without retaining a RefCell guard or cloning another PHP owner. Its constructor
+must bind the output lifetime to that owner, not manufacture an independent
+lifetime with PhantomData. Collector-internal garbage holds are not external
+roots; generator/fiber suspension, logical detachment and callback COW still
+need explicit validation before adopting this representation.
 
 Frame and declared-property locations can initially use checked owner identity
 plus slot index, with short VM-owned read/update operations. This may preserve
@@ -870,6 +893,32 @@ with a release build. Record commands, revision, counts and failures in local lo
   on macOS rustc 1.97.1. The checked increment, ordering and exhaustion policy
   are unchanged. The temporary test container was removed; its isolated cache,
   Linux binary, verdicts and logs remain available for subsequent checks.
+- Displaced-value CPU samples use the same executable path, with restoration
+  hash-verified. Best-of-five ns/iteration, bulk queries to displaced values
+  (including the native archive-order fix): empty loop 16.47 to 16.29; calls
+  146.93 to 147.94; array reads 54.18 to 52.29; array writes 74.04 to 72.08;
+  reference-array writes 110.19 to 108.96; property reads 54.18 to 53.01;
+  property writes 68.45 to 68.16; property-dimension writes 166.58 to 166.64;
+  dynamic writes 90.89 to 90.60; static writes 114.68 to 114.89; cyclic GC
+  2689.50 to 2702.80. A second pair gives empty loop 16.71 to 16.42, calls
+  148.73 to 146.07, array reads 54.85 to 52.79 and property reads 57.05 to
+  54.31. These samples do not establish general performance or memory bounds,
+  nor attribute small differences specifically to allocation removal. The
+  retained-allocation test proves the targeted inline replacement change.
+- Displaced-value checkpoint gates: 791 Rust tests passed (2 ignored), all
+  17 optimized native ABI tests passed, and all 1060 local differential cases
+  matched. Default/reduced-provider macOS checks and the Linux release build
+  have zero warnings. All 119 warm HTTP responses matched on each platform;
+  Linux's default-provider slot and argument unit tests passed 7 and 9 cases,
+  including allocation and cleanup reentry. Enabling these tests exposed the
+  existing DOM-before-Lexbor archive-order requirement; commit 137b3522 fixes
+  the actual native archive ordering. Zend reports 5269/34/130/3 over 5436
+  tests, with only three documented random deprecated-attribute verdict flips
+  from the prior checkpoint. All 803 SPL verdicts remain identical:
+  795/5/2/1. Direct argument-storage/reentry probes matched exit 0 and all
+  1045/192 output bytes. The test container was removed; isolated Cargo/target
+  caches, binaries and logs remain under the documented test setup and
+  `target/safe-kernel/stage13-*`. Shared array storage is still not implemented.
 - Remaining work is active: VM/array writable locations, final GC array detachment, explicit memory accounting,
   safe suspension ownership, C-style Rust ports including fileinfo, and
   narrowing all ABI exceptions. This checkpoint does not establish an
