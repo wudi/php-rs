@@ -35,7 +35,7 @@ while args:
 CASES = [
     "empty_loop", "arith_loop", "func_call", "array_access",
     "string_concat", "method_call", "prop_access", "foreach_loop",
-    "builtin_call", "count_call",
+    "builtin_call", "count_call", "gc_cycles",
 ]
 if names:
     CASES = names

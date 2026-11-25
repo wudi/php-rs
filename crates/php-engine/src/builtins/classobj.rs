@@ -188,15 +188,14 @@ pub fn has_weak_entry(o: &ZObj) -> bool {
 /// re-enter the map. Clones are the caller's concern; this only borrows.
 pub fn for_each_key_entry(
     key: *const crate::object::ZObject,
-    mut f: impl FnMut(*const crate::object::ZObject, &Zval),
+    mut f: impl FnMut(&Rc<crate::object::ZObject>, &Zval),
 ) {
     for map in live_maps() {
-        let mp = map.as_ptr();
         with_map(&map, |d| {
             for (k, v) in d.entries.iter() {
                 let Some(k) = k.upgrade() else { continue };
                 if Rc::as_ptr(&k) == key {
-                    f(mp, v);
+                    f(map.rc(), v);
                 }
             }
         });
@@ -206,7 +205,7 @@ pub fn for_each_key_entry(
 /// Entries stored in this WeakMap: `(key, value)`.
 pub fn for_each_map_entry(
     map_ptr: *const crate::object::ZObject,
-    mut f: impl FnMut(*const crate::object::ZObject, &Zval),
+    mut f: impl FnMut(&Rc<crate::object::ZObject>, &Zval),
 ) {
     for map in live_maps() {
         if map.as_ptr() != map_ptr {
@@ -215,7 +214,7 @@ pub fn for_each_map_entry(
         with_map(&map, |d| {
             for (k, v) in d.entries.iter() {
                 let Some(k) = k.upgrade() else { continue };
-                f(Rc::as_ptr(&k), v);
+                f(&k, v);
             }
         });
     }
