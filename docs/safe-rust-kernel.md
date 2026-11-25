@@ -535,7 +535,8 @@ with a release build. Record commands, revision, counts and failures in local lo
   compound string/array writes, variable variables and PHP references, with
   and without extra arguments, and is included in warm HTTP requests.
 - Frame-location checkpoint gates: 766 Rust tests passed (2 ignored), all 17
-  optimized native ABI tests passed, a zero-warning release build and provider-disabled CLI check, all 1055 local
+  optimized native ABI tests passed, a zero-warning release build and
+  provider-disabled CLI check, all 1055 local
   differential cases and all 104 warm HTTP responses matched the reference.
   Zend totals equal the preceding collector checkpoint: 5268 passed, 34 failed,
   130 skipped, 0 stale. Four individual verdicts changed: the random deprecated
@@ -574,7 +575,8 @@ with a release build. Record commands, revision, counts and failures in local lo
   array slots. Those require their native/container owner migration; this
   checkpoint does not claim every reference payload or slot path is safe.
 - Reference-location checkpoint gates: 770 Rust tests passed (2 ignored), all 17
-  optimized native ABI tests passed, a zero-warning release build and provider-disabled CLI check, all 1056 local
+  optimized native ABI tests passed, a zero-warning release build and
+  provider-disabled CLI check, all 1056 local
   differential cases and all 107 warm HTTP responses matched. Zend reports
   5270 passed, 32 failed, 130 skipped, 0 stale; its only two changed verdicts
   versus the saved frame checkpoint are random deprecated attribute outputs
@@ -595,6 +597,46 @@ with a release build. Record commands, revision, counts and failures in local lo
   array writes about 6% more in these local samples. Metadata allocation and
   weak-handle upgrades are optimization work, not PHP memory-limit charges.
   These samples do not establish performance neutrality or general bounds.
+- Static-cell and boxed-temporary location migration implemented. CellOwner
+  retains the existing Rc<RefCell<Zval>>; TemporaryOwner retains the original
+  PHP-charged Box<Zval> inside a RefCell. Only outer Rust metadata is untracked.
+  Slot holds Weak metadata, so keeper release still destroys the original
+  payload and allocation header at the same point. All static-cell pointer
+  extraction and temporary-slot raw pointer construction in vm/paths.rs are
+  removed. Single-element keeper vectors retain capacity one; generic path
+  keeper vectors retain their existing push/growth behavior. The explicit
+  incdec temporary-before-segment-before-container release order is unchanged.
+- Four new Rust tests cover cell/PHP owner counts, no charge added by metadata,
+  charge release while weak identities survive, original temporary Box charges,
+  and native cleanup reentering both owner kinds after replacement. New cases
+  `oop/static_cell_location_reentry.php` and `oop/temporary_location_cleanup.php`
+  exercise static diagnostic replacement, typed static references, destructors,
+  temporary ArrayAccess writes and incdec cleanup; both run in warm HTTP requests.
+- A probe of `var_dump(++$outer['increment'][0])` through nested ArrayAccess
+  reproduces an existing missing-argument fatal in the saved reference-location
+  binary, while PHP returns 6. The temporary cleanup regression uses an explicit
+  inner object variable to exercise the runtime incdec temporary location. The
+  separate nested-expression compiler limitation is preserved as an exploratory
+  probe in `target/safe-kernel/stage8-nested-incdec-preexisting.php`; it is not a
+  compatibility claim or a waived failure caused by this migration.
+- Cell/temporary checkpoint gates: 774 Rust tests passed (2 ignored), all 17
+  optimized native ABI tests passed, a zero-warning release build and provider-disabled CLI check, all 1058 local
+  differential cases and all 113 warm HTTP responses matched. Zend reports
+  5268 passed, 34 failed, 130 skipped, 0 stale; its only two changed verdicts
+  from the previous checkpoint are the same documented random deprecated
+  attribute outputs. SPL's 801 per-test verdicts are identical: 794 passed,
+  5 failed, 2 skipped. Both new PHP cases were also compared directly with the
+  reference, including exit status. No new deterministic failure was found.
+- Best-of-three CPU samples (ns/iteration), reference to cell/temporary locations:
+  empty loop 16.30 to 16.37; ordinary calls 153.25 to 148.73; array writes
+  64.89 to 65.89; writes through array references 102.17 to 107.88; property
+  writes 67.09 to 70.34; static-property writes 94.68 to 116.22; temporary-array
+  writes 208.25 to 231.38; cyclic GC 2791.25 to 2793.05. The new owner metadata
+  costs about 23% on static-property writes and 11% on temporary-array writes
+  in these local samples; other samples vary as shown. PHP-visible allocation
+  charges are unchanged by metadata promotion and retirement in the new Rust
+  tests. This does not establish process-memory or performance neutrality.
+  Saved binaries, probes and logs remain in `target/safe-kernel/stage8-*`.
 - Remaining work is active: VM/array writable locations, final GC array detachment, explicit memory accounting,
   safe suspension ownership, C-style Rust ports including fileinfo, and
   narrowing all ABI exceptions. This checkpoint does not establish an
