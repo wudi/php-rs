@@ -9,7 +9,7 @@ use std::rc::{Rc, Weak};
 
 use crate::zval::{Ty, ZStr, Zval};
 
-pub use crate::slot::ValueRead as Argument;
+pub use crate::slot::{DisplacedValue, ValueRead as Argument};
 use crate::slot::{SlotHandle, ValueSlot};
 
 struct Storage {
@@ -205,8 +205,9 @@ impl Arguments {
         self.len().checked_sub(1).and_then(|index| self.get(index))
     }
 
-    /// Replace a slot, releasing its previous value outside the storage borrow.
-    pub fn replace(&self, index: usize, value: Zval) -> Option<Argument> {
+    /// Replace a slot, returning its previous value outside the storage borrow.
+    /// An inline previous value moves out without creating a read view.
+    pub fn replace(&self, index: usize, value: Zval) -> Option<DisplacedValue> {
         if index >= self.len() {
             return None;
         }
@@ -514,6 +515,51 @@ mod tests {
         assert!(matches!(&*frame.at(0), Zval::Long(2)));
         drop(read);
         assert_eq!(value.refcount(), 1);
+    }
+
+    #[test]
+    fn replaced_payload_cleanup_can_reenter_argument_storage() {
+        use crate::object::{Extra, NativeData, ZObj};
+        use std::cell::Cell;
+
+        struct Reenter {
+            args: Arguments,
+            seen: Rc<Cell<i64>>,
+        }
+        impl NativeData for Reenter {
+            fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+                for value in self.args.iter() {
+                    visit(&value);
+                }
+            }
+        }
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                let Some(Zval::Long(value)) = self.args.deref_value(0) else {
+                    panic!("replacement must be visible before cleanup");
+                };
+                self.seen.set(value);
+                drop(self.args.replace(0, Zval::Long(3)));
+            }
+        }
+
+        let _request = crate::RequestGuard::begin();
+        let mut args = Arguments::from(vec![Zval::Null]);
+        let seen = Rc::new(Cell::new(0));
+        let object = ZObj::new(
+            crate::class::class_by_id(crate::class::reserve_class_id(&ZStr::from("ArgumentDrop"))),
+            Vec::new(),
+            Extra::Native(Box::new(Reenter {
+                args: args.share(),
+                seen: seen.clone(),
+            })),
+        );
+        drop(args.replace(0, Zval::Obj(object)));
+        let old = args.replace(0, Zval::Long(2)).unwrap();
+        assert_eq!(seen.get(), 0);
+        drop(old);
+        assert_eq!(seen.get(), 2);
+        assert!(matches!(args.deref_value(0), Some(Zval::Long(3))));
     }
 
     #[test]

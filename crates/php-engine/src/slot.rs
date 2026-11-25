@@ -70,6 +70,27 @@ impl std::borrow::Borrow<Zval> for ValueRead {
     }
 }
 
+/// A value removed from storage. Inline values move out directly; promoted
+/// values retain their existing immutable version until cleanup or consumption.
+/// This is distinct from an escaping read and needs no new read allocation.
+pub struct DisplacedValue(DisplacedRepr);
+
+enum DisplacedRepr {
+    Inline(Zval),
+    Version(ValueRead),
+}
+
+impl DisplacedValue {
+    /// Move an unshared value, or copy the PHP value if another reader still
+    /// retains its immutable version, exactly as `ValueRead::into_value` does.
+    pub fn into_value(self) -> Zval {
+        match self.0 {
+            DisplacedRepr::Inline(value) => value,
+            DisplacedRepr::Version(value) => value.into_value(),
+        }
+    }
+}
+
 struct SharedSlot {
     live: Cell<bool>,
     value: RefCell<ValueRead>,
@@ -198,15 +219,17 @@ impl ValueSlot {
         self.inspect(Zval::ty)
     }
 
-    pub(crate) fn replace(&mut self, value: Zval) -> ValueRead {
+    pub(crate) fn replace(&mut self, value: Zval) -> DisplacedValue {
         if let Repr::Shared(slot) = &self.0 {
-            return slot.replace(value).expect("owning slot is live");
+            return DisplacedValue(DisplacedRepr::Version(
+                slot.replace(value).expect("owning slot is live"),
+            ));
         }
-        match std::mem::replace(&mut self.0, Repr::Inline(value)) {
-            Repr::Inline(old) => ValueRead::new(old),
-            Repr::Read(old) => old,
+        DisplacedValue(match std::mem::replace(&mut self.0, Repr::Inline(value)) {
+            Repr::Inline(old) => DisplacedRepr::Inline(old),
+            Repr::Read(old) => DisplacedRepr::Version(old),
             Repr::Shared(_) => unreachable!(),
-        }
+        })
     }
 
     pub(crate) fn take(&mut self) -> Zval {
@@ -244,6 +267,8 @@ impl Drop for ValueSlot {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
+    assert!(size_of::<ValueRead>() == size_of::<usize>());
+    assert!(size_of::<DisplacedValue>() == size_of::<Zval>());
     assert!(size_of::<ValueSlot>() == size_of::<Zval>());
     assert!(align_of::<ValueSlot>() == align_of::<Zval>());
 };
@@ -252,6 +277,28 @@ const _: () = {
 mod tests {
     use super::*;
     use crate::zval::ZRef;
+
+    #[test]
+    fn replacement_avoids_new_metadata_for_inline_and_read_values() {
+        for promoted in [false, true] {
+            let reference = ZRef::new(Zval::Long(1));
+            let mut slot = ValueSlot::new(Zval::Ref(reference.clone()));
+            let read = promoted.then(|| slot.read());
+            // Keep the returned value alive: an allocate-then-free pair would
+            // otherwise disappear from this retained-allocation measurement.
+            let (old, bytes) = crate::mem::measure_untracked(|| slot.replace(Zval::Long(2)));
+            assert_eq!(bytes, 0, "replacement metadata, promoted={promoted}");
+            assert_eq!(reference.refcount(), 2);
+            assert!(matches!(slot.to_value(), Zval::Long(2)));
+            let value = old.into_value();
+            assert!(matches!(&value, Zval::Ref(r) if ZRef::ptr_eq(r, &reference)));
+            assert_eq!(reference.refcount(), if promoted { 3 } else { 2 });
+            drop(value);
+            assert_eq!(reference.refcount(), if promoted { 2 } else { 1 });
+            drop(read);
+            assert_eq!(reference.refcount(), 1);
+        }
+    }
 
     #[test]
     fn escaping_handles_survive_growth_without_copying_php_owners() {

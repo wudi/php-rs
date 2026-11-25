@@ -125,6 +125,10 @@ Cross-cutting details:
   argument copies avoid read promotion. This 16-byte slot is currently used
   by Arguments; other owner storage is still being migrated.
   `replace`/`take` update slots; writes through PHP references still use ZRef.
+  Replacement returns `args::DisplacedValue`: inline old values move out
+  directly, while promoted old values retain their existing immutable version.
+  Cleanup or `into_value()` happens after the storage borrow. `Argument` remains
+  the separate 8-byte read view; replacing an inline value needs no read allocation.
   Original argument-Vec capacity stays charged, while the extra Rust ownership
   metadata is untracked. `Call.args` remains the Vec used to prepare a call.
   `args`, `slot`, `vm::calls` and `builtins::exif` also forbid unsafe code.
