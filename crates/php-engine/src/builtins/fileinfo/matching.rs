@@ -381,14 +381,13 @@ pub(super) unsafe fn check_rule(ms: *mut magic_set, rule: *mut Rule, flags: c_in
         41 | 45 => return 1,
         48 => {
             let search = unsafe { &*search };
-            let status = unsafe {
-                super::der::php_rs_magic_der_match(
-                    search.start,
-                    search.len,
-                    operand.as_ptr().cast(),
-                    value,
-                )
+            let input = if search.len == 0 || search.start.is_null() {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(search.start, search.len) }
             };
+            let status = super::der::match_rule(input, operand, unsafe { &mut *value })
+                .map_or(-1, c_int::from);
             if status < 0 && flags & 1 != 0 {
                 eprintln!("EOF comparing DER entries");
             }

@@ -26,7 +26,8 @@
 
 //! ASN.1 tag and value matching for fileinfo's DER magic rules.
 
-use std::ffi::c_int;
+#![forbid(unsafe_code)]
+
 use std::io::Write;
 
 const TAG_NAMES: [&str; 37] = [
@@ -136,7 +137,7 @@ fn format_value(tag: u32, data: &[u8], output: &mut [u8; 128]) {
     }
 }
 
-fn match_rule(input: &[u8], pattern: &[u8], output: &mut [u8; 128]) -> Option<bool> {
+pub(super) fn match_rule(input: &[u8], pattern: &[u8], output: &mut [u8; 128]) -> Option<bool> {
     let (tag, _, data) = parse(input)?;
     let mut tag_buffer = [0; 10];
     let name = if let Some(name) = TAG_NAMES.get(tag as usize) {
@@ -178,44 +179,8 @@ fn match_rule(input: &[u8], pattern: &[u8], output: &mut [u8; 128]) -> Option<bo
     Some(true)
 }
 
-/// # Safety
-/// Nonempty input must point to `len` readable bytes. Pattern and output
-/// must point to separate initialized 128-byte rule value fields. The
-/// writable output must not overlap input.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_der_match(
-    input: *const u8,
-    len: usize,
-    pattern: *const [u8; 128],
-    output: *mut [u8; 128],
-) -> c_int {
-    if len == 0 {
-        return -1;
-    }
-    let input = unsafe { std::slice::from_raw_parts(input, len) };
-    match_rule(input, unsafe { &*pattern }, unsafe { &mut *output }).map_or(-1, c_int::from)
-}
-
-/// # Safety
-/// Nonempty input must point to `len` readable bytes. Both output pointers
-/// must be writable and disjoint from each other and the input.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_der_span(
-    input: *const u8,
-    len: usize,
-    header: *mut u32,
-    length: *mut u32,
-) -> c_int {
-    if len == 0 {
-        return 0;
-    }
-    let input = unsafe { std::slice::from_raw_parts(input, len) };
-    let Some((_, offset, data)) = parse(input) else {
-        return 0;
-    };
-    unsafe {
-        header.write(offset as u32);
-        length.write(data.len() as u32);
-    }
-    1
+/// Header and payload lengths, bounded to the magic database's offset width.
+pub(super) fn span(input: &[u8]) -> Option<(u32, u32)> {
+    let (_, offset, data) = parse(input)?;
+    Some((offset as u32, data.len() as u32))
 }
