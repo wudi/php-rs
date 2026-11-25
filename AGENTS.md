@@ -265,7 +265,13 @@ reports those as `stale`, not `failed`. Known cases:
   points. `ext/spl/tests/bug65328.phpt` prints `uniqid()` values.
   `ext/spl/tests/DirectoryIterator_getInode_basic.phpt` compares inodes of
   separately created fixtures, and `SplObjectStorage/gh14639.phpt` quotes the
-  allocation that tripped the limit (the `oom_*` family).
+  allocation that tripped the limit (the `oom_*` family). Its fatal line also
+  depends on executable/test-path footprint: the saved frame-location binary
+  passes from its long artifact path, but copying both that binary and the
+  reference-location candidate to the same `target/release/php-rs` path makes
+  both report line 4 versus reference line 5, with identical 2 MB limit and
+  allocation size. Compare identical executable paths before treating a changed
+  verdict here as a regression; the test remains enabled.
 - `tests/basic/timeout_variation_7.phpt` — the fatal names the opline that was
   running when the alarm fired (`zend_get_executed_lineno`), which differs by
   one opcode between the two engines. `timeout_variation_0` covers the

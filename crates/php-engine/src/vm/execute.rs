@@ -144,24 +144,21 @@ impl Vm {
     ) -> Zval {
         let slot = slot.into();
         let v = v.unref();
-        unsafe {
-            match slot.get(self) {
-                Zval::Ref(r) => {
-                    let r = r.clone();
-                    if r.has_sources() {
-                        return self.assign_to_typed_ref(&r, v);
-                    }
-                    let old = r.set(v.clone());
-                    drop(old);
-                    v
-                }
-                _ => {
-                    let old = slot.replace(self, v.clone());
-                    drop(old);
-                    v
-                }
+        let reference = unsafe {
+            slot.read(self, |value| match value {
+                Zval::Ref(reference) => Some(reference.clone()),
+                _ => None,
+            })
+        };
+        if let Some(reference) = reference {
+            if reference.has_sources() {
+                return self.assign_to_typed_ref(&reference, v);
             }
+            drop(reference.set(v.clone()));
+        } else {
+            drop(unsafe { slot.replace(self, v.clone()) });
         }
+        v
     }
 
     pub(crate) fn this_or_error(&mut self, fi: usize) -> Option<crate::object::ZObj> {
@@ -1999,10 +1996,10 @@ impl Vm {
             let slot = super::location::Slot::frame(self, fi, i as usize);
             // ZEND_CATCH assigns strictly: no coercion is allowed here
             let typed = unsafe {
-                match slot.get(self) {
+                slot.read(self, |value| match value {
                     Zval::Ref(r) if r.has_sources() => Some(r.clone()),
                     _ => None,
-                }
+                })
             };
             if let Some(r) = typed {
                 self.assign_to_typed_ref_strict(&r, Zval::Obj(ex), true);

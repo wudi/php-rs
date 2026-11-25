@@ -133,10 +133,15 @@ Cross-cutting details:
   first needed, survives frame/buffer movement, and does not retain PHP argument
   values after return. Snapshot frames have distinct identities. Slot borrows
   are tied to the VM borrow, so diagnostics must finish before the slot is
-  resolved again. Other owners still use the explicit temporary `Slot::Legacy`
-  pointer variant with existing `Keep` pins; moving those accesses into this
-  module is not the unsafe-free end state. Arrays, properties, PHP references,
-  static cells, boxed temporaries and dynamic symbols still need owned handles.
+  resolved again. `Slot::Reference` uses Weak metadata; the existing Keep entry
+  alone retains its PHP read pin, preserving its exact release point. Scoped
+  read/update closures borrow the reference safely without adding PHP owners.
+  Temporary owning references retain ordinary root notifications. Return old
+  values for cleanup after the closure ends; never invoke PHP inside it.
+  Other owners still use the explicit temporary `Slot::Legacy` pointer variant
+  with existing Keep pins. Arrays, properties, static cells, boxed temporaries,
+  dynamic symbols and native dimension handlers still need owned handles;
+  moving their pointer accesses into this module is not the unsafe-free end state.
 - GC graph ownership uses typed weak handles; addresses are equality keys, never
   inputs to Rc reconstruction. Temporary read owners end before trial counts
   are sampled. The registry is cleared before callbacks and final payload

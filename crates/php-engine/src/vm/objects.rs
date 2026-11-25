@@ -1596,9 +1596,7 @@ impl Vm {
                 if let Zval::Ref(r) = v {
                     // the reference is the write target; ASSIGN_REF binds to
                     // it through the kept slot, so nothing else may hold it
-                    let q = r.0.val.as_ptr();
-                    keep.push(Keep::Ref(r.into_read_pin()));
-                    return Loc::Ptr(q.into());
+                    return Loc::Ptr(super::paths::reference_location(r, keep));
                 }
                 self.hooked_read_result(o, name, mode, v)
             }
@@ -1781,7 +1779,7 @@ impl Vm {
         };
         match self.property_location(fi, o, name, FetchMode::RwQuiet, &mut keep) {
             Loc::Ptr(p) => {
-                let cur = unsafe { p.get(self).clone() };
+                let cur = unsafe { p.snapshot(self) };
                 let r = self.binary_op(code, &cur, &v);
                 if self.exception.is_some() {
                     return None;
@@ -1867,7 +1865,7 @@ impl Vm {
         };
         match self.property_location(fi, o, name, FetchMode::RwQuiet, &mut keep) {
             Loc::Ptr(p) => {
-                let old = unsafe { p.get(self).clone() };
+                let old = unsafe { p.snapshot(self) };
                 let new = if inc {
                     self.increment(&old)
                 } else {
