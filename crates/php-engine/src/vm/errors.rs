@@ -901,11 +901,23 @@ impl Vm {
                 // the duplicate frame carries the same file/line and, when the
                 // caller's file is known, the include() argument
                 let mut fake = ZArray::new();
-                if let Some(Zval::Str(f)) = frame.get_str(b"file".as_slice()) {
-                    fake.set(Key::from("file"), Zval::Str(f.clone()));
+                if let Some(f) = frame
+                    .query_str(b"file", |value| match value {
+                        Zval::Str(f) => Some(f.clone()),
+                        _ => None,
+                    })
+                    .flatten()
+                {
+                    fake.set(Key::from("file"), Zval::Str(f));
                 }
-                if let Some(Zval::Long(l)) = frame.get_str(b"line".as_slice()) {
-                    fake.set(Key::from("line"), Zval::Long(*l));
+                if let Some(l) = frame
+                    .query_str(b"line", |value| match value {
+                        Zval::Long(l) => Some(*l),
+                        _ => None,
+                    })
+                    .flatten()
+                {
+                    fake.set(Key::from("line"), Zval::Long(l));
                 }
                 if let Some(f) = &include_filename {
                     fake.set(

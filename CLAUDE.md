@@ -153,6 +153,11 @@ Cross-cutting details:
   Direct dynamic writes borrow the object without promoting keeper metadata.
   Arrays, dynamic symbols and native dimension handlers still use the explicit
   temporary `Slot::Legacy` pointer variant; this is not the unsafe-free end state.
+  New pure array lookups can use `ZArray::query/query_int/query_str`: the closure
+  returns a scalar query or an explicit owned copy, and cannot export the bucket
+  borrow. PHP callbacks and displaced-value cleanup run after the query. The
+  first consumers are migrated; the old borrowed APIs and plain array body
+  remain until the rest of the shared-storage migration is complete.
 - GC graph ownership uses typed weak handles; addresses are equality keys, never
   inputs to Rc reconstruction. Temporary read owners end before trial counts
   are sampled. The registry is cleared before callbacks and final payload

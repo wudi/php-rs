@@ -183,8 +183,8 @@ pub fn get_option_deref(ctx: &Zval, wrapper: &str, name: &str) -> Option<Zval> {
     let ResourceKind::Context(c) = &*k else {
         return None;
     };
-    let w = c.options.get_str(wrapper.as_bytes())?.deref();
-    w.as_arr()?.get_str(name.as_bytes()).map(|v| v.deref())
+    let w = c.options.query_str(wrapper.as_bytes(), Zval::deref)?;
+    w.as_arr()?.query_str(name.as_bytes(), Zval::deref)
 }
 
 pub fn get_option(vm: &Vm, ctx: &Zval, wrapper: &str, name: &str) -> Option<Zval> {
@@ -196,9 +196,9 @@ pub fn get_option(vm: &Vm, ctx: &Zval, wrapper: &str, name: &str) -> Option<Zval
         return None;
     };
     let _ = vm;
-    let w = c.options.get_str(wrapper.as_bytes())?.deref();
+    let w = c.options.query_str(wrapper.as_bytes(), Zval::deref)?;
     let a = w.as_arr()?;
-    a.get_str(name.as_bytes()).map(|v| v.deref())
+    a.query_str(name.as_bytes(), Zval::deref)
 }
 
 /// A `string` option, or the default.
@@ -288,10 +288,8 @@ fn callable_error(vm: &mut Vm, v: &Zval) -> String {
             if a.len() != 2 {
                 return "array callback must have exactly two members".into();
             }
-            let (Some(t), Some(m)) = (
-                a.get_int(0).map(|v| v.deref()),
-                a.get_int(1).map(|v| v.deref()),
-            ) else {
+            let (Some(t), Some(m)) = (a.query_int(0, Zval::deref), a.query_int(1, Zval::deref))
+            else {
                 return "array callback must have exactly two members".into();
             };
             let Zval::Str(m) = m else {
@@ -364,7 +362,7 @@ fn parse_params(vm: &mut Vm, ctx: &Zval, params: &Zval) -> bool {
     let Some(a) = params.as_arr() else {
         return true;
     };
-    if let Some(n) = a.get_str(b"notification").map(|v| v.deref()) {
+    if let Some(n) = a.query_str(b"notification", Zval::deref) {
         if !vm.is_callable(&n, None) {
             let why = callable_error(vm, &n);
             vm.arg_type_error(
@@ -379,7 +377,7 @@ fn parse_params(vm: &mut Vm, ctx: &Zval, params: &Zval) -> bool {
             c.params.set(Key::from("notification"), n);
         }
     }
-    if let Some(o) = a.get_str(b"options").map(|v| v.deref()) {
+    if let Some(o) = a.query_str(b"options", Zval::deref) {
         if o.as_arr().is_none() {
             vm.throw_error("TypeError", "Invalid stream/context parameter");
             return false;

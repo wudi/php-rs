@@ -893,6 +893,33 @@ impl ZArray {
     pub fn get_str(&self, k: &[u8]) -> Option<&Zval> {
         self.find_str_pos(k).map(|p| &self.data[p].val)
     }
+
+    /// Inspect a value without exporting a borrow of the bucket. Only return
+    /// copied queries or explicitly owned values. The closure must not invoke
+    /// PHP or run displaced-value cleanup; cleanup belongs after the query returns.
+    ///
+    /// A bucket reference cannot escape, even while this array is immutable:
+    /// ```compile_fail
+    /// use php_engine::array::{Key, ZArray};
+    /// let array = ZArray::new();
+    /// let escaped = array.query(&Key::Int(0), |value| value);
+    /// ```
+    #[inline]
+    pub fn query<R>(&self, key: &Key, query: impl FnOnce(&Zval) -> R) -> Option<R> {
+        self.get(key).map(query)
+    }
+
+    #[inline]
+    pub fn query_int<R>(&self, key: i64, query: impl FnOnce(&Zval) -> R) -> Option<R> {
+        self.query(&Key::Int(key), query)
+    }
+
+    /// Exact string-key query (no numeric normalization); see `Self::query`.
+    #[inline]
+    pub fn query_str<R>(&self, key: &[u8], query: impl FnOnce(&Zval) -> R) -> Option<R> {
+        self.get_str(key).map(query)
+    }
+
     pub fn contains_key(&self, k: &Key) -> bool {
         self.find_pos(k).is_some()
     }

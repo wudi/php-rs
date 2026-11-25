@@ -2393,10 +2393,12 @@ impl Vm {
         // $_ENV and $_REQUEST are auto_globals_jit: created at the first
         // compiled reference (activate_auto_global), not here
         self.request_user_agent = if has(b'S') {
-            server.get_str(b"HTTP_USER_AGENT").and_then(|v| match v {
-                Zval::Str(s) => Some(s.clone()),
-                _ => None,
-            })
+            server
+                .query_str(b"HTTP_USER_AGENT", |v| match v {
+                    Zval::Str(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .flatten()
         } else {
             None
         };
@@ -2648,10 +2650,12 @@ impl Vm {
         *self.var_slot(0, b"_COOKIE") = Zval::arr(cookie);
         *self.var_slot(0, b"_REQUEST") = Zval::arr(request);
         self.request_user_agent = if s {
-            server.get_str(b"HTTP_USER_AGENT").and_then(|v| match v {
-                Zval::Str(s) => Some(s.clone()),
-                _ => None,
-            })
+            server
+                .query_str(b"HTTP_USER_AGENT", |v| match v {
+                    Zval::Str(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .flatten()
         } else {
             None
         };

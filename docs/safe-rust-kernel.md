@@ -216,10 +216,12 @@ resolves its original buffer and offset, including native in-place reuse.
 
 Next migrate array storage/read/mutation APIs with these distinct contracts. Ordinary short
 mutable access must not leak a RefCell guard across PHP callbacks. Escaping
-writes retain SlotHandle plus the required container pin. Dropping/removing a
-slot retires its handle and clears the stored value before cleanup can reenter;
-extracting the value also retires the old handle. Taking only the current value
-leaves the existing slot identity live. These are distinct operations.
+writes retain the required container pin and a buffer/offset descriptor where
+the native contract addresses a bucket. Use SlotHandle only where the contract
+retains a particular value slot. Removing such a value slot retires its handle
+and clears its value before cleanup can reenter; extracting the owning slot
+also retires it. Taking only its current value leaves that slot identity live.
+Native bucket offset reuse remains a separate operation.
 
 The current slot requires mutable access to its inline representation, obtained
 through Arguments' short storage borrow. Before array integration, prove safe
@@ -239,6 +241,25 @@ preserving the existing payload/buffer release order with the standard library's
 borrow handling. Exported reads and key/value iterators still need owned stable
 views, not borrow guards across callbacks. Cloning must use the outer ZArray's
 identity, not the address of its inner body.
+
+The dynamic-property migration has now used the copy_src niche for bucket
+identity metadata. A new layout model instead splits `next_free: Option<i64>`
+into an i64 and presence bool, preserving every existing state, including
+`Some(i64::MIN)`. Using the current remaining field types, rustc measures the
+old model at 160 bytes, the split model at 152, and `RefCell<SplitBody>` at 160.
+The model uses the actual hashbrown type and matches the checked current
+ZArray size; actual body integration still requires its own size assertion,
+ownership/Drop validation and accounting gates. No extra body allocation is
+needed in this candidate. Clone must still use the outer array identity.
+
+Read API migration has started with scoped `query`, `query_int`, `query_str`.
+Their result type cannot borrow the inspected bucket (a compile-fail doctest
+enforces this); callbacks and displaced-value cleanup belong after the query.
+The first 13 consumers cover context options/callbacks, include-symbol cleanup,
+backtrace metadata and request user-agent snapshots. They retain their previous
+explicit PHP copies or scalar queries, without new read-owner allocations.
+Borrow-returning APIs remain temporarily available for the other consumers;
+the array body and GC detachment are not migrated yet.
 
 Frame and declared-property locations can initially use checked owner identity
 plus slot index, with short VM-owned read/update operations. This may preserve
@@ -779,6 +800,17 @@ with a release build. Record commands, revision, counts and failures in local lo
   the added pass/stale). Standard array's 852 verdicts are exactly identical
   to the saved binary: 826/17/9/0. No new deterministic suite failure found;
   the explicitly recorded exploratory compatibility gaps remain unresolved.
+- Scoped array-query checkpoint gates: 788 Rust tests passed (2 ignored),
+  including the compile-fail lifetime test; release and provider-disabled CLI
+  builds have zero warnings. All 12 stream-context PHPT verdicts match the
+  saved dynamic-property binary (all passed), and all 119 warm HTTP responses
+  match PHP. A direct context/reference/callback/include-backtrace probe matched
+  exit 0 and all 518 output bytes. Zend reports 5271 passed, 32 failed,
+  130 skipped, 3 stale over the same 5436 tests; its only three verdict changes
+  from the dynamic-property checkpoint are documented random attribute and
+  float-cast outputs. This checkpoint prepares the read boundary; it does not
+  remove the remaining shared-array mutation or introduce a mutable body yet.
+  Logs, the layout model and saved binary remain under `target/safe-kernel/stage11-*`.
 - Remaining work is active: VM/array writable locations, final GC array detachment, explicit memory accounting,
   safe suspension ownership, C-style Rust ports including fileinfo, and
   narrowing all ABI exceptions. This checkpoint does not establish an
