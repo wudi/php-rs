@@ -2819,8 +2819,7 @@ fn rprop_set_raw_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     if i < o.props.borrow().len() {
         o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
-        let slot: *mut Zval = &mut o.props.borrow_mut()[i];
-        vm.assign_to_slot(slot, v);
+        vm.assign_to_declared_slot(&o, i, v);
     }
     Zval::Null
 }
@@ -2913,8 +2912,7 @@ fn rprop_set_raw_value_no_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         None => v,
     };
     o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_UNSET;
-    let slot: *mut Zval = &mut o.props.borrow_mut()[i];
-    vm.assign_to_slot(slot, v);
+    vm.assign_to_declared_slot(&o, i, v);
     if was_lazy
         && o.slot_flags.borrow()[i] & crate::object::SLOT_LAZY == 0
         && lazy::must_init(&o)

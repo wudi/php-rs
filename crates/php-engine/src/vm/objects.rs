@@ -900,13 +900,11 @@ impl Vm {
                 #[cfg(feature = "ext-xsl")]
                 let old = o.props.borrow()[i].clone();
                 // the guard must drop before write_property_rejected re-borrows
-                let r = {
-                    let mut props = o.props.borrow_mut();
-                    self.assign_to_slot(&mut props[i], v)
-                };
+                let r = self.assign_to_declared_slot(o, i, v);
                 #[cfg(feature = "ext-xsl")]
                 if crate::builtins::xsl::write_property_rejected(self, o, name, i) {
-                    o.props.borrow_mut()[i] = old;
+                    let rejected = std::mem::replace(&mut o.props.borrow_mut()[i], old);
+                    drop(rejected);
                     return None;
                 }
                 Some(r)
@@ -1187,7 +1185,8 @@ impl Vm {
                 if info.is_readonly() {
                     o.slot_flags.borrow_mut()[i] |= SLOT_RO_INIT;
                 }
-                o.props.borrow_mut()[i] = Zval::Ref(r.clone());
+                let old = std::mem::replace(&mut o.props.borrow_mut()[i], Zval::Ref(r.clone()));
+                drop(old);
                 Some(r.get())
             }
             // a hooked property has no bindable slot: read_property's value
@@ -1378,8 +1377,9 @@ impl Vm {
                                 return Loc::Err;
                             }
                             FetchMode::Ref => {
-                                let p: *mut Zval = &mut o.props.borrow_mut()[i];
-                                *unsafe { &mut *p } = Zval::Null;
+                                let old =
+                                    std::mem::replace(&mut o.props.borrow_mut()[i], Zval::Null);
+                                drop(old);
                             }
                             // typed: auto-init to array only if the type accepts arrays
                             _ if t.mask
@@ -1438,11 +1438,10 @@ impl Vm {
                     }
                     return Loc::Temp(v);
                 }
-                let p: *mut Zval = &mut o.props.borrow_mut()[i];
                 if mode != FetchMode::Unset && info.ty.is_some() {
                     keep.push(crate::vm::paths::Keep::Prop(info.clone()));
                 }
-                Loc::Ptr(unsafe { follow(self, p, keep) })
+                Loc::Ptr(super::paths::follow_declared(o, i, keep))
             }
             PropLookup::Dynamic => {
                 let has = o
@@ -1556,8 +1555,7 @@ impl Vm {
                 // otherwise read_property runs the hook (zend_object_handlers.c:814)
                 if self.in_property_hook(o, name, !matches!(mode, FetchMode::RwQuiet)) {
                     let i = info.slot as usize;
-                    let p: *mut Zval = &mut o.props.borrow_mut()[i];
-                    return Loc::Ptr(p.into());
+                    return Loc::Ptr(super::paths::declared_location(o, i, keep));
                 }
                 // a `&get` hook's reference: bind the backing slot to it so a
                 // write through the reference reaches the slot, and the dump
@@ -1569,7 +1567,9 @@ impl Vm {
                     }
                     if let Zval::Ref(r) = &v {
                         let i = info.slot as usize;
-                        o.props.borrow_mut()[i] = Zval::Ref(r.clone());
+                        let old =
+                            std::mem::replace(&mut o.props.borrow_mut()[i], Zval::Ref(r.clone()));
+                        drop(old);
                         return Loc::Temp(v);
                     }
                     return self.hooked_read_result(o, name, FetchMode::W, v);
@@ -1708,12 +1708,16 @@ impl Vm {
                         keep.push(Keep::obj(inst.clone()));
                         return self.property_slot_for_ref(fi, &inst, name, mode, keep);
                     }
-                    let p: *mut Zval = &mut o.props.borrow_mut()[i];
-                    return (Loc::Ptr(p.into()), info.ty.clone().map(|_| info));
+                    return (
+                        Loc::Ptr(super::paths::declared_location(o, i, keep)),
+                        info.ty.clone().map(|_| info),
+                    );
                 }
                 PropLookup::Slot(i, info) => {
-                    let p: *mut Zval = &mut o.props.borrow_mut()[i];
-                    return (Loc::Ptr(p.into()), info.ty.clone().map(|_| info));
+                    return (
+                        Loc::Ptr(super::paths::declared_location(o, i, keep)),
+                        info.ty.clone().map(|_| info),
+                    );
                 }
                 PropLookup::Dynamic => {
                     let p: *mut Zval = {
@@ -2459,8 +2463,7 @@ impl Vm {
                     None => v,
                 };
                 let i = info.slot as usize;
-                let slot: *mut Zval = &mut o.props.borrow_mut()[i];
-                Some(self.assign_to_slot(slot, v))
+                Some(self.assign_to_declared_slot(o, i, v))
             }
         }
     }
@@ -2524,8 +2527,7 @@ impl Vm {
                     Some(t) => self.coerce_prop_value(&info, t, v)?,
                     None => v,
                 };
-                let slot: *mut Zval = &mut o.props.borrow_mut()[info.slot as usize];
-                Some(self.assign_to_slot(slot, v))
+                Some(self.assign_to_declared_slot(o, info.slot as usize, v))
             }
             _ => self.write_property_scoped(o, name, v, Some(&ce), false),
         }

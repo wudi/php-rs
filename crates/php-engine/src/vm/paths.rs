@@ -7,7 +7,7 @@
 use std::rc::Rc;
 
 use super::execute::DimCtx;
-use super::location::{CellOwner, Kind, ReferenceOwner, Slot, TemporaryOwner};
+use super::location::{CellOwner, Kind, ObjectOwner, ReferenceOwner, Slot, TemporaryOwner};
 use super::{PathBase, Seg, Vm};
 use crate::array::{Key, ZArray};
 use crate::class::PropInfo;
@@ -43,6 +43,9 @@ pub enum FetchMode {
 pub(crate) enum Keep {
     Ref(Rc<ReferenceOwner>),
     Obj(ReadPin<ZObj>),
+    Declared(Rc<ObjectOwner>),
+    /// Used only while moving an existing keeper into ownership metadata.
+    Vacant,
     Cell(Rc<CellOwner>),
     Boxed(Rc<TemporaryOwner>),
     /// An array whose element is addressed by a raw slot pointer. Error
@@ -118,6 +121,60 @@ pub(crate) fn reference_location(reference: ZRef, keep: &mut Vec<Keep>) -> Slot 
     keep.push(Keep::Ref(owner));
     slot
 }
+
+/// Promote a pin in place, retaining both its position and its PHP owner count.
+fn bind_declared_slot(slot: &mut Slot, keep: &mut [Keep]) {
+    let Some(identity) = slot.pending_object() else {
+        return;
+    };
+    for keeper in keep.iter_mut().rev() {
+        match keeper {
+            Keep::Declared(owner) if Slot::object_identity(owner) == identity => {
+                slot.bind_declared(owner);
+                return;
+            }
+            Keep::Obj(pin) if Slot::object_identity(pin) == identity => {
+                let Keep::Obj(pin) = std::mem::replace(keeper, Keep::Vacant) else {
+                    unreachable!();
+                };
+                let owner = ObjectOwner::new(pin);
+                slot.bind_declared(&owner);
+                *keeper = Keep::Declared(owner);
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn declared_location(object: &ZObj, index: usize, keep: &mut [Keep]) -> Slot {
+    let mut slot = Slot::pending_declared(object, index);
+    bind_declared_slot(&mut slot, keep);
+    slot
+}
+
+pub(crate) fn follow_declared(object: &ZObj, index: usize, keep: &mut Vec<Keep>) -> Slot {
+    let reference = match &object.props.borrow()[index] {
+        Zval::Ref(reference) => Some(reference.clone()),
+        _ => None,
+    };
+    match reference {
+        Some(reference) => reference_location(reference, keep),
+        None => declared_location(object, index, keep),
+    }
+}
+
+fn bind_declared_location(location: &mut Loc, keep: &mut [Keep]) {
+    if let Loc::Ptr(slot) = location {
+        bind_declared_slot(slot, keep);
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<Keep>() == 16);
+    assert!(size_of::<Slot>() == 32);
+};
 
 fn temporary_location(value: Zval, keep: &mut Vec<Keep>) -> Slot {
     let owner = TemporaryOwner::new(value);
@@ -617,8 +674,9 @@ impl Vm {
                 // The keep clone waits until after the fetch: a deprecation
                 // handler must be able to drop the last user reference.
                 let read_only = matches!(mode, FetchMode::RwQuiet);
-                let r = self.property_location(fi, &o, &name, mode, keep);
+                let mut r = self.property_location(fi, &o, &name, mode, keep);
                 keep.push(Keep::obj(o.clone()));
+                bind_declared_location(&mut r, keep);
                 let out = if read_only {
                     match r {
                         Loc::Stop | Loc::Err => r,
@@ -1263,8 +1321,9 @@ impl Vm {
                 // Hold the extra keep until the fetch returns. A deprecation
                 // handler has to be able to drop the last user reference
                 // (`dynamic_prop_deprecation_002`).
-                let (loc, info) = self.property_slot_for_ref(fi, &o, &name, mode, keep);
+                let (mut loc, info) = self.property_slot_for_ref(fi, &o, &name, mode, keep);
                 keep.push(Keep::obj(o.clone()));
+                bind_declared_location(&mut loc, keep);
                 if mode == FetchMode::RefAssign || mode == FetchMode::Ref {
                     self.ref_prop.clone_from(&info);
                 }
@@ -2588,3 +2647,141 @@ pub fn opcode_from_ext(ext: u32) -> Opcode {
 
 #[allow(dead_code)]
 fn _keep_types(_: ZArray, _: Key) {}
+
+#[cfg(test)]
+mod declared_location_tests {
+    use super::*;
+    use crate::object::{Extra, NativeData};
+    use std::cell::Cell;
+
+    fn object(values: Vec<Zval>, extra: Extra) -> ZObj {
+        ZObj::new(
+            crate::class::class_by_id(crate::class::reserve_class_id(&ZStr::from(
+                "DeclaredLocation",
+            ))),
+            values,
+            extra,
+        )
+    }
+
+    #[test]
+    fn promotion_preserves_pin_count_vector_capacity_and_php_charges() {
+        let mut vm = Vm::new();
+        let object = object(vec![Zval::Long(1)], Extra::None);
+        let mut keep = vec![Keep::obj(object.clone())];
+        let capacity = keep.capacity();
+        crate::mem::calibrate();
+        let charge = crate::mem::usage_now();
+        let slot = declared_location(&object, 0, &mut keep);
+        assert_eq!(crate::mem::usage_now(), charge);
+        assert_eq!(object.refcount(), 2);
+        assert_eq!(keep.capacity(), capacity);
+        unsafe {
+            slot.read(&vm, |value| {
+                assert!(matches!(value, Zval::Long(1)));
+                assert_eq!(object.refcount(), 2);
+            })
+        };
+        assert!(matches!(
+            unsafe { slot.replace(&mut vm, Zval::Long(2)) },
+            Zval::Long(1)
+        ));
+        drop(keep);
+        assert_eq!(object.refcount(), 1);
+        assert_eq!(object.gc_idx.get(), 0);
+    }
+
+    #[test]
+    fn delayed_keeper_binding_resolves_fresh_property_storage() {
+        let mut vm = Vm::new();
+        let object = object(vec![Zval::Long(1)], Extra::None);
+        let mut keep = Vec::new();
+        let mut slot = declared_location(&object, 0, &mut keep);
+        assert!(slot.pending_object().is_some());
+        assert_eq!(object.refcount(), 1);
+        assert_eq!(keep.capacity(), 0);
+        // A callback may replace/grow the property vector before the fetch's
+        // original caller adds its keeper. The descriptor stores no address.
+        let previous = std::mem::take(&mut *object.props.borrow_mut());
+        let mut values = Vec::with_capacity(previous.capacity() + 128);
+        values.push(Zval::Long(2));
+        *object.props.borrow_mut() = values;
+        drop(previous);
+        keep.push(Keep::obj(object.clone()));
+        bind_declared_slot(&mut slot, &mut keep);
+        assert!(slot.pending_object().is_none());
+        assert_eq!(object.refcount(), 2);
+        assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Long(2)));
+        drop(unsafe { slot.replace(&mut vm, Zval::Long(3)) });
+        assert!(matches!(&object.props.borrow()[0], Zval::Long(3)));
+    }
+
+    #[test]
+    fn weak_declared_location_does_not_extend_keeper_payload_release() {
+        struct Released(Rc<Cell<bool>>);
+        impl NativeData for Released {
+            fn trace(&self, _: &mut dyn FnMut(&Zval)) {}
+        }
+        impl Drop for Released {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+        let _request = crate::RequestGuard::begin();
+        let _vm = Vm::new();
+        let released = Rc::new(Cell::new(false));
+        let object = object(
+            vec![Zval::Null],
+            Extra::Native(Box::new(Released(released.clone()))),
+        );
+        let mut keep = vec![Keep::obj(object.clone())];
+        let slot = declared_location(&object, 0, &mut keep);
+        drop(object);
+        assert!(!released.get());
+        drop(keep);
+        assert!(released.get());
+        let Slot::Declared { owner, .. } = slot else {
+            panic!("declared location");
+        };
+        assert!(owner.upgrade().is_none());
+    }
+
+    #[test]
+    fn borrowed_declared_assignment_releases_storage_before_cleanup() {
+        struct Reenter {
+            object: ZObj,
+            seen: Rc<Cell<i64>>,
+        }
+        impl NativeData for Reenter {
+            fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+                visit(&Zval::Obj(self.object.clone()));
+            }
+        }
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                let old = std::mem::replace(&mut self.object.props.borrow_mut()[0], Zval::Long(3));
+                let Zval::Long(value) = old else {
+                    panic!("replacement visible before cleanup");
+                };
+                self.seen.set(value);
+            }
+        }
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let target = object(vec![Zval::Null], Extra::None);
+        let seen = Rc::new(Cell::new(0));
+        let value = object(
+            Vec::new(),
+            Extra::Native(Box::new(Reenter {
+                object: target.clone(),
+                seen: seen.clone(),
+            })),
+        );
+        drop(vm.assign_to_declared_slot(&target, 0, Zval::Obj(value)));
+        assert_eq!(target.refcount(), 2);
+        drop(vm.assign_to_declared_slot(&target, 0, Zval::Long(2)));
+        assert_eq!(seen.get(), 2);
+        assert_eq!(target.refcount(), 1);
+        assert!(matches!(&target.props.borrow()[0], Zval::Long(3)));
+    }
+}
