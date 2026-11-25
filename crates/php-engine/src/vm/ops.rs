@@ -1,5 +1,7 @@
 //! Operators and conversions (`zend_operators.c`).
 
+#![forbid(unsafe_code)]
+
 use std::rc::Rc;
 
 use super::{E, Vm};
@@ -265,12 +267,6 @@ fn skip_ws(s: &[u8]) -> &[u8] {
 
 /// `zend_is_true` without diagnostics.
 pub fn truthy(v: &Zval) -> bool {
-    unsafe { truthy_vm(v, std::ptr::null_mut()) }
-}
-
-/// truthy with an optional Vm pointer for object bool-cast hooks (unsafe:
-/// only pass a valid Vm when the hook needs none, like bcmath's).
-unsafe fn truthy_vm(v: &Zval, _vm: *mut Vm) -> bool {
     match v {
         Zval::Undef | Zval::Null => false,
         Zval::Bool(b) => *b,
@@ -284,7 +280,7 @@ unsafe fn truthy_vm(v: &Zval, _vm: *mut Vm) -> bool {
             crate::builtins::classes::object_bool_cast(o)
         }
         Zval::Resource(_) => true,
-        Zval::Ref(r) => unsafe { truthy_vm(&r.borrow(), _vm) },
+        Zval::Ref(r) => truthy(&r.borrow()),
     }
 }
 

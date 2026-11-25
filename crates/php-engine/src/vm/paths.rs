@@ -13,6 +13,7 @@ use crate::array::{Key, ZArray};
 use crate::class::PropInfo;
 use crate::object::ZObj;
 use crate::opcode::{Op, Opcode, Operand};
+use crate::read_pin::ReadPin;
 use crate::zval::{ZRef, ZStr, Zval};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -40,8 +41,8 @@ pub enum FetchMode {
 // so the kept value survives until the operation finishes
 #[allow(dead_code)]
 pub(crate) enum Keep {
-    Ref(std::mem::ManuallyDrop<ZRef>),
-    Obj(HeldObj),
+    Ref(ReadPin<ZRef>),
+    Obj(ReadPin<ZObj>),
     Cell(Rc<RefCell<Zval>>),
     Boxed(Box<Zval>),
     /// An array whose element is addressed by a raw slot pointer. Error
@@ -53,34 +54,11 @@ pub(crate) enum Keep {
     Prop(Rc<PropInfo>),
 }
 
-/// A path clone that keeps a container alive while a slot pointer is used.
-/// PHP addresses that container in place, so releasing the clone must not
-/// mark a possible root (`$a->b->a = $a` in bug70805).
-pub(crate) struct HeldObj(std::mem::ManuallyDrop<ZObj>);
-
 impl Keep {
     pub(crate) fn obj(o: ZObj) -> Keep {
-        Keep::Obj(HeldObj(std::mem::ManuallyDrop::new(o)))
-    }
-}
-
-impl Drop for HeldObj {
-    fn drop(&mut self) {
-        // SAFETY: this is the only read, and ManuallyDrop will not drop it again.
-        let o = unsafe { std::mem::ManuallyDrop::take(&mut self.0) };
-        o.drop_borrow();
-    }
-}
-
-impl Drop for Keep {
-    fn drop(&mut self) {
-        // Same as `HeldObj`: the reference is only pinned so a slot pointer
-        // stays valid. Releasing that pin must not root the cycle.
-        if let Keep::Ref(r) = self {
-            // SAFETY: the field is left empty for ManuallyDrop's own drop.
-            let z = unsafe { std::mem::ManuallyDrop::take(r) };
-            z.drop_borrow();
-        }
+        // Pinning the addressed container is not a PHP unset when released
+        // (`$a->b->a = $a` in bug70805).
+        Keep::Obj(o.into_read_pin())
     }
 }
 
@@ -115,7 +93,7 @@ pub(crate) unsafe fn follow(p: *mut Zval, keep: &mut Vec<Keep>) -> *mut Zval {
         if let Zval::Ref(r) = &*p {
             let r = r.clone();
             let q = r.0.val.as_ptr();
-            keep.push(Keep::Ref(std::mem::ManuallyDrop::new(r)));
+            keep.push(Keep::Ref(r.into_read_pin()));
             q
         } else {
             p
@@ -158,7 +136,7 @@ impl Vm {
             PathBase::Value(v) => match v {
                 Zval::Ref(r) => {
                     let p = r.0.val.as_ptr();
-                    keep.push(Keep::Ref(std::mem::ManuallyDrop::new(r)));
+                    keep.push(Keep::Ref(r.into_read_pin()));
                     Loc::Ptr(p)
                 }
                 v => {
@@ -563,7 +541,7 @@ impl Vm {
                     Zval::Undef => Loc::Err,
                     Zval::Ref(r) => {
                         let q = r.0.val.as_ptr();
-                        keep.push(Keep::Ref(std::mem::ManuallyDrop::new(r)));
+                        keep.push(Keep::Ref(r.into_read_pin()));
                         Loc::Ptr(q)
                     }
                     v => Loc::Temp(v),
@@ -667,7 +645,7 @@ impl Vm {
                 match v {
                     Zval::Ref(r) => {
                         let p = r.0.val.as_ptr();
-                        keep.push(Keep::Ref(std::mem::ManuallyDrop::new(r)));
+                        keep.push(Keep::Ref(r.into_read_pin()));
                         WLoc {
                             loc: Loc::Ptr(p),
                             keep,
@@ -817,9 +795,8 @@ impl Vm {
         let typed_ref = keep.iter().rev().find_map(|k| {
             if let Keep::Ref(r) = k {
                 if r.0.val.as_ptr() == p && r.has_sources() {
-                    // clone the reference itself: cloning the ManuallyDrop
-                    // would leave its refcount incremented (the keep pin)
-                    Some(ZRef(Rc::clone(&r.0)))
+                    // Copying a read pin creates an ordinary owning handle.
+                    Some(r.owning_clone())
                 } else {
                     None
                 }
@@ -1213,7 +1190,7 @@ impl Vm {
                     Zval::Undef => Loc::Err,
                     Zval::Ref(r) => {
                         let q = r.0.val.as_ptr();
-                        keep.push(Keep::Ref(std::mem::ManuallyDrop::new(r)));
+                        keep.push(Keep::Ref(r.into_read_pin()));
                         Loc::Ptr(q)
                     }
                     v => Loc::Temp(v),
@@ -2141,9 +2118,8 @@ impl Vm {
         let typed_ref = keep.iter().rev().find_map(|k| {
             if let Keep::Ref(r) = k {
                 if r.0.val.as_ptr() == p && r.has_sources() {
-                    // clone the reference itself: cloning the ManuallyDrop
-                    // would leave its refcount incremented (the keep pin)
-                    Some(ZRef(Rc::clone(&r.0)))
+                    // Copying a read pin creates an ordinary owning handle.
+                    Some(r.owning_clone())
                 } else {
                     None
                 }
@@ -2215,9 +2191,8 @@ impl Vm {
         let typed_ref = seg_keep.iter().rev().find_map(|k| {
             if let Keep::Ref(r) = k {
                 if r.0.val.as_ptr() == slot && r.has_sources() {
-                    // clone the reference itself: cloning the ManuallyDrop
-                    // would leave its refcount incremented (the keep pin)
-                    Some(ZRef(Rc::clone(&r.0)))
+                    // Copying a read pin creates an ordinary owning handle.
+                    Some(r.owning_clone())
                 } else {
                     None
                 }

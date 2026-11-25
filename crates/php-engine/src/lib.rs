@@ -21,6 +21,7 @@ pub mod net;
 pub mod object;
 pub mod opcode;
 pub mod ps_title;
+mod read_pin;
 pub mod resource;
 pub mod sandbox;
 mod source_cache;

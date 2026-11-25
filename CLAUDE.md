@@ -107,6 +107,14 @@ Rust implementation in `crates/php-engine/src/glob.rs`. It uses the `glob` crate
 for segment matching and handles PHP's byte paths, brace expansion and flags.
 
 Cross-cutting details:
+- Temporary object/reference ownership uses `read_pin::ReadPin` rather than
+  manually extracting fields from Drop wrappers. Releasing a non-final read pin
+  suppresses possible-root notification; a final owner still runs ordinary
+  destruction. Ordinary handle clones remain PHP owners. Keep `ZObj`/`ZRef`
+  pointer-sized and `Zval` 16 bytes on 64-bit targets: enlarging them changes
+  allocation sizes and OOM diagnostics. `object`, `zval`, `read_pin`, `vm::ops`
+  and `vm::closure` forbid unsafe code. The remaining migration and compatibility
+  gates are in `docs/safe-rust-kernel.md`.
 - `builtins/extensions.rs` owns the static extension identities, versions, PHP module
   order and Zend extension membership. Module introspection, CLI `-m` and Composer's
   platform inventory use this registry; declaration ownership and ordering still come

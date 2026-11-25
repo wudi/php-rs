@@ -1,12 +1,15 @@
 //! `zval` and friends (`zend_types.h`): the tagged value, byte strings and
 //! `zend_reference` boxes. Arrays live in `array.rs`, objects in `object.rs`.
 
+#![forbid(unsafe_code)]
+
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
 use crate::array::ZArray;
 use crate::object::ZObj;
+use crate::read_pin::ReadPin;
 use crate::resource::Resource;
 
 /// A refcounted, copy-on-write byte string (`zend_string`).
@@ -210,18 +213,25 @@ impl ZRef {
     /// Release a handle that exists only because a read cloned the reference.
     /// PHP does not incref it, so this must not mark a possible GC root.
     pub fn drop_borrow(self) {
-        let md = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `md` is not dropped, so this is the only copy of its Rc.
-        let rc = unsafe { std::ptr::read(&md.0) };
-        if Rc::strong_count(&rc) == 1 {
-            drop(ZRef(rc));
+        if Rc::strong_count(&self.0) > 1 {
+            // No payload is destroyed on this branch: only the temporary
+            // handle's root notification is suppressed.
+            crate::vm::gc::suppress_roots(|| drop(self));
         } else {
-            drop(rc);
+            drop(self);
         }
     }
 
+    pub(crate) fn into_read_pin(self) -> ReadPin<Self> {
+        ReadPin::new(self)
+    }
+
+    pub fn from_rc(rc: Rc<Reference>) -> Self {
+        Self(rc)
+    }
+
     pub fn new(v: Zval) -> ZRef {
-        ZRef(Rc::new(Reference {
+        Self::from_rc(Rc::new(Reference {
             val: RefCell::new(v),
             sources: RefCell::new(Vec::new()),
             gc_idx: std::cell::Cell::new(0),

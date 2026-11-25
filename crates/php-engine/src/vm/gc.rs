@@ -122,10 +122,16 @@ thread_local! {
 /// which does not call `gc_check_possible_root`; releasing them in Rust must
 /// not register a possible root the reference never had.
 pub fn suppress_roots<R>(f: impl FnOnce() -> R) -> R {
-    let old = SUPPRESS.with(|s| s.replace(true));
-    let r = f();
-    SUPPRESS.with(|s| s.set(old));
-    r
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(old) = self.0 {
+                let _ = SUPPRESS.try_with(|s| s.set(old));
+            }
+        }
+    }
+    let _restore = Restore(SUPPRESS.try_with(|s| s.replace(true)).ok());
+    f()
 }
 
 /// The root buffers are thread-locals: at thread exit their destructors free
@@ -136,6 +142,7 @@ fn buffers_gone() -> bool {
     ROOTS
         .try_with(|_| ())
         .and_then(|()| OVERFLOW.try_with(|_| ()))
+        .and_then(|()| SUPPRESS.try_with(|_| ()))
         .is_err()
 }
 
@@ -179,7 +186,7 @@ pub fn possible_ref_root(r: &Rc<Reference>) {
     }
     drop(v);
     if !ACTIVE.with(|a| a.get()) && ENABLED.with(|e| e.get()) && buffer_full() {
-        defer_overflow(Overflow::Ref(ZRef(r.clone())));
+        defer_overflow(Overflow::Ref(ZRef::from_rc(r.clone())));
         return;
     }
     let idx = push_root(Root::Ref(Rc::as_ptr(r)));

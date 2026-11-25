@@ -6,12 +6,15 @@
 //! VM drains between opcodes (so the destructor runs at the same point in
 //! the script as in php, without re-entering the VM from `Drop`).
 
+#![forbid(unsafe_code)]
+
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
+use crate::read_pin::ReadPin;
 use crate::vm::Vm;
 use crate::zval::{ZRef, ZStr, Zval};
 
@@ -251,7 +254,7 @@ pub struct ZObj(Rc<ZObject>);
 impl Clone for ZObj {
     #[inline]
     fn clone(&self) -> ZObj {
-        ZObj(self.0.clone())
+        Self::from_rc(self.0.clone())
     }
 }
 
@@ -260,14 +263,17 @@ impl ZObj {
     /// PHP does not incref an object to read it, so this must not mark a
     /// possible GC root the way a real `unset` does.
     pub fn drop_borrow(self) {
-        let md = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `md` is not dropped, so this is the only copy of its Rc.
-        let rc = unsafe { std::ptr::read(&md.0) };
-        if Rc::strong_count(&rc) == 1 {
-            drop(ZObj(rc));
+        if Rc::strong_count(&self.0) > 1 {
+            // A non-final Rc release cannot run payload destruction or PHP.
+            // Suppress only this read handle's possible-root notification.
+            crate::vm::gc::suppress_roots(|| drop(self));
         } else {
-            drop(rc);
+            drop(self);
         }
+    }
+
+    pub(crate) fn into_read_pin(self) -> ReadPin<Self> {
+        ReadPin::new(self)
     }
 }
 
@@ -427,7 +433,7 @@ impl ZObj {
                 gc_idx: Cell::new(0),
             }
         });
-        ZObj(obj)
+        Self::from_rc(obj)
     }
 
     #[inline]
@@ -449,7 +455,7 @@ impl ZObj {
         Rc::downgrade(&self.0)
     }
     pub fn from_rc(rc: Rc<ZObject>) -> ZObj {
-        ZObj(rc)
+        Self(rc)
     }
     pub fn refcount(&self) -> usize {
         Rc::strong_count(&self.0)
@@ -691,7 +697,7 @@ pub fn live_objects() -> Vec<ZObj> {
         s.borrow()
             .objects
             .iter()
-            .filter_map(|w| w.as_ref().and_then(|w| w.upgrade()).map(ZObj))
+            .filter_map(|w| w.as_ref().and_then(|w| w.upgrade()).map(ZObj::from_rc))
             .collect()
     })
 }
@@ -704,7 +710,7 @@ pub fn object_by_handle(h: u32) -> Option<ZObj> {
             .get(h as usize)
             .and_then(|w| w.as_ref())
             .and_then(|w| w.upgrade())
-            .map(ZObj)
+            .map(ZObj::from_rc)
     })
 }
 
@@ -748,6 +754,82 @@ mod tests {
             Vec::new(),
             Extra::None,
         )
+    }
+
+    #[test]
+    fn read_pins_do_not_buffer_roots() {
+        let _request = crate::RequestGuard::begin();
+        let object = bare_object();
+        let reference = ZRef::new(Zval::new_arr());
+        drop(object.clone().into_read_pin());
+        drop(reference.clone().into_read_pin());
+        assert_eq!(crate::vm::gc::status().3, 0);
+        assert_eq!(object.refcount(), 1);
+        assert_eq!(reference.refcount(), 1);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn read_pins_preserve_php_value_layout() {
+        // Growing these values changes allocation sizes and OOM diagnostics.
+        use std::mem::size_of;
+        assert_eq!(size_of::<ZObj>(), size_of::<usize>());
+        assert_eq!(size_of::<ZRef>(), size_of::<usize>());
+        assert_eq!(size_of::<Zval>(), 2 * size_of::<usize>());
+        assert_eq!(size_of::<ReadPin<ZObj>>(), size_of::<ZObj>());
+        assert_eq!(size_of::<ReadPin<ZRef>>(), size_of::<ZRef>());
+    }
+
+    #[test]
+    fn root_suppression_is_restored_after_host_unwind() {
+        let _request = crate::RequestGuard::begin();
+        let object = bare_object();
+        let result = std::panic::catch_unwind(|| {
+            crate::vm::gc::suppress_roots(|| panic!("host callback failed"));
+        });
+        assert!(result.is_err());
+        drop(object.clone());
+        assert_eq!(crate::vm::gc::status().3, 1);
+    }
+
+    #[test]
+    fn clones_of_read_pins_are_owning_handles() {
+        let _request = crate::RequestGuard::begin();
+        let object = bare_object().into_read_pin();
+        let reference = ZRef::new(Zval::new_arr()).into_read_pin();
+        drop(object.owning_clone());
+        drop(reference.owning_clone());
+        assert_eq!(crate::vm::gc::status().3, 2);
+        drop(object);
+        drop(reference);
+        assert_eq!(crate::vm::gc::status().3, 0);
+    }
+
+    #[test]
+    fn last_object_read_pin_still_queues_destructor() {
+        let _request = crate::RequestGuard::begin();
+        let object = bare_object();
+        object.set_flag(oflags::NATIVE_DTOR);
+        let weak = object.downgrade();
+        drop(object.into_read_pin());
+        let queue = take_dtor_queue();
+        assert_eq!(queue.len(), 1);
+        assert_ne!(queue[0].flags.get() & oflags::DESTRUCTOR_CALLED, 0);
+        assert!(weak.upgrade().is_some());
+        drop(queue);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn last_reference_read_pin_releases_buffered_root() {
+        let _request = crate::RequestGuard::begin();
+        let reference = ZRef::new(Zval::new_arr());
+        let weak = Rc::downgrade(&reference.0);
+        drop(reference.clone());
+        assert_eq!(crate::vm::gc::status().3, 1);
+        reference.drop_borrow();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(crate::vm::gc::status().3, 0);
     }
 
     #[test]
