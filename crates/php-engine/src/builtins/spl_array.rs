@@ -347,11 +347,8 @@ pub(crate) fn store_push(o: &ZObj, v: Zval) {
 /// object's property table when one is used), not `storage` alone.
 fn store_entries(o: &ZObj) -> Vec<(Key, Zval)> {
     match store(o) {
-        Store::Arr(_, a) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        Store::Obj(obj) => obj_table(&obj)
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        Store::Arr(_, a) => a.map_entries(|k, v| (k.clone(), v.clone())),
+        Store::Obj(obj) => obj_table(&obj).map_entries(|k, v| (k.clone(), v.clone())),
     }
 }
 
@@ -377,7 +374,7 @@ fn store_count(o: &ZObj) -> i64 {
 /// The iteration order: the store, minus the protected entries.
 pub(crate) fn iter_entries(o: &ZObj) -> Vec<(Key, Zval)> {
     match store(o) {
-        Store::Arr(_, a) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Store::Arr(_, a) => a.map_entries(|k, v| (k.clone(), v.clone())),
         Store::Obj(obj) => obj_table(&obj)
             .iter()
             .filter(|(k, _)| visible(k))
@@ -507,7 +504,7 @@ fn iter_len_vm(vm: &mut Vm, o: &ZObj) -> usize {
 /// `iter_entries` for a caller that can initialize a lazy backing object.
 pub(crate) fn iter_entries_vm(vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval)> {
     match store(o) {
-        Store::Arr(_, a) => a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Store::Arr(_, a) => a.map_entries(|k, v| (k.clone(), v.clone())),
         Store::Obj(obj) => match resolve_store_back(vm, &obj) {
             Some(obj) => obj_table(&obj)
                 .iter()
@@ -1496,10 +1493,10 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let (flags, storage, members, iter) = (
-        data.get_int(0).map(|v| v.deref()),
-        data.get_int(1).map(|v| v.deref()),
-        data.get_int(2).map(|v| v.deref()),
-        data.get_int(3).map(|v| v.deref()),
+        data.query_int(0, Zval::deref),
+        data.query_int(1, Zval::deref),
+        data.query_int(2, Zval::deref),
+        data.query_int(3, Zval::deref),
     );
     let flags_ok = matches!(flags, Some(Zval::Long(_)));
     let members_ok = matches!(members, Some(Zval::Arr(_)));

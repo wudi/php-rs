@@ -403,7 +403,7 @@ fn encode_array(
         Zval::Arr(a) => {
             encode_as_object = encode_as_object || !a.is_list();
             (
-                a.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                a.map_entries(|k, v| (k.clone(), v.clone())),
                 Rc::as_ptr(a) as usize,
             )
         }

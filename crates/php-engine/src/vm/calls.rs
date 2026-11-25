@@ -1258,7 +1258,7 @@ impl Vm {
                 },
                 _ => return false,
             };
-            arr.iter().map(|(k, _)| k.clone()).collect()
+            arr.map_entries(|k, _| k.clone())
         };
         let Some(call) = self.frames[fi].calls.last() else {
             return true;
@@ -2876,10 +2876,9 @@ impl Vm {
                 if a.len() != 2 {
                     return false;
                 }
-                let (Some(t), Some(Zval::Str(m))) = (
-                    a.get_int(0).map(|v| v.deref()),
-                    a.get_int(1).map(|v| v.deref()),
-                ) else {
+                let (Some(t), Some(Zval::Str(m))) =
+                    (a.query_int(0, Zval::deref), a.query_int(1, Zval::deref))
+                else {
                     return false;
                 };
                 match t {
@@ -3127,8 +3126,8 @@ pub fn callable_name(v: &Zval) -> ZStr {
     match v {
         Zval::Str(s) => s.clone(),
         Zval::Arr(a) => {
-            let t = a.get_int(0).map(|v| v.deref());
-            let m = a.get_int(1).map(|v| v.deref());
+            let t = a.query_int(0, Zval::deref);
+            let m = a.query_int(1, Zval::deref);
             match (t, m) {
                 (Some(Zval::Obj(o)), Some(Zval::Str(m))) => {
                     let mut s = o.class_name().to_vec();

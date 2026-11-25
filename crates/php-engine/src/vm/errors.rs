@@ -986,7 +986,7 @@ impl Vm {
             .is_variadic()
             .then(|| func.params.len().saturating_sub(1))
             .filter(|&i| sensitive_at(i));
-        let keys: Vec<Key> = a.keys().cloned().collect();
+        let keys: Vec<Key> = a.map_entries(|key, _| key.clone());
         for k in keys {
             let redact = match &k {
                 Key::Int(i) if *i >= 0 => {
@@ -999,7 +999,7 @@ impl Vm {
             if !redact {
                 continue;
             }
-            let Some(v) = a.get(&k).cloned() else {
+            let Some(v) = a.query(&k, Zval::clone) else {
                 continue;
             };
             // the constructor is a no-op stub; set the readonly slot directly

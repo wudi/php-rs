@@ -1136,7 +1136,7 @@ fn fetch_object_into(
     }
     if let Some(ctor) = ce.magic.ctor.clone() {
         let args: Vec<Zval> = match ctor_args.as_ref().map(|a| a.deref()) {
-            Some(Zval::Arr(a)) => a.iter().map(|(_, v)| v.clone()).collect(),
+            Some(Zval::Arr(a)) => a.map_entries(|_, v| v.clone()),
             _ => Vec::new(),
         };
         vm.call_method_func(o.clone(), ctor, args);

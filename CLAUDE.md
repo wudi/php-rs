@@ -156,7 +156,9 @@ Cross-cutting details:
   New pure array lookups can use `ZArray::query/query_int/query_str`: the closure
   returns a scalar query or an explicit owned copy, and cannot export the bucket
   borrow. PHP callbacks and displaced-value cleanup run after the query. The
-  first consumers are migrated; the old borrowed APIs and plain array body
+  `map_entries` snapshot API similarly collects owned projections without
+  exporting key/value borrows or adding PHP copies to existing snapshots.
+  The first consumers are migrated; the old borrowed APIs and plain array body
   remain until the rest of the shared-storage migration is complete.
 - GC graph ownership uses typed weak handles; addresses are equality keys, never
   inputs to Rc reconstruction. Temporary read owners end before trial counts

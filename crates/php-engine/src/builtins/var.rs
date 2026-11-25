@@ -39,9 +39,7 @@ pub(crate) fn debug_props(
         let r = r.map(|v| v.deref());
         return match r {
             Some(Zval::Arr(a)) => (
-                a.iter()
-                    .map(|(k, v)| (k.clone(), v.clone(), None))
-                    .collect(),
+                a.map_entries(|k, v| (k.clone(), v.clone(), None)),
                 Some(a.len()),
             ),
             Some(Zval::Null) => {
@@ -70,9 +68,7 @@ pub(crate) fn debug_props(
     // the backing slots with references intact (zend_std_get_properties_for)
     if let Some(a) = super::classes::object_properties_hook(vm, o, true, false) {
         return (
-            a.iter()
-                .map(|(k, v)| (k.clone(), v.clone(), None))
-                .collect(),
+            a.map_entries(|k, v| (k.clone(), v.clone(), None)),
             Some(a.len()),
         );
     }
@@ -395,7 +391,7 @@ fn print_r_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, indent
                 return true;
             }
             d.arrays.push(p);
-            let entries: Vec<(Key, Zval)> = a.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let entries: Vec<(Key, Zval)> = a.map_entries(|k, v| (k.clone(), v.clone()));
             print_hash(vm, d, buf, &entries, indent, false);
             d.arrays.pop();
         }

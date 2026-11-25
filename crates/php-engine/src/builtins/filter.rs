@@ -1375,7 +1375,7 @@ fn filter_call(
             if let Some(o) = ht.get_str(b"filter") {
                 filter = to_long(o);
             }
-            if let Some(opt) = ht.get_str(b"options").map(|v| v.deref()) {
+            if let Some(opt) = ht.query_str(b"options", Zval::deref) {
                 if filter != CALLBACK {
                     if let Zval::Arr(a) = &opt {
                         options = Some((**a).clone());
@@ -1594,7 +1594,7 @@ fn filter_input(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         }
         // FILTER_THROW_ON_FAILURE overrides defaults, so it is checked first
         if let Some(ht) = &filter_args_ht
-            && let Some(Zval::Arr(opt)) = ht.get_str(b"options").map(|v| v.deref())
+            && let Some(Zval::Arr(opt)) = ht.query_str(b"options", Zval::deref)
             && let Some(def) = opt.get_str(b"default")
         {
             return def.clone();

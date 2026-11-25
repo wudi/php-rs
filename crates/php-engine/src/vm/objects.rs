@@ -486,7 +486,7 @@ impl Vm {
                 .dyn_props
                 .borrow()
                 .as_ref()
-                .and_then(|props| props.get_str(name).map(Zval::deref))
+                .and_then(|props| props.query_str(name, Zval::deref))
             {
                 return value;
             }
@@ -535,8 +535,8 @@ impl Vm {
             }
             PropLookup::Dynamic => {
                 if let Some(d) = o.dyn_props.borrow().as_ref() {
-                    if let Some(v) = d.get_str(name) {
-                        return v.deref();
+                    if let Some(v) = d.query_str(name, Zval::deref) {
+                        return v;
                     }
                 }
                 self.read_property_magic(o, name, is, false, None)
@@ -888,7 +888,7 @@ impl Vm {
                     .dyn_props
                     .borrow()
                     .as_ref()
-                    .is_some_and(|d| d.get_str(name).is_some());
+                    .is_some_and(|d| d.query_str(name, |_| ()).is_some());
                 if exists {
                     let mut keep = Vec::new();
                     let position = o
@@ -1424,7 +1424,7 @@ impl Vm {
                     .dyn_props
                     .borrow()
                     .as_ref()
-                    .is_some_and(|d| d.get_str(name).is_some());
+                    .is_some_and(|d| d.query_str(name, |_| ()).is_some());
                 if has {
                     let position = o
                         .dyn_props
@@ -1944,7 +1944,7 @@ impl Vm {
                 .dyn_props
                 .borrow()
                 .as_ref()
-                .is_some_and(|d| d.get_str(name).is_some()),
+                .is_some_and(|d| d.query_str(name, |_| ()).is_some()),
             PropLookup::Wrong(_) => false,
         }
     }
@@ -1969,7 +1969,7 @@ impl Vm {
                 o.dyn_props
                     .borrow()
                     .as_ref()
-                    .and_then(|props| props.get_str(name).cloned())
+                    .and_then(|props| props.query_str(name, Zval::clone))
             };
             return if check_empty {
                 !value.is_some_and(|value| super::ops::truthy(&value.deref()))
@@ -2069,7 +2069,7 @@ impl Vm {
                 .dyn_props
                 .borrow()
                 .as_ref()
-                .and_then(|d| d.get_str(name).cloned())
+                .and_then(|d| d.query_str(name, Zval::clone))
                 .map(|v| v.deref()),
             PropLookup::Hooked(info) => {
                 // `zend_std_has_property` runs the get hook *without* a

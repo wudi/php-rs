@@ -1702,8 +1702,7 @@ impl<'a> ImageInfo<'a> {
                 Zval::arr(target),
             );
         } else {
-            let pairs: Vec<(Key, Zval)> =
-                target.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let pairs: Vec<(Key, Zval)> = target.map_entries(|k, v| (k.clone(), v.clone()));
             for (k, v) in pairs {
                 out.set(k, v);
             }

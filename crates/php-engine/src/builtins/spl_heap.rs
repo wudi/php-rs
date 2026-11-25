@@ -546,7 +546,7 @@ fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 
 /// `spl_heap_unserialize_internal_state`.
 fn unserialize_state(vm: &mut Vm, o: &ZObj, state: &ZArray, pqueue: bool) -> bool {
-    let Some(Zval::Long(flags)) = state.get_str(b"flags").map(|v| v.deref()) else {
+    let Some(Zval::Long(flags)) = state.query_str(b"flags", Zval::deref) else {
         return false;
     };
     if pqueue {
@@ -557,7 +557,7 @@ fn unserialize_state(vm: &mut Vm, o: &ZObj, state: &ZArray, pqueue: bool) -> boo
         return false;
     }
     with_heap(o, |d| d.extract = flags & EXTR_MASK);
-    let Some(Zval::Arr(list)) = state.get_str(b"heap_elements").map(|v| v.deref()) else {
+    let Some(Zval::Arr(list)) = state.query_str(b"heap_elements", Zval::deref) else {
         return false;
     };
     for (_, val) in list.iter() {
@@ -570,8 +570,8 @@ fn unserialize_state(vm: &mut Vm, o: &ZObj, state: &ZArray, pqueue: bool) -> boo
                 return false;
             }
             let (Some(data), Some(priority)) = (
-                entry.get_str(b"data").map(|v| v.deref()),
-                entry.get_str(b"priority").map(|v| v.deref()),
+                entry.query_str(b"data", Zval::deref),
+                entry.query_str(b"priority", Zval::deref),
             ) else {
                 return false;
             };
@@ -616,8 +616,8 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let (Some(props), Some(state)) = (
-        data.get_int(0).map(|v| v.deref()),
-        data.get_int(1).map(|v| v.deref()),
+        data.query_int(0, Zval::deref),
+        data.query_int(1, Zval::deref),
     ) else {
         bad(vm);
         return Zval::Null;

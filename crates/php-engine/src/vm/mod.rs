@@ -1550,7 +1550,7 @@ impl Vm {
             }
         }
         for (k, v) in late {
-            if !v.is_undef() && a.get(&k).is_none() {
+            if !v.is_undef() && !a.contains_key(&k) {
                 a.set(k, v);
             }
         }
@@ -2682,7 +2682,7 @@ impl Vm {
                 let mut changed = false;
                 // dynamic symbols
                 let keys: Vec<crate::array::Key> = match &self.frames[0].sym {
-                    Some(sym) => sym.iter().map(|(k, _)| k.clone()).collect(),
+                    Some(sym) => sym.map_entries(|k, _| k.clone()),
                     None => Vec::new(),
                 };
                 for k in keys.into_iter().rev() {

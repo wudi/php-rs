@@ -1912,7 +1912,7 @@ fn number_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Zval::Arr(a) => a,
         _ => return fail(vm),
     };
-    let v = arr.get_str(b"value").map(|v| v.deref());
+    let v = arr.query_str(b"value", Zval::deref);
     let Some(Zval::Str(s)) = v else {
         return fail(vm);
     };

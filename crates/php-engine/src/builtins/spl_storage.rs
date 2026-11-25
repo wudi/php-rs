@@ -676,8 +676,8 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let (Some(Zval::Arr(storage)), Some(Zval::Arr(members))) = (
-        data.get_int(0).map(|v| v.deref()),
-        data.get_int(1).map(|v| v.deref()),
+        data.query_int(0, Zval::deref),
+        data.query_int(1, Zval::deref),
     ) else {
         vm.throw_error(
             "UnexpectedValueException",

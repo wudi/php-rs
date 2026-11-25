@@ -2383,11 +2383,11 @@ impl Vm {
                 if let Zval::Str(name) = d {
                     let index = crate::array::numeric_key(name);
                     let hit = match index {
-                        Some(index) => a.get_int(index),
-                        None => a.get_str(name),
+                        Some(index) => a.query_int(index, Zval::deref),
+                        None => a.query_str(name, Zval::deref),
                     };
                     if let Some(value) = hit {
-                        return value.deref();
+                        return value;
                     }
                     if !is {
                         let key = match index {
@@ -2410,9 +2410,9 @@ impl Vm {
                     // returns the uninitialized slot, i.e. a silent miss
                     None => None,
                 };
-                let hit = k.as_ref().and_then(|k| a.get(k));
+                let hit = k.as_ref().and_then(|k| a.query(k, Zval::deref));
                 match hit {
-                    Some(v) => v.deref(),
+                    Some(v) => v,
                     None => {
                         if !is && let Some(k) = &k {
                             self.undefined_key(k);
@@ -2554,16 +2554,14 @@ impl Vm {
                         None => return empty,
                     },
                 };
-                match a.get(&k) {
-                    Some(v) => {
-                        if empty {
-                            !super::ops::truthy(v)
-                        } else {
-                            !v.deref().is_null()
-                        }
+                a.query(&k, |v| {
+                    if empty {
+                        !super::ops::truthy(v)
+                    } else {
+                        !v.deref().is_null()
                     }
-                    None => empty,
-                }
+                })
+                .unwrap_or(empty)
             }
             Zval::Str(s) => {
                 let off = match d {

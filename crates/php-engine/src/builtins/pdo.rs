@@ -1088,7 +1088,7 @@ fn construct_driver(vm: &mut Vm, args: &CallArgs, creating: bool) -> Option<ZObj
     // user/password, not the DSN's
     let mut key: Option<Vec<u8>> = None;
     if let Some(opts) = &options {
-        if let Some(p) = opts.get_int(attr::PERSISTENT).map(|v| v.deref()) {
+        if let Some(p) = opts.query_int(attr::PERSISTENT, Zval::deref) {
             // a non-empty, non-numeric string is a user-chosen key suffix
             let suffix = match &p {
                 Zval::Str(s)

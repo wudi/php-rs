@@ -917,7 +917,7 @@ fn user_signal_set(
         ));
         return None;
     }
-    let values: Vec<Zval> = signals.iter().map(|(_, v)| v.deref()).collect();
+    let values: Vec<Zval> = signals.map_entries(|_, v| v.deref());
     for v in values {
         // `zval_try_get_long`: weak coercion, a failure is a TypeError
         let tmp = match &v {
