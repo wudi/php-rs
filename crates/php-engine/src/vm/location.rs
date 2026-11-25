@@ -119,6 +119,10 @@ pub(crate) enum Slot {
         owner: Weak<ObjectOwner>,
         index: usize,
     },
+    NativeDeclared {
+        identity: crate::object::ObjectIdentity,
+        index: usize,
+    },
     PendingDynamic {
         identity: usize,
         bucket: BucketToken,
@@ -146,6 +150,9 @@ impl From<crate::builtins::classes::DimSlot> for Slot {
         match value {
             crate::builtins::classes::DimSlot::Array(bucket) => Self::Array(bucket),
             crate::builtins::classes::DimSlot::Legacy(pointer) => Self::Legacy(pointer),
+            crate::builtins::classes::DimSlot::NativeDeclared { identity, index } => {
+                Self::NativeDeclared { identity, index }
+            }
         }
     }
 }
@@ -262,6 +269,16 @@ impl Slot {
             Self::PendingDeclared { .. } | Self::PendingDynamic { .. } => {
                 panic!("property location requires its fetch keeper")
             }
+            Self::NativeDeclared { identity, index } => {
+                let owner = identity.resolve();
+                let properties = owner.as_ref().map(|owner| owner.props.borrow());
+                read(
+                    properties
+                        .as_ref()
+                        .and_then(|values| values.get(*index))
+                        .unwrap_or(&Zval::Undef),
+                )
+            }
             Self::Declared { owner, index } => {
                 let owner = owner.upgrade().expect("active object keeper");
                 let properties = owner.props.borrow();
@@ -316,6 +333,19 @@ impl Slot {
             }
             Self::PendingDeclared { .. } | Self::PendingDynamic { .. } => {
                 panic!("property location requires its fetch keeper")
+            }
+            Self::NativeDeclared { identity, index } => {
+                let owner = identity.resolve();
+                let mut properties = owner.as_ref().map(|owner| owner.props.borrow_mut());
+                let mut update = Some(update);
+                let result = properties
+                    .as_mut()
+                    .and_then(|values| values.get_mut(*index))
+                    .map(|value| update.take().unwrap()(value));
+                drop(properties);
+                drop(owner);
+                drop(update);
+                result
             }
             Self::Declared { owner, index } => {
                 let owner = owner.upgrade().expect("active object keeper");
@@ -407,6 +437,15 @@ impl Slot {
             Zval::Obj(_) => Kind::Object,
             _ => Kind::Other,
         };
+        if let Self::NativeDeclared { identity, index } = self {
+            let owner = identity.resolve();
+            let properties = owner.as_ref().map(|owner| owner.props.borrow());
+            return properties
+                .as_ref()
+                .and_then(|values| values.get(*index))
+                .map(classify)
+                .unwrap_or(Kind::Retired);
+        }
         if let Self::Array(bucket) = self {
             return bucket.query(classify).unwrap_or(Kind::Retired);
         }
@@ -490,6 +529,7 @@ impl Slot {
             Self::Frame { .. }
             | Self::PendingDeclared { .. }
             | Self::Declared { .. }
+            | Self::NativeDeclared { .. }
             | Self::PendingDynamic { .. }
             | Self::Dynamic { .. }
             | Self::Array(_)
@@ -503,6 +543,40 @@ impl Slot {
 mod tests {
     use super::*;
     use crate::vm::Frame;
+
+    #[test]
+    fn native_declared_locations_resolve_moved_tables_and_retire_without_owners() {
+        let request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let object = ZObj::new(
+            crate::class::class_by_id(crate::class::reserve_class_id(&ZStr::from("native_slot"))),
+            vec![Zval::Long(1)],
+            crate::object::Extra::None,
+        );
+        let slot = Slot::NativeDeclared {
+            identity: crate::object::ObjectIdentity::capture(&object).unwrap(),
+            index: 0,
+        };
+        assert_eq!(object.refcount(), 1);
+        object.props.borrow_mut().reserve(1024);
+        assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Long(1)));
+        assert!(matches!(
+            unsafe { slot.replace(&mut vm, Zval::Long(2)) }.into_value(),
+            Zval::Long(1)
+        ));
+        assert!(matches!(object.props.borrow()[0], Zval::Long(2)));
+        assert_eq!(object.refcount(), 1);
+        drop(object);
+        assert!(matches!(unsafe { slot.kind(&vm) }, Kind::Retired));
+        assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Undef));
+        assert!(matches!(
+            unsafe { slot.replace(&mut vm, Zval::Long(3)) }.into_value(),
+            Zval::Long(3)
+        ));
+        assert_eq!(std::mem::size_of::<Slot>(), 32);
+        drop(vm);
+        drop(request);
+    }
 
     #[test]
     fn cell_locations_share_only_metadata_and_release_borrows() {

@@ -411,9 +411,10 @@ pub(crate) fn ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<super:
                 obj_set(&obj, &key, Zval::Null);
             }
             if let Some(i) = obj_slot(&obj, &key) {
-                return Some(super::classes::DimSlot::Legacy(
-                    &mut obj.props.borrow_mut()[i],
-                ));
+                return Some(super::classes::DimSlot::NativeDeclared {
+                    identity: crate::object::ObjectIdentity::capture(&obj)?,
+                    index: i,
+                });
             }
             let mut d = obj.dyn_props.borrow_mut();
             let table = d.as_mut()?;

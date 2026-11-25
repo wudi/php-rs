@@ -11,6 +11,7 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
@@ -218,7 +219,68 @@ pub fn no_reuse() -> bool {
     NO_REUSE.with(|n| n.get())
 }
 
+/// Owner-free identity for a particular object allocation. Handles alone are
+/// reused, including across requests; serials are never reused.
+#[derive(Clone, Copy)]
+pub(crate) struct ObjectIdentity {
+    serial: u64,
+    handle: u32,
+}
+
+static NEXT_OBJECT_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+impl ObjectIdentity {
+    pub(crate) fn capture(object: &ZObj) -> Option<Self> {
+        STORE.with(|store| {
+            let mut store = store.borrow_mut();
+            let handle = object.handle();
+            let weak = store.objects.get(handle as usize)?.as_ref()?;
+            if !std::ptr::eq(weak.as_ptr(), &**object) {
+                return None;
+            }
+            if let Some(&serial) = store.serials.get(handle as usize)
+                && serial != 0
+            {
+                return Some(Self { handle, serial });
+            }
+            let _metadata = crate::mem::pause();
+            if store.serials.len() <= handle as usize {
+                store.serials.resize(handle as usize + 1, 0);
+            }
+            let serial = &mut store.serials[handle as usize];
+            if *serial == 0 {
+                *serial = NEXT_OBJECT_SERIAL
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    .expect("object identity exhausted");
+            }
+            Some(Self {
+                handle,
+                serial: *serial,
+            })
+        })
+    }
+
+    pub(crate) fn resolve(self) -> Option<ReadPin<ZObj>> {
+        STORE.with(|store| {
+            let store = store.borrow();
+            if store.serials.get(self.handle as usize) != Some(&self.serial) {
+                return None;
+            }
+            store
+                .objects
+                .get(self.handle as usize)?
+                .as_ref()?
+                .upgrade()
+                .map(ZObj::from_rc)
+                .map(ZObj::into_read_pin)
+        })
+    }
+}
+
 struct Store {
+    // Additional Rust identity metadata is uncharged; keep the original PHP
+    // object-store allocation and ZObject layout unchanged.
+    serials: Vec<u64>,
     objects: Vec<Option<Weak<ZObject>>>,
     free: Vec<u32>,
 }
@@ -238,7 +300,7 @@ impl Store {
 }
 
 thread_local! {
-    static STORE: RefCell<Store> = const { RefCell::new(Store { objects: Vec::new(), free: Vec::new() }) };
+    static STORE: RefCell<Store> = const { RefCell::new(Store { objects: Vec::new(), serials: Vec::new(), free: Vec::new() }) };
     static DTOR_QUEUE: RefCell<Vec<Rc<ZObject>>> = const { RefCell::new(Vec::new()) };
     /// Handles whose free-list push waits until destructors queued while the
     /// object was freed have released theirs. That nesting runs synchronously
@@ -405,7 +467,7 @@ impl ZObj {
         let obj = Rc::new_cyclic(|weak: &Weak<ZObject>| {
             let handle = STORE.with(|s| {
                 let mut s = s.borrow_mut();
-                match s.pop_free() {
+                let handle = match s.pop_free() {
                     Some(h) => {
                         s.objects[h as usize] = Some(weak.clone());
                         h
@@ -417,7 +479,11 @@ impl ZObj {
                         s.objects.push(Some(weak.clone()));
                         (s.objects.len() - 1) as u32
                     }
+                };
+                if let Some(serial) = s.serials.get_mut(handle as usize) {
+                    *serial = 0;
                 }
+                handle
             });
             ZObject {
                 handle,
@@ -626,6 +692,7 @@ pub fn reset_store() {
     STORE.with(|s| {
         let mut s = s.borrow_mut();
         s.objects.clear();
+        s.serials.clear();
         s.free.clear();
     });
     drop(take_dtor_queue());
@@ -717,6 +784,7 @@ mod tests {
     fn pop_free_skips_stale_handles() {
         let mut s = Store {
             objects: vec![None, None, None],
+            serials: Vec::new(),
             free: vec![2, 467, 1],
         };
         assert_eq!(s.pop_free(), Some(1));
@@ -850,6 +918,52 @@ mod tests {
             assert_eq!(drops.get(), i);
             assert!(live_objects().is_empty());
         }
+    }
+
+    #[test]
+    fn native_identity_does_not_own_objects_or_follow_reused_handles() {
+        let request = crate::RequestGuard::begin();
+        let old = bare_object();
+        let strong = old.refcount();
+        let weak = Rc::weak_count(&old.0);
+        crate::mem::calibrate();
+        let charged = crate::mem::usage_now();
+        let identity = ObjectIdentity::capture(&old).unwrap();
+        assert_eq!(crate::mem::usage_now(), charged);
+        let (again, allocations) =
+            crate::mem::measure_untracked(|| ObjectIdentity::capture(&old).unwrap());
+        assert_eq!(again.serial, identity.serial);
+        assert_eq!(allocations, 0);
+        assert_eq!(crate::mem::usage_now(), charged);
+        assert_eq!(old.refcount(), strong);
+        assert_eq!(Rc::weak_count(&old.0), weak);
+        assert!(ZObj::ptr_eq(&identity.resolve().unwrap(), &old));
+        assert_eq!(old.refcount(), strong);
+        let handle = old.handle();
+        drop(old);
+        let new = bare_object();
+        assert_eq!(new.handle(), handle);
+        assert!(identity.resolve().is_none());
+        assert!(ObjectIdentity::capture(&new).unwrap().resolve().is_some());
+        drop(new);
+        drop(request);
+    }
+
+    #[test]
+    fn native_identity_is_retired_across_requests_even_if_old_object_survives() {
+        let request = crate::RequestGuard::begin();
+        let old = bare_object();
+        let identity = ObjectIdentity::capture(&old).unwrap();
+        drop(request);
+        let request = crate::RequestGuard::begin();
+        let new = bare_object();
+        assert_eq!(old.handle(), new.handle());
+        assert!(ObjectIdentity::capture(&old).is_none());
+        assert!(identity.resolve().is_none());
+        drop(old);
+        assert!(ObjectIdentity::capture(&new).unwrap().resolve().is_some());
+        drop(new);
+        drop(request);
     }
 
     #[test]
