@@ -88,7 +88,7 @@ impl RequestState {
     fn new() -> Result<Self, StateError> {
         static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
         let owner = NEXT_OWNER
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| StateError::Exhausted)?;
         Ok(Self {
             owner,

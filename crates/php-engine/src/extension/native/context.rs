@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 type Result<T = ()> = std::result::Result<T, Status>;
 static IDS: AtomicU64 = AtomicU64::new(1);
 fn identity() -> Result<u64> {
-    IDS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+    IDS.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| HOST_FAILURE)
 }
 thread_local! {
