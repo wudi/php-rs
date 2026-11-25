@@ -131,12 +131,12 @@ struct Ctx {
 
 /// `FETCH_LONG_OPTION`
 fn opt_long(o: &Option<ZArray>, name: &[u8]) -> Option<i64> {
-    o.as_ref().and_then(|a| a.get_str(name)).map(to_long)
+    o.as_ref().and_then(|a| a.query_str(name, to_long))
 }
 
 /// `FETCH_DOUBLE_OPTION`
 fn opt_double(o: &Option<ZArray>, name: &[u8]) -> Option<f64> {
-    o.as_ref().and_then(|a| a.get_str(name)).map(to_double)
+    o.as_ref().and_then(|a| a.query_str(name, to_double))
 }
 
 /// `FETCH_STRING_OPTION`/`FETCH_STR_OPTION`: a non-string entry is not set.
@@ -1218,7 +1218,10 @@ fn php_filter_validate_mac(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterRe
 
 /// `php_filter_callback`
 fn php_filter_callback(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterResult {
-    let cb = ctx.options.as_ref().and_then(|a| a.get_int(0)).cloned();
+    let cb = ctx
+        .options
+        .as_ref()
+        .and_then(|a| a.query_int(0, Zval::clone));
     if !cb.as_ref().is_some_and(|cb| vm.is_callable(cb, None)) {
         let f = vm.current_function_name();
         vm.type_error(format!("{f}(): Option must be a valid callback"));
@@ -1340,9 +1343,10 @@ fn zval_filter_recursive(vm: &mut Vm, value: &mut Zval, filter: i64, ctx: &Ctx) 
     }
     if let Zval::Arr(a) = value {
         let arr = Rc::make_mut(a);
-        for (_, el) in arr.iter_mut() {
+        arr.edit_private_values(|el| {
             zval_filter_recursive(vm, el, filter, ctx);
-        }
+            false
+        });
         return;
     }
     zval_filter(vm, value, filter, ctx);
@@ -1373,7 +1377,7 @@ fn filter_call(
         }
         Some(ht) => {
             if let Some(o) = ht.get_str(b"filter") {
-                filter = to_long(o);
+                filter = to_long(&o);
             }
             if let Some(opt) = ht.query_str(b"options", Zval::deref) {
                 if filter != CALLBACK {
@@ -1387,7 +1391,7 @@ fn filter_call(
                 }
             }
             if let Some(o) = ht.get_str(b"flags") {
-                filter_flags = to_long(o);
+                filter_flags = to_long(&o);
                 if filter_flags & (REQUIRE_ARRAY | FORCE_ARRAY) == 0 {
                     filter_flags |= REQUIRE_SCALAR;
                 }
@@ -1474,7 +1478,7 @@ fn filter_array_handler(
     };
     let mut out = ZArray::new();
     for (key, elm) in op_ht.iter() {
-        let Key::Str(arg_key) = key else {
+        let Key::Str(arg_key) = &*key else {
             vm.arg_type_error(2, "must contain only string keys");
             return None;
         };
@@ -1488,7 +1492,7 @@ fn filter_array_handler(
             }
             continue;
         };
-        let mut nval = crate::array::unref_copy(tmp);
+        let mut nval = crate::array::unref_copy(&tmp);
         let elm = elm.deref();
         let (ht, long) = match &elm {
             Zval::Arr(a) => (Some((**a).clone()), 0),
@@ -1570,13 +1574,13 @@ fn filter_input(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         Err(()) => return Zval::Null,
     };
     let found = match &input {
-        Some(Zval::Arr(s)) => s.get_str(&var).cloned(),
+        Some(Zval::Arr(s)) => s.query_str(&var, Zval::clone),
         _ => None,
     };
     let Some(tmp) = found else {
         let filter_flags = match &filter_args_ht {
             None => filter_args_long,
-            Some(ht) => ht.get_str(b"flags").map(to_long).unwrap_or(0),
+            Some(ht) => ht.query_str(b"flags", to_long).unwrap_or(0),
         };
         if filter_flags & NULL_ON_FAILURE != 0 && filter_flags & THROW_ON_FAILURE != 0 {
             vm.arg_value_error(

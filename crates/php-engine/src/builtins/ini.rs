@@ -1338,18 +1338,19 @@ impl<'a, 'b> Parser<'a, 'b> {
     // ---- the callbacks ---------------------------------------------------
 
     /// The array entries land in: the active section, or the result itself.
-    fn active(&mut self) -> &mut ZArray {
+    fn with_active<R>(&mut self, edit: impl FnOnce(&mut ZArray) -> R) -> R {
         let Some(k) = self.section_key.clone() else {
-            return &mut self.root;
+            return edit(&mut self.root);
         };
-        let slot = self.root.get_mut(&k).unwrap();
-        if let Zval::Arr(rc) = slot
-            && let Some(a) = std::rc::Rc::get_mut(rc)
-        {
-            return a;
-        }
-        // only `root` ever holds the array, so this cannot be reached
-        unreachable!("active ini section is shared")
+        self.root
+            .update(&k, |slot| {
+                let Zval::Arr(rc) = slot else {
+                    unreachable!("invalid ini section")
+                };
+                let a = std::rc::Rc::get_mut(rc).expect("active ini section is shared");
+                edit(a)
+            })
+            .unwrap()
     }
 
     /// `php_ini_parser_cb_with_sections` (ZEND_INI_PARSER_SECTION). Without
@@ -1372,23 +1373,25 @@ impl<'a, 'b> Parser<'a, 'b> {
                 extensions.push(value.as_bytes().to_vec());
             }
         }
-        self.active().set(Key::from_bytes(&name), val);
+        self.with_active(|a| a.set(Key::from_bytes(&name), val));
     }
 
     /// `ZEND_INI_PARSER_POP_ENTRY`
     fn pop_entry(&mut self, name: Vec<u8>, off: V, v: V) {
         let val = self.zval(v);
-        let a = self.active();
         let key = if name.len() > 1 && name[0] == b'0' {
             Key::Str(ZStr::from_slice(&name))
         } else {
             Key::from_bytes(&name)
         };
         // the existing value is reused when it is an array, replaced otherwise
-        let fresh = match a.get(&key) {
-            Some(Zval::Arr(rc)) => (**rc).clone(),
-            _ => ZArray::new(),
-        };
+        let fresh = self.with_active(|a| {
+            a.query(&key, |value| match value {
+                Zval::Arr(rc) => (**rc).clone(),
+                _ => ZArray::new(),
+            })
+            .unwrap_or_else(ZArray::new)
+        });
         let mut sub = fresh;
         if off.s.is_empty() {
             sub.push(val);
@@ -1396,8 +1399,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             let k = Key::from_bytes(&off.s);
             sub.set(k, val);
         }
-        let a = self.active();
-        a.set(key, Zval::arr(sub));
+        self.with_active(|a| a.set(key, Zval::arr(sub)));
     }
 
     /// The zval `string_or_value` produced: in INI_SCANNER_TYPED a number

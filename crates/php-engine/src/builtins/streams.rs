@@ -2079,7 +2079,7 @@ fn vfprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => ZStr::empty(),
     };
     let a: Vec<Zval> = match arg(args, 2) {
-        Zval::Arr(a) => a.values().cloned().collect(),
+        Zval::Arr(a) => a.map_entries(|_, value| value.clone()),
         _ => Vec::new(),
     };
     match super::string::php_sprintf(vm, &f, &CallArgs::from(a), -1) {

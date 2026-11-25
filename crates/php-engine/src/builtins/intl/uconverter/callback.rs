@@ -216,7 +216,17 @@ fn append_utf16(
     value: &Zval,
     depth: usize,
 ) {
-    match value.deref() {
+    append_utf16_value(vm, object, args, value.deref(), depth);
+}
+
+fn append_utf16_value(
+    vm: &mut Vm,
+    object: &ZObj,
+    args: &mut Args<c_char, u16>,
+    value: Zval,
+    depth: usize,
+) {
+    match value {
         Zval::Null => {}
         Zval::Long(point @ 0..=0xFFFF) => {
             write(vm, object, args, &[point as u16]);
@@ -252,8 +262,11 @@ fn append_utf16(
             }
         }
         Zval::Arr(array) if depth < 128 => {
-            for (_, value) in array.iter() {
-                append_utf16(vm, object, args, value, depth + 1);
+            for entry in array.entry_cursors() {
+                let Some(value) = entry.query(|_, value| value.deref()) else {
+                    continue;
+                };
+                append_utf16_value(vm, object, args, value, depth + 1);
             }
         }
         _ => throw_failure(
@@ -272,7 +285,17 @@ fn append_bytes(
     value: &Zval,
     depth: usize,
 ) {
-    match value.deref() {
+    append_bytes_value(vm, object, args, value.deref(), depth);
+}
+
+fn append_bytes_value(
+    vm: &mut Vm,
+    object: &ZObj,
+    args: &mut Args<u16, c_char>,
+    value: Zval,
+    depth: usize,
+) {
+    match value {
         Zval::Null => {}
         Zval::Long(byte) => {
             write(vm, object, args, &[byte as c_char]);
@@ -282,8 +305,11 @@ fn append_bytes(
             write(vm, object, args, bytes);
         }
         Zval::Arr(array) if depth < 128 => {
-            for (_, value) in array.iter() {
-                append_bytes(vm, object, args, value, depth + 1);
+            for entry in array.entry_cursors() {
+                let Some(value) = entry.query(|_, value| value.deref()) else {
+                    continue;
+                };
+                append_bytes_value(vm, object, args, value, depth + 1);
             }
         }
         _ => throw_failure(

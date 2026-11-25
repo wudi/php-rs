@@ -621,7 +621,7 @@ impl Vm {
         drop(props);
         if let Some(d) = o.dyn_props.borrow().as_ref() {
             for (k, _) in d.iter() {
-                let s = match k {
+                let s = match &*k {
                     Key::Str(s) => s.clone(),
                     Key::Int(i) => ZStr::from(i.to_string()),
                 };
@@ -806,7 +806,7 @@ impl Vm {
                     *shrink_seen = a.shrink_gen();
                     *splice_seen = a.splice_gen();
                 } else if a.splice_gen() != *splice_seen {
-                    let mapped = a.splice_map().get(*pos).copied();
+                    let mapped = a.splice_position(*pos);
                     if let Some(p) = mapped {
                         *pos = p as usize;
                     }
@@ -841,10 +841,8 @@ impl Vm {
                     *generation = a.generation();
                 }
                 let p = a.valid_pos(*pos);
-                let (k, _) = a.entry_at(p)?;
-                let k = k.clone();
-                let slot = a.entry_at_pos_mut(p);
-                let er = super::make_ref(slot);
+                let k = a.query_entry_at(p, |key, _| key.clone())?;
+                let er = a.update_at(p, super::make_ref);
                 *pos = p + 1;
                 *last_key = Some(k.clone());
                 Some((k.to_zval(), Zval::Ref(er)))
@@ -923,14 +921,15 @@ impl Vm {
                     if obj.frozen_prop(&Key::Str(name.clone())) {
                         let mut d = obj.dyn_props.borrow_mut();
                         let Some(d) = d.as_mut() else { continue };
-                        let Some(slot) = d.get_mut(&Key::Str(name.clone())) else {
-                            continue;
-                        };
-                        if *by_ref {
-                            let r = super::make_ref(slot);
-                            return Some((Zval::Str(display), Zval::Ref(r)));
-                        }
-                        return Some((Zval::Str(display), slot.deref()));
+                        let value = d.update(&Key::Str(name.clone()), |slot| {
+                            if *by_ref {
+                                Zval::Ref(super::make_ref(slot))
+                            } else {
+                                slot.deref()
+                            }
+                        });
+                        let Some(value) = value else { continue };
+                        return Some((Zval::Str(display), value));
                     }
                     // `zho_declared_it_fetch_current`: a hooked property with
                     // no get hook is skipped; by-reference iteration needs a
@@ -1005,14 +1004,15 @@ impl Vm {
                             let mut d = o.dyn_props.borrow_mut();
                             let Some(d) = d.as_mut() else { continue };
                             let raw = Key::Str(ZStr::from_slice(name.as_bytes()));
-                            let Some(slot) = d.get_mut(&raw) else {
-                                continue;
-                            };
-                            if *by_ref {
-                                let r = super::make_ref(slot);
-                                return Some((key, Zval::Ref(r)));
-                            }
-                            return Some((key, slot.deref()));
+                            let value = d.update(&raw, |slot| {
+                                if *by_ref {
+                                    Zval::Ref(super::make_ref(slot))
+                                } else {
+                                    slot.deref()
+                                }
+                            });
+                            let Some(value) = value else { continue };
+                            return Some((key, value));
                         };
                         let mut props = o.props.borrow_mut();
                         if props[i].is_undef() {
@@ -1070,22 +1070,20 @@ impl Vm {
                             let Some(d) = d.as_mut() else { continue };
                             let k = Key::from_zstr(&name);
                             let k2 = Key::Str(name.clone());
-                            let slot = match d.get_mut(&k2) {
-                                Some(s) => s,
-                                None => match d.get_mut(&k) {
-                                    Some(s) => s,
-                                    None => continue,
-                                },
-                            };
+                            let lookup = if d.contains_key(&k2) { &k2 } else { &k };
+                            let value = d.update(lookup, |slot| {
+                                if *by_ref {
+                                    Zval::Ref(super::make_ref(slot))
+                                } else {
+                                    slot.deref()
+                                }
+                            });
+                            let Some(value) = value else { continue };
                             let key = match k {
                                 Key::Int(i) => Zval::Long(i),
                                 _ => key,
                             };
-                            if *by_ref {
-                                let r = super::make_ref(slot);
-                                return Some((key, Zval::Ref(r)));
-                            }
-                            return Some((key, slot.deref()));
+                            return Some((key, value));
                         }
                     }
                 }

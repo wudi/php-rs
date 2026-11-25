@@ -265,7 +265,7 @@ fn set_local_var(vm: &mut Vm, name: &[u8], v: Zval) {
             || f.sym.as_ref().is_some_and(|s| s.get_str(name).is_some())
     };
     if exists {
-        *vm.var_slot(fi, name) = v;
+        drop(vm.var_replace(fi, name, v));
     }
 }
 
@@ -470,7 +470,7 @@ fn wrap(
             Zval::Arr(a) => {
                 let mut s = Vec::new();
                 for (_, v) in a.iter() {
-                    if let Zval::Str(x) = v {
+                    if let Zval::Str(x) = &*v {
                         s.extend_from_slice(x.as_bytes());
                         s.extend_from_slice(b"\r\n");
                     }
@@ -1247,7 +1247,7 @@ impl QueryEnc<'_> {
         }
         self.seen.push(ident);
         for (k, v) in a.iter() {
-            let (key, idx) = match k {
+            let (key, idx) = match &*k {
                 Key::Str(s) => (Some(s.as_bytes()), 0),
                 Key::Int(i) => (None, *i),
             };
@@ -1431,13 +1431,13 @@ fn get_headers(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         }
         let k = Key::from_bytes(key);
         let val = Zval::from(String::from_utf8_lossy(v).into_owned());
-        match out.get(&k) {
+        match out.query(&k, Zval::clone) {
             None => {
                 out.set(k, val);
             }
             Some(existing) => {
                 // repeated headers become an array, appended in order
-                let list = match existing.clone() {
+                let list = match existing {
                     Zval::Arr(x) => Rc::new((*x).clone()),
                     other => Rc::new(ZArray::from_list(vec![other])),
                 };
@@ -1487,7 +1487,7 @@ fn request_parse_body(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// before anything is parsed. Returns false after throwing.
 fn cache_request_parse_body_options(vm: &mut Vm, options: &ZArray) -> bool {
     for (k, v) in options.iter() {
-        let key = match &k {
+        let key = match &*k {
             Key::Str(s) => s.as_bytes().to_vec(),
             Key::Int(_) => {
                 vm.value_error("Invalid integer key in $options argument");

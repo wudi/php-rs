@@ -181,10 +181,14 @@ pub(crate) fn dynamic_location(object: &ZObj, position: usize, keep: &mut [Keep]
 pub(crate) fn follow_dynamic(object: &ZObj, position: usize, keep: &mut Vec<Keep>) -> Slot {
     let reference = {
         let properties = object.dyn_props.borrow();
-        match properties.as_ref().unwrap().entry_at(position) {
-            Some((_, Zval::Ref(reference))) => Some(reference.clone()),
-            _ => None,
-        }
+        properties
+            .as_ref()
+            .unwrap()
+            .query_entry_at(position, |_, value| match value {
+                Zval::Ref(reference) => Some(reference.clone()),
+                _ => None,
+            })
+            .flatten()
     };
     match reference {
         Some(reference) => reference_location(reference, keep),
@@ -212,8 +216,8 @@ fn temporary_location(value: Zval, keep: &mut Vec<Keep>) -> Slot {
 }
 
 impl Vm {
-    /// Pure array mutation; no reference to its bucket escapes except the
-    /// explicit legacy descriptor, pending the array-storage migration.
+    /// Pure array mutation; an escaping location retains only the original
+    /// buffer identity/offset. The optional PHP pin keeps its native timing.
     fn fetch_array_slot(
         &mut self,
         slot: &Slot,
@@ -224,9 +228,9 @@ impl Vm {
         unsafe {
             slot.array_update(self, |owner| {
                 let array = Rc::make_mut(owner);
-                let value = match key {
+                let position = match key {
                     None => match array.push(Zval::Null) {
-                        Some(value) => value as *mut Zval,
+                        Some(position) => position,
                         None => return ArrayFetch::Full,
                     },
                     Some(key) => {
@@ -235,10 +239,11 @@ impl Vm {
                             None if create => array.lookup_or_insert(key, Zval::Null).0,
                             None => return ArrayFetch::Missing(key),
                         };
-                        array.entry_at_pos_mut(pos) as *mut Zval
+                        pos
                     }
                 };
-                ArrayFetch::Found(value.into(), pin.then(|| owner.clone()))
+                let slot = Slot::Array(array.escaping_bucket_token(position));
+                ArrayFetch::Found(slot, pin.then(|| owner.clone()))
             })
         }
         .unwrap_or(ArrayFetch::Changed)
@@ -272,11 +277,18 @@ impl Vm {
         }
     }
 
-    fn variable_location(&mut self, fi: usize, name: &[u8]) -> Slot {
+    pub(crate) fn variable_location(&mut self, fi: usize, name: &[u8]) -> Slot {
         let (owner, index) = self.var_owner(fi, name);
         match index {
             Some(index) => Slot::frame(self, owner, index as usize),
-            None => Slot::from(self.var_slot(owner, name)),
+            None => {
+                let symbols = self.frames[owner]
+                    .sym
+                    .get_or_insert_with(|| Box::new(ZArray::new()));
+                let (position, _) =
+                    symbols.lookup_or_insert(Key::Str(ZStr::from_slice(name)), Zval::Undef);
+                Slot::Array(symbols.escaping_bucket_token(position))
+            }
         }
     }
 
@@ -1816,15 +1828,15 @@ impl Vm {
                     })
                 }
                 .unwrap_or(false);
-                let mut slot = unsafe { p.replace(self, Zval::Undef) };
+                let mut slot = unsafe { p.replace(self, Zval::Undef) }.into_value();
                 let Zval::Arr(rc) = &mut slot else {
                     return None;
                 };
                 let a = Rc::make_mut(rc);
                 if self_ref {
-                    let s: *mut Zval = match k {
+                    let position = match k {
                         None => match a.push(Zval::Null) {
-                            Some(s) => s as *mut Zval,
+                            Some(position) => position,
                             None => {
                                 self.plain_error("Cannot add element to the array as the next element is already occupied");
                                 drop(unsafe { p.replace(self, slot) });
@@ -1833,10 +1845,11 @@ impl Vm {
                         },
                         Some(k) => {
                             let (pos, _) = a.lookup_or_insert(k, Zval::Null);
-                            a.entry_at_pos_mut(pos) as *mut Zval
+                            pos
                         }
                     };
-                    unsafe { *s = Zval::Arr(Rc::clone(rc)) };
+                    let value = Zval::Arr(Rc::clone(rc));
+                    drop(rc.native_replace_at(position, value));
                     drop(unsafe { p.replace(self, slot) });
                     return Some(Zval::Null);
                 }
@@ -1860,8 +1873,7 @@ impl Vm {
                     },
                     Some(k) => {
                         let (pos, _) = a.lookup_or_insert(k, Zval::Null);
-                        let slot: *mut Zval = a.entry_at_pos_mut(pos);
-                        Some(self.assign_to_slot(slot, v))
+                        Some(self.assign_to_array_slot(a, pos, v))
                     }
                 };
                 drop(unsafe { p.replace(self, slot) });
@@ -2571,11 +2583,17 @@ mod declared_location_tests {
         }
         assert!(matches!(unsafe { slot.kind(&vm) }, Kind::Retired));
         assert!(matches!(
-            unsafe { slot.replace(&mut vm, Zval::Long(9)) },
+            unsafe { slot.replace(&mut vm, Zval::Long(9)) }.into_value(),
             Zval::Long(9)
         ));
         assert!(matches!(
-            object.dyn_props.borrow().as_ref().unwrap().get_str(b"x"),
+            object
+                .dyn_props
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .get_str(b"x")
+                .as_deref(),
             Some(Zval::Long(1))
         ));
         drop(keep);
@@ -2601,7 +2619,7 @@ mod declared_location_tests {
             })
         };
         assert!(matches!(
-            unsafe { slot.replace(&mut vm, Zval::Long(2)) },
+            unsafe { slot.replace(&mut vm, Zval::Long(2)) }.into_value(),
             Zval::Long(1)
         ));
         drop(keep);
@@ -2665,6 +2683,74 @@ mod declared_location_tests {
     }
 
     #[test]
+    fn immediate_array_assignment_needs_no_escaping_location_allocation() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        for referenced in [false, true] {
+            let reference = ZRef::new(Zval::Long(1));
+            let value = if referenced {
+                Zval::Ref(reference.clone())
+            } else {
+                Zval::Long(1)
+            };
+            let array = ZArray::from_list(vec![value]);
+            let (value, allocated) =
+                crate::mem::measure_untracked(|| vm.assign_to_array_slot(&array, 0, Zval::Long(2)));
+            assert_eq!(
+                allocated, 0,
+                "ordinary writes must not promote an escaping body"
+            );
+            assert!(matches!(value, Zval::Long(2)));
+            assert_eq!(
+                array.query(&Key::Int(0), |value| matches!(value.deref(), Zval::Long(2))),
+                Some(true)
+            );
+            if referenced {
+                assert_eq!(reference.refcount(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn immediate_array_assignment_releases_storage_before_cleanup() {
+        struct Reenter {
+            bucket: crate::array::BucketToken,
+            seen: Rc<Cell<i64>>,
+        }
+        impl NativeData for Reenter {
+            fn trace(&self, _visit: &mut dyn FnMut(&Zval)) {}
+        }
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                let old = self.bucket.replace(Zval::Long(3)).unwrap().into_value();
+                let Zval::Long(value) = old else {
+                    panic!("replacement visible before cleanup")
+                };
+                self.seen.set(value);
+            }
+        }
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let array = ZArray::from_list(vec![Zval::Null]);
+        let bucket = array.escaping_bucket_token(0);
+        let seen = Rc::new(Cell::new(0));
+        let value = object(
+            Vec::new(),
+            Extra::Native(Box::new(Reenter {
+                bucket,
+                seen: seen.clone(),
+            })),
+        );
+        drop(vm.assign_to_array_slot(&array, 0, Zval::Obj(value)));
+        drop(vm.assign_to_array_slot(&array, 0, Zval::Long(2)));
+        assert_eq!(seen.get(), 2);
+        assert_eq!(
+            array.query(&Key::Int(0), |v| matches!(v, Zval::Long(3))),
+            Some(true)
+        );
+    }
+
+    #[test]
     fn borrowed_declared_assignment_releases_storage_before_cleanup() {
         struct Reenter {
             object: ZObj,
@@ -2716,15 +2802,14 @@ mod declared_location_tests {
         }
         impl Drop for Reenter {
             fn drop(&mut self) {
-                let old = std::mem::replace(
-                    self.object
-                        .dyn_props
-                        .borrow_mut()
-                        .as_mut()
-                        .unwrap()
-                        .entry_at_pos_mut(0),
-                    Zval::Long(3),
-                );
+                let old = self
+                    .object
+                    .dyn_props
+                    .borrow_mut()
+                    .as_mut()
+                    .unwrap()
+                    .replace_at(0, Zval::Long(3))
+                    .into_value();
                 let Zval::Long(value) = old else {
                     panic!("replacement visible before cleanup");
                 };
@@ -2752,7 +2837,13 @@ mod declared_location_tests {
         assert_eq!(seen.get(), 2);
         assert_eq!(target.refcount(), 1);
         assert!(matches!(
-            target.dyn_props.borrow().as_ref().unwrap().get_str(b"x"),
+            target
+                .dyn_props
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .get_str(b"x")
+                .as_deref(),
             Some(Zval::Long(3))
         ));
     }

@@ -17,13 +17,13 @@ impl Database {
         let sections = super::ini::parse(vm, &bytes, true, 1, None)?;
         let mut entries = Vec::new();
         for (name, props) in sections.iter() {
-            let (Key::Str(name), Zval::Arr(props)) = (name, props) else {
+            let (Key::Str(name), Zval::Arr(props)) = (&*name, &*props) else {
                 continue;
             };
             let mut values = ZArray::new();
             for (k, v) in props.iter() {
-                let Key::Str(k) = k else { continue };
-                let Zval::Str(s) = v else { continue };
+                let Key::Str(k) = &*k else { continue };
+                let Zval::Str(s) = &*v else { continue };
                 let value = match s.to_ascii_lowercase().as_bytes() {
                     b"on" | b"yes" | b"true" => ZStr::from("1"),
                     b"no" | b"off" | b"none" | b"false" => ZStr::empty(),
@@ -145,14 +145,15 @@ fn get_browser(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     while seen.insert(index) {
         let props = &db.entries[index].1;
         for (key, value) in props.iter() {
-            if key == &Key::from_bytes(b"parent") {
+            if *key == Key::from_bytes(b"parent") {
                 continue;
             }
-            if result.get(key).is_none() {
+            if result.get(&key).is_none() {
                 result.set(key.clone(), value.clone());
             }
         }
-        let Some(Zval::Str(parent)) = props.get_str(b"parent") else {
+        let parent_entry = props.get_str(b"parent");
+        let Some(Zval::Str(parent)) = parent_entry.as_deref() else {
             break;
         };
         let Some(next) = db.entries.iter().position(|(name, _)| name == parent) else {

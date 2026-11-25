@@ -113,7 +113,7 @@ fn build_elem(out: &mut Vec<u8>, vm: &mut Vm, key: &[u8], val: &Zval) {
 /// `php_mail_build_headers_elems`: an array of values repeats the key.
 fn build_elems(out: &mut Vec<u8>, vm: &mut Vm, key: &[u8], a: &crate::array::ZArray) {
     for (k, v) in a.iter() {
-        if let Key::Str(s) = k {
+        if let Key::Str(s) = &*k {
             vm.type_error(format!(
                 "Header \"{}\" must only contain numeric keys, \"{}\" found",
                 shown_name(key),
@@ -162,8 +162,8 @@ fn build_checked(out: &mut Vec<u8>, vm: &mut Vm, key: &[u8], val: &Zval, target:
 pub(crate) fn build_headers(vm: &mut Vm, headers: &crate::array::ZArray) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     for (k, v) in headers.iter() {
-        let Key::Str(key) = k else {
-            let Key::Int(i) = k else { unreachable!() };
+        let Key::Str(key) = &*k else {
+            let Key::Int(i) = &*k else { unreachable!() };
             vm.type_error(format!("Header name cannot be numeric, {i} given"));
             return None;
         };

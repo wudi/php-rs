@@ -45,7 +45,12 @@ while (openssl_error_string() !== false);
 $ec = openssl_pkey_new(['curve_name' => 'prime256v1', 'private_key_type' => OPENSSL_KEYTYPE_EC]);
 $ed = openssl_pkey_get_details($ec);
 var_dump($ed['type'], array_keys($ed['ec']), $ed['ec']['curve_name'], $ed['ec']['curve_oid'], $ed['bits']);
-var_dump(strlen($ed['ec']['x']), strlen($ed['ec']['y']), strlen($ed['ec']['d']));
+// Random EC components can have leading zero bytes (31 rather than 32
+// encoded bytes). A fixed test key keeps the length comparison deterministic
+// and still exercises the minimal-width private scalar encoding.
+$fixed = openssl_pkey_get_private(file_get_contents(__DIR__ . '/fixtures/ec-leading-zero.pem'));
+$fixed_details = openssl_pkey_get_details($fixed);
+var_dump(strlen($fixed_details['ec']['x']), strlen($fixed_details['ec']['y']), strlen($fixed_details['ec']['d']));
 
 // curve that does not exist
 var_dump(@openssl_pkey_new(['curve_name' => 'nope', 'private_key_type' => OPENSSL_KEYTYPE_EC]));

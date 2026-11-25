@@ -80,13 +80,18 @@ fn clear_trace_args(o: &ZObj) {
     let Some(Zval::Arr(trace)) = p.get_mut(EX_TRACE) else {
         return;
     };
-    for (_, frame) in Rc::make_mut(trace).iter_mut() {
-        if let Zval::Arr(f) = frame {
-            let f = Rc::make_mut(f);
-            if f.get_str(b"args").is_some() {
-                f.set(Key::from("args"), Zval::new_arr());
+    let trace = Rc::make_mut(trace);
+    for position in 0..trace.used() {
+        let displaced = trace.update_entry_at(position, |_, frame| {
+            if let Zval::Arr(f) = frame {
+                let f = Rc::make_mut(f);
+                if let Some(position) = f.find_str_pos(b"args") {
+                    return Some(f.replace_at(position, Zval::new_arr()));
+                }
             }
-        }
+            None
+        });
+        drop(displaced);
     }
 }
 
@@ -1065,7 +1070,7 @@ impl Vm {
         // userland frames below the call that reached the interrupt, leaving
         // only that call in the fatal's trace (trace_to_string adds {main})
         if self.oom_unwind {
-            bt = ZArray::from_list(bt.values().take(1).cloned().collect());
+            bt = ZArray::from_list(bt.map_entry_prefix(1, |_, value| value.clone()));
         }
         trace_to_string(self, &bt)
     }
@@ -1300,12 +1305,16 @@ fn func_trace_name(f: &crate::func::Func) -> ZStr {
 pub fn trace_to_string(vm: &mut Vm, trace: &ZArray) -> String {
     let mut s: Vec<u8> = Vec::new();
     let mut num = 0;
-    for (k, fr) in trace.iter() {
-        match fr.deref() {
+    for entry in trace.entry_cursors() {
+        let Some(k) = entry.key_read() else { continue };
+        let Some(frame) = entry.query(|_, fr| fr.deref()) else {
+            continue;
+        };
+        match frame {
             Zval::Arr(fr) => build_trace_string(vm, &mut s, &fr, num),
             // zend_trace_to_string: a non-array frame is skipped with a warning
             _ => {
-                let i = match k {
+                let i = match &*k {
                     Key::Int(i) => *i,
                     _ => 0,
                 };
@@ -1322,11 +1331,15 @@ pub fn trace_to_string(vm: &mut Vm, trace: &ZArray) -> String {
 pub fn trace_to_bytes(vm: &mut Vm, trace: &ZArray) -> Vec<u8> {
     let mut s: Vec<u8> = Vec::new();
     let mut num = 0;
-    for (k, fr) in trace.iter() {
-        match fr.deref() {
+    for entry in trace.entry_cursors() {
+        let Some(k) = entry.key_read() else { continue };
+        let Some(frame) = entry.query(|_, fr| fr.deref()) else {
+            continue;
+        };
+        match frame {
             Zval::Arr(fr) => build_trace_string(vm, &mut s, &fr, num),
             _ => {
-                let i = match k {
+                let i = match &*k {
                     Key::Int(i) => *i,
                     _ => 0,
                 };
@@ -1342,9 +1355,9 @@ pub fn trace_to_bytes(vm: &mut Vm, trace: &ZArray) -> Vec<u8> {
 
 fn build_trace_string(vm: &mut Vm, s: &mut Vec<u8>, fr: &Rc<ZArray>, num: usize) {
     s.extend_from_slice(format!("#{num} ").as_bytes());
-    match fr.get_str(b"file") {
+    match fr.get_str(b"file").as_deref() {
         Some(Zval::Str(f)) => {
-            let line = match fr.get_str(b"line") {
+            let line = match fr.get_str(b"line").as_deref() {
                 Some(Zval::Long(l)) => *l,
                 Some(_) => {
                     // _build_trace_string: a non-int line still renders as 0
@@ -1382,11 +1395,11 @@ fn build_trace_string(vm: &mut Vm, s: &mut Vec<u8>, fr: &Rc<ZArray>, num: usize)
         }
     }
     s.push(b'(');
-    match fr.get_str(b"args") {
+    match fr.get_str(b"args").as_deref() {
         Some(Zval::Arr(args)) => {
             let start = s.len();
             for (k, v) in args.iter() {
-                if let Key::Str(name) = k {
+                if let Key::Str(name) = &*k {
                     s.extend_from_slice(name);
                     s.extend_from_slice(b": ");
                 }

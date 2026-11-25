@@ -883,12 +883,12 @@ fn get_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         // the same way as the standard object-vars walk.
         let mut out = ZArray::with_capacity(props.len());
         for (key, value) in props.iter() {
-            let key = match key {
+            let key = match &*key {
                 Key::Str(name) => Key::from_zstr(name),
                 key => key.clone(),
             };
             if out.get(&key).is_none() {
-                let value = match value {
+                let value = match &*value {
                     Zval::Ref(reference) if reference.refcount() == 1 => reference.get(),
                     value => value.clone(),
                 };
@@ -924,7 +924,7 @@ fn get_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if crate::builtins::classes::hooked_props(&o) {
         let table = vm.hooked_object_props(&o, crate::vm::objects::HookedProps::ObjectVars);
         for (k, v) in table.iter() {
-            let Key::Str(s) = k else { continue };
+            let Key::Str(s) = &*k else { continue };
             // `zend_check_property_access` runs on the table's own key, then
             // `zend_unmangle_property_name_ex` names the result
             let (cls, plain) = crate::vm::objects::unmangle(s.as_bytes());
@@ -981,7 +981,7 @@ fn get_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     if let Some(d) = o.dyn_props.borrow().as_ref() {
         for (k, v) in d.iter() {
-            let key = match k {
+            let key = match &*k {
                 Key::Str(s) => Key::from_zstr(s),
                 k => k.clone(),
             };
@@ -993,7 +993,7 @@ fn get_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             {
                 continue;
             }
-            let v = match v {
+            let v = match &*v {
                 Zval::Ref(r) if r.refcount() == 1 => r.get(),
                 v => v.clone(),
             };
@@ -1004,7 +1004,7 @@ fn get_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // their native fields to the standard table
     if let Some(a) = crate::builtins::datetime::object_vars_props(vm, &o) {
         for (k, v) in a.iter() {
-            if out.get(k).is_none() {
+            if out.get(&k).is_none() {
                 out.set(k.clone(), v.clone());
             }
         }
@@ -1022,7 +1022,7 @@ fn get_mangled_object_vars(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let props = vm.object_props_no_init(&o);
     let mut out = ZArray::with_capacity(props.len());
     for (k, v) in props.iter() {
-        let k = match k {
+        let k = match &*k {
             Key::Str(s) => Key::from_zstr(s),
             k => k.clone(),
         };
@@ -1749,7 +1749,7 @@ fn iterator_to_array(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             if preserve {
                 Zval::Arr(arr)
             } else {
-                Zval::arr(arr.values().cloned().collect())
+                Zval::arr(ZArray::from_list(arr.map_entries(|_, value| value.clone())))
             }
         }
         Zval::Obj(o) => {
@@ -1822,7 +1822,7 @@ fn iterator_apply(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     };
     let cb = arg(a, 1);
     let cargs: Vec<Zval> = match arg(a, 2) {
-        Zval::Arr(x) => x.values().cloned().collect(),
+        Zval::Arr(x) => x.map_entries(|_, value| value.clone()),
         _ => Vec::new(),
     };
     let mut n = 0;
@@ -1974,7 +1974,7 @@ fn clone_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         // readonly properties are reinitializable once more
         super::classes::enter_clone(vm, &n);
         for (k, v) in with.iter() {
-            let v = match v {
+            let v = match &*v {
                 Zval::Ref(r) if r.refcount() == 1 => r.get(),
                 Zval::Ref(_) => {
                     vm.plain_error(
@@ -1984,7 +1984,7 @@ fn clone_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 }
                 v => v.clone(),
             };
-            let name = match k {
+            let name = match &*k {
                 Key::Int(i) => ZStr::from(i.to_string()),
                 Key::Str(s) => s.clone(),
             };

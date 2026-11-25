@@ -327,7 +327,7 @@ pub fn is_identical(vm: &mut Vm, a: &Zval, b: &Zval) -> bool {
                 // the inner array is what reports the cycle
                 let va = va.deref();
                 let vb = vb.deref();
-                ka == kb && is_identical(vm, &va, &vb)
+                *ka == *kb && is_identical(vm, &va, &vb)
             });
             COMPARING.with(|c| c.borrow_mut().pop());
             r
@@ -620,6 +620,62 @@ impl Vm {
         })
     }
 
+    /// Convert a borrowed array element without keeping a bucket version or
+    /// adding an extra PHP object owner through __toString. The one object
+    /// handle acquired by the projection becomes the method's existing $this
+    /// pin; it is moved into the call rather than cloned a second time.
+    pub(crate) fn array_entry_to_zstr(
+        &mut self,
+        entry: &crate::array::EntryCursor<'_>,
+    ) -> Option<ZStr> {
+        enum Input {
+            Value(Zval),
+            Array,
+            Object(crate::object::ZObj),
+        }
+        let input = entry.query(|_, value| match value {
+            Zval::Arr(_) => Input::Array,
+            Zval::Obj(object) => Input::Object(object.clone()),
+            Zval::Ref(reference) => Input::Value(reference.get()),
+            value => Input::Value(value.clone()),
+        })?;
+        match input {
+            Input::Value(value) => self.to_zstr(&value),
+            Input::Array => {
+                self.warn("Array to string conversion");
+                self.exception.is_none().then(|| ZStr::from("Array"))
+            }
+            Input::Object(object) => {
+                // The current special casts (GMP/SimpleXML) are native-only,
+                // with no PHP calls or diagnostics while this pin is held.
+                if let Some(result) = crate::builtins::classes::object_cast_string(self, &object) {
+                    return result;
+                }
+                let class = object.ce().clone();
+                let Some(function) = class.magic.tostring.clone() else {
+                    drop(object);
+                    if self.exception.is_none() {
+                        self.plain_error(format!(
+                            "Object of class {} could not be converted to string",
+                            class.name.c_str()
+                        ));
+                    }
+                    return None;
+                };
+                let result = self.call_method_func(object, function, Vec::new())?;
+                match result.deref() {
+                    Zval::Str(string) => Some(string),
+                    other => {
+                        if self.exception.is_none() {
+                            self.plain_error(format!("{}::__toString(): Return value must be of type string, {} returned", class.name.c_str(), other.value_name()));
+                        }
+                        None
+                    }
+                }
+            }
+        }
+    }
+
     /// String conversion for internal use (no warnings, no user code).
     pub fn zval_to_bytes_silent(&self, v: &Zval) -> Vec<u8> {
         match v {
@@ -812,7 +868,7 @@ impl Vm {
                         if let (Arr(x), Arr(y)) = (a.deref(), b.deref()) {
                             let mut r = (*x).clone();
                             for (k, v) in y.iter() {
-                                if !r.contains_key(k) {
+                                if !r.contains_key(&k) {
                                     r.set(k.clone(), v.clone());
                                 }
                             }
@@ -1376,7 +1432,7 @@ impl Vm {
             return if d > 0 { 1 } else { -1 };
         }
         for (k, v) in x.iter() {
-            let Some(w) = y.get(k) else { return 1 };
+            let Some(w) = y.get(&k) else { return 1 };
             let (v, w) = (v.clone(), w.clone());
             let r = self.compare(&v, &w);
             if r != 0 {
@@ -1629,7 +1685,7 @@ impl Vm {
                 let mut d = ZArray::new();
                 for (k, v) in a.iter() {
                     // integer keys become string property names
-                    let key = match k {
+                    let key = match &*k {
                         Key::Int(i) => Key::Str(ZStr::new(long_to_bytes(*i))),
                         k => k.clone(),
                     };

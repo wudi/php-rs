@@ -1435,11 +1435,11 @@ fn helper_imagepolygon(vm: &mut Vm, args: &mut CallArgs, fn_name: &str, filled: 
     let mut points: Vec<gdPoint> = Vec::with_capacity(npoints as usize);
     for i in 0..npoints {
         let x = match arr.get_int(i * 2) {
-            Some(z) => crate::vm::ops::to_long(z) as c_int,
+            Some(z) => crate::vm::ops::to_long(&z) as c_int,
             None => 0,
         };
         let y = match arr.get_int(i * 2 + 1) {
-            Some(z) => crate::vm::ops::to_long(z) as c_int,
+            Some(z) => crate::vm::ops::to_long(&z) as c_int,
             None => 0,
         };
         points.push(gdPoint { x, y });
@@ -1487,7 +1487,7 @@ fn imagesetstyle(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let mut styles: Vec<c_int> = Vec::with_capacity(arr.len());
     for (_, val) in arr.iter() {
-        styles.push(crate::vm::ops::to_long(val) as c_int);
+        styles.push(crate::vm::ops::to_long(&val) as c_int);
     }
     unsafe {
         gdImageSetStyle(im, styles.as_mut_ptr(), styles.len() as c_int);
@@ -2517,7 +2517,7 @@ fn rect_from_array(vm: &mut Vm, val: &Zval, argno: usize) -> Option<gdRect> {
     };
     let mut get = |key: &str, item: &str| -> Option<c_int> {
         match arr.get_str(key.as_bytes()) {
-            Some(z) => Some(crate::vm::ops::to_long(z) as c_int),
+            Some(z) => Some(crate::vm::ops::to_long(&z) as c_int),
             None => {
                 vm.arg_value_error(argno, &format!("must have a \"{item}\" key"));
                 None
@@ -2806,7 +2806,7 @@ fn imagefilter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                         } else {
                             let mut vals: Vec<c_int> = Vec::with_capacity(colors.len());
                             for (_, z) in colors.iter() {
-                                vals.push(crate::vm::ops::to_long(z) as c_int);
+                                vals.push(crate::vm::ops::to_long(&z) as c_int);
                             }
                             gdImageScatterColor(
                                 im,
@@ -2861,7 +2861,7 @@ fn imageconvolution(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 }
                 for j in 0..3usize {
                     match row.get_int(j as i64) {
-                        Some(v) => matrix[i][j] = crate::vm::ops::to_double(v) as f32,
+                        Some(v) => matrix[i][j] = crate::vm::ops::to_double(&v) as f32,
                         None => {
                             vm.arg_value_error(
                                 2,
@@ -3361,7 +3361,7 @@ fn helper_fttext(vm: &mut Vm, args: &mut CallArgs, bbox: bool) -> Zval {
         if let Zval::Arr(ref opts) = arg(args, text_idx + 1) {
             if let Some(v) = opts.get_str(b"linespacing") {
                 strex.flags |= GD_FTEX_LINESPACE;
-                strex.linespacing = crate::vm::ops::to_double(v);
+                strex.linespacing = crate::vm::ops::to_double(&v);
             }
         }
     }

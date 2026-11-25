@@ -721,7 +721,7 @@ fn rc_new_instance_args(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // string keys are named constructor arguments
     if params
         .iter()
-        .any(|(k, _)| matches!(k, crate::array::Key::Str(_)))
+        .any(|(k, _)| matches!(&*k, crate::array::Key::Str(_)))
     {
         let Some(o) = vm.instantiate(&ce) else {
             return Zval::Null;
@@ -1158,7 +1158,7 @@ fn rc_get_properties(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         && let Some(o) = data(&this(vm), |d| d.obj.clone())
         && let Some(dyns) = o.dyn_props.borrow().as_ref()
     {
-        for k in dyns.iter().filter_map(|(k, _)| match k {
+        for k in dyns.iter().filter_map(|(k, _)| match &*k {
             Key::Str(s) => Some(s.clone()),
             Key::Int(_) => None,
         }) {
@@ -1196,7 +1196,7 @@ fn rref_from_array_element(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.throw_error("ReflectionException", "Array key not found");
         return Zval::Null;
     };
-    let Zval::Ref(r) = item else {
+    let Zval::Ref(r) = &*item else {
         return Zval::Null;
     };
     // a directly self-referential array keeps rc=1 after duplication
@@ -1836,11 +1836,11 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut CallArgs, variadic: bool) ->
             // copies each element as-is, so references survive
             Zval::Arr(a) => {
                 if a.iter()
-                    .any(|(k, _)| matches!(k, crate::array::Key::Str(_)))
+                    .any(|(k, _)| matches!(&*k, crate::array::Key::Str(_)))
                 {
                     named_params = Some(a.clone());
                 }
-                a.values().cloned().collect()
+                a.map_entries(|_, value| value.clone())
             }
             v => {
                 vm.arg_error(
@@ -2118,7 +2118,7 @@ fn rf_invoke_args(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     };
     if a.iter()
-        .any(|(k, _)| matches!(k, crate::array::Key::Str(_)))
+        .any(|(k, _)| matches!(&*k, crate::array::Key::Str(_)))
     {
         let Some(f) = get_func(&this(vm)) else {
             return Zval::Null;
@@ -2132,7 +2132,7 @@ fn rf_invoke_args(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             None => vm.invoke_call_named(Call::new(f), &a).unwrap_or(Zval::Null),
         };
     }
-    let rest: Vec<Zval> = a.values().cloned().collect();
+    let rest: Vec<Zval> = a.map_entries(|_, value| value.clone());
     rf_invoke(vm, &mut CallArgs::from(rest))
 }
 fn rf_get_closure(vm: &mut Vm, _: &mut CallArgs) -> Zval {
@@ -4055,7 +4055,7 @@ pub(crate) fn fold_cexpr_scoped(
             // only a scalar or constant array substitutes; an array holding
             // objects keeps its AST spelling
             match v {
-                Some(Zval::Arr(a)) if a.iter().all(|(_, v)| !matches!(v, Zval::Obj(_))) => {
+                Some(Zval::Arr(a)) if a.iter().all(|(_, v)| !matches!(&*v, Zval::Obj(_))) => {
                     Some(Zval::Arr(a))
                 }
                 Some(v) if !matches!(v, Zval::Arr(_)) => Some(v),
@@ -4145,7 +4145,7 @@ fn ast_zval_text(v: &Zval) -> String {
             let parts: Vec<String> = a
                 .iter()
                 .map(|(k, v)| {
-                    let ks = match k {
+                    let ks = match &*k {
                         Key::Int(n) => n.to_string(),
                         Key::Str(s) => ast_str_text(s),
                     };
@@ -4211,14 +4211,14 @@ fn array_text(a: &ZArray) -> String {
     let list = a
         .iter()
         .enumerate()
-        .all(|(i, (k, _))| matches!(k, Key::Int(n) if *n == i as i64));
+        .all(|(i, (k, _))| matches!(&*k, Key::Int(n) if *n == i as i64));
     let mut parts = Vec::new();
     for (k, v) in a.iter() {
         let vs = format_value(&v.deref());
         if list {
             parts.push(vs);
         } else {
-            let ks = match k {
+            let ks = match &*k {
                 Key::Int(n) => n.to_string(),
                 Key::Str(s) => format!("'{}'", escape_str(s)),
             };
@@ -4866,7 +4866,7 @@ fn class_string(vm: &mut Vm, ce: &Rc<ClassEntry>, obj: Option<&ZObj>, indent: &s
         let mut n = 0;
         if let Some(d) = o.dyn_props.borrow().as_ref() {
             for (k, _) in d.iter() {
-                let Key::Str(name) = k else { continue };
+                let Key::Str(name) = &*k else { continue };
                 if name.is_empty() || name[0] == 0 {
                     continue;
                 }
@@ -7198,7 +7198,7 @@ fn attribute_object_ex(
         let mut vals: Vec<Zval> = Vec::new();
         let mut named = ZArray::new();
         for (k, v) in args.iter() {
-            match k {
+            match &*k {
                 // a named argument binds its parameter slot (`named_params`
                 // entries are resolved the same way by the call machinery)
                 Key::Str(s) => match f.params.iter().position(|p| p.name.eq_ignore_ascii_case(s)) {
@@ -7266,9 +7266,9 @@ fn attribute_object_ex(
         // `object_init_with_constructor`: no constructor, but a named argument
         // is still an unknown-parameter Error
         if let Some(Key::Str(s)) = args
-            .iter()
-            .map(|(k, _)| k)
-            .find(|k| matches!(k, Key::Str(_)))
+            .keys()
+            .find(|key| matches!(&**key, Key::Str(_)))
+            .as_deref()
         {
             vm.throw_error(
                 "Error",

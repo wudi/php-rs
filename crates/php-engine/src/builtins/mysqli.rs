@@ -1110,7 +1110,7 @@ fn fetch_object_into(
             ZArray::from_entries(
                 a.iter()
                     .map(|(k, v)| {
-                        let k = match k {
+                        let k = match &*k {
                             Key::Int(i) => Key::Str(ZStr::from(i.to_string())),
                             Key::Str(s) => Key::Str(s.clone()),
                         };
@@ -1123,7 +1123,7 @@ fn fetch_object_into(
             *o.dyn_props.borrow_mut() = Some(Box::new(proptable(a)));
         } else {
             for (k, v) in a.iter() {
-                let name = match k {
+                let name = match &*k {
                     Key::Str(s) => s.clone(),
                     Key::Int(i) => ZStr::from(i.to_string()),
                 };
@@ -4208,7 +4208,7 @@ fn execute_stmt(vm: &mut Vm, s: &Rc<StmtState>, params: Option<&Zval>, argno: us
 fn is_list(a: &ZArray) -> bool {
     a.iter()
         .enumerate()
-        .all(|(i, (k, _))| matches!(k, Key::Int(n) if *n == i as i64))
+        .all(|(i, (k, _))| matches!(&*k, Key::Int(n) if *n == i as i64))
 }
 
 #[derive(Default)]
@@ -5059,7 +5059,7 @@ fn mysqli_fetch_column(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Fetched::Eof | Fetched::Err => return Zval::Bool(false),
     };
     if let Zval::Arr(a) = row {
-        return a.get_int(col).cloned().unwrap_or(Zval::Null);
+        return a.query_int(col, Zval::clone).unwrap_or(Zval::Null);
     }
     Zval::Bool(false)
 }

@@ -242,9 +242,12 @@ pub(crate) fn set_option_in(vm: &mut Vm, ctx: &Zval, wrapper: &[u8], name: &[u8]
         c.options.set(wk.clone(), Zval::arr(ZArray::new()));
     }
     let _ = vm;
-    if let Some(Zval::Arr(a)) = c.options.get_mut(&wk) {
-        std::rc::Rc::make_mut(a).set(Key::from_bytes(name), v);
-    }
+    let mut pending = Some(v);
+    c.options.update(&wk, |slot| {
+        if let Zval::Arr(a) = slot {
+            std::rc::Rc::make_mut(a).set(Key::from_bytes(name), pending.take().unwrap());
+        }
+    });
 }
 
 /// `parse_context_options`: `[wrapper => [name => value]]`.  A packed inner

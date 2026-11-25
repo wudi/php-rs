@@ -82,17 +82,17 @@ pub fn scanner(vm: &mut Vm, is_session: bool) -> &mut Scanner {
 
 /// `$_SERVER['HTTP_HOST']` without its port (`check_http_host`).
 fn http_host(vm: &mut Vm) -> Option<Vec<u8>> {
-    let slot = vm.var_slot(0, b"_SERVER");
-    let Zval::Arr(a) = &*slot else {
-        return None;
-    };
-    let Zval::Str(h) = a.get_str(b"HTTP_HOST")? else {
-        return None;
-    };
-    let h = h.as_bytes();
-    Some(match h.iter().position(|&c| c == b':') {
-        Some(p) => h[..p].to_vec(),
-        None => h.to_vec(),
+    vm.var_update(0, b"_SERVER", |slot| {
+        let Zval::Arr(a) = slot else { return None };
+        a.query_str(b"HTTP_HOST", |value| {
+            let Zval::Str(h) = value else { return None };
+            let h = h.as_bytes();
+            Some(match h.iter().position(|&c| c == b':') {
+                Some(p) => h[..p].to_vec(),
+                None => h.to_vec(),
+            })
+        })
+        .flatten()
     })
 }
 

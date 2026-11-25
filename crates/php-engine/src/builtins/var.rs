@@ -203,7 +203,8 @@ fn var_dump_into(
             }
             d.arrays.push(p);
             out.extend_from_slice(format!("array({}) {{\n", a.len()).as_bytes());
-            for (k, val) in a.iter() {
+            for entry in a.entry_cursors() {
+                let Some(k) = entry.key_read() else { continue };
                 // var.c:265 `zval_array_element_dump`: the element is replaced
                 // by the guard text, key and all
                 if vm.stack_overflowed() {
@@ -211,7 +212,7 @@ fn var_dump_into(
                     out.extend_from_slice(b"nesting level too deep");
                     continue;
                 }
-                match k {
+                match &*k {
                     Key::Int(i) => {
                         pad(out, level + 1);
                         out.extend_from_slice(format!("[{i}]=>\n").as_bytes());
@@ -223,8 +224,9 @@ fn var_dump_into(
                         out.extend_from_slice(b"\"]=>\n");
                     }
                 }
-                let amp = is_shared_ref(val);
-                let val = val.clone();
+                let Some((amp, val)) = entry.query(|_, v| (is_shared_ref(v), v.clone())) else {
+                    continue;
+                };
                 var_dump_into(vm, d, out, &val, level + 2, amp);
             }
             if level > 1 {
@@ -572,14 +574,17 @@ fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, lev
                 pad(buf, level - 1);
             }
             buf.extend_from_slice(b"array (\n");
-            for (k, val) in a.iter() {
+            for entry in a.entry_cursors() {
+                let Some(k) = entry.key_read() else { continue };
                 pad(buf, level + 1);
-                match k {
+                match &*k {
                     Key::Int(i) => buf.extend_from_slice(i.to_string().as_bytes()),
                     Key::Str(s) => export_str(buf, s),
                 }
                 buf.extend_from_slice(b" => ");
-                let val = val.clone();
+                let Some(val) = entry.query(|_, v| v.clone()) else {
+                    continue;
+                };
                 if !var_export_into(vm, d, buf, &val, level + 2) {
                     return false;
                 }
@@ -626,11 +631,12 @@ fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, lev
             } else {
                 vm.object_raw_props(o, false)
             };
-            for (k, val) in arr.iter() {
+            for entry in arr.entry_cursors() {
+                let Some(k) = entry.key_read() else { continue };
                 pad(buf, level + 2);
                 // php_object_element_export: only a named property is
                 // quoted; an integer key is a slot, printed bare
-                match k {
+                match &*k {
                     Key::Int(i) => buf.extend_from_slice(i.to_string().as_bytes()),
                     Key::Str(s) => {
                         let (_, name) = unmangle(s);
@@ -638,7 +644,9 @@ fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, lev
                     }
                 }
                 buf.extend_from_slice(b" => ");
-                let val = val.clone();
+                let Some(val) = entry.query(|_, v| v.clone()) else {
+                    continue;
+                };
                 if !var_export_into(vm, d, buf, &val, level + 2) {
                     return false;
                 }
@@ -762,7 +770,8 @@ fn debug_zval_dump_into(
                 format!("refcount({})", Rc::strong_count(a).saturating_sub(borrowed))
             };
             out.extend_from_slice(format!("array({}) {packed}{rc}{{\n", a.len()).as_bytes());
-            for (k, val) in a.iter() {
+            for entry in a.entry_cursors() {
+                let Some(k) = entry.key_read() else { continue };
                 // var.c:45 `php_array_element_dump`
                 if vm.stack_overflowed() {
                     pad(out, level + 1);
@@ -770,7 +779,7 @@ fn debug_zval_dump_into(
                     continue;
                 }
                 pad(out, level + 1);
-                match k {
+                match &*k {
                     Key::Int(i) => out.extend_from_slice(format!("[{i}]=>\n").as_bytes()),
                     Key::Str(s) => {
                         out.extend_from_slice(b"[\"");
@@ -778,7 +787,9 @@ fn debug_zval_dump_into(
                         out.extend_from_slice(b"\"]=>\n");
                     }
                 }
-                let val = val.clone();
+                let Some(val) = entry.query(|_, v| v.clone()) else {
+                    continue;
+                };
                 debug_zval_dump_into(vm, out, &val, level + 2, literal, 1);
             }
             if level > 1 {

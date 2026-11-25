@@ -1384,7 +1384,7 @@ fn call_join(vm: &mut Vm, name: &str, sep: &str) -> String {
     match r {
         Some(Zval::Arr(a)) => a
             .iter()
-            .map(|(_, v)| String::from_utf8_lossy(&vm.zval_to_bytes_silent(v)).into_owned())
+            .map(|(_, v)| String::from_utf8_lossy(&vm.zval_to_bytes_silent(&v)).into_owned())
             .collect::<Vec<_>>()
             .join(sep),
         _ => String::new(),
@@ -1520,7 +1520,7 @@ fn stream_list(vm: &mut Vm, name: &str) -> Vec<String> {
     match r {
         Some(Zval::Arr(a)) => a
             .iter()
-            .map(|(_, v)| String::from_utf8_lossy(&vm.zval_to_bytes_silent(v)).into_owned())
+            .map(|(_, v)| String::from_utf8_lossy(&vm.zval_to_bytes_silent(&v)).into_owned())
             .collect(),
         _ => Vec::new(),
     }
@@ -1877,7 +1877,7 @@ fn print_gpcse_array(p: &mut Printer, name: &str) {
     let entries: Vec<(Vec<u8>, Zval)> = a
         .iter()
         .map(|(k, v)| {
-            let key = match k {
+            let key = match &*k {
                 Key::Str(s) => s.as_bytes().to_vec(),
                 Key::Int(i) => i.to_string().into_bytes(),
             };

@@ -901,7 +901,7 @@ fn get_session_var(vm: &Vm, key: &[u8]) -> Option<Zval> {
     let Zval::Arr(a) = session_vars(vm)? else {
         return None;
     };
-    a.get_str(key).cloned()
+    a.query_str(key, Zval::clone)
 }
 
 /// `php_set_session_var`: update the entry of the shared `$_SESSION` array.
@@ -921,9 +921,8 @@ fn set_session_var(vm: &mut Vm, name: &[u8], val: Zval) {
 fn track_init(vm: &mut Vm) {
     vm.var_unset(0, b"_SESSION");
     vm.ext.session.http_session_vars = None;
-    let slot = vm.var_slot(0, b"_SESSION");
-    *slot = Zval::new_arr();
-    let r = make_ref(slot);
+    drop(vm.var_replace(0, b"_SESSION", Zval::new_arr()));
+    let r = vm.var_update(0, b"_SESSION", make_ref);
     vm.ext.session.http_session_vars = Some(r);
 }
 
@@ -2507,7 +2506,7 @@ fn try_find_id_in_cookies(vm: &mut Vm) {
     let Some(Zval::Arr(a)) = vm.var_get(0, b"_COOKIE") else {
         return;
     };
-    if let Some(v) = a.get_str(name.as_bytes()).cloned() {
+    if let Some(v) = a.query_str(name.as_bytes(), Zval::clone) {
         proposed_id(vm, &v);
         vm.ext.session.send_cookie = false;
         vm.ext.session.define_sid = false;
@@ -2522,7 +2521,7 @@ fn try_find_id_in_global(vm: &mut Vm, global: &[u8]) {
     let Some(Zval::Arr(a)) = vm.var_get(0, global) else {
         return;
     };
-    if let Some(v) = a.get_str(name.as_bytes()).cloned() {
+    if let Some(v) = a.query_str(name.as_bytes(), Zval::clone) {
         proposed_id(vm, &v);
     }
 }
@@ -3158,7 +3157,7 @@ fn session_set_cookie_params(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
             let mut found = 0;
             for (k, v) in ht.iter() {
-                let Key::Str(key) = k else {
+                let Key::Str(key) = &*k else {
                     warn_str(
                         vm,
                         "Argument #1 ($lifetime_or_options) cannot contain numeric keys",

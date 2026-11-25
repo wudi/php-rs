@@ -718,7 +718,8 @@ fn handle_error_with(vm: &mut Vm, db: &Rc<Db>, code: Vec<u8>, st: Option<&Stmt>)
             if let Some(v) = extra.get_int(0) {
                 native_code = crate::vm::ops::to_long(&v.deref());
             }
-            if let Some(Zval::Str(s)) = extra.get_int(1) {
+            let s_entry = extra.get_int(1);
+            if let Some(Zval::Str(s)) = s_entry.as_deref() {
                 supp = Some(s.as_bytes().to_vec());
             }
             for (_, v) in extra.iter() {
@@ -1158,8 +1159,8 @@ fn construct_driver(vm: &mut Vm, args: &CallArgs, creating: bool) -> Option<ZObj
     // numeric option keys are applied after the connection exists
     if let Some(opts) = &options {
         for (k, v) in opts.iter() {
-            if let Key::Int(_) = k {
-                if let Key::Int(i) = k {
+            if let Key::Int(_) = &*k {
+                if let Key::Int(i) = &*k {
                     if let Zval::Long(_) = v.deref() {}
                     let _ = i;
                 }
@@ -1168,7 +1169,7 @@ fn construct_driver(vm: &mut Vm, args: &CallArgs, creating: bool) -> Option<ZObj
     }
     if let Some(opts) = &options {
         for (k, v) in opts.iter() {
-            let Key::Int(idx) = k else { continue };
+            let Key::Int(idx) = &*k else { continue };
             let idx = *idx;
             set_db_attribute(vm, &db, idx, &v.deref(), 4);
             if vm.exception.is_some() {
@@ -2632,7 +2633,7 @@ fn do_fetch(
                 if let Zval::Arr(a) = &mut ret {
                     let a = Rc::make_mut(a);
                     let key = Key::from_zstr(&name);
-                    match a.get(&key).cloned() {
+                    match a.query(&key, Zval::clone) {
                         None => {
                             a.set(key, val);
                         }
@@ -2925,7 +2926,7 @@ fn fetch_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             if flags & fetch::UNIQUE != 0 {
                 out.set(Key::from_zstr(&key), row);
             } else {
-                let slot = out.get(&Key::from_zstr(&key)).cloned();
+                let slot = out.query(&Key::from_zstr(&key), Zval::clone);
                 match slot {
                     Some(Zval::Arr(a)) => {
                         let mut a = (*a).clone();
@@ -3744,7 +3745,7 @@ fn execute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         };
         st.params.borrow_mut().clear();
         for (k, v) in a.iter() {
-            let (paramno, name) = match k {
+            let (paramno, name) = match &*k {
                 Key::Str(s) => (-1, Some(s.as_bytes().to_vec())),
                 Key::Int(i) => (*i, None),
             };

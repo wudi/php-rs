@@ -332,8 +332,8 @@ pub fn run_stdin(s: &Scan, args: &[String]) -> ExitCode {
         while text.last().is_some_and(|&b| b == b'\r') {
             text.pop();
         }
-        *vm.var_slot(0, b"argn") = ZStr::new(text).into();
-        *vm.var_slot(0, b"argi") = php_engine::zval::Zval::Long(n);
+        drop(vm.var_replace(0, b"argn", ZStr::new(text).into()));
+        drop(vm.var_replace(0, b"argi", php_engine::zval::Zval::Long(n)));
         if let Some(code) = &s.exec_run {
             vm.repl_eval_named(code.as_bytes(), b"Command line run code");
         } else if let Some(f) = &s.script_file {

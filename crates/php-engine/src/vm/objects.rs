@@ -323,7 +323,7 @@ impl Vm {
                 if v.is_undef() {
                     continue;
                 }
-                let s = match k {
+                let s = match &*k {
                     Key::Str(s) => s.clone(),
                     Key::Int(i) => ZStr::from(i.to_string()),
                 };
@@ -3012,7 +3012,7 @@ impl Vm {
         *n.dyn_props.borrow_mut() = o.dyn_props.borrow().as_ref().map(|a| {
             let mut out = ZArray::new();
             for (k, v) in a.iter() {
-                out.set(k.clone(), Self::separate_clone_prop(v));
+                out.set(k.clone(), Self::separate_clone_prop(&v));
             }
             Box::new(out)
         });
@@ -3084,7 +3084,7 @@ impl Vm {
         // an integer key on the way into a symtable
         let mut out = ZArray::with_capacity(a.len());
         for (k, v) in a.iter() {
-            let k = match k {
+            let k = match &*k {
                 Key::Str(s) => Key::from_zstr(s),
                 k => k.clone(),
             };
@@ -3165,7 +3165,7 @@ impl Vm {
         };
         let mut out = ZArray::with_capacity(a.len());
         for (k, v) in a.iter() {
-            let k = match k {
+            let k = match &*k {
                 Key::Str(s) => Key::from_zstr(s),
                 k => k.clone(),
             };
@@ -3359,7 +3359,7 @@ impl Vm {
                 if v.is_undef() {
                     continue;
                 }
-                let Key::Str(s) = k else { continue };
+                let Key::Str(s) = &*k else { continue };
                 if ce.props.contains_key(s) {
                     continue;
                 }

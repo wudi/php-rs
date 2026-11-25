@@ -1296,13 +1296,18 @@ pub(crate) fn hooked_props(o: &ZObj) -> bool {
 }
 
 /// `spl_array_read_dimension_ex(BP_VAR_W)`'s slot for a reference assignment.
-pub fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<*mut Zval> {
+pub(crate) enum DimSlot {
+    Array(crate::array::BucketToken),
+    Legacy(*mut Zval),
+}
+
+pub(crate) fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<DimSlot> {
     if super::spl_array::is_spl_array(o) {
         return super::spl_array::ref_slot(vm, o, d);
     }
     if super::classobj::is_weakmap(o) {
         // zend_weakmap_read_dimension(BP_VAR_W): the entry's zval itself
-        return super::classobj::read_dim_slot(vm, o, d);
+        return super::classobj::read_dim_slot(vm, o, d).map(DimSlot::Legacy);
     }
     None
 }

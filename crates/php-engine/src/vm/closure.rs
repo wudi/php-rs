@@ -521,8 +521,7 @@ impl Vm {
             }
             _ => {
                 // global $$x: bind the local variable of that name
-                let slot = self.var_slot(fi, &name);
-                *slot = Zval::Ref(r);
+                drop(self.var_replace(fi, &name, Zval::Ref(r)));
             }
         }
     }

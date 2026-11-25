@@ -1505,7 +1505,7 @@ fn c14n_query(
     options: &crate::array::ZArray,
     argno: usize,
 ) -> Option<ffi::xmlXPathObjectPtr> {
-    let query = match options.get_str(b"query").map(Zval::deref) {
+    let query = match options.query_str(b"query", Zval::deref) {
         Some(Zval::Str(query)) => cstr(query.as_bytes()),
         Some(value) => {
             vm.arg_type_error(
@@ -1527,9 +1527,9 @@ fn c14n_query(
         return None;
     }
     unsafe { (*ctx).node = node };
-    if let Some(Zval::Arr(namespaces)) = options.get_str(b"namespaces").map(Zval::deref) {
+    if let Some(Zval::Arr(namespaces)) = options.query_str(b"namespaces", Zval::deref) {
         for (key, value) in namespaces.iter() {
-            if let (crate::array::Key::Str(prefix), Zval::Str(uri)) = (key, value.deref()) {
+            if let (crate::array::Key::Str(prefix), Zval::Str(uri)) = (&*key, value.deref()) {
                 let prefix = cstr(prefix.as_bytes());
                 let uri = cstr(uri.as_bytes());
                 unsafe { ffi::xmlXPathRegisterNs(ctx, prefix.as_ptr(), uri.as_ptr()) };
@@ -5056,7 +5056,7 @@ fn sniff_charset(meta: Option<&[(ZStr, Zval)]>) -> Option<Vec<u8>> {
         return None;
     };
     for line in headers.values().rev() {
-        let Zval::Str(line) = line else { continue };
+        let Zval::Str(line) = &*line else { continue };
         let bytes = line.as_bytes();
         // A line without a colon (the status line) ends the scan.
         let colon = bytes.iter().position(|&c| c == b':')?;

@@ -481,7 +481,7 @@ extern "C" fn array_len(env: Env, value: Value, result: *mut usize) -> Status {
 extern "C" fn array_get(env: Env, array: Value, index: Value, result: *mut Value) -> Status {
     guard(env, |c| {
         let key = key(c.get(index)?)?;
-        let value = c.array(array)?.get(&key).cloned().ok_or(NOT_FOUND)?;
+        let value = c.array(array)?.query(&key, Zval::clone).ok_or(NOT_FOUND)?;
         let value = c.put(value)?;
         unsafe { out(result, value) }
     })

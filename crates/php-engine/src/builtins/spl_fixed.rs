@@ -273,7 +273,7 @@ pub(crate) fn object_properties(o: &ZObj, for_debug: bool, object_vars: bool) ->
         ZArray::from_list(elems)
     };
     for (k, v) in own_props(o).iter() {
-        let k = match k {
+        let k = match &*k {
             Key::Str(s) if !for_debug => Key::from_zstr(s),
             k => k.clone(),
         };
@@ -359,7 +359,7 @@ fn from_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         } else {
             let mut max: i64 = -1;
             for (k, _) in data.iter() {
-                match k {
+                match &*k {
                     Key::Int(i) if *i >= 0 => max = max.max(*i),
                     _ => {
                         vm.throw_error(
@@ -378,7 +378,7 @@ fn from_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             elems.resize(size as usize, Zval::Null);
         }
         for (k, v) in data.iter() {
-            if let Key::Int(i) = k {
+            if let Key::Int(i) = &*k {
                 if *i >= 0 && (*i as usize) < elems.len() {
                     elems[*i as usize] = v.deref();
                 }
@@ -471,7 +471,7 @@ fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut a = ZArray::from_list(elems);
     // members are string keys only (`ZEND_HASH_FOREACH_STR_KEY_VAL_IND`)
     for (k, v) in own_props(&o).iter() {
-        if let Key::Str(s) = k {
+        if let Key::Str(s) = &*k {
             a.set(Key::Str(s.clone()), v.clone());
         }
     }
@@ -493,7 +493,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut elems: Vec<Zval> = Vec::new();
     let mut members = ZArray::new();
     for (k, v) in data.iter() {
-        match k {
+        match &*k {
             Key::Int(_) => elems.push(v.deref()),
             Key::Str(s) => {
                 members.set(Key::Str(s.clone()), v.clone());
@@ -521,7 +521,7 @@ fn wakeup(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut elems = Vec::with_capacity(count);
     elems.extend(props.iter().filter(|v| !v.is_undef()).cloned());
     if let Some(dynamic) = dynamic.as_ref() {
-        elems.extend(dynamic.values().cloned());
+        dynamic.for_each_entry(|_, value| elems.push(value.clone()));
     }
     drop(dynamic);
     drop(props);

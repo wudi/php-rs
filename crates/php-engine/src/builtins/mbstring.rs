@@ -7312,8 +7312,8 @@ fn parse_encoding_list(vm: &mut Vm, v: &Zval, argno: usize, pname: &str) -> Opti
     };
     match v {
         Zval::Arr(arr) => {
-            for (_, x) in arr.iter() {
-                let s = vm.to_zstr(x)?;
+            for entry in arr.entry_cursors() {
+                let s = vm.array_entry_to_zstr(&entry)?;
                 let b = s.as_bytes();
                 let n = &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())];
                 if !add(vm, n) {
@@ -11047,14 +11047,14 @@ fn convert_recursive(
     seen.push(id);
     let mut out = ZArray::new();
     for (k, v) in arr.iter() {
-        let key = match k {
+        let key = match &*k {
             Key::Str(s) => match convert_one(vm, to, list, s.as_bytes()) {
                 Some(b) => Key::Str(ZStr::new(b)),
                 None => continue,
             },
             other => other.clone(),
         };
-        let v = match v {
+        let v = match &*v {
             Zval::Ref(r) => r.get(),
             other => other.clone(),
         };
@@ -11129,9 +11129,7 @@ fn convert_variable(vm: &mut Vm, v: &mut Zval, from: Enc, to: Enc, seen: &mut Ve
             }
             seen.push(id);
             let mut own = (**a).clone();
-            let rec = own
-                .values_mut()
-                .any(|x| convert_variable(vm, x, from, to, seen));
+            let rec = own.edit_private_values(|x| convert_variable(vm, x, from, to, seen));
             seen.pop();
             if !rec {
                 *v = Zval::arr(own);
@@ -11158,9 +11156,7 @@ fn convert_variable(vm: &mut Vm, v: &mut Zval, from: Enc, to: Enc, seen: &mut Ve
                 let mut d = o.dyn_props.borrow_mut();
                 if let Some(props) = d.as_mut() {
                     let mut own = (**props).clone();
-                    rec = own
-                        .values_mut()
-                        .any(|x| convert_variable(vm, x, from, to, seen));
+                    rec = own.edit_private_values(|x| convert_variable(vm, x, from, to, seen));
                     if !rec {
                         **props = own;
                     }
@@ -11294,7 +11290,7 @@ fn collect_strings(vm: &mut Vm, v: &Zval, out: &mut Vec<Vec<u8>>, seen: &mut Vec
             if !over {
                 if let Some(d) = o.dyn_props.borrow().as_ref() {
                     for (_, v) in d.iter() {
-                        if collect_strings(vm, v, out, seen) {
+                        if collect_strings(vm, &v, out, seen) {
                             over = true;
                             break;
                         }
@@ -11535,13 +11531,13 @@ fn mb_check_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         seen.push(id);
         let mut ok = true;
         for (k, v) in arr.iter() {
-            if let Key::Str(s) = k {
+            if let Key::Str(s) = &*k {
                 if !valid_str(enc, s) {
                     ok = false;
                     break;
                 }
             }
-            let val = match v {
+            let val = match &*v {
                 Zval::Ref(r) => r.get(),
                 other => other.clone(),
             };

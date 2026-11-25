@@ -1,0 +1,778 @@
+//! Owner-bound array reads and the short interior-storage boundary.
+
+#![forbid(unsafe_code)]
+
+use std::cell::{OnceCell, Ref, RefCell, RefMut};
+use std::marker::PhantomData;
+use std::ops::Deref;
+use std::rc::Rc;
+
+use super::{ArrayBody, BucketToken, Key};
+use crate::array_storage::SlotRead;
+use crate::zval::Zval;
+
+pub struct ZArray {
+    pub(super) body: ArrayStorage,
+    // Preserve the existing charged header size as Rust cursor bookkeeping
+    // moves out of line. This reserve has no PHP ownership or allocation.
+    _header_layout: [u8; 8],
+}
+
+pub(super) struct ArrayStorage {
+    inline: RefCell<ArrayBody>,
+    shared: OnceCell<Rc<RefCell<ArrayBody>>>,
+}
+
+impl ArrayStorage {
+    fn new(body: ArrayBody) -> Self {
+        Self {
+            inline: RefCell::new(body),
+            shared: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn borrow(&self) -> Ref<'_, ArrayBody> {
+        match self.shared.get() {
+            Some(body) => body.borrow(),
+            None => self.inline.borrow(),
+        }
+    }
+
+    pub(super) fn borrow_mut(&self) -> RefMut<'_, ArrayBody> {
+        match self.shared.get() {
+            Some(body) => body.borrow_mut(),
+            None => self.inline.borrow_mut(),
+        }
+    }
+
+    fn share(&self) -> Rc<RefCell<ArrayBody>> {
+        self.shared
+            .get_or_init(|| {
+                // An active inline borrow prevents the move before any state is
+                // changed. Allocation invokes no PHP; std Rc allocation failure
+                // aborts. Once published, the shared body never moves again.
+                let body = self.inline.replace(ArrayBody::placeholder());
+                let _metadata = crate::mem::pause();
+                Rc::new(RefCell::new(body))
+            })
+            .clone()
+    }
+
+    pub(super) fn into_body(self) -> Result<ArrayBody, Rc<RefCell<ArrayBody>>> {
+        match self.shared.into_inner() {
+            Some(body) => Rc::try_unwrap(body).map(RefCell::into_inner),
+            None => Ok(self.inline.into_inner()),
+        }
+    }
+}
+
+const _: () = assert!(size_of::<ArrayStorage>() == 152);
+
+/// An immutable payload version, borrowing its existing containing owner.
+/// Sharing this metadata does not copy a PHP value or key. No storage guard
+/// crosses the caller's operations, including PHP callbacks.
+pub struct ArrayRead<'a, T = Zval> {
+    value: SlotRead<T>,
+    owner: PhantomData<&'a ZArray>,
+}
+
+// Drop checking must keep the containing owner alive even when the read is
+// only dropped, never inspected again. Its last metadata release can destroy
+// a PHP payload; PhantomData alone does not impose that drop-time constraint.
+impl<T> Drop for ArrayRead<'_, T> {
+    fn drop(&mut self) {}
+}
+
+impl<T> Deref for ArrayRead<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl ArrayRead<'_, Zval> {
+    /// Copy the PHP payload, preserving a PHP reference wrapper.
+    pub fn to_value(&self) -> Zval {
+        Zval::clone(&self.value)
+    }
+
+    /// PHP dereferencing is an owned operation. Keep it inherent so importing
+    /// Rust's Deref trait cannot silently turn it into a borrowed projection.
+    pub fn deref(&self) -> Zval {
+        Zval::deref(&self.value)
+    }
+}
+
+pub struct EntryRead<'a> {
+    key: ArrayRead<'a, Key>,
+    value: ArrayRead<'a>,
+}
+
+/// A native bucket position bound to an existing array owner. Unlike an
+/// immutable value version, each query observes the bucket at that moment.
+/// This matters when a suspended callback permits another pending write.
+pub struct EntryCursor<'a> {
+    owner: &'a ZArray,
+    bucket: BucketToken,
+}
+
+impl EntryCursor<'_> {
+    /// Cache the native foreach key without cloning its PHP string owner.
+    pub fn key_read(&self) -> Option<ArrayRead<'_, Key>> {
+        let mut body = self.owner.body.borrow_mut();
+        let position = body.token_position(&self.bucket)?;
+        Some(ArrayRead {
+            value: body.data[position].key.read(),
+            owner: PhantomData,
+        })
+    }
+
+    /// The projection must not invoke PHP or release displaced values. Its
+    /// result cannot export references into the current body.
+    ///
+    /// ```compile_fail
+    /// use php_engine::array::ZArray;
+    /// let array = ZArray::new();
+    /// let cursor = array.entry_cursors().next().unwrap();
+    /// let escaped = cursor.query(|_, value| value);
+    /// ```
+    pub fn query<R>(&self, query: impl FnOnce(&Key, &Zval) -> R) -> Option<R> {
+        let body = self.owner.body.borrow();
+        let position = body.token_position(&self.bucket)?;
+        let bucket = &body.data[position];
+        Some(query(&bucket.key, &bucket.val))
+    }
+}
+
+impl EntryRead<'_> {
+    pub fn key(&self) -> &Key {
+        &self.key
+    }
+
+    pub fn value(&self) -> &Zval {
+        &self.value
+    }
+}
+
+impl Clone for ZArray {
+    fn clone(&self) -> Self {
+        Self::from_body(self.body.borrow().copy(std::ptr::from_ref(self)))
+    }
+}
+
+macro_rules! scalar_queries {
+    ($($name:ident -> $result:ty),* $(,)?) => {
+        $(#[inline]
+        pub fn $name(&self) -> $result { self.body.borrow().$name() })*
+    };
+}
+
+macro_rules! exclusive_operations {
+    ($($name:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {
+        $(pub fn $name(&mut self, $($arg: $ty),*) {
+            self.body.borrow_mut().$name($($arg),*);
+        })*
+    };
+}
+
+impl ZArray {
+    fn from_body(body: ArrayBody) -> Self {
+        Self {
+            body: ArrayStorage::new(body),
+            _header_layout: [0; 8],
+        }
+    }
+    scalar_queries! {
+        len -> usize, is_empty -> bool, next_index -> i64,
+        generation -> u32, foreach_epoch -> u32, foreach_offset -> i64,
+        iter_id -> u64, copy_src -> Option<usize>, shrink_gen -> u32,
+        shrink_to -> u32, splice_gen -> u32, is_packed -> bool,
+        used -> usize, ip -> usize, is_list -> bool,
+    }
+
+    exclusive_operations! {
+        compact(), make_hash(), bump_iter_id(),
+        set_ip(position: usize), reset_ip(), end_ip(), set_next_free(next: i64),
+    }
+
+    pub fn contains_key(&self, key: &Key) -> bool {
+        self.body.borrow().contains_key(key)
+    }
+    pub fn find_pos(&self, key: &Key) -> Option<usize> {
+        self.body.borrow().find_pos(key)
+    }
+    pub fn find_str_pos(&self, key: &[u8]) -> Option<usize> {
+        self.body.borrow().find_str_pos(key)
+    }
+    pub fn valid_pos(&self, position: usize) -> usize {
+        self.body.borrow().valid_pos(position)
+    }
+    pub fn prev_pos(&self, position: usize) -> Option<usize> {
+        self.body.borrow().prev_pos(position)
+    }
+
+    pub fn new() -> Self {
+        Self::from_body(ArrayBody::new())
+    }
+
+    pub fn with_capacity(n: usize) -> Self {
+        Self::from_body(ArrayBody::with_capacity(n))
+    }
+
+    pub fn from_list(values: Vec<Zval>) -> Self {
+        Self::from_body(ArrayBody::from_list(values))
+    }
+
+    pub fn from_entries(entries: Vec<(Key, Zval)>) -> Self {
+        Self::from_body(ArrayBody::from_entries(entries))
+    }
+
+    pub fn get(&self, key: &Key) -> Option<ArrayRead<'_>> {
+        let mut body = self.body.borrow_mut();
+        let position = body.find_pos(key)?;
+        Some(ArrayRead {
+            value: body.data[position].val.read(),
+            owner: PhantomData,
+        })
+    }
+
+    pub fn get_int(&self, key: i64) -> Option<ArrayRead<'_>> {
+        self.get(&Key::Int(key))
+    }
+
+    pub fn get_str(&self, key: &[u8]) -> Option<ArrayRead<'_>> {
+        let mut body = self.body.borrow_mut();
+        let position = body.find_str_pos(key)?;
+        Some(ArrayRead {
+            value: body.data[position].val.read(),
+            owner: PhantomData,
+        })
+    }
+
+    /// Inspect a value without exporting a bucket borrow. The projection must
+    /// not invoke PHP or run displaced-value cleanup.
+    ///
+    /// ```compile_fail
+    /// use php_engine::array::{Key, ZArray};
+    /// let array = ZArray::new();
+    /// let escaped = array.query(&Key::Int(0), |value| value);
+    /// ```
+    pub fn query<R>(&self, key: &Key, query: impl FnOnce(&Zval) -> R) -> Option<R> {
+        let mut query = Some(query);
+        let result = self
+            .body
+            .borrow()
+            .query(key, |value| query.take().unwrap()(value));
+        drop(query);
+        result
+    }
+
+    pub fn query_int<R>(&self, key: i64, query: impl FnOnce(&Zval) -> R) -> Option<R> {
+        let mut query = Some(query);
+        let result = self
+            .body
+            .borrow()
+            .query_int(key, |value| query.take().unwrap()(value));
+        drop(query);
+        result
+    }
+
+    pub fn query_str<R>(&self, key: &[u8], query: impl FnOnce(&Zval) -> R) -> Option<R> {
+        let mut query = Some(query);
+        let result = self
+            .body
+            .borrow()
+            .query_str(key, |value| query.take().unwrap()(value));
+        drop(query);
+        result
+    }
+
+    /// Collect explicit PHP copies/scalar projections without exporting
+    /// references or promoting entries. The projection must not invoke PHP.
+    ///
+    /// ```compile_fail
+    /// use php_engine::array::ZArray;
+    /// let array = ZArray::new();
+    /// let escaped = array.map_entries(|key, value| (key, value));
+    /// ```
+    pub fn map_entries<R>(&self, mut project: impl FnMut(&Key, &Zval) -> R) -> Vec<R> {
+        self.body
+            .borrow()
+            .map_entries(|key, value| project(key, value))
+    }
+
+    /// A bounded projection with the same short, callback-free contract.
+    pub fn map_entry_prefix<R>(
+        &self,
+        limit: usize,
+        mut project: impl FnMut(&Key, &Zval) -> R,
+    ) -> Vec<R> {
+        self.body
+            .borrow()
+            .iter()
+            .take(limit)
+            .map(|(key, value)| project(key, value))
+            .collect()
+    }
+
+    /// Visit entries without allocating read metadata. The visitor must not
+    /// invoke PHP or release displaced PHP values; use versioned iteration
+    /// when a callback can reenter the engine.
+    ///
+    /// ```compile_fail
+    /// use php_engine::array::ZArray;
+    /// let array = ZArray::new();
+    /// let mut escaped = Vec::new();
+    /// array.for_each_entry(|key, value| escaped.push((key, value)));
+    /// ```
+    pub fn for_each_entry(&self, mut visit: impl FnMut(&Key, &Zval)) {
+        for (key, value) in self.body.borrow().iter() {
+            visit(key, value);
+        }
+    }
+
+    pub fn query_entry_at<R>(
+        &self,
+        position: usize,
+        query: impl FnOnce(&Key, &Zval) -> R,
+    ) -> Option<R> {
+        let mut query = Some(query);
+        let result = self
+            .body
+            .borrow()
+            .entry_at(position)
+            .map(|(key, value)| query.take().unwrap()(key, value));
+        drop(query);
+        result
+    }
+
+    /// Query the nth live value, rather than a physical bucket offset.
+    pub fn query_nth_value<R>(&self, position: usize, query: impl FnOnce(&Zval) -> R) -> Option<R> {
+        let mut query = Some(query);
+        let result = self
+            .body
+            .borrow()
+            .iter()
+            .nth(position)
+            .map(|(_, value)| query.take().unwrap()(value));
+        drop(query);
+        result
+    }
+
+    /// Stable key/value versions bound to the existing array owner.
+    ///
+    /// ```compile_fail
+    /// use php_engine::{array::ZArray, zval::Zval};
+    /// let array = ZArray::from_list(vec![Zval::Long(1)]);
+    /// let entry = array.read_entry_at(0).unwrap();
+    /// drop(array);
+    /// assert!(matches!(entry.value(), Zval::Long(1)));
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use php_engine::{array::ZArray, zval::Zval};
+    /// let mut array = ZArray::from_list(vec![Zval::Long(1)]);
+    /// let entry = array.read_entry_at(0).unwrap();
+    /// array.take_entries();
+    /// assert!(matches!(entry.value(), Zval::Long(1)));
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use php_engine::{array::ZArray, zval::Zval};
+    /// let array = ZArray::from_list(vec![Zval::Long(1)]);
+    /// let entry = array.read_entry_at(0).unwrap();
+    /// drop(array);
+    /// drop(entry); // dropping a read can release its PHP payload
+    /// ```
+    pub fn read_entry_at(&self, position: usize) -> Option<EntryRead<'_>> {
+        let mut body = self.body.borrow_mut();
+        let bucket = body.data.get_mut(position).filter(|b| !b.val.is_undef())?;
+        Some(EntryRead {
+            key: ArrayRead {
+                value: bucket.key.read(),
+                owner: PhantomData,
+            },
+            value: ArrayRead {
+                value: bucket.val.read(),
+                owner: PhantomData,
+            },
+        })
+    }
+
+    pub fn entry_at(&self, position: usize) -> Option<(ArrayRead<'_, Key>, ArrayRead<'_>)> {
+        self.read_entry_at(position)
+            .map(|entry| (entry.key, entry.value))
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (ArrayRead<'_, Key>, ArrayRead<'_>)> {
+        (0..self.used()).filter_map(|position| self.entry_at(position))
+    }
+
+    /// Iterate positions without freezing payloads across callbacks. Perform
+    /// pure queries before and after reentry at the native observation points.
+    pub fn entry_cursors(&self) -> impl DoubleEndedIterator<Item = EntryCursor<'_>> {
+        (0..self.used()).filter_map(|position| {
+            let mut body = self.body.borrow_mut();
+            if body.data.get(position)?.val.is_undef() {
+                return None;
+            }
+            Some(EntryCursor {
+                owner: self,
+                bucket: body.bucket_token(position),
+            })
+        })
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = ArrayRead<'_, Key>> {
+        (0..self.used()).filter_map(|position| {
+            let mut body = self.body.borrow_mut();
+            let bucket = body.data.get_mut(position).filter(|b| !b.val.is_undef())?;
+            Some(ArrayRead {
+                value: bucket.key.read(),
+                owner: PhantomData,
+            })
+        })
+    }
+
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = ArrayRead<'_>> {
+        (0..self.used()).filter_map(|position| self.value_at(position))
+    }
+
+    pub fn value_at(&self, position: usize) -> Option<ArrayRead<'_>> {
+        let mut body = self.body.borrow_mut();
+        let bucket = body.data.get_mut(position).filter(|b| !b.val.is_undef())?;
+        Some(ArrayRead {
+            value: bucket.val.read(),
+            owner: PhantomData,
+        })
+    }
+
+    pub fn first(&self) -> Option<(ArrayRead<'_, Key>, ArrayRead<'_>)> {
+        self.iter().next()
+    }
+    pub fn last(&self) -> Option<(ArrayRead<'_, Key>, ArrayRead<'_>)> {
+        self.iter().next_back()
+    }
+
+    pub(crate) fn bucket_token(&mut self, position: usize) -> BucketToken {
+        self.body.borrow_mut().bucket_token(position)
+    }
+
+    /// Address an original buffer without adding a PHP array owner. Only
+    /// locations that outlive the short mutation need a shared Rust body.
+    pub(crate) fn escaping_bucket_token(&self, position: usize) -> BucketToken {
+        let source = self.body.share();
+        let token = source.borrow_mut().bucket_token(position);
+        let storage = token.storage.upgrade().expect("live array buffer");
+        *storage.source.borrow_mut() = Some(Rc::downgrade(&source));
+        token
+    }
+
+    fn rebind_storage(&mut self) {
+        let has_source = self
+            .body
+            .borrow()
+            .bucket_storage
+            .as_ref()
+            .is_some_and(|storage| storage.source.borrow().is_some());
+        if has_source {
+            let source = self.body.share();
+            let body = source.borrow();
+            let storage = body.bucket_storage.as_ref().unwrap();
+            *storage.source.borrow_mut() = Some(Rc::downgrade(&source));
+        }
+    }
+
+    pub(crate) fn query_bucket<R>(
+        &self,
+        token: &BucketToken,
+        query: impl FnOnce(&Zval) -> R,
+    ) -> Option<R> {
+        let mut query = Some(query);
+        let result = self
+            .body
+            .borrow()
+            .bucket_value(token)
+            .map(|value| query.take().unwrap()(value));
+        drop(query);
+        result
+    }
+
+    pub(crate) fn query_bucket_or<R>(
+        &self,
+        token: &BucketToken,
+        fallback: &Zval,
+        query: impl FnOnce(&Zval) -> R,
+    ) -> R {
+        let body = self.body.borrow();
+        query(body.bucket_value(token).unwrap_or(fallback))
+    }
+
+    pub(crate) fn update_bucket<R>(
+        &mut self,
+        token: &BucketToken,
+        update: impl FnOnce(&mut Zval) -> R,
+    ) -> Option<R> {
+        let mut update = Some(update);
+        let result = self
+            .body
+            .borrow_mut()
+            .bucket_value_mut(token)
+            .map(|value| update.take().unwrap()(value));
+        drop(update);
+        result
+    }
+
+    /// Only the collector calls this after deciding this array is garbage.
+    /// Return detached ownership so release/callbacks happen after the short
+    /// mutable borrow. Existing read versions never dangle.
+    pub(crate) fn detach_for_gc(&self) -> Self {
+        let body = std::mem::replace(&mut *self.body.borrow_mut(), ArrayBody::new());
+        Self::from_body(body)
+    }
+
+    pub fn splice_position(&self, position: usize) -> Option<u32> {
+        self.body.borrow().splice_map().get(position).copied()
+    }
+
+    pub fn inherit_identity(&mut self, old: &ZArray) {
+        self.inherit_rebuilt_identity(old, true);
+    }
+
+    /// Foreach identity and buffer identity are independent: a renumbering
+    /// or user sort can retain cursor bookkeeping while allocating new data.
+    pub(crate) fn inherit_rebuilt_identity(&mut self, old: &ZArray, reuse_buffer: bool) {
+        self.body
+            .borrow_mut()
+            .inherit_identity(&old.body.borrow(), reuse_buffer);
+        if reuse_buffer {
+            self.rebind_storage();
+        }
+    }
+
+    pub(crate) fn has_bucket_allocation(&self) -> bool {
+        self.body.borrow().has_bucket_allocation()
+    }
+
+    pub fn rebuilt_with_foreach_offset(&self, out: ZArray, offset: i64) -> ZArray {
+        let out = match out.body.into_body() {
+            Ok(body) => body,
+            Err(_) => panic!("array rebuild still has an active body operation"),
+        };
+        let body = self.body.borrow().rebuilt_with_foreach_offset(out, offset);
+        Self::from_body(body)
+    }
+
+    pub fn note_splice(&mut self, old: &ZArray, map: Vec<u32>) {
+        self.body.borrow_mut().note_splice(&old.body.borrow(), map);
+    }
+
+    pub fn splice_cursor_map(
+        &self,
+        offset: i64,
+        length: i64,
+        repl: usize,
+        ret_used: bool,
+    ) -> Vec<u32> {
+        self.body
+            .borrow()
+            .splice_cursor_map(offset, length, repl, ret_used)
+    }
+
+    pub fn split_at_bucket(&self, position: usize) -> (Vec<(Key, Zval)>, Vec<(Key, Zval)>) {
+        self.body.borrow().split_at_bucket(position)
+    }
+
+    /// The closure is a short operation: it must not call PHP or destroy
+    /// displaced PHP values. Return displaced ownership for cleanup afterwards.
+    pub fn update<R>(&mut self, key: &Key, update: impl FnOnce(&mut Zval) -> R) -> Option<R> {
+        let mut update = Some(update);
+        let result = self
+            .body
+            .borrow_mut()
+            .get_mut(key)
+            .map(|value| update.take().unwrap()(value));
+        drop(update);
+        result
+    }
+
+    pub fn update_str<R>(&mut self, key: &[u8], update: impl FnOnce(&mut Zval) -> R) -> Option<R> {
+        let mut update = Some(update);
+        let result = self
+            .body
+            .borrow_mut()
+            .get_str_mut(key)
+            .map(|value| update.take().unwrap()(value));
+        drop(update);
+        result
+    }
+
+    pub fn update_at<R>(&mut self, position: usize, update: impl FnOnce(&mut Zval) -> R) -> R {
+        self.native_update_at(position, update)
+    }
+
+    pub(crate) fn native_update_at<R>(
+        &self,
+        position: usize,
+        update: impl FnOnce(&mut Zval) -> R,
+    ) -> R {
+        let mut update = Some(update);
+        let result = {
+            let mut body = self.body.borrow_mut();
+            let value = body.entry_at_pos_mut(position);
+            update.take().unwrap()(value)
+        };
+        drop(update);
+        result
+    }
+
+    pub fn update_entry_at<R>(
+        &mut self,
+        position: usize,
+        update: impl FnOnce(&Key, &mut Zval) -> R,
+    ) -> Option<R> {
+        let mut update = Some(update);
+        let result = self
+            .body
+            .borrow_mut()
+            .entry_at_mut(position)
+            .map(|(key, value)| update.take().unwrap()(key, value));
+        drop(update);
+        result
+    }
+
+    pub fn replace_at(&mut self, position: usize, value: Zval) -> crate::slot::DisplacedValue {
+        self.native_replace_at(position, value)
+    }
+
+    pub(crate) fn native_replace_at(
+        &self,
+        position: usize,
+        value: Zval,
+    ) -> crate::slot::DisplacedValue {
+        self.body.borrow_mut().data[position].val.displace(value)
+    }
+
+    pub(crate) fn replace_bucket(
+        &self,
+        token: &BucketToken,
+        value: Zval,
+    ) -> Result<crate::slot::DisplacedValue, Zval> {
+        let mut pending = Some(value);
+        let displaced = {
+            let mut body = self.body.borrow_mut();
+            body.token_position(token)
+                .map(|position| body.data[position].val.displace(pending.take().unwrap()))
+        };
+        displaced.ok_or_else(|| pending.take().unwrap())
+    }
+
+    /// Native ArrayObject writes address the actual backing table, even if a
+    /// PHP snapshot still shares its header. They must not introduce COW from
+    /// a temporary Rust Rc. Displaced ownership leaves the borrow first.
+    pub(crate) fn native_replace(&self, key: Key, value: Zval) -> crate::slot::DisplacedValue {
+        let position = self.native_lookup_or_insert(key, Zval::Null).0;
+        self.native_replace_at(position, value)
+    }
+
+    pub(crate) fn native_push(&self, value: Zval) -> Result<usize, Zval> {
+        let (position, inserted) =
+            self.native_lookup_or_insert(Key::Int(self.next_index()), Zval::Null);
+        if !inserted {
+            return Err(value);
+        }
+        drop(self.native_replace_at(position, value));
+        Ok(position)
+    }
+
+    pub(crate) fn native_remove(&self, key: &Key) -> Option<crate::slot::DisplacedValue> {
+        self.body.borrow_mut().remove_displaced(key)
+    }
+
+    /// Edit an unpublished result value without holding a body borrow across
+    /// recursion or PHP callbacks. The live slot temporarily contains UNDEF;
+    /// callers must own a private result, not a PHP-observable native table.
+    /// Restore ownership even if the editor unwinds.
+    pub(crate) fn edit_private_values(&mut self, mut edit: impl FnMut(&mut Zval) -> bool) -> bool {
+        struct Restore<'a> {
+            array: &'a mut ZArray,
+            position: usize,
+            value: Zval,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let value = std::mem::take(&mut self.value);
+                drop(self.array.replace_at(self.position, value));
+            }
+        }
+        for position in 0..self.used() {
+            if self.query_entry_at(position, |_, _| ()).is_none() {
+                continue;
+            }
+            let value = self.replace_at(position, Zval::Undef).into_value();
+            let mut restore = Restore {
+                array: self,
+                position,
+                value,
+            };
+            let stop = edit(&mut restore.value);
+            drop(restore);
+            if stop {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set(&mut self, key: Key, value: Zval) {
+        let position = self.lookup_or_insert(key, Zval::Null).0;
+        drop(self.replace_at(position, value));
+    }
+
+    pub fn push(&mut self, value: Zval) -> Option<usize> {
+        let (position, inserted) = self.lookup_or_insert(Key::Int(self.next_index()), Zval::Null);
+        if !inserted {
+            return None;
+        }
+        drop(self.replace_at(position, value));
+        Some(position)
+    }
+    pub fn lookup_or_insert(&mut self, key: Key, default: Zval) -> (usize, bool) {
+        self.native_lookup_or_insert(key, default)
+    }
+
+    pub(crate) fn native_lookup_or_insert(&self, key: Key, default: Zval) -> (usize, bool) {
+        // Keep an unused default outside the storage operation: its destructor
+        // may reenter the engine even when no insertion was needed.
+        let mut pending = Some(default);
+        let result = {
+            let mut body = self.body.borrow_mut();
+            match body.find_pos(&key) {
+                Some(position) => (position, false),
+                None => body.lookup_or_insert(key, pending.take().unwrap()),
+            }
+        };
+        drop(pending);
+        result
+    }
+    pub(crate) fn shift(&mut self) -> Zval {
+        self.body.borrow_mut().shift()
+    }
+    pub fn remove(&mut self, key: &Key) -> Option<Zval> {
+        self.body.borrow_mut().remove(key)
+    }
+    pub fn remove_at(&mut self, position: usize) -> Zval {
+        self.body.borrow_mut().remove_at(position)
+    }
+    pub fn take_entries(&mut self) -> Vec<(Key, Zval)> {
+        self.body.borrow_mut().take_entries()
+    }
+    pub fn clear(&mut self) {
+        let old = std::mem::replace(&mut *self.body.borrow_mut(), ArrayBody::new());
+        drop(old);
+    }
+    pub fn set_hash_reset(&self, on: bool) {
+        self.body.borrow().set_hash_reset(on);
+    }
+}

@@ -127,6 +127,7 @@ pub(crate) enum Slot {
         owner: Weak<ObjectOwner>,
         bucket: BucketToken,
     },
+    Array(BucketToken),
     Reference(Weak<ReferenceOwner>),
     Cell(Weak<CellOwner>),
     Temporary(Weak<TemporaryOwner>),
@@ -137,6 +138,15 @@ pub(crate) enum Slot {
 impl From<*mut Zval> for Slot {
     fn from(value: *mut Zval) -> Self {
         Self::Legacy(value)
+    }
+}
+
+impl From<crate::builtins::classes::DimSlot> for Slot {
+    fn from(value: crate::builtins::classes::DimSlot) -> Self {
+        match value {
+            crate::builtins::classes::DimSlot::Array(bucket) => Self::Array(bucket),
+            crate::builtins::classes::DimSlot::Legacy(pointer) => Self::Legacy(pointer),
+        }
     }
 }
 
@@ -260,10 +270,16 @@ impl Slot {
             Self::Dynamic { owner, bucket } => {
                 let owner = owner.upgrade().expect("active object keeper");
                 let properties = owner.dyn_props.borrow();
-                let value = properties
-                    .as_ref()
-                    .and_then(|table| table.bucket_value(bucket));
-                read(value.unwrap_or(&Zval::Undef))
+                match properties.as_ref() {
+                    Some(table) => table.query_bucket_or(bucket, &Zval::Undef, read),
+                    None => read(&Zval::Undef),
+                }
+            }
+            Self::Array(bucket) => {
+                let mut read = Some(read);
+                bucket
+                    .query(|value| read.take().unwrap()(value))
+                    .unwrap_or_else(|| read.take().unwrap()(&Zval::Undef))
             }
             Self::Reference(owner) => {
                 let owner = owner.upgrade().expect("active reference keeper");
@@ -309,19 +325,16 @@ impl Slot {
             Self::Dynamic { owner, bucket } => {
                 let owner = owner.upgrade().expect("active object keeper");
                 let mut properties = owner.dyn_props.borrow_mut();
-                let value = properties
-                    .as_mut()
-                    .and_then(|table| table.bucket_value_mut(bucket));
-                let Some(value) = value else {
-                    // The closure may own a PHP value. Its cleanup must happen
-                    // after the dynamic-table borrow, including rejected writes.
-                    drop(properties);
-                    drop(owner);
-                    drop(update);
-                    return None;
-                };
-                Some(update(value))
+                let mut update = Some(update);
+                let result = properties.as_mut().and_then(|table| {
+                    table.update_bucket(bucket, |value| update.take().unwrap()(value))
+                });
+                drop(properties);
+                drop(owner);
+                drop(update);
+                result
             }
+            Self::Array(bucket) => bucket.update(update),
             Self::Reference(owner) => {
                 let owner = owner.upgrade().expect("active reference keeper");
                 let mut value = owner.borrow_mut();
@@ -344,10 +357,31 @@ impl Slot {
     /// # Safety
     /// Legacy slots require a live owner/address. Cleanup of the returned value
     /// may reenter PHP: all slot borrows have ended before this returns.
-    pub(crate) unsafe fn replace(&self, vm: &mut Vm, value: Zval) -> Zval {
+    pub(crate) unsafe fn replace(&self, vm: &mut Vm, value: Zval) -> crate::slot::DisplacedValue {
+        use crate::slot::DisplacedValue;
+        match self {
+            Self::Array(bucket) => {
+                return bucket
+                    .replace(value)
+                    .unwrap_or_else(DisplacedValue::from_value);
+            }
+            Self::Dynamic { owner, bucket } => {
+                let owner = owner.upgrade().expect("active object keeper");
+                let properties = owner.dyn_props.borrow();
+                return match properties.as_ref() {
+                    Some(table) => table
+                        .replace_bucket(bucket, value)
+                        .unwrap_or_else(DisplacedValue::from_value),
+                    None => DisplacedValue::from_value(value),
+                };
+            }
+            _ => {}
+        }
         let mut pending = Some(value);
-        unsafe { self.update(vm, |slot| std::mem::replace(slot, pending.take().unwrap())) }
-            .unwrap_or_else(|| pending.take().unwrap())
+        let old =
+            unsafe { self.update(vm, |slot| std::mem::replace(slot, pending.take().unwrap())) }
+                .unwrap_or_else(|| pending.take().unwrap());
+        DisplacedValue::from_value(old)
     }
 
     /// # Safety
@@ -373,13 +407,15 @@ impl Slot {
             Zval::Obj(_) => Kind::Object,
             _ => Kind::Other,
         };
+        if let Self::Array(bucket) = self {
+            return bucket.query(classify).unwrap_or(Kind::Retired);
+        }
         if let Self::Dynamic { owner, bucket } = self {
             let owner = owner.upgrade().expect("active object keeper");
             let properties = owner.dyn_props.borrow();
             return properties
                 .as_ref()
-                .and_then(|table| table.bucket_value(bucket))
-                .map(classify)
+                .and_then(|table| table.query_bucket(bucket, classify))
                 .unwrap_or(Kind::Retired);
         }
         unsafe { self.read(vm, classify) }
@@ -456,6 +492,7 @@ impl Slot {
             | Self::Declared { .. }
             | Self::PendingDynamic { .. }
             | Self::Dynamic { .. }
+            | Self::Array(_)
             | Self::Cell(_)
             | Self::Temporary(_) => false,
         }
@@ -626,7 +663,7 @@ mod tests {
             })
         };
         assert!(matches!(
-            unsafe { slot.replace(&mut vm, Zval::Long(2)) },
+            unsafe { slot.replace(&mut vm, Zval::Long(2)) }.into_value(),
             Zval::Long(1)
         ));
         assert!(matches!(reference.set(Zval::Long(3)), Zval::Long(2)));
@@ -735,7 +772,7 @@ mod tests {
         vm.frames.push(Frame::new(func.clone(), None));
         assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Long(1)));
         assert!(matches!(
-            unsafe { slot.replace(&mut vm, Zval::Long(2)) },
+            unsafe { slot.replace(&mut vm, Zval::Long(2)) }.into_value(),
             Zval::Long(1)
         ));
         // Owner resolution is independent of the original frame index too.

@@ -5,11 +5,30 @@
 use std::ops::Deref;
 use std::rc::Rc;
 
+pub(crate) trait ArrayPayload: Clone + 'static {
+    fn hole_value() -> &'static Self;
+}
+
+impl ArrayPayload for crate::zval::Zval {
+    fn hole_value() -> &'static Self {
+        &crate::zval::Zval::Undef
+    }
+}
+
+impl ArrayPayload for crate::array::Key {
+    fn hole_value() -> &'static Self {
+        unreachable!("array keys are never tombstones")
+    }
+}
+
 enum Repr<T> {
     Inline(T),
     Read(Rc<T>),
     /// Only used during promotion, which invokes no PHP code.
     Vacant,
+    /// A deleted bucket or packed gap, distinct from a live slot whose value
+    /// was temporarily extracted as Undef by an owning update.
+    Hole,
 }
 
 pub(crate) struct ArraySlot<T>(Repr<T>);
@@ -18,7 +37,7 @@ pub(crate) struct ArraySlot<T>(Repr<T>);
 /// their existing container owner, rather than treating it as another GC root.
 pub(crate) struct SlotRead<T>(Rc<T>);
 
-impl<T> ArraySlot<T> {
+impl<T: ArrayPayload> ArraySlot<T> {
     pub(crate) fn new(value: T) -> Self {
         Self(Repr::Inline(value))
     }
@@ -27,6 +46,10 @@ impl<T> ArraySlot<T> {
         if let Repr::Read(value) = &self.0 {
             return SlotRead(value.clone());
         }
+        assert!(
+            !matches!(self.0, Repr::Hole),
+            "cannot read a deleted array bucket"
+        );
         // Establish the metadata scope before moving the payload. Rc allocation
         // failure aborts; no user callback runs while the slot is vacant.
         let _metadata = crate::mem::pause();
@@ -38,24 +61,66 @@ impl<T> ArraySlot<T> {
         SlotRead(value)
     }
 
-    /// Used only with exclusive access to the containing array. An exported
-    /// read borrows that owner, so it cannot overlap this operation.
-    pub(crate) fn exclusive_mut(&mut self) -> &mut T {
-        match &mut self.0 {
-            Repr::Inline(value) => value,
-            Repr::Read(value) => Rc::get_mut(value).expect("exclusive array slot"),
+    /// Destruction must release a shared version without cloning its PHP
+    /// payload. Only explicit owned extraction may need such a copy.
+    pub(crate) fn try_into_inner(self) -> Result<T, SlotRead<T>> {
+        match self.0 {
+            Repr::Inline(value) => Ok(value),
+            Repr::Read(value) => Rc::try_unwrap(value).map_err(SlotRead),
+            Repr::Hole => Ok(T::hole_value().clone()),
             Repr::Vacant => unreachable!("array slot promotion is not reentrant"),
         }
     }
 }
 
-impl<T: Clone> ArraySlot<T> {
-    pub(crate) fn into_inner(self) -> T {
+impl ArraySlot<crate::zval::Zval> {
+    pub(crate) fn hole() -> Self {
+        Self(Repr::Hole)
+    }
+
+    pub(crate) fn is_hole(&self) -> bool {
+        matches!(self.0, Repr::Hole)
+    }
+
+    pub(crate) fn remove(&mut self) -> crate::slot::DisplacedValue {
+        let old = std::mem::replace(self, Self::hole());
+        old.into_displaced()
+    }
+
+    pub(crate) fn displace(&mut self, value: crate::zval::Zval) -> crate::slot::DisplacedValue {
+        assert!(!self.is_hole(), "cannot replace a deleted array bucket");
+        std::mem::replace(self, Self::new(value)).into_displaced()
+    }
+
+    fn into_displaced(self) -> crate::slot::DisplacedValue {
+        use crate::slot::DisplacedValue;
         match self.0 {
-            Repr::Inline(value) => value,
-            Repr::Read(value) => Rc::try_unwrap(value).unwrap_or_else(|value| (*value).clone()),
+            Repr::Inline(value) => DisplacedValue::from_value(value),
+            Repr::Read(value) => DisplacedValue::from_shared(value),
+            Repr::Hole => DisplacedValue::from_value(crate::zval::Zval::Undef),
             Repr::Vacant => unreachable!("array slot promotion is not reentrant"),
         }
+    }
+    /// Start a new immutable version when a previous read is still held.
+    /// Zval::clone only shares PHP payload owners; the new Rc allocation is
+    /// Rust metadata. Callers return displaced ownership before cleanup.
+    pub(crate) fn exclusive_mut(&mut self) -> &mut crate::zval::Zval {
+        match &mut self.0 {
+            Repr::Inline(value) => value,
+            Repr::Read(value) => {
+                let _metadata = crate::mem::pause();
+                Rc::make_mut(value)
+            }
+            Repr::Vacant => unreachable!("array slot promotion is not reentrant"),
+            Repr::Hole => panic!("cannot update a deleted array bucket"),
+        }
+    }
+}
+
+impl<T: ArrayPayload> ArraySlot<T> {
+    pub(crate) fn into_inner(self) -> T {
+        self.try_into_inner()
+            .unwrap_or_else(|value| (*value).clone())
     }
 
     pub(crate) fn replace(&mut self, value: T) -> T {
@@ -63,13 +128,14 @@ impl<T: Clone> ArraySlot<T> {
     }
 }
 
-impl<T> Deref for ArraySlot<T> {
+impl<T: ArrayPayload> Deref for ArraySlot<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
         match &self.0 {
             Repr::Inline(value) => value,
             Repr::Read(value) => value,
+            Repr::Hole => T::hole_value(),
             Repr::Vacant => unreachable!("array slot promotion is not reentrant"),
         }
     }

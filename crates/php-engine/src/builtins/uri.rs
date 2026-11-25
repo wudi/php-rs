@@ -1212,13 +1212,13 @@ fn unserialize_method(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if data.len() != 2 {
         return invalid_serialization(vm, &class);
     }
-    let Some(Zval::Arr(state)) = data.get_int(0).cloned() else {
+    let Some(Zval::Arr(state)) = data.query_int(0, Zval::clone) else {
         return invalid_serialization(vm, &class);
     };
     if state.len() != 1 {
         return invalid_serialization(vm, &class);
     }
-    let Some(Zval::Str(uri)) = state.get_str(b"uri").cloned() else {
+    let Some(Zval::Str(uri)) = state.query_str(b"uri", Zval::clone) else {
         return invalid_serialization(vm, &class);
     };
     let parsed = if rfc {
@@ -1231,7 +1231,7 @@ fn unserialize_method(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(parsed) = parsed else {
         return invalid_serialization(vm, &class);
     };
-    let Some(Zval::Arr(props)) = data.get_int(1).cloned() else {
+    let Some(Zval::Arr(props)) = data.query_int(1, Zval::clone) else {
         return invalid_serialization(vm, &class);
     };
     if props.len() > 0 {
@@ -1614,7 +1614,7 @@ fn is_list_of_validation_errors(vm: &mut Vm, a: &ZArray) -> bool {
     let Some(ce) = vm.find_class_noload(b"uri\\whatwg\\urlvalidationerror") else {
         return false;
     };
-    a.values().all(|v| match v {
+    a.values().all(|v| match &*v {
         // references are not dereferenced: they could change type later
         Zval::Obj(o) => o.ce().instance_of(&ce),
         _ => false,

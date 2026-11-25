@@ -140,7 +140,7 @@ pub(crate) fn load_ini(vm: &mut php_engine::Vm) {
         let name = path.to_string_lossy();
         if let Some(entries) = php_engine::builtins::ini::parse(vm, &bytes, false, 0, Some(&name)) {
             for (key, value) in entries.iter() {
-                if let (Key::Str(k), Zval::Str(v)) = (key, value) {
+                if let (Key::Str(k), Zval::Str(v)) = (&*key, &*value) {
                     php_engine::builtins::errfuncs::startup_ini_parsed(
                         vm,
                         &k.to_string_lossy(),

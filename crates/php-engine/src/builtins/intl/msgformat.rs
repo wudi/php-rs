@@ -539,7 +539,7 @@ fn do_format(vm: &mut Vm, o: &ZObj, values: &ZArray) -> Zval {
     let mut built: Vec<Built> = Vec::new();
     'args: for (k, v) in values.iter() {
         let v = v.deref();
-        let (name, key_bytes): (Vec<u16>, Vec<u8>) = match k {
+        let (name, key_bytes): (Vec<u16>, Vec<u8>) = match &*k {
             Key::Int(i) => {
                 if *i < 0 || *i > i32::MAX as i64 {
                     errors_set(
@@ -567,7 +567,7 @@ fn do_format(vm: &mut Vm, o: &ZObj, values: &ZArray) -> Zval {
                 }
             }
         };
-        let t = match k {
+        let t = match &*k {
             Key::Int(i) => unsafe { icu::phprs_msgfmt_type_index(types, *i as i32) },
             Key::Str(_) => unsafe {
                 icu::phprs_msgfmt_type_name(types, name.as_ptr(), name.len() as i32)

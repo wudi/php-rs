@@ -59,7 +59,7 @@ pub fn configure(values: &[(String, String)]) -> Result<Configuration, String> {
         {
             paths.extend(extensions);
             for (key, value) in entries.iter() {
-                if let (php_engine::array::Key::Str(key), Zval::Str(value)) = (key, value) {
+                if let (php_engine::array::Key::Str(key), Zval::Str(value)) = (&*key, &*value) {
                     errfuncs::startup_ini_parsed(
                         &mut bootstrap,
                         &key.to_string_lossy(),

@@ -278,7 +278,7 @@ fn debug_backtrace(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     };
     let mut bt = vm.debug_backtrace(1, opts & 1 != 0, opts & 2 != 0);
     if limit > 0 && bt.len() as i64 > limit {
-        let entries: Vec<Zval> = bt.values().take(limit as usize).cloned().collect();
+        let entries: Vec<Zval> = bt.map_entry_prefix(limit as usize, |_, value| value.clone());
         bt = ZArray::from_list(entries);
     }
     Zval::arr(bt)
@@ -297,7 +297,7 @@ fn debug_print_backtrace(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     };
     let mut bt = vm.debug_backtrace(1, false, opts & 2 != 0);
     if limit > 0 && bt.len() as i64 > limit {
-        let entries: Vec<Zval> = bt.values().take(limit as usize).cloned().collect();
+        let entries: Vec<Zval> = bt.map_entry_prefix(limit as usize, |_, value| value.clone());
         bt = ZArray::from_list(entries);
     }
     let s = crate::vm::errors::trace_to_bytes(vm, &bt);
@@ -3014,22 +3014,23 @@ fn getopt(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             Some(k) => out.lookup_or_insert(k, Zval::Undef),
             None => out.lookup_or_insert(Key::from_bytes(&optname), Zval::Undef),
         };
-        let slot = out.entry_at_pos_mut(slot.0);
-        if matches!(slot.deref(), Zval::Undef) {
-            *slot = val;
-        } else {
-            // a repeated option collects its values in a list; the first
-            // value becomes element 0 (convert_to_array)
-            if !matches!(slot.deref(), Zval::Arr(_)) {
-                let first = std::mem::replace(slot, Zval::arr(ZArray::new()));
+        out.update_at(slot.0, |slot| {
+            if matches!(slot.deref(), Zval::Undef) {
+                *slot = val;
+            } else {
+                // a repeated option collects its values in a list; the first
+                // value becomes element 0 (convert_to_array)
+                if !matches!(slot.deref(), Zval::Arr(_)) {
+                    let first = std::mem::replace(slot, Zval::arr(ZArray::new()));
+                    if let Zval::Arr(arr) = slot {
+                        Rc::make_mut(arr).push(first);
+                    }
+                }
                 if let Zval::Arr(arr) = slot {
-                    Rc::make_mut(arr).push(first);
+                    Rc::make_mut(arr).push(val);
                 }
             }
-            if let Zval::Arr(arr) = slot {
-                Rc::make_mut(arr).push(val);
-            }
-        }
+        });
     }
     if let Some(Zval::Ref(r)) = a.get(2).as_deref() {
         r.set(Zval::Long(optind as i64));
