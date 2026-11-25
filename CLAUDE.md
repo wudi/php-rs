@@ -128,6 +128,13 @@ Cross-cutting details:
   Original argument-Vec capacity stays charged, while the extra Rust ownership
   metadata is untracked. `Call.args` remains the Vec used to prepare a call.
   `args`, `slot`, `vm::calls` and `builtins::exif` also forbid unsafe code.
+- GC graph ownership uses typed weak handles; addresses are equality keys, never
+  inputs to Rc reconstruction. Temporary read owners end before trial counts
+  are sampled. The registry is cleared before callbacks and final payload
+  release so weak handles cannot alter unique-array COW or retain headers.
+  Garbage holds keep the established destructor/free order. `vm::gc` denies
+  unsafe code except one explicitly marked internal array-detachment block;
+  that block still needs the safe array-storage migration.
 - `builtins/extensions.rs` owns the static extension identities, versions, PHP module
   order and Zend extension membership. Module introspection, CLI `-m` and Composer's
   platform inventory use this registry; declaration ownership and ordering still come

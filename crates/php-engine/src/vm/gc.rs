@@ -6,9 +6,10 @@
 //! keep their objects for a second pass) and free order follow Zend, which
 //! makes `gc_collect_cycles()` results and handle reuse match.
 
+#![deny(unsafe_code)]
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::mem::ManuallyDrop;
 use std::rc::{Rc, Weak};
 
 use crate::array::ZArray;
@@ -383,80 +384,156 @@ struct Node {
     rank: u32,
 }
 
-fn strong_count(k: Key) -> isize {
-    // SAFETY: every key was taken from a live Rc (Rc::as_ptr), and nothing
-    // is freed while the collector traverses.
-    unsafe {
-        match k {
-            Key::Obj(p) => Rc::strong_count(&ManuallyDrop::new(Rc::from_raw(p))) as isize,
-            Key::Arr(p) => Rc::strong_count(&ManuallyDrop::new(Rc::from_raw(p))) as isize,
-            Key::Ref(p) => Rc::strong_count(&ManuallyDrop::new(Rc::from_raw(p))) as isize,
+#[derive(Clone)]
+enum WeakNode {
+    Obj(Weak<ZObject>),
+    Arr(Weak<ZArray>),
+    Ref(Weak<Reference>),
+}
+
+enum StrongNode {
+    Obj(Rc<ZObject>),
+    Arr(Rc<ZArray>),
+    Ref(Rc<Reference>),
+}
+
+impl WeakNode {
+    fn key(&self) -> Key {
+        match self {
+            Self::Obj(value) => Key::Obj(value.as_ptr()),
+            Self::Arr(value) => Key::Arr(value.as_ptr()),
+            Self::Ref(value) => Key::Ref(value.as_ptr()),
+        }
+    }
+
+    fn strong_count(&self) -> isize {
+        match self {
+            Self::Obj(value) => value.strong_count() as isize,
+            Self::Arr(value) => value.strong_count() as isize,
+            Self::Ref(value) => value.strong_count() as isize,
+        }
+    }
+
+    fn upgrade(&self) -> Option<StrongNode> {
+        match self {
+            Self::Obj(value) => value.upgrade().map(StrongNode::Obj),
+            Self::Arr(value) => value.upgrade().map(StrongNode::Arr),
+            Self::Ref(value) => value.upgrade().map(StrongNode::Ref),
         }
     }
 }
 
-fn arr_key(a: &Rc<ZArray>, out: &mut Vec<Key>) {
-    let p = Rc::as_ptr(a);
-    if !IMMUTABLE.with(|s| s.borrow().contains(&(p as usize))) {
-        out.push(Key::Arr(p));
+/// Addresses are equality keys only. Ownership is always obtained by upgrading
+/// a typed weak handle, never by recovering an Rc from an address.
+/// Keeping the weak handle also reserves its allocation identity until clear;
+/// an expired entry's address cannot be reused by another Rc in that interval.
+#[derive(Default)]
+struct Graph {
+    handles: RefCell<HashMap<Key, WeakNode>>,
+}
+
+impl Graph {
+    fn remember(&self, value: WeakNode) -> Key {
+        let key = value.key();
+        let _metadata = crate::mem::pause();
+        self.handles.borrow_mut().entry(key).or_insert(value);
+        key
+    }
+
+    fn object(&self, value: &Rc<ZObject>) -> Key {
+        self.remember(WeakNode::Obj(Rc::downgrade(value)))
+    }
+
+    fn array(&self, value: &Rc<ZArray>) -> Key {
+        self.remember(WeakNode::Arr(Rc::downgrade(value)))
+    }
+
+    fn reference(&self, value: &Rc<Reference>) -> Key {
+        self.remember(WeakNode::Ref(Rc::downgrade(value)))
+    }
+
+    fn strong_count(&self, key: Key) -> isize {
+        self.handles
+            .borrow()
+            .get(&key)
+            .map_or(0, WeakNode::strong_count)
+    }
+
+    fn upgrade(&self, key: Key) -> Option<StrongNode> {
+        let weak = self.handles.borrow().get(&key).cloned()?;
+        weak.upgrade()
+    }
+
+    fn clear(&self) {
+        // Weak array handles change Rc::make_mut's unique-owner behavior, and
+        // all weak handles can retain allocation headers after payload death.
+        // Release them before callbacks and before freeing garbage.
+        self.handles.borrow_mut().clear();
     }
 }
 
-fn zval_key(v: &Zval, out: &mut Vec<Key>) {
+fn arr_key(graph: &Graph, a: &Rc<ZArray>, out: &mut Vec<Key>) {
+    let p = Rc::as_ptr(a);
+    if !IMMUTABLE.with(|s| s.borrow().contains(&(p as usize))) {
+        out.push(graph.array(a));
+    }
+}
+
+fn zval_key(graph: &Graph, v: &Zval, out: &mut Vec<Key>) {
     match v {
-        Zval::Obj(o) => out.push(Key::Obj(o.as_ptr())),
-        Zval::Arr(a) => arr_key(a, out),
-        Zval::Ref(r) => out.push(Key::Ref(Rc::as_ptr(&r.0))),
+        Zval::Obj(o) => out.push(graph.object(o.rc())),
+        Zval::Arr(a) => arr_key(graph, a, out),
+        Zval::Ref(r) => out.push(graph.reference(&r.0)),
         _ => {}
     }
 }
 
-fn frame_children(f: &crate::vm::Frame, out: &mut Vec<Key>) {
+fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
     for v in &f.slots {
-        zval_key(v, out);
+        zval_key(graph, v, out);
     }
     for v in &f.args {
-        zval_key(&v, out);
+        zval_key(graph, &v, out);
     }
     if let Some(t) = &f.this {
-        out.push(Key::Obj(t.as_ptr()));
+        out.push(graph.object(t.rc()));
     }
     if let Some(c) = &f.closure {
-        out.push(Key::Obj(c.as_ptr()));
+        out.push(graph.object(c.rc()));
     }
     // a suspended frame can hold a half-built call (yield in an argument list)
     for c in &f.calls {
         if let Some(t) = &c.this {
-            out.push(Key::Obj(t.as_ptr()));
+            out.push(graph.object(t.rc()));
         }
         if let Some(cl) = &c.closure {
-            out.push(Key::Obj(cl.as_ptr()));
+            out.push(graph.object(cl.rc()));
         }
         for v in &c.args {
-            zval_key(v, out);
+            zval_key(graph, v, out);
         }
         if let Some(n) = &c.named {
             for (_, v) in n.iter() {
-                zval_key(v, out);
+                zval_key(graph, v, out);
             }
         }
     }
     // an in-progress foreach in a suspended frame
     for (_, it) in &f.iters {
         match it {
-            crate::vm::iter::FeIter::Arr { arr, .. } => arr_key(arr, out),
-            crate::vm::iter::FeIter::ArrRef { r, .. } => out.push(Key::Ref(Rc::as_ptr(&r.0))),
+            crate::vm::iter::FeIter::Arr { arr, .. } => arr_key(graph, arr, out),
+            crate::vm::iter::FeIter::ArrRef { r, .. } => out.push(graph.reference(&r.0)),
             crate::vm::iter::FeIter::Pdo { obj, ahead, .. } => {
-                out.push(Key::Obj(obj.as_ptr()));
+                out.push(graph.object(obj.rc()));
                 if let Some(v) = ahead {
-                    zval_key(v, out);
+                    zval_key(graph, v, out);
                 }
             }
             #[cfg(feature = "ext-libxml")]
             crate::vm::iter::FeIter::DomList { list, current, .. } => {
-                out.push(Key::Obj(list.as_ptr()));
+                out.push(graph.object(list.rc()));
                 if let Some(v) = current {
-                    zval_key(v, out);
+                    zval_key(graph, v, out);
                 }
             }
             crate::vm::iter::FeIter::Props { obj, .. }
@@ -465,24 +542,25 @@ fn frame_children(f: &crate::vm::Frame, out: &mut Vec<Key>) {
             | crate::vm::iter::FeIter::Fixed { obj, .. }
             | crate::vm::iter::FeIter::Iter { obj, .. }
             | crate::vm::iter::FeIter::Gen { obj, .. }
-            | crate::vm::iter::FeIter::WeakMap { obj, .. } => out.push(Key::Obj(obj.as_ptr())),
+            | crate::vm::iter::FeIter::WeakMap { obj, .. } => out.push(graph.object(obj.rc())),
         }
     }
     if let Some(s) = &f.sym {
         for (_, v) in s.iter() {
-            zval_key(v, out);
+            zval_key(graph, v, out);
         }
     }
 }
 
 /// `get_gc`: the collectable values an object holds strong references to.
-fn children(k: Key) -> Vec<Key> {
+fn children(graph: &Graph, k: Key) -> Vec<Key> {
     let mut out = Vec::new();
-    // SAFETY: see strong_count
-    unsafe {
-        match k {
-            Key::Obj(p) => {
-                let o = &*p;
+    let Some(owner) = graph.upgrade(k) else {
+        return out;
+    };
+    {
+        match owner {
+            StrongNode::Obj(o) => {
                 if o.flags.get() & oflags::FREE_CALLED != 0 {
                     return out;
                 }
@@ -491,74 +569,74 @@ fn children(k: Key) -> Vec<Key> {
                 // plus a properties table when it was materialized
                 if o.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) != 0 {
                     if let Some(v) = crate::builtins::lazy::gc_extra(o.handle) {
-                        zval_key(&v, &mut out);
+                        zval_key(graph, &v, &mut out);
                     }
                     if let Some(d) = o.dyn_props.borrow().as_ref() {
                         for (_, v) in d.iter() {
-                            zval_key(v, &mut out);
+                            zval_key(graph, v, &mut out);
                         }
                     }
                     return out;
                 }
                 for v in o.props.borrow().iter() {
-                    zval_key(v, &mut out);
+                    zval_key(graph, v, &mut out);
                 }
                 if let Some(d) = o.dyn_props.borrow().as_ref() {
                     for (_, v) in d.iter() {
-                        zval_key(v, &mut out);
+                        zval_key(graph, v, &mut out);
                     }
                 }
-                extra_children(o, &mut out, true);
+                extra_children(graph, &o, &mut out, true);
             }
-            Key::Arr(p) => {
-                for (_, v) in (*p).iter() {
-                    zval_key(v, &mut out);
+            StrongNode::Arr(array) => {
+                for (_, v) in array.iter() {
+                    zval_key(graph, v, &mut out);
                 }
             }
-            Key::Ref(p) => zval_key(&(*p).val.borrow(), &mut out),
+            StrongNode::Ref(reference) => zval_key(graph, &reference.val.borrow(), &mut out),
         }
     }
     out
 }
 
 /// The values a native or closure `Extra` holds.
-fn extra_children(o: &ZObject, mut out: &mut Vec<Key>, visible: bool) {
+fn extra_children(graph: &Graph, o: &ZObject, mut out: &mut Vec<Key>, visible: bool) {
     match &*o.extra.borrow() {
         Extra::Closure(c) => {
             if let Some(t) = &c.this {
-                out.push(Key::Obj(t.as_ptr()));
+                out.push(graph.object(t.rc()));
             }
             for v in c.statics.borrow().iter() {
-                zval_key(v, &mut out);
+                zval_key(graph, v, &mut out);
             }
         }
         Extra::Generator(g) => {
             if let Some(f) = &g.frame {
-                frame_children(f, &mut out);
+                frame_children(graph, f, &mut out);
             }
             if let Some(c) = &g.closure {
-                out.push(Key::Obj(c.as_ptr()));
+                out.push(graph.object(c.rc()));
             }
             for v in [&g.value, &g.key, &g.retval] {
-                zval_key(v, &mut out);
+                zval_key(graph, v, &mut out);
             }
             match &g.delegate {
                 Some(crate::vm::generator::Delegate::Array { arr, .. }) => {
-                    zval_key(&Zval::Arr(arr.clone()), &mut out);
+                    zval_key(graph, &Zval::Arr(arr.clone()), &mut out);
                     // the clone above is temporary; count the real holder only
                 }
                 Some(crate::vm::generator::Delegate::Gen(o))
                 | Some(crate::vm::generator::Delegate::Iter { obj: o, .. }) => {
-                    out.push(Key::Obj(o.as_ptr()))
+                    out.push(graph.object(o.rc()))
                 }
                 None => {}
             }
         }
         Extra::Native(b) => {
             if visible {
-                b.gc_trace(&mut |v| zval_key(v, &mut out));
+                b.gc_trace(&mut |v| zval_key(graph, v, &mut out));
             } else {
-                b.trace(&mut |v| zval_key(v, &mut out));
+                b.trace(&mut |v| zval_key(graph, v, &mut out));
             }
         }
         _ => {}
@@ -567,30 +645,28 @@ fn extra_children(o: &ZObject, mut out: &mut Vec<Key>, visible: bool) {
 
 /// The order `free_obj` releases an object's values: the dynamic properties
 /// table first, then the declared slots (`zend_object_std_dtor`).
-fn destroy_children(k: Key) -> Vec<Key> {
+fn destroy_children(graph: &Graph, k: Key) -> Vec<Key> {
     let mut out = Vec::new();
-    // SAFETY: see strong_count
-    unsafe {
-        if let Key::Obj(p) = k {
-            let o = &*p;
+    {
+        if let Some(StrongNode::Obj(o)) = graph.upgrade(k) {
             if o.flags.get() & oflags::FREE_CALLED != 0 {
                 return out;
             }
             if o.flags.get() & (oflags::LAZY_UNINIT | oflags::LAZY_PROXY) == 0 {
                 if let Some(d) = o.dyn_props.borrow().as_ref() {
                     for (_, v) in d.iter() {
-                        zval_key(v, &mut out);
+                        zval_key(graph, v, &mut out);
                     }
                 }
                 for v in o.props.borrow().iter() {
-                    zval_key(v, &mut out);
+                    zval_key(graph, v, &mut out);
                 }
-                extra_children(o, &mut out, false);
+                extra_children(graph, &o, &mut out, false);
                 return out;
             }
         }
     }
-    children(k)
+    children(graph, k)
 }
 
 /// One WeakMap entry's trial-deletion flags (`GC_FROM_WEAKMAP_KEY` /
@@ -605,6 +681,7 @@ struct WmMark {
 }
 
 struct Collector {
+    graph: Graph,
     nodes: HashMap<Key, Node>,
     /// `(map ptr, key ptr)` → how this entry was marked
     wm: HashMap<(usize, usize), WmMark>,
@@ -613,32 +690,33 @@ struct Collector {
     extra: Vec<Key>,
 }
 
-fn is_weakmap_ptr(p: *const ZObject) -> bool {
-    // SAFETY: the collector only names objects it is keeping alive.
-    unsafe { (&(*p).ce).lcname.as_bytes() == b"weakmap" }
+fn is_weakmap_ptr(graph: &Graph, p: *const ZObject) -> bool {
+    matches!(graph.upgrade(Key::Obj(p)), Some(StrongNode::Obj(o)) if o.ce.lcname.as_bytes() == b"weakmap")
 }
 
 /// `(map, value)` for every WeakMap that uses `p` as a key.
-fn key_edges(p: *const ZObject) -> Vec<(*const ZObject, Key)> {
+fn key_edges(graph: &Graph, p: *const ZObject) -> Vec<(*const ZObject, Key)> {
     let mut out = Vec::new();
     crate::builtins::classobj::for_each_key_entry(p, |map, v| {
         let mut ks = Vec::new();
-        zval_key(v, &mut ks);
+        zval_key(graph, v, &mut ks);
         if let Some(val) = ks.into_iter().next() {
-            out.push((map, val));
+            graph.object(map);
+            out.push((Rc::as_ptr(map), val));
         }
     });
     out
 }
 
 /// `(key, value)` for every entry of this WeakMap.
-fn map_edges(p: *const ZObject) -> Vec<(*const ZObject, Key)> {
+fn map_edges(graph: &Graph, p: *const ZObject) -> Vec<(*const ZObject, Key)> {
     let mut out = Vec::new();
     crate::builtins::classobj::for_each_map_entry(p, |key, v| {
         let mut ks = Vec::new();
-        zval_key(v, &mut ks);
+        zval_key(graph, v, &mut ks);
         if let Some(val) = ks.into_iter().next() {
-            out.push((key, val));
+            graph.object(key);
+            out.push((Rc::as_ptr(key), val));
         }
     });
     out
@@ -646,18 +724,18 @@ fn map_edges(p: *const ZObject) -> Vec<(*const ZObject, Key)> {
 
 /// Values a white WeakMap key or WeakMap must still visit (`get_object_entry_gc`
 /// and `zend_weakmap_get_gc`).
-fn weak_values(p: *const ZObject) -> Vec<Key> {
-    let mut out: Vec<Key> = key_edges(p).into_iter().map(|(_, v)| v).collect();
-    if is_weakmap_ptr(p) {
-        out.extend(map_edges(p).into_iter().map(|(_, v)| v));
+fn weak_values(graph: &Graph, p: *const ZObject) -> Vec<Key> {
+    let mut out: Vec<Key> = key_edges(graph, p).into_iter().map(|(_, v)| v).collect();
+    if is_weakmap_ptr(graph, p) {
+        out.extend(map_edges(graph, p).into_iter().map(|(_, v)| v));
     }
     out
 }
 
-fn reachable(k: Key) -> Vec<Key> {
-    let mut out = children(k);
+fn reachable(graph: &Graph, k: Key) -> Vec<Key> {
+    let mut out = children(graph, k);
     if let Key::Obj(p) = k {
-        out.extend(weak_values(p));
+        out.extend(weak_values(graph, p));
     }
     out
 }
@@ -665,7 +743,7 @@ fn reachable(k: Key) -> Vec<Key> {
 impl Collector {
     fn node(&mut self, k: Key) -> &mut Node {
         self.nodes.entry(k).or_insert_with(|| Node {
-            rc: strong_count(k),
+            rc: self.graph.strong_count(k),
             color: Color::Black,
             rank: u32::MAX,
         })
@@ -714,16 +792,16 @@ impl Collector {
             }
             n.color = Color::Grey;
             if let Key::Obj(p) = k {
-                for (map, val) in key_edges(p) {
+                for (map, val) in key_edges(&self.graph, p) {
                     self.note_edge(map, p, val, true, &mut stack);
                 }
-                if is_weakmap_ptr(p) {
-                    for (key, val) in map_edges(p) {
+                if is_weakmap_ptr(&self.graph, p) {
+                    for (key, val) in map_edges(&self.graph, p) {
                         self.note_edge(p, key, val, false, &mut stack);
                     }
                 }
             }
-            for c in children(k) {
+            for c in children(&self.graph, k) {
                 let cn = self.node(c);
                 cn.rc -= 1;
                 if cn.color != Color::Grey {
@@ -765,7 +843,7 @@ impl Collector {
 
     /// `gc_scan_black` for `IS_OBJ_WEAKLY_REFERENCED` and for a WeakMap.
     fn scan_black_weak(&mut self, p: *const ZObject, stack: &mut Vec<Key>) {
-        for (map, val) in key_edges(p) {
+        for (map, val) in key_edges(&self.graph, p) {
             let id = (map as usize, p as usize);
             let (from_map, map_grey) = {
                 if let Some(mark) = self.wm.get_mut(&id) {
@@ -784,10 +862,10 @@ impl Collector {
                 self.restore_entry(map, p, val, stack);
             }
         }
-        if !is_weakmap_ptr(p) {
+        if !is_weakmap_ptr(&self.graph, p) {
             return;
         }
-        for (key, val) in map_edges(p) {
+        for (key, val) in map_edges(&self.graph, p) {
             let id = (p as usize, key as usize);
             let (from_key, key_grey) = {
                 if let Some(mark) = self.wm.get_mut(&id) {
@@ -815,7 +893,7 @@ impl Collector {
             if let Key::Obj(p) = k {
                 self.scan_black_weak(p, &mut stack);
             }
-            for c in children(k) {
+            for c in children(&self.graph, k) {
                 let cn = self.node(c);
                 cn.rc += 1;
                 if cn.color != Color::Black {
@@ -837,7 +915,7 @@ impl Collector {
                 self.scan_black(k);
             } else {
                 n.color = Color::White;
-                for c in reachable(k) {
+                for c in reachable(&self.graph, k) {
                     stack.push(c);
                 }
             }
@@ -850,6 +928,12 @@ impl Collector {
         let mut count = 0;
         let mut stack = vec![root];
         while let Some(k) = stack.pop() {
+            if self.graph.strong_count(k) == 0 {
+                // A native trace can have visited a temporary that was not
+                // retained. Expired handles are not collectable heap nodes.
+                self.node(k).color = Color::Black;
+                continue;
+            }
             let n = self.node(k);
             if n.color != Color::White {
                 continue;
@@ -859,7 +943,7 @@ impl Collector {
                 count += 1;
             }
             garbage.push(k);
-            let ch = reachable(k);
+            let ch = reachable(&self.graph, k);
             for c in ch.into_iter().rev() {
                 stack.push(c);
             }
@@ -987,6 +1071,7 @@ impl Vm {
     /// One collection pass. Returns the count and, if destructors ran, the
     /// objects to keep as roots for the rerun.
     fn gc_run(&mut self, carry: Vec<ZObj>) -> (usize, Option<Vec<ZObj>>) {
+        let graph = Graph::default();
         // possible roots, in buffer order
         let mut roots: Vec<Rc<ZObject>> = Vec::new();
         let mut refs: Vec<Rc<Reference>> = Vec::new();
@@ -997,9 +1082,10 @@ impl Vm {
         let mut seen: std::collections::HashSet<Key> = Default::default();
         for o in &carry {
             o.gc_idx.set(0);
-            if seen.insert(Key::Obj(o.as_ptr())) {
-                slots.push(Some(Key::Obj(o.as_ptr())));
-                keys.push(Key::Obj(o.as_ptr()));
+            let key = graph.object(o.rc());
+            if seen.insert(key) {
+                slots.push(Some(key));
+                keys.push(key);
                 roots.push(o.rc().clone());
             }
         }
@@ -1017,7 +1103,7 @@ impl Vm {
                         continue;
                     };
                     rc.gc_idx.set(0);
-                    let k = Key::Obj(Rc::as_ptr(&rc));
+                    let k = graph.object(&rc);
                     slots.push(Some(k));
                     if seen.insert(k) {
                         keys.push(k);
@@ -1032,7 +1118,7 @@ impl Vm {
                         continue;
                     };
                     rc.gc_idx.set(0);
-                    let k = Key::Ref(Rc::as_ptr(&rc));
+                    let k = graph.reference(&rc);
                     slots.push(Some(k));
                     keys.push(k);
                     refs.push(rc);
@@ -1049,6 +1135,7 @@ impl Vm {
         // Rust maps must not count against memory_limit or trip a second OOM.
         let _gc_pause = crate::mem::pause();
         let mut c = Collector {
+            graph,
             nodes: HashMap::new(),
             wm: HashMap::new(),
             extra: Vec::new(),
@@ -1094,22 +1181,10 @@ impl Vm {
         let mut held_arrays: Vec<Rc<ZArray>> = Vec::new();
         let mut held_refs: Vec<Rc<Reference>> = Vec::new();
         for k in &garbage {
-            // SAFETY: p is alive (white nodes are only freed below)
-            unsafe {
-                match k {
-                    Key::Obj(p) => {
-                        Rc::increment_strong_count(*p);
-                        held_objs.push(ZObj::from_rc(Rc::from_raw(*p)));
-                    }
-                    Key::Arr(p) => {
-                        Rc::increment_strong_count(*p);
-                        held_arrays.push(Rc::from_raw(*p));
-                    }
-                    Key::Ref(p) => {
-                        Rc::increment_strong_count(*p);
-                        held_refs.push(Rc::from_raw(*p));
-                    }
-                }
+            match c.graph.upgrade(*k).expect("live white GC node") {
+                StrongNode::Obj(value) => held_objs.push(ZObj::from_rc(value)),
+                StrongNode::Arr(value) => held_arrays.push(value),
+                StrongNode::Ref(value) => held_refs.push(value),
             }
         }
         // A live WeakMap key is removed from the buffer once it scans black,
@@ -1156,7 +1231,7 @@ impl Vm {
                     if !removed.insert(k) {
                         continue;
                     }
-                    for ch in reachable(k) {
+                    for ch in reachable(&c.graph, k) {
                         if c.nodes.contains_key(&ch) {
                             stack.push(ch);
                         }
@@ -1175,6 +1250,9 @@ impl Vm {
                 }
             }
             count -= removed_count;
+            // Neither array COW nor callback-visible allocation lifetimes may
+            // observe the collector's temporary weak graph registry.
+            c.graph.clear();
             // release our holds on what survives this pass: destructors may
             // free those objects normally
             held_objs.retain(|o| !removed.contains(&Key::Obj(o.as_ptr())));
@@ -1234,6 +1312,16 @@ impl Vm {
             }
             zombies = Some(keep);
             COLLECTING.with(|a| a.set(true));
+            // Only retained nodes are needed to rank the remaining garbage.
+            for object in &held_objs {
+                c.graph.object(object.rc());
+            }
+            for array in &held_arrays {
+                c.graph.array(array);
+            }
+            for reference in &held_refs {
+                c.graph.reference(reference);
+            }
         }
         // `zend_gc_collect_cycles` frees a garbage root by running `free_obj`,
         // which releases the object's values and with them the nested
@@ -1254,7 +1342,7 @@ impl Vm {
                     Some(Color::Dead) => {
                         c.nodes.get_mut(&k).unwrap().color = Color::Visiting;
                         stack.push(k);
-                        let ch = destroy_children(k);
+                        let ch = destroy_children(&c.graph, k);
                         // only Dead children are work: a Visiting or Done one is
                         // a back edge or already ranked, and `Visiting` in the
                         // match arm above is this node's own end marker
@@ -1274,6 +1362,22 @@ impl Vm {
                 .map_or(u32::MAX, |n| n.rank)
         };
         held_objs.sort_by_key(rank);
+        let object_index: HashMap<_, _> = held_objs
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (value.as_ptr(), index))
+            .collect();
+        let array_index: HashMap<_, _> = held_arrays
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (Rc::as_ptr(value), index))
+            .collect();
+        let reference_index: HashMap<_, _> = held_refs
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (Rc::as_ptr(value), index))
+            .collect();
+        c.graph.clear();
         // a WeakMap entry dies with its key
         let dead: std::collections::HashSet<usize> = garbage
             .iter()
@@ -1293,31 +1397,36 @@ impl Vm {
         let mut trash_extra: Vec<Extra> = Vec::new();
         crate::object::set_no_dtors(true);
         for k in &garbage {
-            // SAFETY: see strong_count; arrays may be shared (rc > 1) but all
-            // their holders are garbage too (HT_ALLOW_COW_VIOLATION)
-            unsafe {
-                match *k {
-                    Key::Obj(p) => {
-                        let o = &*p;
-                        o.flags
-                            .set(o.flags.get() | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
-                        let props = std::mem::take(&mut *o.props.borrow_mut());
-                        drop(props);
-                        if let Some(d) = o.dyn_props.borrow_mut().take() {
-                            drop(Zval::arr(*d));
-                        }
-                        let ex = std::mem::replace(&mut *o.extra.borrow_mut(), Extra::None);
-                        if !matches!(ex, Extra::None) {
-                            trash_extra.push(ex);
-                        }
+            match *k {
+                Key::Obj(p) => {
+                    let o = &held_objs[object_index[&p]];
+                    o.flags
+                        .set(o.flags.get() | oflags::DESTRUCTOR_CALLED | oflags::FREE_CALLED);
+                    let props = std::mem::take(&mut *o.props.borrow_mut());
+                    drop(props);
+                    let dynamic = o.dyn_props.borrow_mut().take();
+                    if let Some(d) = dynamic {
+                        drop(Zval::arr(*d));
                     }
-                    Key::Arr(p) => {
-                        let a = &mut *(p as *mut ZArray);
+                    let ex = std::mem::replace(&mut *o.extra.borrow_mut(), Extra::None);
+                    if !matches!(ex, Extra::None) {
+                        trash_extra.push(ex);
+                    }
+                }
+                Key::Arr(p) => {
+                    let owner = &held_arrays[array_index[&p]];
+                    // Remaining array-storage migration: all PHP owners
+                    // are garbage, but shared Rust mutation is not safe.
+                    // Replace this with owned slot detachment, preserving
+                    // this exact position in the destruction order.
+                    #[allow(unsafe_code)] // Temporary internal debt: shared array slot detachment.
+                    unsafe {
+                        let a = &mut *(Rc::as_ptr(owner) as *mut ZArray);
                         drop(Zval::arr(std::mem::take(a)));
                     }
-                    Key::Ref(p) => {
-                        drop(std::mem::replace(&mut *(*p).val.borrow_mut(), Zval::Null));
-                    }
+                }
+                Key::Ref(p) => {
+                    drop(held_refs[reference_index[&p]].val.replace(Zval::Null));
                 }
             }
         }
@@ -1343,6 +1452,50 @@ impl Vm {
 #[cfg(test)]
 mod request_reset_tests {
     use super::*;
+
+    #[test]
+    fn graph_handles_count_without_owning_and_expire_safely() {
+        let graph = Graph::default();
+        let array = Rc::new(ZArray::new());
+        let key = graph.array(&array);
+        assert_eq!(graph.strong_count(key), 1);
+        let Some(StrongNode::Arr(hold)) = graph.upgrade(key) else {
+            panic!("live typed array handle");
+        };
+        assert!(Rc::ptr_eq(&array, &hold));
+        assert_eq!(graph.strong_count(key), 2);
+        drop(hold);
+        drop(array);
+        assert_eq!(graph.strong_count(key), 0);
+        assert!(graph.upgrade(key).is_none());
+    }
+
+    #[test]
+    fn dropping_graph_handles_before_callbacks_preserves_unique_array_identity() {
+        let graph = Graph::default();
+        let mut array = Rc::new(ZArray::new());
+        let original = Rc::as_ptr(&array);
+        graph.array(&array);
+        assert_eq!(Rc::weak_count(&array), 1);
+        graph.clear();
+        Rc::make_mut(&mut array).push(Zval::Long(1));
+        assert_eq!(Rc::as_ptr(&array), original);
+    }
+
+    #[test]
+    fn graph_headers_are_released_before_callback_visible_accounting() {
+        crate::mem::calibrate();
+        let baseline = crate::mem::usage_now();
+        let graph = Graph::default();
+        let reference = ZRef::new(Zval::Null);
+        graph.reference(&reference.0);
+        let retained = crate::mem::usage_now();
+        assert!(retained > baseline);
+        drop(reference);
+        assert_eq!(crate::mem::usage_now(), retained);
+        graph.clear();
+        assert_eq!(crate::mem::usage_now(), baseline);
+    }
 
     #[test]
     fn root_buffer_is_nonowning_and_last_owner_removes_its_entry() {

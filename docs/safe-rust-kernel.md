@@ -192,6 +192,17 @@ it is not yet implemented. Array read APIs must use owned reads or constrained
 queries rather than returning references into mutable interior storage. Verify
 panic restoration as well as COW and callback behavior before adopting it.
 
+Another candidate reuses RefCell around the entire array body. A compile-only
+layout probe measures current ZArray at 160 bytes and RefCell<ZArray> at 168;
+Option<usize> is 16 bytes versus 8 for Option<NonZeroUsize>. The private copy_src
+field is either None or the nonzero source address recorded at copy time, so a nonzero encoding
+may recover the borrow flag's space. Prove the actual split-body layout before
+adopting this alternative. It would permit an atomic body replacement in GC,
+preserving the existing payload/buffer release order with the standard library's
+borrow handling. Exported reads and key/value iterators still need owned stable
+views, not borrow guards across callbacks. Cloning must use the outer ZArray's
+identity, not the address of its inner body.
+
 Frame and declared-property locations can initially use checked owner identity
 plus slot index, with short VM-owned read/update operations. This may preserve
 their hot Vec storage instead of putting every CV/property in a separate Rc.
@@ -222,6 +233,20 @@ Dismantle nodes in two phases: detach children/payloads under short borrows, the
 drop detached values outside those borrows in the established free order. Preserve
 resurrection, destructor fibers, WeakMap ephemerons, overflow buffering and object
 handle reuse. Request reset must reject stale handles from previous requests.
+
+The graph registry now stores typed weak object/array/reference handles. Key
+addresses are opaque identities only. Strong counts come from Weak::strong_count;
+short upgraded owners protect graph reads, and typed upgrades create garbage
+holds. Drop those read owners before sampling trial counts. First-party trace
+callbacks were audited: they do not enter PHP, mutate arrays, or inspect the
+owning object's Rc count (Zip's count check concerns a separate archive handle).
+
+Weak handles themselves have observable effects: Rc::make_mut relocates a unique
+array with weak observers, and expired weak handles retain allocation headers.
+Clear the registry before destructor callbacks and rebuild only from retained
+garbage holds afterwards for ranking. Clear it again before releasing payloads;
+final destruction resolves identities through indexed typed holds. The one
+shared-array mutation block remains internal migration debt, not an ABI exception.
 
 ### 5. Replace allocator interception with explicit request accounting
 
@@ -447,7 +472,36 @@ with a release build. Record commands, revision, counts and failures in local lo
   The test remains enabled and its limitation is documented in AGENTS.md.
   Evidence is in `target/safe-kernel/stage4-*`; the active executable was restored
   and byte-compared after the controlled path tests.
-- Remaining work is active: VM/array writable locations, GC, explicit memory accounting,
+- Typed collector graph implemented: raw Rc recovery, ManuallyDrop counts and
+  graph pointer dereferences are removed. WeakMap edge callbacks provide typed
+  borrowed owners; graph reads and garbage holds upgrade their recorded handles.
+  Destruction still follows the existing order. `vm::gc` denies unsafe with one
+  local temporary allowance for the remaining shared-array body detachment.
+  Three new Rust tests cover expired handles, unique-array identity after graph
+  release, and allocation-header release before callbacks. The new PHP case
+  `gc/collector_array_reentry.php` exercises destruction mutating a live shared
+  array during by-reference foreach and also runs in warm HTTP requests.
+- Collector checkpoint gates: 763 Rust tests passed (2 ignored); all 17 optimized
+  native ABI tests passed; release and provider-disabled check have zero warnings;
+  all 1054 local differential cases and 101 warm HTTP responses match. SPL's 801
+  per-test verdicts are identical to the saved slot checkpoint: 795 passed,
+  4 failed, 2 skipped. Zend reports 5268 passed, 34 failed, 130 skipped, 0 stale;
+  its only three changed verdicts are documented random-output tests.
+- Typed lookup has measured costs. Best-of-three benchmark (ns/iteration), slot
+  checkpoint to typed collector: empty loop 17.06 to 16.61; calls 145.44 to
+  146.81; array reads 54.65 to 53.90; property reads 54.97 to 55.58. Cyclic GC
+  with batches of 1000 object pairs rises from 2133.50 to 2662.85 ns/pair (about
+  25%). A separate one-collection workload of 50000 pairs, two runs per binary,
+  measures peak RSS 79.45–81.18 MB before and 87.08–88.20 MB after, about 7 MiB
+  or 9% higher. Extra graph/index metadata is outside PHP request accounting;
+  this is process memory overhead, not a PHP memory_limit increase. These are
+  local measurements, not a general performance bound. Logs, probes and the
+  saved candidate remain in `target/safe-kernel/stage5-*`.
+- The direct-array DAG shortcut was not adopted. Reference probes of ordinary
+  and nested value assignment produce finite copies, while explicit references
+  create recursion, but that does not prove all kernel/native graph inputs lack
+  direct array SCCs or preserve resource-release order without array detachment.
+- Remaining work is active: VM/array writable locations, final GC array detachment, explicit memory accounting,
   safe suspension ownership, C-style Rust ports including fileinfo, and
   narrowing all ABI exceptions. This checkpoint does not establish an
   unsafe-free kernel.
