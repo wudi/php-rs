@@ -138,9 +138,12 @@ Cross-cutting details:
   read/update closures borrow the reference safely without adding PHP owners.
   Temporary owning references retain ordinary root notifications. Return old
   values for cleanup after the closure ends; never invoke PHP inside it.
-  Other owners still use the explicit temporary `Slot::Legacy` pointer variant
-  with existing Keep pins. Arrays, properties, static cells, boxed temporaries,
-  dynamic symbols and native dimension handlers still need owned handles;
+  Static cells and boxed temporaries use the same weak-metadata/scoped-borrow
+  model. A cell keeper retains the original cell handle; a temporary keeper
+  retains its original charged Box and value-before-buffer release order.
+  Keeper-vector capacities and explicit release points stay unchanged.
+  Arrays, properties, dynamic symbols and native dimension handlers still use
+  the explicit temporary `Slot::Legacy` pointer variant with existing Keep pins;
   moving their pointer accesses into this module is not the unsafe-free end state.
 - GC graph ownership uses typed weak handles; addresses are equality keys, never
   inputs to Rc reconstruction. Temporary read owners end before trial counts

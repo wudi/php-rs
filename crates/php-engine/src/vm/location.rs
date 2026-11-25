@@ -1,6 +1,7 @@
 //! Write locations resolve their owners at each access. Legacy pointers remain
 //! explicit during migration; frame access never depends on a Vec's address.
 
+use std::cell::RefCell;
 use std::ops::Deref;
 use std::rc::{Rc, Weak};
 
@@ -49,6 +50,29 @@ impl Deref for ReferenceOwner {
     }
 }
 
+/// The keeper owns the original cell handle; weak slot metadata cannot extend
+/// its lifetime or keep the cell's PHP-charged allocation header alive.
+pub(crate) struct CellOwner(Rc<RefCell<Zval>>);
+
+impl CellOwner {
+    pub(crate) fn new(cell: Rc<RefCell<Zval>>) -> Rc<Self> {
+        let _metadata = crate::mem::pause();
+        Rc::new(Self(cell))
+    }
+}
+
+/// Preserve the original charged Box and its value-before-buffer release order.
+/// Only the surrounding Rust ownership/borrow metadata is untracked.
+pub(crate) struct TemporaryOwner(RefCell<Box<Zval>>);
+
+impl TemporaryOwner {
+    pub(crate) fn new(value: Zval) -> Rc<Self> {
+        let value = Box::new(value);
+        let _metadata = crate::mem::pause();
+        Rc::new(Self(RefCell::new(value)))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Null,
@@ -67,6 +91,8 @@ pub(crate) enum Slot {
         index: usize,
     },
     Reference(Weak<ReferenceOwner>),
+    Cell(Weak<CellOwner>),
+    Temporary(Weak<TemporaryOwner>),
     /// Temporary migration debt for array/property/native owners.
     Legacy(*mut Zval),
 }
@@ -118,6 +144,14 @@ impl Slot {
         Self::Reference(Rc::downgrade(owner))
     }
 
+    pub(crate) fn cell(owner: &Rc<CellOwner>) -> Self {
+        Self::Cell(Rc::downgrade(owner))
+    }
+
+    pub(crate) fn temporary(owner: &Rc<TemporaryOwner>) -> Self {
+        Self::Temporary(Rc::downgrade(owner))
+    }
+
     /// # Safety
     /// A legacy owner's pin must keep its slot alive and at the same address.
     /// The result cannot borrow from the value. The closure runs under the
@@ -134,6 +168,16 @@ impl Slot {
             Self::Reference(owner) => {
                 let owner = owner.upgrade().expect("active reference keeper");
                 let value = owner.borrow();
+                read(&value)
+            }
+            Self::Cell(owner) => {
+                let owner = owner.upgrade().expect("active cell keeper");
+                let value = owner.0.borrow();
+                read(&value)
+            }
+            Self::Temporary(owner) => {
+                let owner = owner.upgrade().expect("active temporary keeper");
+                let value = owner.0.borrow();
                 read(&value)
             }
             Self::Legacy(pointer) => unsafe { read(&**pointer) },
@@ -153,6 +197,16 @@ impl Slot {
             Self::Reference(owner) => {
                 let owner = owner.upgrade().expect("active reference keeper");
                 let mut value = owner.borrow_mut();
+                update(&mut value)
+            }
+            Self::Cell(owner) => {
+                let owner = owner.upgrade().expect("active cell keeper");
+                let mut value = owner.0.borrow_mut();
+                update(&mut value)
+            }
+            Self::Temporary(owner) => {
+                let owner = owner.upgrade().expect("active temporary keeper");
+                let mut value = owner.0.borrow_mut();
                 update(&mut value)
             }
             Self::Legacy(pointer) => unsafe { update(&mut **pointer) },
@@ -258,7 +312,7 @@ impl Slot {
                 .upgrade()
                 .is_some_and(|owner| ZRef::ptr_eq(&owner, reference)),
             Self::Legacy(pointer) => *pointer == reference.0.val.as_ptr(),
-            Self::Frame { .. } => false,
+            Self::Frame { .. } | Self::Cell(_) | Self::Temporary(_) => false,
         }
     }
 }
@@ -267,6 +321,151 @@ impl Slot {
 mod tests {
     use super::*;
     use crate::vm::Frame;
+
+    #[test]
+    fn cell_locations_share_only_metadata_and_release_borrows() {
+        let mut vm = Vm::new();
+        let reference = ZRef::new(Zval::Long(1));
+        let cell = Rc::new(RefCell::new(Zval::Ref(reference.clone())));
+        let owner = CellOwner::new(cell.clone());
+        let slot = Slot::cell(&owner);
+        assert_eq!(Rc::strong_count(&cell), 2);
+        unsafe {
+            slot.read(&vm, |value| {
+                assert!(matches!(value, Zval::Ref(_)));
+                assert_eq!(Rc::strong_count(&cell), 2);
+                assert_eq!(reference.refcount(), 2);
+            })
+        };
+        drop(unsafe { slot.replace(&mut vm, Zval::Long(2)) });
+        assert_eq!(reference.refcount(), 1);
+        *cell.borrow_mut() = Zval::Long(3);
+        assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Long(3)));
+        drop(owner);
+        assert_eq!(Rc::strong_count(&cell), 1);
+        let Slot::Cell(identity) = slot else {
+            panic!("cell location");
+        };
+        assert!(identity.upgrade().is_none());
+    }
+
+    #[test]
+    fn weak_cell_locations_do_not_retain_payloads_or_php_headers() {
+        crate::mem::calibrate();
+        let baseline = crate::mem::usage_now();
+        let cell = Rc::new(RefCell::new(Zval::str(vec![b'x'; 8192])));
+        let charged = crate::mem::usage_now();
+        let owner = CellOwner::new(cell);
+        let slot = Slot::cell(&owner);
+        assert_eq!(crate::mem::usage_now(), charged);
+        drop(owner);
+        assert_eq!(crate::mem::usage_now(), baseline);
+        drop(slot);
+        assert_eq!(crate::mem::usage_now(), baseline);
+    }
+
+    #[test]
+    fn temporary_locations_preserve_box_charges_and_php_owners() {
+        let vm = Vm::new();
+        crate::mem::calibrate();
+        let baseline = crate::mem::usage_now();
+        let boxed = Box::new(Zval::Long(1));
+        let charged = crate::mem::usage_now();
+        drop(boxed);
+        assert_eq!(crate::mem::usage_now(), baseline);
+        let owner = TemporaryOwner::new(Zval::Long(1));
+        let slot = Slot::temporary(&owner);
+        assert_eq!(crate::mem::usage_now(), charged);
+        drop(owner);
+        assert_eq!(crate::mem::usage_now(), baseline);
+        drop(slot);
+        assert_eq!(crate::mem::usage_now(), baseline);
+
+        let reference = ZRef::new(Zval::Long(2));
+        let owner = TemporaryOwner::new(Zval::Ref(reference.clone()));
+        let slot = Slot::temporary(&owner);
+        unsafe {
+            slot.read(&vm, |value| {
+                assert!(matches!(value, Zval::Ref(_)));
+                assert_eq!(reference.refcount(), 2);
+            })
+        };
+        drop(owner);
+        assert_eq!(reference.refcount(), 1);
+        let Slot::Temporary(identity) = slot else {
+            panic!("temporary location");
+        };
+        assert!(identity.upgrade().is_none());
+    }
+
+    #[test]
+    fn cell_and_temporary_cleanup_reenters_after_replacement() {
+        use crate::object::{Extra, NativeData};
+        use std::cell::Cell;
+
+        enum Inspect {
+            Cell(Weak<CellOwner>),
+            Temporary(Weak<TemporaryOwner>),
+        }
+        struct Reenter {
+            inspect: Inspect,
+            seen: Rc<Cell<i64>>,
+        }
+        impl NativeData for Reenter {
+            fn trace(&self, _visit: &mut dyn FnMut(&Zval)) {}
+        }
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                let value = match &self.inspect {
+                    Inspect::Cell(owner) => {
+                        let owner = owner.upgrade().unwrap();
+                        let mut value = owner.0.borrow_mut();
+                        std::mem::replace(&mut *value, Zval::Long(3))
+                    }
+                    Inspect::Temporary(owner) => {
+                        let owner = owner.upgrade().unwrap();
+                        let mut value = owner.0.borrow_mut();
+                        std::mem::replace(&mut **value, Zval::Long(3))
+                    }
+                };
+                let Zval::Long(value) = value else {
+                    panic!("replacement visible before cleanup");
+                };
+                self.seen.set(value);
+            }
+        }
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        for temporary in [false, true] {
+            let cell = (!temporary).then(|| CellOwner::new(Rc::new(RefCell::new(Zval::Null))));
+            let temp = temporary.then(|| TemporaryOwner::new(Zval::Null));
+            let (slot, inspect) = match (&cell, &temp) {
+                (Some(owner), _) => (Slot::cell(owner), Inspect::Cell(Rc::downgrade(owner))),
+                (_, Some(owner)) => (
+                    Slot::temporary(owner),
+                    Inspect::Temporary(Rc::downgrade(owner)),
+                ),
+                _ => unreachable!(),
+            };
+            let seen = Rc::new(Cell::new(0));
+            let object = ZObj::new(
+                crate::class::class_by_id(crate::class::reserve_class_id(&ZStr::from(
+                    "CellTemporaryDrop",
+                ))),
+                Vec::new(),
+                Extra::Native(Box::new(Reenter {
+                    inspect,
+                    seen: seen.clone(),
+                })),
+            );
+            drop(unsafe { slot.replace(&mut vm, Zval::Obj(object)) });
+            let old = unsafe { slot.replace(&mut vm, Zval::Long(2)) };
+            assert_eq!(seen.get(), 0);
+            drop(old);
+            assert_eq!(seen.get(), 2);
+            assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Long(3)));
+        }
+    }
 
     #[test]
     fn reference_access_preserves_php_owners_and_releases_each_borrow() {

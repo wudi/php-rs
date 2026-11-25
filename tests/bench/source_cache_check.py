@@ -49,6 +49,7 @@ echo __FILE__, "\\n";
 
 CORPUS = (
     'oop/traits.php', 'oop/inheritance.php', 'oop/trait_abstract_satisfied.php',
+    'oop/static_cell_location_reentry.php', 'oop/temporary_location_cleanup.php',
     'oop/closure_binding.php', 'closures/bind.php', 'functions/closures.php',
     'functions/default_params.php', 'functions/generators.php',
     'functions/argument_storage.php', 'functions/type_predicate_opcodes.php',

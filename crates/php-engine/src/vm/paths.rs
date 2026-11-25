@@ -4,11 +4,10 @@
 //! until their owner storage is migrated. Diagnostics can call PHP; no VM
 //! borrow may cross that reentry.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::execute::DimCtx;
-use super::location::{Kind, ReferenceOwner, Slot};
+use super::location::{CellOwner, Kind, ReferenceOwner, Slot, TemporaryOwner};
 use super::{PathBase, Seg, Vm};
 use crate::array::{Key, ZArray};
 use crate::class::PropInfo;
@@ -44,8 +43,8 @@ pub enum FetchMode {
 pub(crate) enum Keep {
     Ref(Rc<ReferenceOwner>),
     Obj(ReadPin<ZObj>),
-    Cell(Rc<RefCell<Zval>>),
-    Boxed(Box<Zval>),
+    Cell(Rc<CellOwner>),
+    Boxed(Rc<TemporaryOwner>),
     /// An array whose element is addressed by a raw slot pointer. Error
     /// handlers may replace the owner variable while that pointer is live.
     Array(Rc<ZArray>),
@@ -117,6 +116,13 @@ pub(crate) fn reference_location(reference: ZRef, keep: &mut Vec<Keep>) -> Slot 
     let owner = ReferenceOwner::read(reference);
     let slot = Slot::reference(&owner);
     keep.push(Keep::Ref(owner));
+    slot
+}
+
+fn temporary_location(value: Zval, keep: &mut Vec<Keep>) -> Slot {
+    let owner = TemporaryOwner::new(value);
+    let slot = Slot::temporary(&owner);
+    keep.push(Keep::Boxed(owner));
     slot
 }
 
@@ -223,17 +229,13 @@ impl Vm {
             PathBase::Value(v) => match v {
                 Zval::Ref(r) => Loc::Ptr(reference_location(r, &mut keep)),
                 v => {
-                    let mut b = Box::new(v);
-                    let p: *mut Zval = &mut *b;
-                    keep.push(Keep::Boxed(b));
+                    let p = temporary_location(v, &mut keep);
                     Loc::Ptr(p.into())
                 }
             },
             PathBase::This => match self.frames[fi].this.clone() {
                 Some(t) => {
-                    let mut b = Box::new(Zval::Obj(t));
-                    let p: *mut Zval = &mut *b;
-                    keep.push(Keep::Boxed(b));
+                    let p = temporary_location(Zval::Obj(t), &mut keep);
                     Loc::Ptr(p.into())
                 }
                 None => {
@@ -252,8 +254,9 @@ impl Vm {
                 ) {
                     return WLoc::err();
                 }
-                let p = cell.as_ptr();
-                keep.push(Keep::Cell(cell));
+                let owner = CellOwner::new(cell);
+                let p = Slot::cell(&owner);
+                keep.push(Keep::Cell(owner));
                 if info.ty.is_some() {
                     keep.push(Keep::Prop(info));
                 }
@@ -381,12 +384,7 @@ impl Vm {
     ) -> Loc {
         let p = match loc {
             Loc::Ptr(p) => p,
-            Loc::Temp(v) => {
-                let mut b = Box::new(v);
-                let p: *mut Zval = &mut *b;
-                keep.push(Keep::Boxed(b));
-                p.into()
-            }
+            Loc::Temp(v) => temporary_location(v, keep),
             other => return other,
         };
         // `ZVAL_DEREF(container)`: a temporary reference (a `&get` hook's
@@ -688,9 +686,7 @@ impl Vm {
                         }
                     }
                     v => {
-                        let mut b = Box::new(v);
-                        let p: *mut Zval = &mut *b;
-                        keep.push(Keep::Boxed(b));
+                        let p = temporary_location(v, &mut keep);
                         WLoc {
                             loc: Loc::Ptr(p.into()),
                             keep,
@@ -701,9 +697,7 @@ impl Vm {
             Operand::Path => self.resolve_path(fi, mode),
             Operand::Unused => match self.frames[fi].this.clone() {
                 Some(t) => {
-                    let mut b = Box::new(Zval::Obj(t));
-                    let p: *mut Zval = &mut *b;
-                    keep.push(Keep::Boxed(b));
+                    let p = temporary_location(Zval::Obj(t), &mut keep);
                     WLoc {
                         loc: Loc::Ptr(p.into()),
                         keep,
@@ -1097,13 +1091,14 @@ impl Vm {
                         ) {
                             return WLoc::err();
                         }
-                        let p = cell.as_ptr();
+                        let owner = CellOwner::new(cell);
+                        let p = Slot::cell(&owner);
                         // `zend_fetch_reference`: the ref keeps the typed
                         // property as a source so writes are checked
                         self.ref_prop = Some(info);
                         WLoc {
                             loc: Loc::Ptr(p.into()),
-                            keep: vec![Keep::Cell(cell)],
+                            keep: vec![Keep::Cell(owner)],
                         }
                     }
                     other => {
@@ -1183,12 +1178,7 @@ impl Vm {
             // a magic `__get` yields a temporary (often a reference to the
             // real array). The dimension is taken on that value, not on the
             // temporary as a whole (`$retval =& $this->settings[$property]`).
-            Loc::Temp(v) => {
-                let mut b = Box::new(v);
-                let p: *mut Zval = &mut *b;
-                keep.push(Keep::Boxed(b));
-                p.into()
-            }
+            Loc::Temp(v) => temporary_location(v, keep),
             other => return other,
         };
         let p = if unsafe { p.read(self, Zval::is_ref) } {
@@ -1635,8 +1625,8 @@ impl Vm {
             }
             Loc::Temp(t) => {
                 // writes to a temporary still go through objects
-                let mut b = Box::new(t);
-                let p: *mut Zval = &mut *b;
+                let owner = TemporaryOwner::new(t);
+                let p = Slot::temporary(&owner);
                 let r = if compound {
                     self.assign_dim_op_at(p, key, v, opcode_from_ext(op.ext))
                 } else {
@@ -2048,15 +2038,18 @@ impl Vm {
             self.asymmetric_visibility_error(&info, operation, scope.as_ref());
             return;
         }
-        let cell_ptr = cell.as_ptr();
+        let owner = CellOwner::new(cell.clone());
+        let cell_slot = Slot::cell(&owner);
         // a reference stored in the static slot keeps its type sources, so the
         // assignment must go through `zend_assign_to_variable_ex` on the slot
-        let mut keep = vec![Keep::Cell(cell.clone())];
-        let held = match unsafe { &*cell_ptr } {
-            Zval::Ref(r) if r.has_sources() => Some(r.clone()),
-            _ => None,
+        let mut keep = vec![Keep::Cell(owner)];
+        let held = unsafe {
+            cell_slot.read(self, |value| match value {
+                Zval::Ref(reference) if reference.has_sources() => Some(reference.clone()),
+                _ => None,
+            })
         };
-        let p = unsafe { follow(self, cell_ptr, &mut keep) };
+        let p = unsafe { follow(self, cell_slot, &mut keep) };
         let r = if compound {
             let code = opcode_from_ext(op.ext & 0xff);
             let cur = unsafe { p.snapshot(self) };
@@ -2209,9 +2202,8 @@ impl Vm {
         let (slot, temp) = match loc {
             Loc::Ptr(s) => (s, None),
             Loc::Temp(t) => {
-                let mut b = Box::new(t);
-                let s: *mut Zval = &mut *b;
-                (s.into(), Some(b))
+                let owner = TemporaryOwner::new(t);
+                (Slot::temporary(&owner), Some(owner))
             }
             _ => return,
         };
@@ -2297,8 +2289,10 @@ impl Vm {
             self.asymmetric_visibility_error(&info, "indirectly modify", scope.as_ref());
             return;
         }
-        let mut keep = vec![Keep::Cell(cell.clone())];
-        let p = unsafe { follow(self, cell.as_ptr(), &mut keep) };
+        let owner = CellOwner::new(cell.clone());
+        let slot = Slot::cell(&owner);
+        let mut keep = vec![Keep::Cell(owner)];
+        let p = unsafe { follow(self, slot, &mut keep) };
         let old = unsafe { p.snapshot(self) };
         let inc = matches!(
             op.code,
