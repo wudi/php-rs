@@ -3186,7 +3186,7 @@ impl Vm {
             }
         }
         for i in 0..n.min(nparams) {
-            if self.frames[idx].args.at(i).is_undef() {
+            if !self.frames[idx].args.is_defined(i) {
                 let p = &func.params[i];
                 if crate::builtins::zpp_unknown_default(p) {
                     self.throw_error(
@@ -3266,7 +3266,7 @@ impl Vm {
             }
             // ZPP's NUL check runs after the coercion, before the native body
             if bundled && crate::builtins::zpp_path_arg(func, i + 1) {
-                if let Zval::Str(s) = self.frames[idx].args.at(i).deref() {
+                if let Zval::Str(s) = self.frames[idx].args.deref_value(i).unwrap() {
                     if s.as_bytes().contains(&0) {
                         self.arg_value_error(i + 1, "must not contain any null bytes");
                         return false;
@@ -3286,7 +3286,7 @@ impl Vm {
                 (None, None) => continue,
             };
             // already the declared type: skip the coercion/error scaffolding
-            if over.is_none() && t.accepts_scalar(self.frames[idx].args.at(i).ty()) {
+            if over.is_none() && t.accepts_scalar(self.frames[idx].args.value_type(i).unwrap()) {
                 continue;
             }
             // the declared arginfo type, for the null deprecation message

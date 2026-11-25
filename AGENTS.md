@@ -213,6 +213,13 @@ reports those as `stale`, not `failed`. Known cases:
   — memory-limit fatals quote the allocation size (and sometimes the line) that
   tripped the limit, which depends on the allocator's block layout. Both sides
   match the tests' `%d` placeholders; the numbers cannot agree.
+- `Zend/tests/bug76846.phpt` is also sensitive to the executable/test path's
+  allocation footprint: resolving the reference-worktree symlink can move the
+  fatal from the caller's `new C` (line 14) to its constructor (line 6), while
+  both report the same limit and allocation size. Controlled runs of the old
+  and new binaries at the same executable path reproduce the same outcomes.
+  Check both paths before treating an isolated verdict change as a regression;
+  keep the test enabled.
 - `Zend/tests/constexpr/constant_expressions_cast.phpt`,
   `Zend/tests/inheritance/deprecation_to_exception_during_inheritance_can_be_caught.phpt`
   — `DateTime` startup microseconds differ between the two runs.
