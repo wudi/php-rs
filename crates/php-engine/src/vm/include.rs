@@ -1779,11 +1779,13 @@ impl Vm {
             let Some(sym) = self.frames[owner].sym.as_mut() else {
                 continue;
             };
-            let undef = match sym.get_str(name.as_bytes()) {
-                Some(Zval::Undef) => true,
-                Some(Zval::Ref(r)) => r.get().is_undef(),
-                _ => false,
-            };
+            let undef = sym
+                .query_str(name.as_bytes(), |value| match value {
+                    Zval::Undef => true,
+                    Zval::Ref(r) => r.get().is_undef(),
+                    _ => false,
+                })
+                .unwrap_or(false);
             if undef {
                 sym.remove(&crate::array::Key::Str(name.clone()));
             }
