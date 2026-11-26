@@ -2191,6 +2191,122 @@ snapshots: 516216/516404/516216/604184 bytes. Observed CDF process peaks span
 checkpoint 29. The saved Linux executable SHA-256 is
 `f37fd8706037a3902613ccd57a8f3f55dbaaedfe29dd3952ab83d2ec079571cc`.
 
+Checkpoint 30 removes raw rule-array, matching-counter, result and continuation
+level interfaces from the rule traversal. `evaluator`, `groups` and `matching`
+receive borrowed magic state and rules; group traversal uses `&[Rule]` rather
+than a pointer/count pair and unchecked pointer arithmetic. Immutable database
+group snapshots still own the rule storage independently of state mutation.
+The database iterator explicitly captures no state borrow (`use<>`), reflecting
+its existing owned snapshot implementation under Rust 2024 lifetime capture.
+
+`storage::MatchState` is a stack-owned record of indirect/named counters and
+printed/separator/first-line flags. The caller exclusively lends it to nested
+lookups. Each database group still starts with fresh result/found locals; named
+calls share the caller's result but have a separate found local, then OR it into
+the caller's found flag. Indirect counting remains cumulative. Named counting is
+decremented after a recursive error as well as success. Empty indirect databases
+still return -1; ordinary empty databases return 0. No heap allocation or PHP
+owner is added for this traversal state.
+
+Continuation checks, level access, named save/restore and nested output push/pop
+now take borrowed state. A level borrow cannot survive another mutation of that
+state. `finish_rule` computes parent/current offsets in local scalars, then
+commits the parent first and the current offset only if the original operation
+wrote it. This preserves DER ordering, unchanged failure results and even
+coincident level identities without manufacturing two mutable references to one
+location. Read/copy preparation likewise borrows scratch/search fields only for
+each operation, removing its raw aliases and captured pointer closure.
+
+Formatting's evaluator-facing state/rule parameters also use references. Its
+printable helper takes bounded input/output slices and a copied flag value;
+internal pointer reads/writes and its private fake-C export are removed. Only
+the existing locale-sensitive `isprint` call remains unsafe in that helper.
+Legacy raw output state, RuleArgument text pointers, timestamp/numeric buffers
+and parser cursor APIs still need migration. The whole evaluator/formatter does
+not yet forbid unsafe, and this checkpoint does not claim those remaining
+internal interfaces as C ABI exemptions or hide them behind a new safe wrapper.
+
+Four new Rust tests cover empty/shared matching results, named depth and result
+restoration including recursive failure, DER parent/current ordering and failed
+offset writes, plus escaping capacity/NUL/untouched-byte behavior. The new
+`recursion_state.php` case first matched saved checkpoint 29 and pinned PHP
+(2333 bytes, exit 0). It exercises name/indirect limits and reuse after errors
+with ordinary and continue output, and joins the repeated HTTP corpus.
+Independent traversal and offset/format reviews found no concrete blocker.
+
+Checkpoint 30 macOS gates passed all 1085 local differential cases, 41 focused
+fileinfo cases, 211 engine tests with heap-accounting shadow checks, 891 workspace
+tests (2 ignored), all 17 optimized native ABI tests, and all 158 warm HTTP
+responses. Default release and reduced
+provider checks have zero warnings; formatting is clean. The saved macOS
+executable SHA-256 is
+`e6a4b9822358d93b1dfceca057df960338bd7fc07a7c82abd54a574383336694`.
+Logs and saved executables remain under `target/safe-kernel/stage30-*`.
+
+All fileinfo PHPT verdicts match checkpoint 29: 64 passed, 0 failed, 1 skipped,
+0 stale. Sequential best-of-five macOS samples, in ns/iteration:
+
+| Benchmark | Checkpoint 29, first / repeat | Checkpoint 30, first / repeat |
+| --- | ---: | ---: |
+| Empty loop | 17.31 / 17.76 | 17.67 / 17.15 |
+| Fileinfo matching | 4266.65 / 4270.60 | 4287.75 / 4235.45 |
+| Fileinfo construction | 619.90 / 599.00 | 602.80 / 594.40 |
+| Text database loading | 26190.00 / 25834.00 | 26008.00 / 26084.00 |
+| CDF tables and summary | 7289.30 / 7144.30 | 7077.30 / 7236.50 |
+
+Ordinary matching differs by less than 1% in both pairs. Empty-loop timing
+varies from 2% slower to 3% faster, and the other samples vary within roughly 3%;
+these do not establish general performance neutrality. Three macOS probes per
+binary report identical modeled snapshots: ordinary fileinfo
+7060/7108/6892/528868 bytes and CDF 516384/516620/516432/604372 bytes. Ordinary
+observed process peaks span 26,329,088–26,427,392 bytes for checkpoint 29 and
+26,116,096–26,198,016 for checkpoint 30; CDF peaks span
+26,574,848–27,115,520 versus 26,542,080–26,640,384. These are within-engine
+samples, not exact Zend or general process-memory bounds.
+
+Linux release and optimized engine-test builds have zero warnings. All 211
+shadow-accounting engine tests pass, all 158 warm HTTP responses match pinned
+PHP, and all 87 focused fileinfo/output/WeakMap/memory/string cases match output
+and exit status. Sequential best-of-seven samples, in ns/iteration:
+
+| Benchmark | Checkpoint 29 | Checkpoint 30 |
+| --- | ---: | ---: |
+| Empty loop | 17.67 | 17.68 |
+| Fileinfo matching | 3722.16 | 3695.29 |
+| Fileinfo construction | 456.84 | 453.10 |
+| Text database loading | 9079.72 | 9124.06 |
+| CDF tables and summary | 6837.86 | 6850.62 |
+
+Each listed timing differs by less than 1% in this single pair; this does not
+establish general performance neutrality. Three Linux CDF memory probes per
+binary report identical modeled snapshots: 516216/516404/516216/604184 bytes.
+Observed CDF process peaks span 41,918,464–41,951,232 bytes for checkpoint 29 and
+42,266,624–42,274,816 for checkpoint 30. The saved Linux executable SHA-256 is
+`bd81d50ef979a1e6945e0ff86d6d52e736831bd6220f23875e340cf0f7b76d40`.
+
+Broader macOS controls from the same best-of-five pairs, in ns/iteration:
+
+| Benchmark | Checkpoint 29, first / repeat | Checkpoint 30, first / repeat |
+| --- | ---: | ---: |
+| Calls | 155.57 / 154.93 | 153.64 / 152.87 |
+| Array writes | 79.69 / 77.76 | 78.80 / 79.00 |
+| Property writes | 75.12 / 75.12 | 74.03 / 74.73 |
+| Cyclic GC | 2976.60 / 2967.50 | 2958.05 / 2977.40 |
+| String COW | 190.12 / 191.49 | 189.39 / 190.23 |
+| Fiber switches | 594.10 / 599.15 | 602.06 / 604.86 |
+
+These controls differ by less than 2%. The Linux first pair has cyclic GC
+2770.14 to 2787.31 and fiber switches 588.47 to 596.27 ns/iteration, but string
+COW is 153.17 to 163.45 (roughly 7% slower), so that path receives a separate
+repeat rather than inferring neutrality from the fileinfo measurements.
+
+The separate Linux best-of-seven repeat reports empty loop 17.38 to 17.34,
+cyclic GC 2767.01 to 2768.26, string COW 155.10 to 161.89, and fiber switches
+587.68 to 598.39 ns/iteration. The roughly 4–7% COW and 1–2% fiber increases
+remain measured optimization concerns; these samples do not attribute their
+cause to the traversal changes. The repeat log is
+`target/safe-kernel/stage30-linux-control-repeat.log`.
+
 ### 8. Close the external ABI boundary and enforce it
 
 Move unavoidable ABI operations into small adapters with ownership/lifetime

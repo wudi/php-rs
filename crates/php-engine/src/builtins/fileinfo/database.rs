@@ -58,11 +58,11 @@ pub(super) unsafe fn clear_database(ms: *mut magic_set) {
     unsafe { &mut *ms }.database = None;
 }
 
-pub(super) unsafe fn rule_groups(
-    ms: *mut magic_set,
+pub(super) fn rule_groups(
+    ms: &magic_set,
     set: usize,
-) -> impl Iterator<Item = super::rule_database::RuleGroup> {
-    super::rule_database::groups(unsafe { &*ms }.database.clone(), set)
+) -> impl Iterator<Item = super::rule_database::RuleGroup> + use<> {
+    super::rule_database::groups(ms.database.clone(), set)
 }
 
 fn database_name(path: &[u8], suffix: &[u8]) -> CString {
@@ -985,13 +985,8 @@ unsafe fn parse_strength(ms: *mut magic_set, rule: &mut Rule, line: &CStr) -> bo
         let mut text = [0; 512];
         let value = &rule.operands[8..];
         unsafe {
-            let name = super::format::file_printable(
-                ms,
-                text.as_mut_ptr(),
-                text.len(),
-                value.as_ptr(),
-                value.len(),
-            );
+            super::format::file_printable((*ms).flags, &mut text, value);
+            let name = text.as_ptr();
             file_magwarn!(
                 c"%s: Strength setting is not supported in \"name\" magic entries".as_ptr(),
                 name,

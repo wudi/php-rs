@@ -2,55 +2,44 @@
 
 use super::output::file_error;
 use std::ffi::{c_char, c_int};
-use std::ptr;
 
 use super::{
     buffer::Buffer,
-    evaluator::{Rule, php_rs_magic_match_group},
+    evaluator::{Rule, match_group},
     magic_set,
     state::{enter_named, leave_named},
+    storage::MatchState,
 };
 
 const CONTINUE: c_int = 0x20;
 const BINARY_RULE: c_int = 0x20;
 
-struct MatchState {
-    indirect_count: *mut u16,
-    name_count: *mut u16,
-    printed: *mut c_int,
-    separator: *mut c_int,
-    first_line: *mut c_int,
-}
-
 unsafe fn match_groups(
-    ms: *mut magic_set,
+    ms: &mut magic_set,
     buffer: &Buffer<'_>,
     mode: c_int,
     text: c_int,
-    state: MatchState,
+    state: &mut MatchState,
     keep_going: bool,
     no_match: c_int,
 ) -> c_int {
     let mut result = no_match;
-    for group in unsafe { super::database::rule_groups(ms, 0) } {
-        let rules = group.rules();
+    for group in super::database::rule_groups(ms, 0) {
+        // Each database group starts with fresh match results, while traversal
+        // counters and output flags carry through to subsequent groups.
+        let (mut value, mut found) = (0, 0);
         let status = unsafe {
-            php_rs_magic_match_group(
+            match_group(
                 ms,
-                rules.as_ptr(),
-                rules.len(),
+                group.rules(),
                 buffer,
                 0,
                 mode,
                 text,
                 0,
-                state.indirect_count,
-                state.name_count,
-                state.printed,
-                state.separator,
-                state.first_line,
-                ptr::null_mut(),
-                ptr::null_mut(),
+                state,
+                &mut value,
+                &mut found,
             )
         };
         if status != 0 {
@@ -65,66 +54,31 @@ unsafe fn match_groups(
     result
 }
 
-/// # Safety
-/// The magic set and buffer must be valid throughout evaluation. Non-null
-/// counters must point to writable storage.
+/// Legacy formatting contracts remain inside the synchronous engine.
 pub(super) unsafe fn file_softmagic(
-    ms: *mut magic_set,
+    ms: &mut magic_set,
     buffer: &Buffer<'_>,
-    mut indirect_count: *mut u16,
-    mut name_count: *mut u16,
     mode: c_int,
     text: c_int,
 ) -> c_int {
-    let mut indirect = 0;
-    let mut named = 0;
-    if indirect_count.is_null() {
-        indirect_count = &raw mut indirect;
-    }
-    if name_count.is_null() {
-        name_count = &raw mut named;
-    }
-    let mut printed = 0;
-    let mut separator = 0;
-    let mut first_line = 1;
-    let state = MatchState {
-        indirect_count,
-        name_count,
-        printed: &raw mut printed,
-        separator: &raw mut separator,
-        first_line: &raw mut first_line,
-    };
-    let keep_going = unsafe { super::magic_getflags(ms) } & CONTINUE != 0;
-    unsafe { match_groups(ms, buffer, mode, text, state, keep_going, 0) }
+    let mut state = MatchState::default();
+    let keep_going = ms.flags & CONTINUE != 0;
+    unsafe { match_groups(ms, buffer, mode, text, &mut state, keep_going, 0) }
 }
 
-/// # Safety
-/// The magic set and buffer must be valid throughout evaluation. Counters
-/// and output flags must point to writable storage owned by the caller.
-pub(super) unsafe fn php_rs_magic_match_indirect(
-    ms: *mut magic_set,
+pub(super) unsafe fn match_indirect(
+    ms: &mut magic_set,
     buffer: &Buffer<'_>,
     text: c_int,
-    indirect_count: *mut u16,
-    name_count: *mut u16,
-    printed: *mut c_int,
-    separator: *mut c_int,
-    first_line: *mut c_int,
+    state: &mut MatchState,
 ) -> c_int {
-    let state = MatchState {
-        indirect_count,
-        name_count,
-        printed,
-        separator,
-        first_line,
-    };
     // An indirect lookup stops at its first matching group, even with
     // MAGIC_CONTINUE. An empty group list returns -1 on this path.
     unsafe { match_groups(ms, buffer, BINARY_RULE, text, state, false, -1) }
 }
 
-unsafe fn find_named(ms: *mut magic_set, name: &[u8]) -> Option<super::rule_database::RuleGroup> {
-    for group in unsafe { super::database::rule_groups(ms, 1) } {
+fn find_named(ms: &magic_set, name: &[u8]) -> Option<super::rule_database::RuleGroup> {
+    for group in super::database::rule_groups(ms, 1) {
         let rules = group.rules();
         for (index, rule) in rules.iter().enumerate() {
             if rule.defines_name(name) {
@@ -139,84 +93,69 @@ unsafe fn find_named(ms: *mut magic_set, name: &[u8]) -> Option<super::rule_data
     None
 }
 
-/// # Safety
-/// The magic set, caller rule, and buffer must be valid throughout lookup.
-/// Counters and output flags must point to distinct writable storage.
-pub(super) unsafe fn php_rs_magic_match_named(
-    ms: *mut magic_set,
-    caller: *const Rule,
+pub(super) unsafe fn match_named(
+    ms: &mut magic_set,
+    caller: &Rule,
     buffer: &Buffer<'_>,
     offset: u32,
     base: usize,
     mode: c_int,
     text: c_int,
     flip: c_int,
-    indirect: *mut u16,
-    named: *mut u16,
-    printed: *mut c_int,
-    separator: *mut c_int,
-    first_line: *mut c_int,
-    result: *mut c_int,
-    found: *mut c_int,
+    state: &mut MatchState,
+    result: &mut c_int,
+    found: &mut c_int,
 ) -> c_int {
     let (group, flip) = {
-        let rule = unsafe { &*caller };
-        let mut name = rule.name();
+        let mut name = caller.name();
         let mut flip = flip;
         if let Some(rest) = name.strip_prefix(b"^") {
             name = rest;
             flip = c_int::from(flip == 0);
         }
-        let Some(group) = (unsafe { find_named(ms, name) }) else {
+        let Some(group) = find_named(ms, name) else {
             let mut terminated = [0u8; 129];
             terminated[..name.len()].copy_from_slice(name);
             unsafe {
                 file_error!(
-                    ms,
+                    &mut *ms,
                     0,
                     c"cannot find entry `%s'".as_ptr(),
-                    terminated.as_ptr().cast::<c_char>(),
+                    terminated.as_ptr().cast::<c_char>()
                 );
             }
             return -1;
         };
         (group, flip)
     };
-    let Some((saved, end_offset)) = (unsafe { enter_named(ms) }) else {
+    let Some((saved, end_offset)) = enter_named(ms) else {
         return -1;
     };
-    let old_separator = unsafe { *separator };
-    if unsafe { (*caller).suppresses_space() } {
-        unsafe { *separator = 0 };
+    let old_separator = state.separator;
+    if caller.suppresses_space() {
+        state.separator = 0;
     }
     let mut named_match = 0;
-    unsafe { *named += 1 };
+    state.named += 1;
     let status = unsafe {
-        php_rs_magic_match_group(
+        match_group(
             ms,
-            group.rules().as_ptr(),
-            group.rules().len(),
+            group.rules(),
             buffer,
             base.wrapping_add(offset as usize),
             mode,
             text,
             flip,
-            indirect,
-            named,
-            printed,
-            separator,
-            first_line,
+            state,
             result,
-            &raw mut named_match,
+            &mut named_match,
         )
     };
-    unsafe {
-        *named -= 1;
-        *found |= named_match;
-        leave_named(ms, saved, offset, end_offset, named_match);
-        if status != 1 {
-            *separator = old_separator;
-        }
-        c_int::from(status != 0 || *found != 0)
+    state.named -= 1;
+    *found |= named_match;
+    leave_named(ms, saved, offset, end_offset, named_match);
+    if status != 1 {
+        state.separator = old_separator;
     }
+    c_int::from(status != 0 || *found != 0)
 }

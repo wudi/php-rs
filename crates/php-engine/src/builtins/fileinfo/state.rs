@@ -142,8 +142,8 @@ pub(super) unsafe fn file_getbuffer(ms: *mut magic_set) -> *const c_char {
     }
 }
 
-pub(super) unsafe fn file_check_mem(ms: *mut magic_set, level: u32) -> c_int {
-    match unsafe { &mut *ms }.continuations.check(level) {
+pub(super) fn file_check_mem(ms: &mut magic_set, level: u32) -> c_int {
+    match ms.continuations.check(level) {
         Ok(()) => 0,
         Err(size) => {
             unsafe { file_oomem(ms, size) };
@@ -152,31 +152,31 @@ pub(super) unsafe fn file_check_mem(ms: *mut magic_set, level: u32) -> c_int {
     }
 }
 
-pub(super) unsafe fn level(ms: *mut magic_set, level: u32) -> *mut Level {
-    unsafe { &mut *ms }.continuations.level(level)
+pub(super) fn level(ms: &mut magic_set, level: u32) -> &mut Level {
+    ms.continuations.level(level)
 }
 
-pub(super) unsafe fn enter_named(ms: *mut magic_set) -> Option<(Continuations, u32)> {
-    let state = unsafe { &mut *ms };
+pub(super) fn enter_named(ms: &mut magic_set) -> Option<(Continuations, u32)> {
+    let state = ms;
     let Some(levels) = state.continuations.copy() else {
         let errno = std::io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(libc::ENOMEM);
-        unsafe { file_error!(ms, errno, c"can't allocate continuation".as_ptr()) };
+        unsafe { file_error!(&mut *state, errno, c"can't allocate continuation".as_ptr()) };
         return None;
     };
     let saved = std::mem::replace(&mut state.continuations, levels);
     Some((saved, state.end_offset))
 }
 
-pub(super) unsafe fn leave_named(
-    ms: *mut magic_set,
+pub(super) fn leave_named(
+    ms: &mut magic_set,
     saved: Continuations,
     offset: u32,
     end_offset: u32,
     matched: c_int,
 ) {
-    let state = unsafe { &mut *ms };
+    let state = ms;
     state.value[..8].copy_from_slice(&(matched as u64).to_ne_bytes());
     state.continuations = saved;
     state.offset = offset;
@@ -221,16 +221,16 @@ pub(super) unsafe fn trim_separator(ms: *mut magic_set) {
     unsafe { &mut *ms }.output.trim_separator();
 }
 
-pub(super) unsafe fn push_buffer(ms: *mut magic_set) -> Option<SavedOutput> {
-    let state = unsafe { &mut *ms };
+pub(super) fn push_buffer(ms: &mut magic_set) -> Option<SavedOutput> {
+    let state = ms;
     if state.event_flags & HAD_ERROR != 0 {
         return None;
     }
     Some(state.output.push(std::mem::take(&mut state.offset)))
 }
 
-pub(super) unsafe fn pop_buffer(ms: *mut magic_set, saved: SavedOutput) -> Option<Vec<u8>> {
-    let state = unsafe { &mut *ms };
+pub(super) fn pop_buffer(ms: &mut magic_set, saved: SavedOutput) -> Option<Vec<u8>> {
+    let state = ms;
     if state.event_flags & HAD_ERROR != 0 {
         return None;
     }
