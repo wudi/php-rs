@@ -15,7 +15,7 @@ use crate::constexpr::{CArrayItem, CClass, CExpr, NameAttr};
 use crate::func::{AttrDecl, Func, FuncBody, ParamInfo};
 use crate::opcode::{NewLive, Op, OpArray, StaticVarDecl, TryCatch};
 use crate::types::{TypeClass, TypeDecl};
-use crate::zval::{StringHandle, ZStr, Zval};
+use crate::zval::{StringHandle, StringTable, ZStr, Zval};
 use php_ast::{BinOp, CastKind, ClassKind};
 
 type Id = usize;
@@ -303,7 +303,7 @@ impl Template {
             callable_caches: (0..self.callable_cache_count)
                 .map(|_| Default::default())
                 .collect(),
-            strings: vec![None; self.strings.len()],
+            strings: StringTable::new(self.strings.len()),
             arrays: vec![None; self.arrays.len()],
             code: vec![None; self.code.len()],
             functions: vec![None; self.functions.len()],
@@ -742,7 +742,7 @@ struct Thaw<'a> {
     static_storage: Vec<Rc<std::cell::RefCell<Vec<Zval>>>>,
     callable_caches: Vec<Rc<std::cell::RefCell<Option<Rc<Func>>>>>,
     template: &'a Template,
-    strings: Vec<Option<StringHandle>>,
+    strings: StringTable,
     arrays: Vec<Option<Rc<ZArray>>>,
     code: Vec<Option<Rc<OpArray>>>,
     functions: Vec<Option<Rc<Func>>>,
@@ -751,12 +751,12 @@ struct Thaw<'a> {
 
 impl Thaw<'_> {
     fn string(&mut self, s: Str) -> ZStr {
-        let bytes = self.strings[s.buffer]
-            .get_or_insert_with(|| match &self.template.strings[s.buffer] {
-                StringBuffer::Owned(bytes) => StringHandle::from_slice(bytes),
-                StringBuffer::Bound(i) => self.bindings[*i].rc(),
-            })
-            .clone();
+        let bytes =
+            self.strings
+                .get_or_insert_with(s.buffer, || match &self.template.strings[s.buffer] {
+                    StringBuffer::Owned(bytes) => StringHandle::from_slice(bytes),
+                    StringBuffer::Bound(i) => self.bindings[*i].rc(),
+                });
         ZStr::from_template(bytes, s.utf8, s.interned)
     }
     fn optional_string(&mut self, s: Option<Str>) -> Option<ZStr> {

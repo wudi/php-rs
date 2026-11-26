@@ -799,10 +799,10 @@ remain on the transitional allocator; this is not full string-buffer accounting.
 handle instead of a raw Rc, so callers cannot retain an unaccounted strong owner
 or introduce a Weak observer. Handles preserve Rc identity and counts for
 interning and compiler bindings. Thaw shares handles and restores per-view flags.
-Its wider temporary handle vector remains allocator-observed; it is not generally
-under a compiler pause. Separating its added Rust metadata from PHP accounting
-remains migration debt. Cache lookup/freeze pause scopes do not cover runtime
-template instantiation.
+At checkpoint 22 its wider temporary handle vector was allocator-observed, not
+generally under a compiler pause. Checkpoint 23 below separates its added Rust
+metadata from PHP accounting. Cache lookup/freeze pause scopes do not cover
+runtime template instantiation.
 
 Each string handle carries an eight-byte inline ticket: a checked, non-reused
 56-bit request epoch and a flag byte. Sixteen typed flag states encode UTF8,
@@ -1172,6 +1172,164 @@ actual caller scopes and cold/warm compilation-limit probes. Compare their added
 Rust metadata with the original pointer-sized handle storage; a general compiler
 pause cannot be assumed. Additional Vec-producing string/formatting/stream paths
 and other allocation families still require ownership migration.
+
+Checkpoint 23 addresses the widened transient string-cache table, not the
+long-lived template byte data. An initial same-root/same-port HTTP probe used
+saved checkpoints 19, 20 and 22 plus pinned PHP. Each version started a fresh
+process, primed the driver, then included the same payload cold and warm, with
+unlimited/2M/4M request limits. Cold peaks and retained usage were unchanged across
+the three Rust versions. At 1024 distinct payload strings, warm peak rose from
+613988 to 622180 bytes after checkpoint 20; at 4096 it rose from 953956 to 986724.
+That is 8 KiB and 32 KiB of additional peak from the widened cache slots.
+Pinned PHP's corresponding peaks were 604816 and 1071760 bytes, with different
+startup/retained usage. This probe therefore exposes an existing compilation
+model gap; restoring the earlier slot footprint is not full PHP heap parity.
+
+`zval::StringTable` now keeps pointer-sized `Option<Rc<ByteBuffer>>` slots and an
+excluded ticket sidecar, each eight bytes per slot on 64-bit targets. The slot Vec
+has explicit BufferAllocation ownership, including capacity, kind, pointer identity
+and request epoch. The sidecar alone is initialized under pause, before the charged
+buffer, so no fallible metadata construction follows a charged allocation.
+Capacity validation precedes the allocation marker. No blanket pause surrounds
+thaw or its payload/header initialization, and no new shadow size projection is
+needed: the physical accounted slots themselves have the original pointer stride.
+
+The private table transfers a complete live handle into its two fields using
+safe Option::take and mem::replace with an inert ticket. It returns complete
+opaque handles, preserving Rc identity, strong counts and per-view flags. No raw
+Rc owner escapes. Initialization is lazy and retryable after panic; checked
+indexing rejects an invalid index before invoking its initializer. Drop rebuilds
+ordinary handles in slot order and drops them through their existing final-owner
+policy, then frees the slot Vec and releases its charge. The excluded sidecar
+drops afterwards. Four regressions check original slot footprint, escaped ownership
+and flags, failure/retry/index behavior, and retired-request release; the shadow
+regression also covers raw/excluded/zero-length and live panic-payload events.
+
+Physical slot payload remains 16 bytes total per entry (two vectors instead of
+one); the split adds one Vec allocation header and stack metadata, not another
+per-string payload copy. External ZStr/StringHandle/Zval layouts remain 16 bytes.
+`tests/bench/thaw_accounting.py` records cold/warm/limited HTTP responses and request
+latencies for explicitly supplied binaries without assuming model equivalence.
+Confirmed hard server exits are recorded; live-server network failures still fail.
+
+Checkpoint 23 macOS validation passed all 1075 local differential cases, 860
+workspace Rust tests (two ignored), 180 engine tests with shadow accounting and
+17 optimized native ABI tests. All 128 warm-cache responses matched. Default
+workspace release and reduced-provider builds have zero warnings.
+
+The committed probe measured four string counts with five warm requests per
+process. All 36 checkpoint-23 response status/body pairs, including cold, warm,
+2M/4M limits and priming, exactly matched saved checkpoint 19. Cold peaks and
+retained usage remained equal to checkpoint 22. Warm peaks were:
+
+| Distinct payload strings | Checkpoint 19 | Checkpoint 22 | Checkpoint 23 |
+| --- | ---: | ---: | ---: |
+| 0 | 491248 | 491248 | 491248 |
+| 128 | 507936 | 508456 | 507936 |
+| 1024 | 613988 | 622180 | 613988 |
+| 4096 | 953956 | 986724 | 953956 |
+
+Best warm HTTP request times from these five samples, including request/VM and
+network overhead, were 1.716/1.825/1.811/2.146 ms for checkpoint 22 versus
+2.138/1.835/1.774/2.072 ms for checkpoint 23 in the same count order. The empty
+payload sample was slower, while larger payload samples were close or faster.
+This single process pair does not establish a compilation-only timing bound.
+
+An additional limit probe at 8192/12288/16384 strings, with two warm requests
+per process, restored all 18 checkpoint-19 responses and observed no server exit.
+The 12288-string case is consequential: checkpoint 22's warm peak was 1953380
+bytes with a 4 MiB real peak and a fatal at a 2 MiB limit. Checkpoints 19 and 23
+instead report 1855076 bytes, a 2 MiB real peak and complete that request. Pinned
+PHP still raises a 2 MiB compile OOM there. At 16384 strings, all Rust versions
+raise the limited-request fatal, with an extra trace absent from PHP. These are
+deterministic pre-existing compilation-model differences, not stale expectations
+or evidence of complete limit parity. The changes restore the original storage
+budget while making its ownership explicit.
+
+Three additional interleaved server runs per version measured the affected warm
+path with a fresh Python helper owning exactly one PHP child. macOS child
+`ru_maxrss` is reported in bytes. With 4096 strings, checkpoint-22 peak RSS was
+30982144–31129600 bytes versus 31162368–31375360 for checkpoint 23. Best-of-five
+warm request times were 2.101/2.143/2.113 ms versus 2.455/2.332/2.171 ms: roughly
+3–17% slower in these pairs. With an empty payload, RSS was 25575424–25591808
+versus 25624576–26099712 bytes, and request times 1.801/1.906/1.818 versus
+1.782/1.884/1.909 ms. The initial empty-payload timing difference did not persist
+uniformly. These whole-request samples include VM startup, networking and cache
+restoration; they do not establish a portable overhead bound.
+
+Two interleaved baseline/candidate pairs, best of five, measured elapsed
+ns/iteration with hrtime. Whole-binary code generation and scheduling contribute:
+
+| Benchmark | Checkpoint 22 | Checkpoint 23 |
+| --- | ---: | ---: |
+| Empty loop | 16.54–16.94 | 16.70–16.75 |
+| Function call | 150.79–152.80 | 150.59–150.88 |
+| Array access | 55.40–55.80 | 54.81–55.47 |
+| Array write | 77.72–79.00 | 74.94–75.41 |
+| Reference array write | 121.71–123.28 | 120.52–121.49 |
+| Property access | 55.81–56.10 | 55.81–55.94 |
+| Property write | 73.72–73.79 | 74.52–74.92 |
+| Property dimension write | 190.22–191.74 | 189.98–190.04 |
+| Dynamic property write | 101.10–101.57 | 102.59–102.95 |
+| Static property write | 132.56–133.47 | 130.60–131.25 |
+| Object cycle GC | 2937.90–2961.70 | 2939.30–2959.05 |
+| Array cycle GC | 1562.85–1566.95 | 1563.75–1604.45 |
+| Native declared reference | 196.35–199.54 | 192.52–196.57 |
+| WeakMap access | 143.34–145.50 | 142.16–142.24 |
+| WeakMap reference write | 158.33–160.78 | 159.22–160.69 |
+| Reference creation/release | 79.78–80.39 | 81.64–81.70 |
+| String concatenation | 141.91–142.06 | 141.62–142.55 |
+| String creation/release | 274.90–281.04 | 276.19–278.77 |
+| Shared string clone/release | 29.66–30.93 | 31.23–31.45 |
+| String COW | 187.19–187.48 | 182.93–183.75 |
+| Fiber resume/suspend round trip | 583.25–590.98 | 585.98–588.57 |
+| ASCII lowercase/uppercase pair | 484.68–485.02 | 474.29–480.87 |
+
+Shared clones cost roughly 2–5% more and reference creation/release 2% more
+in these pairs; property and dynamic-property writes also have small increases.
+Other ranges vary in both directions. These CLI workloads do not enable compiled
+caching, so they mainly observe whole-binary effects rather than the new table.
+Saved paths were used and the canonical candidate hash stayed unchanged.
+
+Three CLI string-workload RSS samples were 55820288–56918016 bytes for checkpoint
+22 versus 55754752–55967744 for checkpoint 23; PHP usage snapshots were identical
+at 11100452/15311436/489852 bytes. This workload does not exercise warm thaw.
+
+The same PHPT harness (four jobs, 60-second timeout) compared checkpoints 22/23:
+WeakRefs stayed 35/0/0/0, Zend 5269/34/130/3, SPL 795/5/2/1 and sodium 28/3/0/0.
+Standard strings changed from 692/9/55/0 to 693/8/55/0 solely because the unseeded
+`str_shuffle.phpt` printed matching random output in the latter run. Its source
+was checked directly; no deterministic verdict changed.
+
+Linux passed all 180 optimized engine tests with shadow accounting, 128 warm-cache
+responses and 34 focused WeakMap/memory/SPL/string cases against pinned PHP,
+including OOM bytes and exit codes. Default release and optimized tests have zero
+warnings. One best-of-seven CLI pair measured elapsed ns/iteration:
+
+| Benchmark | Checkpoint 22 | Checkpoint 23 |
+| --- | ---: | ---: |
+| Empty loop | 17.42 | 17.19 |
+| Object cycle GC | 2772.83 | 2767.01 |
+| WeakMap access | 144.08 | 145.33 |
+| WeakMap reference write | 167.04 | 157.11 |
+| Reference creation/release | 68.78 | 66.42 |
+| String concatenation | 126.76 | 128.40 |
+| String creation/release | 258.40 | 259.27 |
+| Shared string clone/release | 32.32 | 33.72 |
+| String COW | 171.64 | 156.56 |
+| Fiber resume/suspend round trip | 579.50 | 583.18 |
+| ASCII lowercase/uppercase pair | 424.19 | 428.26 |
+
+Shared-copy cost increased about 4%; COW fell about 9%, WeakMap reference writes
+6% and reference churn 3% in this pair. Other changes are about 1% or smaller.
+These CLI measurements also do not execute the new warm-cache table. Three CLI
+RSS samples were 70299648–70352896 bytes versus 70021120–70082560; PHP snapshots
+were identical within Linux at 11087996/15286692/489684 bytes. The affected server
+path's physical cost is measured separately above rather than inferred from CLI.
+
+Saved checkpoint-23 executable SHA-256 values: macOS
+`af449c423fc5a8b29d5dad528bdc15851e77162073e1190d1d88580b27ec2566`, Linux
+`472c5ec2c6a5cc51364fcbc81d07b3f3de347936537673df112a7cdd74b1e3bf`.
 
 ### 6. Remove cross-stack VM/yielder pointers
 

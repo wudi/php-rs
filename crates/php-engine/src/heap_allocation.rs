@@ -248,6 +248,13 @@ pub(crate) struct StringAllocation {
 }
 
 impl StringAllocation {
+    pub(crate) const fn untracked() -> Self {
+        Self {
+            epoch: [0; 7],
+            flags: StringFlags::F0,
+            _thread: PhantomData,
+        }
+    }
     // Construction starts armed so a failed initialization releases its charge.
     // The completed string handle disarms it until its final-owner Drop.
     pub(crate) fn new() -> Self {

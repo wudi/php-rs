@@ -181,7 +181,10 @@ Cross-cutting details:
   follows the same final-owner Drop policy. COW allocates the Rc header before
   cloning bytes; an exclusive `into_buffer()` transfers the original capacity.
   Compiler thaw retains handles and restores per-view flags, preserving aliases
-  to current-request constants. Header charges follow payload destruction and
+  to current-request constants. Its temporary `StringTable` separates pointer-sized
+  owner slots from excluded Rust tickets. Slot-buffer capacity has an explicit
+  allocation owner; payload/header construction remains outside that metadata
+  pause. Header charges follow payload destruction and
   cannot debit a later request. `byte_buffer::ByteBuffer` owns new slice copies,
   COW copies and their later growth with an eight-byte epoch/kind descriptor.
   Exact-capacity concat, str_repeat, ASCII case transforms and owned template

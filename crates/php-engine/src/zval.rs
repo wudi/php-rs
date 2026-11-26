@@ -13,6 +13,9 @@ use crate::object::ZObj;
 use crate::read_pin::ReadPin;
 use crate::resource::Resource;
 
+mod string_table;
+pub(crate) use string_table::StringTable;
+
 /// A refcounted, copy-on-write byte string (`zend_string`).
 #[derive(Clone)]
 pub struct ZStr(StringHandle);
