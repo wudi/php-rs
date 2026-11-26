@@ -49,30 +49,7 @@ const NO_SPACE: u8 = 0x10;
 const STRING_TEXT: u8 = 0x20;
 const STRING_BINARY: u8 = 0x40;
 
-#[repr(C, align(8))]
-pub(super) struct Rule {
-    pub(super) level: u16,
-    pub(super) flags: u8,
-    pub(super) factor: u8,
-    pub(super) relation: u8,
-    pub(super) value_len: u8,
-    pub(super) kind: u8,
-    pub(super) indirect_kind: u8,
-    pub(super) indirect_op: u8,
-    pub(super) mask_op: u8,
-    pub(super) conditional: u8,
-    pub(super) factor_op: u8,
-    pub(super) offset: i32,
-    pub(super) indirect_offset: i32,
-    pub(super) line: u32,
-    pub(super) operands: [u8; 136],
-    pub(super) description: [u8; 64],
-    pub(super) mime: [u8; 80],
-    pub(super) apple: [u8; 8],
-    pub(super) extension: [u8; 120],
-}
-
-const _: () = assert!(size_of::<Rule>() == 432);
+pub(super) use super::rule::Rule;
 
 impl Rule {
     pub(super) fn level(&self) -> u16 {
@@ -132,7 +109,7 @@ unsafe fn rule_limits(ms: *mut magic_set) -> (u16, u16, usize) {
 
 unsafe fn read_rule(
     ms: *mut magic_set,
-    rule: *mut Rule,
+    rule: *const Rule,
     buffer: *const Buffer,
     view: *const Buffer,
     base: usize,
@@ -477,7 +454,7 @@ unsafe fn finish_rule(
 #[unsafe(no_mangle)]
 pub(super) unsafe extern "C" fn php_rs_magic_match_group(
     ms: *mut magic_set,
-    rules: *mut Rule,
+    rules: *const Rule,
     count: usize,
     buffer: *const Buffer,
     offset: usize,

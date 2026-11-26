@@ -2,7 +2,7 @@
 
 use super::output::{file_error, file_oomem};
 use std::cell::RefCell;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int};
 use std::ptr;
 use std::rc::Rc;
 
@@ -16,7 +16,7 @@ use super::storage::{Continuations, Level, Output};
 
 #[allow(non_camel_case_types)]
 pub(super) struct magic_set {
-    pub(super) database: *mut c_void,
+    pub(super) database: Option<Rc<super::rule_database::RuleMaps>>,
     continuations: Continuations,
     output: Output,
     pub(super) offset: u32,
@@ -50,7 +50,7 @@ pub(super) fn magic_open(flags: c_int) -> Option<MagicHandle> {
     let continuations = Continuations::new()?;
     let _pause = crate::mem::pause();
     Some(MagicHandle(Rc::new(RefCell::new(magic_set {
-        database: ptr::null_mut(),
+        database: None,
         continuations,
         output: Output::default(),
         offset: 0,
@@ -73,14 +73,6 @@ pub(super) fn magic_open(flags: c_int) -> Option<MagicHandle> {
         bytes_max: 7 * 1024 * 1024,
         encoding_max: 64 * 1024,
     }))))
-}
-
-impl Drop for magic_set {
-    fn drop(&mut self) {
-        // The database still owns C-shaped rule maps; migrate that graph next.
-        // The root, continuations and output buffers have ordinary Rust owners.
-        unsafe { super::database::clear_database(self) };
-    }
 }
 
 pub(super) unsafe fn magic_getflags(ms: *mut magic_set) -> c_int {
@@ -120,7 +112,7 @@ pub(super) unsafe fn magic_errno(ms: *mut magic_set) -> c_int {
 }
 
 pub(super) unsafe fn file_reset(ms: *mut magic_set, check_loaded: c_int) -> c_int {
-    if check_loaded != 0 && unsafe { (*ms).database.is_null() } {
+    if check_loaded != 0 && unsafe { (*ms).database.is_none() } {
         unsafe { file_error!(ms, 0, c"no magic files loaded".as_ptr()) };
         return -1;
     }

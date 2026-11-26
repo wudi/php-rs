@@ -202,7 +202,14 @@ Cross-cutting details:
   copied to excluded owned snapshots before callbacks. `fileinfo/storage.rs`
   forbids unsafe and owns continuation levels and nested output buffers; these
   allocations remain outside PHP heap charges, like the replaced libc storage.
-  Database/rule ownership and other C-shaped evaluator views remain transitional.
+  Database maps and rule arrays now also have typed Rust owners. Compiled v19
+  records use checked 432-byte field decoding; matching groups retain immutable
+  database snapshots and checked rule ranges. The embedded image is decoded in
+  small const blocks in `fileinfo/rule.rs`. Regenerate its chunk-index include
+  with `python3 scripts/gen_fileinfo_chunks.py`; `embedded_chunks.rs` is generated
+  and must not be hand-edited. Other C-shaped parser/evaluator views remain
+  transitional; the original 16-byte text-entry and 40-byte map descriptor strides
+  keep temporary Rust metadata accounting unchanged on 64-bit targets.
 - `builtins/extensions.rs` owns the static extension identities, versions, PHP module
   order and Zend extension membership. Module introspection, CLI `-m` and Composer's
   platform inventory use this registry; declaration ownership and ordering still come

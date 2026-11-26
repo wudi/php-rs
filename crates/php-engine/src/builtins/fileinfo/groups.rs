@@ -32,12 +32,13 @@ unsafe fn match_groups(
     no_match: c_int,
 ) -> c_int {
     let mut result = no_match;
-    for (rules, count) in unsafe { super::database::rule_groups(ms, 0) } {
+    for group in unsafe { super::database::rule_groups(ms, 0) } {
+        let rules = group.rules();
         let status = unsafe {
             php_rs_magic_match_group(
                 ms,
-                rules,
-                count,
+                rules.as_ptr(),
+                rules.len(),
                 buffer,
                 0,
                 mode,
@@ -124,15 +125,16 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_indirect(
     unsafe { match_groups(ms, buffer, BINARY_RULE, text, state, false, -1) }
 }
 
-unsafe fn find_named(ms: *mut magic_set, name: &[u8]) -> Option<(*mut Rule, usize)> {
-    for (rules, count) in unsafe { super::database::rule_groups(ms, 1) } {
-        for index in 0..count {
-            let rule = unsafe { rules.add(index) };
-            if unsafe { (*rule).defines_name(name) } {
-                let continuations = (index + 1..count)
-                    .take_while(|&next| unsafe { (*rules.add(next)).level() } != 0)
-                    .count();
-                return Some((rule, continuations + 1));
+unsafe fn find_named(ms: *mut magic_set, name: &[u8]) -> Option<super::rule_database::RuleGroup> {
+    for group in unsafe { super::database::rule_groups(ms, 1) } {
+        let rules = group.rules();
+        for (index, rule) in rules.iter().enumerate() {
+            if rule.defines_name(name) {
+                let end = rules[index + 1..]
+                    .iter()
+                    .position(|rule| rule.level() == 0)
+                    .map_or(rules.len(), |next| index + 1 + next);
+                return Some(group.subgroup(index..end));
             }
         }
     }
@@ -160,7 +162,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_named(
     result: *mut c_int,
     found: *mut c_int,
 ) -> c_int {
-    let (rules, count, flip) = {
+    let (group, flip) = {
         let rule = unsafe { &*caller };
         let mut name = rule.name();
         let mut flip = flip;
@@ -168,7 +170,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_named(
             name = rest;
             flip = c_int::from(flip == 0);
         }
-        let Some((rules, count)) = (unsafe { find_named(ms, name) }) else {
+        let Some(group) = (unsafe { find_named(ms, name) }) else {
             let mut terminated = [0u8; 129];
             terminated[..name.len()].copy_from_slice(name);
             unsafe {
@@ -181,7 +183,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_named(
             }
             return -1;
         };
-        (rules, count, flip)
+        (group, flip)
     };
     let Some((saved, end_offset)) = (unsafe { enter_named(ms) }) else {
         return -1;
@@ -195,8 +197,8 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_named(
     let status = unsafe {
         php_rs_magic_match_group(
             ms,
-            rules,
-            count,
+            group.rules().as_ptr(),
+            group.rules().len(),
             buffer,
             base.wrapping_add(offset as usize),
             mode,

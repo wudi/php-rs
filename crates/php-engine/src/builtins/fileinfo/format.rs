@@ -509,7 +509,7 @@ fn trim_space(bytes: &[u8]) -> (usize, usize) {
 }
 
 /// The magic state and rule must remain valid during formatting.
-pub(super) unsafe fn description(ms: *mut magic_set, rule: *mut Rule) -> c_int {
+pub(super) unsafe fn description(ms: *mut magic_set, rule: *const Rule) -> c_int {
     let entry = unsafe { &*rule };
     let original = terminated::<65>(before_nul(&entry.description));
     if matches!(entry.kind, 3 | 47) {
