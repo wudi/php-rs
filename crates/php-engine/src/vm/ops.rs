@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use super::{E, Vm};
 use crate::array::{Key, ZArray};
+use crate::byte_buffer::ByteBuffer;
 use crate::opcode::Opcode;
 use crate::zval::{ZStr, Zval};
 
@@ -840,14 +841,14 @@ impl Vm {
             (Opcode::Sub, Double(x), Double(y)) => return Double(x - y),
             (Opcode::Mul, Double(x), Double(y)) => return Double(x * y),
             (Opcode::Concat, Str(x), Str(y)) => {
-                let mut v = Vec::with_capacity(x.len() + y.len());
+                let mut v = ByteBuffer::with_capacity(x.len() + y.len());
                 v.extend_from_slice(x);
                 v.extend_from_slice(y);
                 // ZSTR_COPY_CONCAT_PROPERTIES_BOTH
                 return Str(if x.is_valid_utf8() && y.is_valid_utf8() {
-                    ZStr::new_valid_utf8(v)
+                    ZStr::from_valid_utf8_buffer(v)
                 } else {
-                    ZStr::new(v)
+                    ZStr::from_buffer(v)
                 });
             }
             _ => {}
@@ -1100,14 +1101,14 @@ impl Vm {
         let Some(y) = self.to_zstr(b) else {
             return Zval::Undef;
         };
-        let mut v = Vec::with_capacity(x.len() + y.len());
+        let mut v = ByteBuffer::with_capacity(x.len() + y.len());
         v.extend_from_slice(&x);
         v.extend_from_slice(&y);
         // ZSTR_COPY_CONCAT_PROPERTIES_BOTH: a property both sides carry
         let s = if x.is_valid_utf8() && y.is_valid_utf8() {
-            ZStr::new_valid_utf8(v)
+            ZStr::from_valid_utf8_buffer(v)
         } else {
-            ZStr::new(v)
+            ZStr::from_buffer(v)
         };
         Zval::Str(s)
     }

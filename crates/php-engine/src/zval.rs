@@ -38,6 +38,9 @@ impl StringHandle {
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
         Self::from_buffer(bytes.into())
     }
+    pub(crate) fn from_slice(bytes: &[u8]) -> Self {
+        Self::from_buffer(ByteBuffer::from_slice(bytes))
+    }
     fn from_buffer(bytes: ByteBuffer) -> Self {
         let mut allocation = crate::heap_allocation::StringAllocation::new();
         let _physical = allocation.physical_scope();
@@ -219,7 +222,9 @@ impl ZStr {
     }
     pub fn to_ascii_lowercase(&self) -> ZStr {
         if self.iter().any(|c| c.is_ascii_uppercase()) {
-            Self::new(self.as_bytes().to_ascii_lowercase())
+            let mut bytes = ByteBuffer::from_slice(self);
+            bytes.make_ascii_lowercase();
+            Self::from_buffer(bytes)
         } else {
             self.clone()
         }

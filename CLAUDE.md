@@ -184,6 +184,8 @@ Cross-cutting details:
   to current-request constants. Header charges follow payload destruction and
   cannot debit a later request. `byte_buffer::ByteBuffer` owns new slice copies,
   COW copies and their later growth with an eight-byte epoch/kind descriptor.
+  Exact-capacity concat, str_repeat, ASCII case transforms and owned template
+  copies also construct these buffers directly; repetition uses std's bulk copy.
   Its mutable slice cannot change allocation ownership; Vec growth goes through
   individual accounted operations. Transfers retain capacity and provenance.
   The physical Rc is now 48 bytes but the PHP header request remains 40;

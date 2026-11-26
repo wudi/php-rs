@@ -286,4 +286,34 @@ mod tests {
             equal();
         }
     }
+
+    #[test]
+    fn owned_repeat_and_exact_concat_preserve_sizes_kinds_peaks_and_overflow() {
+        use crate::byte_buffer::ByteBuffer;
+        reset_request();
+        calibrate();
+        for raw in [false, true] {
+            for size in [0, 1, 7, 8192, CHUNK + PAGE] {
+                if raw {
+                    raw_next();
+                }
+                let repeated = ByteBuffer::repeat(b"x", size);
+                equal();
+                let mut concat = ByteBuffer::with_capacity(repeated.len() + 3);
+                concat.extend_from_slice(&repeated);
+                concat.extend_from_slice(b"\0\xffz");
+                equal();
+                drop(concat);
+                drop(repeated);
+                equal();
+            }
+        }
+        for source in [b"x".as_slice(), b"xy".as_slice()] {
+            let panic = std::panic::catch_unwind(|| ByteBuffer::repeat(source, usize::MAX));
+            assert!(panic.is_err());
+            equal();
+            drop(panic);
+            equal();
+        }
+    }
 }
