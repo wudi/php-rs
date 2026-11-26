@@ -16,7 +16,7 @@ use rand_pcg::rand_core::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256StarStar;
 
 use super::{BuiltinClass, arg, has_arg, this_obj};
-use crate::array::{Key, ZArray};
+use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::class::ClassEntry;
 use crate::func::{BuiltinFn, Func};
 use crate::object::{Extra, SLOT_RO_INIT, SLOT_UNSET, ZObj};
@@ -652,7 +652,7 @@ fn engine_generate(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 /// everything else with "Cannot create dynamic property".
 fn load_props(vm: &mut Vm, o: &ZObj, data: &ZArray) -> bool {
     let ce = o.ce().clone();
-    let entries: Vec<(Key, Zval)> = data.map_entries(|k, v| (k.clone(), v.clone()));
+    let entries: ArraySnapshot<(Key, Zval)> = data.map_entries_owned(|k, v| (k.clone(), v.clone()));
     for (k, v) in entries {
         let Key::Str(name) = &k else {
             vm.plain_error(format!(

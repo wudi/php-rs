@@ -13,7 +13,7 @@ use std::cell::RefMut;
 
 use super::string::php_sprintf;
 use super::{BuiltinFn, arg};
-use crate::array::{Key, ZArray};
+use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::resource::{Stream, StreamData};
 use crate::vm::Vm;
 use crate::vm::errors::E;
@@ -1702,7 +1702,8 @@ impl<'a> ImageInfo<'a> {
                 Zval::arr(target),
             );
         } else {
-            let pairs: Vec<(Key, Zval)> = target.map_entries(|k, v| (k.clone(), v.clone()));
+            let pairs: ArraySnapshot<(Key, Zval)> =
+                target.map_entries_owned(|k, v| (k.clone(), v.clone()));
             for (k, v) in pairs {
                 out.set(k, v);
             }

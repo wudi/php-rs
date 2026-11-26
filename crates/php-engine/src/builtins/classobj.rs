@@ -1746,7 +1746,9 @@ fn iterator_to_array(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             if preserve {
                 Zval::Arr(arr)
             } else {
-                Zval::arr(ZArray::from_list(arr.map_entries(|_, value| value.clone())))
+                Zval::arr(ZArray::from_owned_list(
+                    arr.map_entries_owned(|_, value| value.clone()),
+                ))
             }
         }
         Zval::Obj(o) => {

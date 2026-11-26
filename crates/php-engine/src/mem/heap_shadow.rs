@@ -685,4 +685,87 @@ mod tests {
         drop(source);
         assert_eq!(usage_now(), baseline);
     }
+    #[test]
+    fn filtered_snapshot_allocating_projection_trace_matches_std_before_each_grow() {
+        use crate::array::ZArray;
+        use crate::zval::ZStr;
+        fn record(trace: &mut Vec<AccountingState>) {
+            let (owned, observed) = accounting_comparison();
+            assert_eq!(owned, observed);
+            let _metadata = pause();
+            trace.push(owned);
+        }
+        fn trace(count: i64, raw: bool, owned: bool) -> (Vec<AccountingState>, usize) {
+            let source = {
+                let _compiler = pause();
+                let mut source = ZArray::from_list((0..count).map(Zval::Long).collect());
+                for n in (1..count - 1).step_by(3) {
+                    drop(source.remove(&crate::array::Key::Int(n)));
+                }
+                source
+            };
+            reset_request();
+            calibrate();
+            let mut trace = Vec::new();
+            if raw {
+                raw_next();
+            }
+            let mut project = |_: &crate::array::Key, value: &Zval| {
+                let n = if let Zval::Long(n) = value {
+                    *n as usize
+                } else {
+                    0
+                };
+                let payload = ZStr::from_slice(&[b'x'; 4096][..[0, 1, 17, 4096][n % 4]]);
+                record(&mut trace);
+                payload
+            };
+            let capacity;
+            if owned {
+                let values = source.map_entries_owned(&mut project);
+                capacity = values.capacity();
+                record(&mut trace);
+                drop(values);
+            } else {
+                let values = source.map_entries(&mut project);
+                capacity = values.capacity();
+                record(&mut trace);
+                drop(values);
+            }
+            record(&mut trace);
+            (trace, capacity)
+        }
+        for raw in [false, true] {
+            for count in [1, 5, 17, 129, 1025, 0] {
+                let legacy = trace(count, raw, false);
+                let owned = trace(count, raw, true);
+                assert_eq!(owned, legacy, "count={count} raw={raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_snapshot_from_retired_source_owns_only_current_unpaused_buffers() {
+        use crate::array::ZArray;
+        let source = ZArray::from_list((0..129).map(Zval::Long).collect());
+        reset_request();
+        calibrate();
+        let baseline = usage_now();
+        let excluded = {
+            let _compiler = pause();
+            source.map_entries_owned(|_, value| value.clone())
+        };
+        assert_eq!(usage_now(), baseline);
+        equal();
+        drop(excluded);
+        raw_next();
+        let current = source.map_entries_owned(|_, value| value.clone());
+        assert!(usage_now() > baseline);
+        equal();
+        drop(current);
+        assert_eq!(usage_now(), baseline);
+        equal();
+        drop(source);
+        assert_eq!(usage_now(), baseline);
+    }
 }

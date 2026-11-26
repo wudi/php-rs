@@ -11,7 +11,7 @@ use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
 
 use super::{BuiltinClass, arg, has_arg};
-use crate::array::{Key, ZArray};
+use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::constexpr::CExpr;
 use crate::func::{AttrDecl, BuiltinFn};
 use crate::vm::Vm;
@@ -936,7 +936,7 @@ fn encode_loop(vm: &mut Vm, buf: &mut Vec<u8>, mut f: impl FnMut(&mut Vm, &mut V
     let Some(Zval::Arr(a)) = session_vars(vm) else {
         return;
     };
-    let entries: Vec<(Key, Zval)> = a.map_entries(|k, v| (k.clone(), v.clone()));
+    let entries: ArraySnapshot<(Key, Zval)> = a.map_entries_owned(|k, v| (k.clone(), v.clone()));
     for (k, _) in entries {
         let key = match k {
             Key::Str(s) => s,
@@ -3285,7 +3285,8 @@ fn session_start(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let mut read_and_close = false;
     if let Zval::Arr(opts) = arg(args, 0) {
-        let entries: Vec<(Key, Zval)> = opts.map_entries(|k, v| (k.clone(), v.clone()));
+        let entries: ArraySnapshot<(Key, Zval)> =
+            opts.map_entries_owned(|k, v| (k.clone(), v.clone()));
         for (k, value) in entries {
             let Key::Str(idx) = k else {
                 vm.arg_value_error(1, "must be of type array with keys as string");

@@ -244,6 +244,8 @@ pub use owner::{ArrayHandle, BoxArray, WeakArray};
 pub type ArrayEntries = OwnedVec<(Key, Zval)>;
 /// Owned positions transferred from splice's producer to its rebuilt table.
 pub type CursorPositions = OwnedVec<u32>;
+/// An owned projection buffer with std's filtered-collection growth policy.
+pub type ArraySnapshot<T> = OwnedVec<T>;
 #[path = "array_cursor_map.rs"]
 mod cursor_map;
 use cursor_map::CursorMap;
@@ -1303,6 +1305,20 @@ impl ArrayBody {
             .collect()
     }
 
+    /// The live filter has lower size hint zero. Match Vec's generic collect:
+    /// project first, then push/grow, observing EVERY grow before the next
+    /// potentially allocating projection. No live-count preallocation.
+    pub fn map_entries_owned<R>(
+        &self,
+        mut project: impl FnMut(&Key, &Zval) -> R,
+    ) -> ArraySnapshot<R> {
+        let mut out = OwnedVec::new();
+        for (key, value) in self.iter() {
+            out.push(project(key, value));
+        }
+        out
+    }
+
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&Key, &Zval)> {
         self.data
             .iter()
@@ -2174,6 +2190,93 @@ mod splice_scratch_tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn check_width<const N: usize>() {
+        for count in [0, 1, 3, 5, 9, 65, 129] {
+            let mut source = ZArray::from_list((0..count).map(Zval::Long).collect());
+            for n in (1..count - 1).step_by(3) {
+                drop(source.remove(&Key::Int(n)));
+            }
+            let legacy = source.map_entries(|_, value| {
+                [if let Zval::Long(n) = value {
+                    *n as u8
+                } else {
+                    0
+                }; N]
+            });
+            let owned = source.map_entries_owned(|_, value| {
+                [if let Zval::Long(n) = value {
+                    *n as u8
+                } else {
+                    0
+                }; N]
+            });
+            assert_eq!(&*owned, legacy.as_slice());
+            assert_eq!(owned.capacity(), legacy.capacity());
+        }
+    }
+
+    #[test]
+    fn filtered_snapshot_matches_std_capacity_for_zst_byte_word_and_large_items() {
+        check_width::<0>();
+        check_width::<1>();
+        check_width::<32>();
+        check_width::<2048>();
+    }
+
+    #[test]
+    fn snapshot_and_consuming_iterator_keep_only_the_original_php_copies() {
+        let child = ArrayHandle::new(ZArray::new());
+        let reference = crate::zval::ZRef::new(Zval::Long(7));
+        let source =
+            ZArray::from_list(vec![Zval::Arr(child.clone()), Zval::Ref(reference.clone())]);
+        let before_child = ArrayHandle::strong_count(&child);
+        let before_ref = reference.refcount();
+        let snapshot = source.map_entries_owned(|_, value| value.clone());
+        assert_eq!(ArrayHandle::strong_count(&child), before_child + 1);
+        assert_eq!(reference.refcount(), before_ref + 1);
+        let iterator = snapshot.into_iter();
+        assert_eq!(ArrayHandle::strong_count(&child), before_child + 1);
+        assert_eq!(reference.refcount(), before_ref + 1);
+        drop(iterator);
+        assert_eq!(ArrayHandle::strong_count(&child), before_child);
+        assert_eq!(reference.refcount(), before_ref);
+    }
+
+    struct Probe(Rc<Cell<usize>>);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn panicking_projection_releases_every_completed_snapshot_item() {
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let source = ZArray::from_list((0..9).map(Zval::Long).collect());
+        let drops = Rc::new(Cell::new(0));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            source.map_entries_owned(|_, value| {
+                assert!(!matches!(value, Zval::Long(5)), "projection stopped");
+                Probe(drops.clone())
+            })
+        }));
+        assert!(result.is_err());
+        drop(result);
+        assert_eq!(drops.get(), 5);
+        #[cfg(feature = "heap-accounting-shadow")]
+        {
+            let (owned, observed) = crate::mem::accounting_comparison();
+            assert_eq!(owned, observed);
         }
     }
 }

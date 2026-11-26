@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use super::objects::MethodLookup;
 use super::{Call, Frame, Vm, fflags};
-use crate::array::{Key, ZArray};
+use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::class::ClassEntry;
 use crate::compile::expr::{
     SEND_ARGS, SEND_FROM_CALL, SEND_TEMP_WRITE, SEND_THIS, SEND_USER, SEND_VAL_EX,
@@ -1438,7 +1438,7 @@ impl Vm {
     /// elements (`SEPARATE_ARRAY` + `ZVAL_MAKE_REF`). Returns false when the
     /// slot is not an array so the caller uses the ordinary read.
     fn unpack_cv_array(&mut self, fi: usize, slot: u32) -> bool {
-        let keys: Vec<Key> = {
+        let keys: ArraySnapshot<Key> = {
             let z = &self.frames[fi].slots[slot as usize];
             let arr = match z {
                 Zval::Arr(a) => a.clone(),
@@ -1448,7 +1448,7 @@ impl Vm {
                 },
                 _ => return false,
             };
-            arr.map_entries(|k, _| k.clone())
+            arr.map_entries_owned(|k, _| k.clone())
         };
         let Some(call) = self.frames[fi].calls.last() else {
             return true;

@@ -9,7 +9,7 @@
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
-use crate::array::{Key, ZArray};
+use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::resource::{ContextData, ResourceKind, make_resource};
 use crate::vm::Vm;
@@ -257,14 +257,15 @@ fn parse_options(vm: &mut Vm, ctx: &Zval, options: &Zval) -> bool {
     let Some(a) = options.as_arr() else {
         return true;
     };
-    let entries: Vec<(Key, Zval)> = a.map_entries(|k, v| (k.clone(), v.deref()));
+    let entries: ArraySnapshot<(Key, Zval)> = a.map_entries_owned(|k, v| (k.clone(), v.deref()));
     for (wk, wv) in entries {
         match (key_bytes(&wk), &wv) {
             (Some(w), Zval::Arr(inner)) => {
                 if inner.is_packed() {
                     continue;
                 }
-                let opts: Vec<(Key, Zval)> = inner.map_entries(|k, v| (k.clone(), v.deref()));
+                let opts: ArraySnapshot<(Key, Zval)> =
+                    inner.map_entries_owned(|k, v| (k.clone(), v.deref()));
                 for (ok, ov) in opts {
                     if let Some(o) = key_bytes(&ok) {
                         set_option_in(vm, ctx, &w, &o, &ov);
