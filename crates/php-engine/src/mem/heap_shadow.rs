@@ -630,4 +630,59 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn boolean_scratch_owners_match_physical_events_at_bin_page_and_huge_boundaries() {
+        use crate::owned_vec::OwnedVec;
+        reset_request();
+        calibrate();
+        for raw in [false, true] {
+            for size in [
+                1,
+                3047,
+                3048,
+                3072,
+                3073,
+                8193,
+                MAX_LARGE - 25,
+                MAX_LARGE + 1,
+                0,
+            ] {
+                if raw {
+                    raw_next();
+                }
+                let scratch = OwnedVec::from_exact_iter((0..size).map(|n| n % 3 == 0));
+                equal();
+                drop(scratch);
+                equal();
+            }
+        }
+    }
+
+    #[test]
+    fn scratch_from_retired_source_captures_current_request_and_compiler_pause() {
+        use crate::array::ZArray;
+        let source = ZArray::from_list((0..129).map(Zval::Long).collect());
+        reset_request();
+        calibrate();
+        let baseline = usage_now();
+        let paused = {
+            let _pause = pause();
+            source.splice_cursor_map(1, 3, 2, true)
+        };
+        assert_eq!(usage_now(), baseline);
+        equal();
+        drop(paused);
+        equal();
+        raw_next();
+        let current = source.splice_cursor_map(1, 3, 2, false);
+        assert!(usage_now() > baseline);
+        equal();
+        drop(current);
+        assert_eq!(usage_now(), baseline);
+        equal();
+        // The old source's physical observer predates this request; only the
+        // owner lane must suppress that stale debit when it is finally freed.
+        drop(source);
+        assert_eq!(usage_now(), baseline);
+    }
 }

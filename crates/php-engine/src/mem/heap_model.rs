@@ -516,4 +516,79 @@ mod tests {
             assert_eq!(opaque.tail, AllocationIdentity::None);
         }
     }
+    #[test]
+    fn pure_scratch_reuse_preserves_repeated_allocation_pages_peaks_and_limits() {
+        let sizes = [
+            0,
+            1,
+            31,
+            3047,
+            3048,
+            3072,
+            3073,
+            4096,
+            8193,
+            MAX_LARGE - 25,
+            MAX_LARGE - 24,
+            MAX_LARGE,
+            MAX_LARGE + 1,
+        ];
+        for infallible in [false, true] {
+            let _infallible = infallible.then(super::super::infallible);
+            for raw in [false, true] {
+                for calibrated in [false, true] {
+                    for bytes in sizes {
+                        let pages = pages_for(zend_size_kind(bytes, raw)).min(CHUNK_PAGES);
+                        for free in [
+                            0,
+                            1,
+                            128,
+                            CHUNK_PAGES - 1,
+                            CHUNK_PAGES,
+                            pages.saturating_sub(1),
+                            pages,
+                        ] {
+                            for limit in [0, CHUNK, CHUNK * 2, usize::MAX] {
+                                let mut initial = Model::new();
+                                initial.reset_request_model();
+                                initial.note_alloc_kind(8192, false, 9.into());
+                                if calibrated {
+                                    initial.calibrate_model();
+                                }
+                                // Production reserves all output before scratch. Existing
+                                // page pressure/limits may come from the rest of the VM.
+                                initial.note_alloc_kind((bytes + 1) * 4, false, 20.into());
+                                initial.values[FREE_PAGES_I] = free;
+                                initial.values[TAIL_FREE_I] = free;
+                                initial.values[LIMIT_I] = limit;
+                                initial.values[OVERFLOW_I] = 0;
+                                initial.values[HARD_TRIED_I] = 0;
+                                initial.reset_peak_model();
+                                let mut held = initial;
+                                if bytes != 0 {
+                                    held.note_alloc_kind(bytes, raw, 1000.into());
+                                    held.note_free_kind(bytes, raw, 1000.into());
+                                }
+                                let mut repeated = initial;
+                                for id in 1000..1008 {
+                                    if bytes != 0 {
+                                        repeated.note_alloc_kind(bytes, raw, id.into());
+                                        repeated.note_free_kind(bytes, raw, id.into());
+                                    }
+                                    // A fixed point after the first cycle proves that
+                                    // any number of further identical cycles is inert.
+                                    assert_eq!(
+                                        repeated.values, held.values,
+                                        "bytes={bytes} raw={raw} free={free} limit={limit} infallible={infallible}"
+                                    );
+                                    assert_eq!(repeated.tail, held.tail);
+                                    assert_eq!(repeated.usage_values(), held.usage_values());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

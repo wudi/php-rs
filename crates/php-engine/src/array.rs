@@ -407,7 +407,7 @@ fn splice_del(undef: &mut [bool], idx: usize, n_used: &mut usize, iter_at: &mut 
 }
 
 fn splice_map_one(
-    data: &[Bucket],
+    undef: &mut [bool],
     packed: bool,
     start: usize,
     offset: i64,
@@ -415,9 +415,7 @@ fn splice_map_one(
     repl: usize,
     ret_used: bool,
 ) -> u32 {
-    let orig_n = data.len();
-    let mut undef: Vec<bool> = data.iter().map(|b| b.val.is_undef()).collect();
-    let mut n_used = orig_n;
+    let mut n_used = undef.len();
     let mut iter_at = start;
     let mut local = splice_lower(iter_at, 0, n_used);
     let mut pos: i64 = 0;
@@ -440,7 +438,7 @@ fn splice_map_one(
         while pos - offset < length && idx < n_used {
             if !undef[idx] {
                 pos += 1;
-                splice_del(&mut undef, idx, &mut n_used, &mut iter_at);
+                splice_del(undef, idx, &mut n_used, &mut iter_at);
                 if packed && idx == local {
                     iter_at = (offset + length) as usize;
                     local = splice_lower(iter_at, local + 1, n_used);
@@ -453,7 +451,7 @@ fn splice_map_one(
         while pos2 - offset < length && idx < n_used {
             if !undef[idx] {
                 pos2 += 1;
-                splice_del(&mut undef, idx, &mut n_used, &mut iter_at);
+                splice_del(undef, idx, &mut n_used, &mut iter_at);
                 if packed && idx == local {
                     iter_at = (offset + length) as usize;
                     local = splice_lower(iter_at, local + 1, n_used);
@@ -744,9 +742,18 @@ impl ArrayBody {
         let n = self.data.len();
         let packed = self.index.is_none();
         let mut map = OwnedVec::with_capacity(n + 1);
+        // The output cannot grow and these scalar computations cannot call
+        // PHP or allocate. Keep one scratch buffer alive across the pure loop;
+        // its first birth/last release preserve the old scratch peak/limits.
+        let mut undef = OwnedVec::from_exact_iter(self.data.iter().map(|b| b.val.is_undef()));
         for start in 0..=n {
+            if start != 0 {
+                for (flag, bucket) in undef.iter_mut().zip(self.data.iter()) {
+                    *flag = bucket.val.is_undef();
+                }
+            }
             map.push(splice_map_one(
-                &self.data, packed, start, offset, length, repl, ret_used,
+                &mut undef, packed, start, offset, length, repl, ret_used,
             ));
         }
         map
@@ -1939,5 +1946,57 @@ mod escaping_bucket_tests {
             table.query(&Key::Int(1), |v| matches!(v, Zval::Long(2))),
             Some(true)
         );
+    }
+}
+
+#[cfg(test)]
+mod splice_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn resetting_shared_scratch_matches_an_independent_fresh_buffer_for_every_cursor() {
+        for n in 0..=6 {
+            for mask in 0..1usize << n {
+                let original: Vec<bool> = (0..n).map(|i| mask & (1 << i) != 0).collect();
+                for packed in [false, true] {
+                    for ret_used in [false, true] {
+                        for offset in 0..=n as i64 {
+                            for length in 0..=n as i64 - offset {
+                                for repl in [0, 1, 3] {
+                                    let mut shared =
+                                        OwnedVec::from_exact_iter(original.iter().copied());
+                                    for start in 0..=n {
+                                        if start != 0 {
+                                            for (flag, original) in shared.iter_mut().zip(&original)
+                                            {
+                                                *flag = *original;
+                                            }
+                                        }
+                                        let mut fresh = original.clone();
+                                        let expected = splice_map_one(
+                                            &mut fresh, packed, start, offset, length, repl,
+                                            ret_used,
+                                        );
+                                        let actual = splice_map_one(
+                                            &mut shared,
+                                            packed,
+                                            start,
+                                            offset,
+                                            length,
+                                            repl,
+                                            ret_used,
+                                        );
+                                        assert_eq!(
+                                            actual, expected,
+                                            "n={n} mask={mask} start={start} offset={offset} length={length} repl={repl} packed={packed} used={ret_used}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
