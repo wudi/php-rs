@@ -167,14 +167,16 @@ pub fn take_overflow() -> Option<usize> {
     heap_shadow::run(Model::take_overflow);
     with_model(Model::take_overflow)
 }
-/// Transitional allocation-owner entry points. Logical identities are odd;
-/// addresses from Counting are alignment multiples and cannot alias them.
-pub(crate) fn charge_owned(size: usize, raw: bool, identity: usize) {
-    note_alloc_kind(size, raw, identity);
+/// Both migrated Rc header kinds fit in a small bin. They cannot be a large
+/// run's tail, so no pointer/logical allocation identity is needed.
+pub(crate) fn charge_header(size: usize, raw: bool) {
+    debug_assert!(zend_size_kind(size, raw) <= MAX_SMALL);
+    note_alloc_kind(size, raw, 0);
 }
 
-pub(crate) fn release_owned(size: usize, raw: bool, identity: usize) {
-    note_free_kind(size, raw, identity);
+pub(crate) fn release_header(size: usize, raw: bool) {
+    debug_assert!(zend_size_kind(size, raw) <= MAX_SMALL);
+    note_free_kind(size, raw, 0);
 }
 
 pub(crate) fn accounting_paused() -> bool {

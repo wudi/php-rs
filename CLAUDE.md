@@ -155,22 +155,36 @@ Cross-cutting details:
   use the existing object pin and a weak bucket-buffer identity plus offset;
   native in-place reuse can change the key there, while growth retires the buffer.
   Direct dynamic writes borrow the object without promoting keeper metadata.
-  Arrays, dynamic symbols and native dimension handlers still use the explicit
-  temporary `Slot::Legacy` pointer variant; this is not the unsafe-free end state.
+  Array, symbol and native WeakMap locations now use safe storage identities
+  and native buffer offsets; the `Slot::Legacy` fallback has been removed.
   New pure array lookups can use `ZArray::query/query_int/query_str`: the closure
   returns a scalar query or an explicit owned copy, and cannot export the bucket
   borrow. PHP callbacks and displaced-value cleanup run after the query. The
   `map_entries` snapshot API similarly collects owned projections without
   exporting key/value borrows or adding PHP copies to existing snapshots.
-  The first consumers are migrated; the old borrowed APIs and plain array body
-  remain until the rest of the shared-storage migration is complete.
+  Array storage and writable locations forbid unsafe code. Their COW, native
+  offset, iterator and callback contracts are in `docs/safe-rust-kernel.md`.
 - GC graph ownership uses typed weak handles; addresses are equality keys, never
   inputs to Rc reconstruction. Temporary read owners end before trial counts
   are sampled. The registry is cleared before callbacks and final payload
   release so weak handles cannot alter unique-array COW or retain headers.
-  Garbage holds keep the established destructor/free order. `vm::gc` denies
-  unsafe code except one explicitly marked internal array-detachment block;
-  that block still needs the safe array-storage migration.
+  Garbage holds keep the established destructor/free order. `vm::gc` now forbids
+  unsafe code and detaches array storage through its safe ownership API.
+- Request accounting uses the safe explicit-state model in `mem/heap_model.rs`.
+  The counting global allocator remains transitional for unmigrated allocations.
+  Reference headers use a move-only four-byte ticket; fixed-size small headers
+  need no pointer identity. String headers keep an eight-byte inline ticket in
+  the existing 16-byte `ZStr`/`StringHandle` layout. It packs a checked 56-bit
+  request epoch and a typed four-bit flag state; the invalid flag discriminants
+  preserve `Zval`'s 16-byte enum layout. There is no per-string ledger entry.
+  `ZStr::rc()` returns an opaque `StringHandle`, so every strong string owner
+  follows the same final-owner Drop policy. COW allocates the Rc header before
+  cloning bytes; an exclusive `into_vec()` transfers the original capacity.
+  Compiler thaw retains handles and restores per-view flags, preserving aliases
+  to current-request constants. Header charges follow payload destruction and
+  cannot debit a later request. Byte-buffer capacity still uses allocator
+  observation and does not yet have that epoch guarantee. The shadow feature,
+  migration evidence, costs and remaining work are in `docs/safe-rust-kernel.md`.
 - `builtins/extensions.rs` owns the static extension identities, versions, PHP module
   order and Zend extension membership. Module introspection, CLI `-m` and Composer's
   platform inventory use this registry; declaration ownership and ordering still come

@@ -367,7 +367,7 @@ fn bind_strings(entry: &Entry, env: &dyn CompileEnv) -> Option<Vec<ZStr>> {
             let Zval::Str(s) = env.ct_eval_const(&binding.name)? else {
                 return None;
             };
-            let ptr = std::rc::Rc::as_ptr(&s.rc()) as usize;
+            let ptr = s.buffer_identity();
             let alias = *aliases.entry(ptr).or_insert(i);
             (s.is_valid_utf8() == binding.utf8
                 && s.is_interned() == binding.interned
@@ -486,7 +486,7 @@ fn freeze_entry(
             .iter()
             .enumerate()
             .map(|(i, (name, s))| {
-                let ptr = std::rc::Rc::as_ptr(&s.rc()) as usize;
+                let ptr = s.buffer_identity();
                 StringBinding {
                     name: name.clone(),
                     utf8: s.is_valid_utf8(),
@@ -723,13 +723,13 @@ mod tests {
         let src = b"<?php echo LEFT, RIGHT;";
         let (first, _) = run(&env, name, src, true).unwrap();
         let entry = lookup(name, src, true).unwrap();
-        let refs = std::rc::Rc::strong_count(&value.rc());
+        let refs = value.rc().rc_count();
         drop(first);
         let (second, _) = run(&env, name, src, true).unwrap();
         assert!(Arc::ptr_eq(&entry, &lookup(name, src, true).unwrap()));
-        assert_eq!(refs, std::rc::Rc::strong_count(&value.rc()));
+        assert_eq!(refs, value.rc().rc_count());
         assert!(second.main.literals.iter().any(|v| match v {
-            Zval::Str(s) => std::rc::Rc::ptr_eq(&s.rc(), &value.rc()),
+            Zval::Str(s) => ZStr::ptr_eq(s, &value),
             _ => false,
         }));
         drop(second);

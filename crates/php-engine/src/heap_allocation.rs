@@ -4,15 +4,72 @@
 
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
+use std::num::NonZeroU64;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // Transitional compatibility amount: the former 64-byte Reference plus its
 // 16-byte Rc header. This is the existing model's request, not sizeof(zend_reference).
 const REFERENCE_REQUEST: usize = 80;
+// The existing Rc<Vec<u8>> allocation: Vec (24) plus its Rc header (16).
+const STRING_HEADER_REQUEST: usize = 40;
 
-static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+// The inline string ticket stores a seven-byte epoch and a typed flag byte.
+// Restricting flags to 0..15 preserves a discriminant niche for the 16-byte
+// Zval enum even while a consumed string handle temporarily holds None.
+const MAX_EPOCH: u64 = u64::MAX >> 8;
+const METADATA_MASK: u8 = 3;
+const RAW: u8 = 4;
+const ARMED: u8 = 8;
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum StringFlags {
+    F0,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    F13,
+    F14,
+    F15,
+}
+impl StringFlags {
+    fn from_bits(bits: u8) -> Self {
+        const VALUES: [StringFlags; 16] = [
+            StringFlags::F0,
+            StringFlags::F1,
+            StringFlags::F2,
+            StringFlags::F3,
+            StringFlags::F4,
+            StringFlags::F5,
+            StringFlags::F6,
+            StringFlags::F7,
+            StringFlags::F8,
+            StringFlags::F9,
+            StringFlags::F10,
+            StringFlags::F11,
+            StringFlags::F12,
+            StringFlags::F13,
+            StringFlags::F14,
+            StringFlags::F15,
+        ];
+        VALUES[usize::from(bits)]
+    }
+    fn bits(self) -> u8 {
+        self as u8
+    }
+}
 
 thread_local! {
     static EPOCH: Cell<u64> = const { Cell::new(0) };
@@ -27,15 +84,15 @@ struct Ledger {
 }
 
 struct Allocation {
-    id: usize,
-    epoch: u64,
-    size: usize,
+    epoch: NonZeroU64,
     raw: bool,
 }
 
 fn next_epoch() -> u64 {
     NEXT_EPOCH
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            n.checked_add(1).filter(|next| *next <= MAX_EPOCH)
+        })
         .expect("heap epoch exhausted")
 }
 
@@ -58,15 +115,14 @@ pub(crate) fn reset_request() {
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        // This reference allocation cannot subtract from a later request heap.
-        if self.epoch == epoch() {
-            crate::mem::release_owned(self.size, self.raw, self.id);
+        // This allocation cannot subtract from a later request heap.
+        if self.epoch.get() == epoch() {
+            crate::mem::release_header(REFERENCE_REQUEST, self.raw);
         }
     }
 }
 
-/// A move-only four-byte owner ticket fits Reference's existing tail space.
-/// Its last-field Drop releases the PHP charge after the payload and sources.
+/// A move-only four-byte reference ticket fits its existing tail space.
 pub(crate) struct ReferenceAllocation {
     index: u32,
     _thread: PhantomData<Rc<()>>,
@@ -77,18 +133,12 @@ impl ReferenceAllocation {
         let index = if crate::mem::accounting_paused() {
             0
         } else {
-            // Odd logical IDs cannot collide with aligned legacy addresses.
-            let id = NEXT_ID
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(2))
-                .expect("allocation identity exhausted");
             let raw = crate::mem::next_is_raw();
             let record = Allocation {
-                id,
-                epoch: epoch(),
-                size: REFERENCE_REQUEST,
+                epoch: NonZeroU64::new(epoch()).unwrap(),
                 raw,
             };
-            crate::mem::charge_owned(record.size, raw, id);
+            crate::mem::charge_header(REFERENCE_REQUEST, raw);
             let _metadata = crate::mem::pause();
             LEDGER.with(|ledger| {
                 let mut ledger = ledger.borrow_mut();
@@ -128,14 +178,90 @@ impl Drop for ReferenceAllocation {
                 let mut ledger = ledger.borrow_mut();
                 let record = ledger.records[self.index as usize - 1]
                     .take()
-                    .expect("one allocation ticket per owner");
+                    .expect("live reference allocation");
                 let _metadata = crate::mem::pause();
                 ledger.free.push(self.index);
-                record
+                Some(record)
             })
-            .ok();
+            .ok()
+            .flatten();
         // Accounting and any cleanup happen outside the ledger borrow.
         drop(record);
+    }
+}
+
+/// Inline string-header accounting. Opaque string handles arm release only
+/// for the last Rc owner, then drop their Rc before this field. Clones are
+/// descriptor copies, not additional allocation charges or ledger entries.
+/// Two caller metadata bits share the existing eight-byte handle tail.
+pub(crate) struct StringAllocation {
+    epoch: [u8; 7],
+    flags: StringFlags,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl StringAllocation {
+    // Construction starts armed so a failed initialization releases its charge.
+    // The completed string handle disarms it until its final-owner Drop.
+    pub(crate) fn new() -> Self {
+        let (current, flags) = if crate::mem::accounting_paused() {
+            (0, 0)
+        } else {
+            let current = epoch();
+            let raw = crate::mem::next_is_raw();
+            crate::mem::charge_header(STRING_HEADER_REQUEST, raw);
+            (current, (if raw { RAW } else { 0 }) | ARMED)
+        };
+        let bytes = current.to_le_bytes();
+        Self {
+            epoch: [
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+            ],
+            flags: StringFlags::from_bits(flags),
+            _thread: PhantomData,
+        }
+    }
+    fn recorded_epoch(&self) -> u64 {
+        let b = self.epoch;
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], 0])
+    }
+    pub(crate) fn is_tracked(&self) -> bool {
+        self.epoch != [0; 7]
+    }
+    pub(crate) fn physical_scope(&self) -> crate::mem::OwnedAllocationScope {
+        crate::mem::owned_allocation_scope(self.is_tracked())
+    }
+    pub(crate) fn arm(&mut self) {
+        if self.is_tracked() {
+            self.flags = StringFlags::from_bits(self.flags.bits() | ARMED);
+        }
+    }
+    pub(crate) fn disarm(&mut self) {
+        self.flags = StringFlags::from_bits(self.flags.bits() & !ARMED);
+    }
+    pub(crate) fn metadata(&self) -> u8 {
+        self.flags.bits() & METADATA_MASK
+    }
+    pub(crate) fn set_metadata(&mut self, bits: u8) {
+        debug_assert_eq!(bits & !METADATA_MASK, 0);
+        self.flags =
+            StringFlags::from_bits((self.flags.bits() & !METADATA_MASK) | (bits & METADATA_MASK));
+    }
+}
+impl Clone for StringAllocation {
+    fn clone(&self) -> Self {
+        Self {
+            epoch: self.epoch,
+            flags: StringFlags::from_bits(self.flags.bits() & !ARMED),
+            _thread: PhantomData,
+        }
+    }
+}
+impl Drop for StringAllocation {
+    fn drop(&mut self) {
+        if self.flags.bits() & ARMED != 0 && self.recorded_epoch() == epoch() {
+            crate::mem::release_header(STRING_HEADER_REQUEST, self.flags.bits() & RAW != 0);
+        }
     }
 }
 
@@ -143,6 +269,38 @@ impl Drop for ReferenceAllocation {
 mod tests {
     use super::*;
     use crate::zval::{ZRef, Zval};
+
+    #[test]
+    fn string_flag_states_preserve_typed_discriminants() {
+        for bits in 0..16 {
+            assert_eq!(StringFlags::from_bits(bits).bits(), bits);
+        }
+        assert_eq!(std::mem::size_of::<StringFlags>(), 1);
+        assert_eq!(std::mem::size_of::<StringAllocation>(), 8);
+    }
+
+    #[test]
+    fn inline_epochs_and_per_view_flags_roundtrip_without_arming_clones() {
+        for current in [1, 255, 256, 1 << 32, MAX_EPOCH] {
+            let bytes = current.to_le_bytes();
+            let mut allocation = StringAllocation {
+                epoch: [
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+                ],
+                flags: StringFlags::F0,
+                _thread: PhantomData,
+            };
+            for bits in 0..4 {
+                allocation.set_metadata(bits);
+                assert_eq!(allocation.recorded_epoch(), current);
+                assert_eq!(allocation.metadata(), bits);
+                let cloned = allocation.clone();
+                assert_eq!(cloned.recorded_epoch(), current);
+                assert_eq!(cloned.metadata(), bits);
+                assert_eq!(cloned.flags.bits() & ARMED, 0);
+            }
+        }
+    }
 
     #[test]
     fn reference_charge_ends_with_payload_even_when_weak_headers_survive() {
@@ -183,6 +341,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<crate::zval::Reference>(), 64);
         assert_eq!(std::mem::size_of::<ZRef>(), 8);
         assert_eq!(REFERENCE_REQUEST, 80);
+        // Reference rows need only a nonzero epoch and the original allocation kind.
+        assert_eq!(std::mem::size_of::<Option<Allocation>>(), 16);
     }
 
     #[test]

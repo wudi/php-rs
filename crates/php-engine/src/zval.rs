@@ -5,8 +5,6 @@
 
 use std::cell::RefCell;
 use std::fmt;
-use std::mem::ManuallyDrop;
-use std::ptr::NonNull;
 use std::rc::Rc;
 
 use crate::array::ZArray;
@@ -14,40 +12,102 @@ use crate::object::ZObj;
 use crate::read_pin::ReadPin;
 use crate::resource::Resource;
 
-const ZSTR_VALID_UTF8: usize = 1 << 0;
-const ZSTR_INTERNED: usize = 1 << 1;
-const ZSTR_FLAG_MASK: usize = ZSTR_VALID_UTF8 | ZSTR_INTERNED;
+/// A refcounted, copy-on-write byte string (`zend_string`).
+#[derive(Clone)]
+pub struct ZStr(StringHandle);
 
-/// A refcounted, copy-on-write byte string (`zend_string`), packed into a
-/// single tagged `Rc<Vec<u8>>` pointer so `size_of::<ZStr>() == 8` and
-/// `size_of::<Zval>() == 16`.
-///
-/// `Vec<u8>` is pointer-aligned (>= 8 bytes on 64-bit), so the low two bits
-/// of `Rc::into_raw` are always zero and carry `IS_STR_VALID_UTF8` / `IS_STR_INTERNED`.
-pub struct ZStr(NonNull<Vec<u8>>);
+/// An opaque strong owner of shared bytes. The inline allocation ticket also
+/// carries ZStr's two per-view flags, keeping both handle types 16 bytes.
+#[derive(Clone)]
+pub struct StringHandle {
+    // None exists only while a consumed handle transfers its Vec out.
+    bytes: Option<Rc<Vec<u8>>>,
+    // Field order matters: last-owner release follows Rc/payload destruction.
+    allocation: crate::heap_allocation::StringAllocation,
+}
 
-impl Clone for ZStr {
-    #[inline(always)]
-    fn clone(&self) -> Self {
-        // SAFETY: `self.raw_ptr()` is a live `Rc<Vec<u8>>` pointer.
-        unsafe { Rc::increment_strong_count(self.raw_ptr()) };
-        ZStr(self.0)
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<ZStr>() == 16);
+    assert!(std::mem::size_of::<StringHandle>() == 16);
+    assert!(std::mem::size_of::<Zval>() == 16);
+};
+
+impl StringHandle {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        let mut allocation = crate::heap_allocation::StringAllocation::new();
+        let _physical = allocation.physical_scope();
+        let bytes = Rc::new(bytes);
+        allocation.disarm();
+        Self {
+            bytes: Some(bytes),
+            allocation,
+        }
+    }
+    fn copy_from(source: &Vec<u8>) -> Self {
+        let mut allocation = crate::heap_allocation::StringAllocation::new();
+        let _physical = allocation.physical_scope();
+        // Like Rc::make_mut, allocate the header before cloning its payload.
+        // new_cyclic provides safe in-place initialization; its Weak is unused
+        // and never escapes, so the completed handle has no weak observers.
+        let bytes = Rc::new_cyclic(|_| Vec::clone(source));
+        allocation.disarm();
+        Self {
+            bytes: Some(bytes),
+            allocation,
+        }
+    }
+    fn buffer(&self) -> &Rc<Vec<u8>> {
+        self.bytes.as_ref().expect("live string handle")
+    }
+    pub fn identity(&self) -> usize {
+        Rc::as_ptr(self.buffer()) as usize
+    }
+    pub fn rc_count(&self) -> usize {
+        Rc::strong_count(self.buffer())
+    }
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        Rc::ptr_eq(a.buffer(), b.buffer())
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        self.buffer()
+    }
+    fn make_mut(&mut self) -> &mut Vec<u8> {
+        if self.rc_count() > 1 {
+            *self = Self::copy_from(self.buffer());
+        }
+        // Opaque handles expose neither raw Rc owners nor Weak observers.
+        Rc::get_mut(self.bytes.as_mut().unwrap()).expect("exclusive string buffer")
+    }
+    fn into_vec(mut self) -> Vec<u8> {
+        let bytes = self.bytes.take().unwrap();
+        let exclusive = Rc::strong_count(&bytes) == 1;
+        let bytes = Rc::try_unwrap(bytes).unwrap_or_else(|rc| (*rc).clone());
+        // try_unwrap has retired this header; the Vec itself moves on.
+        if exclusive {
+            self.allocation.arm();
+        }
+        bytes
     }
 }
 
-impl Drop for ZStr {
-    #[inline(always)]
+impl Drop for StringHandle {
     fn drop(&mut self) {
-        // SAFETY: `self` owns one strong reference to `self.raw_ptr()`.
-        unsafe { Rc::decrement_strong_count(self.raw_ptr()) };
+        if self.allocation.is_tracked()
+            && self
+                .bytes
+                .as_ref()
+                .is_some_and(|bytes| Rc::strong_count(bytes) == 1)
+        {
+            self.allocation.arm();
+        }
     }
 }
 
 impl Default for ZStr {
-    #[inline]
     fn default() -> Self {
-        thread_local!(static DEFAULT_EMPTY: ZStr = ZStr::from_parts(Rc::new(Vec::new()), false, false));
-        DEFAULT_EMPTY.with(|e| e.clone())
+        // Preserve the original derived Default's false UTF8/interned flags.
+        Self::with_flags(Vec::new(), false, false)
     }
 }
 
@@ -57,188 +117,98 @@ pub fn prefix_nul(b: &[u8]) -> &[u8] {
 }
 
 impl ZStr {
-    #[inline(always)]
-    fn from_parts(rc: Rc<Vec<u8>>, valid_utf8: bool, interned: bool) -> Self {
-        let raw = Rc::into_raw(rc) as *mut Vec<u8>;
-        debug_assert!(raw.addr() & ZSTR_FLAG_MASK == 0);
-        let flags = (valid_utf8 as usize) | ((interned as usize) << 1);
-        // SAFETY: `raw` is non-null from `Rc::into_raw`; `map_addr` preserves provenance.
-        ZStr(unsafe { NonNull::new_unchecked(raw.map_addr(|a| a | flags)) })
-    }
-
-    #[inline(always)]
-    fn raw_ptr(&self) -> *const Vec<u8> {
-        self.0.as_ptr().map_addr(|a| a & !ZSTR_FLAG_MASK) as *const Vec<u8>
-    }
-
-    #[inline(always)]
-    fn set_flags(&mut self, valid_utf8: bool, interned: bool) {
-        let flags = (valid_utf8 as usize) | ((interned as usize) << 1);
-        // SAFETY: clearing/setting low tag bits on a non-null aligned pointer stays non-null.
-        self.0 = unsafe {
-            NonNull::new_unchecked(self.0.as_ptr().map_addr(|a| (a & !ZSTR_FLAG_MASK) | flags))
-        };
-    }
-
     /// Rebuild an immutable compiler-template string with its original flags.
-    /// The caller supplies a request-local buffer, either freshly instantiated
-    /// or explicitly bound to a validated current-request constant.
-    pub(crate) fn from_template(bytes: Rc<Vec<u8>>, valid_utf8: bool, interned: bool) -> Self {
-        Self::from_parts(bytes, valid_utf8, interned)
+    /// The caller supplies a request-local shared handle or validated binding.
+    pub(crate) fn from_template(mut bytes: StringHandle, valid_utf8: bool, interned: bool) -> Self {
+        bytes
+            .allocation
+            .set_metadata(u8::from(valid_utf8) | (u8::from(interned) << 1));
+        Self(bytes)
     }
-
-    #[inline]
+    fn with_flags(bytes: Vec<u8>, valid_utf8: bool, interned: bool) -> Self {
+        Self::from_template(StringHandle::new(bytes), valid_utf8, interned)
+    }
     pub fn new(v: Vec<u8>) -> ZStr {
-        // the interned empty string carries IS_STR_VALID_UTF8
         let valid = v.is_empty();
-        Self::from_parts(Rc::new(v), valid, false)
+        Self::with_flags(v, valid, false)
     }
     /// A string known to be valid UTF-8 (`IS_STR_VALID_UTF8`).
-    #[inline]
     pub fn new_valid_utf8(v: Vec<u8>) -> ZStr {
-        Self::from_parts(Rc::new(v), true, false)
+        Self::with_flags(v, true, false)
     }
-    #[inline]
     pub fn from_slice(b: &[u8]) -> ZStr {
-        // the interned empty string carries IS_STR_VALID_UTF8
-        Self::from_parts(Rc::new(b.to_vec()), b.is_empty(), false)
+        Self::with_flags(b.to_vec(), b.is_empty(), false)
     }
-    #[inline]
     pub fn empty() -> ZStr {
-        thread_local!(static EMPTY: ZStr = ZStr::from_parts(Rc::new(Vec::new()), true, false));
+        thread_local!(static EMPTY: ZStr = ZStr::with_flags(Vec::new(), true, false));
         EMPTY.with(|e| e.clone())
     }
-    /// Zend's static interned empty string (`ZSTR_EMPTY_ALLOC()`).
-    #[inline]
-    pub fn interned_empty() -> ZStr {
-        thread_local! {
-            static INTERNED_EMPTY: ZStr = {
-                let _pause = crate::mem::pause();
-                ZStr::from_parts(Rc::new(Vec::new()), true, true)
-            };
-        }
-        INTERNED_EMPTY.with(|e| e.clone())
-    }
-    /// Zend's static 256-entry interned one-byte string table (`ZSTR_CHAR(b)`).
-    /// Zero heap allocation per `$str[$i]` fetch and exact `interned` parity with PHP 8.5.
-    #[inline]
-    pub fn one_byte(b: u8) -> ZStr {
-        thread_local! {
-            static CHARS: [ZStr; 256] = {
-                let _pause = crate::mem::pause();
-                std::array::from_fn(|i| ZStr::interned(Rc::new(vec![i as u8])))
-            };
-        }
-        CHARS.with(|t| t[b as usize].clone())
-    }
-    /// `zend_string_finit_fast`: the empty string and one-byte strings are
-    /// interned, longer ones are ordinary strings.
+    /// Empty and one-byte strings are interned (`zend_string_finit_fast`).
     pub fn finit_fast(v: Vec<u8>) -> ZStr {
-        match v.as_slice() {
-            [] => ZStr::interned_empty(),
-            [b] => ZStr::one_byte(*b),
-            _ => ZStr::new(v),
+        if v.len() <= 1 {
+            let valid = v.first().is_none_or(|c| *c < 0x80);
+            Self::with_flags(v, valid, true)
+        } else {
+            Self::new(v)
         }
     }
-    /// `ZSTR_IS_VALID_UTF8`: a flag on the string, copied along with it.
-    #[inline(always)]
+    #[inline]
     pub fn is_valid_utf8(&self) -> bool {
-        (self.0.as_ptr().addr() & ZSTR_VALID_UTF8) != 0
+        self.0.allocation.metadata() & 1 != 0
     }
-    #[inline(always)]
+    #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        // SAFETY: `self.raw_ptr()` points to a live `Vec<u8>` owned by this `Rc`.
-        unsafe { (*self.raw_ptr()).as_slice() }
+        self.0.as_bytes()
     }
-    /// Mutable access, separating first if shared (`zend_string_separate`).
+    /// Mutable access separates shared bytes and clears both per-view flags.
     #[inline]
     pub fn make_mut(&mut self) -> &mut Vec<u8> {
-        let ptr = self.raw_ptr();
-        // Check uniqueness without taking ownership of the Rc (panic-safe).
-        let unique = {
-            let md = ManuallyDrop::new(unsafe { Rc::from_raw(ptr) });
-            Rc::strong_count(&md) == 1 && Rc::weak_count(&md) == 0
-        };
-        if !unique {
-            let cloned = unsafe { (*ptr).clone() };
-            *self = Self::from_parts(Rc::new(cloned), false, false);
-        } else {
-            // the result is never an interned string (`zend_string_separate`
-            // allocates a copy), so drop both flags
-            self.set_flags(false, false);
-        }
-        // SAFETY: `self` is now the sole strong/weak owner of `self.raw_ptr()`.
-        unsafe { &mut *(self.raw_ptr() as *mut Vec<u8>) }
+        self.0.allocation.set_metadata(0);
+        self.0.make_mut()
     }
-    /// String concatenation carries UTF-8 validity when both operands have it.
     pub(crate) fn append(&mut self, suffix: &Self) {
         if self.is_empty() {
             *self = suffix.clone();
         } else if !suffix.is_empty() {
             let valid = self.is_valid_utf8() && suffix.is_valid_utf8();
             self.make_mut().extend_from_slice(suffix);
-            self.set_flags(valid, false);
+            self.0.allocation.set_metadata(u8::from(valid));
         }
     }
     pub fn into_vec(self) -> Vec<u8> {
-        let md = ManuallyDrop::new(self);
-        // SAFETY: `md` transfers its one strong reference into `Rc::from_raw`.
-        let rc = unsafe { Rc::from_raw(md.raw_ptr()) };
-        Rc::try_unwrap(rc).unwrap_or_else(|rc| (*rc).clone())
+        self.0.into_vec()
     }
-    #[inline(always)]
     pub fn ptr_eq(a: &ZStr, b: &ZStr) -> bool {
-        std::ptr::eq(a.raw_ptr(), b.raw_ptr())
+        StringHandle::ptr_eq(&a.0, &b.0)
     }
-    /// How many zvals share these bytes (`Z_REFCOUNT_P` on a `zend_string`).
-    #[inline]
     pub fn rc_count(&self) -> usize {
-        let md = ManuallyDrop::new(unsafe { Rc::from_raw(self.raw_ptr()) });
-        Rc::strong_count(&md)
+        self.0.rc_count()
     }
-    /// The shared byte buffer, for `ZStr::interned`.
-    #[inline]
-    pub fn rc(&self) -> Rc<Vec<u8>> {
-        let ptr = self.raw_ptr();
-        // SAFETY: incrementing strong count creates a new owned `Rc` handle.
-        unsafe {
-            Rc::increment_strong_count(ptr);
-            Rc::from_raw(ptr)
-        }
+    /// A shared byte owner, suitable for interning and compiler bindings.
+    pub fn rc(&self) -> StringHandle {
+        self.0.clone()
     }
-    /// Raw pointer to the underlying immutable `Vec<u8>` buffer for read-only JIT pinning.
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    pub(crate) fn as_vec_ptr(&self) -> *const Vec<u8> {
-        self.raw_ptr()
+    pub(crate) fn buffer_identity(&self) -> usize {
+        self.0.identity()
     }
-    /// Mark these bytes as one of Zend's interned strings.
-    pub fn interned(rc: Rc<Vec<u8>>) -> ZStr {
-        // Zend flags only the empty string, the ASCII one-char strings and
-        // the known strings IS_STR_VALID_UTF8 (zend_string.c:105)
-        let valid = rc.len() <= 1 && rc.first().is_none_or(|c| *c < 0x80);
-        Self::from_parts(rc, valid, true)
+    pub fn interned(rc: StringHandle) -> ZStr {
+        let bytes = rc.as_bytes();
+        let valid = bytes.len() <= 1 && bytes.first().is_none_or(|c| *c < 0x80);
+        Self::from_template(rc, valid, true)
     }
-    /// `Z_REFCOUNTED_P`: an interned string has no refcount to print.
-    #[inline(always)]
     pub fn is_interned(&self) -> bool {
-        (self.0.as_ptr().addr() & ZSTR_INTERNED) != 0
+        self.0.allocation.metadata() & 2 != 0
     }
-    /// Lossy UTF-8 view for messages.
     pub fn to_string_lossy(&self) -> String {
-        String::from_utf8_lossy(self.as_bytes()).into_owned()
+        String::from_utf8_lossy(self).into_owned()
     }
-    /// A `%s` argument in a diagnostic: Zend prints the bytes up to the first
-    /// NUL (anonymous class names carry their file after one).
     pub fn c_str(&self) -> String {
-        let bytes = self.as_bytes();
-        let end = bytes.iter().position(|&c| c == 0).unwrap_or(bytes.len());
-        String::from_utf8_lossy(&bytes[..end]).into_owned()
+        let end = self.iter().position(|&c| c == 0).unwrap_or(self.len());
+        String::from_utf8_lossy(&self[..end]).into_owned()
     }
     pub fn to_ascii_lowercase(&self) -> ZStr {
-        let bytes = self.as_bytes();
-        if bytes.iter().any(|c| c.is_ascii_uppercase()) {
-            ZStr::new(bytes.to_ascii_lowercase())
+        if self.iter().any(|c| c.is_ascii_uppercase()) {
+            Self::new(self.as_bytes().to_ascii_lowercase())
         } else {
             self.clone()
         }
@@ -247,29 +217,26 @@ impl ZStr {
 
 impl std::ops::Deref for ZStr {
     type Target = [u8];
-    #[inline(always)]
+    #[inline]
     fn deref(&self) -> &[u8] {
         self.as_bytes()
     }
 }
 
 impl PartialEq for ZStr {
-    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        ZStr::ptr_eq(self, other) || self.as_bytes() == other.as_bytes()
+        Self::ptr_eq(self, other) || self.as_bytes() == other.as_bytes()
     }
 }
 impl Eq for ZStr {}
 
 impl std::hash::Hash for ZStr {
-    #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.as_bytes().hash(state)
     }
 }
 
 impl std::borrow::Borrow<[u8]> for ZStr {
-    #[inline(always)]
     fn borrow(&self) -> &[u8] {
         self.as_bytes()
     }
@@ -277,7 +244,7 @@ impl std::borrow::Borrow<[u8]> for ZStr {
 
 impl fmt::Debug for ZStr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", String::from_utf8_lossy(self.as_bytes()))
+        write!(f, "{:?}", String::from_utf8_lossy(self))
     }
 }
 
@@ -390,47 +357,22 @@ impl ZRef {
     }
 }
 
-/// Explicit discriminant byte tags for `#[repr(C, u8)] enum Zval`, read
-/// directly by the Cranelift Tier-11 Hybrid JIT at byte offset 0 of each slot
-/// (with payload at byte offset 8, total size 16 bytes).
-pub mod ztag {
-    pub const UNDEF: u8 = 0;
-    pub const NULL: u8 = 1;
-    pub const BOOL: u8 = 2;
-    pub const LONG: u8 = 3;
-    pub const DOUBLE: u8 = 4;
-    pub const STR: u8 = 5;
-    pub const ARR: u8 = 6;
-    pub const OBJ: u8 = 7;
-    pub const REF: u8 = 8;
-    pub const RESOURCE: u8 = 9;
-}
-
 /// The PHP value (`zval`). `Undef` marks unset CVs, holes and uninitialized
 /// typed properties, exactly like `IS_UNDEF`.
-#[repr(C, u8)]
 #[derive(Clone, Default)]
 pub enum Zval {
     #[default]
-    Undef = ztag::UNDEF,
-    Null = ztag::NULL,
-    Bool(bool) = ztag::BOOL,
-    Long(i64) = ztag::LONG,
-    Double(f64) = ztag::DOUBLE,
-    Str(ZStr) = ztag::STR,
-    Arr(Rc<ZArray>) = ztag::ARR,
-    Obj(ZObj) = ztag::OBJ,
-    Ref(ZRef) = ztag::REF,
-    Resource(Rc<Resource>) = ztag::RESOURCE,
+    Undef,
+    Null,
+    Bool(bool),
+    Long(i64),
+    Double(f64),
+    Str(ZStr),
+    Arr(Rc<ZArray>),
+    Obj(ZObj),
+    Ref(ZRef),
+    Resource(Rc<Resource>),
 }
-
-#[cfg(target_pointer_width = "64")]
-const _: () = {
-    assert!(std::mem::size_of::<ZStr>() == 8);
-    assert!(std::mem::size_of::<Option<ZStr>>() == 8);
-    assert!(std::mem::size_of::<Zval>() == 16);
-    assert!(std::mem::align_of::<Zval>() == 8);
-};
 
 /// `IS_*` type codes, for `zend_get_type_by_const` style dispatch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -641,5 +583,143 @@ impl From<ZArray> for Zval {
 impl From<ZObj> for Zval {
     fn from(o: ZObj) -> Zval {
         Zval::Obj(o)
+    }
+}
+
+#[cfg(test)]
+mod string_storage_tests {
+    use super::*;
+
+    #[test]
+    fn exported_handles_share_the_original_owner_and_release_on_last_drop() {
+        crate::mem::calibrate();
+        let before = crate::mem::usage_now();
+        let value = ZStr::from_slice(b"retained bytes");
+        let charged = crate::mem::usage_now();
+        let handle = value.rc();
+        let second = handle.clone();
+        assert_eq!(value.rc_count(), 3);
+        assert_eq!(handle.rc_count(), 3);
+        assert_eq!(value.buffer_identity(), handle.identity());
+        assert!(StringHandle::ptr_eq(&handle, &second));
+        assert_eq!(crate::mem::usage_now(), charged);
+        drop(value);
+        drop(handle);
+        assert_eq!(second.as_bytes(), b"retained bytes");
+        assert_eq!(second.rc_count(), 1);
+        assert_eq!(crate::mem::usage_now(), charged);
+        drop(second);
+        assert_eq!(crate::mem::usage_now(), before);
+    }
+
+    #[test]
+    fn copy_on_write_preserves_original_capacity_bytes_and_flags() {
+        let mut bytes = Vec::with_capacity(64);
+        bytes.extend_from_slice(b"abc");
+        let original = ZStr::new_valid_utf8(bytes);
+        let handle = original.rc();
+        let mut copy = original.clone();
+        assert!(ZStr::ptr_eq(&original, &copy));
+        assert_eq!(copy.make_mut().capacity(), 3);
+        copy.make_mut().push(b'd');
+        assert_eq!(original.as_bytes(), b"abc");
+        assert_eq!(handle.as_bytes(), b"abc");
+        assert_eq!(copy.as_bytes(), b"abcd");
+        assert!(!ZStr::ptr_eq(&original, &copy));
+        assert!(original.is_valid_utf8());
+        assert!(!copy.is_valid_utf8());
+        drop(handle);
+        assert_eq!(original.into_vec().capacity(), 64);
+    }
+
+    #[test]
+    fn exclusive_transfer_moves_payload_and_releases_only_the_header() {
+        crate::mem::calibrate();
+        let before = crate::mem::usage_now();
+        let mut bytes = Vec::with_capacity(64);
+        bytes.extend_from_slice(b"abc");
+        let payload = crate::mem::usage_now();
+        let string = ZStr::new(bytes);
+        assert_eq!(crate::mem::usage_now() - payload, 36);
+        let pointer = string.as_bytes().as_ptr();
+        let bytes = string.into_vec();
+        assert_eq!(bytes.as_ptr(), pointer);
+        assert_eq!(bytes.capacity(), 64);
+        assert_eq!(crate::mem::usage_now(), payload);
+        drop(bytes);
+        assert_eq!(crate::mem::usage_now(), before);
+    }
+
+    #[test]
+    fn shared_transfer_clones_exact_length_without_retiring_other_handles() {
+        let mut bytes = Vec::with_capacity(64);
+        bytes.extend_from_slice(b"abc");
+        let string = ZStr::new(bytes);
+        let handle = string.rc();
+        let pointer = string.as_bytes().as_ptr();
+        let bytes = string.into_vec();
+        assert_ne!(bytes.as_ptr(), pointer);
+        assert_eq!(bytes.capacity(), 3);
+        assert_eq!(handle.as_bytes(), b"abc");
+        assert_eq!(handle.rc_count(), 1);
+    }
+
+    #[test]
+    fn constructors_preserve_flags_and_native_layouts() {
+        assert_eq!(std::mem::size_of::<ZStr>(), 16);
+        assert_eq!(std::mem::size_of::<Zval>(), 16);
+        assert_eq!(std::mem::size_of::<StringHandle>(), 16);
+        assert_eq!(
+            std::mem::size_of::<crate::heap_allocation::StringAllocation>(),
+            8
+        );
+        assert!(!ZStr::default().is_valid_utf8());
+        assert!(ZStr::empty().is_valid_utf8());
+        assert!(ZStr::new(Vec::new()).is_valid_utf8());
+        assert!(ZStr::finit_fast(vec![b'a']).is_valid_utf8());
+        assert!(ZStr::finit_fast(vec![b'a']).is_interned());
+        assert!(!ZStr::finit_fast(vec![0xff]).is_valid_utf8());
+        assert!(ZStr::finit_fast(vec![0xff]).is_interned());
+        let value = ZStr::new_valid_utf8(b"shared".to_vec());
+        let interned = ZStr::interned(value.rc());
+        assert!(ZStr::ptr_eq(&value, &interned));
+        assert!(!interned.is_valid_utf8());
+        assert!(interned.is_interned());
+        assert!(value.is_valid_utf8());
+        assert!(!value.is_interned());
+    }
+
+    #[test]
+    fn header_owners_preserve_pause_and_one_shot_raw_kinds() {
+        crate::mem::calibrate();
+        let before = crate::mem::usage_now();
+        let excluded = {
+            let _compiler = crate::mem::pause();
+            ZStr::new(Vec::new())
+        };
+        assert_eq!(crate::mem::usage_now(), before);
+        drop(excluded);
+        crate::mem::raw_next();
+        let raw = ZStr::new(Vec::new());
+        assert_eq!(crate::mem::usage_now() - before, 20);
+        let ordinary = ZStr::new(Vec::new());
+        assert_eq!(crate::mem::usage_now() - before, 20 + 36);
+        drop(raw);
+        drop(ordinary);
+        assert_eq!(crate::mem::usage_now(), before);
+    }
+
+    #[test]
+    fn old_request_string_headers_do_not_debit_the_current_request() {
+        let old = ZStr::new(Vec::new());
+        let handle = old.rc();
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let current = ZStr::new(Vec::new());
+        let live = crate::mem::usage_now();
+        drop(old);
+        drop(handle);
+        assert_eq!(crate::mem::usage_now(), live);
+        drop(current);
     }
 }
