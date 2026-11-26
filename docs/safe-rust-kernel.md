@@ -2621,6 +2621,124 @@ samples do not isolate the cause of timing changes.
 | Linux fileinfo storage/detection | 3623.40 | 3602.74 |
 | Linux fileinfo CDF | 6785.57 | 7015.74 |
 
+Checkpoint 33 removes database parsing's raw Rust input/path cursors. Loader
+arguments use `Option<&CStr>` / bounded pathname pairs; offsets, modifiers, values,
+strength annotations, conditions, directive arguments and descriptions advance
+borrowed `CStr` suffixes. Null sentinels become `Option`, not reconstructed
+references. Native byte classification remains locale-dependent where it was
+before, while rule whitespace retains its existing explicit ASCII definition.
+The offset parser separately retains the final numeric-end byte used by legacy
+diagnostics, even when the returned suffix has advanced beyond indirect syntax.
+
+`database_native.rs` denies unsafe with local exceptions for actual `strtol`,
+`strtoul`, `strtoull`, `strtod`, GUID `sscanf`, access and thread-local errno ABI
+operations. Its Rust conversion helper validates a returned native end address
+against the original string's start and terminating NUL before constructing a safe
+suffix by indexing. It does not dereference the end pointer or reconstruct a
+CStr from raw Rust storage. The internal conversion callback receives an ordinary
+mutable reference to the end slot. Checked numeric conversions clear/capture
+errno; unchecked offset/modifier/factor conversions preserve their old native
+errno behavior without adding TLS reads. GUID output uses separately bounded
+field addresses, preserving scanf widths and native integer layout; the parser
+still advances the fixed 36 bytes only after its existing length check.
+
+Native overflow preserves the original input cursor, while successful integer
+parsing consumes the existing optional unsigned/size suffix exactly once. String
+escapes retain their byte values and the trailing-backslash behavior. Typed rule
+arrays and line buffers use bounded `c_text` views instead of `CStr::from_ptr`.
+The existing host qsort remains: equal roots can carry distinct continuations,
+and switching to a Rust unstable sort would not guarantee the same equal-key
+permutation. This is actual C sort interoperability, not a new C shim hiding
+parser pointer arithmetic. Static native diagnostic varargs still need a narrower,
+compiler-enforced ABI boundary in the mixed parser module.
+
+Seven new Rust tests exercise numeric tails, no-conversion and ERANGE, preserved
+errno, invalid foreign end addresses (null/before/after the input), every prefix
+of representative offset/escape expressions, offset diagnostic-end markers and
+compiled-header diagnostic bytes. Three PHP cases add malformed cursor boundaries,
+identical-root continuation ordering and fallback from four malformed compiled
+headers. The header diagnostics also have direct Rust assertions because a
+successful text fallback hides the stored compiled-header error from PHP.
+
+A raw diagnostic probe found a pre-existing extra trailing newline in the reference's
+`missing range; defaulting to 100` warning: the unmodified checkpoint-32 binary
+emits 1408 bytes versus reference 1409. The new PHP cursor case follows the existing
+`database_modifiers.php` handler's newline trimming; the raw probe is retained
+separately so that this existing diagnostic discrepancy remains visible.
+Two independent reviews found no concrete cursor, lifetime or native-signature
+regression. Across fileinfo and its children, lexical `unsafe {` sites decrease
+228 to 137, unsafe functions 21 to one (the C qsort callback), and `from_ptr` calls
+18 to one (the existing native strerror comparison test). These counts include
+tests and do not assert that the whole interpreter kernel is unsafe-free.
+
+Checkpoint 33 macOS gates pass 1089 local differential cases, 45 focused fileinfo
+cases, 228 shadow-accounting engine tests, 915 workspace tests (two ignored),
+and the reduced-provider all-targets check, with zero compiler warnings. The
+initial 161-response HTTP corpus also passes; the three new cases are added to
+the persistent-worker corpus for expanded validation. The fileinfo PHPT corpus
+remains 64 passed / 0 failed / 1 skipped / 0 stale on both checkpoint 32 and 33,
+with no per-test verdict changes. The saved macOS executable SHA-256 is
+`b298395c7dfe563767fb451c3c6f831d1d4e71cfcb40ffbc2db2e498d76c5ffb`.
+
+macOS ns/op, best of five, in two sequential baseline/candidate pairs, using the
+synced checkpoint-32 executable as baseline:
+
+| Benchmark | Checkpoint 32 first / repeat | Checkpoint 33 first / repeat |
+| --- | --- | --- |
+| Empty opcode loop | 16.78 / 16.66 | 16.38 / 16.51 |
+| Function call | 148.60 / 149.34 | 147.84 / 148.82 |
+| Array write | 76.67 / 76.00 | 74.64 / 75.59 |
+| Property write | 72.74 / 72.19 | 72.61 / 71.73 |
+| Object-cycle GC | 2774.60 / 2821.25 | 2829.20 / 2831.85 |
+| Array-cycle GC | 1506.40 / 1505.65 | 1503.20 / 1525.90 |
+| Fiber switch | 578.60 / 583.45 | 577.69 / 573.92 |
+| Fileinfo storage/detection | 3984.40 / 3944.40 | 3976.90 / 3949.55 |
+| Fileinfo construction | 560.70 / 563.40 | 566.50 / 565.10 |
+| Fileinfo custom loading | 23934.00 / 24092.00 | 24196.00 / 24446.00 |
+| Fileinfo CDF | 6503.50 / 6517.70 | 6483.80 / 6522.90 |
+
+PHP-visible memory tuples remain 7060 / 7108 / 6892 / 528868 for storage and
+516384 / 516620 / 516432 / 604372 for CDF. Three-process macOS storage RSS spans
+25,919,488–26,099,712 baseline and 25,968,640–26,214,400 candidate bytes; CDF
+spans 26,361,856–26,624,000 and 26,296,320–26,558,464 bytes. These samples overlap;
+they do not prove zero physical-memory cost. Custom loading is about 1–1.5%
+slower in these samples; replacing raw cursors is not assumed to be cost-free.
+
+Final checkpoint-33 validation also passes 17 optimized native-extension ABI
+tests, 228 optimized shadow-accounting engine tests on Linux, 91 Linux focused
+cases, and the expanded 170-response HTTP corpus on both platforms. All default,
+reduced-provider and platform compiler logs contain zero warnings. The raw
+trailing-newline discrepancy is unchanged on Linux as well: reference 1409 bytes,
+baseline/candidate 1408 bytes. The saved Linux executable SHA-256 is
+`88d68f8db54d8eda8aef1a0f78a2eaff1e088492eecc7e3834e597e2a402e2ca`.
+
+Linux timings, ns/op, best of seven, against the synced checkpoint-32 executable:
+
+| Benchmark | Checkpoint 32 | Checkpoint 33 |
+| --- | --- | --- |
+| Empty opcode loop | 16.67 | 17.16 |
+| Object-cycle GC | 2671.13 | 2672.16 |
+| Fiber switch | 569.15 | 575.90 |
+| Fileinfo storage/detection | 3533.56 | 3544.67 |
+| Fileinfo construction | 446.97 | 431.67 |
+| Fileinfo custom loading | 8730.82 | 9038.08 |
+| Fileinfo CDF | 6762.57 | 6576.07 |
+
+Linux PHP-visible memory tuples remain 7060 / 7060 / 6844 / 528704 for storage
+and 516216 / 516404 / 516216 / 604184 for CDF. Three-process storage RSS spans
+41,660,416–41,684,992 baseline and 41,697,280–41,762,816 candidate bytes; CDF
+spans 42,209,280–42,217,472 and 42,110,976–42,147,840 bytes. The Linux custom-load
+sample is about 3.5% slower; these whole-executable measurements do not isolate
+the cost of individual checks or prove a platform-independent bound.
+
+A separate best-of-seven operand-formatting comparison, in two alternating
+baseline/candidate pairs, reports 969.07 / 971.20 versus 967.90 / 967.13 ns on
+macOS, and 808.19 / 809.46 versus 803.78 / 796.29 ns on Linux. Empty-loop controls
+are 16.37 / 16.35 versus 16.85 / 16.40 ns on macOS and 17.15 / 17.13 versus
+17.12 / 16.78 ns on Linux. Logs, raw outputs and per-test PHPT verdicts are under
+`target/safe-kernel/stage33-*`. The changes are measured on master base
+`1d88c028`; no Composer sync is mixed into this migration comparison.
+
 ### 8. Close the external ABI boundary and enforce it
 
 Move unavoidable ABI operations into small adapters with ownership/lifetime

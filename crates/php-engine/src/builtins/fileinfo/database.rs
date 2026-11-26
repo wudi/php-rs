@@ -4,12 +4,12 @@ use super::operand::pstring_width;
 use super::output::{file_badread, file_error, file_magerror, file_magwarn, file_oomem};
 use super::rule::{RECORD_SIZE, Rule as WireRule};
 use super::rule_database::{MagicMap, RuleMaps};
+use super::{database_native as native, format_bytes::c_text, format_native::is_space};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::ptr;
 use std::rc::Rc;
 
 use super::{
@@ -74,12 +74,12 @@ fn database_name(path: &[u8], suffix: &[u8]) -> CString {
     CString::new(name).expect("database name contains no interior NUL")
 }
 
-unsafe fn load_one(ms: &mut magic_set, path: *const c_char, name: *const c_char) -> c_int {
-    let map = match unsafe { map_database(ms, path, name) } {
+fn load_one(ms: &mut magic_set, source: Option<(&CStr, &CStr)>) -> c_int {
+    let map = match map_database(ms, source) {
         Some(map) => map,
-        None if path.is_null() => return -1,
+        None if source.is_none() => return -1,
         None => {
-            let Some(map) = (unsafe { load_text_database(ms, CStr::from_ptr(path)) }) else {
+            let Some(map) = load_text_database(ms, source.unwrap().0) else {
                 return -1;
             };
             map
@@ -117,16 +117,16 @@ unsafe fn load_one(ms: &mut magic_set, path: *const c_char, name: *const c_char)
     0
 }
 
-unsafe fn load_named(ms: &mut magic_set, path: &CStr) -> c_int {
+fn load_named(ms: &mut magic_set, path: &CStr) -> c_int {
     let bytes = path.to_bytes();
     let flags = { magic_getflags(ms) };
     if flags & (MIME_TYPE | MIME_ENCODING) != 0 {
         let mime = database_name(bytes, b".mime.mgc");
-        if unsafe { libc::access(mime.as_ptr(), libc::R_OK) } == 0 {
+        if native::readable(&mime) {
             {
                 (*ms).flags &= MIME_TYPE
             };
-            return unsafe { load_one(ms, path.as_ptr(), mime.as_ptr()) };
+            return load_one(ms, Some((path, &mime)));
         }
     }
     if bytes.windows(5).any(|part| part == b".mime") {
@@ -135,22 +135,22 @@ unsafe fn load_named(ms: &mut magic_set, path: &CStr) -> c_int {
         };
     }
     let name = database_name(bytes, b".mgc");
-    unsafe { load_one(ms, path.as_ptr(), name.as_ptr()) }
+    load_one(ms, Some((path, &name)))
 }
 
-pub(super) unsafe fn load(ms: &mut magic_set, paths: *const c_char) -> c_int {
+pub(super) fn load(ms: &mut magic_set, paths: Option<&CStr>) -> c_int {
     {
         super::file_reset(ms, 0);
         clear_database(ms);
     }
-    let env = paths.is_null().then(|| std::env::var_os("MAGIC")).flatten();
-    let paths = if paths.is_null() {
+    let env = paths.is_none().then(|| std::env::var_os("MAGIC")).flatten();
+    let paths = if paths.is_none() {
         let Some(env) = env.as_deref() else {
-            return unsafe { load_one(ms, ptr::null(), ptr::null()) };
+            return load_one(ms, None);
         };
         env.as_bytes()
     } else {
-        unsafe { CStr::from_ptr(paths) }.to_bytes()
+        paths.unwrap().to_bytes()
     };
 
     let mut loaded = false;
@@ -159,7 +159,7 @@ pub(super) unsafe fn load(ms: &mut magic_set, paths: *const c_char) -> c_int {
         .take_while(|path| !path.is_empty())
     {
         let Ok(path) = CString::new(path) else { break };
-        loaded |= unsafe { load_named(ms, &path) } == 0;
+        loaded |= load_named(ms, &path) == 0;
     }
     if loaded {
         return 0;
@@ -182,20 +182,26 @@ const _: () = assert!(size_of::<TextEntry>() == 16);
 
 const DIRECTIVES: [&CStr; 4] = [c"mime", c"apple", c"ext", c"strength"];
 
-unsafe extern "C" {}
+fn first(input: &CStr) -> u8 {
+    input.to_bytes().first().copied().unwrap_or(0)
+}
 
-unsafe fn skip_numeric_suffix(input: *const c_char) -> *const c_char {
-    let mut cursor = input;
-    if unsafe { cursor.read() as u8 }.eq_ignore_ascii_case(&b'u') {
-        cursor = unsafe { cursor.add(1) };
+fn skip_rule_space(input: &CStr) -> &CStr {
+    let bytes = input.to_bytes();
+    &input[bytes.len() - skip_space(bytes).len()..]
+}
+
+fn skip_numeric_suffix(mut input: &CStr) -> &CStr {
+    if first(input).eq_ignore_ascii_case(&b'u') {
+        input = &input[1..];
     }
     if matches!(
-        unsafe { cursor.read() as u8 }.to_ascii_lowercase(),
+        first(input).to_ascii_lowercase(),
         b'l' | b's' | b'h' | b'b' | b'c'
     ) {
-        cursor = unsafe { cursor.add(1) };
+        input = &input[1..];
     }
-    cursor
+    input
 }
 
 fn sign_extend_rule(ms: &mut magic_set, rule: &Rule, value: u64) -> u64 {
@@ -246,18 +252,18 @@ fn validate_string_modifiers(ms: &mut magic_set, kind: u8, range: u32, flags: u3
     false
 }
 
-unsafe fn parse_string_modifiers(
+fn parse_string_modifiers<'a>(
     ms: &mut magic_set,
     kind: u8,
-    mut cursor: *const c_char,
+    mut cursor: &'a CStr,
     flags: &mut u32,
     range: &mut u32,
-) -> *const c_char {
+) -> Option<&'a CStr> {
     let check = { magic_getflags(ms) } & CHECK != 0;
     let mut have_range = false;
     loop {
-        let byte = unsafe { cursor.read() as u8 };
-        if unsafe { libc::isspace(c_int::from(byte)) } != 0 {
+        let byte = first(cursor);
+        if is_space(byte) {
             break;
         }
         if byte.is_ascii_digit() && kind != 41 {
@@ -265,12 +271,12 @@ unsafe fn parse_string_modifiers(
                 unsafe { file_magwarn!(c"multiple ranges".as_ptr()) };
             }
             have_range = true;
-            let mut end = ptr::null_mut();
-            *range = unsafe { libc::strtoul(cursor, &mut end, 0) } as u32;
+            let parsed = native::unsigned_long(cursor);
+            *range = parsed.value as u32;
             if *range == 0 {
                 unsafe { file_magwarn!(c"zero range".as_ptr()) };
             }
-            cursor = end;
+            cursor = parsed.tail;
         } else {
             let bit = match (kind, byte) {
                 (41, b'r') => 0,
@@ -283,7 +289,7 @@ unsafe fn parse_string_modifiers(
                             )
                         };
                     }
-                    return ptr::null();
+                    return None;
                 }
                 (_, b'W') => 0,
                 (_, b'w') => 1,
@@ -309,88 +315,86 @@ unsafe fn parse_string_modifiers(
                             )
                         };
                     }
-                    return ptr::null();
+                    return None;
                 }
             };
             if (7..=11).contains(&bit) {
                 *flags &= !PASCAL_LENGTH;
             }
             *flags |= 1 << bit;
-            cursor = unsafe { cursor.add(1) };
+            cursor = &cursor[1..];
         }
         // Slashes between string flags are allowed for readability.
         if kind != 41
-            && unsafe {
-                cursor.read() == b'/' as c_char
-                    && libc::isspace(c_int::from(cursor.add(1).read() as u8)) == 0
-            }
+            && (first(cursor) == b'/' && !is_space(cursor.to_bytes().get(1).copied().unwrap_or(0)))
         {
-            cursor = unsafe { cursor.add(1) };
+            cursor = &cursor[1..];
         }
     }
     if kind != 41 && !{ validate_string_modifiers(ms, kind, *range, *flags) } {
-        return ptr::null();
+        return None;
     }
-    cursor
+    Some(cursor)
 }
 
-unsafe fn parse_offset(
+fn parse_offset<'a>(
     ms: &mut magic_set,
     rule: &mut Rule,
-    mut cursor: *const c_char,
-    end: *mut *mut c_char,
-) -> *const c_char {
+    mut cursor: &'a CStr,
+) -> Option<(&'a CStr, c_int)> {
     let check = { magic_getflags(ms) } & CHECK != 0;
     const INDIRECT: u8 = 1;
     const RELATIVE: u8 = 2;
     const RELATIVE_RESULT: u8 = 4;
     const FROM_END: u8 = 0x80;
 
-    if unsafe { cursor.read() as u8 } == b'&' {
+    if first(cursor) == b'&' {
         rule.flags |= RELATIVE;
-        cursor = unsafe { cursor.add(1) };
+        cursor = &cursor[1..];
     }
-    if unsafe { cursor.read() as u8 } == b'(' {
+    if first(cursor) == b'(' {
         rule.flags |= INDIRECT;
-        cursor = unsafe { cursor.add(1) };
+        cursor = &cursor[1..];
         if rule.flags & RELATIVE != 0 {
             rule.flags = (rule.flags & !RELATIVE) | RELATIVE_RESULT;
         }
-        if unsafe { cursor.read() as u8 } == b'&' {
+        if first(cursor) == b'&' {
             rule.flags |= RELATIVE;
-            cursor = unsafe { cursor.add(1) };
+            cursor = &cursor[1..];
         }
     }
     if rule.level() == 0 && rule.flags & (RELATIVE | RELATIVE_RESULT) != 0 {
         if check {
             unsafe { file_magwarn!(c"relative offset at level 0".as_ptr()) };
         }
-        return ptr::null();
+        return None;
     }
-    if unsafe { cursor.read() as u8 } == b'-' {
+    if first(cursor) == b'-' {
         rule.flags |= FROM_END;
-        cursor = unsafe { cursor.add(1) };
+        cursor = &cursor[1..];
     }
-    rule.offset = unsafe { libc::strtol(cursor, end, 0) } as i32;
-    if ptr::eq(cursor, unsafe { end.read() }) {
+    let parsed = native::signed(cursor);
+    rule.offset = parsed.value as i32;
+    if parsed.tail.to_bytes().len() == cursor.to_bytes().len() {
         if check {
-            unsafe { file_magwarn!(c"offset `%s' invalid".as_ptr(), cursor) };
+            unsafe { file_magwarn!(c"offset `%s' invalid".as_ptr(), cursor.as_ptr()) };
         }
-        return ptr::null();
+        return None;
     }
-    cursor = unsafe { end.read() };
+    cursor = parsed.tail;
+    let mut numeric_end = first(cursor) as c_char;
     if rule.flags & INDIRECT == 0 {
-        return cursor;
+        return Some((cursor, c_int::from(numeric_end)));
     }
 
     rule.indirect_kind = 4; // Native long.
-    let marker = unsafe { cursor.read() as u8 };
+    let marker = first(cursor);
     if matches!(marker, b'.' | b',') {
         if marker == b',' {
             rule.indirect_op |= 0x20;
         }
-        cursor = unsafe { cursor.add(1) };
-        let byte = unsafe { cursor.read() as u8 };
+        cursor = &cursor[1..];
+        let byte = first(cursor);
         rule.indirect_kind = match byte {
             b'l' => 11,
             b'L' => 8,
@@ -414,43 +418,45 @@ unsafe fn parse_offset(
                         );
                     }
                 }
-                return ptr::null();
+                return None;
             }
         };
-        cursor = unsafe { cursor.add(1) };
+        cursor = &cursor[1..];
     }
 
-    if unsafe { cursor.read() as u8 } == b'~' {
+    if first(cursor) == b'~' {
         rule.indirect_op |= 0x40;
-        cursor = unsafe { cursor.add(1) };
+        cursor = &cursor[1..];
     }
-    if let Some(op) = magic_operator(unsafe { cursor.read() as u8 }) {
+    if let Some(op) = magic_operator(first(cursor)) {
         rule.indirect_op |= op;
-        cursor = unsafe { cursor.add(1) };
+        cursor = &cursor[1..];
     }
-    let nested = unsafe { cursor.read() as u8 } == b'(';
+    let nested = first(cursor) == b'(';
     if nested {
         rule.indirect_op |= 0x80;
-        cursor = unsafe { cursor.add(1) };
+        cursor = &cursor[1..];
     }
-    let byte = unsafe { cursor.read() as u8 };
+    let byte = first(cursor);
     if byte.is_ascii_digit() || byte == b'-' {
-        rule.indirect_offset = unsafe { libc::strtol(cursor, end, 0) } as i32;
-        if ptr::eq(cursor, unsafe { end.read() }) {
+        let parsed = native::signed(cursor);
+        rule.indirect_offset = parsed.value as i32;
+        if parsed.tail.to_bytes().len() == cursor.to_bytes().len() {
             if check {
-                unsafe { file_magwarn!(c"in_offset `%s' invalid".as_ptr(), cursor) };
+                unsafe { file_magwarn!(c"in_offset `%s' invalid".as_ptr(), cursor.as_ptr()) };
             }
-            return ptr::null();
+            return None;
         }
-        cursor = unsafe { end.read() };
+        cursor = parsed.tail;
+        numeric_end = first(cursor) as c_char;
     }
-    if unsafe { cursor.read() as u8 != b')' || (nested && cursor.add(1).read() as u8 != b')') } {
+    if first(cursor) != b')' || (nested && cursor.to_bytes().get(1) != Some(&b')')) {
         if check {
             unsafe { file_magwarn!(c"missing ')' in indirect offset".as_ptr()) };
         }
-        return ptr::null();
+        return None;
     }
-    unsafe { cursor.add(1 + usize::from(nested)) }
+    Some((&cursor[1 + usize::from(nested)..], c_int::from(numeric_end)))
 }
 
 fn magic_operator(byte: u8) -> Option<u8> {
@@ -460,153 +466,121 @@ fn magic_operator(byte: u8) -> Option<u8> {
         .map(|op| op as u8)
 }
 
-unsafe fn parse_modifiers(
+fn parse_modifiers<'a>(
     ms: &mut magic_set,
     rule: &mut Rule,
-    mut cursor: *const c_char,
+    mut cursor: &'a CStr,
     type_start: c_int,
-) -> *const c_char {
+) -> Option<&'a CStr> {
     let string = matches!(rule.kind, 5 | 13 | 17..=20 | 41 | 45 | 46 | 59);
     let check = { magic_getflags(ms) } & CHECK != 0;
     rule.mask_op = 0;
-    if unsafe { cursor.read() as u8 } == b'~' {
+    if first(cursor) == b'~' {
         if !string {
             rule.mask_op = 0x40;
         } else if check {
             unsafe { file_magwarn!(c"'~' invalid for string types".as_ptr()) };
         }
-        cursor = unsafe { cursor.add(1) };
+        cursor = &cursor[1..];
     }
     let mut range = 0u32;
     let mut flags: u32 = if rule.kind == 13 { 1 << 7 } else { 0 };
     rule.operands[..4].copy_from_slice(&range.to_ne_bytes());
     rule.operands[4..8].copy_from_slice(&flags.to_ne_bytes());
-    let byte = unsafe { cursor.read() as u8 };
+    let byte = first(cursor);
     let Some(op) = magic_operator(byte) else {
-        return cursor;
+        return Some(cursor);
     };
-    cursor = unsafe { cursor.add(1) };
+    cursor = &cursor[1..];
     if !string {
         rule.mask_op |= op;
-        let mut end = ptr::null_mut();
-        let value = unsafe { libc::strtoull(cursor, &mut end, 0) };
+        let parsed = native::unsigned(cursor, false);
+        let value = parsed.value;
         let mask = { sign_extend_rule(ms, rule, value) };
         rule.operands[..8].copy_from_slice(&mask.to_ne_bytes());
-        return unsafe { skip_numeric_suffix(end) };
+        return Some(skip_numeric_suffix(parsed.tail));
     }
     if byte != b'/' {
         if check {
             unsafe { file_magwarn!(c"invalid string/indirect op: `%c'".as_ptr(), type_start) };
         }
-        return ptr::null();
+        return None;
     }
-    let next = unsafe { parse_string_modifiers(ms, rule.kind, cursor, &mut flags, &mut range) };
+    let next = parse_string_modifiers(ms, rule.kind, cursor, &mut flags, &mut range);
     rule.operands[..4].copy_from_slice(&range.to_ne_bytes());
     rule.operands[4..8].copy_from_slice(&flags.to_ne_bytes());
     next
 }
 
-// The input is a NUL-terminated token and the rule is writable parser state.
-// Keep scanf's field widths and native integer byte order for GUID rules.
-unsafe fn parse_guid(input: *const c_char) -> Option<[u8; 16]> {
-    let mut first = 0u32;
-    let mut second = 0u16;
-    let mut third = 0u16;
-    let mut tail = [0u8; 8];
-    let bytes = tail.as_mut_ptr();
-    let fields = unsafe {
-        libc::sscanf(
-            input,
-            c"%8x-%4hx-%4hx-%2hhx%2hhx-%2hhx%2hhx%2hhx%2hhx%2hhx%2hhx".as_ptr(),
-            &raw mut first,
-            &raw mut second,
-            &raw mut third,
-            bytes,
-            bytes.add(1),
-            bytes.add(2),
-            bytes.add(3),
-            bytes.add(4),
-            bytes.add(5),
-            bytes.add(6),
-            bytes.add(7),
-        )
-    };
-    if fields != 11 {
-        return None;
-    }
-    let mut guid = [0; 16];
-    guid[..4].copy_from_slice(&first.to_ne_bytes());
-    guid[4..6].copy_from_slice(&second.to_ne_bytes());
-    guid[6..8].copy_from_slice(&third.to_ne_bytes());
-    guid[8..].copy_from_slice(&tail);
-    Some(guid)
-}
-
-unsafe fn parse_value(
+fn parse_value<'a>(
     ms: &mut magic_set,
     rule: &mut Rule,
-    input: *const c_char,
-    type_name: *const c_char,
-) -> *const c_char {
+    input: &'a CStr,
+    type_name: &CStr,
+) -> Option<&'a CStr> {
     if matches!(rule.kind, 5 | 13 | 17..=20 | 45 | 46 | 48 | 59) {
-        let next = unsafe { parse_string(ms, rule, input) };
-        let pattern = unsafe { CStr::from_ptr(rule.operands[8..].as_ptr().cast()) };
-        if next.is_null() {
+        let next = parse_string(ms, rule, input);
+        let pattern = c_text(&rule.operands[8..]);
+        if next.is_none() {
             if { magic_getflags(ms) } & 0x40 != 0 {
                 unsafe {
                     file_magwarn!(c"cannot get string from `%s'".as_ptr(), pattern.as_ptr(),)
                 };
             }
         } else if rule.kind == 17 && !super::regex::validate(pattern.to_bytes()) {
-            return ptr::null();
+            return None;
         }
         return next;
     }
     if rule.relation == b'x' {
-        return input;
+        return Some(input);
     }
     if rule.kind == 49 {
         // Keep the GUID scanner's accepted syntax and the fixed-width cursor.
-        if unsafe { CStr::from_ptr(input) }.to_bytes().len() < 36 {
-            return ptr::null();
+        if input.to_bytes().len() < 36 {
+            return None;
         }
-        let Some(guid) = (unsafe { parse_guid(input) }) else {
-            return ptr::null();
+        let Some(guid) = native::guid(input) else {
+            return None;
         };
         rule.operands[8..24].copy_from_slice(&guid);
-        return unsafe { input.add(36) };
+        return Some(&input[36..]);
     }
 
-    #[cfg(target_os = "macos")]
-    let errno = unsafe { libc::__error() };
-    #[cfg(target_os = "linux")]
-    let errno = unsafe { libc::__errno_location() };
-    unsafe { errno.write(0) };
-    let mut end = ptr::null_mut();
-    match rule.kind {
+    let (end, errno) = match rule.kind {
         33..=35 => {
             // The compatibility build uses strtod followed by a float cast.
-            let value = unsafe { libc::strtod(input, &mut end) } as f32;
+            let parsed = native::double(input);
+            let value = parsed.value as f32;
             rule.operands[8..12].copy_from_slice(&value.to_ne_bytes());
+            (parsed.tail, parsed.errno)
         }
         36..=38 => {
-            let value = unsafe { libc::strtod(input, &mut end) };
+            let parsed = native::double(input);
+            let value = parsed.value;
             rule.operands[8..16].copy_from_slice(&value.to_ne_bytes());
+            (parsed.tail, parsed.errno)
         }
         _ => {
-            let raw = unsafe { libc::strtoull(input, &mut end, 0) };
+            let parsed = native::unsigned(input, true);
+            let raw = parsed.value;
             let value = { sign_extend_rule(ms, rule, raw) };
             rule.operands[8..16].copy_from_slice(&value.to_ne_bytes());
-            if ptr::eq(input, end) {
-                unsafe { file_magwarn!(c"Unparsable number `%s'".as_ptr(), input) };
-                return ptr::null();
+            if parsed.tail.to_bytes().len() == input.to_bytes().len() {
+                unsafe { file_magwarn!(c"Unparsable number `%s'".as_ptr(), input.as_ptr()) };
+                return None;
             }
             let width = numeric_width(rule.kind);
             if !matches!(width, 1 | 2 | 4 | 8) {
-                unsafe { file_magwarn!(c"Expected numeric type got `%s'".as_ptr(), type_name) };
-                return ptr::null();
+                unsafe {
+                    file_magwarn!(
+                        c"Expected numeric type got `%s'".as_ptr(),
+                        type_name.as_ptr()
+                    )
+                };
+                return None;
             }
-            let bytes = unsafe { CStr::from_ptr(input) }.to_bytes();
+            let bytes = input.to_bytes();
             let magnitude = if skip_space(bytes).first() == Some(&b'-') && raw != u64::MAX {
                 raw.wrapping_neg()
             } else {
@@ -619,39 +593,36 @@ unsafe fn parse_value(
                     unsafe {
                         file_magwarn!(
                             c"Overflow for numeric type `%s' value %#llx".as_ptr(),
-                            type_name,
+                            type_name.as_ptr(),
                             magnitude as c_ulonglong,
                         );
                     }
-                    return ptr::null();
+                    return None;
                 }
             }
-            if unsafe { errno.read() } == 0 {
-                return unsafe { skip_numeric_suffix(end) };
+            if parsed.errno == 0 {
+                return Some(skip_numeric_suffix(parsed.tail));
             }
+            (parsed.tail, parsed.errno)
         }
-    }
-    if unsafe { errno.read() } == 0 {
-        end
-    } else {
-        input
-    }
+    };
+    Some(if errno == 0 { end } else { input })
 }
 
 // Decode the string token in a custom rule. Whitespace ends the token
 // unless escaped, and a trailing backslash consumes no output byte.
-unsafe fn parse_string(ms: &mut magic_set, rule: &mut Rule, input: *const c_char) -> *const c_char {
-    let bytes = unsafe { CStr::from_ptr(input) }.to_bytes();
+fn parse_string<'a>(ms: &mut magic_set, rule: &mut Rule, input: &'a CStr) -> Option<&'a CStr> {
+    let bytes = input.to_bytes();
     let (flags, value) = rule.operands.split_at_mut(8);
     let mut cursor = 0;
     let mut written = 0;
     while let Some(&byte) = bytes.get(cursor) {
-        if unsafe { libc::isspace(c_int::from(byte)) } != 0 {
+        if is_space(byte) {
             break;
         }
         if written == value.len() - 1 {
-            unsafe { file_error!(ms, 0, c"string too long: `%s'".as_ptr(), input) };
-            return ptr::null();
+            unsafe { file_error!(ms, 0, c"string too long: `%s'".as_ptr(), input.as_ptr()) };
+            return None;
         }
         cursor += 1;
         let byte = if byte == b'\\' {
@@ -714,11 +685,11 @@ unsafe fn parse_string(ms: &mut magic_set, rule: &mut Rule, input: *const c_char
                     flag as c_int,
                 );
             }
-            return ptr::null();
+            return None;
         }
         rule.value_len += width as u8;
     }
-    unsafe { input.add(cursor) }
+    Some(&input[cursor..])
 }
 
 fn is_magic_space(byte: u8) -> bool {
@@ -844,15 +815,15 @@ fn keyword_kind(input: &[u8]) -> Option<(u8, usize)> {
     })
 }
 
-unsafe fn parse_rule_body(
+fn parse_rule_body(
     ms: &mut magic_set,
     rule: &mut Rule,
-    input: *const c_char,
-    path: *const c_char,
+    input: &CStr,
+    path: &CStr,
     type_start: c_int,
 ) -> c_int {
     let check = { magic_getflags(ms) } & CHECK != 0;
-    let original = unsafe { CStr::from_ptr(input) }.to_bytes();
+    let original = input.to_bytes();
     let unsigned = original.first() == Some(&b'u');
     let keyword_input = if unsigned { &original[1..] } else { original };
     let (mut kind, mut consumed) = keyword_kind(keyword_input)
@@ -890,10 +861,10 @@ unsafe fn parse_rule_body(
             }
         }
     }
-    let mut cursor = unsafe { input.add(consumed) };
+    let mut cursor = &input[consumed..];
     if kind == 0 {
         if check {
-            unsafe { file_magwarn!(c"type `%s' invalid".as_ptr(), cursor) };
+            unsafe { file_magwarn!(c"type `%s' invalid".as_ptr(), cursor.as_ptr()) };
         }
         return -1;
     }
@@ -902,7 +873,7 @@ unsafe fn parse_rule_body(
             unsafe {
                 file_magwarn!(
                     c"`name%s' entries can only be declared at top level".as_ptr(),
-                    cursor,
+                    cursor.as_ptr(),
                 );
             }
         }
@@ -912,11 +883,12 @@ unsafe fn parse_rule_body(
     if unsigned {
         rule.flags |= 0x08;
     }
-    cursor = unsafe { parse_modifiers(ms, rule, cursor, type_start) };
-    if cursor.is_null() {
+    let Some(modified) = parse_modifiers(ms, rule, cursor, type_start) else {
         return -1;
-    }
-    let token = skip_space(unsafe { CStr::from_ptr(cursor) }.to_bytes());
+    };
+    cursor = modified;
+    let token_input = skip_rule_space(cursor);
+    let token = token_input.to_bytes();
     let next = token.get(1).copied().unwrap_or(0);
     let (relation, len) = match token.first().copied() {
         Some(op @ (b'>' | b'<')) if check && next == b'=' => {
@@ -929,7 +901,7 @@ unsafe fn parse_rule_body(
         _ => (b'=', 0),
     };
     rule.relation = relation;
-    cursor = unsafe { token.as_ptr().cast::<c_char>().add(len) };
+    cursor = &token_input[len..];
     if relation != b'x' {
         // The source table places leid3 before beid3 despite their numeric IDs.
         let type_index = match kind {
@@ -937,20 +909,14 @@ unsafe fn parse_rule_body(
             40 => 39,
             _ => kind,
         };
-        cursor = unsafe {
-            parse_value(
-                ms,
-                rule,
-                cursor,
-                RULE_TYPES[usize::from(type_index)].0.as_ptr(),
-            )
-        };
-        if cursor.is_null() {
+        let Some(value_tail) = parse_value(ms, rule, cursor, RULE_TYPES[usize::from(type_index)].0)
+        else {
             return -1;
-        }
+        };
+        cursor = value_tail;
     }
 
-    let mut description = skip_space(unsafe { CStr::from_ptr(cursor) }.to_bytes());
+    let mut description = skip_space(cursor.to_bytes());
     if let Some(rest) = description
         .strip_prefix(b"\\b")
         .or_else(|| description.strip_prefix(b"\x08"))
@@ -962,7 +928,7 @@ unsafe fn parse_rule_body(
     let len = description.len().min(max);
     rule.description[..len].copy_from_slice(&description[..len]);
     if description.is_empty() {
-        let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+        let bytes = path.to_bytes();
         let len = bytes.len().min(max - 1);
         rule.description[1..1 + len].copy_from_slice(&bytes[..len]);
     }
@@ -977,7 +943,7 @@ unsafe fn parse_rule_body(
     0
 }
 
-unsafe fn parse_strength(ms: &mut magic_set, rule: &mut Rule, line: &CStr) -> bool {
+fn parse_strength(ms: &mut magic_set, rule: &mut Rule, line: &CStr) -> bool {
     if rule.factor_op != 0 {
         unsafe {
             file_magwarn!(
@@ -1001,22 +967,22 @@ unsafe fn parse_strength(ms: &mut magic_set, rule: &mut Rule, line: &CStr) -> bo
         }
         return false;
     }
-    let mut number = skip_space(line.to_bytes());
-    let op = number.first().copied().unwrap_or(0);
+    let mut number = skip_rule_space(line);
+    let op = first(number);
     if matches!(op, b'+' | b'-' | b'*' | b'/') {
-        number = skip_space(&number[1..]);
+        number = skip_rule_space(&number[1..]);
     } else if op != 0 {
         unsafe { file_magwarn!(c"Unknown factor op `%c'".as_ptr(), c_int::from(op)) };
         return false;
     }
     // A suffix of the C string shares its terminator even when empty.
-    let start = number.as_ptr().cast::<c_char>();
-    let mut end = ptr::null_mut();
-    let factor = unsafe { libc::strtoul(start, &mut end, 0) };
+    let parsed = native::unsigned_long(number);
+    let factor = parsed.value;
+    let next = first(parsed.tail);
     if factor > 255 {
         unsafe { file_magwarn!(c"Too large factor `%lu'".as_ptr(), factor) };
-    } else if unsafe { *end != 0 && libc::isspace(c_int::from(*end as u8)) == 0 } {
-        unsafe { file_magwarn!(c"Bad factor `%s'".as_ptr(), start) };
+    } else if next != 0 && !is_space(next) {
+        unsafe { file_magwarn!(c"Bad factor `%s'".as_ptr(), number.as_ptr()) };
     } else if factor == 0 && op == b'/' {
         unsafe {
             file_magwarn!(
@@ -1034,7 +1000,7 @@ unsafe fn parse_strength(ms: &mut magic_set, rule: &mut Rule, line: &CStr) -> bo
     false
 }
 
-unsafe fn parse_annotation(
+fn parse_annotation(
     ms: &mut magic_set,
     entry: &mut TextEntry,
     index: usize,
@@ -1042,7 +1008,7 @@ unsafe fn parse_annotation(
     len: usize,
 ) -> bool {
     if index == 3 {
-        return unsafe { parse_strength(ms, &mut entry.rules.as_mut().unwrap()[0], line) };
+        return parse_strength(ms, &mut entry.rules.as_mut().unwrap()[0], line);
     }
     let rule = &mut entry.rules.as_mut().unwrap()[entry.count.saturating_sub(1) as usize];
     let (name, field, allowed, terminate): (&CStr, &mut [u8], &[u8], bool) = match index {
@@ -1103,7 +1069,7 @@ unsafe fn parse_annotation(
                     )
                 };
             }
-        } else if unsafe { libc::isspace(c_int::from(next)) } == 0 && !good(next) {
+        } else if !is_space(next) && !good(next) {
             unsafe {
                 file_magwarn!(
                     c"%s type `%s' has bad char '%c'".as_ptr(),
@@ -1219,8 +1185,8 @@ fn check_conversion(
     if valid { Ok(()) } else { Err(invalid) }
 }
 
-unsafe fn check_description_format(rule: &Rule) -> bool {
-    let desc = unsafe { CStr::from_ptr(rule.description.as_ptr().cast()) };
+fn check_description_format(rule: &Rule) -> bool {
+    let desc = c_text(&rule.description);
     let Some(start) = desc.to_bytes().iter().position(|&byte| byte == b'%') else {
         return true;
     };
@@ -1300,7 +1266,7 @@ impl RuleConditions {
     }
 }
 
-unsafe fn parse_rule(
+fn parse_rule(
     ms: &mut magic_set,
     entry: &mut TextEntry,
     conditions: &mut RuleConditions,
@@ -1369,13 +1335,12 @@ unsafe fn parse_rule(
     rule.level = level as u16;
     rule.line = newline_count as u32;
 
-    let mut end = ptr::null_mut();
-    let cursor = unsafe { parse_offset(ms, rule, line.as_ptr().add(level), &mut end) };
-    if cursor.is_null() {
+    let Some((cursor, type_start)) = parse_offset(ms, rule, &line[level..]) else {
         return -1;
-    }
-    let input = skip_space(unsafe { CStr::from_ptr(cursor) }.to_bytes());
-    let (condition, body) = match conditions.parse(level, input) {
+    };
+    let input = skip_rule_space(cursor);
+    let input_bytes = input.to_bytes();
+    let (condition, body) = match conditions.parse(level, input_bytes) {
         Ok(parsed) => parsed,
         Err(name) => {
             if { magic_getflags(ms) } & CHECK != 0 {
@@ -1385,25 +1350,25 @@ unsafe fn parse_rule(
         }
     };
     rule.conditional = condition;
-    if unsafe {
+    if {
         parse_rule_body(
             ms,
             rule,
-            body.as_ptr().cast(),
-            path.as_ptr(),
-            c_int::from(*end),
+            &input[input_bytes.len() - body.len()..],
+            path,
+            type_start,
         )
     } == -1
     {
         return -1;
     }
-    if { magic_getflags(ms) } & CHECK != 0 && !unsafe { check_description_format(rule) } {
+    if { magic_getflags(ms) } & CHECK != 0 && !{ check_description_format(rule) } {
         return -1;
     }
     0
 }
 
-unsafe fn parse_text_file(
+fn parse_text_file(
     ms: &mut magic_set,
     path: &CStr,
     sets: &mut [Vec<TextEntry>; 2],
@@ -1478,19 +1443,19 @@ unsafe fn parse_text_file(
                     continue;
                 }
                 let start = 2 + name.to_bytes().len();
-                success &= unsafe {
-                    let args = CStr::from_ptr(line.as_ptr().add(start).cast());
+                success &= {
+                    let args = &c_text(&line)[start..];
                     parse_annotation(ms, &mut entry, index, args, len - start)
                 };
             }
             _ => loop {
-                match unsafe {
+                match {
                     parse_rule(
                         ms,
                         &mut entry,
                         conditions,
                         path,
-                        CStr::from_ptr(line.as_ptr().cast()),
+                        c_text(&line),
                         newline_count,
                     )
                 } {
@@ -1513,16 +1478,12 @@ unsafe fn parse_text_file(
     success
 }
 
-unsafe fn visit_text_files(
-    ms: &mut magic_set,
-    path: &CStr,
-    sets: &mut [Vec<TextEntry>; 2],
-) -> bool {
+fn visit_text_files(ms: &mut magic_set, path: &CStr, sets: &mut [Vec<TextEntry>; 2]) -> bool {
     let mut conditions = RuleConditions::default();
     let bytes = path.to_bytes();
     let directory = Path::new(std::ffi::OsStr::from_bytes(bytes));
     if !directory.is_dir() {
-        return unsafe { parse_text_file(ms, path, sets, &mut conditions) };
+        return parse_text_file(ms, path, sets, &mut conditions);
     }
     let Ok(entries) = std::fs::read_dir(directory) else {
         return false;
@@ -1541,7 +1502,7 @@ unsafe fn visit_text_files(
     let mut success = true;
     for candidate in paths {
         if let Ok(candidate) = CString::new(candidate) {
-            success &= unsafe { parse_text_file(ms, &candidate, sets, &mut conditions) };
+            success &= parse_text_file(ms, &candidate, sets, &mut conditions);
         }
     }
     success
@@ -1672,7 +1633,7 @@ fn test_kind_flags(root_flags: u8, modifiers: u32, rule: &Rule) -> u8 {
     }
 }
 
-unsafe fn classify_entries(ms: &mut magic_set, entries: &mut [TextEntry]) {
+fn classify_entries(ms: &mut magic_set, entries: &mut [TextEntry]) {
     let debug = { magic_getflags(ms) } & 1 != 0;
     let mut root = 0;
     for index in 0..entries.len() {
@@ -1687,8 +1648,8 @@ unsafe fn classify_entries(ms: &mut magic_set, entries: &mut [TextEntry]) {
         if debug {
             use std::io::Write;
             let rule = &entries[index].rules.as_ref().unwrap()[0];
-            let mime = unsafe { CStr::from_ptr(rule.mime.as_ptr().cast()) }.to_bytes();
-            let desc = unsafe { CStr::from_ptr(rule.description.as_ptr().cast()) }.to_bytes();
+            let mime = c_text(&rule.mime).to_bytes();
+            let desc = c_text(&rule.description).to_bytes();
             let mut stderr = std::io::stderr().lock();
             if !mime.is_empty() {
                 let _ = stderr.write_all(mime);
@@ -1732,7 +1693,7 @@ unsafe extern "C" fn compare_entries(left: *const c_void, right: *const c_void) 
         .then_with(|| right.compare_wire(left)) as c_int
 }
 
-unsafe fn load_text_database(ms: &mut magic_set, path: &CStr) -> Option<MagicMap> {
+fn load_text_database(ms: &mut magic_set, path: &CStr) -> Option<MagicMap> {
     let flags = { magic_getflags(ms) };
     if flags & CHECK != 0 {
         unsafe { file_magwarn!(c"using regular magic file \x60%s'".as_ptr(), path.as_ptr(),) };
@@ -1741,7 +1702,7 @@ unsafe fn load_text_database(ms: &mut magic_set, path: &CStr) -> Option<MagicMap
         super::magic_setflags(ms, flags | CHECK)
     };
     let mut sets = [Vec::new(), Vec::new()];
-    let success = unsafe { visit_text_files(ms, path, &mut sets) };
+    let success = { visit_text_files(ms, path, &mut sets) };
     if !success {
         return None;
     }
@@ -1750,7 +1711,9 @@ unsafe fn load_text_database(ms: &mut magic_set, path: &CStr) -> Option<MagicMap
         if entries.is_empty() {
             continue;
         }
-        unsafe { classify_entries(ms, entries) };
+        {
+            classify_entries(ms, entries)
+        };
         // PHP uses the host's qsort. Equal roots may have distinct continuations.
         unsafe {
             libc::qsort(
@@ -1802,7 +1765,7 @@ unsafe fn load_text_database(ms: &mut magic_set, path: &CStr) -> Option<MagicMap
     Some(MagicMap::owned(groups))
 }
 
-fn load_file(ms: &mut magic_set, path: &CStr, name: *const c_char) -> Option<Vec<u8>> {
+fn load_file(ms: &mut magic_set, path: &CStr, name: &CStr) -> Option<Vec<u8>> {
     let mut file = File::open(Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()))).ok()?;
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
@@ -1812,7 +1775,7 @@ fn load_file(ms: &mut magic_set, path: &CStr, name: *const c_char) -> Option<Vec
                     ms,
                     error.raw_os_error().unwrap_or(0),
                     c"cannot stat `%s'".as_ptr(),
-                    name,
+                    name.as_ptr(),
                 )
             };
             return None;
@@ -1821,7 +1784,15 @@ fn load_file(ms: &mut magic_set, path: &CStr, name: *const c_char) -> Option<Vec
     let len = metadata.len();
     if len < 8 || len > isize::MAX as u64 {
         let size = if len < 8 { c"small" } else { c"large" };
-        unsafe { file_error!(ms, 0, c"file `%s' is too %s".as_ptr(), name, size.as_ptr()) };
+        unsafe {
+            file_error!(
+                ms,
+                0,
+                c"file `%s' is too %s".as_ptr(),
+                name.as_ptr(),
+                size.as_ptr()
+            )
+        };
         return None;
     }
     let len = len as usize;
@@ -1857,24 +1828,24 @@ fn load_file(ms: &mut magic_set, path: &CStr, name: *const c_char) -> Option<Vec
     }
 }
 
-fn report_header_error(ms: &mut magic_set, name: *const c_char, len: usize, error: HeaderError) {
+fn report_header_error(ms: &mut magic_set, name: &CStr, len: usize, error: HeaderError) {
     unsafe {
         match error {
-            HeaderError::Magic => file_error!(ms, 0, c"bad magic in `%s'".as_ptr(), name),
+            HeaderError::Magic => file_error!(ms, 0, c"bad magic in `%s'".as_ptr(), name.as_ptr()),
             HeaderError::Version(version) => file_error!(
                 ms,
                 0,
                 c"File %d supports only version %d magic files. `%s' is version %d".as_ptr(),
                 546 as c_int,
                 VERSION as c_int,
-                name,
+                name.as_ptr(),
                 version as c_int,
             ),
             HeaderError::Size => file_error!(
                 ms,
                 0,
                 c"Size of `%s' %llu is not a multiple of %zu".as_ptr(),
-                name,
+                name.as_ptr(),
                 len as c_ulonglong,
                 RECORD_SIZE,
             ),
@@ -1882,7 +1853,7 @@ fn report_header_error(ms: &mut magic_set, name: *const c_char, len: usize, erro
                 ms,
                 0,
                 c"Inconsistent entries in `%s' %u != %llu".as_ptr(),
-                name,
+                name.as_ptr(),
                 (len / RECORD_SIZE) as u32,
                 total as c_ulonglong,
             ),
@@ -1890,21 +1861,17 @@ fn report_header_error(ms: &mut magic_set, name: *const c_char, len: usize, erro
     }
 }
 
-/// The caller supplies either a live path or the static, aligned embedded database.
-unsafe fn map_database(
-    ms: &mut magic_set,
-    path: *const c_char,
-    name: *const c_char,
-) -> Option<MagicMap> {
-    if path.is_null() {
+/// None selects the typed embedded image; named files carry bounded diagnostic paths.
+fn map_database(ms: &mut magic_set, source: Option<(&CStr, &CStr)>) -> Option<MagicMap> {
+    let Some((path, name)) = source else {
         if let Some(size) = super::rule::EMBEDDED_COPY_SIZE
             && (crate::mem::overflow_pending() || crate::mem::demand(size))
         {
             return None;
         }
         return Some(MagicMap::embedded());
-    }
-    let bytes = load_file(ms, unsafe { CStr::from_ptr(path) }, name)?;
+    };
+    let bytes = load_file(ms, path, name)?;
     let (swap, counts) = match decode_header(&bytes, false) {
         Ok(header) => header,
         Err(error) => {
@@ -1945,6 +1912,43 @@ mod header_tests {
     use super::*;
 
     #[test]
+    fn header_errors_retain_bounded_diagnostic_names_and_native_numbers() {
+        let handle = super::super::state::magic_open(0).unwrap();
+        handle.with(|state| {
+            for (kind, length, expected) in [
+                (
+                    HeaderError::Magic,
+                    432,
+                    b"bad magic in `sample.mgc'".as_slice(),
+                ),
+                (
+                    HeaderError::Version(18),
+                    432,
+                    b"File 546 supports only version 19 magic files. `sample.mgc' is version 18"
+                        .as_slice(),
+                ),
+                (
+                    HeaderError::Size,
+                    433,
+                    b"Size of `sample.mgc' 433 is not a multiple of 432".as_slice(),
+                ),
+                (
+                    HeaderError::Count(2),
+                    432,
+                    b"Inconsistent entries in `sample.mgc' 1 != 2".as_slice(),
+                ),
+            ] {
+                super::super::state::file_reset(state, 0);
+                report_header_error(state, c"sample.mgc", length, kind);
+                assert_eq!(
+                    c_text(super::super::state::magic_error(state).unwrap()).to_bytes(),
+                    expected
+                );
+            }
+        });
+    }
+
+    #[test]
     fn compiled_headers_bound_all_record_ranges_before_decoding() {
         for swap in [false, true] {
             let mut bytes = vec![0; RECORD_SIZE * 2];
@@ -1975,5 +1979,80 @@ mod header_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+
+    #[test]
+    fn offset_suffix_retains_the_last_numeric_end_for_diagnostics() {
+        let handle = super::super::state::magic_open(0).unwrap();
+        handle.with(|state| {
+            for (input, tail, marker, offset, indirect) in [
+                (c"12 string", c" string", b' ', 12, 0),
+                (c"(4.l) string", c" string", b'.', 4, 0),
+                (c"(4.l+(-2)) string", c" string", b')', 4, -2),
+            ] {
+                let mut rule = Rule::ZERO;
+                let (suffix, end) = parse_offset(state, &mut rule, input).unwrap();
+                assert_eq!((suffix, end), (tail, c_int::from(marker)));
+                assert_eq!((rule.offset, rule.indirect_offset), (offset, indirect));
+            }
+        });
+    }
+
+    #[test]
+    fn every_truncated_offset_and_string_prefix_stays_bounded() {
+        let handle = super::super::state::magic_open(0).unwrap();
+        handle.with(|state| {
+            for input in [c"(4.l+(-12))", c"&(4.l+2)", c"-0x1234"] {
+                for end in 0..=input.to_bytes().len() {
+                    let prefix = CString::new(&input.to_bytes()[..end]).unwrap();
+                    let mut rule = Rule::ZERO;
+                    rule.level = 1;
+                    if let Some((tail, _)) = parse_offset(state, &mut rule, &prefix) {
+                        assert!(tail.to_bytes().len() <= end);
+                    }
+                }
+            }
+            let input = c"AB\\x41\\123\\";
+            for end in 0..=input.to_bytes().len() {
+                let prefix = CString::new(&input.to_bytes()[..end]).unwrap();
+                let mut rule = Rule::ZERO;
+                rule.kind = 5;
+                assert!(
+                    parse_string(state, &mut rule, &prefix)
+                        .unwrap()
+                        .to_bytes()
+                        .len()
+                        <= end
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn numeric_erange_keeps_the_original_cursor_and_suffix_is_only_consumed_once() {
+        let handle = super::super::state::magic_open(0).unwrap();
+        handle.with(|state| {
+            let mut rule = Rule::ZERO;
+            rule.kind = 24;
+            rule.relation = b'=';
+            assert_eq!(
+                parse_value(state, &mut rule, c"18446744073709551616 tail", c"quad"),
+                Some(c"18446744073709551616 tail")
+            );
+            assert_eq!(
+                parse_value(state, &mut rule, c"12ULH tail", c"quad"),
+                Some(c"H tail")
+            );
+            rule.kind = 36;
+            assert_eq!(
+                parse_value(state, &mut rule, c"1e999 tail", c"double"),
+                Some(c"1e999 tail")
+            );
+        });
     }
 }

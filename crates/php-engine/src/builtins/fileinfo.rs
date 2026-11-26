@@ -9,6 +9,7 @@ mod cdf_decode;
 mod cdf_native;
 mod cdf_time;
 mod database;
+mod database_native;
 mod der;
 mod detectors;
 mod encoding;
@@ -281,13 +282,8 @@ fn open_magic(
         return None;
     };
 
-    let file_ptr = match &resolved_cstr {
-        Some(c) => c.as_ptr(),
-        None => std::ptr::null(),
-    };
-
-    let rc = with_error_capture(vm, fname, || unsafe {
-        magic.with(|state| database::load(state, file_ptr))
+    let rc = with_error_capture(vm, fname, || {
+        magic.with(|state| database::load(state, resolved_cstr.as_deref()))
     });
     if rc == -1 {
         if is_ctor {
@@ -672,7 +668,7 @@ fn mime_content_type_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 vm.warn("mime_content_type(): Failed to load magic database");
                 return Zval::Bool(false);
             };
-            if magic.with(|state| unsafe { database::load(state, std::ptr::null()) }) == -1 {
+            if magic.with(|state| database::load(state, None)) == -1 {
                 let (errno, err_str) = magic.with(|state| {
                     let _pause = crate::mem::pause();
                     let err = magic_error(state);
@@ -733,7 +729,7 @@ fn mime_content_type_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 vm.warn("mime_content_type(): Failed to load magic database");
                 return Zval::Bool(false);
             };
-            if magic.with(|state| unsafe { database::load(state, std::ptr::null()) }) == -1 {
+            if magic.with(|state| database::load(state, None)) == -1 {
                 drop(magic);
                 return Zval::Bool(false);
             }

@@ -223,8 +223,11 @@ Cross-cutting details:
   metadata is excluded from PHP charges. `cdf_native.rs` only sets native errno.
   Magic-state APIs borrow Rust references; output/error views borrow bounded
   slices and are snapshotted before PHP callbacks. `state.rs` forbids unsafe.
-  Raw parser cursors and filesystem padding writes remain migration work,
-  not external ABI exemptions. Operand buffers in `format_bytes.rs`, calendar arithmetic in
+  Database parsing uses bounded `CStr` suffixes, including offsets, modifiers,
+  directives, values and diagnostic paths. Native token conversions in
+  `database_native.rs` validate returned end addresses before returning Rust
+  suffixes, preserving native errno and GUID field-width behavior. Filesystem
+  padding writes remain migration work, not an external ABI exemption. Operand buffers in `format_bytes.rs`, calendar arithmetic in
   `cdf_time.rs`, and rule argument validation in `rule_format.rs` forbid unsafe.
   Text arguments borrow `CStr`; dynamic rule formats are bounded and validated
   before typed native printf dispatch. `format_native.rs` contains only actual
