@@ -316,4 +316,40 @@ mod tests {
             equal();
         }
     }
+
+    #[test]
+    fn compact_string_tables_preserve_raw_pause_owners_and_panic_events() {
+        use crate::zval::{StringHandle, StringTable};
+        reset_request();
+        calibrate();
+        for len in [0, 17, 1024] {
+            raw_next();
+            let mut table = StringTable::new(len);
+            equal();
+            let escaped = if len != 0 {
+                Some(table.get_or_insert_with(0, || StringHandle::from_slice(b"escaped")))
+            } else {
+                Some(StringHandle::new(Vec::new()))
+            };
+            equal();
+            drop(table);
+            equal();
+            drop(escaped);
+            equal();
+        }
+        let mut excluded = {
+            let _compiler = pause();
+            StringTable::new(1024)
+        };
+        equal();
+        drop(excluded.get_or_insert_with(0, || StringHandle::from_slice(b"runtime payload")));
+        equal();
+        drop(excluded);
+        equal();
+        let panic = std::panic::catch_unwind(|| StringTable::new(usize::MAX));
+        assert!(panic.is_err());
+        equal();
+        drop(panic);
+        equal();
+    }
 }
