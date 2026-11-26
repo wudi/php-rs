@@ -1,5 +1,7 @@
 //! Class/object functions (Zend builtins, SPL helpers).
 
+#![forbid(unsafe_code)]
+
 use crate::args::Arguments as CallArgs;
 use std::rc::{Rc, Weak};
 
@@ -147,11 +149,9 @@ fn weakref_ctor(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
+use super::weakmap_storage::WeakMapBody;
 /// `zend_weakmap`: weak keys, strong values, insertion ordered.
-#[derive(Clone)]
-pub struct WeakMapData {
-    entries: Vec<(Weak<crate::object::ZObject>, Zval)>,
-}
+pub use super::weakmap_storage::WeakMapData;
 
 thread_local! {
     /// live WeakMaps, so the collector can find the entries of a key
@@ -241,7 +241,7 @@ pub fn notify_freed(o: &crate::object::ZObject) {
                 while i < d.entries.len() {
                     let key = &d.entries[i].0;
                     if key.as_ptr() == p || key.strong_count() == 0 {
-                        dropped.push(d.entries.remove(i).1);
+                        dropped.push(d.remove(i));
                     } else {
                         i += 1;
                     }
@@ -269,7 +269,7 @@ pub fn purge_collected_keys(dead: &std::collections::HashSet<usize>) -> Vec<Zval
                     None => true,
                 };
                 if dead_key {
-                    held.push(d.entries.remove(i).1);
+                    held.push(d.remove(i));
                 } else {
                     i += 1;
                 }
@@ -283,8 +283,22 @@ pub fn is_weakmap(o: &ZObj) -> bool {
     o.ce().lcname.as_bytes() == b"weakmap"
 }
 
-fn with_map<R>(o: &ZObj, f: impl FnOnce(&mut WeakMapData) -> R) -> Option<R> {
-    o.native::<WeakMapData, R>(f)
+fn map_body(o: &ZObj) -> Option<Rc<std::cell::RefCell<WeakMapBody>>> {
+    o.native::<WeakMapData, _>(|data| data.body.clone())
+}
+
+fn with_map<R>(o: &ZObj, f: impl FnOnce(&mut WeakMapBody) -> R) -> Option<R> {
+    let body = map_body(o)?;
+    let result = f(&mut body.borrow_mut());
+    Some(result)
+}
+
+fn with_live_map<R>(o: &ZObj, f: impl FnOnce(&mut WeakMapBody) -> R) -> Option<R> {
+    let body = map_body(o)?;
+    let removed = body.borrow_mut().purge();
+    drop(removed);
+    let result = f(&mut body.borrow_mut());
+    Some(result)
 }
 
 /// `zend_weakmap_clone_obj`: the entries are copied (same weak keys).
@@ -292,15 +306,12 @@ pub fn clone_data(o: &ZObj) -> Option<Extra> {
     if !is_weakmap(o) {
         return None;
     }
-    with_map(o, |d| Extra::Native(Box::new(d.clone())))
+    with_map(o, |d| {
+        Extra::Native(Box::new(WeakMapData::from_entries(d.entries.clone())))
+    })
 }
 
-/// Drop entries whose key object was freed (`zend_weakrefs_notify`).
-fn purge(d: &mut WeakMapData) {
-    d.entries.retain(|(k, _)| k.strong_count() > 0);
-}
-
-fn find(d: &WeakMapData, o: &ZObj) -> Option<usize> {
+fn find(d: &WeakMapBody, o: &ZObj) -> Option<usize> {
     d.entries.iter().position(|(k, _)| {
         k.upgrade()
             .is_some_and(|x| ZObj::ptr_eq(&ZObj::from_rc(x), o))
@@ -332,11 +343,7 @@ fn weakmap_offset_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(key) = key_arg(vm, &arg(args, 0)) else {
         return Zval::Null;
     };
-    let v = with_map(&map, |d| {
-        purge(d);
-        find(d, &key).map(|i| d.entries[i].1.clone())
-    })
-    .flatten();
+    let v = with_live_map(&map, |d| find(d, &key).map(|i| d.entries[i].1.clone())).flatten();
     match v {
         Some(v) => v.deref(),
         None => {
@@ -362,8 +369,7 @@ fn weakmap_offset_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(key) = key_arg(vm, &arg(args, 0)) else {
         return Zval::Bool(false);
     };
-    let found = with_map(&map, |d| {
-        purge(d);
+    let found = with_live_map(&map, |d| {
         find(d, &key).is_some_and(|i| !matches!(d.entries[i].1.deref(), Zval::Null))
     })
     .unwrap_or(false);
@@ -378,10 +384,7 @@ fn weakmap_offset_unset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     // a key that is not in the map is not an error
-    let removed = with_map(&map, |d| {
-        purge(d);
-        find(d, &key).map(|i| d.entries.remove(i).1)
-    });
+    let removed = with_live_map(&map, |d| find(d, &key).map(|i| d.remove(i)));
     drop(removed);
     Zval::Null
 }
@@ -390,11 +393,7 @@ fn weakmap_count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(map) = vm.this() else {
         return Zval::Long(0);
     };
-    let n = with_map(&map, |d| {
-        purge(d);
-        d.entries.len() as i64
-    })
-    .unwrap_or(0);
+    let n = with_live_map(&map, |d| d.entries.len() as i64).unwrap_or(0);
     Zval::Long(n)
 }
 
@@ -408,14 +407,11 @@ pub fn set_dim(vm: &mut Vm, map: &ZObj, key: Option<Zval>, v: Zval) {
     let Some(key) = key_arg(vm, &key) else {
         return;
     };
-    let replaced = with_map(map, |d| {
-        purge(d);
-        match find(d, &key) {
-            Some(i) => Some(std::mem::replace(&mut d.entries[i].1, v)),
-            None => {
-                d.entries.push((key.downgrade(), v));
-                None
-            }
+    let replaced = with_live_map(map, |d| match find(d, &key) {
+        Some(i) => Some(std::mem::replace(&mut d.entries[i].1, v)),
+        None => {
+            d.push(key.downgrade(), v);
+            None
         }
     });
     drop(replaced);
@@ -431,8 +427,7 @@ pub fn read_dim(vm: &mut Vm, map: &ZObj, key: Option<&Zval>, want_ref: bool, is:
     let Some(key) = key_arg(vm, key) else {
         return Zval::Undef;
     };
-    let v = with_map(map, |d| {
-        purge(d);
+    let v = with_live_map(map, |d| {
         let Some(i) = find(d, &key) else {
             return None;
         };
@@ -466,28 +461,43 @@ pub fn read_dim(vm: &mut Vm, map: &ZObj, key: Option<&Zval>, want_ref: bool, is:
 /// `zend_weakmap_read_dimension` for the VM's W/RW fetch: the entry's zval is
 /// returned directly (`ZVAL_MAKE_REF` + the caller's `ZVAL_UNREF` cancel out
 /// when nothing else holds the reference, leaving a plain value).
-pub fn read_dim_slot(vm: &mut Vm, map: &ZObj, key: Option<&Zval>) -> Option<*mut Zval> {
+pub(crate) fn read_dim_slot(
+    vm: &mut Vm,
+    map: &ZObj,
+    key: Option<&Zval>,
+) -> Option<super::classes::DimSlot> {
     let key = key_arg(vm, key?)?;
-    with_map(map, |d| {
-        purge(d);
+    let (slot, retired) = with_live_map(map, |d| {
         let i = find(d, &key)?;
-        Some(match &mut d.entries[i].1 {
-            Zval::Ref(r) => r.0.val.as_ptr(),
-            v => v as *mut Zval,
-        })
-    })
-    .flatten()
+        // zend_fetch_dimension_address unwraps a sole-owner reference returned
+        // by the handler. Move its payload without another PHP owner, then
+        // release its sources/registry metadata after the map borrow ends.
+        let retired = if matches!(&d.entries[i].1, Zval::Ref(reference) if reference.refcount() == 1) {
+            let Zval::Ref(reference) = std::mem::replace(&mut d.entries[i].1, Zval::Undef) else {
+                unreachable!()
+            };
+            d.entries[i].1 = reference.0.val.replace(Zval::Undef);
+            Some(reference)
+        } else {
+            None
+        };
+        let slot = match &d.entries[i].1 {
+            Zval::Ref(reference) => super::classes::DimSlot::NativeReference(
+                crate::reference_identity::ReferenceIdentity::capture(reference),
+            ),
+            _ => super::classes::DimSlot::WeakMapEntry(d.location(i)),
+        };
+        Some((slot, retired))
+    }).flatten()?;
+    drop(retired);
+    Some(slot)
 }
 
 pub fn has_dim(vm: &mut Vm, map: &ZObj, key: &Zval, empty: bool) -> bool {
     let Some(key) = key_arg(vm, key) else {
         return empty;
     };
-    let v = with_map(map, |d| {
-        purge(d);
-        find(d, &key).map(|i| d.entries[i].1.clone())
-    })
-    .flatten();
+    let v = with_live_map(map, |d| find(d, &key).map(|i| d.entries[i].1.clone())).flatten();
     match v {
         // `read_dimension(BP_VAR_IS)` yields NULL, which empty() sees as empty
         None => empty,
@@ -500,17 +510,13 @@ pub fn unset_dim(vm: &mut Vm, map: &ZObj, key: &Zval) {
     let Some(key) = key_arg(vm, key) else {
         return;
     };
-    let removed = with_map(map, |d| {
-        purge(d);
-        find(d, &key).map(|i| d.entries.remove(i).1)
-    });
+    let removed = with_live_map(map, |d| find(d, &key).map(|i| d.remove(i)));
     drop(removed);
 }
 
 /// One `foreach` step: `(key object, value)`. `pos` skips freed keys.
 pub fn iter_fetch(map: &ZObj, pos: &mut usize, by_ref: bool) -> Option<(Zval, Zval)> {
-    with_map(map, |d| {
-        purge(d);
+    with_live_map(map, |d| {
         let (k, v) = d.entries.get_mut(*pos)?;
         let k = ZObj::from_rc(k.upgrade()?);
         let v = if by_ref {
@@ -531,11 +537,7 @@ pub fn iter_fetch(map: &ZObj, pos: &mut usize, by_ref: bool) -> Option<(Zval, Zv
 }
 
 pub fn iter_len(map: &ZObj) -> usize {
-    with_map(map, |d| {
-        purge(d);
-        d.entries.len()
-    })
-    .unwrap_or(0)
+    with_live_map(map, |d| d.entries.len()).unwrap_or(0)
 }
 
 pub struct WeakMapIterData {
@@ -569,8 +571,7 @@ fn weakmap_get_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 
 fn weakmap_iter_entry(o: &ZObj) -> Option<(ZObj, Zval)> {
     let (map, pos) = o.native(|d: &mut WeakMapIterData| (d.map.clone(), d.pos))?;
-    with_map(&map, |d| {
-        purge(d);
+    with_live_map(&map, |d| {
         let (key, value) = d.entries.get(pos)?;
         Some((ZObj::from_rc(key.upgrade()?), value.deref()))
     })
@@ -605,8 +606,7 @@ pub fn weakmap_iter_rewind(o: &ZObj) {
 /// pairs.
 pub fn debug_props(map: &ZObj) -> ZArray {
     let mut out = ZArray::new();
-    with_map(map, |d| {
-        purge(d);
+    with_live_map(map, |d| {
         for (k, v) in d.entries.iter() {
             let Some(k) = k.upgrade() else { continue };
             let mut pair = ZArray::new();
@@ -631,11 +631,7 @@ pub static WEAK_MAP: BuiltinClass = BuiltinClass {
         ("count", weakmap_count),
         ("getiterator", weakmap_get_iterator),
     ],
-    create: Some(|_, _| {
-        Extra::Native(Box::new(WeakMapData {
-            entries: Vec::new(),
-        }))
-    }),
+    create: Some(|_, _| Extra::Native(Box::new(WeakMapData::from_entries(Vec::new())))),
     no_new: false,
     no_clone: false,
     inherit_to_implementors: false,

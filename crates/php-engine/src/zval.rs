@@ -188,12 +188,15 @@ pub struct Reference {
     pub sources: RefCell<Vec<Rc<crate::class::PropInfo>>>,
     /// 1-based slot in the GC root buffer, 0 when not buffered
     pub gc_idx: std::cell::Cell<u32>,
+    /// Lazy owner-free location metadata; occupies the existing tail padding.
+    pub(crate) location_index: std::cell::Cell<u32>,
 }
 
 impl Drop for Reference {
     fn drop(&mut self) {
         // the owner is gone: its GC root buffer slot goes too
         crate::vm::gc::remove_root(&self.gc_idx);
+        crate::reference_identity::retire(self);
     }
 }
 
@@ -235,6 +238,7 @@ impl ZRef {
             val: RefCell::new(v),
             sources: RefCell::new(Vec::new()),
             gc_idx: std::cell::Cell::new(0),
+            location_index: std::cell::Cell::new(0),
         }))
     }
     #[inline]

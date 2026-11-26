@@ -1,6 +1,8 @@
 //! Object handlers (`zend_object_handlers.c`): properties, methods,
 //! instantiation, cloning, casts, ArrayAccess.
 
+#![forbid(unsafe_code)]
+
 use std::rc::Rc;
 
 use super::Vm;
@@ -1767,7 +1769,7 @@ impl Vm {
         };
         match self.property_location(fi, o, name, FetchMode::RwQuiet, &mut keep) {
             Loc::Ptr(p) => {
-                let cur = unsafe { p.snapshot(self) };
+                let cur = p.snapshot(self);
                 let r = self.binary_op(code, &cur, &v);
                 if self.exception.is_some() {
                     return None;
@@ -1853,7 +1855,7 @@ impl Vm {
         };
         match self.property_location(fi, o, name, FetchMode::RwQuiet, &mut keep) {
             Loc::Ptr(p) => {
-                let old = unsafe { p.snapshot(self) };
+                let old = p.snapshot(self);
                 let new = if inc {
                     self.increment(&old)
                 } else {

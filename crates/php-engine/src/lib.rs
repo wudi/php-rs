@@ -24,6 +24,7 @@ pub mod object;
 pub mod opcode;
 pub mod ps_title;
 mod read_pin;
+mod reference_identity;
 pub mod resource;
 pub mod sandbox;
 mod slot;
