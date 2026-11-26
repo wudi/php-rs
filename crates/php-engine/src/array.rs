@@ -14,6 +14,7 @@ use std::rc::{Rc, Weak};
 use hashbrown::HashTable;
 
 use crate::array_storage::ArraySlot;
+use crate::owned_vec::{DropStack, OwnedVec};
 use crate::zval::{ZStr, Zval};
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -202,12 +203,14 @@ pub use api::{ArrayRead, EntryCursor, EntryRead, ZArray};
 #[path = "array_owner.rs"]
 mod owner;
 pub use owner::{ArrayHandle, BoxArray, WeakArray};
+/// Extracted entries retain the original bucket allocation and its provenance.
+pub type ArrayEntries = OwnedVec<(Key, Zval)>;
 #[path = "array_cursor_map.rs"]
 mod cursor_map;
 use cursor_map::CursorMap;
 
 struct ArrayBody {
-    data: Vec<Bucket>,
+    data: OwnedVec<Bucket>,
     /// `None` = packed.
     index: Option<HashTable<u32>>,
     n_live: u32,
@@ -263,19 +266,16 @@ impl ArrayBody {
         let empty = self.n_live == 0;
         ArrayBody {
             data: if empty {
-                Vec::new()
+                OwnedVec::new()
             } else {
-                self.data
-                    .iter()
-                    .map(|b| Bucket {
-                        key: ArraySlot::new(b.key.clone()),
-                        val: if b.val.is_hole() {
-                            ArraySlot::hole()
-                        } else {
-                            ArraySlot::new(dup_bucket_val(source, &b.val))
-                        },
-                    })
-                    .collect()
+                OwnedVec::from_exact_iter(self.data.iter().map(|b| Bucket {
+                    key: ArraySlot::new(b.key.clone()),
+                    val: if b.val.is_hole() {
+                        ArraySlot::hole()
+                    } else {
+                        ArraySlot::new(dup_bucket_val(source, &b.val))
+                    },
+                }))
             },
             index: if empty { None } else { self.index.clone() },
             n_live: self.n_live,
@@ -348,10 +348,9 @@ impl Drop for ArrayBody {
         if !self.data.iter().any(|b| matches!(&*b.val, Z::Arr(_))) {
             return;
         }
-        let mut stack: Vec<std::vec::IntoIter<Bucket>> =
-            vec![std::mem::take(&mut self.data).into_iter()];
-        while let Some(it) = stack.last_mut() {
-            match it.next() {
+        let mut stack = DropStack::new(std::mem::take(&mut self.data));
+        while !stack.is_empty() {
+            match stack.next() {
                 // key drops before the value, as the glue drops fields
                 Some(Bucket { key: _, val }) => match val.try_into_inner() {
                     Err(version) => drop(version),
@@ -362,7 +361,7 @@ impl Drop for ArrayBody {
                                     body.index = None; // the table dies before its buckets
                                     let data = std::mem::take(&mut body.data);
                                     drop(body);
-                                    stack.push(data.into_iter());
+                                    stack.push(data);
                                 }
                                 Err(body) => drop(body),
                             },
@@ -491,7 +490,7 @@ impl ArrayBody {
 
     fn with_identity(identity: u64) -> ArrayBody {
         ArrayBody {
-            data: Vec::new(),
+            data: OwnedVec::new(),
             index: None,
             n_live: 0,
             next_free: 0,
@@ -513,22 +512,22 @@ impl ArrayBody {
 
     pub fn with_capacity(n: usize) -> ArrayBody {
         let mut a = ArrayBody::new();
-        a.data = Vec::with_capacity(n);
+        a.data = OwnedVec::with_capacity(n);
         a.set_bucket_capacity(n.max(8));
         a
     }
 
     /// A packed list `[v0, v1, ...]`.
     pub fn from_list(vals: Vec<Zval>) -> ArrayBody {
+        Self::from_values(vals.into_iter())
+    }
+
+    fn from_values(vals: impl ExactSizeIterator<Item = Zval>) -> ArrayBody {
         let n = vals.len();
-        let data: Vec<Bucket> = vals
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| Bucket {
-                key: ArraySlot::new(Key::Int(i as i64)),
-                val: ArraySlot::new(v),
-            })
-            .collect();
+        let data = OwnedVec::from_exact_iter(vals.enumerate().map(|(i, v)| Bucket {
+            key: ArraySlot::new(Key::Int(i as i64)),
+            val: ArraySlot::new(v),
+        }));
         ArrayBody {
             data,
             index: None,
@@ -917,7 +916,7 @@ impl ArrayBody {
         }
         let ip = self.ip as usize;
         let mut new_ip = None;
-        let mut out = Vec::with_capacity(self.n_live as usize);
+        let mut out = OwnedVec::with_capacity(self.n_live as usize);
         for (p, b) in std::mem::take(&mut self.data).into_iter().enumerate() {
             if p >= ip && new_ip.is_none() && !b.val.is_undef() {
                 new_ip = Some(out.len());
@@ -1219,7 +1218,7 @@ impl ArrayBody {
     }
 
     /// Take all live entries out, leaving the array empty.
-    pub fn take_entries(&mut self) -> Vec<(Key, Zval)> {
+    pub fn take_entries(&mut self) -> ArrayEntries {
         let data = std::mem::take(&mut self.data);
         let (
             generation,
@@ -1249,10 +1248,9 @@ impl ArrayBody {
         self.shrink_to = shrink_to;
         self.splice_gen = splice_gen;
         self.splice_map = splice_map;
-        data.into_iter()
-            .filter(|b| !b.val.is_undef())
-            .map(|b| (b.key.into_inner(), b.val.into_inner()))
-            .collect()
+        data.filter_map_in_place(|b| {
+            (!b.val.is_undef()).then(|| (b.key.into_inner(), b.val.into_inner()))
+        })
     }
 
     /// Reset `nNextFreeElement` after renumbering (array_values-like ops).
@@ -1281,8 +1279,9 @@ impl std::iter::FromIterator<(Key, Zval)> for ZArray {
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<ZArray>() == 160);
-    assert!(size_of::<ArrayBody>() == 136);
+    assert!(size_of::<ArrayBody>() == 144);
     assert!(size_of::<Bucket>() == 32);
+    assert!(size_of::<std::vec::IntoIter<Bucket>>() == 32);
     assert!(size_of::<ArraySlot<Key>>() == 16);
     assert!(size_of::<ArraySlot<Zval>>() == 16);
 };

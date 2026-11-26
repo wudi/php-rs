@@ -7,15 +7,12 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::rc::Rc;
 
-use super::{ArrayBody, BucketToken, Key};
+use super::{ArrayBody, ArrayEntries, BucketToken, Key};
 use crate::array_storage::SlotRead;
 use crate::zval::Zval;
 
 pub struct ZArray {
     pub(super) body: ArrayStorage,
-    // Preserve the existing charged header size as Rust cursor bookkeeping
-    // moves out of line. This reserve has no PHP ownership or allocation.
-    _header_layout: [u8; 8],
 }
 
 pub(super) struct ArrayStorage {
@@ -66,7 +63,7 @@ impl ArrayStorage {
     }
 }
 
-const _: () = assert!(size_of::<ArrayStorage>() == 152);
+const _: () = assert!(size_of::<ArrayStorage>() == 160);
 
 /// An immutable payload version, borrowing its existing containing owner.
 /// Sharing this metadata does not copy a PHP value or key. No storage guard
@@ -180,7 +177,6 @@ impl ZArray {
     fn from_body(body: ArrayBody) -> Self {
         Self {
             body: ArrayStorage::new(body),
-            _header_layout: [0; 8],
         }
     }
     scalar_queries! {
@@ -222,6 +218,10 @@ impl ZArray {
 
     pub fn from_list(values: Vec<Zval>) -> Self {
         Self::from_body(ArrayBody::from_list(values))
+    }
+
+    pub(crate) fn from_owned_list(values: crate::owned_vec::OwnedVec<Zval>) -> Self {
+        Self::from_body(ArrayBody::from_values(values.into_iter()))
     }
 
     pub fn from_entries(entries: Vec<(Key, Zval)>) -> Self {
@@ -765,7 +765,7 @@ impl ZArray {
     pub fn remove_at(&mut self, position: usize) -> Zval {
         self.body.borrow_mut().remove_at(position)
     }
-    pub fn take_entries(&mut self) -> Vec<(Key, Zval)> {
+    pub fn take_entries(&mut self) -> ArrayEntries {
         self.body.borrow_mut().take_entries()
     }
     pub fn clear(&mut self) {

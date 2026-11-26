@@ -24,6 +24,7 @@ pub mod mem;
 pub mod net;
 pub mod object;
 pub mod opcode;
+mod owned_vec;
 pub mod ps_title;
 mod read_pin;
 mod reference_identity;

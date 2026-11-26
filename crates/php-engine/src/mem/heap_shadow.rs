@@ -542,4 +542,56 @@ mod tests {
         assert_eq!(live - usage_now(), charged(176, true));
         drop(anchor);
     }
+
+    #[test]
+    fn bucket_growth_compaction_cow_and_entry_transfer_match_physical_events() {
+        use crate::array::{Key, ZArray};
+        reset_request();
+        calibrate();
+        for raw in [false, true] {
+            for count in [0, 1, 4, 17, 1024, 65537] {
+                if raw {
+                    raw_next();
+                }
+                let mut array = ZArray::with_capacity(count);
+                equal();
+                for n in 0..count + 3 {
+                    array.push(Zval::Long(n as i64));
+                }
+                equal();
+                for n in (0..count).step_by(2) {
+                    drop(array.remove(&Key::Int(n as i64)));
+                }
+                array.compact();
+                equal();
+                array.set(Key::from("mixed"), Zval::Long(7));
+                equal();
+                let mut copy = array.clone();
+                equal();
+                let entries = copy.take_entries();
+                assert!(copy.is_empty());
+                equal();
+                let iter = entries.into_iter();
+                equal();
+                drop(iter);
+                drop(copy);
+                drop(array);
+                equal();
+            }
+        }
+    }
+
+    #[test]
+    fn iterative_bucket_teardown_preserves_the_legacy_stack_stride_and_event_order() {
+        use crate::array::ZArray;
+        reset_request();
+        calibrate();
+        let mut value = Zval::new_arr();
+        for _ in 0..50000 {
+            value = Zval::arr(ZArray::from_list(vec![value]));
+        }
+        equal();
+        drop(value);
+        equal();
+    }
 }
