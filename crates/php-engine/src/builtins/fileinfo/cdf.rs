@@ -1189,15 +1189,15 @@ impl Document<'_> {
     }
 }
 
-pub(super) unsafe fn detect(ms: *mut magic_set, buffer: *const Buffer, flags: c_int) -> c_int {
+pub(super) unsafe fn detect(ms: *mut magic_set, buffer: &Buffer<'_>, flags: c_int) -> c_int {
     if flags & (APPLE | EXTENSION) != 0 {
         return 0;
     }
-    let (fd, front, len) = unsafe { (*buffer).input_parts() };
+    let input = buffer.input().unwrap_or_default();
     let info = Info {
-        fd,
-        buffer: front,
-        len,
+        fd: buffer.fd(),
+        buffer: input.as_ptr(),
+        len: input.len(),
     };
     let output = Output { ms, flags };
     let mut header = MaybeUninit::uninit();

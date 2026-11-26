@@ -30,7 +30,6 @@
 
 use super::output::{RuleArgument, file_error, file_magerror, file_printf, print_rule};
 use std::ffi::{c_char, c_int};
-use std::mem::MaybeUninit;
 
 use super::{
     buffer::Buffer,
@@ -110,7 +109,7 @@ unsafe fn rule_limits(ms: *mut magic_set) -> (u16, u16, usize) {
 unsafe fn read_rule(
     ms: *mut magic_set,
     rule: *const Rule,
-    buffer: *const Buffer,
+    buffer: &Buffer<'_>,
     input: Option<&[u8]>,
     base: usize,
     level: u32,
@@ -245,14 +244,14 @@ unsafe fn read_rule(
             return -1;
         };
         let data = &data[offset as usize..];
-        let mut sub = unsafe { Buffer::with_contents(buffer, data) };
+        let sub = buffer.with_contents(data);
         unsafe { *indirect += 1 };
         let status = unsafe {
             super::groups::php_rs_magic_match_indirect(
                 ms, &sub, text, indirect, named, printed, separator, first_line,
             )
         };
-        unsafe { super::buffer::buffer_fini(&mut sub) };
+        drop(sub);
         if flags & DEBUG != 0 {
             eprintln!("indirect @offs={offset}[{status}]");
         }
@@ -348,11 +347,11 @@ const RELATIVE: u8 = 0x02;
 const INDIRECT_RELATIVE: u8 = 0x04;
 const FROM_END: u8 = 0x80;
 
-unsafe fn prepare_rule(
+unsafe fn prepare_rule<'a>(
     ms: *mut magic_set,
     rule: &Rule,
-    view: *mut Buffer,
-    source: *const Buffer,
+    view: &mut Option<&'a [u8]>,
+    source: &'a Buffer<'_>,
     base: usize,
     level: u32,
     flags: c_int,
@@ -367,26 +366,24 @@ unsafe fn prepare_rule(
         rule.offset
     };
     if from_end && (level == 0 || !relative) {
-        if unsafe { super::buffer::buffer_fill(source.cast_mut()) } == -1 {
+        if !source.fill() {
             return false;
         }
         if base != 0 {
             unsafe { file_magerror!(ms, c"non zero offset %zu at level %u".as_ptr(), base, level) };
             return false;
         }
-        let Some((view_buffer, start)) =
-            (unsafe { Buffer::tail_view(source, rule.offset as usize) })
-        else {
+        let Some((input, start)) = source.tail_view(rule.offset as usize) else {
             return false;
         };
         unsafe {
-            view.write(view_buffer);
+            *view = input;
             end.write(start as u32);
             current.write(start as u32);
         }
     } else if level == 0 || from_end {
         unsafe {
-            view.write(Buffer::front_view(source));
+            *view = source.input();
             end.write(0);
             current.write(offset as u32);
         }
@@ -394,8 +391,10 @@ unsafe fn prepare_rule(
         unsafe { current.write((*end).wrapping_add(offset as u32)) };
     }
     if flags & 1 != 0 {
-        let (front, len, tail) = unsafe { (*view).debug_parts() };
-        let (source_front, source_len, source_tail) = unsafe { (*source).debug_parts() };
+        let front = view.map_or(std::ptr::null(), |bytes| bytes.as_ptr());
+        let len = view.unwrap_or_default().len();
+        let tail = 0;
+        let (source_front, source_len, source_tail) = source.debug_parts();
         eprintln!(
             "bb=[{front:p},{len},{tail}], {} [b={source_front:p},{source_len},{source_tail}], [o={}, c={level}]",
             unsafe { (*ms).offset } as i32,
@@ -450,12 +449,11 @@ unsafe fn finish_rule(
 /// The magic set, rule array and buffer must remain valid throughout matching.
 /// The counters and output flags must point to distinct writable storage.
 /// Result and found may be null to start a new match.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_match_group(
+pub(super) unsafe fn php_rs_magic_match_group(
     ms: *mut magic_set,
     rules: *const Rule,
     count: usize,
-    buffer: *const Buffer,
+    buffer: &Buffer<'_>,
     offset: usize,
     mode: c_int,
     text: c_int,
@@ -481,8 +479,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_group(
         return -1;
     }
 
-    let mut view = MaybeUninit::<Buffer>::uninit();
-    let view = view.as_mut_ptr();
+    let mut view = None;
     let mut index = 0;
     'groups: while index < count {
         let root = index;
@@ -506,7 +503,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_group(
                 }
                 level = rule_level;
             }
-            if !unsafe { prepare_rule(ms, &*rule, view, buffer, offset, level, flags) } {
+            if !unsafe { prepare_rule(ms, &*rule, &mut view, buffer, offset, level, flags) } {
                 continue 'groups;
             }
             if top {
@@ -517,14 +514,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_group(
                 continue;
             }
 
-            // Buffer still supplies a legacy borrowed view. Decode it once per
-            // rule; no input pointer escapes into persistent Search state.
-            let (_, data, len) = unsafe { (*view).input_parts() };
-            let input = if data.is_null() {
-                None
-            } else {
-                Some(unsafe { std::slice::from_raw_parts(data, len) })
-            };
+            let input = view;
             let read = unsafe {
                 read_rule(
                     ms, rule, buffer, input, offset, level, mode, text, flip, indirect, named,

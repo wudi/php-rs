@@ -1989,6 +1989,107 @@ bytes. Observed process peaks span 41,619,456–41,635,840 bytes for checkpoint 
 and 41,590,784–41,607,168 for checkpoint 27. The saved Linux executable SHA-256
 is `f8518199c7c0d81e8a036ec0f6d5b10d852a5095c03f45f0bc31bc48e2837535`.
 
+Checkpoint 28 removes Buffer's C layout, raw front/tail ownership and fake C
+initialization/finalization exports. `buffer.rs` forbids unsafe. `Buffer<'a>`
+borrows its input slice and an optional `BorrowedFd<'a>` plus mode/size snapshot;
+the local `File` stays open for the full detection. Memory-only buffers have no
+descriptor. Nested indirect and decoded-text buffers borrow replacement bytes
+and retain the original file metadata without retaining a raw source pointer.
+Their explicit drop points preserve the previous tail-release order.
+
+The lazy tail is a `OnceCell<Result<Vec<u8>, ()>>`, so a shared source buffer
+can initialize it once without casting a shared pointer to mutable. Allocations
+remain excluded from PHP heap accounting, like the replaced libc malloc/free.
+Failure stays cached, including short reads. An empty tail retains absent-input
+semantics; an ordinary empty front slice remains present. Caching empty success
+instead of recomputing its zero-length result is equivalent because the size and
+front-length snapshots are immutable. Tail offsets use checked subtraction and
+views retain the entire tail with a separate logical start offset.
+
+The evaluator now carries borrowed slices directly through rule preparation and
+matching, eliminating its Buffer-to-slice reconstruction. Group traversal uses
+ordinary Rust functions and borrowed Buffer parameters rather than private
+fake-C exports. CDF receives the borrowed input and descriptor, but its own
+internal pointer-shaped storage and casts remain explicit Rust migration debt.
+The `buffer_native.rs` exception covers only actual `lseek`/`read` calls on a
+live borrowed descriptor and initialized writable slice. It preserves the single
+read, exact-length requirement and descriptor-position changes without adding
+a C shim or hiding Rust allocation ownership.
+
+Three focused Rust tests cover cache stability after file modification, cursor
+position, excluded heap usage through release, empty/absent input, independent
+nested tail storage, bounds and sticky short-read failure after file growth.
+`tail_bounds.php` checks small/empty inputs and offsets below, at and beyond the
+tail length; its output and exit status first matched the saved checkpoint-27
+binary and pinned PHP (767 output bytes). It also joins the warm HTTP corpus.
+Independent ownership and tail-I/O reviews found no concrete blocker. Raw magic
+state/counter APIs, parser cursors, detectors and CDF storage still need migration;
+this checkpoint does not establish an unsafe-free fileinfo engine or kernel.
+
+Checkpoint 28 macOS gates passed all 1083 local differential cases, 39 focused
+fileinfo cases, 204 engine tests with heap-accounting shadow checks, 884 workspace
+tests (2 ignored), all 17 optimized native ABI tests, and all 149 warm HTTP
+responses. Default release and reduced
+provider checks have zero warnings; formatting is clean. All fileinfo PHPT
+verdicts match checkpoint 27: 64 passed, 0 failed, 1 skipped, 0 stale.
+
+Sequential best-of-five macOS samples, in ns/iteration:
+
+| Benchmark | Checkpoint 27, first / repeat | Checkpoint 28, first / repeat |
+| --- | ---: | ---: |
+| Empty loop | 16.47 / 16.41 | 16.61 / 17.06 |
+| Fileinfo matching | 4219.40 / 4205.65 | 4277.40 / 4285.20 |
+| Fileinfo construction | 594.90 / 583.40 | 587.40 / 592.30 |
+| Text database loading | 25528.00 / 25584.00 | 25590.00 / 25686.00 |
+
+Matching is roughly 1–2% slower in these samples; construction varies within
+2%, and loading within 1%. These measurements do not establish performance
+neutrality. Three macOS memory probes per binary report identical modeled
+constructed/live/post-drop usage and peak: 7060/7108/6892/528868 bytes. Observed
+process peaks span 25,526,272–25,903,104 bytes for checkpoint 27 and
+26,017,792–26,066,944 for checkpoint 28. These within-engine samples do not
+establish exact Zend memory parity or general process-memory bounds. The saved
+macOS executable SHA-256 is
+`69a545df887c1f25f6023cfe72044a553bca1e732c35d79a4600f8f462b87989`.
+Logs and saved executables remain under `target/safe-kernel/stage28-*`.
+
+Linux release and optimized engine-test builds have zero warnings. All 204
+shadow-accounting engine tests pass, all 149 warm HTTP responses match pinned
+PHP, and all 85 focused fileinfo/output/WeakMap/memory/string cases match output
+and exit status. Sequential best-of-seven samples, in ns/iteration:
+
+| Benchmark | Checkpoint 27 | Checkpoint 28 |
+| --- | ---: | ---: |
+| Empty loop | 17.30 | 17.30 |
+| Fileinfo matching | 3696.52 | 3703.25 |
+| Fileinfo construction | 448.00 | 442.36 |
+| Text database loading | 9096.66 | 9119.33 |
+
+Matching/loading differ by less than 1% and construction is roughly 1% faster
+in this single pair, without establishing a general speed claim. Three Linux
+memory probes per binary report identical modeled usage/peak:
+7060/7060/6844/528704 bytes. Observed process peaks span 41,607,168–41,627,648
+bytes for checkpoint 27 and 41,607,168–41,619,456 for checkpoint 28. The saved
+Linux executable SHA-256 is
+`a75370f10c90313b899dc4f0fc09be215deb3521ff9c4a4cede1bc609509dd00`.
+
+`tests/bench/fileinfo_tail.php` specifically measures repeated detection of a
+sparse file beyond the 7 MiB front window, checking the exact tail description
+before and after its loop. Two sequential best-of-five pairs report ns/detection:
+
+| Platform | Checkpoint 27, first / repeat | Checkpoint 28, first / repeat |
+| --- | ---: | ---: |
+| macOS | 673990 / 679900 | 695630 / 672000 |
+| Linux | 1486921.42 / 1591879.42 | 1834666.14 / 1919950.23 |
+
+macOS varies from 3% slower to 1% faster; Linux is consistently 20–23% slower.
+This is a material remaining performance cost on the migrated tail path. The
+new Vec initializes its destination before the OS read, whereas the old libc
+allocation did not; these measurements do not isolate initialization from
+allocation/code-generation costs. The regression remains an optimization concern.
+The ordinary matching benchmarks
+above do not cover this path and cannot establish its performance neutrality.
+
 ### 8. Close the external ABI boundary and enforce it
 
 Move unavoidable ABI operations into small adapters with ownership/lifetime

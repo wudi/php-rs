@@ -66,6 +66,7 @@ CORPUS = (
     'fileinfo/owned_database.php',
     'fileinfo/eval_views.php',
     'fileinfo/eval_tail_views.php',
+    'fileinfo/tail_bounds.php',
     'fileinfo/state_reentry.php',
     'functions/count_opcode.php', 'php_src_lang/fiber_resume_state.php',
     'operators/integer_operand_fast_paths.php',

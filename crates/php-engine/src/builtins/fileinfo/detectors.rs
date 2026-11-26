@@ -56,11 +56,14 @@
 //! Format detection and output for the early fileinfo probes.
 
 use super::output::{file_printf, file_separator};
-use std::ffi::{CStr, c_int, c_void};
-use std::mem::MaybeUninit;
+use std::ffi::{CStr, c_int};
 use std::ptr;
 
-use super::{buffer::Buffer, groups::file_softmagic, magic_set};
+use super::{
+    buffer::{Buffer, FileInfo},
+    groups::file_softmagic,
+    magic_set,
+};
 
 const NO_CHECK_ENCODING: c_int = 0x200000;
 
@@ -116,18 +119,15 @@ impl Detector {
     }
 }
 
-/// The input and optional stat must remain readable throughout detection.
+/// The magic state must remain valid throughout synchronous detection.
 pub(super) unsafe fn file_buffer(
     ms: *mut magic_set,
-    fd: c_int,
-    stat: *const libc::stat,
-    data: *const c_void,
-    len: usize,
+    file: Option<FileInfo<'_>>,
+    input: &[u8],
 ) -> c_int {
     let flags = unsafe { super::magic_getflags(ms) };
-    let mut buffer = MaybeUninit::uninit();
-    unsafe { super::buffer::buffer_init(buffer.as_mut_ptr(), fd, stat, data, len) };
-    let mut buffer = unsafe { buffer.assume_init() };
+    let buffer = Buffer::new(file, input);
+    let len = input.len();
     let encoding_max = unsafe {
         (*ms).mode = buffer.mode();
         (*ms).encoding_max
@@ -137,7 +137,6 @@ pub(super) unsafe fn file_buffer(
     let mut result = 0;
     let mut charset = c"binary";
     if len > 1 {
-        let input = unsafe { std::slice::from_raw_parts(data.cast(), len) };
         let mut code = None;
         let mut looks_text = 0;
         if flags & NO_CHECK_ENCODING == 0 {
@@ -184,14 +183,13 @@ pub(super) unsafe fn file_buffer(
     unsafe {
         super::state::trim_separator(ms);
         result = append_charset(ms, flags, charset, result);
-        super::buffer::buffer_fini(&mut buffer);
     }
     if result != 0 { result } else { matched }
 }
 
 unsafe fn probe(
     ms: *mut magic_set,
-    buffer: &Buffer,
+    buffer: &Buffer<'_>,
     input: &[u8],
     flags: c_int,
     looks_text: c_int,
@@ -250,7 +248,7 @@ unsafe fn stop_after_match(ms: *mut magic_set, flags: c_int, result: &mut c_int)
 
 unsafe fn rule_probe(
     ms: *mut magic_set,
-    buffer: &Buffer,
+    buffer: &Buffer<'_>,
     input: &[u8],
     flags: c_int,
     encoding_max: usize,
