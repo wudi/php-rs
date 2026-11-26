@@ -58,6 +58,7 @@ CORPUS = (
     'functions/reference_location_reentry.php',
     'strings/shared_storage_transfer.php',
     'strings/buffer_capacity_growth.php',
+    'strings/owned_producers.php',
     'gc/typed_property_read_pin.php', 'gc/collector_array_reentry.php',
     'fileinfo/der_rules.php',
     'functions/count_opcode.php', 'php_src_lang/fiber_resume_state.php',

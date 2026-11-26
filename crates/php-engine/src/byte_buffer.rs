@@ -26,6 +26,35 @@ impl ByteBuffer {
         }
     }
 
+    pub fn with_capacity(capacity: usize) -> Self {
+        let mut buffer = Self::new();
+        buffer.reserve_exact(capacity);
+        buffer
+    }
+
+    /// Keep std's single exact allocation and bulk-copy repetition algorithm.
+    pub fn repeat(source: &[u8], count: usize) -> Self {
+        if source.is_empty() || count == 0 {
+            return Self::new();
+        }
+        if source
+            .len()
+            .checked_mul(count)
+            .is_none_or(|size| size > isize::MAX as usize)
+        {
+            // Let std raise its own overflow panic before a marker can be
+            // consumed by panic machinery. No byte allocation can succeed.
+            return source.repeat(count).into();
+        }
+        let allocation = BufferAllocation::new();
+        let bytes = {
+            let _physical = allocation.physical_scope();
+            source.repeat(count)
+        };
+        allocation.changed(0, 0, bytes.as_ptr() as usize, bytes.capacity());
+        Self { bytes, allocation }
+    }
+
     /// Like Vec::clone/to_vec, copy exact length rather than spare capacity.
     pub fn from_slice(source: &[u8]) -> Self {
         let allocation = BufferAllocation::new();
@@ -148,6 +177,31 @@ impl DerefMut for ByteBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_capacity_and_bulk_repetition_keep_binary_patterns_and_ownership() {
+        let mut reserved = ByteBuffer::with_capacity(17);
+        assert_eq!(reserved.capacity(), 17);
+        reserved.extend_from_slice(b"left\0");
+        reserved.extend_from_slice(b"\xffright");
+        assert_eq!(&*reserved, b"left\0\xffright");
+        assert_eq!(reserved.capacity(), 17);
+        for count in [0, 1, 2, 3, 7, 16, 8193] {
+            let repeated = ByteBuffer::repeat(b"a\0\xff", count);
+            assert_eq!(repeated.len(), count * 3);
+            assert_eq!(repeated.capacity(), count * 3);
+            assert!(repeated.chunks_exact(3).all(|chunk| chunk == b"a\0\xff"));
+        }
+        assert_eq!(ByteBuffer::repeat(b"", usize::MAX).capacity(), 0);
+        let old = ByteBuffer::repeat(b"ab", 4096);
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let current = ByteBuffer::repeat(b"cd", 4096);
+        let live = crate::mem::usage_now();
+        drop(old);
+        assert_eq!(crate::mem::usage_now(), live);
+        drop(current);
+    }
 
     #[test]
     fn copies_drop_spare_capacity_while_moves_preserve_it() {

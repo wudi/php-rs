@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
+use crate::byte_buffer::ByteBuffer;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -463,7 +464,7 @@ fn str_repeat(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     if st.is_empty() || n == 0 {
-        return zs(Vec::new());
+        return Zval::Str(ZStr::from_buffer(ByteBuffer::new()));
     }
     let Some(request) = string_request(st.len() as u64, n as u64, 0) else {
         string_overflow(vm, st.len() as u64, n as u64, 0);
@@ -472,7 +473,7 @@ fn str_repeat(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if crate::mem::demand_string(request) {
         return Zval::Null;
     }
-    zs(st.repeat(n as usize))
+    Zval::Str(ZStr::from_buffer(ByteBuffer::repeat(&st, n as usize)))
 }
 
 /// Normalize (offset, length) like substr().
@@ -622,31 +623,37 @@ fn str_ends_with(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn strtolower(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    zs(s(args, 0).as_bytes().to_ascii_lowercase())
+    let source = s(args, 0);
+    let mut bytes = ByteBuffer::from_slice(&source);
+    bytes.make_ascii_lowercase();
+    Zval::Str(ZStr::from_buffer(bytes))
 }
 fn strtoupper(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    zs(s(args, 0).as_bytes().to_ascii_uppercase())
+    let source = s(args, 0);
+    let mut bytes = ByteBuffer::from_slice(&source);
+    bytes.make_ascii_uppercase();
+    Zval::Str(ZStr::from_buffer(bytes))
 }
 fn ucfirst(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let mut v = s(args, 0).to_vec();
+    let mut v = ByteBuffer::from_slice(&s(args, 0));
     if let Some(c) = v.first_mut() {
         *c = c.to_ascii_uppercase();
     }
-    zs(v)
+    Zval::Str(ZStr::from_buffer(v))
 }
 fn lcfirst(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let mut v = s(args, 0).to_vec();
+    let mut v = ByteBuffer::from_slice(&s(args, 0));
     if let Some(c) = v.first_mut() {
         *c = c.to_ascii_lowercase();
     }
-    zs(v)
+    Zval::Str(ZStr::from_buffer(v))
 }
 fn ucwords(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    let mut v = s(args, 0).to_vec();
-    let delims: Vec<u8> = if has_arg(args, 1) {
-        s(args, 1).to_vec()
+    let mut v = ByteBuffer::from_slice(&s(args, 0));
+    let delims = if has_arg(args, 1) {
+        ByteBuffer::from_slice(&s(args, 1))
     } else {
-        b" \t\r\n\x0c\x0b".to_vec()
+        ByteBuffer::from_slice(b" \t\r\n\x0c\x0b")
     };
     let mut up = true;
     for c in v.iter_mut() {
@@ -655,7 +662,7 @@ fn ucwords(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         up = delims.contains(c);
     }
-    zs(v)
+    Zval::Str(ZStr::from_buffer(v))
 }
 
 /// Character mask with ranges ("a..z") as used by trim/addcslashes.

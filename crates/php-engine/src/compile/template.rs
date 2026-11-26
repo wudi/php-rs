@@ -756,7 +756,7 @@ impl Thaw<'_> {
     fn string(&mut self, s: Str) -> ZStr {
         let bytes = self.strings[s.buffer]
             .get_or_insert_with(|| match &self.template.strings[s.buffer] {
-                StringBuffer::Owned(bytes) => StringHandle::new(bytes.clone()),
+                StringBuffer::Owned(bytes) => StringHandle::from_slice(bytes),
                 StringBuffer::Bound(i) => self.bindings[*i].rc(),
             })
             .clone();
