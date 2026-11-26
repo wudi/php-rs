@@ -892,15 +892,15 @@ impl Vm {
                 {
                     let valid = x.is_valid_utf8() && y.is_valid_utf8();
                     let Zval::Str(x) = a else { unreachable!() };
-                    let mut bytes = x.into_vec();
+                    let mut bytes = x.into_buffer();
                     // zend_string_extend requests the exact new length, not
                     // Vec's geometric capacity (observable at memory_limit).
                     bytes.reserve_exact(y.len());
                     bytes.extend_from_slice(y);
                     let value = if valid {
-                        ZStr::new_valid_utf8(bytes)
+                        ZStr::from_valid_utf8_buffer(bytes)
                     } else {
-                        ZStr::new(bytes)
+                        ZStr::from_buffer(bytes)
                     };
                     self.set(fi, op.result, Zval::Str(value));
                     return;

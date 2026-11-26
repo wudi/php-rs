@@ -179,11 +179,17 @@ Cross-cutting details:
   preserve `Zval`'s 16-byte enum layout. There is no per-string ledger entry.
   `ZStr::rc()` returns an opaque `StringHandle`, so every strong string owner
   follows the same final-owner Drop policy. COW allocates the Rc header before
-  cloning bytes; an exclusive `into_vec()` transfers the original capacity.
+  cloning bytes; an exclusive `into_buffer()` transfers the original capacity.
   Compiler thaw retains handles and restores per-view flags, preserving aliases
   to current-request constants. Header charges follow payload destruction and
-  cannot debit a later request. Byte-buffer capacity still uses allocator
-  observation and does not yet have that epoch guarantee. The shadow feature,
+  cannot debit a later request. `byte_buffer::ByteBuffer` owns new slice copies,
+  COW copies and their later growth with an eight-byte epoch/kind descriptor.
+  Its mutable slice cannot change allocation ownership; Vec growth goes through
+  individual accounted operations. Transfers retain capacity and provenance.
+  The physical Rc is now 48 bytes but the PHP header request remains 40;
+  shadow tags project only that layout change while independently observing
+  allocation lifetimes. Pre-existing Vec inputs remain allocator-observed and
+  lack buffer epoch protection until their producers are migrated. The shadow feature,
   migration evidence, costs and remaining work are in `docs/safe-rust-kernel.md`.
 - `builtins/extensions.rs` owns the static extension identities, versions, PHP module
   order and Zend extension membership. Module introspection, CLI `-m` and Composer's

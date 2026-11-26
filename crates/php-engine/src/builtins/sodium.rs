@@ -481,9 +481,9 @@ fn sodium_increment(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Zval::Str(s) = arg(a, 0) else {
         return fail(vm, "a PHP string is required");
     };
-    let mut v = s.into_vec();
+    let mut v = s.into_buffer();
     unsafe { c_increment(v.as_mut_ptr(), v.len()) };
-    ref_replace(a, 0, out(v));
+    ref_replace(a, 0, Zval::Str(ZStr::from_buffer(v)));
     Zval::Null
 }
 
@@ -499,9 +499,9 @@ fn sodium_add(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             "and argument #2 ($string_2) must have the same length",
         );
     }
-    let mut v = s.into_vec();
+    let mut v = s.into_buffer();
     unsafe { c_add(v.as_mut_ptr(), addv.as_bytes().as_ptr(), v.len()) };
-    ref_replace(a, 0, out(v));
+    ref_replace(a, 0, Zval::Str(ZStr::from_buffer(v)));
     Zval::Null
 }
 

@@ -188,13 +188,13 @@ mod tests {
         equal();
         copy.make_mut().resize(32769, b'b');
         equal();
-        let transferred = original.clone().into_vec();
+        let transferred = original.clone().into_buffer();
         equal();
         drop(original);
         drop(handle);
         equal();
         drop(transferred);
-        drop(copy.into_vec());
+        drop(copy.into_buffer());
         equal();
     }
 
@@ -216,5 +216,74 @@ mod tests {
         assert_eq!(owned.usage - observed.usage, charged(40, false));
         drop(current);
         equal();
+    }
+
+    #[test]
+    fn byte_owners_preserve_growth_tail_huge_and_raw_allocation_events() {
+        use crate::byte_buffer::ByteBuffer;
+        reset_request();
+        calibrate();
+        for raw in [false, true] {
+            if raw {
+                raw_next();
+            }
+            let mut bytes = ByteBuffer::from_slice(&[b'a'; 8192]);
+            equal();
+            for size in [8193, 32769, CHUNK + PAGE, CHUNK * 2 + PAGE] {
+                bytes.resize(size, b'b');
+                equal();
+            }
+            drop(bytes);
+            equal();
+        }
+        let mut empty = ByteBuffer::new();
+        empty.resize(0, 0);
+        equal();
+        empty.push(b'x');
+        equal();
+        drop(empty);
+        equal();
+    }
+
+    #[test]
+    fn excluded_and_existing_byte_buffers_keep_their_original_provenance() {
+        use crate::byte_buffer::ByteBuffer;
+        reset_request();
+        calibrate();
+        let mut compiler = {
+            let _compiler = pause();
+            ByteBuffer::from_slice(b"compiler")
+        };
+        equal();
+        compiler.resize(8192, b'x');
+        equal();
+        drop(compiler);
+        equal();
+        raw_next();
+        let mut legacy = ByteBuffer::from(vec![b'y'; 32]);
+        equal();
+        legacy.resize(32769, b'z');
+        equal();
+        drop(legacy);
+        equal();
+    }
+
+    #[test]
+    fn failed_byte_reservation_does_not_claim_panic_allocations() {
+        use crate::byte_buffer::ByteBuffer;
+        reset_request();
+        calibrate();
+        for size in [0, 4] {
+            let mut bytes = ByteBuffer::from_slice(&[b'x'; 4][..size]);
+            equal();
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                bytes.reserve_exact(usize::MAX);
+            }));
+            assert!(panic.is_err());
+            equal();
+            drop(panic);
+            drop(bytes);
+            equal();
+        }
     }
 }

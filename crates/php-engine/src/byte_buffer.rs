@@ -1,0 +1,200 @@
+//! Owned bytes with explicit request accounting for allocations made here.
+//!
+//! Existing Vec inputs retain transitional allocator provenance. They are never
+//! retrospectively charged or inspected through allocator headers. New copies
+//! and empty-buffer growth use safe owner events, including capacity and pointer
+//! identities needed by the heap model. No mutable Vec can escape this type.
+
+#![forbid(unsafe_code)]
+
+use crate::heap_allocation::BufferAllocation;
+use std::ops::{Deref, DerefMut};
+
+pub struct ByteBuffer {
+    bytes: Vec<u8>,
+    allocation: BufferAllocation,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ByteBuffer>() == 32);
+
+impl ByteBuffer {
+    pub const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            allocation: BufferAllocation::legacy(),
+        }
+    }
+
+    /// Like Vec::clone/to_vec, copy exact length rather than spare capacity.
+    pub fn from_slice(source: &[u8]) -> Self {
+        let allocation = BufferAllocation::new();
+        let bytes = {
+            let _physical = allocation.physical_scope();
+            source.to_vec()
+        };
+        allocation.changed(0, 0, bytes.as_ptr() as usize, bytes.capacity());
+        Self { bytes, allocation }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    fn mutate<R>(&mut self, additional: usize, operation: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        // No allocation is possible with spare capacity. An impossible request
+        // must reach Vec's own panic before arming the next-allocation marker:
+        // otherwise panic machinery could consume it instead of a byte buffer.
+        if additional <= self.bytes.capacity() - self.bytes.len()
+            || self
+                .bytes
+                .len()
+                .checked_add(additional)
+                .is_none_or(|required| required > isize::MAX as usize)
+        {
+            return operation(&mut self.bytes);
+        }
+        struct Update<'a> {
+            buffer: &'a mut ByteBuffer,
+            pointer: usize,
+            capacity: usize,
+        }
+        impl Drop for Update<'_> {
+            fn drop(&mut self) {
+                self.buffer.allocation.changed(
+                    self.pointer,
+                    self.capacity,
+                    self.buffer.bytes.as_ptr() as usize,
+                    self.buffer.bytes.capacity(),
+                );
+            }
+        }
+        let capacity = self.bytes.capacity();
+        // An empty Vec has no allocation provenance until its first growth.
+        if capacity == 0 {
+            self.allocation = BufferAllocation::new();
+        }
+        let _physical = if capacity == 0 {
+            self.allocation.physical_scope()
+        } else {
+            // Reallocation carries its existing tag; no new-allocation marker
+            // is needed, even if the operation unwinds.
+            crate::mem::owned_allocation_scope(false)
+        };
+        let update = Update {
+            pointer: self.bytes.as_ptr() as usize,
+            capacity,
+            buffer: self,
+        };
+        operation(&mut update.buffer.bytes)
+    }
+
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.mutate(additional, |bytes| bytes.reserve_exact(additional));
+    }
+    pub fn extend_from_slice(&mut self, suffix: &[u8]) {
+        self.mutate(suffix.len(), |bytes| bytes.extend_from_slice(suffix));
+    }
+    pub fn resize(&mut self, len: usize, value: u8) {
+        self.mutate(len.saturating_sub(self.len()), |bytes| {
+            bytes.resize(len, value)
+        });
+    }
+    pub fn push(&mut self, value: u8) {
+        self.mutate(1, |bytes| bytes.push(value));
+    }
+}
+
+impl Drop for ByteBuffer {
+    fn drop(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        let pointer = bytes.as_ptr() as usize;
+        let capacity = bytes.capacity();
+        drop(bytes);
+        self.allocation.changed(pointer, capacity, 0, 0);
+    }
+}
+
+impl Clone for ByteBuffer {
+    fn clone(&self) -> Self {
+        Self::from_slice(self)
+    }
+}
+impl Default for ByteBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl From<Vec<u8>> for ByteBuffer {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            allocation: BufferAllocation::legacy(),
+        }
+    }
+}
+impl Deref for ByteBuffer {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+impl DerefMut for ByteBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_drop_spare_capacity_while_moves_preserve_it() {
+        let mut original = ByteBuffer::new();
+        original.reserve_exact(64);
+        original.extend_from_slice(b"abc");
+        let pointer = original.as_ptr();
+        let copied = original.clone();
+        assert_eq!(copied.capacity(), 3);
+        assert_ne!(copied.as_ptr(), pointer);
+        let moved = crate::zval::ZStr::from_buffer(original).into_buffer();
+        assert_eq!(moved.capacity(), 64);
+        assert_eq!(moved.as_ptr(), pointer);
+        assert_eq!(&*copied, b"abc");
+    }
+
+    #[test]
+    fn retired_buffer_survives_transfer_growth_and_drop_without_debiting_new_heap() {
+        crate::mem::reset_request();
+        let old = ByteBuffer::from_slice(&[b'x'; 8192]);
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let current = ByteBuffer::from_slice(b"current");
+        let live = crate::mem::usage_now();
+        let mut old = crate::zval::ZStr::from_buffer(old).into_buffer();
+        assert_eq!(crate::mem::usage_now(), live);
+        old.resize(32768, b'y');
+        assert_eq!(&old[..8192], &[b'x'; 8192]);
+        assert_eq!(crate::mem::usage_now(), live);
+        drop(old);
+        assert_eq!(crate::mem::usage_now(), live);
+        drop(current);
+    }
+
+    #[test]
+    fn failed_capacity_request_preserves_the_owner_and_all_bytes() {
+        let mut bytes = ByteBuffer::from_slice(b"kept");
+        let capacity = bytes.capacity();
+        let live = crate::mem::usage_now();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            bytes.reserve_exact(usize::MAX);
+        }));
+        assert!(result.is_err());
+        assert_eq!(&*bytes, b"kept");
+        assert_eq!(bytes.capacity(), capacity);
+        // Panic formatting may allocate; calibrate only after it has unwound.
+        drop(result);
+        assert_eq!(crate::mem::usage_now(), live);
+    }
+}
