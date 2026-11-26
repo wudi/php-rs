@@ -1,4 +1,4 @@
-//! ext/fileinfo (`ext/fileinfo/fileinfo.c`) on top of vendored libmagic.
+//! ext/fileinfo (`ext/fileinfo/fileinfo.c`) using the Rust libmagic port.
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
@@ -20,6 +20,7 @@ mod output;
 mod regex;
 mod simh;
 mod state;
+mod storage;
 mod text;
 
 use crate::args::Arguments as CallArgs;
@@ -40,7 +41,7 @@ use crate::zval::Zval;
 // ---- Fileinfo state ---------------------------------------------------------
 
 use state::{
-    file_getbuffer, file_reset, magic_close, magic_errno, magic_error, magic_getflags, magic_open,
+    MagicHandle, file_getbuffer, file_reset, magic_errno, magic_error, magic_getflags, magic_open,
     magic_set, magic_setflags,
 };
 
@@ -79,25 +80,102 @@ fn with_error_capture<R>(vm: &mut Vm, fname: &str, f: impl FnOnce() -> R) -> R {
     result
 }
 
-// ---- Finfo object state -----------------------------------------------------
-
-pub struct FinfoObj {
-    magic: *mut magic_set,
+/// An owned result leaves the engine borrow before PHP diagnostics can reenter.
+struct Detection {
+    bytes: Option<Vec<u8>>,
+    error: Option<(c_int, Vec<u8>)>,
 }
 
-impl Drop for FinfoObj {
-    fn drop(&mut self) {
-        if !self.magic.is_null() {
-            unsafe { magic_close(self.magic) };
-            self.magic = std::ptr::null_mut();
+impl Detection {
+    unsafe fn capture(state: &mut magic_set, result: *const c_char) -> Self {
+        // These copies replace borrowed libmagic output views, not PHP strings.
+        let _pause = crate::mem::pause();
+        if !result.is_null() {
+            return Self {
+                bytes: Some(unsafe { CStr::from_ptr(result) }.to_bytes().to_vec()),
+                error: None,
+            };
         }
+        let error = unsafe { magic_error(state) };
+        Self {
+            bytes: None,
+            error: if error.is_null() {
+                None
+            } else {
+                Some((
+                    unsafe { magic_errno(state) },
+                    unsafe { CStr::from_ptr(error) }.to_bytes().to_vec(),
+                ))
+            },
+        }
+    }
+
+    fn plain_zval(self) -> Zval {
+        self.bytes
+            .map_or(Zval::Bool(false), |bytes| Zval::from(bytes.as_slice()))
+    }
+
+    fn into_zval(self, vm: &mut Vm, fname: &str, always_warn: bool) -> Zval {
+        if let Some(bytes) = self.bytes {
+            return Zval::from(bytes.as_slice());
+        }
+        if let Some((errno, bytes)) = self.error {
+            let message = String::from_utf8_lossy(&bytes);
+            vm.warn(format!("{fname}(): Failed identify data {errno}:{message}"));
+        } else if always_warn {
+            vm.warn(format!("{fname}(): Failed identify data 0:(null)"));
+        }
+        Zval::Bool(false)
     }
 }
 
+fn identify_buffer(vm: &mut Vm, magic: &MagicHandle, bytes: &[u8], fname: &str) -> Detection {
+    identify_buffer_impl(vm, magic, bytes, fname, true)
+}
+
+fn prepare_stream(magic: &MagicHandle) -> bool {
+    magic.with(|state| unsafe { file_reset(state, 1) == 0 })
+}
+
+fn identify_buffer_impl(
+    vm: &mut Vm,
+    magic: &MagicHandle,
+    bytes: &[u8],
+    fname: &str,
+    reset: bool,
+) -> Detection {
+    with_error_capture(vm, fname, || {
+        magic.with(|state| unsafe {
+            let result = if reset {
+                magic_buffer(state, bytes.as_ptr().cast(), bytes.len())
+            } else if state::has_error(state)
+                || detectors::file_buffer(
+                    state,
+                    -1,
+                    std::ptr::null(),
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                ) < 0
+            {
+                std::ptr::null()
+            } else {
+                file_getbuffer(state)
+            };
+            Detection::capture(state, result)
+        })
+    })
+}
+
+// ---- Finfo object state -----------------------------------------------------
+
+pub struct FinfoObj {
+    magic: Option<MagicHandle>,
+}
+
+const _: () = assert!(std::mem::size_of::<FinfoObj>() == std::mem::size_of::<usize>());
+
 fn create_finfo(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
-    Extra::Native(Box::new(FinfoObj {
-        magic: std::ptr::null_mut(),
-    }))
+    Extra::Native(Box::new(FinfoObj { magic: None }))
 }
 
 pub static FINFO: BuiltinClass = BuiltinClass {
@@ -133,7 +211,7 @@ fn open_magic(
     db_file: Option<&[u8]>,
     is_ctor: bool,
     fname: &str,
-) -> Option<*mut magic_set> {
+) -> Option<MagicHandle> {
     let mut resolved_cstr: Option<CString> = None;
     if let Some(file_bytes) = db_file {
         if !file_bytes.is_empty() {
@@ -206,22 +284,23 @@ fn open_magic(
         }
     }
 
-    let magic = magic_open(flags as c_int);
-    if magic.is_null() {
+    let Some(magic) = magic_open(flags as c_int) else {
         if is_ctor {
             vm.throw_error("Exception", "Constructor failed");
         } else {
             vm.warn(format!("{fname}(): Invalid mode '{flags}'."));
         }
         return None;
-    }
+    };
 
     let file_ptr = match &resolved_cstr {
         Some(c) => c.as_ptr(),
         None => std::ptr::null(),
     };
 
-    let rc = with_error_capture(vm, fname, || unsafe { database::load(magic, file_ptr) });
+    let rc = with_error_capture(vm, fname, || unsafe {
+        magic.with(|state| database::load(state, file_ptr))
+    });
     if rc == -1 {
         if is_ctor {
             vm.throw_error("Exception", "Constructor failed");
@@ -239,7 +318,6 @@ fn open_magic(
                 "{fname}(): Failed to load magic database at {quote}{shown}{quote}"
             ));
         }
-        unsafe { magic_close(magic) };
         return None;
     }
 
@@ -270,10 +348,7 @@ fn finfo_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
     if let Some(this) = this_obj(vm) {
         let _ = this.native::<FinfoObj, _>(|obj| {
-            if !obj.magic.is_null() {
-                unsafe { magic_close(obj.magic) };
-            }
-            obj.magic = magic;
+            obj.magic = Some(magic);
         });
     }
 
@@ -303,14 +378,13 @@ fn finfo_open_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ce = match vm.find_class(b"finfo") {
         Some(c) => c,
         None => {
-            unsafe { magic_close(magic) };
             return Zval::Bool(false);
         }
     };
 
     let obj = vm.instantiate_raw(&ce);
     let _ = obj.native::<FinfoObj, _>(|f| {
-        f.magic = magic;
+        f.magic = Some(magic);
     });
 
     Zval::Obj(obj)
@@ -330,12 +404,12 @@ fn finfo_close_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
-fn finfo_set_flags_impl(vm: &mut Vm, magic: *mut magic_set, flags: i64) -> Zval {
-    if magic.is_null() {
+fn finfo_set_flags_impl(vm: &mut Vm, magic: Option<MagicHandle>, flags: i64) -> Zval {
+    let Some(magic) = magic else {
         vm.plain_error("Invalid finfo object");
         return Zval::Null;
-    }
-    unsafe { magic_setflags(magic, flags as c_int) };
+    };
+    magic.with(|state| state.flags = flags as c_int);
     Zval::Bool(true)
 }
 
@@ -348,9 +422,7 @@ fn finfo_set_flags_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
     };
-    let magic = this
-        .native::<FinfoObj, _>(|f| f.magic)
-        .unwrap_or(std::ptr::null_mut());
+    let magic = this.native::<FinfoObj, _>(|f| f.magic.clone()).flatten();
     finfo_set_flags_impl(vm, magic, flags)
 }
 
@@ -367,24 +439,22 @@ fn finfo_set_flags_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     };
     let flags = to_long(&arg(args, 1));
-    let magic = o
-        .native::<FinfoObj, _>(|f| f.magic)
-        .unwrap_or(std::ptr::null_mut());
+    let magic = o.native::<FinfoObj, _>(|f| f.magic.clone()).flatten();
     finfo_set_flags_impl(vm, magic, flags)
 }
 
 fn finfo_buffer_impl(
     vm: &mut Vm,
-    magic: *mut magic_set,
+    magic: Option<MagicHandle>,
     buffer: &[u8],
     options: i64,
     has_context: bool,
     fname: &str,
 ) -> Zval {
-    if magic.is_null() {
+    let Some(magic) = magic else {
         vm.plain_error("Invalid finfo object");
         return Zval::Null;
-    }
+    };
 
     if has_context {
         vm.deprecated(format!(
@@ -392,31 +462,17 @@ fn finfo_buffer_impl(
         ));
     }
 
-    let old_options = unsafe { magic_getflags(magic) };
+    let old_options = magic.with(|state| state.flags);
     if options != 0 {
-        unsafe { magic_setflags(magic, options as c_int) };
+        magic.with(|state| state.flags = options as c_int);
     }
 
-    let ret = with_error_capture(vm, fname, || unsafe {
-        magic_buffer(magic, buffer.as_ptr() as *const c_void, buffer.len())
-    });
+    let result = identify_buffer(vm, &magic, buffer, fname);
 
     if options != 0 {
-        unsafe { magic_setflags(magic, old_options) };
+        magic.with(|state| state.flags = old_options);
     }
-
-    if ret.is_null() {
-        let err = unsafe { magic_error(magic) };
-        let errno = unsafe { magic_errno(magic) };
-        if !err.is_null() {
-            let err_str = unsafe { CStr::from_ptr(err).to_string_lossy() };
-            vm.warn(format!("{fname}(): Failed identify data {errno}:{err_str}"));
-        }
-        Zval::Bool(false)
-    } else {
-        let s = unsafe { CStr::from_ptr(ret).to_bytes() };
-        Zval::from(s)
-    }
+    result.into_zval(vm, fname, false)
 }
 
 fn finfo_buffer_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -427,9 +483,7 @@ fn finfo_buffer_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
     };
-    let magic = this
-        .native::<FinfoObj, _>(|f| f.magic)
-        .unwrap_or(std::ptr::null_mut());
+    let magic = this.native::<FinfoObj, _>(|f| f.magic.clone()).flatten();
 
     let buf_val = arg(args, 0);
     let buffer = vm.zval_to_bytes_silent(&buf_val);
@@ -456,9 +510,7 @@ fn finfo_buffer_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
     };
-    let magic = o
-        .native::<FinfoObj, _>(|f| f.magic)
-        .unwrap_or(std::ptr::null_mut());
+    let magic = o.native::<FinfoObj, _>(|f| f.magic.clone()).flatten();
 
     let buf_val = arg(args, 1);
     let buffer = vm.zval_to_bytes_silent(&buf_val);
@@ -475,17 +527,17 @@ fn finfo_buffer_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 fn finfo_file_impl(
     vm: &mut Vm,
-    magic: *mut magic_set,
+    magic: Option<MagicHandle>,
     path: &[u8],
     options: i64,
     context_val: &Zval,
     is_method: bool,
     fname: &str,
 ) -> Zval {
-    if magic.is_null() {
+    let Some(magic) = magic else {
         vm.plain_error("Invalid finfo object");
         return Zval::Null;
-    }
+    };
 
     if path.is_empty() {
         if is_method {
@@ -518,9 +570,9 @@ fn finfo_file_impl(
         }
     }
 
-    let old_options = unsafe { magic_getflags(magic) };
+    let old_options = magic.with(|state| state.flags);
     if options != 0 {
-        unsafe { magic_setflags(magic, options as c_int) };
+        magic.with(|state| state.flags = options as c_int);
     }
 
     // Check if path is a stream wrapper (contains ://)
@@ -538,33 +590,26 @@ fn finfo_file_impl(
                 {
                     Zval::from("directory")
                 } else {
+                    let ready = prepare_stream(&magic);
                     let mut data = Vec::new();
-                    while data.len() < 65536 {
+                    while ready && data.len() < 65536 {
                         match stream.read_exact_up_to(8192, vm) {
                             Some(b) if b.is_empty() => break,
                             Some(b) => data.extend_from_slice(&b),
                             None => break,
                         }
                     }
-                    let ret = with_error_capture(vm, fname, || unsafe {
-                        magic_buffer(magic, data.as_ptr() as *const c_void, data.len())
-                    });
-                    if ret.is_null() {
-                        Zval::Bool(false)
-                    } else {
-                        let s = unsafe { CStr::from_ptr(ret).to_bytes() };
-                        Zval::from(s)
-                    }
+                    identify_buffer_impl(vm, &magic, &data, fname, false).plain_zval()
                 }
             }
             None => Zval::Bool(false),
         }
     } else {
-        filesystem::classify(vm, magic, path, fname)
+        filesystem::classify(vm, &magic, path, fname)
     };
 
     if options != 0 {
-        unsafe { magic_setflags(magic, old_options) };
+        magic.with(|state| state.flags = old_options);
     }
 
     res
@@ -578,9 +623,7 @@ fn finfo_file_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
     };
-    let magic = this
-        .native::<FinfoObj, _>(|f| f.magic)
-        .unwrap_or(std::ptr::null_mut());
+    let magic = this.native::<FinfoObj, _>(|f| f.magic.clone()).flatten();
 
     let path_val = arg(args, 0);
     let path = vm.zval_to_bytes_silent(&path_val);
@@ -606,9 +649,7 @@ fn finfo_file_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
     };
-    let magic = o
-        .native::<FinfoObj, _>(|f| f.magic)
-        .unwrap_or(std::ptr::null_mut());
+    let magic = o.native::<FinfoObj, _>(|f| f.magic.clone()).flatten();
 
     let path_val = arg(args, 1);
     let path = vm.zval_to_bytes_silent(&path_val);
@@ -638,23 +679,28 @@ fn mime_content_type_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 return Zval::Null;
             }
 
-            let magic = magic_open(16); // MAGIC_MIME_TYPE = 16
-            if magic.is_null() {
+            let Some(magic) = magic_open(16) else {
+                // MAGIC_MIME_TYPE = 16
                 vm.warn("mime_content_type(): Failed to load magic database");
                 return Zval::Bool(false);
-            }
-            if unsafe { database::load(magic, std::ptr::null()) } == -1 {
-                let err = unsafe { magic_error(magic) };
-                let errno = unsafe { magic_errno(magic) };
-                let err_str = if !err.is_null() {
-                    unsafe { CStr::from_ptr(err).to_string_lossy().to_string() }
-                } else {
-                    String::new()
-                };
+            };
+            if magic.with(|state| unsafe { database::load(state, std::ptr::null()) }) == -1 {
+                let (errno, err_str) = magic.with(|state| {
+                    let _pause = crate::mem::pause();
+                    let err = unsafe { magic_error(state) };
+                    let text = if err.is_null() {
+                        String::new()
+                    } else {
+                        unsafe { CStr::from_ptr(err) }
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    (unsafe { magic_errno(state) }, text)
+                });
                 vm.warn(format!(
                     "mime_content_type(): Failed identify data {errno}:{err_str}"
                 ));
-                unsafe { magic_close(magic) };
+                drop(magic);
                 return Zval::Bool(false);
             }
 
@@ -676,42 +722,35 @@ fn mime_content_type_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                         {
                             Zval::from("directory")
                         } else {
+                            let ready = prepare_stream(&magic);
                             let mut data = Vec::new();
-                            while data.len() < 65536 {
+                            while ready && data.len() < 65536 {
                                 match stream.read_exact_up_to(8192, vm) {
                                     Some(b) if b.is_empty() => break,
                                     Some(b) => data.extend_from_slice(&b),
                                     None => break,
                                 }
                             }
-                            let ret = with_error_capture(vm, "mime_content_type", || unsafe {
-                                magic_buffer(magic, data.as_ptr() as *const c_void, data.len())
-                            });
-                            if ret.is_null() {
-                                Zval::Bool(false)
-                            } else {
-                                let s = unsafe { CStr::from_ptr(ret).to_bytes() };
-                                Zval::from(s)
-                            }
+                            identify_buffer_impl(vm, &magic, &data, "mime_content_type", false)
+                                .plain_zval()
                         }
                     }
                     None => Zval::Bool(false),
                 }
             } else {
-                filesystem::classify(vm, magic, path, "mime_content_type")
+                filesystem::classify(vm, &magic, path, "mime_content_type")
             };
 
-            unsafe { magic_close(magic) };
+            drop(magic);
             res
         }
         Zval::Resource(r) => {
-            let magic = magic_open(16);
-            if magic.is_null() {
+            let Some(magic) = magic_open(16) else {
                 vm.warn("mime_content_type(): Failed to load magic database");
                 return Zval::Bool(false);
-            }
-            if unsafe { database::load(magic, std::ptr::null()) } == -1 {
-                unsafe { magic_close(magic) };
+            };
+            if magic.with(|state| unsafe { database::load(state, std::ptr::null()) }) == -1 {
+                drop(magic);
                 return Zval::Bool(false);
             }
 
@@ -720,29 +759,23 @@ fn mime_content_type_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 ResourceKind::Stream(s) => {
                     let pos = s.position;
                     let _ = s.seek(0, 0, vm);
+                    let ready = prepare_stream(&magic);
                     let mut data = Vec::new();
-                    while data.len() < 65536 {
+                    while ready && data.len() < 65536 {
                         match s.read_exact_up_to(8192, vm) {
                             Some(b) if b.is_empty() => break,
                             Some(b) => data.extend_from_slice(&b),
                             None => break,
                         }
                     }
-                    let ret = with_error_capture(vm, "mime_content_type", || unsafe {
-                        magic_buffer(magic, data.as_ptr() as *const c_void, data.len())
-                    });
-                    let out = if ret.is_null() {
-                        Zval::Bool(false)
-                    } else {
-                        let bytes = unsafe { CStr::from_ptr(ret).to_bytes() };
-                        Zval::from(bytes)
-                    };
-                    unsafe { magic_close(magic) };
+                    let out = identify_buffer_impl(vm, &magic, &data, "mime_content_type", false)
+                        .plain_zval();
+                    drop(magic);
                     let _ = s.seek(pos, 0, vm);
                     out
                 }
                 _ => {
-                    unsafe { magic_close(magic) };
+                    drop(magic);
                     vm.type_error(
                         "mime_content_type(): Argument #1 ($filename) must be of type resource|string, resource given",
                     );

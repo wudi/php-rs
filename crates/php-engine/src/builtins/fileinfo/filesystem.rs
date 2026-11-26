@@ -6,13 +6,13 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use super::{file_getbuffer, file_reset, magic_errno, magic_error, magic_set, with_error_capture};
+use super::{Detection, MagicHandle, file_getbuffer, file_reset, with_error_capture};
 use crate::{Vm, zval::Zval};
 
 // NUL plus one union VALUETYPE for magic rules that read near the end.
 const READ_PADDING: usize = 129;
 
-pub(super) fn classify(vm: &mut Vm, magic: *mut magic_set, path: &[u8], fname: &str) -> Zval {
+pub(super) fn classify(vm: &mut Vm, magic: &MagicHandle, path: &[u8], fname: &str) -> Zval {
     if crate::builtins::fs::check_open_basedir(vm, path) {
         return Zval::Bool(false);
     }
@@ -39,7 +39,7 @@ pub(super) fn classify(vm: &mut Vm, magic: *mut magic_set, path: &[u8], fname: &
         return Zval::from("directory");
     }
 
-    let max = unsafe { (*magic).bytes_max };
+    let max = magic.with(|state| state.bytes_max);
     let Some(capacity) = max.checked_add(READ_PADDING) else {
         return Zval::Bool(false);
     };
@@ -71,24 +71,17 @@ pub(super) fn classify(vm: &mut Vm, magic: *mut magic_set, path: &[u8], fname: &
 
     // Keep the file open through detection so end-relative rules and CDF
     // can read beyond the front buffer using the original descriptor.
-    let result = with_error_capture(vm, fname, || unsafe {
-        if file_reset(magic, 1) < 0
-            || super::detectors::file_buffer(magic, fd, &stat, bytes.as_ptr().cast(), len) < 0
-        {
-            return std::ptr::null();
-        }
-        file_getbuffer(magic)
+    let result = with_error_capture(vm, fname, || {
+        magic.with(|state| unsafe {
+            let result = if file_reset(state, 1) < 0
+                || super::detectors::file_buffer(state, fd, &stat, bytes.as_ptr().cast(), len) < 0
+            {
+                std::ptr::null()
+            } else {
+                file_getbuffer(state)
+            };
+            Detection::capture(state, result)
+        })
     });
-    if result.is_null() {
-        let error = unsafe { magic_error(magic) };
-        let message = if error.is_null() {
-            std::borrow::Cow::Borrowed("(null)")
-        } else {
-            unsafe { std::ffi::CStr::from_ptr(error) }.to_string_lossy()
-        };
-        let errno = unsafe { magic_errno(magic) };
-        vm.warn(format!("{fname}(): Failed identify data {errno}:{message}"));
-        return Zval::Bool(false);
-    }
-    Zval::from(unsafe { std::ffi::CStr::from_ptr(result) }.to_bytes())
+    result.into_zval(vm, fname, true)
 }

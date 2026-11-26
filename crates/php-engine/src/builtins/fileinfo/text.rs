@@ -43,12 +43,10 @@ use super::{buffer::Buffer, groups::file_softmagic, magic_set};
 
 // PCRE2's multiline end anchor also matches just before each LF.
 unsafe fn replace_text_suffix(ms: *mut magic_set, suffix: &[u8]) -> c_int {
-    let buffer = unsafe { super::state::output(ms) };
-    if buffer.is_null() {
+    let Some(bytes) = super::state::output_mut(unsafe { &mut *ms }) else {
         return -1;
-    }
-    let len = unsafe { libc::strlen(buffer) };
-    let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), len + 1) };
+    };
+    let len = bytes.len() - 1;
     let mut read = 0;
     let mut written = 0;
     let mut count = 0;

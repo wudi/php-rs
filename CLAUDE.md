@@ -196,6 +196,13 @@ Cross-cutting details:
   allocation lifetimes. Pre-existing Vec inputs remain allocator-observed and
   lack buffer epoch protection until their producers are migrated. The shadow feature,
   migration evidence, costs and remaining work are in `docs/safe-rust-kernel.md`.
+- Fileinfo is a Rust libmagic port, not a linked C provider. Its pointer-sized
+  `FinfoObj` owns a shared request-local `MagicHandle`; synchronous engine borrows
+  end before PHP stream/diagnostic callbacks. Returned output and errors are
+  copied to excluded owned snapshots before callbacks. `fileinfo/storage.rs`
+  forbids unsafe and owns continuation levels and nested output buffers; these
+  allocations remain outside PHP heap charges, like the replaced libc storage.
+  Database/rule ownership and other C-shaped evaluator views remain transitional.
 - `builtins/extensions.rs` owns the static extension identities, versions, PHP module
   order and Zend extension membership. Module introspection, CLI `-m` and Composer's
   platform inventory use this registry; declaration ownership and ordering still come
