@@ -5,7 +5,7 @@ use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::{Vm, fflags};
-use crate::array::{Key, ZArray};
+use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::class::ClassEntry;
 use crate::object::ZObj;
 use crate::zval::{ZStr, Zval};
@@ -992,7 +992,7 @@ impl Vm {
             .is_variadic()
             .then(|| func.params.len().saturating_sub(1))
             .filter(|&i| sensitive_at(i));
-        let keys: Vec<Key> = a.map_entries(|key, _| key.clone());
+        let keys: ArraySnapshot<Key> = a.map_entries_owned(|key, _| key.clone());
         for k in keys {
             let redact = match &k {
                 Key::Int(i) if *i >= 0 => {

@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::rc::Rc;
 
-use super::{ArrayBody, ArrayEntries, BucketToken, CursorPositions, Key};
+use super::{ArrayBody, ArrayEntries, ArraySnapshot, BucketToken, CursorPositions, Key};
 use crate::array_storage::SlotRead;
 use crate::zval::Zval;
 
@@ -300,6 +300,23 @@ impl ZArray {
         self.body
             .borrow()
             .map_entries(|key, value| project(key, value))
+    }
+
+    /// An owned projection with the same short, callback-free contract. Its
+    /// buffer owns allocation provenance through mutation and consuming iteration.
+    ///
+    /// ```compile_fail
+    /// use php_engine::array::ZArray;
+    /// let array = ZArray::new();
+    /// let escaped = array.map_entries_owned(|key, value| (key, value));
+    /// ```
+    pub fn map_entries_owned<R>(
+        &self,
+        mut project: impl FnMut(&Key, &Zval) -> R,
+    ) -> ArraySnapshot<R> {
+        self.body
+            .borrow()
+            .map_entries_owned(|key, value| project(key, value))
     }
 
     /// A bounded projection with the same short, callback-free contract.

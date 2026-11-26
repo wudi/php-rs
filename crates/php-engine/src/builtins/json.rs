@@ -5,7 +5,7 @@ use crate::array::{ArrayHandle, BoxArray};
 use std::borrow::Cow;
 
 use super::{arg, has_arg};
-use crate::array::{Key, ZArray};
+use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::object::ZObj;
 use crate::vm::Vm;
@@ -318,7 +318,7 @@ fn unprotect(vm: &mut Vm, p: usize) {
 }
 
 /// Entries of an object for encoding: (key, value); `None` value = skip.
-fn object_entries(vm: &mut Vm, o: &ZObj) -> Option<Vec<(Key, Zval)>> {
+fn object_entries(vm: &mut Vm, o: &ZObj) -> Option<ArraySnapshot<(Key, Zval)>> {
     // ZEND_PROP_PURPOSE_JSON initializes a lazy object first
     let o = if crate::builtins::lazy::must_init(o) {
         &crate::builtins::lazy::init_lazy(vm, o)?
@@ -326,7 +326,7 @@ fn object_entries(vm: &mut Vm, o: &ZObj) -> Option<Vec<(Key, Zval)>> {
         o
     };
     let ce = o.ce().clone();
-    let mut out = Vec::new();
+    let mut out = ArraySnapshot::default();
     // `zend_get_properties_for(ZEND_PROP_PURPOSE_JSON)`: a class with hooked
     // properties builds its table from the property info (the encoder then
     // drops the mangled keys). Any other `get_properties` handler still owns
@@ -399,11 +399,11 @@ fn encode_array(
         return false;
     }
     let mut encode_as_object = options & FORCE_OBJECT != 0;
-    let (entries, rc): (Vec<(Key, Zval)>, usize) = match val {
+    let (entries, rc): (ArraySnapshot<(Key, Zval)>, usize) = match val {
         Zval::Arr(a) => {
             encode_as_object = encode_as_object || !a.is_list();
             (
-                a.map_entries(|k, v| (k.clone(), v.clone())),
+                a.map_entries_owned(|k, v| (k.clone(), v.clone())),
                 ArrayHandle::as_ptr(a) as usize,
             )
         }

@@ -10,7 +10,7 @@
 use crate::args::Arguments as CallArgs;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
-use crate::array::{Key, ZArray};
+use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::func::BuiltinFn;
 #[cfg(target_os = "macos")]
 use crate::object::ZObj;
@@ -917,7 +917,7 @@ fn user_signal_set(
         ));
         return None;
     }
-    let values: Vec<Zval> = signals.map_entries(|_, v| v.deref());
+    let values: ArraySnapshot<Zval> = signals.map_entries_owned(|_, v| v.deref());
     for v in values {
         // `zval_try_get_long`: weak coercion, a failure is a TypeError
         let tmp = match &v {

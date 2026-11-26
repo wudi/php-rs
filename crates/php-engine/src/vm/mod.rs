@@ -20,7 +20,7 @@ mod output_fd;
 pub mod paths;
 pub mod typecheck;
 
-use crate::array::{ArrayHandle, BoxArray};
+use crate::array::{ArrayHandle, ArraySnapshot, BoxArray};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -2711,9 +2711,9 @@ impl Vm {
             loop {
                 let mut changed = false;
                 // dynamic symbols
-                let keys: Vec<crate::array::Key> = match &self.frames[0].sym {
-                    Some(sym) => sym.map_entries(|k, _| k.clone()),
-                    None => Vec::new(),
+                let keys: ArraySnapshot<crate::array::Key> = match &self.frames[0].sym {
+                    Some(sym) => sym.map_entries_owned(|k, _| k.clone()),
+                    None => ArraySnapshot::default(),
                 };
                 for k in keys.into_iter().rev() {
                     let sole = self.frames[0]

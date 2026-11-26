@@ -2431,6 +2431,167 @@ removing the global hook, not completion: other snapshot/input producers,
 string/frame/object storage, raw-next consumption still coupled to Counting,
 Fiber VM/yielder ownership and final ABI exception enforcement remain open.
 
+#### Filtered snapshot checkpoint 41: implementation and verification plan
+
+Add an opaque ArraySnapshot<R> backed by OwnedVec<R> and a parallel
+map_entries_owned API. Keep the borrowed-slice live filter: its lower size hint
+is zero, so std Vec::collect first obtains/project the next element, then grows
+from std's minimum capacity and doubles as needed. Implement this narrowly at
+the array producer as per-item owned push; do not preallocate n_live, wrap a raw
+Vec after collection, or defer multiple realloc events in one long extend guard.
+Each projection may allocate Rust values; its allocation must precede any grow
+and the grow must be recorded before the next projection. Empty/ZST, payload
+cleanup and raw/pause/epoch provenance use existing ownership rules.
+
+Migrate the array_values/array iterator_to_array reconstruction paths through
+from_owned_list, plus immediate consumers in context, exif, pcntl, session,
+random strict-property loading, VM argument redaction/unpack and dynamic-symbol
+shutdown. Migrate JSON's common array/object entry snapshot together: the object
+producer uses owned push after getters, and ordering already accepts a slice.
+Owners can cross PHP callbacks after the short projection borrow ends; no
+allocation marker remains active across those callbacks. This changes local
+stack descriptors only, not heap element/parent layouts. Other Vec-returning
+snapshots remain a staged migration boundary, not permanent exemptions.
+
+Compare actual std filtered collection capacities for different output widths,
+empty/holed inputs, raw/current/paused contexts and every growth point. Compare
+allocating-projection traces and panic cleanup against independent observations;
+source refs and PHP copies must stay unchanged. Add focused differential cases
+covering array reconstruction, JSON hooks/callbacks, context/session/random and
+argument/symbol cleanup, with reference/manual and warm-request runs. Measure
+large array_values and JSON snapshots before broad suites. Run full local,
+workspace/reduced-provider, array/SPL/Zend plus relevant JSON/session/context
+PHPT and native ABI gates, and Linux optimized/HTTP/focused/model/RSS/CPU checks.
+Global allocator removal and raw-next decoupling, other producers, Fiber and
+final ABI enforcement remain open.
+
+Initial verification passes: zero-warning macOS release/default/reduced-provider
+checks, 265 shadow-enabled engine tests, 943 workspace tests (two ignored),
+1099 local differential cases and 200 cross-request HTTP responses. The new
+snapshot PHP cases match 322/117 bytes and exit 0 against checkpoint 40 and the
+pinned reference, then on the new executable. Session startup is valid (no
+header/deprecation failure), writes once and invokes the value's serializer
+for both encoding and final write. The tested release SHA-256 is
+`91cc6ad472583d873fd171a6ab74ecacf45fb58b3925ca0d11485852303d8b14`.
+
+Tests compare std filtered-collect capacities for ZST, byte, 32-byte and
+2048-byte outputs, retaining PHP reference counts through consuming iteration
+and completed-item cleanup when projection panics. An allocating-projection
+trace matches std collection before EVERY next growth, at collection completion
+and after destruction, including zero/small/large strings, holes and raw kind.
+Each trace point also agrees with the independent physical observer. Paused and
+retired-source/current-request tests verify provenance, not retrospective Vec
+adoption. No generic unknown-iterator collector or unsafe TrustedLen impl was
+introduced; the known borrowed live filter's lower hint is zero.
+
+Early best-of-five CPU probes (ns/iteration) are array_values 7184.80 to 7703.30
+and JSON 6103.50 to 5962.90, with empty-loop controls 15.71 to 15.94. The large
+array_values sample is about 7% slower, so snapshot ownership is not claimed to
+be free; final repeated/platform measurements follow below.
+
+
+Final gates also pass all 17 optimized native ABI tests. Linux release and
+shadow-test builds have zero warnings; all 265 optimized shadow-enabled engine
+tests pass, as do all 200 warm HTTP comparisons. Of 137 focused Linux checks,
+136 match the pinned reference exactly; strcmp_sprintf_scanf retains the previous
+binary's strcmp magnitude discrepancy (32 versus 1). The two new cases match
+on both platforms. Default and saved release identities were checked after the
+gates: macOS uses the hash above; Linux is
+`825ad74ec9c2a06c02c19144087a0d4d79bf4bd099c38f0360a9b4be1e8aeb5f`.
+
+The same PHPT harness compared checkpoint 40 and 41 over 7875 tests. Counts
+are passed/failed/skipped/stale, rather than a claim that existing failures pass:
+
+| Suite | Checkpoint 40 | Checkpoint 41 |
+|---|---|---|
+| standard array (852) | 826/17/9/0 | 827/16/9/0 |
+| SPL (803) | 795/5/2/1 | 795/5/2/1 |
+| Zend (5436) | 5268/35/130/3 | 5269/34/130/3 |
+| JSON (97) | 91/6/0/0 | 91/6/0/0 |
+| session (274) | 210/40/23/1 | 210/40/23/1 |
+| random (70) | 68/1/1/0 | 66/3/1/0 |
+| exif (106) | 105/1/0/0 | 105/1/0/0 |
+| streams (170) | 148/9/11/2 | 149/8/11/2 |
+| pcntl (67) | 28/5/33/1 | 28/5/33/1 |
+
+All per-test verdicts are unchanged except array_rand, deprecated/message_004,
+random/bug46587, random/getFloat_error and streams/bug60602. Adaptive repeat
+checks reproduce both pass and fail on BOTH binaries for the four random cases:
+first differences are sampled array keys, value-a/value-b, mt_rand(3,8), and the
+adjacent valid closed-interval floating draw. bug46587 needs 13 candidate runs
+to observe a pass. The stream case runs ls while other PHPT tests create files;
+both binaries pass six isolated repetitions. This establishes serial stability,
+not the precise cause of its earlier parallel flip. No new deterministic failure
+was found. The existing proc_open_bug60120 timeout remains a failure in both
+stream runs, rather than being recategorized as a skip or pass.
+
+CPU measurements below use sequential best-of-five probes, two macOS pairs and
+one Linux pair, in ns/iteration. macOS uses the same executable path with
+hash-verified candidate restoration. Linux invokes the saved baseline and
+the default build path separately; its saved/default candidate hashes match.
+The macOS columns list first/repeat results; unrelated paths remain controls,
+not attribution evidence.
+
+| Probe | macOS before | macOS after | Linux before | Linux after |
+|---|---|---|---|---|
+| empty_loop | 15.58 / 15.71 | 15.81 / 15.81 | 16.69 | 17.62 |
+| func_call | 148.67 / 147.28 | 147.59 / 148.06 | 146.27 | 145.15 |
+| array_access | 53.88 / 54.29 | 54.97 / 54.00 | 54.54 | 56.59 |
+| array_write | 75.34 / 74.74 | 78.34 / 79.05 | 75.44 | 79.81 |
+| reference_array_write | 122.32 / 120.32 | 121.09 / 124.28 | 111.60 | 116.08 |
+| prop_access | 53.52 / 54.67 | 57.16 / 54.36 | 52.13 | 56.78 |
+| prop_write | 70.83 / 69.92 | 73.58 / 71.96 | 75.13 | 76.40 |
+| prop_dimension_write | 188.10 / 187.64 | 189.60 / 187.52 | 184.34 | 184.82 |
+| dynamic_prop_write | 99.65 / 99.01 | 101.17 / 102.87 | 95.59 | 96.57 |
+| gc_cycles | 2884.30 / 2889.15 | 2875.50 / 2886.85 | 2711.46 | 2733.30 |
+| array_gc_cycles | 1604.80 / 1605.60 | 1595.65 / 1598.85 | 1591.58 | 1594.46 |
+| fiber_switch | 579.14 / 581.72 | 582.22 / 581.99 | 583.60 | 574.64 |
+| string_bitwise | 419.87 / 414.40 | 418.96 / 421.03 | 356.81 | 356.14 |
+| integer_string | 89.39 / 93.42 | 88.10 / 86.93 | 74.12 | 76.91 |
+| array_hash_access | 53.21 / 52.63 | 53.46 / 53.21 | 51.48 | 57.53 |
+| array_hash_cow | 7565.20 / 7809.90 | 7798.70 / 7865.80 | 7794.67 | 7726.13 |
+| array_hash_create | 316.08 / 312.44 | 312.45 / 316.48 | 298.94 | 301.40 |
+| array_bucket_cow | 6128.80 / 6124.60 | 6411.20 / 6411.50 | 5474.85 | 5543.80 |
+| array_cursor_splice | 47772.10 / 47792.60 | 47809.30 / 47890.70 | 27856.52 | 27452.12 |
+| array_values_snapshot | 7253.90 / 7297.10 | 7688.10 / 7771.10 | 6855.44 | 7517.09 |
+| json_snapshot | 6067.00 / 6100.40 | 6044.00 / 5995.30 | 4778.49 | 4700.73 |
+
+The targeted array_values workload is 6.0–6.5% slower on macOS and 9.7% slower
+on Linux; JSON is 0.4–1.7% faster on macOS and 1.6% faster on Linux. Owned
+consuming iteration lacks std's private TrustedLen specialization, and explicit
+push checks may add work, but these samples do not isolate either cause. No
+unsafe specialization or retrospective allocation adoption was added. The
+Linux control loop is also 5.6% slower; general performance neutrality is not
+established. The previous large-COW residual and hash-creation costs remain
+open concerns from earlier checkpoints.
+
+Five memory probes each run three times per binary and platform. All SIX
+complete PHP output records per probe match the respective checkpoint-40
+baseline, including modeled live, peak, real and released memory. The snapshot
+probe covers holed/mixed sources of 0/1/3/17/129/8193 items plus JSON of an
+object with 129 nested-array properties. Its 8193-item row stays
+`8193:5463:176232:311296:0`; the JSON row stays
+`json:2748:8260:21632:32`. Empty-source platform offsets are retained rather
+than normalized. Process peak RSS ranges (bytes) are:
+
+| Probe | macOS before | macOS after | Linux before | Linux after |
+|---|---|---|---|---|
+| ordinary arrays | 42401792–42516480 | 42352640–42565632 | 51666944–51679232 | 52002816–52097024 |
+| packed deep | 49496064–49709056 | 49594368–49692672 | 58777600–58810368 | 59072512–59084800 |
+| mixed deep | 57655296–57720832 | 57671680–57901056 | 67604480–67633152 | 67866624–67870720 |
+| retained cursor | 82100224–82132992 | 82182144–82509824 | 77025280–77062144 | 77287424–77328384 |
+| snapshots | 26214400–26411008 | 26279936–26411008 | 42082304–42086400 | 42340352–42426368 |
+
+Linux RSS rises about 0.2–0.4 MiB in these probes; macOS ranges overlap or
+show smaller increases. These are process samples, not a proof of RSS savings
+or bounds. The independent accounting traces and unchanged PHP output establish
+the targeted ownership/accounting behavior, not removal of the global hook.
+Logs, saved binaries and repeat probes remain in target/safe-kernel/stage41-*.
+The isolated Docker container is removed after verification; its Cargo/target
+cache volumes are retained. Remaining legacy snapshots, inputs, raw-next
+consumption/global allocator interception, Fiber ownership and final ABI
+audit/enforcement are still required for the overall unsafe-removal goal.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

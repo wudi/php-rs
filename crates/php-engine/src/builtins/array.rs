@@ -148,7 +148,9 @@ fn array_values(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if a.is_list() && a.is_packed() && a.next_index() == a.len() as i64 {
         return Zval::Arr(a);
     }
-    Zval::arr(ZArray::from_list(a.map_entries(|_, value| value.clone())))
+    Zval::arr(ZArray::from_owned_list(
+        a.map_entries_owned(|_, value| value.clone()),
+    ))
 }
 
 fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {

@@ -195,7 +195,12 @@ Cross-cutting details:
   Splice's liveness scratch is an owned bool buffer reused after a full reset
   for each cursor. The preallocated u32 output and callback-free loop preserve
   the old scratch peak/limits while removing repeated temporary allocations.
-  Other snapshots/input producers remain transitional; see the migration plan
+  Filtered projections can return ArraySnapshot through map_entries_owned;
+  each projected item is produced before its push/grow, preserving std's
+  zero-lower-hint collect capacities and per-growth accounting. Selected core,
+  JSON, context/session/random and VM consumers now retain these owners across
+  callbacks and consuming iteration. Remaining snapshots/input producers stay
+  transitional; see the migration plan
   for independent-observer gates and measured CPU/RSS costs.
 - Request accounting uses the safe explicit-state model in `mem/heap_model.rs`.
   The counting global allocator remains transitional for unmigrated allocations.
