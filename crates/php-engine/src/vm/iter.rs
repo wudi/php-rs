@@ -1,5 +1,7 @@
 //! foreach (`ZEND_FE_RESET_*` / `ZEND_FE_FETCH_*`).
 
+#![forbid(unsafe_code)]
+
 use std::rc::Rc;
 
 use super::Vm;
@@ -731,8 +733,8 @@ impl Vm {
                     let old = std::mem::replace(&mut self.frames[fi].slots[i as usize], v);
                     drop(old);
                 } else {
-                    let p: *mut Zval = &mut self.frames[fi].slots[i as usize];
-                    self.assign_to_slot(p, v);
+                    let slot = super::location::Slot::frame(self, fi, i as usize);
+                    self.assign_to_slot(slot, v);
                 }
             }
             Operand::Tmp(i) => self.frames[fi].slots[i as usize] = v,

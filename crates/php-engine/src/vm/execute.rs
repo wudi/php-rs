@@ -1,5 +1,7 @@
 //! The dispatch loop and simple opcode handlers (`zend_vm_def.h`).
 
+#![forbid(unsafe_code)]
+
 use std::rc::Rc;
 
 use super::{E, PathBase, Seg, Vm, fflags};
@@ -145,13 +147,13 @@ impl Vm {
         let slot = slot.into();
         self.assign_to_location(
             v,
-            |vm| unsafe {
+            |vm| {
                 slot.read(vm, |value| match value {
                     Zval::Ref(reference) => Some(reference.clone()),
                     _ => None,
                 })
             },
-            |vm, value| unsafe { slot.replace(vm, value) },
+            |vm, value| slot.replace(vm, value),
         )
     }
 
@@ -2083,7 +2085,7 @@ impl Vm {
         if let Operand::Cv(i) = op.result {
             let slot = super::location::Slot::frame(self, fi, i as usize);
             // ZEND_CATCH assigns strictly: no coercion is allowed here
-            let typed = unsafe {
+            let typed = {
                 slot.read(self, |value| match value {
                     Zval::Ref(r) if r.has_sources() => Some(r.clone()),
                     _ => None,

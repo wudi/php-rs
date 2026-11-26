@@ -478,37 +478,116 @@ and memory probes use the same executable path, with candidate restoration
 hash-verified. Logs and saved macOS/Linux binaries are under
 target/safe-kernel/stage17-*.
 
-The next WeakMap migration must distinguish entry identity from reference-cell
-identity. Pinned zend_weakrefs.c:357-386 makes the entry a reference for W/RW;
-zend_execute.c:2983-2987 immediately unwraps a sole-owner reference, otherwise
-keeps an indirect entry location without another reference owner. Replacement
-writes the new value before destroying the old one (zend_weakrefs.c:401-407).
-The existing Rust slot path instead exposes the existing reference payload or
-the Vec element address, so its callback windows must be audited separately.
+### Safe VM locations and owner-bound WeakMap storage
 
-For entries, consider an owner-bound body whose weak tokens retain only
-uncharged metadata, while the native payload keeps its existing allocation
-size and the entries Vec keeps its existing charged buffer/capacity rules.
-Moving the Vec header into metadata can provide room for entry identities
-without changing PHP ownership; native map cloning must copy entries into a
-fresh body. Validate deletion/offset-reuse behavior against the pinned reference
-before choosing token retirement rules. Displaced values must leave all map
-borrows before cleanup or callbacks.
+Slot::Legacy and its raw-pointer / mutable-reference conversion escape hatches
+are removed. The remaining foreach CV write uses frame identity and slot index.
+All Slot read/update/replace helpers and reference following are safe Rust APIs.
+The location, execution, path, object-handler and foreach modules, plus classobj,
+now forbid unsafe code; so do the new WeakMap storage and reference-identity
+modules. Callback-sensitive queries still require short borrows, with diagnostics
+and displaced-value cleanup afterward. Compiler-checked ownership replaces the
+former address-validity obligations.
 
-A candidate for owner-free reference-cell identity is a lazily assigned u32
-registry index in Reference's existing tail padding, plus a serial validated
-in registry metadata. Its registry Weak must be removed by Reference::drop,
-so surviving integer descriptors do not retain the charged Rc allocation.
-Confirm the real layout and caller contracts before choosing this design;
-keep ZRef at 8 bytes and the reference allocation charge unchanged. Entry
-identity management must explicitly handle deletion, reinsertion and map cloning.
+WeakMapData keeps its original 24-byte native payload, and each charged Vec row
+remains 24 bytes. Its entries Vec moves into an uncharged Rc<RefCell<WeakMapBody>>;
+weak tokens retain only that metadata header, never the charged Vec or values
+after their original owner is released. Normal insertion keeps the original Vec
+capacity rules, and cloning still uses entries.clone(), preserving its original
+len-based allocation behavior and PHP value owners. Clones get independent bodies.
+Purge and replacement release values after both native and body borrows end.
+GC ephemeron edges continue to use the existing weak-key traversal.
 
-Remaining work is active. WeakMap entries still produce Legacy locations and
-move on remove/purge/growth; they need entry identities and an explicit contract
-for existing reference cells without another PHP owner. Then continue the
-remaining VM locations, explicit memory accounting, safe suspension ownership,
-C-style Rust ports including fileinfo, and narrow external-ABI exceptions.
-This checkpoint does not establish an unsafe-free kernel.
+Tokens follow native bucket offsets rather than entry identities. Pinned
+zend_hash.c:1518-1542 compacts in place when used > elements + (elements >> 5),
+otherwise allocates a doubled buffer and rehashes. Deletion only backtracks used
+when removing the physical tail (zend_hash.c:1695-1705). The body tracks that
+logical capacity, used extent and generation separately from Rust Vec movement.
+A position vector is allocated only when non-tail deletion introduces holes;
+otherwise native offsets are already dense. Same-buffer reuse and compaction
+preserve the original offset, while actual native growth retires old tokens.
+WeakMap cloning inserts live rows into a fresh native table (zend_weakrefs.c:616
+and zend_hash.c:2462). Metadata allocations are uncharged; this is additional Rust
+memory, not an RSS-neutrality claim.
+
+This distinction is observable: a warning handler can delete/reinsert or compact
+entries during string increment. A simple delete-retires-entry scheme produced
+the wrong result despite passing ordinary cases. The final offset model matches
+the pinned reference in both warning probes, including a sole-owner reference
+case where stage17 segfaulted. The sole-owner cell is moved out and unwrapped
+without cloning its PHP payload; its sources and metadata are released after the
+map borrow ends, following zend_execute.c:2983-2987. Shared references continue
+to address their original cell even after a map entry is replaced.
+
+ReferenceIdentity is an owner-free (registry index, unique u64 serial) descriptor.
+A lazy Cell<u32> index fills Reference's existing tail padding: the original and
+new Reference are both 64 bytes, ZRef stays 8 bytes, and Slot stays 32 bytes.
+Registry entries hold Weak<Reference>; Reference::drop removes that Weak before
+the Rc releases its implicit weak owner. Surviving descriptors therefore cannot
+retain the charged allocation after its cell drops. Pure accesses briefly lease the
+underlying Rc directly, avoiding an owning ZRef Drop hook and false GC root
+notifications without a suppression scope. The registry survives request
+reset for host-held references; reused indices require a fresh serial. There is
+no extra persistent PHP owner. Layout, header release, index reuse, request
+lifetime, buffer movement/holes/reuse/compaction/growth and cleanup reentry are
+covered by focused tests; all 147 engine unit tests pass at this implementation
+checkpoint.
+
+Final gates: 839 workspace Rust tests passed (2 ignored), all 1072 local
+differential cases matched, and all 17 optimized native ABI tests passed.
+Default/reduced-provider checks and release builds have zero warnings. All 119
+warm cross-request responses matched on each platform; Linux's full 147 engine
+unit tests and six focused differential cases passed, including real layout and
+heap-accounting assertions. Weakrefs has 35/0/0/0 on both saved stage17 and
+stage18 binaries. Zend has 5270/33/130/3 on both (5436 tests); the only changed
+verdicts are the known random_int() deprecated class-constant/message tests.
+All 803 SPL verdicts are identical: 795/5/2/1 (pass/fail/skip/stale).
+
+Performance is still a cost of this checkpoint. The first native-reference
+implementation wrapped temporary Rc leases in ZRef/ReadPin, triggering a GC
+suppression scope on release. Direct Rc leases preserve the same Reference::drop
+last-owner behavior without the owning ZRef Drop hook. Same-path best-of-seven
+samples reduce referenced WeakMap writes from 202.85 to 164.35 ns/iteration;
+stage17 is 139.44. A focused test checks no false GC roots from repeated leases.
+
+Three interleaved macOS best-of-seven pairs give the following ranges
+(ns/iteration; rows are paired measurements, not a general performance bound):
+
+| workload | stage16 | stage17 | stage18 |
+| --- | ---: | ---: | ---: |
+| empty loop | 15.52–15.65 | 16.32–17.32 | 17.96–18.13 |
+| WeakMap access | 113.32–113.95 | 117.58–118.16 | 121.64–125.31 |
+| referenced WeakMap write | 131.16–132.25 | 134.46–136.04 | 157.16–162.23 |
+
+The new referenced-write path is about 15–21% slower than stage17; empty loop
+is about 4–10% slower, and about 16% slower than stage16. These are retained
+regressions, not noise or neutrality claims. Linux same-path best-of-seven
+stage17 to stage18 samples give empty loop 16.52 to 16.60, object GC 2527.75 to
+2545.46, WeakMap access 116.92 to 127.56, referenced WeakMap write 125.94 to
+150.42, and native declared reference assignment 166.23 to 167.83. Thus the
+referenced-write cost is present on both platforms, while the empty-loop
+regression is not established on Linux. Static symbol checks do not support
+an outlined Slot::frame or growth in the execute wrapper as its cause; run_ops
+still needs targeted profiling. No blind inlining change was made.
+
+A 10,000-map workload creates aliases, then captures referenced locations by
+incrementing each entry. All six runs have identical PHP usage before aliases /
+after aliases / after location capture / after cleanup:
+5,359,312 / 6,447,848 / 6,447,848 / 2,277,552 bytes. RSS samples are
+37.13–39.57 MB baseline and 38.60–40.80 MB candidate. The body and registry add
+Rust metadata; these samples do not establish a general RSS bound or attribute
+all variation to this change. Measurements use the same executable path;
+macOS and Linux candidate restoration is hash-verified. Logs and saved binaries
+are under target/safe-kernel/stage18-*; the final macOS binary SHA256 is
+d311350fe642f921022a7a4e930dfedc93783829bee766934c858b1971afb290.
+
+Remaining work is active: explicit memory accounting, safe suspension ownership,
+C-style Rust ports including fileinfo, and narrowing external-ABI exceptions.
+The identity registries bridge the current allocator's charged Rc-header
+lifetime. Owner-level PHP accounting should let future weak locations retain
+only Rust metadata without registry lookups; that requires fresh proof and
+measurement, rather than treating current costs as solved. This checkpoint
+does not establish an unsafe-free kernel.
 
 Displaced inline values now move out without allocating a new
 immutable-read Rc merely to destroy them. `args::DisplacedValue` is a separate

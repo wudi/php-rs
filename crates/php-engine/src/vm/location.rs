@@ -1,5 +1,7 @@
-//! Write locations resolve their owners at each access. Legacy pointers remain
-//! explicit during migration; frame access never depends on a Vec's address.
+//! Write locations resolve their owners at each access; frame access never
+//! depends on a Vec's address.
+
+#![forbid(unsafe_code)]
 
 use std::cell::RefCell;
 use std::ops::Deref;
@@ -132,34 +134,25 @@ pub(crate) enum Slot {
         bucket: BucketToken,
     },
     Array(BucketToken),
+    NativeReference(crate::reference_identity::ReferenceIdentity),
+    WeakMapEntry(crate::builtins::weakmap_storage::WeakMapEntryToken),
     Reference(Weak<ReferenceOwner>),
     Cell(Weak<CellOwner>),
     Temporary(Weak<TemporaryOwner>),
-    /// Temporary migration debt for array/property/native owners.
-    Legacy(*mut Zval),
-}
-
-impl From<*mut Zval> for Slot {
-    fn from(value: *mut Zval) -> Self {
-        Self::Legacy(value)
-    }
 }
 
 impl From<crate::builtins::classes::DimSlot> for Slot {
     fn from(value: crate::builtins::classes::DimSlot) -> Self {
         match value {
             crate::builtins::classes::DimSlot::Array(bucket) => Self::Array(bucket),
-            crate::builtins::classes::DimSlot::Legacy(pointer) => Self::Legacy(pointer),
+            crate::builtins::classes::DimSlot::NativeReference(identity) => {
+                Self::NativeReference(identity)
+            }
+            crate::builtins::classes::DimSlot::WeakMapEntry(token) => Self::WeakMapEntry(token),
             crate::builtins::classes::DimSlot::NativeDeclared { identity, index } => {
                 Self::NativeDeclared { identity, index }
             }
         }
-    }
-}
-
-impl From<&mut Zval> for Slot {
-    fn from(value: &mut Zval) -> Self {
-        Self::Legacy(value)
     }
 }
 
@@ -253,11 +246,9 @@ impl Slot {
         Self::Temporary(Rc::downgrade(owner))
     }
 
-    /// # Safety
-    /// A legacy owner's pin must keep its slot alive and at the same address.
     /// The result cannot borrow from the value. The closure runs under the
     /// borrow and must not call PHP; diagnostics and cleanup run afterward.
-    pub(crate) unsafe fn read<R>(&self, vm: &Vm, read: impl FnOnce(&Zval) -> R) -> R {
+    pub(crate) fn read<R>(&self, vm: &Vm, read: impl FnOnce(&Zval) -> R) -> R {
         match self {
             Self::Frame { index, .. } => {
                 let value = self
@@ -298,6 +289,18 @@ impl Slot {
                     .query(|value| read.take().unwrap()(value))
                     .unwrap_or_else(|| read.take().unwrap()(&Zval::Undef))
             }
+            Self::NativeReference(identity) => {
+                let mut read = Some(read);
+                identity
+                    .query(|value| read.take().unwrap()(value))
+                    .unwrap_or_else(|| read.take().unwrap()(&Zval::Undef))
+            }
+            Self::WeakMapEntry(token) => {
+                let mut read = Some(read);
+                token
+                    .query(|value| read.take().unwrap()(value))
+                    .unwrap_or_else(|| read.take().unwrap()(&Zval::Undef))
+            }
             Self::Reference(owner) => {
                 let owner = owner.upgrade().expect("active reference keeper");
                 let value = owner.borrow();
@@ -313,19 +316,13 @@ impl Slot {
                 let value = owner.0.borrow();
                 read(&value)
             }
-            Self::Legacy(pointer) => unsafe { read(&**pointer) },
         }
     }
 
-    /// # Safety
-    /// Legacy slots require a live owner/address. The owner frame/keeper must
-    /// still be active. The closure must not call PHP or destroy displaced
+    /// The owner frame/keeper must still be active. The closure must not call
+    /// PHP or destroy displaced
     /// PHP values; return them for cleanup after this operation ends.
-    pub(crate) unsafe fn update<R>(
-        &self,
-        vm: &mut Vm,
-        update: impl FnOnce(&mut Zval) -> R,
-    ) -> Option<R> {
+    pub(crate) fn update<R>(&self, vm: &mut Vm, update: impl FnOnce(&mut Zval) -> R) -> Option<R> {
         match self {
             Self::Frame { index, .. } => {
                 let frame = self.frame_index(vm).expect("active writable frame");
@@ -365,6 +362,8 @@ impl Slot {
                 result
             }
             Self::Array(bucket) => bucket.update(update),
+            Self::NativeReference(identity) => identity.update(update),
+            Self::WeakMapEntry(token) => token.update(update),
             Self::Reference(owner) => {
                 let owner = owner.upgrade().expect("active reference keeper");
                 let mut value = owner.borrow_mut();
@@ -380,14 +379,12 @@ impl Slot {
                 let mut value = owner.0.borrow_mut();
                 Some(update(&mut value))
             }
-            Self::Legacy(pointer) => unsafe { Some(update(&mut **pointer)) },
         }
     }
 
-    /// # Safety
-    /// Legacy slots require a live owner/address. Cleanup of the returned value
-    /// may reenter PHP: all slot borrows have ended before this returns.
-    pub(crate) unsafe fn replace(&self, vm: &mut Vm, value: Zval) -> crate::slot::DisplacedValue {
+    /// Cleanup of the returned value may reenter PHP: all slot borrows have
+    /// ended before this returns.
+    pub(crate) fn replace(&self, vm: &mut Vm, value: Zval) -> crate::slot::DisplacedValue {
         use crate::slot::DisplacedValue;
         match self {
             Self::Array(bucket) => {
@@ -408,27 +405,21 @@ impl Slot {
             _ => {}
         }
         let mut pending = Some(value);
-        let old =
-            unsafe { self.update(vm, |slot| std::mem::replace(slot, pending.take().unwrap())) }
-                .unwrap_or_else(|| pending.take().unwrap());
+        let old = self
+            .update(vm, |slot| std::mem::replace(slot, pending.take().unwrap()))
+            .unwrap_or_else(|| pending.take().unwrap());
         DisplacedValue::from_value(old)
     }
 
-    /// # Safety
-    /// The legacy slot owner must still pin its address.
-    pub(crate) unsafe fn snapshot(&self, vm: &Vm) -> Zval {
-        unsafe { self.read(vm, Zval::clone) }
+    pub(crate) fn snapshot(&self, vm: &Vm) -> Zval {
+        self.read(vm, Zval::clone)
     }
 
-    /// # Safety
-    /// The legacy slot owner must still pin its address.
-    pub(crate) unsafe fn deref_value(&self, vm: &Vm) -> Zval {
-        unsafe { self.read(vm, Zval::deref) }
+    pub(crate) fn deref_value(&self, vm: &Vm) -> Zval {
+        self.read(vm, Zval::deref)
     }
 
-    /// # Safety
-    /// The legacy slot owner must still pin its address.
-    pub(crate) unsafe fn kind(&self, vm: &Vm) -> Kind {
+    pub(crate) fn kind(&self, vm: &Vm) -> Kind {
         let classify = |value: &Zval| match value {
             Zval::Undef | Zval::Null => Kind::Null,
             Zval::Bool(false) => Kind::False,
@@ -446,6 +437,12 @@ impl Slot {
                 .map(classify)
                 .unwrap_or(Kind::Retired);
         }
+        if let Self::NativeReference(identity) = self {
+            return identity.query(classify).unwrap_or(Kind::Retired);
+        }
+        if let Self::WeakMapEntry(token) = self {
+            return token.query(classify).unwrap_or(Kind::Retired);
+        }
         if let Self::Array(bucket) = self {
             return bucket.query(classify).unwrap_or(Kind::Retired);
         }
@@ -457,17 +454,11 @@ impl Slot {
                 .and_then(|table| table.query_bucket(bucket, classify))
                 .unwrap_or(Kind::Retired);
         }
-        unsafe { self.read(vm, classify) }
+        self.read(vm, classify)
     }
 
-    /// # Safety
-    /// The legacy slot owner must still pin its address.
-    pub(crate) unsafe fn array_read<R>(
-        &self,
-        vm: &Vm,
-        read: impl FnOnce(&Rc<ZArray>) -> R,
-    ) -> Option<R> {
-        unsafe {
+    pub(crate) fn array_read<R>(&self, vm: &Vm, read: impl FnOnce(&Rc<ZArray>) -> R) -> Option<R> {
+        {
             self.read(vm, |value| match value {
                 Zval::Arr(array) => Some(read(array)),
                 _ => None,
@@ -475,15 +466,13 @@ impl Slot {
         }
     }
 
-    /// # Safety
-    /// The legacy slot owner must still pin its address. Release displaced
-    /// values after the closure returns, before calling PHP.
-    pub(crate) unsafe fn array_update<R>(
+    /// Release displaced values after the closure returns, before calling PHP.
+    pub(crate) fn array_update<R>(
         &self,
         vm: &mut Vm,
         update: impl FnOnce(&mut Rc<ZArray>) -> R,
     ) -> Option<R> {
-        unsafe {
+        {
             self.update(vm, |value| match value {
                 Zval::Arr(array) => Some(update(array)),
                 _ => None,
@@ -492,10 +481,8 @@ impl Slot {
         .flatten()
     }
 
-    /// # Safety
-    /// The legacy slot owner must still pin its address.
-    pub(crate) unsafe fn object(&self, vm: &Vm) -> Option<ZObj> {
-        unsafe {
+    pub(crate) fn object(&self, vm: &Vm) -> Option<ZObj> {
+        {
             self.read(vm, |value| match value {
                 Zval::Obj(object) => Some(object.clone()),
                 _ => None,
@@ -503,10 +490,8 @@ impl Slot {
         }
     }
 
-    /// # Safety
-    /// The legacy slot owner must still pin its address.
-    pub(crate) unsafe fn string(&self, vm: &Vm) -> Option<ZStr> {
-        unsafe {
+    pub(crate) fn string(&self, vm: &Vm) -> Option<ZStr> {
+        {
             self.read(vm, |value| match value {
                 Zval::Str(string) => Some(string.clone()),
                 _ => None,
@@ -514,10 +499,9 @@ impl Slot {
         }
     }
 
-    /// # Safety
-    /// The legacy slot owner must still pin its address.
-    pub(crate) unsafe fn make_ref(&self, vm: &mut Vm) -> ZRef {
-        unsafe { self.update(vm, super::make_ref) }.expect("active reference target")
+    pub(crate) fn make_ref(&self, vm: &mut Vm) -> ZRef {
+        self.update(vm, super::make_ref)
+            .expect("active reference target")
     }
 
     pub(crate) fn points_to_reference(&self, reference: &ZRef) -> bool {
@@ -525,7 +509,7 @@ impl Slot {
             Self::Reference(owner) => owner
                 .upgrade()
                 .is_some_and(|owner| ZRef::ptr_eq(&owner, reference)),
-            Self::Legacy(pointer) => *pointer == reference.0.val.as_ptr(),
+            Self::NativeReference(identity) => identity.points_to(reference),
             Self::Frame { .. }
             | Self::PendingDeclared { .. }
             | Self::Declared { .. }
@@ -533,6 +517,7 @@ impl Slot {
             | Self::PendingDynamic { .. }
             | Self::Dynamic { .. }
             | Self::Array(_)
+            | Self::WeakMapEntry(_)
             | Self::Cell(_)
             | Self::Temporary(_) => false,
         }
@@ -543,6 +528,30 @@ impl Slot {
 mod tests {
     use super::*;
     use crate::vm::Frame;
+
+    #[test]
+    fn native_reference_locations_follow_aliases_without_retaining_them() {
+        let mut vm = Vm::new();
+        let reference = ZRef::new(Zval::Long(1));
+        let slot = Slot::NativeReference(crate::reference_identity::ReferenceIdentity::capture(
+            &reference,
+        ));
+        assert_eq!(reference.refcount(), 1);
+        assert!(slot.points_to_reference(&reference));
+        assert!(matches!(
+            slot.replace(&mut vm, Zval::Long(2)).into_value(),
+            Zval::Long(1)
+        ));
+        assert!(matches!(reference.get(), Zval::Long(2)));
+        assert_eq!(reference.refcount(), 1);
+        drop(reference);
+        assert!(matches!(slot.kind(&vm), Kind::Retired));
+        assert!(matches!(slot.snapshot(&vm), Zval::Undef));
+        assert!(matches!(
+            slot.replace(&mut vm, Zval::Long(3)).into_value(),
+            Zval::Long(3)
+        ));
+    }
 
     #[test]
     fn native_declared_locations_resolve_moved_tables_and_retire_without_owners() {
@@ -559,18 +568,18 @@ mod tests {
         };
         assert_eq!(object.refcount(), 1);
         object.props.borrow_mut().reserve(1024);
-        assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Long(1)));
+        assert!(matches!(slot.snapshot(&vm), Zval::Long(1)));
         assert!(matches!(
-            unsafe { slot.replace(&mut vm, Zval::Long(2)) }.into_value(),
+            slot.replace(&mut vm, Zval::Long(2)).into_value(),
             Zval::Long(1)
         ));
         assert!(matches!(object.props.borrow()[0], Zval::Long(2)));
         assert_eq!(object.refcount(), 1);
         drop(object);
-        assert!(matches!(unsafe { slot.kind(&vm) }, Kind::Retired));
-        assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Undef));
+        assert!(matches!(slot.kind(&vm), Kind::Retired));
+        assert!(matches!(slot.snapshot(&vm), Zval::Undef));
         assert!(matches!(
-            unsafe { slot.replace(&mut vm, Zval::Long(3)) }.into_value(),
+            slot.replace(&mut vm, Zval::Long(3)).into_value(),
             Zval::Long(3)
         ));
         assert_eq!(std::mem::size_of::<Slot>(), 32);
@@ -586,17 +595,17 @@ mod tests {
         let owner = CellOwner::new(cell.clone());
         let slot = Slot::cell(&owner);
         assert_eq!(Rc::strong_count(&cell), 2);
-        unsafe {
+        {
             slot.read(&vm, |value| {
                 assert!(matches!(value, Zval::Ref(_)));
                 assert_eq!(Rc::strong_count(&cell), 2);
                 assert_eq!(reference.refcount(), 2);
             })
         };
-        drop(unsafe { slot.replace(&mut vm, Zval::Long(2)) });
+        drop(slot.replace(&mut vm, Zval::Long(2)));
         assert_eq!(reference.refcount(), 1);
         *cell.borrow_mut() = Zval::Long(3);
-        assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Long(3)));
+        assert!(matches!(slot.snapshot(&vm), Zval::Long(3)));
         drop(owner);
         assert_eq!(Rc::strong_count(&cell), 1);
         let Slot::Cell(identity) = slot else {
@@ -640,7 +649,7 @@ mod tests {
         let reference = ZRef::new(Zval::Long(2));
         let owner = TemporaryOwner::new(Zval::Ref(reference.clone()));
         let slot = Slot::temporary(&owner);
-        unsafe {
+        {
             slot.read(&vm, |value| {
                 assert!(matches!(value, Zval::Ref(_)));
                 assert_eq!(reference.refcount(), 2);
@@ -714,12 +723,12 @@ mod tests {
                     seen: seen.clone(),
                 })),
             );
-            drop(unsafe { slot.replace(&mut vm, Zval::Obj(object)) });
-            let old = unsafe { slot.replace(&mut vm, Zval::Long(2)) };
+            drop(slot.replace(&mut vm, Zval::Obj(object)));
+            let old = slot.replace(&mut vm, Zval::Long(2));
             assert_eq!(seen.get(), 0);
             drop(old);
             assert_eq!(seen.get(), 2);
-            assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Long(3)));
+            assert!(matches!(slot.snapshot(&vm), Zval::Long(3)));
         }
     }
 
@@ -730,18 +739,18 @@ mod tests {
         let owner = ReferenceOwner::read(reference.clone());
         let slot = Slot::reference(&owner);
         assert_eq!(reference.refcount(), 2);
-        unsafe {
+        {
             slot.read(&vm, |value| {
                 assert!(matches!(value, Zval::Long(1)));
                 assert_eq!(reference.refcount(), 2);
             })
         };
         assert!(matches!(
-            unsafe { slot.replace(&mut vm, Zval::Long(2)) }.into_value(),
+            slot.replace(&mut vm, Zval::Long(2)).into_value(),
             Zval::Long(1)
         ));
         assert!(matches!(reference.set(Zval::Long(3)), Zval::Long(2)));
-        assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Long(3)));
+        assert!(matches!(slot.snapshot(&vm), Zval::Long(3)));
         drop(owner);
         assert_eq!(reference.refcount(), 1);
         let Slot::Reference(identity) = slot else {
@@ -819,8 +828,8 @@ mod tests {
                 seen: seen.clone(),
             })),
         );
-        drop(unsafe { slot.replace(&mut vm, Zval::Obj(object)) });
-        let old = unsafe { slot.replace(&mut vm, Zval::Long(2)) };
+        drop(slot.replace(&mut vm, Zval::Obj(object)));
+        let old = slot.replace(&mut vm, Zval::Long(2));
         assert_eq!(seen.get(), 0);
         drop(old);
         assert_eq!(seen.get(), 2);
@@ -844,14 +853,14 @@ mod tests {
         vm.frames[0].slots.extend(slots);
         vm.frames[0].slots.resize(1024, Zval::Undef);
         vm.frames.push(Frame::new(func.clone(), None));
-        assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Long(1)));
+        assert!(matches!(slot.snapshot(&vm), Zval::Long(1)));
         assert!(matches!(
-            unsafe { slot.replace(&mut vm, Zval::Long(2)) }.into_value(),
+            slot.replace(&mut vm, Zval::Long(2)).into_value(),
             Zval::Long(1)
         ));
         // Owner resolution is independent of the original frame index too.
         vm.frames.swap(0, 1);
-        assert!(matches!(unsafe { slot.snapshot(&vm) }, Zval::Long(2)));
+        assert!(matches!(slot.snapshot(&vm), Zval::Long(2)));
         vm.frames.pop();
         assert!(slot.frame_index(&vm).is_none());
         vm.frames.push(Frame::new(func, None));

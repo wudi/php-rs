@@ -117,6 +117,7 @@ pub mod spl_storage;
 pub mod sqlite3;
 pub mod streams;
 pub mod string;
+pub(crate) mod weakmap_storage;
 // The table holds the reference build's C header values, which differ by OS
 // (AF_INET6, SO_*, errno, ...); see scripts/gen_stub_constants.php.
 #[cfg(not(target_os = "linux"))]

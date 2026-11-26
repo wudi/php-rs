@@ -1308,7 +1308,8 @@ pub(crate) enum DimSlot {
         identity: crate::object::ObjectIdentity,
         index: usize,
     },
-    Legacy(*mut Zval),
+    NativeReference(crate::reference_identity::ReferenceIdentity),
+    WeakMapEntry(super::weakmap_storage::WeakMapEntryToken),
 }
 
 pub(crate) fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<DimSlot> {
@@ -1317,7 +1318,7 @@ pub(crate) fn dim_ref_slot(vm: &mut Vm, o: &ZObj, d: Option<&Zval>) -> Option<Di
     }
     if super::classobj::is_weakmap(o) {
         // zend_weakmap_read_dimension(BP_VAR_W): the entry's zval itself
-        return super::classobj::read_dim_slot(vm, o, d).map(DimSlot::Legacy);
+        return super::classobj::read_dim_slot(vm, o, d);
     }
     None
 }
