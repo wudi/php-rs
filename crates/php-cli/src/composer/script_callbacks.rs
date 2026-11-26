@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 
 use php_engine::{Vm, zval::Zval};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{Result, autoload, dump_autoload, script_services, update::read_optional};
 
@@ -13,6 +13,20 @@ const API: &str = "PhpRs\\Composer\\ScriptCallbacks";
 pub(super) enum Outcome {
     Continue { failed: bool, stopped: bool },
     Exit(ExitCode),
+}
+
+pub(super) struct PreFileDownloadOutcome {
+    pub(super) url: String,
+    pub(super) cache_key: Option<String>,
+    pub(super) transport_options: Value,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PluginCommandInfo {
+    pub(super) name: String,
+    pub(super) description: String,
+    pub(super) aliases: Vec<String>,
+    pub(super) hidden: bool,
 }
 
 #[derive(Debug)]
@@ -63,6 +77,10 @@ impl Session {
         vm.repl_eval_named(
             include_bytes!("runtime/script-services.php.inc"),
             b"Composer script services",
+        );
+        vm.repl_eval_named(
+            include_bytes!("runtime/script-console.php.inc"),
+            b"Composer console runtime",
         );
         vm.repl_eval_named(
             include_bytes!("runtime/script-plugins.php.inc"),
@@ -119,7 +137,7 @@ impl Session {
             packages.retain(|package| {
                 !package.is_metapackage()
                     && (dev || !package.dev)
-                    && vendor.join(&package.install_path).is_dir()
+                    && package.physical_path(root, vendor).is_dir()
             });
             packages
         } else {
@@ -150,10 +168,183 @@ impl Session {
         self.callback_outcome(outcome)
     }
 
+    pub(super) fn run_command_class(&mut self, class: &str, context: &Value) -> Result<Outcome> {
+        self.services.begin_callback();
+        let outcome = self.call(
+            "runCommandClass",
+            vec![
+                Zval::from(class),
+                Zval::from(serde_json::to_string(context)?),
+            ],
+        );
+        self.callback_outcome(outcome)
+    }
+
     pub(super) fn has_listeners(&mut self, name: &str) -> Result<bool> {
         match self.call("hasListeners", vec![Zval::from(name)]) {
             Some(Zval::Bool(has)) => Ok(has),
             _ => Err("Composer listener lookup did not return a result".into()),
+        }
+    }
+
+    pub(super) fn has_download_listeners(&mut self) -> Result<bool> {
+        match self.call("hasDownloadListeners", Vec::new()) {
+            Some(Zval::Bool(has)) => Ok(has),
+            _ => Err("Composer download listener lookup did not return a result".into()),
+        }
+    }
+
+    pub(super) fn pre_file_download(
+        &mut self,
+        url: &str,
+        kind: &str,
+        context: &Value,
+        transport_options: &Value,
+    ) -> Result<PreFileDownloadOutcome> {
+        self.services.begin_callback();
+        let payload = serde_json::to_string(&json!({
+            "url": url,
+            "type": kind,
+            "context": context,
+            "transport_options": transport_options,
+        }))?;
+        let Some(Zval::Str(raw)) = self.call("preFileDownload", vec![Zval::from(payload)]) else {
+            return Err("pre-file-download listener did not return a response".into());
+        };
+        let parsed: Value = serde_json::from_str(&raw.to_string_lossy())?;
+        if parsed["ok"] != true {
+            return Err(parsed["error"]
+                .as_str()
+                .unwrap_or("pre-file-download listener failed")
+                .into());
+        }
+        Ok(PreFileDownloadOutcome {
+            url: parsed["url"].as_str().unwrap_or(url).to_owned(),
+            cache_key: parsed["cache_key"].as_str().map(str::to_owned),
+            transport_options: parsed["transport_options"].clone(),
+        })
+    }
+
+    pub(super) fn post_file_download(
+        &mut self,
+        file_name: Option<&Path>,
+        checksum: Option<&str>,
+        url: &str,
+        kind: &str,
+        context: &Value,
+    ) -> Result<()> {
+        self.services.begin_callback();
+        let payload = serde_json::to_string(&json!({
+            "file_name": file_name.map(|p| p.to_string_lossy().into_owned()),
+            "checksum": checksum,
+            "url": url,
+            "type": kind,
+            "context": context,
+        }))?;
+        let Some(Zval::Str(raw)) = self.call("postFileDownload", vec![Zval::from(payload)]) else {
+            return Err("post-file-download listener did not return a response".into());
+        };
+        let parsed: Value = serde_json::from_str(&raw.to_string_lossy())?;
+        if parsed["ok"] != true {
+            return Err(parsed["error"]
+                .as_str()
+                .unwrap_or("post-file-download listener failed")
+                .into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_custom_installers(&mut self) -> Result<bool> {
+        match self.call("hasCustomInstallers", Vec::new()) {
+            Some(Zval::Bool(has)) => Ok(has),
+            _ => Err("Composer custom installer lookup did not return a result".into()),
+        }
+    }
+
+    pub(super) fn resolve_install_path(&mut self, package: &Value) -> Result<Option<String>> {
+        self.services.begin_callback();
+        let payload = serde_json::to_string(package)?;
+        let Some(Zval::Str(raw)) = self.call("resolveInstallPath", vec![Zval::from(payload)])
+        else {
+            return Err("custom installer path lookup did not return a result".into());
+        };
+        let parsed: Value = serde_json::from_str(&raw.to_string_lossy())?;
+        if parsed["ok"] != true {
+            return Err(parsed["error"]
+                .as_str()
+                .unwrap_or("custom installer getInstallPath failed")
+                .into());
+        }
+        if parsed["custom"] == true {
+            Ok(parsed["path"].as_str().map(str::to_owned))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(super) fn custom_install_op(&mut self, op: &str, data: &Value) -> Result<()> {
+        self.services.begin_callback();
+        let payload = serde_json::to_string(data)?;
+        let Some(Zval::Str(raw)) =
+            self.call("customInstallOp", vec![Zval::from(op), Zval::from(payload)])
+        else {
+            return Err(format!("custom installer {op} did not return a result").into());
+        };
+        let parsed: Value = serde_json::from_str(&raw.to_string_lossy())?;
+        if parsed["ok"] != true {
+            return Err(parsed["error"]
+                .as_str()
+                .unwrap_or("custom installer operation failed")
+                .into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn discover_plugin_commands(&mut self) -> Result<Vec<PluginCommandInfo>> {
+        self.services.begin_callback();
+        let Some(Zval::Str(raw)) = self.call("discoverPluginCommands", Vec::new()) else {
+            return Ok(Vec::new());
+        };
+        let parsed: Value = serde_json::from_str(&raw.to_string_lossy())?;
+        if parsed["ok"] != true {
+            return Err(parsed["error"]
+                .as_str()
+                .unwrap_or("plugin command discovery failed")
+                .into());
+        }
+        let mut commands = Vec::new();
+        for entry in parsed["commands"].as_array().into_iter().flatten() {
+            if let Some(name) = entry["name"].as_str() {
+                commands.push(PluginCommandInfo {
+                    name: name.to_owned(),
+                    description: entry["description"].as_str().unwrap_or_default().to_owned(),
+                    aliases: entry["aliases"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect(),
+                    hidden: entry["hidden"].as_bool().unwrap_or(false),
+                });
+            }
+        }
+        Ok(commands)
+    }
+
+    pub(super) fn run_plugin_command(&mut self, name: &str, args: &[String]) -> Result<ExitCode> {
+        self.services.begin_callback();
+        let outcome = self.call(
+            "runPluginCommand",
+            vec![Zval::from(name), Zval::from(serde_json::to_string(args)?)],
+        );
+        if self.vm.exiting || self.vm.bailout {
+            return Err(
+                RequestExit(ExitCode::from(self.vm.exit_status.clamp(0, 255) as u8)).into(),
+            );
+        }
+        match outcome {
+            Some(Zval::Long(code)) => Ok(ExitCode::from(code.clamp(0, 255) as u8)),
+            _ => Err(format!("plugin command {name} failed").into()),
         }
     }
 
@@ -180,6 +371,7 @@ impl Session {
         }
         match outcome {
             Some(Zval::Long(4)) => Ok(Outcome::Exit(ExitCode::FAILURE)),
+            Some(Zval::Long(254)) => Ok(Outcome::Exit(ExitCode::from(254))),
             Some(Zval::Long(flags)) => Ok(Outcome::Continue {
                 failed: flags & 1 != 0,
                 stopped: flags & 2 != 0,

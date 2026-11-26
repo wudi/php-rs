@@ -12,8 +12,8 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use super::{
-    Result, auth::Auth, binary, cache::Cache, download, git_source, install, metadata,
-    path_repository, preference, root_package, scripts::Scripts, update,
+    Result, auth::Auth, binary, cache::Cache, download, git_source, install, path_repository,
+    preference, root_package, scripts::Scripts, update,
 };
 
 #[derive(Default)]
@@ -122,22 +122,31 @@ fn inspect(
         if !install::valid_package_name(&name) || !names.insert(name.clone()) {
             return Err(format!("invalid or duplicate installed package name: {name}").into());
         }
-        let relative = install::package_install_path(&name, &data["target-dir"])?;
-        if let Some(path) = data["install-path"].as_str()
-            && path != metadata::install_path(&relative)
-        {
-            return Err(
-                format!("{name}: status cannot use the recorded package install path").into(),
-            );
-        }
-        let path = root.join(vendor).join(relative);
+        let path = if let Some(recorded) = data["install-path"].as_str() {
+            let abs = root.join(vendor).join("composer").join(recorded);
+            let mut normalized = PathBuf::new();
+            for component in abs.components() {
+                match component {
+                    std::path::Component::ParentDir => {
+                        normalized.pop();
+                    }
+                    std::path::Component::CurDir => {}
+                    part => normalized.push(part),
+                }
+            }
+            normalized
+        } else {
+            let relative = install::package_install_path(&name, &data["target-dir"])?;
+            root.join(vendor).join(relative)
+        };
         entries.push(Entry { data, name, path });
     }
 
     let zips: Vec<_> = entries
         .iter()
         .filter(|entry| {
-            entry.data["installation-source"] == "dist" && install::zip_dist(&entry.data["dist"])
+            entry.data["installation-source"] == "dist"
+                && install::archive_dist(&entry.data["dist"])
         })
         .map(|entry| entry.data)
         .collect();
@@ -211,7 +220,7 @@ fn inspect(
                         .is_some_and(|commit| Some(commit) != data["source"]["reference"].as_str());
                 }
             }
-            (Some("dist"), _, Some("zip")) => {
+            (Some("dist"), _, Some("zip" | "tar" | "gzip" | "xz" | "phar" | "file" | "rar")) => {
                 if let Some(error) = failed.get(&entry.name) {
                     changes = Some(format!("Failed to detect changes: {error}"));
                 } else {

@@ -2,6 +2,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -15,6 +16,24 @@ use super::{
     Result,
     cache::{CachePaths, cache_ttl, read_only, tree_path},
 };
+
+pub(super) fn gc_files_cache(files_dir: &Path, manifest: &Value) -> Result<()> {
+    if read_only(manifest) {
+        return Ok(());
+    }
+    let files_ttl = cache_ttl(manifest, true);
+    let now = SystemTime::now();
+    if let Ok(resolved) = files_dir.canonicalize() {
+        collect_files(&resolved, now, files_ttl, archive_budget(manifest)?)?;
+    }
+    let trees = tree_path(files_dir);
+    if fs::symlink_metadata(&trees).is_ok_and(|info| info.is_dir()) {
+        collect_directories(&trees, now, files_ttl, |name| {
+            name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+        })?;
+    }
+    Ok(())
+}
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let mut directory = PathBuf::from(".");
@@ -218,11 +237,14 @@ fn collect_files(path: &Path, now: SystemTime, ttl: Duration, budget: u64) -> io
 }
 
 fn unlink_same(path: &Path, before: &fs::Metadata) -> io::Result<bool> {
-    if fs::symlink_metadata(path).is_ok_and(|current| {
-        current.dev() == before.dev()
-            && current.ino() == before.ino()
-            && current.modified().ok() == before.modified().ok()
-    }) {
+    let same = fs::symlink_metadata(path).is_ok_and(|current| {
+        #[cfg(unix)]
+        let same_id = current.dev() == before.dev() && current.ino() == before.ino();
+        #[cfg(not(unix))]
+        let same_id = current.len() == before.len();
+        same_id && current.modified().ok() == before.modified().ok()
+    });
+    if same {
         match fs::remove_file(path) {
             Ok(()) => return Ok(true),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

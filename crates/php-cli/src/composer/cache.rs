@@ -4,11 +4,14 @@ use std::io::{self, Read};
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 
 use super::{install::Package, tree_cache::TreeCache};
+
+static CACHE_COLLECTED: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Cache {
     root: PathBuf,
@@ -36,14 +39,36 @@ impl Cache {
         })
     }
 
+    pub(super) fn maybe_gc(&self, manifest: &Value) {
+        if self.read_only || !self.root.is_dir() {
+            return;
+        }
+        if CACHE_COLLECTED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if env::var_os("COMPOSER_TEST_SUITE").is_some_and(|v| !v.is_empty() && v != "0") {
+            return;
+        }
+        let mut buf = [0u8; 4];
+        if getrandom::fill(&mut buf).is_err() {
+            return;
+        }
+        // Matches Composer\Cache::gcIsNecessary(): 1-in-51 chance on normal runs.
+        if u32::from_ne_bytes(buf) % 51 == 0 {
+            let _ = super::clear_cache::gc_files_cache(&self.root, manifest);
+        }
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn tree_settings(&self) -> (PathBuf, bool, std::time::Duration) {
         (tree_path(&self.root), self.read_only, self.ttl)
     }
 
-    fn path(&self, package: &Package, url: &str) -> PathBuf {
-        let key = hex::encode(Sha1::digest(url.as_bytes()));
-        self.root.join(&package.name).join(format!("{key}.zip"))
+    fn path(&self, package: &Package, cache_key: &str) -> PathBuf {
+        let key = hex::encode(Sha1::digest(cache_key.as_bytes()));
+        self.root
+            .join(&package.name)
+            .join(format!("{key}.{}", package.dist_type()))
     }
 
     #[cfg(target_os = "macos")]
@@ -55,7 +80,7 @@ impl Cache {
         destination: &Path,
         work: &Path,
     ) -> bool {
-        if !trees.has_entries() {
+        if package.dist_type() != "zip" || !trees.has_entries() {
             return false;
         }
         let Ok(file) = File::options()

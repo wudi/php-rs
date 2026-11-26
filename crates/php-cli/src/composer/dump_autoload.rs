@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
@@ -73,10 +73,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let mut lock = None;
     if !options.autoload.dry_run {
         let parent = vendor.parent().expect("vendor has a parent");
-        fs::create_dir_all(parent)?;
-        let file = File::open(parent)?;
-        file.lock()?;
-        lock = Some(file);
+        lock = Some(super::install::acquire_vendor_lock(parent)?);
     }
     let inventory = match installed.try_exists() {
         Ok(true) => read_json(&installed)?,
@@ -87,8 +84,9 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let mut packages = installed_packages(&inventory, &vendor)?;
     // Composer purges inventory entries whose package directories disappeared
     // when it opens the local repository. The installed.json file stays intact.
-    packages
-        .retain(|package| package.is_metapackage() || vendor.join(&package.install_path).exists());
+    packages.retain(|package| {
+        package.is_metapackage() || package.physical_path(&root, &vendor).exists()
+    });
     if !dev {
         packages.retain(|package| !package.dev);
     }
@@ -182,7 +180,7 @@ pub(super) fn installed_packages(inventory: &Value, vendor: &Path) -> Result<Vec
         let pretty = entry["version"]
             .as_str()
             .ok_or("installed package has no version")?;
-        let path = if let Some(path) = entry["install-path"].as_str() {
+        let (path, custom_install_path) = if let Some(path) = entry["install-path"].as_str() {
             let absolute = vendor.join("composer").join(path);
             let mut normalized = PathBuf::new();
             for component in absolute.components() {
@@ -194,9 +192,13 @@ pub(super) fn installed_packages(inventory: &Value, vendor: &Path) -> Result<Vec
                     part => normalized.push(part),
                 }
             }
-            super::relative_path(vendor, &normalized)
+            if let Ok(rel) = normalized.strip_prefix(vendor) {
+                (rel.to_path_buf(), None)
+            } else {
+                (PathBuf::from(&name), Some(normalized))
+            }
         } else {
-            PathBuf::from(&name)
+            (PathBuf::from(&name), None)
         };
         packages.push(Package {
             dev: dev_packages.contains(name.as_str()),
@@ -208,6 +210,7 @@ pub(super) fn installed_packages(inventory: &Value, vendor: &Path) -> Result<Vec
                 .or_else(|| version::normalize(pretty))
                 .ok_or("invalid installed package version")?,
             install_path: path,
+            custom_install_path,
             url: String::new(),
             checksum: String::new(),
             git: None,

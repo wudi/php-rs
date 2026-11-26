@@ -1,13 +1,35 @@
 use std::env;
-use std::ffi::{CStr, CString, OsStr, OsString};
+#[cfg(unix)]
+use std::ffi::{CStr, CString};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
 use std::fs;
+#[cfg(unix)]
 use std::mem::MaybeUninit;
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
+
+#[cfg(not(unix))]
+fn symlink<P: AsRef<Path>, Q: AsRef<Path>>(original: P, link: Q) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if original.as_ref().is_dir() {
+            std::os::windows::fs::symlink_dir(original, link)
+        } else {
+            std::os::windows::fs::symlink_file(original, link)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (original, link);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use indexmap::IndexMap;
@@ -179,6 +201,7 @@ fn expand_path(url: &str) -> String {
         .into_owned()
 }
 
+#[cfg(unix)]
 fn directories(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     #[cfg(target_os = "macos")]
     const BRACE: libc::c_int = 128; // GLOB_BRACE in the Darwin glob.h.
@@ -248,6 +271,33 @@ fn directories(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     unsafe { libc::globfree(&mut matches) };
     if status != 0 && status != libc::GLOB_NOMATCH {
         return Err(format!("could not expand path repository pattern {pattern}").into());
+    }
+    Ok(paths)
+}
+
+#[cfg(not(unix))]
+fn directories(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
+    let absolute = Path::new(pattern).is_absolute();
+    let full = if absolute {
+        pattern.to_owned()
+    } else {
+        format!("{}/{}", root.display(), pattern)
+    };
+    let matches = php_engine::glob::glob_bytes(
+        full.as_bytes(),
+        php_engine::glob::GLOB_BRACE | php_engine::glob::GLOB_ONLYDIR,
+    )?;
+    let mut paths = Vec::new();
+    for matched in matches {
+        let path = PathBuf::from(String::from_utf8_lossy(&matched).into_owned());
+        if !path.is_dir() {
+            continue;
+        }
+        if absolute {
+            paths.push(path);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            paths.push(rel.to_owned());
+        }
     }
     Ok(paths)
 }
@@ -361,7 +411,7 @@ pub(super) fn install(
     let Some(staging) = staging else {
         return Ok(());
     };
-    let destination = staging.join(&package.install_path);
+    let destination = package.physical_path(root, staging);
     let parent = destination
         .parent()
         .expect("package has a vendor directory");

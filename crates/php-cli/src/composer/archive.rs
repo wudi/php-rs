@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -236,9 +237,10 @@ fn archive(root: &Path, options: Options) -> Result<ExitCode> {
             .cmp(&right.source)
             .then_with(|| left.relative.cmp(&right.relative))
     });
-    let mut output = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o666))
-        .tempfile_in(parent)?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(fs::Permissions::from_mode(0o666));
+    let mut output = builder.tempfile_in(parent)?;
     match format {
         #[cfg(not(feature = "ext-zip"))]
         "zip" => return Err("ZIP archive creation requires the zip extension".into()),
@@ -644,12 +646,16 @@ fn collect(
         if is_directory && !include_directory {
             continue;
         }
+        #[cfg(unix)]
+        let mode = metadata.mode();
+        #[cfg(not(unix))]
+        let mode = if is_directory { 0o755 } else { 0o644 };
         entries.push(Entry {
             relative: relative.to_owned(),
             source,
             directory: is_directory,
             symlink,
-            mode: metadata.mode(),
+            mode,
         });
     }
     Ok(empty)

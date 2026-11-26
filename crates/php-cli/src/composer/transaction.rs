@@ -15,7 +15,7 @@ use super::{
     cache::clone_snapshot,
     git_source,
     install::{Package, valid_package_name},
-    lockfile, metadata, version,
+    lockfile, version,
 };
 
 pub(super) struct Plan<'a> {
@@ -34,6 +34,8 @@ enum Change<'a> {
 
 impl<'a> Plan<'a> {
     pub(super) fn build(
+        root: &Path,
+        vendor_dir: &Path,
         vendor: &Path,
         previous: Option<&'a Value>,
         packages: &'a [Package],
@@ -54,20 +56,6 @@ impl<'a> Plan<'a> {
                     return Err(format!("invalid installed package name: {name}").into());
                 }
                 let name = name.to_ascii_lowercase();
-                let valid_path = if entry["type"].as_str() == Some("metapackage") {
-                    entry.get("install-path") == Some(&Value::Null)
-                } else {
-                    entry["install-path"].as_str()
-                        == Some(&metadata::install_path(
-                            &super::install::package_install_path(&name, &entry["target-dir"])?,
-                        ))
-                };
-                if !dry_run && !valid_path {
-                    return Err(format!(
-                        "{name}: existing package uses an unsupported install path"
-                    )
-                    .into());
-                }
                 if old.insert(name, entry).is_some() {
                     return Err("duplicate package in installed inventory".into());
                 }
@@ -92,8 +80,8 @@ impl<'a> Plan<'a> {
             let change = match old.remove(&package.name) {
                 Some(_) if reinstall.is_some() && !forced => None,
                 Some(entry)
-                    if (!needs_files || vendor.join(&package.install_path).is_dir())
-                        && same_package(entry, package)
+                    if (!needs_files || package.physical_path(root, vendor).is_dir())
+                        && same_package(entry, package, root, vendor_dir)
                         && !forced =>
                 {
                     None
@@ -129,12 +117,11 @@ impl<'a> Plan<'a> {
                     .as_str()
                     .expect("validated name")
                     .to_ascii_lowercase();
-                let path = super::install::package_install_path(&name, &entry["target-dir"])?;
-                check_parents(vendor, &path)?;
+                let abs = recorded_install_path(vendor, entry, &name)?;
                 let reference = entry["source"]["reference"]
                     .as_str()
                     .ok_or("installed source has no reference")?;
-                git_source::check_clean(&vendor.join(path), reference)
+                git_source::check_clean(&abs, reference)
                     .map_err(|error| format!("{name}: {error}"))?;
             }
         }
@@ -186,6 +173,7 @@ impl<'a> Plan<'a> {
     pub(super) fn package_operations(
         &self,
         packages: &[Package],
+        lock: &Value,
         reinstall: bool,
     ) -> Vec<super::package_events::Operation> {
         use super::package_events::Operation;
@@ -211,10 +199,59 @@ impl<'a> Plan<'a> {
                 Change::Update(old) => Operation::update(old, package),
             };
             replacements.push(operation);
+            if let Some(aliases) = lock["aliases"].as_array() {
+                for alias in aliases {
+                    if alias["package"].as_str() == Some(package.name.as_str())
+                        && let (Some(pretty), Some(norm)) =
+                            (alias["alias"].as_str(), alias["alias_normalized"].as_str())
+                    {
+                        replacements.push(Operation::mark_alias_installed(
+                            package,
+                            pretty.to_owned(),
+                            norm.to_owned(),
+                        ));
+                    }
+                }
+            }
         }
         operations.extend(reinstalls.into_iter().rev());
         operations.extend(replacements);
         operations
+    }
+
+    pub(super) fn custom_installer_ops(&self, packages: &[Package]) -> Vec<(&'static str, Value)> {
+        let mut ops = Vec::new();
+        for entry in self.previous[self.previous.len() - self.removals..]
+            .iter()
+            .rev()
+        {
+            ops.push(("uninstall", serde_json::json!({ "package": entry })));
+        }
+        let order = prioritize_plugins(packages, operation_order(packages));
+        for index in order {
+            let Some(change) = self.changes.get(index).and_then(Option::as_ref) else {
+                continue;
+            };
+            let package = &packages[index];
+            match change {
+                Change::Install => {
+                    ops.push((
+                        "install",
+                        serde_json::json!({ "package": Value::Object(package.metadata.clone()) }),
+                    ));
+                }
+                Change::Update(old) => {
+                    ops.push((
+                        "update",
+                        serde_json::json!({
+                            "initial": old,
+                            "target": Value::Object(package.metadata.clone()),
+                        }),
+                    ));
+                }
+            }
+        }
+        ops
     }
 
     pub(super) fn report_operations(&self, packages: &[Package], verbose: bool) {
@@ -323,7 +360,13 @@ impl<'a> Plan<'a> {
         }
     }
 
-    pub(super) fn prepare(&self, vendor: &Path, staging: &Path, bin_dir: &Path) -> Result<()> {
+    pub(super) fn prepare(
+        &self,
+        root: &Path,
+        vendor: &Path,
+        staging: &Path,
+        bin_dir: &Path,
+    ) -> Result<()> {
         if vendor.is_dir() {
             if !clone_snapshot(vendor, staging) {
                 remove_entry(staging)?;
@@ -347,10 +390,26 @@ impl<'a> Plan<'a> {
                 .as_str()
                 .expect("validated package name")
                 .to_ascii_lowercase();
-            let path = staging.join(&name);
-            check_parents(staging, Path::new(&name))?;
-            remove_entry(&path)?;
-            remove_empty(path.parent().expect("package vendor directory"))?;
+            let old_abs = recorded_install_path(vendor, package, &name)?;
+            if let Ok(rel) = old_abs.strip_prefix(vendor) {
+                let base_rel = strip_target_dir_rel(rel, package["target-dir"].as_str());
+                let path = staging.join(&base_rel);
+                check_parents(staging, &base_rel)?;
+                remove_entry(&path)?;
+                if let Some(parent) = path.parent()
+                    && parent != staging
+                {
+                    remove_empty(parent)?;
+                }
+            } else {
+                // Package lived outside vendor (custom installer).
+                remove_entry(&old_abs)?;
+                if let Some(parent) = old_abs.parent()
+                    && parent != root
+                {
+                    remove_empty(parent)?;
+                }
+            }
             if let Some(bins) = package["bin"].as_array() {
                 for bin in bins.iter().filter_map(Value::as_str) {
                     if let Some(bin) = Path::new(bin).file_name() {
@@ -369,13 +428,24 @@ impl<'a> Plan<'a> {
             }
         }
         for package in &self.downloads {
-            check_parents(staging, &package.install_path)?;
-            if fs::symlink_metadata(staging.join(package.base_path())).is_ok() {
-                return Err(format!(
-                    "{}: package destination is occupied by an unmanaged entry",
-                    package.name
-                )
-                .into());
+            if let Some(custom) = &package.custom_install_path {
+                let abs = if custom.is_absolute() {
+                    custom.clone()
+                } else {
+                    root.join(custom)
+                };
+                if fs::symlink_metadata(&abs).is_ok() {
+                    remove_entry(&abs)?;
+                }
+            } else {
+                check_parents(staging, &package.install_path)?;
+                if fs::symlink_metadata(staging.join(package.base_path())).is_ok() {
+                    return Err(format!(
+                        "{}: package destination is occupied by an unmanaged entry",
+                        package.name
+                    )
+                    .into());
+                }
             }
         }
         for file in ["installed.json", "installed.php", "InstalledVersions.php"] {
@@ -550,7 +620,43 @@ fn prioritize_plugins(packages: &[Package], order: Vec<usize>) -> impl Iterator<
     .flat_map(|group| group.into_iter().rev())
 }
 
-fn same_package(entry: &Value, package: &Package) -> bool {
+fn recorded_install_path(vendor: &Path, entry: &Value, name: &str) -> Result<PathBuf> {
+    if let Some(recorded) = entry["install-path"].as_str() {
+        let abs = vendor.join("composer").join(recorded);
+        let mut normalized = PathBuf::new();
+        for component in abs.components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    normalized.pop();
+                }
+                std::path::Component::CurDir => {}
+                part => normalized.push(part),
+            }
+        }
+        return Ok(normalized);
+    }
+    let rel = super::install::package_install_path(name, &entry["target-dir"])?;
+    Ok(vendor.join(rel))
+}
+
+fn strip_target_dir_rel(rel: &Path, target: Option<&str>) -> PathBuf {
+    let Some(target) = target else {
+        return rel.to_path_buf();
+    };
+    let parts = Path::new(target)
+        .components()
+        .rev()
+        .filter(|part| matches!(part, std::path::Component::Normal(_)));
+    let mut install = rel.components();
+    for suffix in parts {
+        if install.next_back() != Some(suffix) {
+            return rel.to_path_buf();
+        }
+    }
+    install.as_path().to_path_buf()
+}
+
+fn same_package(entry: &Value, package: &Package, root: &Path, vendor_dir: &Path) -> bool {
     if entry["version"].as_str() != Some(&package.version)
         || entry.get("target-dir").filter(|value| !value.is_null())
             != package
@@ -558,6 +664,10 @@ fn same_package(entry: &Value, package: &Package) -> bool {
                 .get("target-dir")
                 .filter(|value| !value.is_null())
     {
+        return false;
+    }
+    let expected_path = package.inventory_install_path(root, vendor_dir);
+    if entry["install-path"].as_str() != expected_path.as_deref() {
         return false;
     }
     match package.installation_source() {
@@ -843,6 +953,23 @@ fn exchange(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn exchange(_: &Path, _: &Path) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
+fn exchange(source: &Path, destination: &Path) -> io::Result<()> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"))?;
+    let holder = tempfile::Builder::new()
+        .prefix(".composer-swap-")
+        .tempdir_in(parent)?;
+    let slot = holder.path().join("prev");
+    fs::rename(destination, &slot)?;
+    if let Err(error) = fs::rename(source, destination) {
+        let _ = fs::rename(&slot, destination);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&slot, source) {
+        let _ = fs::rename(destination, source);
+        let _ = fs::rename(&slot, destination);
+        return Err(error);
+    }
+    Ok(())
 }

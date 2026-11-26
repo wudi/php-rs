@@ -23,11 +23,15 @@ pub(super) fn install_path(path: &Path) -> String {
     }
 }
 
-fn package_path(package: &Package) -> Option<String> {
-    (!package.is_metapackage()).then(|| install_path(&package.install_path))
+fn package_path(package: &Package, root: &Path, vendor_dir: &Path) -> Option<String> {
+    package.inventory_install_path(root, vendor_dir)
 }
 
-fn inventory_fields(package: &Package) -> [(&'static str, Option<Value>); 4] {
+fn inventory_fields(
+    package: &Package,
+    root: &Path,
+    vendor_dir: &Path,
+) -> [(&'static str, Option<Value>); 4] {
     [
         (
             "version_normalized",
@@ -51,7 +55,7 @@ fn inventory_fields(package: &Package) -> [(&'static str, Option<Value>); 4] {
         ),
         (
             "install-path",
-            Some(package_path(package).map_or(Value::Null, Value::String)),
+            Some(package_path(package, root, vendor_dir).map_or(Value::Null, Value::String)),
         ),
     ]
 }
@@ -98,7 +102,13 @@ const PACKAGE_FIELDS: &[&str] = &[
     "transport-options",
 ];
 
-fn inventory(packages: &[Package], dev: bool, layout: Option<&Json>) -> Json {
+fn inventory(
+    root: &Path,
+    vendor_dir: &Path,
+    packages: &[Package],
+    dev: bool,
+    layout: Option<&Json>,
+) -> Json {
     let ordered: HashMap<_, _> = ["packages", "packages-dev"]
         .into_iter()
         .filter_map(|key| match layout?.get(key)? {
@@ -116,7 +126,7 @@ fn inventory(packages: &[Package], dev: bool, layout: Option<&Json>) -> Json {
         let layout = name.and_then(|name| ordered.get(name).copied()).filter(|layout| {
             matches!(layout.get("version"), Some(Json::Text(version)) if version == &package.version)
         });
-        let managed = inventory_fields(package);
+        let managed = inventory_fields(package, root, vendor_dir);
         let mut fields = IndexMap::new();
         for &key in PACKAGE_FIELDS {
             let value = match managed.iter().find(|(field, _)| *field == key) {
@@ -221,7 +231,13 @@ fn ordered_value(value: &Value, layout: Option<&Json>) -> Json {
     }
 }
 
-pub(super) fn inventory_matches(previous: &Value, packages: &[Package], dev: bool) -> bool {
+pub(super) fn inventory_matches(
+    root: &Path,
+    vendor_dir: &Path,
+    previous: &Value,
+    packages: &[Package],
+    dev: bool,
+) -> bool {
     let (Some(entries), Some(dev_names)) = (
         previous["packages"].as_array(),
         previous["dev-package-names"].as_array(),
@@ -239,7 +255,7 @@ pub(super) fn inventory_matches(previous: &Value, packages: &[Package], dev: boo
             let Some(entry) = entry.as_object() else {
                 return false;
             };
-            let fields = inventory_fields(package);
+            let fields = inventory_fields(package, root, vendor_dir);
             let mut expected_len = package.metadata.len();
             for (key, value) in &fields {
                 if entry.get(*key) != value.as_ref() {
@@ -256,7 +272,102 @@ pub(super) fn inventory_matches(previous: &Value, packages: &[Package], dev: boo
         })
 }
 
+const LOCK_TOP_FIELDS: &[&str] = &[
+    "_readme",
+    "content-hash",
+    "packages",
+    "packages-dev",
+    "aliases",
+    "minimum-stability",
+    "stability-flags",
+    "prefer-stable",
+    "prefer-lowest",
+    "platform",
+    "platform-dev",
+    "platform-overrides",
+    "plugin-api-version",
+];
+
+// Matches Composer\Package\Locker::setLockData + ArrayDumper + JsonFile::encode:
+// 4-space indent, canonical top-level and per-package key order, `time` and
+// `published-time` moved after the other package fields, and sorted link maps.
+pub(super) fn format_lock(lock: &Value) -> Result<Vec<u8>> {
+    let Some(object) = lock.as_object() else {
+        return Err("lock file must be a JSON object".into());
+    };
+    let mut fields = IndexMap::with_capacity(object.len());
+    for &key in LOCK_TOP_FIELDS {
+        let Some(value) = object.get(key) else {
+            continue;
+        };
+        let formatted = match key {
+            "packages" | "packages-dev" => match value {
+                Value::Array(items) => {
+                    Json::List(items.iter().map(format_locked_package).collect())
+                }
+                other => ordered_value(other, None),
+            },
+            "stability-flags" | "platform" | "platform-dev" => ordered_sorted_object(value),
+            _ => ordered_value(value, None),
+        };
+        fields.insert(key.into(), formatted);
+    }
+    for (key, value) in object {
+        if !LOCK_TOP_FIELDS.contains(&key.as_str()) {
+            fields.insert(key.clone(), ordered_value(value, None));
+        }
+    }
+    Json::Object(fields).to_pretty_bytes()
+}
+
+fn format_locked_package(value: &Value) -> Json {
+    let Some(map) = value.as_object() else {
+        return ordered_value(value, None);
+    };
+    let mut fields = IndexMap::with_capacity(map.len());
+    for &key in PACKAGE_FIELDS {
+        if matches!(
+            key,
+            "version_normalized" | "installation-source" | "time" | "published-time"
+        ) {
+            continue;
+        }
+        if let Some(entry) = map.get(key) {
+            fields.insert(key.into(), inventory_value(key, entry, None));
+        }
+    }
+    for (key, entry) in map {
+        if !matches!(
+            key.as_str(),
+            "version_normalized" | "installation-source" | "time" | "published-time"
+        ) && !PACKAGE_FIELDS.contains(&key.as_str())
+        {
+            fields.insert(key.clone(), ordered_value(entry, None));
+        }
+    }
+    for key in ["time", "published-time"] {
+        if let Some(entry) = map.get(key) {
+            fields.insert(key.into(), ordered_value(entry, None));
+        }
+    }
+    Json::Object(fields)
+}
+
+fn ordered_sorted_object(value: &Value) -> Json {
+    let Some(map) = value.as_object() else {
+        return ordered_value(value, None);
+    };
+    let mut keys: Vec<_> = map.keys().collect();
+    keys.sort_unstable();
+    let mut ordered = IndexMap::with_capacity(map.len());
+    for key in keys {
+        ordered.insert(key.clone(), ordered_value(&map[key], None));
+    }
+    Json::Object(ordered)
+}
+
 pub(super) fn write_inventory(
+    root: &Path,
     directory: &Path,
     vendor_dir: &Path,
     manifest: &Value,
@@ -269,13 +380,14 @@ pub(super) fn write_inventory(
     let layout = layout_path
         .and_then(|path| fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice::<Json>(&bytes).ok());
-    let output = inventory(packages, dev, layout.as_ref()).to_pretty_bytes()?;
+    let output = inventory(root, vendor_dir, packages, dev, layout.as_ref()).to_pretty_bytes()?;
     fs::write(directory.join("installed.json"), output)?;
 
-    write_versions(directory, vendor_dir, manifest, lock, packages, dev)
+    write_versions(root, directory, vendor_dir, manifest, lock, packages, dev)
 }
 
 pub(super) fn write_versions(
+    root_dir: &Path,
     directory: &Path,
     vendor_dir: &Path,
     manifest: &Value,
@@ -340,7 +452,10 @@ pub(super) fn write_versions(
                             .unwrap_or("library")
                     ),
                 ),
-                ("install_path", json!(package_path(package))),
+                (
+                    "install_path",
+                    json!(package_path(package, root_dir, vendor_dir)),
+                ),
                 ("aliases", json!([])),
                 ("dev_requirement", json!(package.dev)),
             ],

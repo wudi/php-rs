@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::ExitCode;
@@ -16,7 +17,7 @@ use super::{
     Result,
     advisory::{Advisories, Policy},
     bump,
-    constraint::Constraint,
+    constraint::{self, Constraint},
     cooldown::Blocking,
     install::{self, json_from_bytes, read_json, valid_package_name},
     lockfile::{self, is_platform},
@@ -195,35 +196,30 @@ fn temporary_pair(value: &str) -> Result<(String, String)> {
 fn temporary_constraints(
     requested: &IndexMap<String, String>,
     requirements: &[&Link],
-) -> Result<Option<BTreeMap<String, Constraint>>> {
+) -> Result<Option<BTreeMap<String, Link>>> {
     let mut constraints = BTreeMap::new();
     for (name, text) in requested {
-        if text.contains(" as ") || text.contains('#') {
-            return Err(format!(
-                "native update does not yet support aliased or pinned requirements: {name} {text}"
-            )
-            .into());
-        }
-        let constraint =
-            Constraint::parse(text).ok_or_else(|| format!("invalid constraint {name} {text}"))?;
+        let parsed = parse_link(name, text, "")?;
         if name.contains('*') {
             let matcher = package_pattern(name)?;
             for requirement in requirements
                 .iter()
                 .filter(|link| matcher.is_match(&link.name))
             {
-                if !constraint.intersects(&requirement.constraint) {
+                if !parsed.constraint.intersects(&requirement.constraint) {
                     eprintln!(
                         "The temporary constraint \"{text}\" for \"{name}\" matching \"{}\" must be a subset of the constraint in your composer.json ({})",
                         requirement.name, requirement.text
                     );
                     return Ok(None);
                 }
-                constraints.insert(requirement.name.clone(), constraint.clone());
+                let mut cloned = parsed.clone();
+                cloned.name = requirement.name.clone();
+                constraints.insert(requirement.name.clone(), cloned);
             }
         } else {
             if let Some(requirement) = requirements.iter().rev().find(|link| link.name == *name)
-                && !constraint.intersects(&requirement.constraint)
+                && !parsed.constraint.intersects(&requirement.constraint)
             {
                 eprintln!(
                     "The temporary constraint \"{text}\" for \"{name}\" must be a subset of the constraint in your composer.json ({})",
@@ -234,7 +230,7 @@ fn temporary_constraints(
                 );
                 return Ok(None);
             }
-            constraints.insert(name.clone(), constraint);
+            constraints.insert(name.clone(), parsed);
         }
     }
     Ok(Some(constraints))
@@ -332,12 +328,13 @@ pub(super) fn select_project(
         },
         &policy,
     )?;
-    let mut pool = load_pool(
+    let (mut pool, _) = load_pool(
         &repositories,
         &advisories,
         None,
         stability,
         &BTreeMap::new(),
+        &[],
         false,
         false,
     )?;
@@ -345,6 +342,8 @@ pub(super) fn select_project(
         name: name.into(),
         text: requirement.into(),
         constraint: constraint.clone(),
+        reference: None,
+        alias: None,
     };
     apply_cooldown(&mut pool, cooldown.as_ref(), [&requested], false)?;
     let platform = Platform::load(
@@ -454,13 +453,16 @@ fn restore(path: &Path, original: Option<&[u8]>) -> io::Result<()> {
 }
 
 pub(super) fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mode = fs::metadata(path).map_or(0o666, |metadata| metadata.permissions().mode());
-    let mut temporary = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(mode))
-        .tempfile_in(
-            path.parent()
-                .expect("composer file has a project directory"),
-        )?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(path).map_or(0o666, |metadata| metadata.permissions().mode());
+        builder.permissions(fs::Permissions::from_mode(mode));
+    }
+    let mut temporary = builder.tempfile_in(
+        path.parent()
+            .expect("composer file has a project directory"),
+    )?;
     temporary.write_all(bytes)?;
     temporary.persist(path)?;
     Ok(())
@@ -492,12 +494,13 @@ pub(super) fn recommend(
         repository::Selection::Resolve,
         &policy,
     )?;
-    let mut pool = load_pool(
+    let (mut pool, _) = load_pool(
         &repositories,
         &advisories,
         None,
         stability,
         &flags,
+        &[],
         options.prefer_stable || manifest["prefer-stable"] == true,
         options.prefer_lowest,
     )?;
@@ -514,6 +517,8 @@ pub(super) fn recommend(
                 name: name.clone(),
                 text: "*".into(),
                 constraint: Constraint::parse("*").expect("match all versions"),
+                reference: None,
+                alias: None,
             })
             .collect();
         apply_cooldown(&mut pool, cooldown.as_ref(), &requested, false)?;
@@ -604,10 +609,15 @@ fn resolve(
         (None, BTreeMap::new())
     };
     let mut scripts = install::scripts(root, manifest, &install_options)?;
+    let interactive = super::plugin::is_interactive(install_options.no_interaction);
     if let Some(previous_source) = plugin_source {
         scripts.reload_installed_plugins(previous_source, install_options.no_plugins)?;
     } else {
-        scripts.activate_installed_plugins(source, install_options.no_plugins)?;
+        scripts.activate_installed_plugins_interactive(
+            source,
+            install_options.no_plugins,
+            interactive,
+        )?;
     }
     let status = scripts.dispatch("pre-update-cmd")?;
     if status != ExitCode::SUCCESS {
@@ -637,28 +647,40 @@ fn resolve(
         manifest,
         policy.blocking_disabled() || install_options.no_cooldown,
     )?;
-    let (repositories, advisories) = repository::load(
-        root,
-        source,
-        manifest,
-        install_options.no_cache,
-        stability,
-        &flags,
-        previous
-            .as_ref()
-            .filter(|_| !options.packages.is_empty())
-            .map_or(
-                repository::Selection::Resolve,
-                repository::Selection::Partial,
-            ),
-        &policy,
-    )?;
-    let mut pool = load_pool(
+    let selection = previous
+        .as_ref()
+        .filter(|_| !options.packages.is_empty())
+        .map_or(
+            repository::Selection::Resolve,
+            repository::Selection::Partial,
+        );
+    let (repositories, advisories) =
+        super::download::run_with_download_hooks(Some(&mut scripts), |hook| {
+            repository::load_with_hooks(
+                root,
+                source,
+                manifest,
+                install_options.no_cache,
+                stability,
+                &flags,
+                selection,
+                &policy,
+                hook.cloned(),
+            )
+        })?;
+    let root_aliases: Vec<&Link> = requirements
+        .iter()
+        .copied()
+        .chain(temporary.values())
+        .filter(|link| link.alias.is_some())
+        .collect();
+    let (mut pool, skipped_stability) = load_pool(
         &repositories,
         &advisories,
         previous.as_ref(),
         stability,
         &flags,
+        &root_aliases,
         prefer_stable,
         options.prefer_lowest,
     )?;
@@ -684,7 +706,19 @@ fn resolve(
     if !temporary.is_empty() || !patch.is_empty() {
         for versions in pool.values_mut() {
             versions.retain(|candidate| {
-                std::iter::once(candidate.name.as_str())
+                let temp_ok = temporary
+                    .get(&candidate.name)
+                    .is_none_or(|link| candidate.provides(link))
+                    && candidate
+                        .provides
+                        .iter()
+                        .chain(&candidate.replaces)
+                        .all(|link| {
+                            temporary
+                                .get(&link.name)
+                                .is_none_or(|temp| temp.constraint.intersects(&link.constraint))
+                        });
+                let patch_ok = std::iter::once(candidate.name.as_str())
                     .chain(
                         candidate
                             .provides
@@ -693,12 +727,11 @@ fn resolve(
                             .map(|link| link.name.as_str()),
                     )
                     .all(|name| {
-                        temporary
+                        patch
                             .get(name)
-                            .into_iter()
-                            .chain(patch.get(name))
-                            .all(|constraint| constraint.intersects(&candidate.exact))
-                    })
+                            .is_none_or(|constraint| constraint.intersects(&candidate.exact))
+                    });
+                temp_ok && patch_ok
             });
         }
     }
@@ -727,45 +760,44 @@ fn resolve(
                     .platform
                     .matches_version(&link.name, &link.constraint)
         })
-        .map_or_else(|| solver.solve(&mut state), Err);
-    if let Err(requirement) = result {
-        eprintln!("Your requirements could not be resolved to an installable set of packages.");
-        eprintln!(
-            "  No compatible selection satisfies {} {}.",
-            requirement.name, requirement.text
+        .map_or_else(
+            || solver.solve(&mut state),
+            |link| {
+                Err(SolveFailure {
+                    requester: "Root composer.json".into(),
+                    link,
+                    conflict_with: Some(format!("{} {}", link.name, link.text)),
+                })
+            },
         );
-        let ids = advisories.affecting(&requirement.name, &requirement.constraint);
-        if !ids.is_empty() {
-            eprintln!(
-                "  Security advisories for {}: {}.",
-                requirement.name,
-                ids.join(", ")
-            );
-        }
-        if cooldown_removed
-            .get(&requirement.name)
-            .is_some_and(|versions| {
-                versions
-                    .values()
-                    .any(|version| version.intersects(&requirement.constraint))
-            })
-        {
-            eprintln!(
-                "  Versions of {} matching the requirement are still in the cooldown period configured in \"policy.cooldown\". Use --no-cooldown to bypass this policy.",
-                requirement.name
-            );
-        }
+    if let Err(failure) = result {
+        report_solve_failure(
+            &failure,
+            &solver,
+            &advisories,
+            &cooldown_removed,
+            &skipped_stability,
+        );
         return Ok(ExitCode::from(2));
     }
     let production = solver.production(&state);
     let mut packages = Vec::new();
     let mut dev_packages = Vec::new();
+    let mut aliases = Vec::new();
     for candidate in state.selected.values() {
         let package = candidate.lock_data();
         if production.contains(candidate.name.as_str()) {
             packages.push(package);
         } else {
             dev_packages.push(package);
+        }
+        if let Some((alias_pretty, alias_normalized)) = &candidate.root_alias {
+            aliases.push(json!({
+                "package": candidate.name,
+                "version": candidate.version,
+                "alias": alias_pretty,
+                "alias_normalized": alias_normalized,
+            }));
         }
     }
     let mut lock = json!({
@@ -777,7 +809,7 @@ fn resolve(
         "content-hash": lockfile::content_hash(source)?,
         "packages": packages,
         "packages-dev": dev_packages,
-        "aliases": [],
+        "aliases": aliases,
         "minimum-stability": minimum.to_ascii_lowercase(),
         "stability-flags": flags,
         "prefer-stable": prefer_stable,
@@ -854,36 +886,57 @@ pub(super) fn manifest_platform_links(manifest: &Value, section: &str) -> Map<St
 }
 
 pub(super) fn write_lock(destination: &Path, lock: &Value) -> Result<()> {
-    let parent = destination.parent().ok_or("missing lock directory")?;
-    let mode = fs::metadata(destination).map_or(0o666, |metadata| metadata.permissions().mode());
-    let mut file = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(mode))
-        .tempfile_in(parent)?;
-    serde_json::to_writer_pretty(&mut file, lock)?;
-    file.write_all(b"\n")?;
-    file.persist(destination)?;
+    let bytes = super::metadata::format_lock(lock)?;
+    write_file(destination, &bytes)?;
     Ok(())
 }
 
+#[derive(Clone)]
 struct Link {
     name: String,
     text: String,
     constraint: Constraint,
+    reference: Option<String>,
+    alias: Option<(String, String)>,
+}
+
+fn parse_link(name: &str, text: &str, self_version: &str) -> Result<Link> {
+    let (source_raw, alias_raw) = constraint::split_inline_alias(text);
+    let (cleaned, reference) = constraint::split_reference(source_raw);
+    let trimmed = cleaned.trim();
+    let constraint = if trimmed == "self.version" {
+        Constraint::exact(self_version.to_owned())
+    } else {
+        Constraint::parse(trimmed).ok_or_else(|| format!("invalid constraint {name} {text}"))?
+    };
+    let alias = if let Some(alias_pretty) = alias_raw {
+        let alias_normalized = version::normalize(alias_pretty)
+            .ok_or_else(|| format!("invalid inline alias {name} {text}"))?;
+        Some((alias_pretty.to_owned(), alias_normalized))
+    } else {
+        None
+    };
+    Ok(Link {
+        name: name.to_ascii_lowercase(),
+        text: text.into(),
+        constraint,
+        reference,
+        alias,
+    })
 }
 
 fn links(value: &Value, version: &str) -> Result<Vec<Link>> {
-    value.as_object().into_iter().flatten().map(|(name, value)| {
-        let text = value.as_str().ok_or("package constraint must be a string")?;
-        if text.contains(" as ") || text.contains('#') {
-            return Err(format!("native update does not yet support aliased or pinned requirements: {name} {text}").into());
-        }
-        let constraint = if text == "self.version" {
-            Constraint::exact(version.to_owned())
-        } else {
-            Constraint::parse(text).ok_or_else(|| format!("invalid constraint {name} {text}"))?
-        };
-        Ok(Link { name: name.to_ascii_lowercase(), text: text.into(), constraint })
-    }).collect()
+    value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| {
+            let text = value
+                .as_str()
+                .ok_or("package constraint must be a string")?;
+            parse_link(name, text, version)
+        })
+        .collect()
 }
 
 struct Candidate<'a> {
@@ -893,6 +946,8 @@ struct Candidate<'a> {
     name: String,
     version: String,
     exact: Constraint,
+    aliases: Vec<(String, String, Constraint)>,
+    root_alias: Option<(String, String)>,
     requires: Vec<Link>,
     provides: Vec<Link>,
     replaces: Vec<Link>,
@@ -903,12 +958,31 @@ impl<'a> Candidate<'a> {
     fn load(data: &'a Value, name: &str, pretty: &str) -> Result<Self> {
         let normalized = version::normalize(pretty)
             .ok_or_else(|| format!("invalid package version {name} {pretty}"))?;
+        let mut aliases = Vec::new();
+        if let Some(branch_aliases) = data
+            .get("extra")
+            .and_then(|e| e.get("branch-alias"))
+            .and_then(Value::as_object)
+            && let Some(alias_pretty) = branch_aliases
+                .get(pretty)
+                .or_else(|| branch_aliases.get(&normalized))
+                .and_then(Value::as_str)
+            && let Some(alias_norm) = version::normalize(alias_pretty)
+        {
+            aliases.push((
+                alias_pretty.to_owned(),
+                alias_norm.clone(),
+                Constraint::exact(alias_norm),
+            ));
+        }
         Ok(Self {
             data,
             required_publication_source: None,
             pinned: false,
             name: name.to_ascii_lowercase(),
             exact: Constraint::exact(normalized.clone()),
+            aliases,
+            root_alias: None,
             requires: links(&data["require"], &normalized)?,
             provides: links(&data["provide"], &normalized)?,
             replaces: links(&data["replace"], &normalized)?,
@@ -917,8 +991,27 @@ impl<'a> Candidate<'a> {
         })
     }
 
+    fn matches_reference(&self, reference: Option<&str>) -> bool {
+        let Some(expected) = reference else {
+            return true;
+        };
+        let source_ref = self.data["source"]["reference"].as_str();
+        let dist_ref = self.data["dist"]["reference"].as_str();
+        [source_ref, dist_ref]
+            .into_iter()
+            .flatten()
+            .any(|actual| actual == expected || actual.starts_with(expected))
+    }
+
     fn provides(&self, requirement: &Link) -> bool {
-        (self.name == requirement.name && self.exact.intersects(&requirement.constraint))
+        let direct = self.name == requirement.name
+            && self.matches_reference(requirement.reference.as_deref())
+            && (self.exact.intersects(&requirement.constraint)
+                || self
+                    .aliases
+                    .iter()
+                    .any(|(_, _, alias)| alias.intersects(&requirement.constraint)));
+        direct
             || self.provides.iter().chain(&self.replaces).any(|link| {
                 link.name == requirement.name && link.constraint.intersects(&requirement.constraint)
             })
@@ -973,9 +1066,10 @@ fn load_pool<'a>(
     previous: Option<&Value>,
     minimum: u8,
     flags: &BTreeMap<String, u8>,
+    root_aliases: &[&Link],
     prefer_stable: bool,
     prefer_lowest: bool,
-) -> Result<Pool<'a>> {
+) -> Result<(Pool<'a>, HashMap<String, Vec<String>>)> {
     let pinned_versions: HashMap<_, _> = previous
         .into_iter()
         .flat_map(|lock| {
@@ -991,6 +1085,7 @@ fn load_pool<'a>(
         })
         .collect();
     let mut pool = Pool::new();
+    let mut skipped_stability = HashMap::<String, Vec<String>>::new();
     let mut canonical = HashSet::new();
     for repository in repositories {
         let mut names = HashSet::new();
@@ -1011,7 +1106,35 @@ fn load_pool<'a>(
             let mut candidate = Candidate::load(entry, name, pretty)?;
             candidate.required_publication_source =
                 repository.required_publication_source.as_deref();
-            if version_stability(&candidate.version) > flags.get(&key).copied().unwrap_or(minimum) {
+            for alias_link in root_aliases {
+                if alias_link.name == key
+                    && candidate.matches_reference(alias_link.reference.as_deref())
+                    && candidate.exact.intersects(&alias_link.constraint)
+                    && let Some((alias_pretty, alias_norm)) = &alias_link.alias
+                {
+                    candidate.root_alias = Some((alias_pretty.clone(), alias_norm.clone()));
+                    candidate.aliases.push((
+                        alias_pretty.clone(),
+                        alias_norm.clone(),
+                        Constraint::exact(alias_norm.clone()),
+                    ));
+                }
+            }
+            let allowed_stability = flags.get(&key).copied().unwrap_or(minimum);
+            let candidate_stability = version_stability(&candidate.version);
+            let alias_stability = candidate
+                .aliases
+                .iter()
+                .map(|(_, norm, _)| version_stability(norm))
+                .min();
+            let effective_stability = alias_stability
+                .map(|s| s.min(candidate_stability))
+                .unwrap_or(candidate_stability);
+            if effective_stability > allowed_stability {
+                skipped_stability
+                    .entry(key)
+                    .or_default()
+                    .push(pretty.to_owned());
                 continue;
             }
             let locked = pinned_versions.get(candidate.name.as_str()) == Some(&candidate.version);
@@ -1049,7 +1172,7 @@ fn load_pool<'a>(
             })
         });
     }
-    Ok(pool)
+    Ok((pool, skipped_stability))
 }
 
 fn apply_cooldown<'a>(
@@ -1255,6 +1378,117 @@ struct Solver<'a> {
     filter: &'a Filter,
 }
 
+struct SolveFailure<'a> {
+    requester: String,
+    link: &'a Link,
+    conflict_with: Option<String>,
+}
+
+fn report_solve_failure(
+    failure: &SolveFailure<'_>,
+    solver: &Solver<'_>,
+    advisories: &Advisories,
+    cooldown_removed: &HashMap<String, HashMap<String, Constraint>>,
+    skipped_stability: &HashMap<String, Vec<String>>,
+) {
+    let requirement = failure.link;
+    eprintln!("Your requirements could not be resolved to an installable set of packages.");
+    eprintln!();
+    eprintln!("  Problem 1");
+    if let Some(conflict) = &failure.conflict_with {
+        eprintln!("    - {} conflicts with {conflict}.", failure.requester);
+        return;
+    }
+    if is_platform(&requirement.name)
+        && let Some(reason) =
+            solver
+                .platform
+                .failure(&requirement.name, &requirement.text, solver.filter)
+    {
+        eprintln!(
+            "    - {} requires {} {} -> {reason}.",
+            failure.requester, requirement.name, requirement.text
+        );
+        return;
+    }
+    let ids = advisories.affecting(&requirement.name, &requirement.constraint);
+    if !ids.is_empty() {
+        eprintln!(
+            "    - {} requires {} {} -> found {} but these were not loaded, because they are affected by security advisories ({}).",
+            failure.requester,
+            requirement.name,
+            requirement.text,
+            requirement.name,
+            ids.join(", ")
+        );
+        return;
+    }
+    if cooldown_removed
+        .get(&requirement.name)
+        .is_some_and(|versions| {
+            versions
+                .values()
+                .any(|version| version.intersects(&requirement.constraint))
+        })
+    {
+        eprintln!(
+            "    - {} requires {} {} -> Versions of {} matching the requirement are still in the cooldown period configured in \"policy.cooldown\". Use --no-cooldown to bypass this policy.",
+            failure.requester, requirement.name, requirement.text, requirement.name
+        );
+        return;
+    }
+    if let Some(candidates) = solver.pool.get(&requirement.name)
+        && !candidates.is_empty()
+    {
+        let versions: Vec<&str> = candidates
+            .iter()
+            .filter_map(|c| c.data["version"].as_str())
+            .take(8)
+            .collect();
+        let matching = candidates.iter().any(|c| c.provides(requirement));
+        if matching {
+            eprintln!(
+                "    - {} requires {} {} -> satisfiable by {}[{}] but conflicts with another requirement or selected package.",
+                failure.requester,
+                requirement.name,
+                requirement.text,
+                requirement.name,
+                versions.join(", ")
+            );
+        } else {
+            eprintln!(
+                "    - {} requires {} {} -> found {}[{}] but it does not match the constraint.",
+                failure.requester,
+                requirement.name,
+                requirement.text,
+                requirement.name,
+                versions.join(", ")
+            );
+        }
+        return;
+    }
+    if let Some(skipped) = skipped_stability.get(&requirement.name)
+        && !skipped.is_empty()
+    {
+        let mut versions = skipped.clone();
+        versions.sort();
+        versions.dedup();
+        eprintln!(
+            "    - {} requires {} {} -> found {}[{}] but it does not match your minimum-stability.",
+            failure.requester,
+            requirement.name,
+            requirement.text,
+            requirement.name,
+            versions.join(", ")
+        );
+        return;
+    }
+    eprintln!(
+        "    - {} requires {} {} -> could not be found in any version, there may be a typo in the package name.",
+        failure.requester, requirement.name, requirement.text
+    );
+}
+
 impl<'a> Solver<'a> {
     fn satisfied(&self, state: &State<'a>, link: &Link) -> bool {
         (is_platform(&link.name)
@@ -1273,16 +1507,29 @@ impl<'a> Solver<'a> {
             })
     }
 
-    fn solve(&self, state: &mut State<'a>) -> std::result::Result<(), &'a Link> {
-        let required = self.root.requires.iter().chain(self.root_dev).chain(
-            state
-                .selected
-                .values()
-                .flat_map(|candidate| &candidate.requires),
-        );
-        let mut missing = None;
-        let mut next: Option<(&Link, Vec<&Candidate<'_>>)> = None;
-        for link in required.filter(|link| !self.satisfied(state, link)) {
+    fn solve(&self, state: &mut State<'a>) -> std::result::Result<(), SolveFailure<'a>> {
+        let root_links = self
+            .root
+            .requires
+            .iter()
+            .chain(self.root_dev)
+            .map(|link| ("Root composer.json".to_owned(), link));
+        let pkg_links = state.selected.values().flat_map(|candidate| {
+            let pretty = candidate.data["version"]
+                .as_str()
+                .unwrap_or(&candidate.version);
+            let label = format!("{} {}", candidate.name, pretty);
+            candidate
+                .requires
+                .iter()
+                .map(move |link| (label.clone(), link))
+        });
+        let mut missing: Option<SolveFailure<'a>> = None;
+        let mut next: Option<(String, &'a Link, Vec<&'a Candidate<'a>>)> = None;
+        for (requester, link) in root_links
+            .chain(pkg_links)
+            .filter(|(_, link)| !self.satisfied(state, link))
+        {
             let choices: Vec<_> = self
                 .pool
                 .get(&link.name)
@@ -1303,23 +1550,31 @@ impl<'a> Solver<'a> {
                 })
                 .collect();
             if choices.is_empty() {
-                missing.get_or_insert(link);
+                missing.get_or_insert_with(|| SolveFailure {
+                    requester,
+                    link,
+                    conflict_with: None,
+                });
             } else if next
                 .as_ref()
-                .is_none_or(|(_, previous)| choices.len() < previous.len())
+                .is_none_or(|(_, _, previous)| choices.len() < previous.len())
             {
-                next = Some((link, choices));
+                next = Some((requester, link, choices));
             }
         }
-        let Some((link, choices)) = next else {
+        let Some((requester, link, choices)) = next else {
             return missing.map_or(Ok(()), Err);
         };
-        let mut failure = link;
+        let mut failure = SolveFailure {
+            requester,
+            link,
+            conflict_with: None,
+        };
         for candidate in choices {
             state.selected.insert(&candidate.name, candidate);
             match self.solve(state) {
                 Ok(()) => return Ok(()),
-                Err(link) => failure = link,
+                Err(err) => failure = err,
             }
             state.selected.remove(candidate.name.as_str());
         }
@@ -1396,14 +1651,16 @@ pub(super) fn stability_flags(manifest: &Value, minimum: u8) -> Result<BTreeMap<
 }
 
 fn insert_stability_flag(flags: &mut BTreeMap<String, u8>, name: &str, text: &str, minimum: u8) {
-    let explicit = text
+    let (source, _) = constraint::split_inline_alias(text);
+    let (cleaned, _) = constraint::split_reference(source);
+    let explicit = cleaned
         .split(['|', ',', ' '])
         .filter_map(|part| {
             part.rsplit_once('@')
                 .and_then(|(_, stability)| stability_name(stability))
         })
         .max();
-    let inferred = text
+    let inferred = cleaned
         .split(['|', ',', ' '])
         .filter_map(|part| {
             version::normalize(part.trim_start_matches(['^', '~', '<', '>', '=']))

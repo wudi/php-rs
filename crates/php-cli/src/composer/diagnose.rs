@@ -10,14 +10,15 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::{
-    Result, composer_home, install, lockfile, manifest_filename, repository::Connectivity,
-    repository_config, update::read_optional, validate,
+    Result, auth::Auth, composer_home, install, lockfile, manifest_filename,
+    repository::Connectivity, repository_config, update::read_optional, validate,
 };
 
 const NETWORK_DISABLED: &str = "SKIP Network is disabled by COMPOSER_DISABLE_NETWORK.";
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let mut directory = PathBuf::from(".");
+    let mut no_plugins = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => {
@@ -30,7 +31,8 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             Some(value) if value.starts_with("--working-dir=") => {
                 directory = value["--working-dir=".len()..].into();
             }
-            Some("--no-plugins" | "--no-scripts" | "--no-interaction" | "-n" | "--no-ansi") => {}
+            Some("--no-plugins") => no_plugins = true,
+            Some("--no-scripts" | "--no-interaction" | "-n" | "--no-ansi") => {}
             _ => {
                 return Err(
                     format!("unsupported diagnose argument: {}", arg.to_string_lossy()).into(),
@@ -57,9 +59,14 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
 
     let mut status = 0;
     runtime(&settings);
-    if let Some(bytes) = bytes {
-        println!("Active plugins: ");
-        let (errors, warnings) = validate::project_diagnostics(&bytes, &filename);
+    if let Some(bytes) = &bytes {
+        let active_plugins = if no_plugins {
+            Vec::new()
+        } else {
+            discover_active_plugins(&root, bytes).unwrap_or_default()
+        };
+        println!("Active plugins: {}", active_plugins.join(", "));
+        let (errors, warnings) = validate::project_diagnostics(bytes, &filename);
         status = status.max(report("Checking composer.json", errors, warnings));
         if settings["config"]["lock"] != false
             && let Some(bytes) = read_optional(&lockfile::path_for_manifest(&path))?
@@ -84,6 +91,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         Vec::new(),
     ));
     status = status.max(git(&root));
+    status = status.max(proxy_check());
     status = status.max(network(
         &root,
         &settings,
@@ -100,7 +108,52 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
         disk_error.into_iter().collect(),
         Vec::new(),
     ));
+    println!("Checking composer version: OK (native php-rs)");
     Ok(ExitCode::from(status))
+}
+
+fn discover_active_plugins(root: &Path, source: &[u8]) -> Result<Vec<String>> {
+    let manifest: Value = serde_json::from_slice(source)?;
+    let vendor_dir = install::vendor_directory(&manifest)?;
+    let installed_path = root.join(&vendor_dir).join("composer/installed.json");
+    if !installed_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let inventory: Value = serde_json::from_slice(&std::fs::read(&installed_path)?)?;
+    let vendor = root.join(&vendor_dir);
+    let allowed = super::plugin::allowed(
+        root,
+        source,
+        None,
+        super::plugin::installed_entries(Some(&inventory), &vendor),
+    )?;
+    Ok(allowed.into_iter().map(|p| p.name).collect())
+}
+
+fn proxy_check() -> u8 {
+    let mut status = 0;
+    for (env_var, label) in [
+        ("HTTP_PROXY", "Checking http_proxy"),
+        ("HTTPS_PROXY", "Checking https_proxy"),
+    ] {
+        let val = env::var(env_var)
+            .ok()
+            .or_else(|| env::var(env_var.to_ascii_lowercase()).ok());
+        if let Some(proxy) = val.filter(|v| !v.trim().is_empty()) {
+            let errors = match Url::parse(proxy.trim()) {
+                Ok(parsed)
+                    if matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") =>
+                {
+                    Vec::new()
+                }
+                _ => vec![format!(
+                    "Invalid proxy URL configured in {env_var}: {proxy}"
+                )],
+            };
+            status = status.max(report(label, errors, Vec::new()));
+        }
+    }
+    status
 }
 
 fn report(label: &str, errors: Vec<String>, warnings: Vec<String>) -> u8 {
@@ -131,6 +184,8 @@ fn runtime(settings: &Value) {
     if let Ok(binary) = env::current_exe() {
         println!("PHP binary path: {}", binary.display());
     }
+    let openssl = curl.ssl_version().unwrap_or("missing");
+    println!("OpenSSL version: {openssl}");
     let http2 = if curl.feature_http2() { ", 2" } else { "" };
     let http3 = if curl.feature_http3() { ", 3" } else { "" };
     println!(
@@ -248,12 +303,19 @@ fn network(
     global: Option<&lockfile::Json>,
     manifest: Option<&lockfile::Json>,
 ) -> Result<u8> {
-    let mut targets = Vec::new();
+    let github_tokens = Auth::github_oauth(root, settings)?;
+    let github_com_token = github_tokens
+        .iter()
+        .find(|(host, _)| host == "github.com")
+        .map(|(_, tok)| tok.clone());
+    let mut targets: Vec<(String, Url, bool, Vec<String>, Option<String>)> = Vec::new();
     for proto in ["http", "https"] {
         targets.push((
             format!("Checking {proto} connectivity to packagist"),
             Url::parse(&format!("{proto}://repo.packagist.org/packages.json"))?,
             false,
+            Vec::new(),
+            None,
         ));
     }
     let mut repositories = repository_config::defaults();
@@ -296,15 +358,36 @@ fn network(
             ),
             url,
             false,
+            Vec::new(),
+            None,
         ));
     }
+    for (domain, token) in &github_tokens {
+        let endpoint = if domain == "github.com" {
+            Url::parse("https://api.github.com/")?
+        } else {
+            Url::parse(&format!("https://{domain}/api/v3/"))?
+        };
+        targets.push((
+            format!("Checking {domain} oauth access"),
+            endpoint,
+            false,
+            vec![format!("Authorization: token {token}")],
+            Some(domain.clone()),
+        ));
+    }
+    let rate_headers = github_com_token
+        .map(|tok| vec![format!("Authorization: token {tok}")])
+        .unwrap_or_default();
     targets.push((
         "Checking github.com rate limit".into(),
         Url::parse("https://api.github.com/rate_limit")?,
         true,
+        rate_headers,
+        None,
     ));
     if env::var_os("COMPOSER_DISABLE_NETWORK").is_some_and(|value| value != "" && value != "0") {
-        for (label, _, _) in targets {
+        for (label, _, _, _, _) in targets {
             println!("{label}: {NETWORK_DISABLED}");
         }
         return Ok(0);
@@ -315,12 +398,28 @@ fn network(
         thread::scope(|scope| {
             let checks: Vec<_> = chunk
                 .iter()
-                .map(|(label, url, rate)| {
+                .map(|(label, url, rate, headers, oauth_domain)| {
                     let client = &client;
                     (
                         label,
                         scope.spawn(move || {
-                            let bytes = client.get(url).map_err(|error| error.to_string())?;
+                            let res = if headers.is_empty() {
+                                client.get(url)
+                            } else {
+                                client.get_with_headers(url, headers)
+                            };
+                            let bytes = res.map_err(|error| {
+                                let msg = error.to_string();
+                                if let Some(domain) = oauth_domain
+                                    && msg.contains("HTTP 401")
+                                {
+                                    format!(
+                                        "The OAuth token for {domain} seems invalid, run \"composer config --global --unset github-oauth.{domain}\" to remove it"
+                                    )
+                                } else {
+                                    msg
+                                }
+                            })?;
                             if *rate {
                                 github_rate_warning(&bytes).map_err(|error| error.to_string())
                             } else {

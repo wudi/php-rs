@@ -1,4 +1,5 @@
 namespace Composer\DependencyResolver\Operation {
+    use Composer\Package\AliasPackage;
     use Composer\Package\PackageInterface;
 
     interface OperationInterface
@@ -17,8 +18,10 @@ namespace Composer\DependencyResolver\Operation {
         {
             $action = $lock ? 'Locking' : 'Installing';
             return $action . ' <info>' . $this->package->getPrettyName() . '</info> (<comment>'
-                . $this->package->getPrettyVersion() . '</comment>)';
+                . $this->package->getFullPrettyVersion() . '</comment>)';
         }
+
+        public function __toString(): string { return $this->show(false); }
     }
 
     class UninstallOperation implements OperationInterface
@@ -30,8 +33,10 @@ namespace Composer\DependencyResolver\Operation {
         public function show($lock): string
         {
             return 'Removing <info>' . $this->package->getPrettyName() . '</info> (<comment>'
-                . $this->package->getPrettyVersion() . '</comment>)';
+                . $this->package->getFullPrettyVersion() . '</comment>)';
         }
+
+        public function __toString(): string { return $this->show(false); }
     }
 
     class UpdateOperation implements OperationInterface
@@ -46,9 +51,61 @@ namespace Composer\DependencyResolver\Operation {
             $action = version_compare($this->initial->getVersion(), $this->target->getVersion(), '>')
                 ? 'Downgrading' : 'Upgrading';
             return $action . ' <info>' . $this->target->getPrettyName() . '</info> (<comment>'
-                . $this->initial->getPrettyVersion() . '</comment> => <comment>'
-                . $this->target->getPrettyVersion() . '</comment>)';
+                . $this->initial->getFullPrettyVersion() . '</comment> => <comment>'
+                . $this->target->getFullPrettyVersion() . '</comment>)';
         }
+
+        public function __toString(): string { return $this->show(false); }
+    }
+
+    class MarkAliasInstalledOperation implements OperationInterface
+    {
+        public function __construct(private AliasPackage $package) {}
+        public function getPackage(): AliasPackage { return $this->package; }
+        public function getOperationType(): string { return 'markAliasInstalled'; }
+        public function show($lock): string
+        {
+            return 'Marking <info>' . $this->package->getPrettyName() . '</info> (<comment>'
+                . $this->package->getPrettyVersion() . '</comment>) as installed, alias of '
+                . $this->package->getAliasOf()->getPrettyVersion();
+        }
+        public function __toString(): string { return $this->show(false); }
+    }
+
+    class MarkAliasUninstalledOperation implements OperationInterface
+    {
+        public function __construct(private AliasPackage $package) {}
+        public function getPackage(): AliasPackage { return $this->package; }
+        public function getOperationType(): string { return 'markAliasUninstalled'; }
+        public function show($lock): string
+        {
+            return 'Marking <info>' . $this->package->getPrettyName() . '</info> (<comment>'
+                . $this->package->getPrettyVersion() . '</comment>) as uninstalled, alias of '
+                . $this->package->getAliasOf()->getPrettyVersion();
+        }
+        public function __toString(): string { return $this->show(false); }
+    }
+}
+
+namespace Composer\DependencyResolver {
+    class Request
+    {
+        private array $requires = [];
+        public function __construct(array $requires = []) { $this->requires = $requires; }
+        public function getRequires(): array { return $this->requires; }
+    }
+
+    class Transaction
+    {
+        public function __construct(
+            private array $presentPackages,
+            private array $resultPackages,
+            private array $operations = [],
+        ) {}
+
+        public function getOperations(): array { return $this->operations; }
+        public function getPresentPackages(): array { return $this->presentPackages; }
+        public function getResultPackages(): array { return $this->resultPackages; }
     }
 }
 
@@ -93,40 +150,64 @@ namespace Composer\Installer {
 }
 
 namespace Composer\Repository {
+    use Composer\Package\AliasPackage;
     use Composer\Package\PackageInterface;
 
-    class InstalledFilesystemRepository implements RepositoryInterface
+    class InstalledFilesystemRepository extends InstalledArrayRepository
     {
-        private array $packages = [];
+        private array $byKey = [];
 
-        public function __construct(array $packages)
+        public function __construct(array $packages = [])
         {
+            parent::__construct([]);
             foreach ($packages as $package) {
                 $this->addPackage($package);
             }
         }
 
+        private function keyOf(PackageInterface $package): string
+        {
+            if ($package instanceof AliasPackage) {
+                return 'alias:' . $package->getName() . ':' . $package->getVersion();
+            }
+            return 'pkg:' . $package->getName();
+        }
+
         public function addPackage(PackageInterface $package): void
         {
-            $this->packages[$package->getName()] = $package;
+            $this->byKey[$this->keyOf($package)] = $package;
+            $this->packages = array_values($this->byKey);
         }
 
         public function removePackage(PackageInterface $package): void
         {
-            unset($this->packages[$package->getName()]);
+            unset($this->byKey[$this->keyOf($package)]);
+            $this->packages = array_values($this->byKey);
         }
 
-        public function getPackages(): array { return array_values($this->packages); }
-        public function count(): int { return count($this->packages); }
+        public function hasPackage(PackageInterface $package): bool
+        {
+            $key = $this->keyOf($package);
+            if (!isset($this->byKey[$key])) {
+                return false;
+            }
+            return $this->byKey[$key]->getVersion() === $package->getVersion();
+        }
+
+        public function getPackages(): array { return array_values($this->byKey); }
+        public function count(): int { return count($this->byKey); }
     }
 }
 
 namespace PhpRs\Composer {
     use Composer\DependencyResolver\Operation\InstallOperation;
+    use Composer\DependencyResolver\Operation\MarkAliasInstalledOperation;
+    use Composer\DependencyResolver\Operation\MarkAliasUninstalledOperation;
     use Composer\DependencyResolver\Operation\UninstallOperation;
     use Composer\DependencyResolver\Operation\UpdateOperation;
     use Composer\Installer\PackageEvent;
-    use Composer\Package\Package;
+    use Composer\Package\CompleteAliasPackage;
+    use Composer\Package\CompletePackage;
     use Composer\Repository\InstalledFilesystemRepository;
 
     final class PackageCallbacks
@@ -139,17 +220,24 @@ namespace PhpRs\Composer {
         {
             $data = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
             self::$repository = new InstalledFilesystemRepository(array_map(
-                static fn ($package) => Package::fromData($package),
+                static fn ($package) => CompletePackage::fromData($package),
                 $data['installed'],
             ));
+            ScriptCallbacks::composer()->getRepositoryManager()->setLocalRepository(self::$repository);
             self::$reinstallBoundary = $data['reinstall_boundary'];
             self::$operations = [];
             foreach ($data['operations'] as $entry) {
-                $package = Package::fromData($entry['package']);
+                $package = CompletePackage::fromData($entry['package']);
                 self::$operations[] = match ($entry['kind']) {
                     'install' => new InstallOperation($package),
                     'uninstall' => new UninstallOperation($package),
-                    'update' => new UpdateOperation(Package::fromData($entry['initial']), $package),
+                    'update' => new UpdateOperation(CompletePackage::fromData($entry['initial']), $package),
+                    'markAliasInstalled' => new MarkAliasInstalledOperation(
+                        new CompleteAliasPackage($package, $entry['alias_normalized'], $entry['alias'])
+                    ),
+                    'markAliasUninstalled' => new MarkAliasUninstalledOperation(
+                        new CompleteAliasPackage($package, $entry['alias_normalized'], $entry['alias'])
+                    ),
                 };
             }
         }
@@ -159,11 +247,16 @@ namespace PhpRs\Composer {
             $operation = self::$operations[$index];
             if ($operation instanceof UpdateOperation) {
                 self::$repository->addPackage($operation->getTargetPackage());
-            } elseif ($operation instanceof InstallOperation) {
+            } elseif ($operation instanceof InstallOperation || $operation instanceof MarkAliasInstalledOperation) {
                 self::$repository->addPackage($operation->getPackage());
-            } else {
+            } elseif ($operation instanceof UninstallOperation || $operation instanceof MarkAliasUninstalledOperation) {
                 self::$repository->removePackage($operation->getPackage());
             }
+        }
+
+        public static function repository(): InstalledFilesystemRepository
+        {
+            return self::$repository ??= new InstalledFilesystemRepository([]);
         }
 
         public static function event(int $index, string $name, bool $dev, bool $quiet): PackageEvent
@@ -175,7 +268,7 @@ namespace PhpRs\Composer {
                     ? array_slice($operations, 0, self::$reinstallBoundary)
                     : array_slice($operations, self::$reinstallBoundary);
             }
-            return new PackageEvent($name, $composer, new ScriptIO($quiet), $dev,
+            return new PackageEvent($name, $composer, ScriptCallbacks::io($quiet), $dev,
                 self::$repository, $operations, self::$operations[$index]);
         }
     }

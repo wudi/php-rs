@@ -74,6 +74,44 @@ impl Auth {
         Ok(Self(headers))
     }
 
+    pub(super) fn github_oauth(root: &Path, manifest: &Value) -> Result<Vec<(String, String)>> {
+        let mut tokens: HashMap<String, String> = HashMap::new();
+        let mut merge = |data: &Value| {
+            if let Some(map) = data["github-oauth"].as_object() {
+                for (host, val) in map {
+                    if let Some(tok) = val.as_str()
+                        && !tok.is_empty()
+                        && !tok.bytes().any(|b| b.is_ascii_control())
+                    {
+                        tokens.insert(host.to_ascii_lowercase(), tok.to_owned());
+                    }
+                }
+            }
+        };
+        if let Some(home) = composer_home().map(|path| root.join(path)) {
+            if let Some(config) = read(&home.join("config.json"))? {
+                merge(&config["config"]);
+            }
+            if let Some(config) = read(&home.join("auth.json"))? {
+                merge(&config);
+            }
+        }
+        merge(&manifest["config"]);
+        if let Some(config) = read(&root.join("auth.json"))? {
+            merge(&config);
+        }
+        if let Some(config) = env::var_os("COMPOSER_AUTH").filter(|value| !value.is_empty()) {
+            let config: Value = serde_json::from_slice(config.as_encoded_bytes())
+                .map_err(|_| "COMPOSER_AUTH must be a valid JSON object")?;
+            if config.is_object() {
+                merge(&config);
+            }
+        }
+        let mut list: Vec<(String, String)> = tokens.into_iter().collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(list)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

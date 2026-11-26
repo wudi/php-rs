@@ -8,6 +8,7 @@ mod bump;
 mod cache;
 mod check_platform;
 mod clear_cache;
+mod cli;
 mod config;
 mod constraint;
 mod cooldown;
@@ -92,14 +93,17 @@ pub(super) fn dispatch(mut args: impl Iterator<Item = OsString>) -> Option<ExitC
 
 fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let mut global = Vec::new();
+    let mut has_working_dir = false;
     let command = loop {
         let next = args.next();
         match next.as_deref().and_then(|arg| arg.to_str()) {
             Some("-d" | "--working-dir") => {
+                has_working_dir = true;
                 global.push(next.expect("matched working directory option"));
                 global.push(args.next().ok_or("missing working directory")?);
             }
             Some(option) if option.starts_with("--working-dir=") => {
+                has_working_dir = true;
                 global.push(next.expect("matched working directory option"));
             }
             _ => break next,
@@ -111,15 +115,34 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     ) {
         return global::run(global, args);
     }
+    let rest: Vec<OsString> = args.collect();
+    let has_rest_dir = rest.iter().any(|arg| {
+        arg.to_str()
+            .is_some_and(|s| s == "-d" || s == "--working-dir" || s.starts_with("--working-dir="))
+    });
+    if !has_working_dir
+        && !has_rest_dir
+        && let Ok(cwd) = env::current_dir()
+        && let Some(parent_dir) = cli::find_parent_manifest_dir(&cwd)
+    {
+        global.push(OsString::from("--working-dir"));
+        global.push(parent_dir.into_os_string());
+    }
     run_command(
         command.as_deref().and_then(|arg| arg.to_str()),
-        global.into_iter().chain(args),
+        global,
+        rest,
     )
 }
 
-fn run_command(command: Option<&str>, args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
+fn run_command(
+    command: Option<&str>,
+    global: Vec<OsString>,
+    rest: Vec<OsString>,
+) -> Result<ExitCode> {
     match command {
-        None | Some("--help" | "-h") => {
+        None => cli::list(global.into_iter().chain(rest)),
+        Some("--help" | "-h") => {
             install::help();
             Ok(ExitCode::SUCCESS)
         }
@@ -127,36 +150,54 @@ fn run_command(command: Option<&str>, args: impl Iterator<Item = OsString>) -> R
             println!("php-rs Composer {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
         }
-        Some(command) => match builtin_command(command) {
-            Some(run) => run(args),
-            None if command.starts_with('-') || reserved_command(command) => {
-                Err(format!("unsupported Composer command: {command}").into())
+        Some(command) => match cli::resolve_command(command, &global, &rest) {
+            cli::ResolvedCommand::Builtin("global") => global::run(global, rest.into_iter()),
+            cli::ResolvedCommand::Builtin(canonical) => {
+                let run = builtin_command(canonical)
+                    .ok_or_else(|| format!("unsupported Composer command: {command}"))?;
+                run(global.into_iter().chain(rest))
             }
-            None => scripts::run_named(command, args),
+            cli::ResolvedCommand::Plugin(name, root) => {
+                cli::run_plugin_command(&root, &name, rest.into_iter())
+            }
+            cli::ResolvedCommand::Script(name) => {
+                cli::run_named_script(&name, global.into_iter().chain(rest))
+            }
+            cli::ResolvedCommand::Ambiguous(candidates) => {
+                eprintln!("Command \"{command}\" is ambiguous.");
+                eprintln!("Did you mean one of these?");
+                for candidate in candidates {
+                    eprintln!("    {candidate}");
+                }
+                Ok(ExitCode::FAILURE)
+            }
+            cli::ResolvedCommand::Unknown => {
+                if command.starts_with('-') || reserved_command(command) {
+                    Err(format!("unsupported Composer command: {command}").into())
+                } else {
+                    scripts::run_named(command, global.into_iter().chain(rest))
+                }
+            }
         },
     }
 }
 
 fn reserved_command(command: &str) -> bool {
-    matches!(
-        command,
-        "global"
-            | "g"
-            | "list"
-            | "help"
-            | "about"
-            | "home"
-            | "self-update"
-            | "selfupdate"
-            | "completion"
-            | "_complete"
-    ) || builtin_command::<std::iter::Empty<OsString>>(command).is_some()
+    matches!(command, "global" | "g" | "_complete")
+        || builtin_command::<std::iter::Empty<OsString>>(command).is_some()
 }
 
 fn builtin_command<A: Iterator<Item = OsString>>(
     command: &str,
 ) -> Option<fn(A) -> Result<ExitCode>> {
     Some(match command {
+        "about" => cli::about,
+        "list" => cli::list,
+        "help" => cli::help,
+        "browse" | "home" => cli::browse,
+        "completion" => cli::completion,
+        "_complete" => cli::complete,
+        "self-update" | "selfupdate" => cli::self_update,
         "audit" => audit::run,
         "init" => init::run,
         "archive" => archive::run,

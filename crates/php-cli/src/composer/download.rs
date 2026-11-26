@@ -3,8 +3,9 @@ use std::env;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc;
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,9 +21,149 @@ use super::{
     auth::Auth,
     cache::Cache,
     git_source,
-    install::{Package, extract_package, zip_dist},
+    install::{Package, archive_dist, extract_package},
+    script_callbacks::PreFileDownloadOutcome,
+    scripts::Scripts,
     tree_cache::TreeCache,
 };
+
+pub(super) enum DownloadEventReq {
+    Pre {
+        url: String,
+        kind: String,
+        context: Value,
+        transport_options: Value,
+        reply: mpsc::SyncSender<std::result::Result<PreFileDownloadOutcome, String>>,
+    },
+    Post {
+        file_name: Option<PathBuf>,
+        checksum: Option<String>,
+        url: String,
+        kind: String,
+        context: Value,
+        reply: mpsc::SyncSender<std::result::Result<(), String>>,
+    },
+}
+
+#[derive(Clone)]
+pub(super) struct DownloadHookClient {
+    tx: mpsc::Sender<DownloadEventReq>,
+}
+
+impl DownloadHookClient {
+    pub(super) fn pre_file_download(
+        &self,
+        url: &str,
+        kind: &str,
+        context: &Value,
+        transport_options: &Value,
+    ) -> Result<PreFileDownloadOutcome> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(DownloadEventReq::Pre {
+                url: url.to_owned(),
+                kind: kind.to_owned(),
+                context: context.clone(),
+                transport_options: transport_options.clone(),
+                reply,
+            })
+            .map_err(|_| "download hook channel closed")?;
+        rx.recv()
+            .map_err(|_| "download hook reply dropped")?
+            .map_err(Into::into)
+    }
+
+    pub(super) fn post_file_download(
+        &self,
+        file_name: Option<&Path>,
+        checksum: Option<&str>,
+        url: &str,
+        kind: &str,
+        context: &Value,
+    ) -> Result<()> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(DownloadEventReq::Post {
+                file_name: file_name.map(Path::to_path_buf),
+                checksum: checksum.map(str::to_owned),
+                url: url.to_owned(),
+                kind: kind.to_owned(),
+                context: context.clone(),
+                reply,
+            })
+            .map_err(|_| "download hook channel closed")?;
+        rx.recv()
+            .map_err(|_| "download hook reply dropped")?
+            .map_err(Into::into)
+    }
+}
+
+pub(super) fn pump_download_events(
+    rx: mpsc::Receiver<DownloadEventReq>,
+    scripts: &mut Scripts<'_>,
+) {
+    while let Ok(req) = rx.recv() {
+        match req {
+            DownloadEventReq::Pre {
+                url,
+                kind,
+                context,
+                transport_options,
+                reply,
+            } => {
+                let res = scripts
+                    .pre_file_download(&url, &kind, &context, &transport_options)
+                    .map_err(|e| e.to_string());
+                let _ = reply.send(res);
+            }
+            DownloadEventReq::Post {
+                file_name,
+                checksum,
+                url,
+                kind,
+                context,
+                reply,
+            } => {
+                let res = scripts
+                    .post_file_download(
+                        file_name.as_deref(),
+                        checksum.as_deref(),
+                        &url,
+                        &kind,
+                        &context,
+                    )
+                    .map_err(|e| e.to_string());
+                let _ = reply.send(res);
+            }
+        }
+    }
+}
+
+pub(super) fn run_with_download_hooks<R: Send>(
+    scripts: Option<&mut Scripts<'_>>,
+    run: impl FnOnce(Option<&DownloadHookClient>) -> Result<R> + Send,
+) -> Result<R> {
+    let Some(scripts) = scripts else {
+        return run(None);
+    };
+    if !scripts.has_download_listeners()? {
+        return run(None);
+    }
+    let (tx, rx) = mpsc::channel();
+    let client = DownloadHookClient { tx };
+    thread::scope(|scope| {
+        let worker = thread::Builder::new().spawn_scoped(scope, move || {
+            let result = run(Some(&client)).map_err(|e| e.to_string());
+            drop(client);
+            result
+        })?;
+        pump_download_events(rx, scripts);
+        worker
+            .join()
+            .map_err(|_| "download hook runner panicked")?
+            .map_err(Into::into)
+    })
+}
 
 struct Transport<'a> {
     auth: &'a Auth,
@@ -207,13 +348,91 @@ pub(super) fn install(
     install_packages(
         packages,
         work,
+        None,
         vendor,
         secure_http,
         auth,
         cache,
         git_cache,
         true,
+        None,
     )
+}
+
+pub(super) fn install_with_hooks(
+    packages: &[&Package],
+    work: &Path,
+    root: &Path,
+    vendor: Option<&Path>,
+    secure_http: bool,
+    auth: &Auth,
+    cache: Option<&Cache>,
+    git_cache: Option<&git_source::Cache>,
+    scripts: Option<&mut Scripts<'_>>,
+) -> Result<Vec<String>> {
+    let has_hooks = match scripts {
+        Some(ref s) => {
+            // Checked via mutable borrow below.
+            let _ = s;
+            true
+        }
+        None => false,
+    };
+    if !has_hooks {
+        return install_packages(
+            packages,
+            work,
+            Some(root),
+            vendor,
+            secure_http,
+            auth,
+            cache,
+            git_cache,
+            true,
+            None,
+        );
+    }
+    let scripts = scripts.unwrap();
+    if !scripts.has_download_listeners()? {
+        return install_packages(
+            packages,
+            work,
+            Some(root),
+            vendor,
+            secure_http,
+            auth,
+            cache,
+            git_cache,
+            true,
+            None,
+        );
+    }
+    let (tx, rx) = mpsc::channel();
+    let client = DownloadHookClient { tx };
+    thread::scope(|scope| {
+        let runner = thread::Builder::new().spawn_scoped(scope, move || {
+            let result = install_packages(
+                packages,
+                work,
+                Some(root),
+                vendor,
+                secure_http,
+                auth,
+                cache,
+                git_cache,
+                true,
+                Some(&client),
+            )
+            .map_err(|e| e.to_string());
+            drop(client);
+            result
+        })?;
+        pump_download_events(rx, scripts);
+        runner
+            .join()
+            .map_err(|_| "package download coordinator panicked")?
+            .map_err(Into::into)
+    })
 }
 
 pub(super) fn prepare_comparison(
@@ -227,26 +446,34 @@ pub(super) fn prepare_comparison(
     install_packages(
         packages,
         work,
+        None,
         Some(vendor),
         secure_http,
         auth,
         cache,
         None,
         false,
+        None,
     )?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_packages(
     packages: &[&Package],
     work: &Path,
+    root: Option<&Path>,
     vendor: Option<&Path>,
     secure_http: bool,
     auth: &Auth,
     cache: Option<&Cache>,
     git_cache: Option<&git_source::Cache>,
     report: bool,
+    hook: Option<&DownloadHookClient>,
 ) -> Result<Vec<String>> {
+    if packages.is_empty() {
+        return Ok(Vec::new());
+    }
     let limit = env::var("COMPOSER_MAX_PARALLEL_HTTP")
         .ok()
         .and_then(|value| value.trim().parse::<i32>().ok())
@@ -259,6 +486,7 @@ fn install_packages(
     };
     let trees = vendor
         .and(cache)
+        .filter(|_| hook.is_none())
         .and_then(|cache| TreeCache::new(cache, work));
     let slots = ExtractionSlots::new();
     let queue = Queue::default();
@@ -272,7 +500,14 @@ fn install_packages(
                     'jobs: while let Some(mut job) = queue.take(packages.len()) {
                         let index = job.index;
                         let package = packages[index];
-                        let archive = work.join(format!("{index}.zip"));
+                        let archive = work.join(format!("{index}.{}", package.dist_type()));
+                        let destination = vendor.map(|v| {
+                            if let Some(root_dir) = root {
+                                package.physical_path(root_dir, v)
+                            } else {
+                                v.join(&package.install_path)
+                            }
+                        });
                         let mut transfer = if let Some(delayed) = job.delayed.take() {
                             delayed.transfer
                         } else {
@@ -283,12 +518,11 @@ fn install_packages(
                                     git_cache,
                                 ) {
                                     Ok(mirror) => {
-                                        if let Some(vendor) = vendor {
+                                        if let Some(dest) = &destination {
                                             source
-                                                .install(
-                                                    &package.install_path,
+                                                .install_to(
+                                                    dest,
                                                     work,
-                                                    vendor,
                                                     transport.secure_http,
                                                     transport.offline,
                                                     mirror.as_deref(),
@@ -304,7 +538,7 @@ fn install_packages(
                                             "Failed to download {} from source: {error}",
                                             package.name
                                         );
-                                        if !package.metadata.get("dist").is_some_and(zip_dist) {
+                                        if !package.metadata.get("dist").is_some_and(archive_dist) {
                                             return Err(failure.into());
                                         }
                                         eprintln!("    {failure}");
@@ -315,18 +549,31 @@ fn install_packages(
                             }
                             Transfer::new(package)
                         };
+                        let pkg_context =
+                            hook.map(|_| Value::Object(package.metadata.clone()));
                         loop {
                             if !transfer.checked_cache {
-                                let url = &transfer.base_url;
-                                if let (Some(cache), Some(trees), Some(vendor)) =
-                                    (cache, &trees, vendor)
-                                    && cache.restore_tree(
-                                        package,
-                                        url,
-                                        trees,
-                                        &vendor.join(&package.install_path),
-                                        work,
-                                    )
+                                if let Some(hook) = hook {
+                                    let initial_opts = transfer.initial_transport_options(package);
+                                    let outcome = hook.pre_file_download(
+                                        &transfer.base_url,
+                                        "package",
+                                        pkg_context.as_ref().unwrap(),
+                                        &initial_opts,
+                                    )?;
+                                    if let Some(custom_key) = outcome.cache_key {
+                                        transfer.cache_key = custom_key;
+                                    } else if outcome.url != transfer.base_url {
+                                        transfer.cache_key = outcome.url.clone();
+                                    }
+                                    transfer.base_url = outcome.url;
+                                    transfer.hook_headers =
+                                        extract_http_headers(&outcome.transport_options);
+                                }
+                                let cache_key = &transfer.cache_key;
+                                if let (Some(cache), Some(trees), Some(dest)) =
+                                    (cache, &trees, destination.as_deref())
+                                    && cache.restore_tree(package, cache_key, trees, dest, work)
                                 {
                                     if report {
                                         super::install::report_tree_restore(package);
@@ -334,14 +581,24 @@ fn install_packages(
                                     continue 'jobs;
                                 }
                                 if let Some(cache) = cache
-                                    && cache.restore(package, url, &archive)?
+                                    && cache.restore(package, cache_key, &archive)?
                                 {
-                                    let extracted = vendor.map_or(Ok(()), |vendor| {
+                                    if let Some(hook) = hook {
+                                        hook.post_file_download(
+                                            Some(&archive),
+                                            (!package.checksum.is_empty())
+                                                .then_some(package.checksum.as_str()),
+                                            &transfer.base_url,
+                                            "package",
+                                            pkg_context.as_ref().unwrap(),
+                                        )?;
+                                    }
+                                    let extracted = destination.as_deref().map_or(Ok(()), |dest| {
                                         extract_package(
                                             package,
                                             &archive,
                                             work,
-                                            vendor,
+                                            dest,
                                             trees.as_ref(),
                                             &slots,
                                             report,
@@ -351,7 +608,9 @@ fn install_packages(
                                     if extracted.is_ok() {
                                         continue 'jobs;
                                     }
-                                    if transport.offline && !url.starts_with("file://") {
+                                    if transport.offline
+                                        && !transfer.base_url.starts_with("file://")
+                                    {
                                         extracted?;
                                     }
                                 }
@@ -367,12 +626,12 @@ fn install_packages(
                                 Some(request) => request,
                                 slot @ None => slot.insert(http_request()?),
                             };
-                            let url = match fetch(
+                            let (cache_key, final_url) = match fetch(
                                 request, &archive, package, &transport, &queue, transfer,
                             )
                             .map_err(|error| format!("{}: {error}", package.name))?
                             {
-                                Fetch::Complete(url) => url,
+                                Fetch::Complete(cache_key, final_url) => (cache_key, final_url),
                                 Fetch::Delayed(delayed) => {
                                     job.delayed = Some(delayed);
                                     continue 'jobs;
@@ -381,7 +640,7 @@ fn install_packages(
                                     if !failed.advance() {
                                         return Err(format!("{}: {error}", package.name).into());
                                     }
-                                    std::fs::remove_file(&archive)?;
+                                    let _ = std::fs::remove_file(&archive);
                                     if report {
                                         eprintln!(
                                             "    Failed downloading {}, trying the next URL ({error})",
@@ -392,19 +651,30 @@ fn install_packages(
                                     continue;
                                 }
                             };
-                            if let Some(vendor) = vendor {
+                            if let Some(hook) = hook {
+                                hook.post_file_download(
+                                    Some(&archive),
+                                    (!package.checksum.is_empty())
+                                        .then_some(package.checksum.as_str()),
+                                    &final_url,
+                                    "package",
+                                    pkg_context.as_ref().unwrap(),
+                                )?;
+                            }
+                            if let Some(dest) = destination.as_deref() {
                                 extract_package(
                                     package,
                                     &archive,
                                     work,
-                                    vendor,
+                                    dest,
                                     trees.as_ref(),
                                     &slots,
                                     report,
                                 )?;
                             }
-                            if !cache.is_some_and(|cache| cache.store(package, &url, &archive)) {
-                                std::fs::remove_file(archive)?;
+                            if !cache.is_some_and(|cache| cache.store(package, &cache_key, &archive))
+                            {
+                                let _ = std::fs::remove_file(archive);
                             }
                             break;
                         }
@@ -454,6 +724,9 @@ fn http_request() -> Result<Easy> {
 
 struct Transfer {
     base_url: String,
+    cache_key: String,
+    canonical_origin: Option<Origin>,
+    hook_headers: Vec<String>,
     mirrors: VecDeque<String>,
     redirected_url: Option<String>,
     checked_cache: bool,
@@ -464,8 +737,13 @@ struct Transfer {
 impl Transfer {
     fn new(package: &Package) -> Self {
         let (base_url, mirrors) = dist_urls(package);
+        let canonical_origin = Url::parse(&package.url).ok().map(|u| u.origin());
+        let cache_key = base_url.clone();
         Self {
             base_url,
+            cache_key,
+            canonical_origin,
+            hook_headers: Vec::new(),
             mirrors,
             redirected_url: None,
             checked_cache: false,
@@ -478,11 +756,21 @@ impl Transfer {
         self.redirected_url.as_deref().unwrap_or(&self.base_url)
     }
 
+    fn initial_transport_options(&self, package: &Package) -> Value {
+        package
+            .metadata
+            .get("transport-options")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
     fn advance(&mut self) -> bool {
         let Some(url) = self.mirrors.pop_front() else {
             return false;
         };
-        self.base_url = url;
+        self.base_url = url.clone();
+        self.cache_key = url;
+        self.hook_headers.clear();
         self.redirected_url = None;
         self.checked_cache = false;
         self.redirects = 0;
@@ -502,6 +790,18 @@ impl Transfer {
             until,
         }
     }
+}
+
+pub(super) fn extract_http_headers(options: &Value) -> Vec<String> {
+    options
+        .pointer("/http/header")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|h| !h.contains(['\r', '\n']))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn dist_urls(package: &Package) -> (String, VecDeque<String>) {
@@ -559,7 +859,7 @@ fn expand_dist_url(url: &str, package: &Package, dist: &Value) -> String {
 }
 
 enum Fetch {
-    Complete(String),
+    Complete(String, String),
     Delayed(DelayedTransfer),
     Failed(Transfer, Box<dyn std::error::Error>),
 }
@@ -594,9 +894,34 @@ fn fetch(
         let mut digest = (!package.checksum.is_empty()).then(Sha1::new);
         let mut retry_after = None;
         let mut write_error = None;
-        if !transport.auth.is_empty() {
-            let mut headers = curl::easy::List::new();
-            transport.auth.append(&Url::parse(url)?, &mut headers)?;
+        let mut headers = curl::easy::List::new();
+        let mut has_headers = false;
+        if let Ok(parsed) = Url::parse(url) {
+            if !transport.auth.is_empty() {
+                transport.auth.append(&parsed, &mut headers)?;
+                has_headers = true;
+            }
+            // Package transport-options headers only go to the canonical dist origin.
+            if transfer.hook_headers.is_empty() {
+                if transfer
+                    .canonical_origin
+                    .as_ref()
+                    .is_some_and(|orig| *orig == parsed.origin())
+                    && let Some(opts) = package.metadata.get("transport-options")
+                {
+                    for h in extract_http_headers(opts) {
+                        headers.append(&h)?;
+                        has_headers = true;
+                    }
+                }
+            } else {
+                for h in &transfer.hook_headers {
+                    headers.append(h)?;
+                    has_headers = true;
+                }
+            }
+        }
+        if has_headers {
             request.http_headers(headers)?;
         }
         request.url(url)?;
@@ -649,7 +974,8 @@ fn fetch(
                 {
                     return Err("ZIP checksum mismatch".into());
                 }
-                return Ok(Fetch::Complete(transfer.base_url));
+                let final_url = transfer.base_url.clone();
+                return Ok(Fetch::Complete(transfer.cache_key, final_url));
             }
             300..=399 if transfer.redirects < 10 => {
                 let Some(url) = request.redirect_url()? else {

@@ -2176,9 +2176,6 @@ final class Plugin implements PluginInterface {
                 assert "blocked by your allow-plugins config" in run("install", status=1)
             elif case == "legacy":
                 assert "generated before the allow-plugins security feature" in run("install", status=1)
-            elif case == "early-download" and label == "native":
-                assert "plugin-modifies-downloads is not supported" in run("install", status=1)
-                assert not inventory.exists() and not marker.exists()
             else:
                 run("install")
                 assert inventory.is_file()

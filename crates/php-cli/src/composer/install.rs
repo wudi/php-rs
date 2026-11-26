@@ -1,10 +1,69 @@
 use serde_json::{Map, Value};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+
+thread_local! {
+    static ACTIVE_LOCKS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) struct VendorLock {
+    _file: Option<File>,
+    canonical: PathBuf,
+}
+
+impl Drop for VendorLock {
+    fn drop(&mut self) {
+        ACTIVE_LOCKS.with(|locks| {
+            let mut locks = locks.borrow_mut();
+            if let Some(pos) = locks.iter().rposition(|p| p == &self.canonical) {
+                locks.remove(pos);
+            }
+        });
+    }
+}
+
+pub(super) fn acquire_vendor_lock(parent: &Path) -> Result<VendorLock> {
+    fs::create_dir_all(parent)?;
+    let canonical = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    let already_owned = ACTIVE_LOCKS.with(|locks| locks.borrow().iter().any(|p| p == &canonical))
+        || env::var_os("PHP_RS_COMPOSER_LOCKED_DIRS")
+            .is_some_and(|list| env::split_paths(&list).any(|p| p == canonical));
+    let file = if already_owned {
+        None
+    } else {
+        let lock = File::open(parent)?;
+        lock.lock()?;
+        Some(lock)
+    };
+    ACTIVE_LOCKS.with(|locks| locks.borrow_mut().push(canonical.clone()));
+    Ok(VendorLock {
+        _file: file,
+        canonical,
+    })
+}
+
+pub(super) fn current_locked_dirs() -> Option<OsString> {
+    let mut dirs: Vec<PathBuf> = env::var_os("PHP_RS_COMPOSER_LOCKED_DIRS")
+        .map(|list| env::split_paths(&list).collect())
+        .unwrap_or_default();
+    ACTIVE_LOCKS.with(|locks| {
+        for p in locks.borrow().iter() {
+            if !dirs.contains(p) {
+                dirs.push(p.clone());
+            }
+        }
+    });
+    (!dirs.is_empty())
+        .then(|| env::join_paths(dirs).ok())
+        .flatten()
+}
 
 use super::{
     Result,
@@ -29,6 +88,7 @@ pub(super) struct Options {
     filter_locked: bool,
     pub(super) no_scripts: bool,
     pub(super) no_plugins: bool,
+    pub(super) no_interaction: bool,
     no_autoloader: bool,
     autoload: autoload::Options,
     pub(super) no_cache: bool,
@@ -49,6 +109,7 @@ pub(super) struct Package {
     pub(super) version: String,
     pub(super) normalized: String,
     pub(super) install_path: PathBuf,
+    pub(super) custom_install_path: Option<PathBuf>,
     pub(super) url: String,
     pub(super) checksum: String,
     pub(super) git: Option<git_source::Source>,
@@ -57,6 +118,38 @@ pub(super) struct Package {
 }
 
 impl Package {
+    pub(super) fn physical_path(&self, root: &Path, vendor: &Path) -> PathBuf {
+        if let Some(custom) = &self.custom_install_path {
+            if custom.is_absolute() {
+                custom.clone()
+            } else {
+                root.join(custom)
+            }
+        } else {
+            vendor.join(&self.install_path)
+        }
+    }
+
+    pub(super) fn inventory_install_path(&self, root: &Path, vendor_dir: &Path) -> Option<String> {
+        if self.is_metapackage() {
+            return None;
+        }
+        if let Some(custom) = &self.custom_install_path {
+            let abs = if custom.is_absolute() {
+                custom.clone()
+            } else {
+                root.join(custom)
+            };
+            let rel = super::relative_path(&root.join(vendor_dir).join("composer"), &abs);
+            return Some(if rel.starts_with("..") {
+                rel.to_string_lossy().into_owned()
+            } else {
+                format!("./{}", rel.display())
+            });
+        }
+        Some(metadata::install_path(&self.install_path))
+    }
+
     pub(super) fn base_path(&self) -> &Path {
         let Some(target) = self.metadata.get("target-dir").and_then(Value::as_str) else {
             return &self.install_path;
@@ -80,6 +173,13 @@ impl Package {
 
     pub(super) fn is_path_dist(&self) -> bool {
         self.metadata.get("dist").is_some_and(path_dist)
+    }
+
+    pub(super) fn dist_type(&self) -> &str {
+        self.metadata
+            .get("dist")
+            .and_then(|dist| dist["type"].as_str())
+            .unwrap_or("zip")
     }
 
     pub(super) fn installation_source(&self) -> Option<&'static str> {
@@ -138,7 +238,11 @@ pub(super) fn run_in_project(
     options.filter_locked = true;
     let lock = read_json(&lock_path)?;
     let mut scripts = scripts(root, &manifest, &options)?;
-    scripts.activate_installed_plugins(&source, options.no_plugins)?;
+    scripts.activate_installed_plugins_interactive(
+        &source,
+        options.no_plugins,
+        super::plugin::is_interactive(options.no_interaction),
+    )?;
     let status = scripts.dispatch("pre-install-cmd")?;
     if status != ExitCode::SUCCESS {
         return Ok(status);
@@ -319,11 +423,7 @@ pub(super) fn install_locked(
     let install_lock = if options.dry_run {
         None
     } else {
-        fs::create_dir_all(parent)?;
-        // Lock the stable parent across publication and release before scripts.
-        let lock = File::open(parent)?;
-        lock.lock()?;
-        Some(lock)
+        Some(acquire_vendor_lock(parent)?)
     };
     if fs::symlink_metadata(&vendor).is_ok_and(|info| !info.is_dir()) {
         return Err("vendor directory must be a real directory".into());
@@ -332,7 +432,7 @@ pub(super) fn install_locked(
         return Err("vendor/composer must be a real directory".into());
     }
     let installed_path = vendor.join("composer/installed.json");
-    let previous = if installed_path.try_exists()? {
+    let mut previous = if installed_path.try_exists()? {
         Some(read_json(&installed_path)?)
     } else {
         None
@@ -342,6 +442,7 @@ pub(super) fn install_locked(
     {
         return Err("Installed packages changed while preparing reinstall".into());
     }
+    let interactive = super::plugin::is_interactive(options.no_interaction);
     let incoming_plugins = if options.no_plugins
         || options.dry_run
         || options.download_only
@@ -351,7 +452,7 @@ pub(super) fn install_locked(
     {
         Vec::new()
     } else {
-        super::plugin::allowed(
+        super::plugin::allowed_with_interaction(
             root,
             source,
             Some(lock),
@@ -361,8 +462,80 @@ pub(super) fn install_locked(
                     let package = &packages[index];
                     (package.name.as_str(), &package.metadata)
                 }),
+            interactive,
         )?
     };
+    // If an incoming plugin modifies downloads or install paths and is not yet active
+    // (or is being updated to a new version), install and activate it (plus its
+    // dependencies) in an earlier wave so its pre/post-file-download and custom
+    // installer hooks run for all remaining packages.
+    let early_plugins: HashSet<String> = incoming_plugins
+        .iter()
+        .filter(|plugin| {
+            if !(plugin.modifies_downloads || plugin.modifies_install_path) {
+                return false;
+            }
+            if !scripts.active_plugin_names().contains(&plugin.name) {
+                return true;
+            }
+            let locked_version = packages
+                .iter()
+                .find(|p| p.name == plugin.name)
+                .map(|p| p.version.as_str());
+            let prev_version = previous
+                .as_ref()
+                .and_then(|v| v["packages"].as_array())
+                .and_then(|arr| {
+                    arr.iter().find(|e| {
+                        e["name"]
+                            .as_str()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&plugin.name))
+                    })
+                })
+                .and_then(|e| e["version"].as_str());
+            locked_version != prev_version
+        })
+        .map(|plugin| plugin.name.clone())
+        .collect();
+    if !early_plugins.is_empty()
+        && !options.dry_run
+        && !options.download_only
+        && options.reinstall.is_none()
+    {
+        let wave_names = collect_wave_dependencies(&packages, &early_plugins);
+        let wave_packages: Vec<_> = packages
+            .iter()
+            .filter(|package| wave_names.contains(&package.name))
+            .collect();
+        let wave_plugins: Vec<_> = incoming_plugins
+            .iter()
+            .filter(|plugin| wave_names.contains(&plugin.name))
+            .cloned()
+            .collect();
+        if !wave_packages.is_empty() {
+            install_early_wave(
+                root,
+                &vendor_dir,
+                &vendor,
+                &bin_dir,
+                full_bins,
+                manifest,
+                lock,
+                &packages,
+                &wave_packages,
+                &wave_plugins,
+                previous.as_ref(),
+                &options,
+                scripts,
+            )?;
+            previous = if installed_path.try_exists()? {
+                Some(read_json(&installed_path)?)
+            } else {
+                None
+            };
+        }
+    }
+    resolve_custom_install_paths(root, &vendor_dir, &mut packages, scripts)?;
     if let Some(entries) = previous
         .as_ref()
         .and_then(|value| value["packages"].as_array())
@@ -381,7 +554,7 @@ pub(super) fn install_locked(
                     .reinstall
                     .as_ref()
                     .is_some_and(|selection| selection.names.contains(&package.name))
-                || (options.reinstall.is_none() && !vendor.join(&package.install_path).is_dir())
+                || (options.reinstall.is_none() && !package.physical_path(root, &vendor).is_dir())
             {
                 continue;
             }
@@ -397,7 +570,7 @@ pub(super) fn install_locked(
                     }
                 }
                 Some("dist")
-                    if package.metadata.get("dist").is_some_and(zip_dist)
+                    if package.metadata.get("dist").is_some_and(archive_dist)
                         && (!version::is_dev(&package.normalized)
                             || entry["version_normalized"]
                                 .as_str()
@@ -409,13 +582,17 @@ pub(super) fn install_locked(
             }
         }
     }
+    let has_custom_installers = scripts.has_custom_installers()?;
     let package_scripts = scripts.has_package_scripts();
     let track_package_events = !options.dry_run
         && !options.download_only
         && (package_scripts
+            || has_custom_installers
             || (!options.no_plugins
                 && (!incoming_plugins.is_empty() || scripts.has_package_listeners()?)));
     let plan = transaction::Plan::build(
+        root,
+        &vendor_dir,
         &vendor,
         previous.as_ref(),
         &packages,
@@ -445,7 +622,7 @@ pub(super) fn install_locked(
         && options.reinstall.is_none()
         && plan.downloads.is_empty()
         && previous.as_ref().is_some_and(|previous| {
-            metadata::inventory_matches(previous, &packages, !options.no_dev)
+            metadata::inventory_matches(root, &vendor_dir, previous, &packages, !options.no_dev)
         })
     {
         report_abandoned(lock, &options);
@@ -469,6 +646,7 @@ pub(super) fn install_locked(
         };
         // The package inventory does not include root metadata or lock aliases.
         metadata::write_versions(
+            root,
             &vendor.join("composer"),
             &vendor_dir,
             manifest,
@@ -511,6 +689,9 @@ pub(super) fn install_locked(
     let cache = (!options.no_cache)
         .then(|| Cache::from_config(root, manifest))
         .flatten();
+    if let Some(cache) = &cache {
+        cache.maybe_gc(manifest);
+    }
     let git_cache = (!options.no_cache)
         .then(|| CachePaths::from_config(root, manifest).vcs)
         .flatten()
@@ -524,14 +705,16 @@ pub(super) fn install_locked(
         }
         if !remote.is_empty() {
             let work = tempfile::tempdir_in(parent)?;
-            download::install(
+            download::install_with_hooks(
                 &remote,
                 work.path(),
+                root,
                 None,
                 secure_http,
                 &auth,
                 cache.as_ref(),
                 git_cache.as_ref(),
+                Some(scripts),
             )?;
         }
         drop(install_lock);
@@ -566,26 +749,29 @@ pub(super) fn install_locked(
         let packages: Vec<_> = plan
             .downloads
             .iter()
+            .filter(|package| package.custom_install_path.is_none())
             .map(|package| package.base_path().to_owned())
             .collect();
         Some((packages, plan.reinstall_proxies(&bin_dir)))
     } else {
-        plan.prepare(&vendor, &staging, &bin_dir)?;
+        plan.prepare(root, &vendor, &staging, &bin_dir)?;
         None
     };
     for package in local {
         path_repository::install(root, &vendor, Some(&staging), package)?;
     }
-    let dist_fallbacks = download::install(
+    let dist_fallbacks = download::install_with_hooks(
         &remote,
         work.path(),
+        root,
         Some(&staging),
         secure_http,
         &auth,
         cache.as_ref(),
         git_cache.as_ref(),
+        Some(scripts),
     )?;
-    let changed_plugins: std::collections::BTreeSet<_> = plan
+    let changed_plugins: BTreeSet<_> = plan
         .downloads
         .iter()
         .filter(|package| super::plugin::is_plugin(&package.metadata))
@@ -595,11 +781,16 @@ pub(super) fn install_locked(
     let package_events = if track_package_events
         && (package_scripts || scripts.has_package_listeners()? || !changed_plugins.is_empty())
     {
-        let operations = plan.package_operations(&packages, reinstall);
+        let operations = plan.package_operations(&packages, lock, reinstall);
         (!operations.is_empty())
             .then(|| super::package_events::Transaction::new(operations, reinstall))
     } else {
         None
+    };
+    let custom_ops = if has_custom_installers {
+        plan.custom_installer_ops(&packages)
+    } else {
+        Vec::new()
     };
     for name in dist_fallbacks {
         let index = packages
@@ -613,7 +804,15 @@ pub(super) fn install_locked(
             .as_ref()
             .is_none_or(|selection| selection.names.contains(&package.name))
     });
-    binary::install(&staging, &bin_dir, bins, previous.is_none(), full_bins)?;
+    binary::install(
+        root,
+        &vendor_dir,
+        &staging,
+        &bin_dir,
+        bins,
+        previous.is_none(),
+        full_bins,
+    )?;
     let lock_path = lockfile::path_for_manifest(&project_manifest);
     let layout = if options.reinstall.is_some() {
         Some(installed_path.as_path())
@@ -621,6 +820,7 @@ pub(super) fn install_locked(
         (manifest["config"]["lock"] != false).then_some(lock_path.as_path())
     };
     metadata::write_inventory(
+        root,
         &staging.join("composer"),
         &vendor_dir,
         manifest,
@@ -661,6 +861,9 @@ pub(super) fn install_locked(
         .psr_violations)
     };
     let mut finish_package_operations = || {
+        for (op, data) in &custom_ops {
+            scripts.custom_install_op(op, data)?;
+        }
         if let Some(events) = &package_events {
             events.complete(scripts, &vendor, &incoming_plugins)?;
         }
@@ -692,7 +895,7 @@ pub(super) fn install_locked(
         let violations = generate_autoload
             .then(|| write_autoload(&staging))
             .transpose()?;
-        if incoming_plugins.is_empty() && package_events.is_none() {
+        if incoming_plugins.is_empty() && package_events.is_none() && custom_ops.is_empty() {
             transaction::publish(&staging, &vendor)?;
         } else {
             transaction::publish_with(&staging, &vendor, finish_package_operations)?;
@@ -908,7 +1111,8 @@ pub(super) fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<
             Some(arg) if arg.starts_with("--prefer-install=") => {
                 prefer_install = Some(preference::Mode::parse(&arg["--prefer-install=".len()..])?);
             }
-            Some("--no-interaction" | "-n" | "--no-progress" | "--no-ansi") => {}
+            Some("--no-interaction" | "-n") => options.no_interaction = true,
+            Some("--no-progress" | "--no-ansi") => {}
             Some("--working-dir" | "-d") => {
                 options.directory = args.next().ok_or("missing working directory")?.into();
             }
@@ -995,13 +1199,15 @@ pub(super) fn valid_package_name(name: &str) -> bool {
     })
 }
 
-pub(super) fn zip_dist(entry: &Value) -> bool {
-    entry["type"].as_str() == Some("zip")
-        && entry["url"].as_str().is_some_and(|url| {
-            ["https://", "http://", "file://"]
-                .iter()
-                .any(|scheme| url.starts_with(scheme))
-        })
+pub(super) fn archive_dist(entry: &Value) -> bool {
+    matches!(
+        entry["type"].as_str(),
+        Some("zip" | "tar" | "gzip" | "xz" | "phar" | "file" | "rar")
+    ) && entry["url"].as_str().is_some_and(|url| {
+        ["https://", "http://", "file://"]
+            .iter()
+            .any(|scheme| url.starts_with(scheme))
+    })
 }
 
 fn path_dist(dist: &Value) -> bool {
@@ -1123,19 +1329,19 @@ pub(super) fn locked_packages(
                 .map(str::to_owned)
                 .or_else(|| version::normalize(version))
                 .ok_or_else(|| format!("{name}: invalid locked version {version}"))?;
-            let zip = zip_dist(&entry["dist"]);
+            let archive = archive_dist(&entry["dist"]);
             let path = path_dist(&entry["dist"]);
             let git = if !path
                 && kind != "metapackage"
-                && (!zip || preference.prefers_source(name, version::is_dev(&normalized)))
+                && (!archive || preference.prefers_source(name, version::is_dev(&normalized)))
             {
                 git_source::Source::from_lock(&entry["source"])
             } else {
                 None
             };
-            if !options.dry_run && kind != "metapackage" && !zip && !path && git.is_none() {
+            if !options.dry_run && kind != "metapackage" && !archive && !path && git.is_none() {
                 return Err(format!(
-                    "{name}: native installation requires a ZIP or path distribution, or a locked Git commit"
+                    "{name}: native installation requires a supported archive/file/path distribution, or a locked Git commit"
                 )
                 .into());
             }
@@ -1147,6 +1353,7 @@ pub(super) fn locked_packages(
                     &name.to_ascii_lowercase(),
                     &entry["target-dir"],
                 )?,
+                custom_install_path: None,
                 url: url.into(),
                 git,
                 checksum: entry
@@ -1180,22 +1387,52 @@ pub(super) fn extract_package(
     package: &Package,
     archive: &Path,
     work: &Path,
-    vendor: &Path,
+    destination: &Path,
     trees: Option<&super::tree_cache::TreeCache>,
     slots: &download::ExtractionSlots,
     report: bool,
 ) -> Result<()> {
-    let destination = vendor.join(&package.install_path);
-    let key = trees.and_then(|cache| cache.key(archive));
+    let dist_type = package.dist_type();
+    if dist_type == "file" {
+        let _slot = slots.acquire();
+        fs::create_dir_all(destination)?;
+        if report {
+            eprintln!(
+                "  - Installing {} ({}): Extracting archive",
+                package.name, package.version
+            );
+        }
+        let filename = dist_url_basename(&package.url);
+        let target = destination.join(filename);
+        fs::copy(archive, &target)?;
+        #[cfg(unix)]
+        if let Some(bins) = package.metadata.get("bin").and_then(Value::as_array) {
+            use std::os::unix::fs::PermissionsExt;
+            for bin in bins.iter().filter_map(Value::as_str) {
+                let bin_path = destination.join(bin);
+                if bin_path.is_file()
+                    && let Ok(meta) = fs::metadata(&bin_path)
+                {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(perms.mode() | 0o111);
+                    let _ = fs::set_permissions(&bin_path, perms);
+                }
+            }
+        }
+        return Ok(());
+    }
+    let key = (dist_type == "zip")
+        .then(|| trees.and_then(|cache| cache.key(archive)))
+        .flatten();
     if let (Some(cache), Some(key)) = (trees, &key)
-        && cache.restore(key, &destination, work)
+        && cache.restore(key, destination, work)
     {
         if report {
             report_tree_restore(package);
         }
         return Ok(());
     }
-    // Download and cache lookups can overlap, while unzip and the resulting
+    // Download and cache lookups can overlap, while extraction and the resulting
     // filesystem writes use a separate concurrency budget.
     let _slot = slots.acquire();
     fs::create_dir_all(destination.parent().expect("package has a vendor"))?;
@@ -1208,11 +1445,342 @@ pub(super) fn extract_package(
     let extracted = tempfile::tempdir_in(work)?;
     let payload = extracted.path().join("contents");
     fs::create_dir(&payload)?;
+    match dist_type {
+        "zip" => extract_zip(package, archive, &payload, trees)?,
+        "tar" => extract_tar(package, archive, &payload)?,
+        "xz" => extract_xz(package, archive, &payload)?,
+        "gzip" => extract_gzip(package, archive, &payload)?,
+        "phar" => extract_phar(package, archive, &payload)?,
+        "rar" => extract_rar(package, archive, &payload)?,
+        other => {
+            return Err(format!("{}: unsupported distribution type {other}", package.name).into());
+        }
+    }
+    let mut entries = payload.read_dir()?;
+    match (entries.next().transpose()?, entries.next().transpose()?) {
+        (Some(entry), None) if entry.file_type()?.is_dir() => {
+            fs::rename(entry.path(), destination)?
+        }
+        _ => fs::rename(payload, destination)?,
+    }
+    if let (Some(cache), Some(key)) = (trees, &key) {
+        cache.store(key, destination);
+    }
+    Ok(())
+}
+
+fn collect_wave_dependencies(packages: &[Package], seeds: &HashSet<String>) -> HashSet<String> {
+    let mut selected = seeds.clone();
+    let mut pending: Vec<String> = seeds.iter().cloned().collect();
+    while let Some(name) = pending.pop() {
+        let Some(pkg) = packages.iter().find(|p| p.name == name) else {
+            continue;
+        };
+        if let Some(reqs) = pkg.metadata.get("require").and_then(Value::as_object) {
+            for dep in reqs.keys() {
+                let dep = dep.to_ascii_lowercase();
+                if lockfile::is_platform(&dep) {
+                    continue;
+                }
+                for candidate in packages {
+                    let provides = candidate.name == dep
+                        || candidate
+                            .metadata
+                            .get("provide")
+                            .and_then(Value::as_object)
+                            .is_some_and(|m| m.keys().any(|k| k.eq_ignore_ascii_case(&dep)))
+                        || candidate
+                            .metadata
+                            .get("replace")
+                            .and_then(Value::as_object)
+                            .is_some_and(|m| m.keys().any(|k| k.eq_ignore_ascii_case(&dep)));
+                    if provides && selected.insert(candidate.name.clone()) {
+                        pending.push(candidate.name.clone());
+                    }
+                }
+            }
+        }
+    }
+    selected
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_early_wave(
+    root: &Path,
+    vendor_dir: &Path,
+    vendor: &Path,
+    bin_dir: &Path,
+    full_bins: bool,
+    manifest: &Value,
+    lock: &Value,
+    all_packages: &[Package],
+    wave_packages: &[&Package],
+    wave_plugins: &[super::plugin::Plugin],
+    previous: Option<&Value>,
+    options: &Options,
+    scripts: &mut Scripts<'_>,
+) -> Result<()> {
+    let _ = all_packages;
+    let wave_owned: Vec<Package> = wave_packages
+        .iter()
+        .map(|p| Package {
+            name: p.name.clone(),
+            version: p.version.clone(),
+            normalized: p.normalized.clone(),
+            install_path: p.install_path.clone(),
+            custom_install_path: p.custom_install_path.clone(),
+            url: p.url.clone(),
+            checksum: p.checksum.clone(),
+            git: p.git.as_ref().and_then(|_| {
+                p.metadata
+                    .get("source")
+                    .and_then(git_source::Source::from_lock)
+            }),
+            dev: p.dev,
+            metadata: p.metadata.clone(),
+        })
+        .collect();
+    let wave_names: HashSet<String> = wave_owned.iter().map(|p| p.name.clone()).collect();
+    let plan = transaction::Plan::build(
+        root,
+        vendor_dir,
+        vendor,
+        previous,
+        &wave_owned,
+        false,
+        false,
+        None,
+    )?;
+    if plan.downloads.is_empty() && !wave_plugins.is_empty() {
+        scripts.activate_plugins(vendor, wave_plugins)?;
+        return Ok(());
+    }
+    for package in &plan.downloads {
+        super::plugin::validate_download(package)?;
+    }
+    let parent = vendor.parent().expect("vendor has a parent");
+    let (local, remote): (Vec<_>, Vec<_>) = plan
+        .downloads
+        .iter()
+        .copied()
+        .partition(|package| package.is_path_dist());
+    let auth = if remote.is_empty() {
+        Auth::default()
+    } else {
+        Auth::load(root, manifest)?
+    };
+    let secure_http = manifest
+        .pointer("/config/secure-http")
+        .and_then(Value::as_bool)
+        != Some(false);
+    let cache = (!options.no_cache)
+        .then(|| Cache::from_config(root, manifest))
+        .flatten();
+    let git_cache = (!options.no_cache)
+        .then(|| CachePaths::from_config(root, manifest).vcs)
+        .flatten()
+        .map(|path| git_source::Cache {
+            path,
+            read_only: cache::read_only(manifest),
+        });
+    let work = tempfile::tempdir_in(parent)?;
+    let sibling = wave_owned
+        .iter()
+        .any(Package::is_path_dist)
+        .then(|| tempfile::tempdir_in(parent))
+        .transpose()?;
+    let staging = if let Some(sibling) = &sibling {
+        fs::remove_dir(sibling.path())?;
+        sibling.path().to_owned()
+    } else {
+        work.path().join("vendor")
+    };
+    let incremental = previous.is_some() && vendor.is_dir();
+    if incremental {
+        fs::create_dir(&staging)?;
+    } else {
+        plan.prepare(root, vendor, &staging, bin_dir)?;
+    }
+    for package in local {
+        path_repository::install(root, vendor, Some(&staging), package)?;
+    }
+    download::install_with_hooks(
+        &remote,
+        work.path(),
+        root,
+        Some(&staging),
+        secure_http,
+        &auth,
+        cache.as_ref(),
+        git_cache.as_ref(),
+        Some(scripts),
+    )?;
+    binary::install(
+        root,
+        vendor_dir,
+        &staging,
+        bin_dir,
+        wave_owned.iter(),
+        previous.is_none(),
+        full_bins,
+    )?;
+    metadata::write_inventory(
+        root,
+        &staging.join("composer"),
+        vendor_dir,
+        manifest,
+        lock,
+        &wave_owned,
+        !options.no_dev,
+        None,
+    )?;
+    if incremental && let Some(prev) = previous {
+        // Preserve already-installed non-wave entries in installed.json so Wave 2
+        // does not mistake unchanged packages for fresh installs.
+        let staged_path = staging.join("composer/installed.json");
+        let mut staged = read_json(&staged_path)?;
+        if let (Some(prev_pkgs), Some(staged_pkgs)) = (
+            prev["packages"].as_array(),
+            staged["packages"].as_array_mut(),
+        ) {
+            for entry in prev_pkgs {
+                if let Some(name) = entry["name"].as_str()
+                    && !wave_names.contains(&name.to_ascii_lowercase())
+                {
+                    staged_pkgs.push(entry.clone());
+                }
+            }
+            staged_pkgs.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        }
+        fs::write(
+            &staged_path,
+            format!("{}\n", serde_json::to_string_pretty(&staged)?),
+        )?;
+    }
+    for plugin in wave_plugins {
+        if scripts.active_plugin_names().contains(&plugin.name) {
+            scripts.retire_plugin(&plugin.name, false)?;
+        }
+    }
+    if incremental {
+        let changed: Vec<PathBuf> = plan
+            .downloads
+            .iter()
+            .filter(|package| package.custom_install_path.is_none())
+            .map(|package| package.base_path().to_owned())
+            .collect();
+        transaction::publish_reinstall(vendor, &staging, |transaction| {
+            for path in &changed {
+                transaction.replace(path, true)?;
+            }
+            for file in ["installed.json", "installed.php", "InstalledVersions.php"] {
+                transaction.replace_metadata(&Path::new("composer").join(file))?;
+            }
+            scripts.activate_plugins(vendor, wave_plugins)?;
+            Ok(())
+        })?;
+    } else {
+        transaction::publish_with(&staging, vendor, || {
+            scripts.activate_plugins(vendor, wave_plugins)
+        })?;
+    }
+    Ok(())
+}
+
+fn normalize_custom_path(root: &Path, raw: &str) -> PathBuf {
+    let candidate = Path::new(raw);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            part => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+fn resolve_custom_install_paths(
+    root: &Path,
+    vendor_dir: &Path,
+    packages: &mut [Package],
+    scripts: &mut Scripts<'_>,
+) -> Result<()> {
+    if !scripts.has_custom_installers()? {
+        return Ok(());
+    }
+    let vendor_abs = root.join(vendor_dir);
+    for package in packages.iter_mut() {
+        if package.is_metapackage() {
+            continue;
+        }
+        let Some(raw) = scripts.resolve_install_path(&Value::Object(package.metadata.clone()))?
+        else {
+            continue;
+        };
+        let normalized = normalize_custom_path(root, &raw);
+        if let Ok(inside) = normalized.strip_prefix(&vendor_abs)
+            && !inside.as_os_str().is_empty()
+        {
+            package.install_path = inside.to_path_buf();
+            package.custom_install_path = None;
+            continue;
+        }
+        package.custom_install_path = Some(normalized);
+    }
+    Ok(())
+}
+
+fn dist_url_basename(url: &str) -> String {
+    let path = url::Url::parse(url)
+        .ok()
+        .map(|parsed| parsed.path().to_owned())
+        .unwrap_or_else(|| url.to_owned());
+    path.replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+        .unwrap_or("file")
+        .to_owned()
+}
+
+fn dist_url_filename_stem(url: &str) -> String {
+    let path = url::Url::parse(url)
+        .ok()
+        .map(|parsed| parsed.path().to_owned())
+        .unwrap_or_else(|| url.to_owned());
+    let base = path
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or("archive")
+        .to_owned();
+    Path::new(&base)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .unwrap_or(&base)
+        .to_owned()
+}
+
+fn extract_zip(
+    package: &Package,
+    archive: &Path,
+    payload: &Path,
+    trees: Option<&super::tree_cache::TreeCache>,
+) -> Result<()> {
     let output = Command::new(trees.map_or(Path::new("unzip"), |cache| cache.unzip()))
         .arg("-qq")
         .arg(archive)
         .arg("-d")
-        .arg(&payload)
+        .arg(payload)
         .env_remove("UNZIP")
         .env_remove("UNZIPOPT")
         .stdin(Stdio::null())
@@ -1225,15 +1793,126 @@ pub(super) fn extract_package(
         )
         .into());
     }
-    let mut entries = payload.read_dir()?;
-    match (entries.next().transpose()?, entries.next().transpose()?) {
-        (Some(entry), None) if entry.file_type()?.is_dir() => {
-            fs::rename(entry.path(), &destination)?
-        }
-        _ => fs::rename(payload, &destination)?,
+    Ok(())
+}
+
+fn extract_tar(package: &Package, archive: &Path, payload: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut header = [0u8; 6];
+    let n = File::open(archive)?.read(&mut header)?;
+    let magic = &header[..n];
+    if magic.starts_with(&[0x1f, 0x8b]) {
+        let decoder = flate2::read::GzDecoder::new(File::open(archive)?);
+        let mut tar = tar::Archive::new(decoder);
+        tar.set_preserve_permissions(true);
+        tar.unpack(payload)
+            .map_err(|error| format!("{}: tar.gz extraction failed: {error}", package.name))?;
+        return Ok(());
     }
-    if let (Some(cache), Some(key)) = (trees, &key) {
-        cache.store(key, &destination);
+    if magic.starts_with(b"BZh") {
+        let output = Command::new("tar")
+            .args(["-xjf"])
+            .arg(archive)
+            .arg("-C")
+            .arg(payload)
+            .stdin(Stdio::null())
+            .output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "{}: tar.bz2 extraction failed: {}",
+                package.name,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )
+            .into());
+        }
+        return Ok(());
+    }
+    if magic.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
+        return extract_xz(package, archive, payload);
+    }
+    let mut tar = tar::Archive::new(File::open(archive)?);
+    tar.set_preserve_permissions(true);
+    tar.unpack(payload)
+        .map_err(|error| format!("{}: tar extraction failed: {error}", package.name))?;
+    Ok(())
+}
+
+fn extract_xz(package: &Package, archive: &Path, payload: &Path) -> Result<()> {
+    let output = Command::new("tar")
+        .args(["-xJf"])
+        .arg(archive)
+        .arg("-C")
+        .arg(payload)
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "{}: tar -xJf failed: {}",
+            package.name,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
     }
     Ok(())
+}
+
+fn extract_gzip(package: &Package, archive: &Path, payload: &Path) -> Result<()> {
+    let filename = dist_url_filename_stem(&package.url);
+    let mut decoder = flate2::read::GzDecoder::new(File::open(archive)?);
+    let mut out = File::create(payload.join(filename))?;
+    std::io::copy(&mut decoder, &mut out)
+        .map_err(|error| format!("{}: gzip extraction failed: {error}", package.name))?;
+    Ok(())
+}
+
+fn extract_phar(package: &Package, archive: &Path, payload: &Path) -> Result<()> {
+    let mut vm = php_cli::build_vm(&[]);
+    if !vm.repl_start() {
+        vm.shutdown();
+        return Err(format!(
+            "{}: failed to start PHP VM for phar extraction",
+            package.name
+        )
+        .into());
+    }
+    let code = format!(
+        "(new \\Phar({}) )->extractTo({}, null, true);",
+        super::metadata::php_string(&archive.to_string_lossy()),
+        super::metadata::php_string(&payload.to_string_lossy()),
+    );
+    vm.repl_eval_named(code.as_bytes(), b"Composer PharDownloader");
+    let err = vm.exception.is_some().then(|| {
+        vm.uncaught_exception();
+        format!("{}: phar extraction failed", package.name)
+    });
+    vm.shutdown();
+    if let Some(err) = err {
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn extract_rar(package: &Package, archive: &Path, payload: &Path) -> Result<()> {
+    let output = Command::new("unrar")
+        .arg("x")
+        .arg("-inul")
+        .arg("--")
+        .arg(archive)
+        .arg(payload)
+        .stdin(Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(format!(
+            "{}: unrar extraction failed: {}",
+            package.name,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into()),
+        Err(_) => Err(format!(
+            "{}: Could not decompress the archive, install unrar.",
+            package.name
+        )
+        .into()),
+    }
 }

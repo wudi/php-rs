@@ -225,6 +225,23 @@ pub(super) fn load<'a>(
     selection: Selection<'_>,
     policy: &Policy,
 ) -> Result<(Vec<Repository<'a>>, Advisories)> {
+    load_with_hooks(
+        root, source, manifest, no_cache, minimum, flags, selection, policy, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_with_hooks<'a>(
+    root: &Path,
+    source: &[u8],
+    manifest: &'a Value,
+    no_cache: bool,
+    minimum: u8,
+    flags: &BTreeMap<String, u8>,
+    selection: Selection<'_>,
+    policy: &Policy,
+    hook: Option<super::download::DownloadHookClient>,
+) -> Result<(Vec<Repository<'a>>, Advisories)> {
     let sources = filter_sources(manifest)?;
     let ordered: Json = serde_json::from_slice(source)?;
     let global = if matches!(
@@ -240,7 +257,8 @@ pub(super) fn load<'a>(
     let (definitions, packagist_overridden) = definitions(global.as_ref(), &ordered, manifest)?;
 
     let mut result = Vec::new();
-    let client = Client::new(root, manifest, no_cache)?;
+    let mut client = Client::new(root, manifest, no_cache)?;
+    client.hook = hook;
     for (definition, ordered) in definitions {
         result.push(load_repository(root, definition, ordered, &client, policy)?);
     }
@@ -1351,10 +1369,17 @@ impl Connectivity {
     }
 
     pub(super) fn get(&self, url: &Url) -> Result<Vec<u8>> {
+        self.get_with_headers(url, &[])
+    }
+
+    pub(super) fn get_with_headers(&self, url: &Url, extra: &[String]) -> Result<Vec<u8>> {
         let mut request = http()?;
         request.connect_timeout(Duration::from_secs(5))?;
         request.timeout(Duration::from_secs(15))?;
-        match self.0.fetch(&mut request, url, None, None)? {
+        match self
+            .0
+            .fetch_with_headers(&mut request, url, None, None, extra)?
+        {
             Response::Data(body, _) => Ok(body),
             Response::Missing => Err("HTTP 404".into()),
             Response::NotModified => Err("unexpected HTTP 304".into()),
@@ -1370,6 +1395,7 @@ struct Client {
     cafile: Option<PathBuf>,
     offline: bool,
     concurrency: usize,
+    hook: Option<super::download::DownloadHookClient>,
 }
 
 impl Client {
@@ -1390,6 +1416,7 @@ impl Client {
                 .ok()
                 .and_then(|value| value.parse::<i32>().ok())
                 .map_or(32, |value| value.clamp(1, 50) as usize),
+            hook: None,
         })
     }
 
@@ -2171,41 +2198,78 @@ impl Client {
     }
 
     fn index(&self, request: &mut Easy, index: &Index, cache: Option<&Path>) -> Result<Value> {
-        self.check_url(&index.url)?;
+        let mut url = index.url.clone();
+        let mut key = index.key.clone();
+        let mut extra_headers = Vec::new();
+        if let Some(hook) = &self.hook {
+            let context = serde_json::json!({"repository": url.as_str()});
+            let outcome =
+                hook.pre_file_download(url.as_str(), "metadata", &context, &Value::Null)?;
+            if let Some(custom_key) = outcome.cache_key {
+                key = cache_key(&custom_key, ".$~_");
+            } else if outcome.url != url.as_str() {
+                key = cache_key(&outcome.url, ".$~_");
+            }
+            if outcome.url != url.as_str() {
+                url = Url::parse(&outcome.url)?;
+            }
+            extra_headers = super::download::extract_http_headers(&outcome.transport_options);
+        }
+        self.check_url(&url)?;
         if index.optional
-            && index.url.scheme() == "file"
-            && index.url.to_file_path().is_ok_and(|path| !path.exists())
+            && url.scheme() == "file"
+            && url.to_file_path().is_ok_and(|path| !path.exists())
         {
             return Ok(Value::Null);
         }
-        let path = cache.map(|cache| cache.join(&index.key));
+        let path = cache.map(|cache| cache.join(&key));
         let cached = path
             .as_ref()
             .and_then(|path| fs::read(path).ok())
             .filter(|bytes| index.valid(bytes))
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        if (index.sha1.is_some() || (self.offline && index.url.scheme() != "file"))
+        if (index.sha1.is_some() || (self.offline && url.scheme() != "file"))
             && let Some(cached) = cached
         {
+            if let Some(hook) = &self.hook {
+                let context = serde_json::json!({"repository": url.as_str()});
+                hook.post_file_download(
+                    path.as_deref(),
+                    index.sha1.as_deref(),
+                    url.as_str(),
+                    "metadata",
+                    &context,
+                )?;
+            }
             return Ok(cached);
         }
-        if self.offline && index.url.scheme() != "file" {
+        if self.offline && url.scheme() != "file" {
             if index.optional && !index.advisory {
                 return Ok(Value::Null);
             }
             return Err(RequestFailure::transport(format!(
                 "Network disabled, request canceled: {}",
-                publication_source(index.url.as_str())
+                publication_source(url.as_str())
             ))
             .into());
         }
         let modified = cached
             .as_ref()
             .and_then(|data| data["last-modified"].as_str());
-        let response = self.fetch(request, &index.url, modified, None);
+        let response = self.fetch_with_headers(request, &url, modified, None, &extra_headers);
         let (mut bytes, modified) = match response {
             Ok(Response::Data(body, modified)) => (body, modified),
             Ok(Response::NotModified) => {
+                if let Some(hook) = &self.hook {
+                    let context = serde_json::json!({"repository": url.as_str()});
+                    hook.post_file_download(
+                        path.as_deref(),
+                        index.sha1.as_deref(),
+                        url.as_str(),
+                        "metadata",
+                        &context,
+                    )?;
+                }
                 return cached
                     .ok_or_else(|| "repository returned 304 without cached metadata".into());
             }
@@ -2239,9 +2303,19 @@ impl Client {
             bytes = serde_json::to_vec(&data)?;
         }
         if !self.read_only
-            && let Some(path) = path
+            && let Some(path) = &path
         {
-            let _ = store(&path, &bytes);
+            let _ = store(path, &bytes);
+        }
+        if let Some(hook) = &self.hook {
+            let context = serde_json::json!({"repository": url.as_str()});
+            hook.post_file_download(
+                path.as_deref(),
+                index.sha1.as_deref(),
+                url.as_str(),
+                "metadata",
+                &context,
+            )?;
         }
         Ok(data)
     }
@@ -2251,7 +2325,18 @@ impl Client {
         request: &mut Easy,
         url: &Url,
         modified: Option<&str>,
+        post: Option<(&[u8], &str)>,
+    ) -> Result<Response> {
+        self.fetch_with_headers(request, url, modified, post, &[])
+    }
+
+    fn fetch_with_headers(
+        &self,
+        request: &mut Easy,
+        url: &Url,
+        modified: Option<&str>,
         mut post: Option<(&[u8], &str)>,
+        extra_headers: &[String],
     ) -> Result<Response> {
         let mut url = url.clone();
         let mut redirects = 0;
@@ -2275,6 +2360,9 @@ impl Client {
                 headers.append(&format!("If-Modified-Since: {value}"))?;
             }
             self.auth.append(&url, &mut headers)?;
+            for h in extra_headers {
+                headers.append(h)?;
+            }
             request.http_headers(headers)?;
             request.url(url.as_str())?;
             let mut body = Vec::new();

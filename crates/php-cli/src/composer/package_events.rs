@@ -12,6 +12,10 @@ pub(super) struct Operation {
     package: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     initial: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alias_normalized: Option<String>,
 }
 
 impl Operation {
@@ -28,6 +32,8 @@ impl Operation {
             kind,
             package: Value::Object(package.metadata.clone()),
             initial,
+            alias: None,
+            alias_normalized: None,
         }
     }
 
@@ -36,7 +42,27 @@ impl Operation {
             kind: "uninstall",
             package: package.clone(),
             initial: None,
+            alias: None,
+            alias_normalized: None,
         }
+    }
+
+    pub(super) fn mark_alias_installed(
+        package: &Package,
+        alias: String,
+        alias_normalized: String,
+    ) -> Self {
+        Self {
+            kind: "markAliasInstalled",
+            package: Value::Object(package.metadata.clone()),
+            initial: None,
+            alias: Some(alias),
+            alias_normalized: Some(alias_normalized),
+        }
+    }
+
+    pub(super) fn is_alias_op(&self) -> bool {
+        matches!(self.kind, "markAliasInstalled" | "markAliasUninstalled")
     }
 
     fn plugin_batch(&self) -> bool {
@@ -112,6 +138,9 @@ impl Transaction {
 
     fn pre_events(&self, scripts: &mut Scripts<'_>, batch: Range<usize>) -> Result<()> {
         for index in batch {
+            if self.operations[index].is_alias_op() {
+                continue;
+            }
             scripts.package_operation(index, "pre", self.operations[index].kind)?;
         }
         Ok(())
@@ -129,6 +158,10 @@ impl Transaction {
             }
             for index in batch.clone() {
                 let operation = &self.operations[index];
+                if operation.is_alias_op() {
+                    scripts.apply_package_operation(index)?;
+                    continue;
+                }
                 if operation.kind != "install" {
                     scripts.retire_plugin(operation.name(), operation.kind == "uninstall")?;
                 }
@@ -141,6 +174,9 @@ impl Transaction {
                 }
             }
             for index in batch.clone() {
+                if self.operations[index].is_alias_op() {
+                    continue;
+                }
                 scripts.package_operation(index, "post", self.operations[index].kind)?;
             }
         }

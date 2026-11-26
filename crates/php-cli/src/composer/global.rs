@@ -25,7 +25,7 @@ pub(super) fn run(
                 println!("Usage: php-rs composer global <command> [<args>...]");
                 return Ok(ExitCode::SUCCESS);
             }
-            "-V" | "--version" => return run_command(Some(text), std::iter::empty()),
+            "-V" | "--version" => return run_command(Some(text), Vec::new(), Vec::new()),
             "-d" | "--working-dir" => {
                 options.push(arg);
                 options.push(args.next().ok_or("missing working directory")?);
@@ -56,5 +56,5 @@ pub(super) fn run(
     HOME.set(absolute)
         .map_err(|_| "Composer home was already set")?;
     eprintln!("Changed current directory to {}", directory.display());
-    run_command(command.to_str(), options.into_iter().chain(args))
+    run_command(command.to_str(), options, args.collect())
 }

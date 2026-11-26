@@ -1,87 +1,83 @@
 # Native Composer
 
-The implementation lives in `crates/php-cli/src/composer` on
-`codex/builtin-composer`. It reads existing Composer manifests and lock files.
-The comparison reference is official Composer **2.11.2** running on PHP.
-The project goal is Composer compatibility and end-to-end performance in Rust.
-Framework and package behavior should come from Composer metadata and extension
-points.
+The implementation lives in `crates/php-cli/src/composer`. It reads existing
+Composer manifests and lock files. The comparison reference is official Composer
+**2.11.2** running on PHP. The project goal is Composer compatibility and
+end-to-end performance in Rust, with framework and package behavior driven by
+Composer metadata and extension points.
 
 ## Implemented
 
 - **Dependency operations.** Native locked and lockless installs, updates,
   require, remove, reinstall, lock refresh, and create-project. The resolver
-  handles platform requirements, aliases, virtual providers, path and Composer
-  repositories, and policy filters on the covered paths. `COMPOSER` selects
-  the manifest and its paired lock file.
-- **Install and cache.** ZIP distributions, supported locked Git sources, and
-  path repositories land in a staged vendor tree. Native install retains
-  unchanged packages and publishes the staged tree atomically on supported
-  filesystems. Downloads and extraction run concurrently. ZIP cache entries
-  can be reused across implementations. Native install supports mirrors,
-  checksum verification, offline and read-only caches, and download-only mode.
-  macOS directory clones and Linux reflinks accelerate supported cache paths.
-- **Layout and autoload.** Composer installed inventories and autoload
-  metadata, PSR-0, PSR-4, classmaps, file includes, optimized and authoritative
-  maps, APCu options, platform checks, and PHP and shell bin proxies. Legacy
-  dependency `target-dir` installs package contents under the declared
-  directory and resolves PSR-0 from the package base. Nested targets work
-  with ZIPs, cache restore, local Git checkouts, path links, bin proxies,
-  reinstall, updates, and removal in the differential fixture. Parent traversal
-  components in the target directory are rejected. PSR-4 with `target-dir`
-  reports the Composer incompatibility.
-- **Scripts and plugins.** Root shell scripts, named scripts, aliases,
-  `@php`, `@composer`, `@putenv`, and PHP static callbacks run through the
-  native CLI. PHP callbacks share a request and can read project metadata,
-  effective config, and lock data from `getComposer()`. Authorized plugins
-  support activation, deactivation, and uninstall. Plugin subscribers and
-  root scripts share script and package events, including priority order,
-  propagation, and originating events. Package callback failures can roll
-  back the vendor publication. `--no-scripts` suppresses root scripts while
-  plugin listeners still receive applicable events.
-- **Supporting commands.** Native commands include `init`, `show`, `search`,
-  `outdated`, `depends`, `prohibits`, `check-platform-reqs`, `validate`,
-  `diagnose`, `audit`, `config`, `repository`, `policy`, `status`, `bump`,
-  `fund`, `licenses`, `suggests`, `exec`, `archive`, and `clear-cache`.
-  `global` runs commands in the Composer home. `archive` can create ZIP and
-  TAR files. `clear-cache --gc` enforces expiry and ZIP cache size limits.
+  handles platform requirements, inline branch aliases (`dev-main as 1.0.0`),
+  `extra.branch-alias`, `#reference` pins, virtual providers and replacements,
+  path and Composer repositories, security advisories, cooldown and filter
+  policies, and structured `Problem 1` solver diagnostics. `composer.lock`
+  updates emit canonical Composer 4-space JSON matching Composer 2.11.2 key
+  ordering. `COMPOSER` selects the manifest and its paired lock file.
+- **Install, distributions, and cache.** Native extraction supports `zip`,
+  `tar` (plain, `.tar.gz`, `.tar.bz2`, `.tar.xz`), `xz`, `gzip`, `phar`
+  (via built-in `php-engine` `Phar`), `file`, and `rar` distributions, locked
+  Git sources, and path repositories. Native install retains unchanged packages
+  and publishes the staged vendor tree atomically on supported filesystems
+  (with cross-platform swap fallback for Windows). Downloads and extraction run
+  concurrently, cache entries are reusable across implementations, and normal
+  installs perform probabilistic automatic cache garbage collection alongside
+  explicit `clear-cache --gc`. Native install supports mirrors, checksum
+  verification, offline and read-only caches, download-only mode, and macOS
+  clones / Linux reflinks.
+- **Download extension points.** `pre-file-download` and `post-file-download`
+  run for both package archive and repository metadata transfers, bridging
+  concurrent Rust workers to the command-thread PHP VM. URL rewrites, custom
+  cache keys, and transport options (`PreFileDownloadEvent::setTransportOptions`
+  and package `setTransportOptions`) apply before cache lookup, with mirror
+  fallback, authentication, offline, and `secure-http` transport-policy checks
+  enforced on the rewritten URL. Plugins declaring `plugin-modifies-downloads`
+  install and activate in an early wave before remaining downloads.
+- **Custom installers.** Full `InstallationManager`, `InstallerInterface`,
+  `BinaryPresenceInterface`, `LibraryInstaller`, `MetapackageInstaller`,
+  `NoopInstaller`, and `PluginInstaller` support, including legacy
+  `composer-installer` packages, `plugin-modifies-install-path` early
+  activation, custom `install`/`update`/`uninstall` lifecycle hooks, and
+  installer-managed paths outside `vendor/` (integrated with `installed.json`,
+  PSR-4/PSR-0/classmap autoloading, bin proxies, updates, and clean removal).
+- **Layout, autoload, and binaries.** Composer installed inventories and
+  autoload metadata, PSR-0, PSR-4, classmaps, file includes, optimized and
+  authoritative maps, APCu options, platform checks, and PHP, shell, and
+  Windows batch bin proxies (including byte-identical PHPUnit isolation proxy
+  generation and `bin-compat: auto` Windows/WSL parity). Legacy dependency
+  `target-dir` installs package contents under the declared directory and
+  resolves PSR-0 from the package base.
+- **Scripts, plugins, and PHP APIs.** Root shell scripts, named scripts,
+  aliases, `@php`, `@composer`, `@putenv`, PHP static callbacks, and Symfony
+  `Command` class scripts run through the native CLI. PHP callbacks and plugins
+  access mutable Composer APIs (`Composer`, `PartialComposer`, `Config`,
+  `JsonConfigSource`, `Package`/`CompletePackage`/`AliasPackage`/`RootPackage`,
+  `Link`, `RepositoryManager`, `ArrayRepository`, `InstalledFilesystemRepository`,
+  `Semver`/`VersionParser`/`Comparator`/`Constraint`, `HttpDownloader`/`Response`,
+  `Filesystem`, `ProcessExecutor`, `Loop`, `IOInterface`/`BaseIO`/`BufferIO`),
+  plugin capabilities (`Capable`, `CommandProvider`), `PluginEvents::INIT`,
+  alias operations (`MarkAliasInstalledOperation` / `MarkAliasUninstalledOperation`),
+  interactive plugin authorization (`allow-plugins` prompt + persistence), and
+  re-entrant vendor locking so recursive `@composer` calls inside package hooks
+  do not deadlock.
+- **CLI commands and diagnostics.** Full command parity with Composer 2.11.2:
+  `about`, `archive`, `audit`, `browse`/`home`, `bump`, `check-platform-reqs`,
+  `clear-cache`, `completion`, `_complete`, `config`, `create-project`,
+  `depends`/`why`, `diagnose`, `dump-autoload`, `exec`, `fund`, `global`,
+  `help`, `init`, `install`, `licenses`, `list`, `outdated`, `policy`,
+  `prohibits`/`why-not`, `reinstall`, `remove`, `repository`, `require`,
+  `run-script`, `search`, `self-update`, `show`, `status`, `suggests`,
+  `update`, and `validate`. Supports Symfony-style unambiguous command prefix
+  abbreviations (including colon-namespaced plugin `CommandProvider` commands
+  and project scripts), `config.use-parent-dir`, and `diagnose` checks for
+  active plugins, OpenSSL version, proxy configuration, GitHub OAuth tokens,
+  and native version status.
 
 Set `COMPOSER_MAX_PARALLEL_HTTP` to choose a download concurrency limit from
 1 to 50. The default is 32. The installer honors `COMPOSER_CACHE_DIR`,
 `COMPOSER_CACHE_FILES_DIR`, and `COMPOSER_DISABLE_NETWORK`.
-
-## Remaining work
-
-1. **Download extension points.** Implement `pre-file-download` and
-   `post-file-download` for package and repository transfers. The PHP
-   dispatcher runs on the command thread and Rust transfers run in workers.
-   Apply URL and cache-key changes before cache lookup, and verify mirror,
-   authentication, offline, and transport-policy behavior after a rewrite.
-   Plugins declaring `plugin-modifies-downloads` currently report unsupported.
-2. **Custom installers.** Implement the installer registration, installation
-   manager, and path hooks, including installer-managed paths outside vendor.
-   The current `Package::install_path` and `Package::base_path()` provide the
-   starting point for the install path and autoload mapping. Legacy
-   `composer-installer` plugins and `plugin-modifies-install-path` currently
-   report unsupported.
-3. **Plugin and event parity.** Extend the mutable Composer PHP APIs,
-   repository and package objects, full constraint APIs, IO, and plugin
-   capabilities. Package callbacks currently observe a logical repository
-   view while Rust publishes the physical vendor tree atomically. The timing
-   of filesystem changes within the batch differs from official Composer.
-   Aliases in the operation list need separate verification. Package hooks
-   run while the vendor transaction holds its lock. Recursive mutations
-   targeting that same vendor need a design and regression coverage.
-4. **Distribution and platform coverage.** Add extraction for non-ZIP
-   distributions, finish Windows install and proxy parity, and verify the
-   remaining constraint and solver diagnostics. Automatic cache GC on the
-   normal install path is pending. Lock updates currently serialize valid
-   Composer JSON with different indentation and key order.
-5. **CLI and diagnostics.** Implement remaining command discovery and
-   abbreviation behavior, completion, Symfony command classes, and
-   interactive plugin authorization. Native `diagnose` still has coverage
-   gaps for PHAR checks and GitHub OAuth. The `phpunit` bin proxy difference
-   in the 155-package fixture is a known byte-level discrepancy.
 
 ## Verify and continue
 
@@ -97,6 +93,7 @@ python3 -u tests/bench/composer_native_update.py "$PHAR"
 python3 -u tests/bench/composer_optimized_autoload.py "$PHAR"
 python3 -u tests/bench/composer_git_source.py "$PHAR"
 python3 -u tests/bench/composer_repository.py "$PHAR"
+python3 -u tests/bench/composer_full_parity.py "$PHAR"
 ```
 
 The locked-install benchmark uses an existing `composer.json` and

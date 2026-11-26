@@ -3,6 +3,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -830,9 +831,10 @@ fn write(path: &Path, document: Map, private: bool) -> Result<()> {
     fs::create_dir_all(parent)?;
     let bytes = Json::Object(document).to_pretty_bytes()?;
     if private {
-        let mut file = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o600))
-            .tempfile_in(parent)?;
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        builder.permissions(fs::Permissions::from_mode(0o600));
+        let mut file = builder.tempfile_in(parent)?;
         file.write_all(&bytes)?;
         file.persist(path)?;
     } else {

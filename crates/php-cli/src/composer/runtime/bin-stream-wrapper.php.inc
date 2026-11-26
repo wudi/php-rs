@@ -14,7 +14,7 @@ if (PHP_VERSION_ID < 80000) {
                 // get rid of phpvfscomposer:// prefix for __FILE__ & __DIR__ resolution
                 $opened_path = substr($path, 17);
                 $this->realpath = realpath($opened_path) ?: $opened_path;
-                $opened_path = $this->realpath;
+                $opened_path = @PHPUNIT_HACK1@$this->realpath;
                 $this->handle = fopen($this->realpath, $mode);
                 $this->position = 0;
 
@@ -27,7 +27,7 @@ if (PHP_VERSION_ID < 80000) {
 
                 if ($this->position === 0) {
                     $data = preg_replace('{^#!.*\r?\n}', '', $data);
-                }
+                }@PHPUNIT_HACK2@
 
                 $this->position += strlen($data);
 

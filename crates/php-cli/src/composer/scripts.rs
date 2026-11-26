@@ -4,6 +4,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, IsTerminal};
+#[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
@@ -311,7 +312,8 @@ pub(super) fn exec(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode>
                 "-d" | "--working-dir" => {
                     directory = args.next().ok_or("missing working directory")?.into();
                 }
-                "--no-plugins" | "--no-interaction" | "-n" | "--no-ansi" | "--ansi" => {}
+                "--no-plugins" | "--no-scripts" | "--no-interaction" | "-n" | "--no-ansi"
+                | "--ansi" => {}
                 _ if arg.starts_with("--working-dir=") => {
                     directory = arg["--working-dir=".len()..].into();
                 }
@@ -682,10 +684,97 @@ impl<'a> Scripts<'a> {
         Ok(())
     }
 
+    pub(super) fn active_plugin_names(&self) -> Vec<String> {
+        self.active_plugins.iter().cloned().collect()
+    }
+
+    pub(super) fn has_download_listeners(&mut self) -> Result<bool> {
+        match self.callback_session.as_deref_mut() {
+            Some(session) => session.has_download_listeners(),
+            None => Ok(false),
+        }
+    }
+
+    pub(super) fn pre_file_download(
+        &mut self,
+        url: &str,
+        kind: &str,
+        context: &Value,
+        transport_options: &Value,
+    ) -> Result<script_callbacks::PreFileDownloadOutcome> {
+        self.prepare_session()?;
+        self.callback_session
+            .as_deref_mut()
+            .expect("download callback session")
+            .pre_file_download(url, kind, context, transport_options)
+    }
+
+    pub(super) fn post_file_download(
+        &mut self,
+        file_name: Option<&Path>,
+        checksum: Option<&str>,
+        url: &str,
+        kind: &str,
+        context: &Value,
+    ) -> Result<()> {
+        self.prepare_session()?;
+        self.callback_session
+            .as_deref_mut()
+            .expect("download callback session")
+            .post_file_download(file_name, checksum, url, kind, context)
+    }
+
+    pub(super) fn has_custom_installers(&mut self) -> Result<bool> {
+        match self.callback_session.as_deref_mut() {
+            Some(session) => session.has_custom_installers(),
+            None => Ok(false),
+        }
+    }
+
+    pub(super) fn resolve_install_path(&mut self, package: &Value) -> Result<Option<String>> {
+        match self.callback_session.as_deref_mut() {
+            Some(session) => session.resolve_install_path(package),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn custom_install_op(&mut self, op: &str, data: &Value) -> Result<()> {
+        if let Some(session) = self.callback_session.as_deref_mut() {
+            session.custom_install_op(op, data)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn discover_plugin_commands(
+        &mut self,
+    ) -> Result<Vec<script_callbacks::PluginCommandInfo>> {
+        match self.callback_session.as_deref_mut() {
+            Some(session) => session.discover_plugin_commands(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub(super) fn run_plugin_command(&mut self, name: &str, args: &[String]) -> Result<ExitCode> {
+        self.prepare_session()?;
+        self.callback_session
+            .as_deref_mut()
+            .expect("plugin command session")
+            .run_plugin_command(name, args)
+    }
+
     pub(super) fn activate_installed_plugins(
         &mut self,
         source: &[u8],
         disabled: bool,
+    ) -> Result<()> {
+        self.activate_installed_plugins_interactive(source, disabled, false)
+    }
+
+    pub(super) fn activate_installed_plugins_interactive(
+        &mut self,
+        source: &[u8],
+        disabled: bool,
+        interactive: bool,
     ) -> Result<()> {
         if disabled {
             return Ok(());
@@ -710,7 +799,13 @@ impl<'a> Scripts<'a> {
         } else {
             None
         };
-        let plugins = plugin::allowed(self.root, source, lock.as_ref(), entries)?;
+        let plugins = plugin::allowed_with_interaction(
+            self.root,
+            source,
+            lock.as_ref(),
+            entries,
+            interactive,
+        )?;
         self.activate_plugins(&vendor, &plugins)
     }
 
@@ -759,6 +854,13 @@ impl<'a> Scripts<'a> {
             .as_deref_mut()
             .expect("package callback session")
             .begin_package_operations(data)
+    }
+
+    pub(super) fn apply_package_operation(&mut self, index: usize) -> Result<()> {
+        if let Some(session) = self.callback_session.as_deref_mut() {
+            session.apply_package_operation(index)?;
+        }
+        Ok(())
     }
 
     pub(super) fn package_operation(
@@ -895,6 +997,20 @@ impl<'a> Scripts<'a> {
         session.run(callback, &context)
     }
 
+    fn run_command_class(&mut self, class: &str) -> Result<script_callbacks::Outcome> {
+        self.prepare_session()?;
+        let context = self.callback_context();
+        let session = self
+            .callback_session
+            .as_deref_mut()
+            .expect("script command class session");
+        let vendor = self
+            .root
+            .join(install::configured_vendor_directory(self.manifest));
+        session.prepare(self.root, &vendor, self.manifest, self.dev)?;
+        session.run_command_class(class, &context)
+    }
+
     fn run_handler(
         &mut self,
         event: &str,
@@ -973,9 +1089,39 @@ impl<'a> Scripts<'a> {
             return Ok(status);
         }
         if !handler.contains(' ')
-            && (handler.contains("::") || (handler.contains('\\') && handler.ends_with("Command")))
+            && handler.contains('\\')
+            && !handler.contains("::")
+            && handler
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'\\')
         {
-            return Err(format!("PHP callback script {handler} is not yet supported").into());
+            let outcome = self.run_command_class(&handler)?;
+            if !matches!(outcome, script_callbacks::Outcome::Exit(code) if code == ExitCode::from(254))
+            {
+                return Ok(match outcome {
+                    script_callbacks::Outcome::Exit(status) => ScriptOutcome::Exit(status),
+                    script_callbacks::Outcome::Continue { failed, .. } => {
+                        if failed {
+                            ScriptOutcome::CallbackFailed
+                        } else {
+                            ScriptOutcome::Success
+                        }
+                    }
+                });
+            }
+        }
+        if !handler.contains(' ') && handler.contains("::") {
+            let outcome = self.run_callback(&handler)?;
+            return Ok(match outcome {
+                script_callbacks::Outcome::Exit(status) => ScriptOutcome::Exit(status),
+                script_callbacks::Outcome::Continue { failed, .. } => {
+                    if failed {
+                        ScriptOutcome::CallbackFailed
+                    } else {
+                        ScriptOutcome::Success
+                    }
+                }
+            });
         }
         let args = arguments
             .iter()
@@ -1008,10 +1154,21 @@ impl<'a> Scripts<'a> {
         } else {
             command
         };
-        let mut child = Command::new("/bin/sh");
-        child.arg("-c").arg(shell_command).current_dir(self.root);
+        let mut child = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/C").arg(shell_command);
+            cmd
+        } else {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(shell_command);
+            cmd
+        };
+        child.current_dir(self.root);
         child.env("COMPOSER_BINARY", env::current_exe()?);
         child.env("PHP_BINARY", env::current_exe()?);
+        if let Some(locked) = super::install::current_locked_dirs() {
+            child.env("PHP_RS_COMPOSER_LOCKED_DIRS", locked);
+        }
         for (key, value) in &self.environment {
             if let Some(value) = value {
                 child.env(key, value);
@@ -1036,9 +1193,12 @@ impl<'a> Scripts<'a> {
             child.stdout(Stdio::null()).stderr(Stdio::null());
         }
         let status = execute(&mut child, self.timeout, &handler)?;
+        #[cfg(unix)]
         let code = status
             .code()
             .unwrap_or_else(|| 128 + status.signal().unwrap_or(1));
+        #[cfg(not(unix))]
+        let code = status.code().unwrap_or(1);
         if code != 0 && !self.quiet {
             eprintln!(
                 "Script {handler} handling the {event} event returned with error code {code}"
@@ -1071,7 +1231,8 @@ fn execute(command: &mut Command, timeout: Duration, handler: &str) -> Result<Ex
     if timeout.is_zero() {
         return Ok(command.status()?);
     }
-    let process_group = !io::stdin().is_terminal();
+    let process_group = cfg!(unix) && !io::stdin().is_terminal();
+    #[cfg(unix)]
     if process_group {
         command.process_group(0);
     }
@@ -1084,10 +1245,16 @@ fn execute(command: &mut Command, timeout: Duration, handler: &str) -> Result<Ex
         }
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
+            #[cfg(unix)]
             if process_group {
                 // The child is the leader of a group created by this command.
                 unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
             } else {
+                let _ = child.kill();
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = process_group;
                 let _ = child.kill();
             }
             child.wait()?;

@@ -72,11 +72,10 @@ impl Source {
         Ok(mirror)
     }
 
-    pub(super) fn install(
+    pub(super) fn install_to(
         &self,
-        path: &Path,
+        target: &Path,
         work: &Path,
-        vendor: &Path,
         secure_http: bool,
         offline: bool,
         mirror: Option<&Path>,
@@ -108,8 +107,6 @@ impl Source {
             .arg("-C")
             .arg(&checkout)
             .args(["remote", "add", "composer", "--", &origin]))?;
-        super::transaction::check_parents(vendor, path)?;
-        let target = vendor.join(path);
         fs::create_dir_all(target.parent().expect("package target parent"))?;
         fs::rename(checkout, target)?;
         Ok(())

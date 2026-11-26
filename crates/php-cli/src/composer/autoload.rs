@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -167,7 +168,13 @@ pub(super) const OUTPUT_FILES: &[&str] = &[
     "autoload.php",
 ];
 
-fn rules<'a>(manifest: &'a Value, packages: &'a [Package], dev: bool) -> Result<Vec<Rules<'a>>> {
+fn rules<'a>(
+    root: &Path,
+    vendor_dir: &Path,
+    manifest: &'a Value,
+    packages: &'a [Package],
+    dev: bool,
+) -> Result<Vec<Rules<'a>>> {
     for package in packages {
         if package
             .metadata
@@ -195,21 +202,44 @@ fn rules<'a>(manifest: &'a Value, packages: &'a [Package], dev: bool) -> Result<
         target_dir: None,
         entries,
     };
+    let vendor_abs = root.join(vendor_dir);
     let mut rules: Vec<_> = sort_packages(packages)
         .into_iter()
         .filter(|package| !package.is_metapackage())
-        .map(|package| Rules {
-            name: &package.name,
-            directory: Located {
-                base: Base::Vendor,
-                relative: package.base_path().to_owned(),
-            },
-            target_dir: package
-                .install_path
-                .strip_prefix(package.base_path())
-                .ok()
-                .filter(|path| !path.as_os_str().is_empty()),
-            entries: package.metadata.get("autoload").into_iter().collect(),
+        .map(|package| {
+            let directory = if let Some(custom) = &package.custom_install_path {
+                let abs = if custom.is_absolute() {
+                    custom.clone()
+                } else {
+                    root.join(custom)
+                };
+                if let Ok(rel) = abs.strip_prefix(&vendor_abs) {
+                    Located {
+                        base: Base::Vendor,
+                        relative: rel.to_path_buf(),
+                    }
+                } else {
+                    Located {
+                        base: Base::Root,
+                        relative: super::relative_path(root, &abs),
+                    }
+                }
+            } else {
+                Located {
+                    base: Base::Vendor,
+                    relative: package.base_path().to_owned(),
+                }
+            };
+            Rules {
+                name: &package.name,
+                directory,
+                target_dir: package
+                    .install_path
+                    .strip_prefix(package.base_path())
+                    .ok()
+                    .filter(|path| !path.as_os_str().is_empty()),
+                entries: package.metadata.get("autoload").into_iter().collect(),
+            }
         })
         .collect();
     rules.push(root_rules);
@@ -255,7 +285,8 @@ pub(super) fn script_loader(
     dev: bool,
 ) -> Result<String> {
     use serde_json::json;
-    let rules = rules(manifest, packages, dev)?;
+    let vendor_dir = super::install::configured_vendor_directory(manifest);
+    let rules = rules(root, &vendor_dir, manifest, packages, dev)?;
     let (psr0, psr4, mut scan) = collect_class_maps(root, vendor, &rules)?;
     let installed = vendor.join("composer/InstalledVersions.php");
     if installed.is_file() {
@@ -330,7 +361,7 @@ pub(super) fn write_to(
     platform_filter: &Filter,
     options: &Options,
 ) -> Result<Report> {
-    let rules = rules(manifest, packages, dev)?;
+    let rules = rules(root, vendor_dir, manifest, packages, dev)?;
     let (psr0, psr4, mut scan) = collect_class_maps(root, vendor, &rules)?;
     if options.optimize {
         let exclusions = rules
@@ -511,9 +542,10 @@ fn write_changed(path: &Path, content: &[u8]) -> Result<()> {
     if fs::read(path).is_ok_and(|old| old == content) {
         return Ok(());
     }
-    let mut temp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o666))
-        .tempfile_in(path.parent().expect("autoload file has a parent"))?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(fs::Permissions::from_mode(0o666));
+    let mut temp = builder.tempfile_in(path.parent().expect("autoload file has a parent"))?;
     temp.write_all(content)?;
     temp.persist(path)?;
     Ok(())

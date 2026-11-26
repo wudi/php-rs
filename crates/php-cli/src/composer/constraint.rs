@@ -118,6 +118,35 @@ fn update_bound(target: &mut Option<Bound>, candidate: &Bound, order: Ordering) 
     }
 }
 
+pub(super) fn split_inline_alias(text: &str) -> (&str, Option<&str>) {
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.find(" as ") {
+        let source = text[..pos].trim();
+        let alias = text[pos + 4..].trim();
+        if !alias.is_empty() {
+            return (source, Some(alias));
+        }
+    }
+    (text.trim(), None)
+}
+
+pub(super) fn split_reference(text: &str) -> (String, Option<String>) {
+    let Some(hash) = text.find('#') else {
+        return (text.to_owned(), None);
+    };
+    let before = &text[..hash];
+    let after = &text[hash + 1..];
+    let (reference, rest) = match after.find(['@', ' ', ',', '|']) {
+        Some(end) => (&after[..end], &after[end..]),
+        None => (after, ""),
+    };
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return (text.to_owned(), None);
+    }
+    (format!("{before}{rest}"), Some(reference.to_owned()))
+}
+
 #[derive(Clone)]
 pub(super) struct Constraint(Vec<Interval>);
 
@@ -128,7 +157,9 @@ impl Constraint {
         });
         static HYPHEN: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"^([^\s,]+)\s+-\s+([^\s,]+)$").unwrap());
-        let text = text.split_once(" as ").map_or(text, |(source, _)| source);
+        let (source, _) = split_inline_alias(text);
+        let (cleaned, _) = split_reference(source);
+        let text = cleaned.as_str();
         let mut alternatives = Vec::new();
         for alternative in text
             .split('|')
