@@ -7851,7 +7851,7 @@ fn mb_send_mail(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ]);
     if has_arg(a, 4) {
         let extra = arg(a, 4);
-        let mut v = call.to_vec();
+        let mut v = call.to_values();
         v.push(extra);
         return super::mail::mail_call(vm, &mut CallArgs::from(v));
     }

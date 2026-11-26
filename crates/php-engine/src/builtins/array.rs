@@ -1,5 +1,7 @@
 //! ext/standard/array.c.
 
+#![forbid(unsafe_code)]
+
 use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
 use std::rc::Rc;
@@ -3263,7 +3265,7 @@ fn compact(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let fi = vm.caller_frame_idx();
     let mut out = ZArray::new();
     // take the args out first: the handler may re-enter the caller's frame
-    let args = args.to_vec();
+    let args = args.to_values();
     let mut seen = Vec::new();
     for (i, a) in args.iter().enumerate() {
         compact_add(vm, fi, &mut out, a, i + 1, &mut seen);

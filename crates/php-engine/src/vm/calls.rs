@@ -3427,7 +3427,7 @@ impl Vm {
             _ => {
                 // variadic: collect the remaining args. The frame keeps them
                 // too, like Zend's extra-arg slots (`func_get_args` reads them).
-                let extra = self.frames[fi].args.to_vec();
+                let extra = self.frames[fi].args.to_values();
                 // keep the names on the frame so backtraces still list them
                 let named = self.frames[fi].named_extra.clone();
                 let mut arr = ZArray::new();

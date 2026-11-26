@@ -1,6 +1,6 @@
 //! Native reflection support (`ext/reflection/php_reflection.c`).
 
-use crate::args::Arguments as CallArgs;
+use crate::args::{ArgumentValues, Arguments as CallArgs};
 use crate::array::{ArrayHandle, BoxArray};
 use std::rc::Rc;
 
@@ -2133,7 +2133,7 @@ fn rf_invoke_args(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             None => vm.invoke_call_named(Call::new(f), &a).unwrap_or(Zval::Null),
         };
     }
-    let rest: Vec<Zval> = a.map_entries(|_, value| value.clone());
+    let rest: ArgumentValues = a.map_entries_owned(|_, value| value.clone());
     rf_invoke(vm, &mut CallArgs::from(rest))
 }
 fn rf_get_closure(vm: &mut Vm, _: &mut CallArgs) -> Zval {

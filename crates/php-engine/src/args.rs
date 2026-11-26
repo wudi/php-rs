@@ -7,7 +7,11 @@ use std::fmt;
 use std::ops::{Bound, RangeBounds};
 use std::rc::{Rc, Weak};
 
+use crate::owned_vec::OwnedVec;
 use crate::zval::{Ty, ZStr, Zval};
+
+/// Argument values retain buffer provenance through storage and iteration.
+pub type ArgumentValues = OwnedVec<Zval>;
 
 pub use crate::slot::{DisplacedValue, ValueRead as Argument};
 use crate::slot::{SlotHandle, ValueSlot};
@@ -16,7 +20,7 @@ struct Storage {
     // Drop PHP values before releasing their charged argument-buffer capacity.
     values: RefCell<Vec<ValueSlot>>,
     // Undef placeholders preserve the original Vec's allocation accounting.
-    backing: RefCell<Vec<Zval>>,
+    backing: RefCell<ArgumentValues>,
 }
 
 /// Non-owning identity for a live argument store. A frame location uses it to
@@ -52,7 +56,7 @@ impl Default for Arguments {
 
 impl Clone for Arguments {
     fn clone(&self) -> Self {
-        Self::from(self.to_vec())
+        Self::from(self.to_values())
     }
 }
 
@@ -63,7 +67,15 @@ impl fmt::Debug for Arguments {
 }
 
 impl From<Vec<Zval>> for Arguments {
-    fn from(mut values: Vec<Zval>) -> Self {
+    fn from(values: Vec<Zval>) -> Self {
+        // Only legacy callers enter here. This does not adopt or charge their
+        // pre-existing allocation; migrate producers to ArgumentValues.
+        Self::from(ArgumentValues::legacy_arguments(values))
+    }
+}
+
+impl From<ArgumentValues> for Arguments {
+    fn from(mut values: ArgumentValues) -> Self {
         if values.capacity() == 0 {
             return Self::new();
         }
@@ -88,7 +100,7 @@ impl<const N: usize> From<[Zval; N]> for Arguments {
         // Callers previously passed these local argument arrays on the Rust
         // stack. Their backing storage must not become a PHP heap charge.
         let _metadata = crate::mem::pause();
-        Self::from(Vec::from(values))
+        Self::from(ArgumentValues::from_exact_iter(values.into_iter()))
     }
 }
 
@@ -298,12 +310,31 @@ impl Arguments {
             .collect()
     }
 
-    pub fn into_vec(self) -> Vec<Zval> {
+    /// Copy values without promotion, preserving std slice/map's exact initial
+    /// allocation before its non-allocating PHP-handle copies.
+    pub fn to_values(&self) -> ArgumentValues {
+        let Some(storage) = &self.storage else {
+            return ArgumentValues::default();
+        };
+        let slots = storage.values.borrow();
+        let end = slots.len().min(self.end);
+        ArgumentValues::from_exact_iter(
+            slots
+                .get(self.start..end)
+                .unwrap_or_default()
+                .iter()
+                .map(ValueSlot::to_value),
+        )
+    }
+
+    /// Recover a unique full backing in place, or copy a shared/range view.
+    /// The result keeps the allocation owner through later consuming iteration.
+    pub fn into_values(self) -> ArgumentValues {
         if self.start != 0 || self.end != usize::MAX {
-            return self.to_vec();
+            return self.to_values();
         }
         let Some(storage) = self.storage else {
-            return Vec::new();
+            return ArgumentValues::default();
         };
         match Rc::try_unwrap(storage) {
             Ok(storage) => {
@@ -318,7 +349,7 @@ impl Arguments {
                 start: 0,
                 end: usize::MAX,
             }
-            .to_vec(),
+            .to_values(),
         }
     }
 
@@ -333,7 +364,7 @@ impl Arguments {
             let _metadata = crate::mem::pause();
             Rc::new(Storage {
                 values: RefCell::new(Vec::new()),
-                backing: RefCell::new(Vec::new()),
+                backing: RefCell::new(ArgumentValues::default()),
             })
         })
     }
@@ -614,7 +645,7 @@ mod tests {
         let charged = crate::mem::usage_now();
         let args = Arguments::from(values);
         assert_eq!(crate::mem::usage_now(), charged);
-        let values = args.into_vec();
+        let values = args.into_values();
         assert_eq!(crate::mem::usage_now(), charged);
         assert!(matches!(values[1], Zval::Long(2)));
     }
@@ -629,5 +660,256 @@ mod tests {
             std::mem::align_of::<Arguments>(),
             std::mem::align_of::<Vec<Zval>>()
         );
+    }
+
+    #[test]
+    fn owned_backing_round_trip_preserves_pointer_capacity_and_php_read_lifetimes() {
+        for retain_read in [false, true] {
+            let value = ZRef::new(Zval::Long(7));
+            let mut values = ArgumentValues::with_capacity(17);
+            values.push(Zval::Ref(value.clone()));
+            let pointer = values.as_ptr();
+            let before = crate::mem::usage_now();
+            let args = Arguments::from(values);
+            assert_eq!(args.capacity(), 17);
+            assert_eq!(crate::mem::usage_now(), before);
+            let read = retain_read.then(|| args.at(0));
+            assert_eq!(value.refcount(), 2);
+            let values = args.into_values();
+            assert_eq!(values.as_ptr(), pointer);
+            assert_eq!(values.capacity(), 17);
+            assert_eq!(crate::mem::usage_now(), before);
+            assert_eq!(value.refcount(), if retain_read { 3 } else { 2 });
+            drop(values);
+            assert_eq!(value.refcount(), if retain_read { 2 } else { 1 });
+            drop(read);
+            assert_eq!(value.refcount(), 1);
+        }
+    }
+
+    #[test]
+    fn shared_and_range_consumption_copy_only_selected_values_with_exact_capacity() {
+        for range in [false, true] {
+            let mut values = ArgumentValues::with_capacity(17);
+            for i in 0..5 {
+                values.push(Zval::Long(i));
+            }
+            let pointer = values.as_ptr();
+            let mut args = Arguments::from(values);
+            let view = if range {
+                args.slice(1..4)
+            } else {
+                args.share()
+            };
+            let expected = view.to_vec();
+            let values = view.into_values();
+            assert_eq!(values.capacity(), expected.capacity());
+            assert_ne!(values.as_ptr(), pointer);
+            assert_eq!(values.len(), if range { 3 } else { 5 });
+            assert!(matches!(values[0],Zval::Long(n) if n==if range {1}else{0}));
+            assert_eq!(args.capacity(), 17);
+            drop(values);
+            assert_eq!(args.len(), 5);
+        }
+    }
+
+    #[test]
+    fn owned_truncate_retires_slots_before_native_cleanup_reenters_and_grows() {
+        use crate::object::{Extra, NativeData, ZObj};
+        use std::cell::Cell;
+        struct Reenter {
+            args: Arguments,
+            old: SlotHandle,
+            seen: Rc<Cell<bool>>,
+        }
+        impl NativeData for Reenter {
+            fn trace(&self, visit: &mut dyn FnMut(&Zval)) {
+                for value in self.args.iter() {
+                    visit(&value);
+                }
+            }
+        }
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                assert_eq!(self.args.len(), 1);
+                assert!(self.old.replace(Zval::Long(99)).is_err());
+                self.args.push(Zval::Long(3));
+                self.seen.set(true);
+            }
+        }
+        let _request = crate::RequestGuard::begin();
+        let mut args = Arguments::from(ArgumentValues::from_exact_iter(
+            [Zval::Long(1), Zval::Null].into_iter(),
+        ));
+        let old = args.slot_handle(1).unwrap();
+        let seen = Rc::new(Cell::new(false));
+        let object = ZObj::new(
+            crate::class::class_by_id(crate::class::reserve_class_id(&ZStr::from(
+                "OwnedArgumentTruncate",
+            ))),
+            Vec::new(),
+            Extra::Native(Box::new(Reenter {
+                args: args.share(),
+                old,
+                seen: seen.clone(),
+            })),
+        );
+        drop(args.replace(1, Zval::Obj(object)));
+        args.truncate(1);
+        assert!(seen.get());
+        assert_eq!(args.len(), 2);
+        assert!(matches!(args.deref_value(1), Some(Zval::Long(3))));
+        #[cfg(feature = "heap-accounting-shadow")]
+        {
+            let (owned, observed) = crate::mem::accounting_comparison();
+            assert_eq!(owned, observed);
+        }
+    }
+
+    #[test]
+    fn owned_argument_provenance_survives_paused_and_retired_growth_and_recovery() {
+        crate::mem::reset_request();
+        let make = || Arguments::from(ArgumentValues::from_exact_iter([Zval::Long(7)].into_iter()));
+        let mut retired = make();
+        let mut paused = {
+            let _metadata = crate::mem::pause();
+            make()
+        };
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let baseline = crate::mem::usage_now();
+        let fresh = retired.to_values();
+        assert!(crate::mem::usage_now() > baseline);
+        #[cfg(feature = "heap-accounting-shadow")]
+        {
+            let (owned, observed) = crate::mem::accounting_comparison();
+            assert_eq!(owned, observed);
+        }
+        drop(fresh);
+        assert_eq!(crate::mem::usage_now(), baseline);
+        retired.reserve_exact(8193);
+        paused.reserve_exact(8193);
+        retired.push(Zval::Long(8));
+        paused.push(Zval::Long(8));
+        assert_eq!(crate::mem::usage_now(), baseline);
+        let values = retired.into_values();
+        assert_eq!(values.len(), 2);
+        drop(values);
+        drop(paused);
+        assert_eq!(crate::mem::usage_now(), baseline);
+        // The legacy physical observer cannot model a retired realloc's epoch;
+        // its lane is only compared before that stale growth above.
+    }
+
+    #[cfg(feature = "heap-accounting-shadow")]
+    #[test]
+    fn owned_argument_grow_copy_truncate_and_drop_trace_matches_real_std_vec() {
+        use crate::mem::{self, AccountingState};
+        enum Buffer {
+            Legacy(Vec<Zval>),
+            Owned(Arguments),
+        }
+        impl Buffer {
+            fn capacity(&self) -> usize {
+                match self {
+                    Self::Legacy(v) => v.capacity(),
+                    Self::Owned(v) => v.capacity(),
+                }
+            }
+            fn push(&mut self, value: Zval) {
+                match self {
+                    Self::Legacy(v) => v.push(value),
+                    Self::Owned(v) => v.push(value),
+                }
+            }
+            fn reserve(&mut self, n: usize) {
+                match self {
+                    Self::Legacy(v) => v.reserve(n),
+                    Self::Owned(v) => v.reserve(n),
+                }
+            }
+            fn reserve_exact(&mut self, n: usize) {
+                match self {
+                    Self::Legacy(v) => v.reserve_exact(n),
+                    Self::Owned(v) => v.reserve_exact(n),
+                }
+            }
+            fn pop(&mut self) -> Option<Zval> {
+                match self {
+                    Self::Legacy(v) => v.pop(),
+                    Self::Owned(v) => v.pop(),
+                }
+            }
+            fn truncate(&mut self, n: usize) {
+                match self {
+                    Self::Legacy(v) => v.truncate(n),
+                    Self::Owned(v) => v.truncate(n),
+                }
+            }
+            fn copy(&self) -> Self {
+                match self {
+                    Self::Legacy(v) => Self::Legacy(v.clone()),
+                    Self::Owned(v) => Self::Owned(v.clone()),
+                }
+            }
+        }
+        fn record(trace: &mut Vec<(AccountingState, usize, bool)>, values: &Buffer) {
+            let (owned, observed) = mem::accounting_comparison();
+            assert_eq!(owned, observed);
+            let item = (owned, values.capacity(), mem::next_is_raw());
+            let _metadata = mem::pause();
+            trace.push(item);
+        }
+        fn trace(capacity: usize, raw: bool, owned: bool) -> Vec<(AccountingState, usize, bool)> {
+            mem::reset_request();
+            mem::calibrate();
+            let mut trace = Vec::new();
+            if raw {
+                mem::raw_next();
+            }
+            let mut values = if owned {
+                Buffer::Owned(Arguments::from(ArgumentValues::with_capacity(capacity)))
+            } else {
+                Buffer::Legacy(Vec::with_capacity(capacity))
+            };
+            record(&mut trace, &values);
+            values.push(Zval::Long(7));
+            record(&mut trace, &values);
+            for i in 0..17 {
+                let payload = Zval::Str(ZStr::from_slice(&[b'x'; 4096][..[0, 1, 17, 4096][i % 4]]));
+                record(&mut trace, &values);
+                values.push(payload);
+                record(&mut trace, &values);
+            }
+            values.reserve(129);
+            record(&mut trace, &values);
+            values.reserve_exact(1025);
+            record(&mut trace, &values);
+            let value = values.pop();
+            record(&mut trace, &values);
+            drop(value);
+            record(&mut trace, &values);
+            values.truncate(5);
+            record(&mut trace, &values);
+            let copy = values.copy();
+            record(&mut trace, &values);
+            drop(copy);
+            record(&mut trace, &values);
+            values.truncate(0);
+            record(&mut trace, &values);
+            drop(values);
+            let empty = Buffer::Legacy(Vec::new());
+            record(&mut trace, &empty);
+            trace
+        }
+        for capacity in [0, 1, 3, 17, 129] {
+            for raw in [false, true] {
+                assert_eq!(
+                    trace(capacity, raw, true),
+                    trace(capacity, raw, false),
+                    "capacity={capacity} raw={raw}"
+                );
+            }
+        }
     }
 }
