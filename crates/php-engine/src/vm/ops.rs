@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::{ArrayHandle, BoxArray};
 use std::rc::Rc;
 
 use super::{E, Vm};
@@ -302,12 +303,12 @@ pub fn is_identical(vm: &mut Vm, a: &Zval, b: &Zval) -> bool {
         (Zval::Double(x), Zval::Double(y)) => x == y,
         (Zval::Str(x), Zval::Str(y)) => x == y,
         (Zval::Arr(x), Zval::Arr(y)) => {
-            if Rc::ptr_eq(x, y) {
+            if ArrayHandle::ptr_eq(x, y) {
                 return true;
             }
             // zend_hash_compare checks GC_IS_RECURSIVE before the element
             // count, so a cycle is an error even when the lengths differ
-            let id = Rc::as_ptr(x) as usize;
+            let id = ArrayHandle::as_ptr(x) as usize;
             if COMPARING.with(|c| c.borrow().contains(&id)) {
                 vm.plain_error("Nesting level too deep - recursive dependency?");
                 return false;
@@ -1452,13 +1453,13 @@ impl Vm {
     }
 
     /// `zend_compare_arrays` (`zend_hash_compare`, unordered).
-    pub fn compare_arrays(&mut self, x: &Rc<ZArray>, y: &Rc<ZArray>) -> i32 {
-        if Rc::ptr_eq(x, y) {
+    pub fn compare_arrays(&mut self, x: &ArrayHandle, y: &ArrayHandle) -> i32 {
+        if ArrayHandle::ptr_eq(x, y) {
             return 0;
         }
         // GC_IS_RECURSIVE: only the left array is protected, so a cycle that
         // runs back into it is an error rather than a stack overflow.
-        let id = Rc::as_ptr(x) as usize;
+        let id = ArrayHandle::as_ptr(x) as usize;
         if COMPARING.with(|c| c.borrow().contains(&id)) {
             self.plain_error("Nesting level too deep - recursive dependency?");
             return 1;
@@ -1473,7 +1474,7 @@ impl Vm {
         r
     }
 
-    fn compare_arrays_impl(&mut self, x: &Rc<ZArray>, y: &Rc<ZArray>) -> i32 {
+    fn compare_arrays_impl(&mut self, x: &ArrayHandle, y: &ArrayHandle) -> i32 {
         let d = x.len() as i64 - y.len() as i64;
         if d != 0 {
             return if d > 0 { 1 } else { -1 };
@@ -1548,7 +1549,7 @@ impl Vm {
                     -1
                 }
             }
-            (Some(x), Some(y)) => self.compare_arrays(&Rc::new(x), &Rc::new(y)),
+            (Some(x), Some(y)) => self.compare_arrays(&ArrayHandle::new(x), &ArrayHandle::new(y)),
         }
     }
 
@@ -1738,7 +1739,7 @@ impl Vm {
                     };
                     d.set(key, v.clone());
                 }
-                *o.dyn_props.borrow_mut() = Some(Box::new(d));
+                *o.dyn_props.borrow_mut() = Some(BoxArray::new(d));
                 Zval::Obj(o)
             }
             Zval::Undef | Zval::Null => Zval::Obj(self.new_stdclass()),
@@ -1752,14 +1753,14 @@ impl Vm {
                 let o = self.new_stdclass();
                 let mut table = ZArray::new();
                 table.set(Key::from("scalar"), Zval::Double(dval));
-                *o.dyn_props.borrow_mut() = Some(Box::new(table));
+                *o.dyn_props.borrow_mut() = Some(BoxArray::new(table));
                 Zval::Obj(o)
             }
             v => {
                 let o = self.new_stdclass();
                 let mut d = ZArray::new();
                 d.set(Key::from("scalar"), v.clone());
-                *o.dyn_props.borrow_mut() = Some(Box::new(d));
+                *o.dyn_props.borrow_mut() = Some(BoxArray::new(d));
                 Zval::Obj(o)
             }
         }

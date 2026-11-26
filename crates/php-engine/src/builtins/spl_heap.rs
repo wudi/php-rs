@@ -7,6 +7,7 @@
 //! modelled too and decide which later operations are refused.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, this_obj};
@@ -261,7 +262,7 @@ fn extract_value(d: &HeapData, e: &HeapElem) -> Zval {
         let mut a = ZArray::new();
         a.set(Key::from_bytes(b"data"), e.data.deref());
         a.set(Key::from_bytes(b"priority"), e.priority.deref());
-        return Zval::Arr(Rc::new(a));
+        return Zval::Arr(ArrayHandle::new(a));
     }
     if d.extract & EXTR_DATA != 0 {
         return e.data.deref();
@@ -462,7 +463,7 @@ fn min_compare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
-        return Zval::Arr(Rc::new(ZArray::new()));
+        return Zval::Arr(ArrayHandle::new(ZArray::new()));
     };
     let mut a = vm.object_to_array(&o, true);
     let (flags, corrupted, elems, pqueue) = with_heap(&o, |d| {
@@ -480,7 +481,7 @@ fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
             let mut entry = ZArray::new();
             entry.set(Key::from_bytes(b"data"), e.data.deref());
             entry.set(Key::from_bytes(b"priority"), e.priority.deref());
-            heap.push(Zval::Arr(Rc::new(entry)));
+            heap.push(Zval::Arr(ArrayHandle::new(entry)));
         } else {
             heap.push(e.data.deref());
         }
@@ -494,8 +495,8 @@ fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     };
     a.set(mangled(class, b"flags"), Zval::Long(flags));
     a.set(mangled(class, b"isCorrupted"), Zval::Bool(corrupted));
-    a.set(mangled(class, b"heap"), Zval::Arr(Rc::new(heap)));
-    Zval::Arr(Rc::new(a))
+    a.set(mangled(class, b"heap"), Zval::Arr(ArrayHandle::new(heap)));
+    Zval::Arr(ArrayHandle::new(a))
 }
 
 /// `spl_set_private_debug_info_property`.
@@ -509,7 +510,7 @@ fn mangled(class: &[u8], name: &[u8]) -> Key {
 
 fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_heap(vm) else {
-        return Zval::Arr(Rc::new(ZArray::new()));
+        return Zval::Arr(ArrayHandle::new(ZArray::new()));
     };
     if !validate(vm, &o, false) {
         return Zval::Null;
@@ -532,16 +533,19 @@ fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
             let mut entry = ZArray::new();
             entry.set(Key::from_bytes(b"data"), e.data.deref());
             entry.set(Key::from_bytes(b"priority"), e.priority.deref());
-            list.push(Zval::Arr(Rc::new(entry)));
+            list.push(Zval::Arr(ArrayHandle::new(entry)));
         } else {
             list.push(e.data.deref());
         }
     }
-    state.set(Key::from_bytes(b"heap_elements"), Zval::Arr(Rc::new(list)));
+    state.set(
+        Key::from_bytes(b"heap_elements"),
+        Zval::Arr(ArrayHandle::new(list)),
+    );
     let mut out = ZArray::new();
-    out.set(Key::Int(0), Zval::Arr(Rc::new(props)));
-    out.set(Key::Int(1), Zval::Arr(Rc::new(state)));
-    Zval::Arr(Rc::new(out))
+    out.set(Key::Int(0), Zval::Arr(ArrayHandle::new(props)));
+    out.set(Key::Int(1), Zval::Arr(ArrayHandle::new(state)));
+    Zval::Arr(ArrayHandle::new(out))
 }
 
 /// `spl_heap_unserialize_internal_state`.

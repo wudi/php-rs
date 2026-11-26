@@ -9,6 +9,7 @@
 //! `__unserialize` call) becomes visible.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::{ArrayHandle, BoxArray};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -227,7 +228,7 @@ fn ser_nested(
     count: usize,
     mut incomplete: bool,
     st: &RefCell<SerState>,
-    parent_arr: Option<&Rc<ZArray>>,
+    parent_arr: Option<&ArrayHandle>,
 ) {
     buf.extend_from_slice(itoa::Buffer::new().format(count).as_bytes());
     buf.extend_from_slice(b":{");
@@ -243,7 +244,7 @@ fn ser_nested(
             }
             ser_key(buf, k);
             if let (Some(pa), Zval::Arr(a)) = (parent_arr, v) {
-                if Rc::ptr_eq(pa, a) {
+                if ArrayHandle::ptr_eq(pa, a) {
                     add_var_hash(st, &Zval::Arr(pa.clone()));
                     buf.extend_from_slice(b"N;");
                     continue;
@@ -513,7 +514,7 @@ enum Found {
 }
 
 /// `php_var_serialize_get_sleep_props`.
-fn sleep_props(vm: &mut Vm, o: &ZObj, names: &Rc<ZArray>) -> Option<Vec<(ZStr, Zval)>> {
+fn sleep_props(vm: &mut Vm, o: &ZObj, names: &ArrayHandle) -> Option<Vec<(ZStr, Zval)>> {
     let ce = o.ce().clone();
     let find = |name: &[u8]| -> Found {
         for info in &ce.slots {
@@ -880,7 +881,7 @@ impl<'a> Fixup<'a> {
                     .values()
                     .any(|x| matches!(&*x, Zval::Ref(_) | Zval::Arr(_) | Zval::Obj(_)));
                 if needs {
-                    let arr = Rc::make_mut(a);
+                    let arr = ArrayHandle::make_mut(a);
                     arr.edit_private_values(|x| {
                         self.fix(x);
                         false
@@ -2012,7 +2013,7 @@ impl<'a> Parser<'a> {
                 } else {
                     let k = dyn_key.unwrap();
                     let mut d = o.dyn_props.borrow_mut();
-                    let d = d.get_or_insert_with(|| Box::new(ZArray::new()));
+                    let d = d.get_or_insert_with(|| BoxArray::new(ZArray::new()));
                     let existing = d.query_str(&k, Zval::clone);
                     cell = match existing {
                         Some(Zval::Ref(r)) if self.is_cell(&r) => {
@@ -2065,7 +2066,7 @@ fn deref_cell(v: &Zval) -> Zval {
 /// `php_store_class_name`.
 fn store_class_name(o: &ZObj, name: &[u8]) {
     let mut d = o.dyn_props.borrow_mut();
-    let d = d.get_or_insert_with(|| Box::new(ZArray::new()));
+    let d = d.get_or_insert_with(|| BoxArray::new(ZArray::new()));
     d.set(
         Key::Str(ZStr::from_slice(MAGIC_MEMBER)),
         Zval::Str(ZStr::from_slice(name)),
@@ -2076,7 +2077,7 @@ fn store_class_name(o: &ZObj, name: &[u8]) {
 pub fn unserialize_with_options(
     vm: &mut Vm,
     buf: &[u8],
-    options: Option<&Rc<ZArray>>,
+    options: Option<&ArrayHandle>,
     fname: &str,
 ) -> Zval {
     if buf.is_empty() {

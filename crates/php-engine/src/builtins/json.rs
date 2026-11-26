@@ -1,8 +1,8 @@
 //! ext/json: `json_encoder.c`, `json_scanner.re`, `json_parser.y`, `json.c`.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::{ArrayHandle, BoxArray};
 use std::borrow::Cow;
-use std::rc::Rc;
 
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
@@ -404,7 +404,7 @@ fn encode_array(
             encode_as_object = encode_as_object || !a.is_list();
             (
                 a.map_entries(|k, v| (k.clone(), v.clone())),
-                Rc::as_ptr(a) as usize,
+                ArrayHandle::as_ptr(a) as usize,
             )
         }
         Zval::Obj(o) => {
@@ -1066,7 +1066,7 @@ impl<'a> Parser<'a> {
                     if self.build {
                         match obj.as_mut().unwrap() {
                             Zval::Arr(a) => {
-                                Rc::make_mut(a).set(Key::from_bytes(&key), v);
+                                ArrayHandle::make_mut(a).set(Key::from_bytes(&key), v);
                             }
                             Zval::Obj(o) => {
                                 if !key.is_empty() && key[0] == 0 {
@@ -1074,7 +1074,7 @@ impl<'a> Parser<'a> {
                                     return None;
                                 }
                                 let mut d = o.dyn_props.borrow_mut();
-                                d.get_or_insert_with(|| Box::new(ZArray::new()))
+                                d.get_or_insert_with(|| BoxArray::new(ZArray::new()))
                                     .set(Key::Str(decoded_string(key)), v);
                             }
                             _ => {}

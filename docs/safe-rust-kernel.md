@@ -1568,16 +1568,20 @@ Global allocator interception, unmigrated Vec producers, arrays/objects/frames
 and Fiber cross-stack ownership remain active work. This checkpoint adds no
 unsafe exception and does not establish an unsafe-free allocator or kernel.
 
-#### Next array-header boundary: design to implement and verify
+#### Array-header checkpoint 36: implementation and validation
 
-Use the existing eight-byte ZArray reserve rather than increasing its owning
-allocation. Bare ZArray becomes 152 bytes. A private `#[repr(C)] ArrayData`
-contains that table first and an eight-byte fixed-header allocation ticket
-second, restoring a 160-byte payload. Opaque ArrayHandle(Rc<ArrayData>) and
-BoxArray(Box<ArrayData>) remain pointer-sized; their physical requests remain
-176 and 160 bytes respectively. Compile-time assertions must cover all these
-layouts and the 16-byte Zval. Bare ZArray still owns its table storage but no
-heap header. Mutable access to it cannot extract the enclosing header ticket.
+The implementation changes the earlier layout proposal after finding bare
+ZArray fields in resources, PDO, PCRE results, filter options and other native
+states. Shrinking that inline type would change unrelated containing allocations.
+Keep bare ZArray at 160 bytes. Private `#[repr(C)] ArrayData` contains that table
+first and an eight-byte fixed-header allocation ticket second. ArrayHandle and
+BoxArray remain pointer-sized and Zval remains 16 bytes. Rc requests physically
+grow from 176 to 184 bytes and Box requests from 160 to 168. PHP header requests
+remain 176/160. The independent shadow observer projects only this extra Rust
+metadata, as it already does for string headers; it still independently observes
+allocation kinds/lifetimes and all buffer events. Bare/inline array layouts and
+untracked compiler-template storage remain unchanged. Mutable table access cannot
+extract the enclosing header ticket. Actual process-memory cost must be measured.
 
 The private descriptor's Clone copies the table with an unowned header ticket:
 a standalone descriptor has no allocated header. The opaque COW operation
@@ -1616,8 +1620,126 @@ inline Rust-layout changes to legacy accounting.
 Required targeted verification includes shared and weak-only COW, self-reference
 copy, exact header/bucket event order, raw/excluded/retired requests, header
 extraction, deep iterative teardown, GC callback reentry and cold/warm cache
-loads. This is a design for the next boundary, not an implemented migration or
-permission to remove Counting yet.
+loads. Opaque shared/weak/boxed owners and fixed-header tickets are implemented.
+Bucket/index/iterator storage is still allocator-observed. This is not permission
+to remove Counting yet.
+
+Final macOS gates: zero-warning release/default/reduced-provider checks; 239
+shadow-enabled engine tests; 923 workspace tests with two ignored; 1093 matching
+local differential cases; 182 byte-identical cold/warm HTTP responses. The new
+array lifecycle case matches all 1138 output bytes and exit 0. New Rust tests
+cover replaceable/extracted payloads, weak-only moves without unwrapping bucket
+references, COW/Box clone panic rollback, raw/excluded/retired epochs, independent
+header/bucket observations and explicit weak-header lifetime differences. Panic
+tests compare independent accounting rather than assuming the test harness
+retains no panic-output allocation. Retired-header tests leave an anchor to
+observe the full legacy debit above the model's calibrated floor.
+
+Per-test PHPT comparisons against the saved checkpoint-35 executable:
+
+| Suite | Checkpoint 35 pass/fail/skip/stale | Checkpoint 36 pass/fail/skip/stale |
+| --- | ---: | ---: |
+| standard array | 827/16/9/0 | 827/16/9/0 |
+| SPL | 795/5/2/1 | 795/5/2/1 |
+| Zend | 5269/34/130/3 | 5271/32/130/3 |
+
+SPL's 803 verdicts are identical. Array's only changes are array_rand.phpt and
+array_rand_variation5.phpt, which sample keys independently in each interpreter.
+Zend's only changes are the known random_int deprecated-attribute cases
+attributes/deprecated/class_constants/value_unknown_at_compile_time_001.phpt
+and attributes/deprecated/message_004.phpt. No deterministic new failure was
+found in these 7091 per-suite comparisons.
+
+Two sequential macOS best-of-five CPU pairs, ns/iteration:
+
+| Benchmark | Checkpoint 35, pairs 1 / 2 | Checkpoint 36, pairs 1 / 2 |
+| --- | ---: | ---: |
+| empty_loop | 16.01 / 16.13 | 16.22 / 16.13 |
+| func_call | 147.69 / 148.75 | 150.87 / 150.44 |
+| array_access | 53.92 / 53.33 | 53.61 / 53.65 |
+| array_write | 75.59 / 75.01 | 76.21 / 74.75 |
+| reference_array_write | 120.11 / 118.99 | 121.34 / 119.98 |
+| prop_access | 54.26 / 55.25 | 55.48 / 54.28 |
+| prop_write | 73.66 / 73.24 | 73.61 / 73.51 |
+| prop_dimension_write | 185.82 / 185.11 | 185.59 / 187.17 |
+| dynamic_prop_write | 99.09 / 98.99 | 101.18 / 100.77 |
+| gc_cycles | 2866.70 / 2855.15 | 2873.00 / 2883.15 |
+| array_gc_cycles | 1527.00 / 1537.40 | 1565.45 / 1572.55 |
+| fiber_switch | 583.62 / 577.47 | 576.50 / 579.14 |
+| string_bitwise | 396.96 / 395.75 | 404.25 / 403.21 |
+| integer_string | 84.89 / 86.52 | 86.94 / 87.43 |
+
+Array GC is about 2–3% slower; most other samples differ by about 0–2% in
+either direction. These finite samples do not establish performance neutrality.
+Three memory-probe runs preserve every modeled tuple before/after:
+
+| Workload (10000 retained entries) | Live delta | Peak delta | Real peak | After-release delta |
+| --- | ---: | ---: | ---: | ---: |
+| empty arrays | 1568536 | 1568548 | 4194304 | 48 |
+| nested arrays | 4808488 | 4808500 | 6291456 | 0 |
+| COW arrays | 5728488 | 5728500 | 8388608 | 0 |
+| dynamic-property objects | 4268196 | 4268392 | 8388608 | 209340 |
+
+After-release residuals are compared without normalization. Actual macOS peak
+RSS increases from 39714816–39845888 bytes to 42647552–42729472, roughly
+2.7–2.9 MiB or 7%. Preserving PHP modeled usage does not make the Rust metadata
+free in the process heap. Saved macOS executable SHA-256:
+`25975c9dad4e3103d2eb1dfa65f161f4a311fadc42ea3f59b783ce98f168e55a`.
+
+All 17 optimized native-extension ABI tests pass. Linux release and optimized
+shadow builds have zero warnings; all 239 engine tests and 182 cold/warm HTTP
+responses pass. Of 131 focused comparisons, 130 match the pinned Linux PHP;
+strcmp_sprintf_scanf.php keeps the byte-identical checkpoint-35 discrepancy
+(strcmp magnitude 32 versus 1). The new array lifecycle case also matches on
+Linux. Strengthened tests independently assert the known legacy header request
+plus 32 bytes per copied bucket, in addition to comparing the observer lane.
+This detects a next-allocation marker selecting bucket storage instead of the
+header; a shared layout projection alone would not prove that. Both platforms
+pass the strengthened assertions, and their default release executables remain
+byte-identical after this test-only change.
+
+Six harness rechecks per version confirm the random deprecated-attribute tests
+can both pass and fail. Array rechecks show sampled keys as the first difference
+(for example 303 versus 2748 on checkpoint 35, 1 versus 10 on checkpoint 36);
+array_rand.phpt also passes on some checkpoint-36 reruns. These are independently
+drawn values, not deterministic header regressions. Logs retain every verdict and
+the verbose first differences.
+
+One sequential Linux best-of-five CPU pair, ns/iteration:
+
+| Benchmark | Checkpoint 35 | Checkpoint 36 |
+| --- | ---: | ---: |
+| empty_loop | 17.22 | 16.77 |
+| func_call | 147.33 | 143.99 |
+| array_access | 54.52 | 60.33 |
+| array_write | 80.84 | 78.83 |
+| reference_array_write | 116.38 | 116.46 |
+| prop_access | 56.68 | 55.28 |
+| prop_write | 73.44 | 72.28 |
+| prop_dimension_write | 183.60 | 185.28 |
+| dynamic_prop_write | 95.41 | 95.07 |
+| gc_cycles | 2710.42 | 2701.94 |
+| array_gc_cycles | 1532.66 | 1531.94 |
+| fiber_switch | 581.18 | 568.09 |
+| string_bitwise | 359.72 | 357.47 |
+| integer_string | 78.15 | 78.77 |
+
+The initial Linux array-read sample is 11% slower. Two targeted best-of-seven
+pairs give 53.89/52.99 before and 56.27/56.37 after, about 4–6% slower. Their
+empty-loop controls are 16.89/16.53 before and 16.40/16.78 after; array-write
+controls are 76.94/78.01 before and 78.29/77.46 after. The read regression remains
+a measured cost; the first 11% sample is not a stable bound.
+
+Linux's four modeled tuples are identical before/after across three runs.
+Empty arrays report 1568488 live / 1568500 peak / 4194304 real peak / 0 after
+release; the other rows match the macOS table. Linux peak RSS ranges overlap:
+52150272–52166656 bytes before and 52076544–52154368 after. This does not erase
+the separate macOS process-memory increase. Saved Linux executable SHA-256:
+`9660e336cd4509f00033f6b05a4434587114cd30d2f03bbc6676541deaa72542`.
+Evidence is under `target/safe-kernel/stage36-*`. The temporary test container is
+removed after validation, retaining its isolated build caches. Array bucket,
+index and frame/object storage still require explicit ownership before Counting
+can be removed; Fiber VM/yielder ownership and the final ABI audit remain open.
 
 ### 6. Remove cross-stack VM/yielder pointers
 

@@ -9,6 +9,7 @@
 #![allow(non_camel_case_types, non_snake_case)]
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
 use std::rc::Rc;
 
@@ -1432,14 +1433,14 @@ impl Req {
     }
 }
 
-fn opts_str(opts: Option<&Rc<ZArray>>, key: &str) -> Option<Vec<u8>> {
+fn opts_str(opts: Option<&ArrayHandle>, key: &str) -> Option<Vec<u8>> {
     match &*opts?.get_str(key.as_bytes())? {
         Zval::Str(s) => Some(s.to_vec()),
         _ => None,
     }
 }
 
-fn opts_long(opts: Option<&Rc<ZArray>>, key: &str) -> Option<i64> {
+fn opts_long(opts: Option<&ArrayHandle>, key: &str) -> Option<i64> {
     match &*opts?.get_str(key.as_bytes())? {
         Zval::Long(l) => Some(*l),
         _ => None,
@@ -1448,7 +1449,7 @@ fn opts_long(opts: Option<&Rc<ZArray>>, key: &str) -> Option<i64> {
 
 /// `php_openssl_parse_config`. Returns `None` on the C `FAILURE` paths, which
 /// all callers treat as "return false".
-fn parse_config(vm: &mut Vm, opts: Option<&Rc<ZArray>>) -> Option<Req> {
+fn parse_config(vm: &mut Vm, opts: Option<&ArrayHandle>) -> Option<Req> {
     let config_filename = opts_str(opts, "config").unwrap_or_else(default_conf_filename);
     let section = opts_str(opts, "config_section_name").unwrap_or_else(|| b"req".to_vec());
 
@@ -4131,7 +4132,7 @@ fn openssl_x509_parse(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 /// `php_openssl_setup_verify` (simplified: file/dir lookups via load_locations).
-fn setup_verify(vm: &mut Vm, calist: Option<&Rc<ZArray>>) -> Option<*mut sys::X509_STORE> {
+fn setup_verify(vm: &mut Vm, calist: Option<&ArrayHandle>) -> Option<*mut sys::X509_STORE> {
     let store = unsafe { sys::X509_STORE_new() };
     if store.is_null() {
         store_errors(vm);
@@ -4498,7 +4499,7 @@ fn x509_from_zval_arg(vm: &mut Vm, v: &Zval) -> Option<(*mut sys::X509, bool)> {
 
 /// Headers are written verbatim before the S/MIME body: `Key: value` for a
 /// string key, the bare value otherwise.
-fn write_headers(vm: &mut Vm, out: *mut sys::BIO, headers: Option<&Rc<ZArray>>) -> bool {
+fn write_headers(vm: &mut Vm, out: *mut sys::BIO, headers: Option<&ArrayHandle>) -> bool {
     let Some(h) = headers else { return true };
     for (k, v) in h.iter() {
         let Some(s) = string_data(vm, &v) else {
@@ -4522,7 +4523,7 @@ fn write_headers(vm: &mut Vm, out: *mut sys::BIO, headers: Option<&Rc<ZArray>>) 
     true
 }
 
-fn headers_arg(args: &CallArgs, i: usize) -> Option<Rc<ZArray>> {
+fn headers_arg(args: &CallArgs, i: usize) -> Option<ArrayHandle> {
     match args.get(i).as_deref() {
         Some(Zval::Arr(a)) => Some(a.clone()),
         _ => None,
@@ -5661,8 +5662,8 @@ fn csr_make(
     vm: &mut Vm,
     req: &Req,
     csr: *mut sys::X509_REQ,
-    dn: &Rc<ZArray>,
-    attribs: Option<&Rc<ZArray>>,
+    dn: &ArrayHandle,
+    attribs: Option<&ArrayHandle>,
 ) -> bool {
     unsafe {
         let sect = conf_get_string(req.conf, Some(&req.section), "distinguished_name");
@@ -6215,7 +6216,7 @@ fn pkcs12_bytes(
     cert: *mut sys::X509,
     key: *mut sys::EVP_PKEY,
     pass: &[u8],
-    opts: Option<&Rc<ZArray>>,
+    opts: Option<&ArrayHandle>,
 ) -> Option<Vec<u8>> {
     if unsafe { X509_check_private_key(cert, key) } == 0 {
         warn(vm, "Private key does not correspond to cert");

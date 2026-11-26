@@ -199,6 +199,9 @@ pub struct Bucket {
 #[path = "array_api.rs"]
 mod api;
 pub use api::{ArrayRead, EntryCursor, EntryRead, ZArray};
+#[path = "array_owner.rs"]
+mod owner;
+pub use owner::{ArrayHandle, BoxArray, WeakArray};
 #[path = "array_cursor_map.rs"]
 mod cursor_map;
 use cursor_map::CursorMap;
@@ -309,7 +312,7 @@ fn dup_bucket_val(source: *const ZArray, v: &Zval) -> Zval {
         && r.refcount() == 1
     {
         let keep = !source.is_null()
-            && matches!(&*r.borrow(), Zval::Arr(a) if std::ptr::eq(Rc::as_ptr(a), source));
+            && matches!(&*r.borrow(), Zval::Arr(a) if std::ptr::eq(ArrayHandle::as_ptr(a), source));
         if !keep {
             return r.get();
         }
@@ -338,7 +341,7 @@ impl Drop for ArrayBody {
     /// child's whole subtree before the next bucket (`zend_hash_destroy`).
     fn drop(&mut self) {
         use crate::zval::Zval as Z;
-        use std::rc::Rc;
+
         self.bucket_storage = None;
         // no nested table: the default glue is one frame deep, so skip the
         // stack allocation (the common case)
@@ -353,7 +356,7 @@ impl Drop for ArrayBody {
                 Some(Bucket { key: _, val }) => match val.try_into_inner() {
                     Err(version) => drop(version),
                     Ok(value) => match value {
-                        Z::Arr(rc) => match Rc::try_unwrap(rc) {
+                        Z::Arr(rc) => match ArrayHandle::try_unwrap(rc) {
                             Ok(a) => match a.body.into_body() {
                                 Ok(mut body) => {
                                     body.index = None; // the table dies before its buckets
@@ -1293,17 +1296,17 @@ mod entry_read_tests {
     fn promotion_does_not_charge_php_heap_or_copy_nested_array_owner() {
         crate::mem::calibrate();
         let base = crate::mem::usage_now();
-        let child = Rc::new(ZArray::from_list(vec![Zval::Long(1)]));
+        let child = ArrayHandle::new(ZArray::from_list(vec![Zval::Long(1)]));
         let array = ZArray::from_list(vec![Zval::Arr(child.clone())]);
         let before = crate::mem::usage_now();
         assert!(before > base);
         let entry = array.read_entry_at(0).unwrap();
         assert_eq!(crate::mem::usage_now(), before);
-        assert_eq!(Rc::strong_count(&child), 2);
-        assert!(matches!(entry.value(), Zval::Arr(a) if Rc::ptr_eq(a, &child)));
+        assert_eq!(ArrayHandle::strong_count(&child), 2);
+        assert!(matches!(entry.value(), Zval::Arr(a) if ArrayHandle::ptr_eq(a, &child)));
         drop(entry);
         drop(array);
-        assert_eq!(Rc::strong_count(&child), 1);
+        assert_eq!(ArrayHandle::strong_count(&child), 1);
     }
 
     #[test]
@@ -1372,10 +1375,10 @@ mod entry_read_tests {
         // Force the iterative destruction path, including the aliased first
         // value. Copying that Ref merely to destroy it would buffer a GC root.
         array.push(Zval::new_arr());
-        let array = Rc::new(array);
+        let array = ArrayHandle::new(array);
         let entry = array.read_entry_at(0).unwrap();
         let value = array.get_str(b"held-reference").unwrap();
-        assert_eq!(Rc::strong_count(&array), 1);
+        assert_eq!(ArrayHandle::strong_count(&array), 1);
         assert_eq!(reference.refcount(), 2);
         assert_eq!(reference.0.gc_idx.get(), 0);
         let roots = crate::vm::gc::status().3;
@@ -1587,12 +1590,12 @@ mod escaping_bucket_tests {
     fn body_promotion_keeps_php_header_counts_and_allocation_charge() {
         crate::mem::calibrate();
         let reference = crate::zval::ZRef::new(Zval::Long(1));
-        let table = Rc::new(ZArray::from_list(vec![Zval::Ref(reference.clone())]));
+        let table = ArrayHandle::new(ZArray::from_list(vec![Zval::Ref(reference.clone())]));
         let charged = crate::mem::usage_now();
         let token = table.escaping_bucket_token(0);
         assert_eq!(crate::mem::usage_now(), charged);
-        assert_eq!(Rc::strong_count(&table), 1);
-        assert_eq!(Rc::weak_count(&table), 0);
+        assert_eq!(ArrayHandle::strong_count(&table), 1);
+        assert_eq!(ArrayHandle::weak_count(&table), 0);
         assert_eq!(reference.refcount(), 2);
         assert_eq!(token.query(|v| matches!(v, Zval::Ref(_))), Some(true));
         drop(table);
@@ -1602,10 +1605,10 @@ mod escaping_bucket_tests {
 
     #[test]
     fn unpinned_location_addresses_original_body_after_header_cow() {
-        let mut current = Rc::new(ZArray::from_list(vec![Zval::Long(1)]));
+        let mut current = ArrayHandle::new(ZArray::from_list(vec![Zval::Long(1)]));
         let token = current.escaping_bucket_token(0);
         let original = current.clone();
-        Rc::make_mut(&mut current).set(Key::Int(0), Zval::Long(9));
+        ArrayHandle::make_mut(&mut current).set(Key::Int(0), Zval::Long(9));
         drop(token.update(|value| std::mem::replace(value, Zval::Long(2))));
         assert_eq!(
             original.query(&Key::Int(0), |v| matches!(v, Zval::Long(2))),
@@ -1615,14 +1618,14 @@ mod escaping_bucket_tests {
             current.query(&Key::Int(0), |v| matches!(v, Zval::Long(9))),
             Some(true)
         );
-        assert_eq!(Rc::strong_count(&original), 1);
+        assert_eq!(ArrayHandle::strong_count(&original), 1);
         drop(original);
         assert!(token.query(|_| ()).is_none());
     }
 
     #[test]
     fn native_writes_are_visible_without_header_cow_and_reads_keep_old_versions() {
-        let table = Rc::new(ZArray::from_list(vec![Zval::Long(1)]));
+        let table = ArrayHandle::new(ZArray::from_list(vec![Zval::Long(1)]));
         let alias = table.clone();
         let read = table.get_int(0).unwrap();
         let token = table.escaping_bucket_token(0);

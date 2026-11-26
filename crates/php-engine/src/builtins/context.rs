@@ -8,6 +8,7 @@
 
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::resource::{ContextData, ResourceKind, make_resource};
@@ -245,7 +246,7 @@ pub(crate) fn set_option_in(vm: &mut Vm, ctx: &Zval, wrapper: &[u8], name: &[u8]
     let mut pending = Some(v);
     c.options.update(&wk, |slot| {
         if let Zval::Arr(a) = slot {
-            std::rc::Rc::make_mut(a).set(Key::from_bytes(name), pending.take().unwrap());
+            ArrayHandle::make_mut(a).set(Key::from_bytes(name), pending.take().unwrap());
         }
     });
 }

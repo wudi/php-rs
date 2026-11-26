@@ -1,6 +1,7 @@
 //! ext/standard exec.c: program execution functions.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use std::os::fd::FromRawFd;
@@ -203,7 +204,7 @@ fn php_exec_ex(vm: &mut Vm, args: &mut CallArgs, mode: u8, fname: &str) -> Zval 
     // (zend_try_array_init); present array -> appended to.
     if let Some(Zval::Ref(r)) = args.get(1).as_deref() {
         if !matches!(&*r.borrow(), Zval::Arr(_)) {
-            r.set(Zval::Arr(Rc::new(ZArray::new())));
+            r.set(Zval::Arr(ArrayHandle::new(ZArray::new())));
         }
     }
     let Some((status, out)) = run_shell(&cmd) else {
@@ -213,7 +214,7 @@ fn php_exec_ex(vm: &mut Vm, args: &mut CallArgs, mode: u8, fname: &str) -> Zval 
         ));
         if let Some(Zval::Ref(r)) = args.get(1).as_deref() {
             if !matches!(&*r.borrow(), Zval::Arr(_)) {
-                r.set(Zval::Arr(Rc::new(ZArray::new())));
+                r.set(Zval::Arr(ArrayHandle::new(ZArray::new())));
             }
         }
         return Zval::Bool(false);
@@ -239,7 +240,7 @@ fn php_exec_ex(vm: &mut Vm, args: &mut CallArgs, mode: u8, fname: &str) -> Zval 
                 .unwrap_or_default();
             if let Some(Zval::Ref(r)) = args.get(1).as_deref() {
                 if let Zval::Arr(a) = &mut *r.borrow_mut() {
-                    let a = Rc::make_mut(a);
+                    let a = ArrayHandle::make_mut(a);
                     for l in &lines {
                         a.push(Zval::Str(ZStr::new(strip_trailing_ws(l).to_vec())));
                     }
@@ -823,7 +824,7 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         for (fd, z) in pipe_ends {
             pipes.set(Key::Int(fd as i64), z);
         }
-        r.set(Zval::Arr(Rc::new(pipes)));
+        r.set(Zval::Arr(ArrayHandle::new(pipes)));
     }
 
     make_resource(

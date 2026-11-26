@@ -1,6 +1,7 @@
 //! ext/standard/array.c.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::{arg, has_arg};
@@ -10,10 +11,10 @@ use crate::vm::Vm;
 use crate::vm::ops::{to_long, truthy};
 use crate::zval::{ZRef, ZStr, Zval};
 
-fn arr(args: &CallArgs, i: usize) -> Rc<ZArray> {
+fn arr(args: &CallArgs, i: usize) -> ArrayHandle {
     match args.get(i).map(|v| v.deref()) {
         Some(Zval::Arr(a)) => a,
-        _ => Rc::new(ZArray::new()),
+        _ => ArrayHandle::new(ZArray::new()),
     }
 }
 
@@ -28,7 +29,7 @@ fn ref_arr(args: &CallArgs, i: usize) -> Option<ZRef> {
 fn with_ref_array<R>(r: &ZRef, f: impl FnOnce(&mut ZArray) -> R) -> Option<R> {
     let mut v = r.borrow_mut();
     match &mut *v {
-        Zval::Arr(a) => Some(f(Rc::make_mut(a))),
+        Zval::Arr(a) => Some(f(ArrayHandle::make_mut(a))),
         _ => None,
     }
 }
@@ -226,7 +227,7 @@ fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray, seen: &mut Vec<u
                     // array.c:4096: the destination array being merged into
                     // is recursion-protected while the nested merge runs
                     let id = match existing.deref() {
-                        Zval::Arr(a) => Some(Rc::as_ptr(&a) as usize),
+                        Zval::Arr(a) => Some(ArrayHandle::as_ptr(&a) as usize),
                         _ => None,
                     };
                     if id.is_some_and(|i| seen.contains(&i)) {
@@ -248,7 +249,7 @@ fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray, seen: &mut Vec<u
                     // array.c:4113: an object source is converted first
                     let src_arr = match v.deref() {
                         Zval::Arr(sa) => Some(sa),
-                        Zval::Obj(o) => Some(Rc::new(vm.object_to_array(&o, false))),
+                        Zval::Obj(o) => Some(ArrayHandle::new(vm.object_to_array(&o, false))),
                         _ => None,
                     };
                     match src_arr {
@@ -508,7 +509,7 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // reference is the last one left: the array it then writes into was
     // replaced under it (GH-16649).
     let arr_rc = match &*r.borrow() {
-        Zval::Arr(a) => Rc::strong_count(a),
+        Zval::Arr(a) => ArrayHandle::strong_count(a),
         _ => return Zval::Null,
     };
     let _alone = arr_rc == 1;
@@ -593,8 +594,8 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         // cursor in place. A table somebody else still shares is separated,
         // and that new id makes the cursor re-seed (zend_hash_iterator_pos_ex).
         match &mut *slot {
-            Zval::Arr(a) if Rc::strong_count(a) == 1 => {
-                let t = Rc::get_mut(a).unwrap();
+            Zval::Arr(a) if ArrayHandle::strong_count(a) == 1 => {
+                let t = ArrayHandle::get_mut(a).unwrap();
                 // same HashTable: cursors keep their identity and land on the
                 // bucket php_splice's iterator update computed
                 out.note_splice(t, cursor_map);
@@ -604,7 +605,7 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             _ => {
                 let mut fresh = out;
                 fresh.bump_iter_id();
-                let fresh = Rc::new(fresh);
+                let fresh = ArrayHandle::new(fresh);
                 hold = fresh.clone();
                 *slot = Zval::Arr(fresh);
             }
@@ -617,7 +618,7 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         removed = ZArray::new();
     }
     vm.run_dtors();
-    let orphaned = Rc::strong_count(&hold) == 1;
+    let orphaned = ArrayHandle::strong_count(&hold) == 1;
     drop(hold);
     if orphaned {
         vm.plain_error("Array was modified during array_splice operation");
@@ -628,12 +629,12 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let cb = arg(args, 0);
-    let arrays: Vec<Rc<ZArray>> = args
+    let arrays: Vec<ArrayHandle> = args
         .slice(1..)
         .iter()
         .map(|v| match v.deref() {
             Zval::Arr(a) => a,
-            _ => Rc::new(ZArray::new()),
+            _ => ArrayHandle::new(ZArray::new()),
         })
         .collect();
     if arrays.len() == 1 {
@@ -843,7 +844,7 @@ fn elem_ref(r: &ZRef, k: &Key) -> Option<ZRef> {
     }
     let mut v = r.borrow_mut();
     let Zval::Arr(a) = &mut *v else { return None };
-    let a = Rc::make_mut(a);
+    let a = ArrayHandle::make_mut(a);
     a.update(k, crate::vm::make_ref)
 }
 
@@ -903,7 +904,7 @@ fn walk(
     // the table the iterator position belongs to; a replaced table gets a
     // fresh iterator positioned at its internal pointer
     let mut table = match &*r.borrow() {
-        Zval::Arr(a) => Rc::as_ptr(a) as usize,
+        Zval::Arr(a) => ArrayHandle::as_ptr(a) as usize,
         _ => 0,
     };
     loop {
@@ -913,7 +914,7 @@ fn walk(
         // elem_ref may have split the table (copy-on-write), so take the
         // identity we are iterating after it
         if let Zval::Arr(a) = &*r.borrow() {
-            table = Rc::as_ptr(a) as usize;
+            table = ArrayHandle::as_ptr(a) as usize;
         }
         if recursive {
             if matches!(&*er.borrow(), Zval::Arr(_)) {
@@ -945,7 +946,7 @@ fn walk(
         // a non-array/object is an error (array.c:1621)
         match &*r.borrow() {
             Zval::Arr(a) => {
-                let p = Rc::as_ptr(a) as usize;
+                let p = ArrayHandle::as_ptr(a) as usize;
                 if p != table {
                     table = p;
                     // a fresh table hands the iterator its internal pointer
@@ -1917,7 +1918,7 @@ fn same_sort_value(a: &Zval, b: &Zval) -> bool {
         (Zval::Long(a), Zval::Long(b)) => a == b,
         (Zval::Double(a), Zval::Double(b)) => a.to_bits() == b.to_bits(),
         (Zval::Str(a), Zval::Str(b)) => a == b,
-        (Zval::Arr(a), Zval::Arr(b)) => Rc::ptr_eq(a, b),
+        (Zval::Arr(a), Zval::Arr(b)) => ArrayHandle::ptr_eq(a, b),
         (Zval::Obj(a), Zval::Obj(b)) => crate::object::ZObj::ptr_eq(a, b),
         (Zval::Ref(a), Zval::Ref(b)) => crate::zval::ZRef::ptr_eq(a, b),
         (Zval::Resource(a), Zval::Resource(b)) => Rc::ptr_eq(a, b),
@@ -2231,7 +2232,7 @@ impl SetCmp {
     }
 }
 
-fn set_arrays(vm: &mut Vm, args: &CallArgs, n: usize) -> Option<Vec<Rc<ZArray>>> {
+fn set_arrays(vm: &mut Vm, args: &CallArgs, n: usize) -> Option<Vec<ArrayHandle>> {
     let mut out = Vec::with_capacity(n);
     for (i, a) in args.slice(..n).iter().enumerate() {
         match a.deref() {
@@ -2266,7 +2267,7 @@ fn set_user_cb(vm: &mut Vm, args: &CallArgs, idx: usize) -> Option<Option<crate:
 
 fn set_lists(
     vm: &mut Vm,
-    arrays: &[Rc<ZArray>],
+    arrays: &[ArrayHandle],
     kind: CmpKind,
     user: Option<crate::vm::Call>,
 ) -> Option<Vec<Vec<Entry>>> {
@@ -2743,7 +2744,7 @@ fn array_diff(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         if found {
             return Zval::new_arr();
         }
-        return Zval::Arr(Rc::new((*first).clone()));
+        return Zval::Arr(ArrayHandle::new((*first).clone()));
     }
     // the exclusion set is the string conversions of every later argument
     let mut exclude: Vec<Vec<u8>> = Vec::new();
@@ -2760,7 +2761,7 @@ fn array_diff(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         }
     }
     if total == 0 {
-        return Zval::Arr(Rc::new((*first).clone()));
+        return Zval::Arr(ArrayHandle::new((*first).clone()));
     }
     let mut out = ZArray::new();
     for (k, v) in first.iter() {
@@ -2781,7 +2782,7 @@ fn array_diff(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 /// ZPP for the variadic array arguments of `array_diff`.
-fn diff_arrays(vm: &mut Vm, args: &CallArgs) -> Option<Vec<Rc<ZArray>>> {
+fn diff_arrays(vm: &mut Vm, args: &CallArgs) -> Option<Vec<ArrayHandle>> {
     set_arrays(vm, args, args.len())
 }
 fn array_diff_key(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -3215,7 +3216,7 @@ fn compact_add(
                 return;
             }
             // Z_PROTECT_RECURSION on the array being walked (array.c:2735)
-            let me = Rc::as_ptr(&a) as usize;
+            let me = ArrayHandle::as_ptr(&a) as usize;
             if seen.contains(&me) {
                 vm.plain_error("Recursion detected");
                 return;
@@ -3421,7 +3422,7 @@ fn extract(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     let Zval::Arr(arr) = &mut *inner else {
                         continue;
                     };
-                    let arr = Rc::make_mut(arr);
+                    let arr = ArrayHandle::make_mut(arr);
                     let Some(reference) = arr.update(&k, crate::vm::make_ref) else {
                         continue;
                     };
@@ -3463,7 +3464,7 @@ fn ptr_op(args: &mut CallArgs, op: u8) -> Zval {
     let Zval::Arr(a) = &mut *inner else {
         return Zval::Bool(false);
     };
-    let a = Rc::make_mut(a);
+    let a = ArrayHandle::make_mut(a);
     match op {
         b'c' => {
             let p = a.ip();

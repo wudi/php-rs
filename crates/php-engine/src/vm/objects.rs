@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::BoxArray;
 use std::rc::Rc;
 
 use super::Vm;
@@ -927,7 +928,7 @@ impl Vm {
                 }
                 crate::builtins::lazy::freeze_props(o);
                 let mut d = o.dyn_props.borrow_mut();
-                let d = d.get_or_insert_with(|| Box::new(ZArray::new()));
+                let d = d.get_or_insert_with(|| BoxArray::new(ZArray::new()));
                 d.set(Key::Str(name.clone()), v.clone());
                 Some(v)
             }
@@ -1185,7 +1186,7 @@ impl Vm {
                     return None;
                 }
                 let mut d = o.dyn_props.borrow_mut();
-                let d = d.get_or_insert_with(|| Box::new(ZArray::new()));
+                let d = d.get_or_insert_with(|| BoxArray::new(ZArray::new()));
                 d.set(Key::Str(name.clone()), Zval::Ref(r.clone()));
                 Some(r.get())
             }
@@ -1515,7 +1516,7 @@ impl Vm {
                 let position = {
                     let mut properties = o.dyn_props.borrow_mut();
                     properties
-                        .get_or_insert_with(|| Box::new(ZArray::new()))
+                        .get_or_insert_with(|| BoxArray::new(ZArray::new()))
                         .lookup_or_insert(Key::Str(name.clone()), Zval::Null)
                         .0
                 };
@@ -1705,7 +1706,7 @@ impl Vm {
                     let position = {
                         let mut properties = o.dyn_props.borrow_mut();
                         properties
-                            .get_or_insert_with(|| Box::new(ZArray::new()))
+                            .get_or_insert_with(|| BoxArray::new(ZArray::new()))
                             .lookup_or_insert(Key::Str(name.clone()), Zval::Null)
                             .0
                     };
@@ -3016,7 +3017,7 @@ impl Vm {
             for (k, v) in a.iter() {
                 out.set(k.clone(), Self::separate_clone_prop(&v));
             }
-            Box::new(out)
+            BoxArray::new(out)
         });
         if o.flags() & crate::object::oflags::PROPS_FROZEN != 0 {
             n.set_flag(crate::object::oflags::PROPS_FROZEN);

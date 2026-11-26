@@ -20,6 +20,7 @@ mod output_fd;
 pub mod paths;
 pub mod typecheck;
 
+use crate::array::{ArrayHandle, BoxArray};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -93,7 +94,7 @@ pub struct Call {
     pub closure: Option<ZObj>,
     pub args: Vec<Zval>,
     /// named args not matching a parameter (collected by variadics)
-    pub named: Option<Box<ZArray>>,
+    pub named: Option<BoxArray>,
     pub has_named: bool,
     /// `__call`/`__callStatic` trampoline: the original method name
     pub magic_name: Option<ZStr>,
@@ -189,7 +190,7 @@ pub struct Frame {
     pub flags: u32,
     pub path: Path,
     /// variables not in CVs (dynamic `$$x`, extract())
-    pub sym: Option<Box<ZArray>>,
+    pub sym: Option<BoxArray>,
     /// `sym` bucket count after the main frame's autoglobals exist and before
     /// its compiled variables. `get_defined_vars` emits that prefix, then the
     /// CVs, then symbols created later (`$GLOBALS` insertion order).
@@ -198,7 +199,7 @@ pub struct Frame {
     pub generator: Option<std::rc::Weak<crate::object::ZObject>>,
     /// foreach iterators by TMP slot
     pub iters: Vec<(u32, iter::FeIter)>,
-    pub named_extra: Option<Box<ZArray>>,
+    pub named_extra: Option<BoxArray>,
     /// line of the op that called into this frame (for internal frames)
     pub call_line: u32,
     /// `$this` of a constructor frame: if the ctor throws, Zend calls
@@ -1511,7 +1512,7 @@ impl Vm {
         if let Some(i) = slot {
             return update(&mut f.slots[i as usize]);
         }
-        let sym = f.sym.get_or_insert_with(|| Box::new(ZArray::new()));
+        let sym = f.sym.get_or_insert_with(|| BoxArray::new(ZArray::new()));
         let k = crate::array::Key::Str(ZStr::from_slice(name));
         let (p, _) = sym.lookup_or_insert(k, Zval::Undef);
         sym.update_at(p, update)
@@ -3130,7 +3131,7 @@ fn merge_autoglobal(dest: &mut ZArray, src: &ZArray) {
         let merged = if let Zval::Arr(s) = v.deref() {
             dest.update(&k, |value| {
                 if let Zval::Arr(d) = value {
-                    merge_autoglobal(std::rc::Rc::make_mut(d), &s);
+                    merge_autoglobal(ArrayHandle::make_mut(d), &s);
                     true
                 } else {
                     false

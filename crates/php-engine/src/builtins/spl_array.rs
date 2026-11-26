@@ -1,6 +1,7 @@
 //! SPL ArrayObject / ArrayIterator (`ext/spl/spl_array.c`).
 
 use crate::args::Arguments as CallArgs;
+use crate::array::{ArrayHandle, BoxArray};
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, this_obj};
@@ -19,7 +20,7 @@ const SPL_ARRAY_INT_MASK: i64 = 0xFFFF_0000;
 const SPL_ARRAY_CLONE_MASK: i64 = 0x0100_FFFF;
 
 pub struct SplArrayData {
-    pub(crate) storage: Rc<ZArray>,
+    pub(crate) storage: ArrayHandle,
     /// `intern->array` when it holds an object: with `SPL_ARRAY_USE_OTHER` the
     /// store is that ArrayObject's, otherwise the object's property table is
     /// the store (`SPL_ARRAY_IS_SELF` means this object itself).
@@ -41,7 +42,7 @@ impl SplArrayData {
         }
     }
 
-    fn new(storage: Rc<ZArray>, flags: i64, iterator_class: &str) -> Self {
+    fn new(storage: ArrayHandle, flags: i64, iterator_class: &str) -> Self {
         Self {
             storage,
             back: None,
@@ -55,7 +56,7 @@ impl SplArrayData {
 
 fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(SplArrayData::new(
-        Rc::new(ZArray::new()),
+        ArrayHandle::new(ZArray::new()),
         0,
         "ArrayIterator",
     )))
@@ -91,7 +92,7 @@ fn sorting_error(vm: &mut Vm) {
 /// Where `spl_array_get_hash_table` points.
 enum Store {
     /// an array owned by that object's `storage` field
-    Arr(ZObj, Rc<ZArray>),
+    Arr(ZObj, ArrayHandle),
     /// the object's property table
     Obj(ZObj),
 }
@@ -100,7 +101,7 @@ fn store(o: &ZObj) -> Store {
     let Some((storage, back, flags)) =
         with_data(o, |d| (d.storage.clone(), d.back.clone(), d.flags))
     else {
-        return Store::Arr(o.clone(), Rc::new(ZArray::new()));
+        return Store::Arr(o.clone(), ArrayHandle::new(ZArray::new()));
     };
     if flags & SPL_ARRAY_IS_SELF != 0 {
         return Store::Obj(o.clone());
@@ -179,7 +180,7 @@ fn write_back(obj: &ZObj, entries: &[(Key, Zval)]) {
         }
         order.push(k.clone());
     }
-    *obj.dyn_props.borrow_mut() = (!dyn_props.is_empty()).then(|| Box::new(dyn_props));
+    *obj.dyn_props.borrow_mut() = (!dyn_props.is_empty()).then(|| BoxArray::new(dyn_props));
     *obj.prop_order.borrow_mut() = Some(order);
 }
 
@@ -192,10 +193,10 @@ fn visible(k: &Key) -> bool {
 }
 
 /// `spl_array_get_hash_table` as an array (a copy when the store is an object).
-pub(crate) fn store_array(o: &ZObj) -> Rc<ZArray> {
+pub(crate) fn store_array(o: &ZObj) -> ArrayHandle {
     match store(o) {
         Store::Arr(_, a) => a,
-        Store::Obj(obj) => Rc::new(obj_table(&obj)),
+        Store::Obj(obj) => ArrayHandle::new(obj_table(&obj)),
     }
 }
 
@@ -262,7 +263,7 @@ fn obj_set(obj: &ZObj, key: &Key, v: Zval) {
         return;
     }
     let mut d = obj.dyn_props.borrow_mut();
-    d.get_or_insert_with(|| Box::new(ZArray::new()))
+    d.get_or_insert_with(|| BoxArray::new(ZArray::new()))
         .set(key.clone(), v);
 }
 
@@ -357,7 +358,7 @@ fn store_entries(o: &ZObj) -> Vec<(Key, Zval)> {
 fn apply_sorted(o: &ZObj, entries: Vec<(Key, Zval)>) {
     match store(o) {
         Store::Arr(owner, _) => {
-            let mut pending = Some(Rc::new(ZArray::from_entries(entries)));
+            let mut pending = Some(ArrayHandle::new(ZArray::from_entries(entries)));
             let old = with_data(&owner, |d| {
                 std::mem::replace(&mut d.storage, pending.take().unwrap())
             });
@@ -731,9 +732,9 @@ pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
     })?;
     let flags = flags & SPL_ARRAY_CLONE_MASK;
     let (storage, back) = if flags & SPL_ARRAY_IS_SELF != 0 {
-        (Rc::new(ZArray::new()), None)
+        (ArrayHandle::new(ZArray::new()), None)
     } else if o.ce().is_subclass_of_name(b"arrayobject") {
-        (Rc::new((*store_array(o)).clone()), None)
+        (ArrayHandle::new((*store_array(o)).clone()), None)
     } else {
         (storage, Some(back.unwrap_or_else(|| o.clone())))
     };
@@ -957,15 +958,15 @@ fn set_array(vm: &mut Vm, o: &ZObj, array: &Zval, flags: i64, just_array: bool) 
         return;
     }
     let mut ar_flags = flags & !SPL_ARRAY_INT_MASK;
-    let empty = Rc::new(ZArray::new());
+    let empty = ArrayHandle::new(ZArray::new());
     let (storage, back) = match array.deref() {
         Zval::Arr(a) => {
             // array.deref() is this operation's temporary owner. Zend reuses
             // only an otherwise unique argument table; shared input is duped.
-            let storage = if Rc::strong_count(&a) == 2 {
+            let storage = if ArrayHandle::strong_count(&a) == 2 {
                 a
             } else {
-                Rc::new((*a).clone())
+                ArrayHandle::new((*a).clone())
             };
             (storage, None)
         }
@@ -1336,14 +1337,14 @@ fn serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
             buf.push(b';');
         }
         buf.extend_from_slice(b"m:");
-        super::serialize::ser_value(vm, buf, &Zval::Arr(Rc::new(members)));
+        super::serialize::ser_value(vm, buf, &Zval::Arr(ArrayHandle::new(members)));
     });
     Zval::Str(s)
 }
 
 /// `object_properties_load`: match the mangled name, else a public property by
 /// plain name, else a dynamic property.
-fn load_members(vm: &mut Vm, o: &ZObj, members: &Rc<ZArray>) {
+fn load_members(vm: &mut Vm, o: &ZObj, members: &ArrayHandle) {
     let ce = o.ce().clone();
     for (k, v) in members.iter() {
         let (key, name) = match &*k {
@@ -1379,7 +1380,7 @@ fn load_members(vm: &mut Vm, o: &ZObj, members: &Rc<ZArray>) {
             return;
         }
         let mut d = o.dyn_props.borrow_mut();
-        d.get_or_insert_with(|| Box::new(ZArray::new()))
+        d.get_or_insert_with(|| BoxArray::new(ZArray::new()))
             .set(key, v.clone());
     }
 }
@@ -1420,7 +1421,7 @@ fn unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if flags & SPL_ARRAY_IS_SELF != 0 {
             with_data(&o, |d| {
                 d.flags = (d.flags & !SPL_ARRAY_CLONE_MASK) | (flags & SPL_ARRAY_CLONE_MASK);
-                d.storage = Rc::new(ZArray::new());
+                d.storage = ArrayHandle::new(ZArray::new());
                 d.back = None;
             });
         } else {
@@ -1479,7 +1480,7 @@ fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     } else {
         back_zval(&o)
     });
-    a.push(Zval::Arr(Rc::new(vm.object_std_props(&o, false))));
+    a.push(Zval::Arr(ArrayHandle::new(vm.object_std_props(&o, false))));
     a.push(
         match with_data(&o, |d| d.iterator_class.clone())
             .unwrap_or_else(|| Rc::from("ArrayIterator"))
@@ -1488,7 +1489,7 @@ fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
             c => Zval::Str(ZStr::new(c.as_bytes().to_vec())),
         },
     );
-    Zval::Arr(Rc::new(a))
+    Zval::Arr(ArrayHandle::new(a))
 }
 
 fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1528,7 +1529,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     });
     if flags & SPL_ARRAY_IS_SELF != 0 {
         with_data(&o, |d| {
-            d.storage = Rc::new(ZArray::new());
+            d.storage = ArrayHandle::new(ZArray::new());
             d.back = None;
         });
     } else {
@@ -1655,7 +1656,7 @@ fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         let key = ZStr::new([&[0u8][..], name.as_bytes(), &[0u8][..], b"storage"].concat());
         arr.set(Key::Str(key), back_zval(&o));
     }
-    Zval::Arr(Rc::new(arr))
+    Zval::Arr(ArrayHandle::new(arr))
 }
 
 // ---- ArrayIterator methods ------------------------------------------------------------------

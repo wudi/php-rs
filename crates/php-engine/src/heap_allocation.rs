@@ -169,6 +169,33 @@ impl Drop for Allocation {
     }
 }
 
+/// A fixed small header, separate from the replaceable PHP payload it owns.
+pub(crate) struct FixedHeader<const REQUEST: usize>(BufferAllocation);
+
+impl<const REQUEST: usize> FixedHeader<REQUEST> {
+    pub(crate) const fn unowned() -> Self {
+        Self(BufferAllocation::legacy())
+    }
+    pub(crate) fn new() -> Self {
+        let allocation = BufferAllocation::new();
+        if allocation.active() {
+            crate::mem::charge_header(REQUEST, allocation.state & 255 == 3);
+        }
+        Self(allocation)
+    }
+    pub(crate) fn physical_scope(&self) -> crate::mem::OwnedAllocationScope {
+        crate::mem::owned_header_scope(self.0.state > 1, REQUEST)
+    }
+}
+
+impl<const REQUEST: usize> Drop for FixedHeader<REQUEST> {
+    fn drop(&mut self) {
+        if self.0.active() {
+            crate::mem::release_header(REQUEST, self.0.state & 255 == 3);
+        }
+    }
+}
+
 /// A move-only four-byte reference ticket fits its existing tail space.
 pub(crate) struct ReferenceAllocation {
     index: u32,

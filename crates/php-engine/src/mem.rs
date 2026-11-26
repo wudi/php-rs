@@ -209,9 +209,15 @@ pub(crate) fn owned_allocation_scope(owned: bool) -> OwnedAllocationScope {
 // Layout-only Rust metadata must not change the legacy shadow's PHP request.
 // The physical allocation still supplies its kind and lifetime independently.
 pub(crate) fn owned_string_header_scope(owned: bool) -> OwnedAllocationScope {
+    owned_header_scope(owned, crate::heap_allocation::STRING_HEADER_REQUEST)
+}
+
+pub(crate) fn owned_header_scope(owned: bool, request: usize) -> OwnedAllocationScope {
     let scope = owned_allocation_scope(owned);
     #[cfg(feature = "heap-accounting-shadow")]
-    OBSERVED_REQUEST.with(|next| next.set(crate::heap_allocation::STRING_HEADER_REQUEST));
+    OBSERVED_REQUEST.with(|next| next.set(request));
+    #[cfg(not(feature = "heap-accounting-shadow"))]
+    let _ = request;
     scope
 }
 

@@ -13,6 +13,7 @@
 //! descriptor on the explicit `pg_lo_close()`.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::BoxArray;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
@@ -2094,7 +2095,7 @@ fn fetch_hash(vm: &mut Vm, args: &mut CallArgs, result_type: i64, into_object: b
     let has_set = ce.magic.set.is_some();
     if ce.defaults.borrow().is_empty() && !has_set {
         // a plain stdClass: the dataset *is* the property table
-        *o.dyn_props.borrow_mut() = Some(Box::new(row_arr));
+        *o.dyn_props.borrow_mut() = Some(BoxArray::new(row_arr));
     } else {
         for (k, v) in row_arr.iter() {
             let name = match &*k {

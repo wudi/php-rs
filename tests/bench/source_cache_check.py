@@ -83,6 +83,7 @@ CORPUS = (
     'functions/generator_manual.php', 'arrays/destructuring.php',
     'arrays/multisort.php', 'arrays/in_place.php',
     'arrays/merge_recursive_and_map_refs.php', 'reflection/property_defaults.php',
+    'arrays/owned_header_lifecycle.php',
     'reflection/default_value_format.php', 'reflection/trait_aliases.php',
     'reflection/interface_order.php', 'closures/fcc_constexpr.php',
 )

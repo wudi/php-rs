@@ -4,6 +4,7 @@
 //! suite asserts `PharException` text byte for byte.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -854,7 +855,7 @@ fn get_metadata(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     v
 }
 
-fn metadata_options(vm: &mut Vm, args: &mut CallArgs) -> Option<Rc<crate::array::ZArray>> {
+fn metadata_options(vm: &mut Vm, args: &mut CallArgs) -> Option<ArrayHandle> {
     if has_arg(args, 0) && !arg(args, 0).is_null() {
         let v = arg(args, 0);
         let _ = vm;

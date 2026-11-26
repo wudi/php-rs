@@ -10,6 +10,7 @@
 //! match PHP.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int, c_long, c_void};
@@ -1173,7 +1174,7 @@ fn set_option_share(e: &mut Easy2<CurlData>, value: &Zval) -> curl_sys::CURLcode
     code
 }
 
-fn build_mime(e: &mut Easy2<CurlData>, vm: &mut Vm, value: &Zval, arr: &Rc<ZArray>) -> bool {
+fn build_mime(e: &mut Easy2<CurlData>, vm: &mut Vm, value: &Zval, arr: &ArrayHandle) -> bool {
     let _ = value;
     let mime = unsafe { curl_mime_init(e.raw()) };
     if mime.is_null() {
@@ -1200,7 +1201,7 @@ fn build_mime(e: &mut Easy2<CurlData>, vm: &mut Vm, value: &Zval, arr: &Rc<ZArra
     true
 }
 
-fn fill_mime(vm: &mut Vm, mime: *mut curl_mime, arr: &Rc<ZArray>) -> bool {
+fn fill_mime(vm: &mut Vm, mime: *mut curl_mime, arr: &ArrayHandle) -> bool {
     for (k, v) in arr.iter() {
         let name = match &*k {
             Key::Int(i) => i.to_string(),

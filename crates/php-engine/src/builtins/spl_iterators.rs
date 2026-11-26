@@ -5,6 +5,7 @@
 //! Both forward their work to the wrapped inner iterator by name.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::pcre::Pce;
@@ -93,7 +94,7 @@ pub(crate) struct DitData {
     caching_flags: i64,
     zstr: Option<ZStr>,
     zchildren: Zval,
-    zcache: Rc<ZArray>,
+    zcache: ArrayHandle,
     /// AppendIterator's internal ArrayIterator
     zarrayit: Option<ZObj>,
     /// AppendIterator's cursor into `zarrayit`
@@ -134,7 +135,7 @@ impl DitData {
             caching_flags: 0,
             zstr: None,
             zchildren: Zval::Undef,
-            zcache: Rc::new(ZArray::new()),
+            zcache: ArrayHandle::new(ZArray::new()),
             zarrayit: None,
             append_pos: 0,
             inner_h: None,
@@ -421,7 +422,7 @@ fn dit_construct(vm: &mut Vm, args: &mut CallArgs, dit_type: i32) {
             }
             with_dit(&this, |d| {
                 d.caching_flags |= flags & CIT_PUBLIC;
-                d.zcache = Rc::new(ZArray::new());
+                d.zcache = ArrayHandle::new(ZArray::new());
             });
         }
         DIT_REGEX | DIT_RECURSIVE_REGEX => {
@@ -910,7 +911,7 @@ fn caching_next(vm: &mut Vm, this: &ZObj) {
         with_dit(this, |d| {
             let mut arr = (*d.zcache).clone();
             arr.set(k, data.deref());
-            d.zcache = Rc::new(arr);
+            d.zcache = ArrayHandle::new(arr);
         });
     }
     let dit_type = with_dit(this, |d| d.dit_type).unwrap_or(DIT_UNKNOWN);
@@ -968,7 +969,7 @@ fn caching_rewind(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     };
     with_dit(&o, |d| {
         dit_rewind(vm, d);
-        d.zcache = Rc::new(ZArray::new());
+        d.zcache = ArrayHandle::new(ZArray::new());
     });
     caching_next(vm, &o);
     Zval::Null
@@ -1053,7 +1054,7 @@ fn caching_offset_set(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     with_dit(&o, |d| {
         let mut arr = (*d.zcache).clone();
         arr.set(key, val);
-        d.zcache = Rc::new(arr);
+        d.zcache = ArrayHandle::new(arr);
     });
     Zval::Null
 }
@@ -1091,7 +1092,7 @@ fn caching_offset_unset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     with_dit(&o, |d| {
         let mut arr = (*d.zcache).clone();
         arr.remove(&key);
-        d.zcache = Rc::new(arr);
+        d.zcache = ArrayHandle::new(arr);
     });
     Zval::Null
 }
@@ -1150,7 +1151,7 @@ fn caching_set_flags(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     with_dit(&o, |d| {
         if flags & CIT_FULL_CACHE != 0 && d.caching_flags & CIT_FULL_CACHE == 0 {
-            d.zcache = Rc::new(ZArray::new());
+            d.zcache = ArrayHandle::new(ZArray::new());
         }
         d.caching_flags = (d.caching_flags & !CIT_PUBLIC) | (flags & CIT_PUBLIC);
     });
@@ -1247,11 +1248,11 @@ fn infinite_next(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 
 // ---- AppendIterator -------------------------------------------------------------------------
 
-fn append_storage(d: &DitData) -> Rc<ZArray> {
+fn append_storage(d: &DitData) -> ArrayHandle {
     d.zarrayit
         .as_ref()
         .map(super::spl_array::store_array)
-        .unwrap_or_else(|| Rc::new(ZArray::new()))
+        .unwrap_or_else(|| ArrayHandle::new(ZArray::new()))
 }
 
 fn append_push(d: &DitData, v: Zval) {

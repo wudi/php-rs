@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::rc::{Rc, Weak};
 
 use super::{BuiltinClass, arg, has_arg};
@@ -1954,7 +1955,7 @@ fn clone_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
     } else {
-        Rc::new(ZArray::new())
+        ArrayHandle::new(ZArray::new())
     };
     // `zend_get_executed_scope` skips internal frames (array_map, this
     // function) and uses the user frame that created the call. A first-class

@@ -1,6 +1,7 @@
 //! Errors and exceptions (`zend_error`, `php_error_cb`, `zend_exceptions.c`,
 //! `zend_fetch_debug_backtrace`).
 
+use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::{Vm, fflags};
@@ -80,11 +81,11 @@ fn clear_trace_args(o: &ZObj) {
     let Some(Zval::Arr(trace)) = p.get_mut(EX_TRACE) else {
         return;
     };
-    let trace = Rc::make_mut(trace);
+    let trace = ArrayHandle::make_mut(trace);
     for position in 0..trace.used() {
         let displaced = trace.update_entry_at(position, |_, frame| {
             if let Zval::Arr(f) = frame {
-                let f = Rc::make_mut(f);
+                let f = ArrayHandle::make_mut(f);
                 if let Some(position) = f.find_str_pos(b"args") {
                     return Some(f.replace_at(position, Zval::new_arr()));
                 }
@@ -557,7 +558,7 @@ impl Vm {
         let Some(Zval::Arr(trace)) = props.get_mut(EX_TRACE) else {
             return;
         };
-        let trace = Rc::make_mut(trace);
+        let trace = ArrayHandle::make_mut(trace);
         if !trace.is_empty() {
             trace.remove_at(0);
         }
@@ -1353,7 +1354,7 @@ pub fn trace_to_bytes(vm: &mut Vm, trace: &ZArray) -> Vec<u8> {
     s
 }
 
-fn build_trace_string(vm: &mut Vm, s: &mut Vec<u8>, fr: &Rc<ZArray>, num: usize) {
+fn build_trace_string(vm: &mut Vm, s: &mut Vec<u8>, fr: &ArrayHandle, num: usize) {
     s.extend_from_slice(format!("#{num} ").as_bytes());
     match fr.get_str(b"file").as_deref() {
         Some(Zval::Str(f)) => {

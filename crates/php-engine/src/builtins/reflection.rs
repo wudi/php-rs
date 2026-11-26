@@ -1,6 +1,7 @@
 //! Native reflection support (`ext/reflection/php_reflection.c`).
 
 use crate::args::Arguments as CallArgs;
+use crate::array::{ArrayHandle, BoxArray};
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
@@ -1202,7 +1203,7 @@ fn rref_from_array_element(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // a directly self-referential array keeps rc=1 after duplication
     if r.refcount() == 1 {
         let inner = r.get();
-        if !matches!(inner, Zval::Arr(x) if Rc::ptr_eq(&x, &a)) {
+        if !matches!(inner, Zval::Arr(x) if ArrayHandle::ptr_eq(&x, &a)) {
             return Zval::Null;
         }
     }
@@ -7248,7 +7249,7 @@ fn attribute_object_ex(
             call.this = Some(o.clone());
         }
         if !named.is_empty() {
-            call.named = Some(Box::new(named));
+            call.named = Some(BoxArray::new(named));
         }
         // `zend_get_attribute_object` pushes a dummy user frame for the
         // declaration site, so traces show where the attribute occurs; its

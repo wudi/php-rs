@@ -6,6 +6,7 @@
 
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use crate::array::Key;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -354,7 +355,7 @@ fn resolve_algo(a: &CallArgs, i: usize) -> Option<Algo> {
     }
 }
 
-fn options_arg(a: &CallArgs, i: usize) -> Option<std::rc::Rc<crate::array::ZArray>> {
+fn options_arg(a: &CallArgs, i: usize) -> Option<ArrayHandle> {
     match a.get(i).map(|v| v.deref()) {
         Some(Zval::Arr(x)) => Some(x),
         _ => None,

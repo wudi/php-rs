@@ -5,6 +5,7 @@
 //! other removals are seen live.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::{ArrayHandle, BoxArray};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -476,7 +477,7 @@ fn valid(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 
 fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_dll(vm) else {
-        return Zval::Arr(Rc::new(ZArray::new()));
+        return Zval::Arr(ArrayHandle::new(ZArray::new()));
     };
     let mut a = vm.object_to_array(&o, true);
     let (flags, elems) = with_dll(&o, |d| {
@@ -484,12 +485,12 @@ fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         for (_, v) in &d.items {
             e.push(v.clone());
         }
-        (d.flags, Rc::new(e))
+        (d.flags, ArrayHandle::new(e))
     })
-    .unwrap_or((0, Rc::new(ZArray::new())));
+    .unwrap_or((0, ArrayHandle::new(ZArray::new())));
     a.set(mangled(b"flags"), Zval::Long(flags));
     a.set(mangled(b"dllist"), Zval::Arr(elems));
-    Zval::Arr(Rc::new(a))
+    Zval::Arr(ArrayHandle::new(a))
 }
 
 /// `spl_set_private_debug_info_property(SplDoublyLinkedList, ...)`.
@@ -581,15 +582,15 @@ fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         for (_, v) in &d.items {
             e.push(v.clone());
         }
-        (d.flags, Rc::new(e))
+        (d.flags, ArrayHandle::new(e))
     })
-    .unwrap_or((0, Rc::new(ZArray::new())));
-    let members = Rc::new(vm.object_to_array(&o, false));
+    .unwrap_or((0, ArrayHandle::new(ZArray::new())));
+    let members = ArrayHandle::new(vm.object_to_array(&o, false));
     let mut out = ZArray::new();
     out.set(Key::Int(0), Zval::Long(flags));
     out.set(Key::Int(1), Zval::Arr(elems));
     out.set(Key::Int(2), Zval::Arr(members));
-    Zval::Arr(Rc::new(out))
+    Zval::Arr(ArrayHandle::new(out))
 }
 
 fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -625,7 +626,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// `object_properties_load`: match the stored (mangled) name, else a public
 /// property by plain name, else a dynamic property.
-fn load_members(o: &ZObj, members: &Rc<ZArray>) {
+fn load_members(o: &ZObj, members: &ArrayHandle) {
     let ce = o.ce().clone();
     for (k, v) in members.iter() {
         let Key::Str(s) = &*k else { continue };
@@ -637,7 +638,7 @@ fn load_members(o: &ZObj, members: &Rc<ZArray>) {
             Some(info) => o.props.borrow_mut()[info.slot as usize] = v.clone(),
             None => {
                 let mut d = o.dyn_props.borrow_mut();
-                d.get_or_insert_with(|| Box::new(ZArray::new()))
+                d.get_or_insert_with(|| BoxArray::new(ZArray::new()))
                     .set(Key::Str(s.clone()), v.clone());
             }
         }

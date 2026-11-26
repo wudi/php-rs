@@ -8,6 +8,7 @@
 //! `sqlite3.rs`.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -1520,7 +1521,7 @@ fn call_fetch_constructor(
 ) {
     let args = match args.map(|a| a.deref()) {
         Some(Zval::Arr(a)) => a,
-        _ => Rc::new(ZArray::new()),
+        _ => ArrayHandle::new(ZArray::new()),
     };
     vm.call_method_func_named(obj.clone(), ctor, &args);
 }
@@ -2529,7 +2530,7 @@ fn do_fetch(
                     match super::serialize::unserialize_with_options(
                         vm,
                         &bytes,
-                        Some(&Rc::new({
+                        Some(&ArrayHandle::new({
                             let mut a = ZArray::new();
                             a.push(Zval::Str(class.name.clone()));
                             a
@@ -2617,12 +2618,12 @@ fn do_fetch(
         match how {
             fetch::ASSOC => {
                 if let Zval::Arr(a) = &mut ret {
-                    Rc::make_mut(a).set(Key::from_zstr(&name), val);
+                    ArrayHandle::make_mut(a).set(Key::from_zstr(&name), val);
                 }
             }
             fetch::BOTH | fetch::USE_DEFAULT => {
                 if let Zval::Arr(a) = &mut ret {
-                    let a = Rc::make_mut(a);
+                    let a = ArrayHandle::make_mut(a);
                     a.set(Key::from_zstr(&name), val.clone());
                     if a.get_int(i as i64).is_none() {
                         a.set(Key::Int(i as i64), val);
@@ -2631,7 +2632,7 @@ fn do_fetch(
             }
             fetch::NAMED => {
                 if let Zval::Arr(a) = &mut ret {
-                    let a = Rc::make_mut(a);
+                    let a = ArrayHandle::make_mut(a);
                     let key = Key::from_zstr(&name);
                     match a.query(&key, Zval::clone) {
                         None => {
@@ -2653,7 +2654,7 @@ fn do_fetch(
             }
             fetch::NUM => {
                 if let Zval::Arr(a) = &mut ret {
-                    Rc::make_mut(a).push(val);
+                    ArrayHandle::make_mut(a).push(val);
                 }
             }
             fetch::CLASS | fetch::OBJ | fetch::INTO => {
