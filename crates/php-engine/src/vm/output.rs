@@ -1,8 +1,11 @@
 //! Output layer (`main/output.c`): buffering levels and the real stdout.
 
+#![forbid(unsafe_code)]
+
 use std::io::Write;
 
 use super::{ObBuffer, Vm};
+use crate::byte_buffer::ByteBuffer;
 use crate::zval::{ZStr, Zval};
 
 /// Where `Vm::out` writes: the process stdout, or a buffer a worker thread
@@ -150,7 +153,12 @@ impl Vm {
         if free <= b.len() {
             let grow = initbuf(buf.chunk_size).max(initbuf(b.len() - free));
             // this is `safe_erealloc` of a raw buffer, not a zend_string
-            crate::mem::raw_next();
+            // A moved/cleaned buffer has no allocation yet. Reallocation of
+            // an existing buffer retains its raw kind without arming a marker
+            // that could be consumed by a later unrelated allocation.
+            if size == 0 {
+                crate::mem::raw_next();
+            }
             buf.data.reserve_exact(size + grow - used);
         }
         buf.data.extend_from_slice(b);
@@ -181,7 +189,7 @@ impl Vm {
     /// `fclose(STDOUT)` closed fd 1: the reference's later write(2) calls fail
     /// and the bytes never reach the terminal.
     pub fn stdout_is_closed(&self) -> bool {
-        (unsafe { libc::fcntl(1, libc::F_GETFD) }) == -1
+        super::output_fd::stdout_is_closed()
     }
 
     /// The real SAPI write: records where output started, then writes.
@@ -601,7 +609,7 @@ impl Vm {
     }
 
     /// Pop the top buffer, optionally flushing its contents down.
-    pub fn ob_end(&mut self, flush: bool) -> Option<Vec<u8>> {
+    pub fn ob_end(&mut self, flush: bool) -> Option<ByteBuffer> {
         let level = self.ob.len().checked_sub(1)?;
         let data = std::mem::take(&mut self.ob[level].data);
         let out = self.ob_apply_handler(level, &data, OB_FINAL | if flush { 0 } else { OB_CLEAN });
@@ -623,10 +631,10 @@ impl Vm {
         // `php_output_handler_init`: a raw `emalloc`, no zend_string header
         crate::mem::raw_next();
         self.ob.push(ObBuffer {
-            data: Vec::with_capacity(init),
+            data: ByteBuffer::with_capacity(init),
             callback,
             chunk_size,
-            flags,
+            flags: flags as i32,
             name,
             disabled: false,
             #[cfg(feature = "ext-zlib")]
@@ -670,4 +678,49 @@ fn same_header_name(a: &[u8], b: &[u8]) -> bool {
 
 fn find_sub(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(test)]
+mod output_buffer_tests {
+    use super::*;
+
+    #[test]
+    fn raw_buffer_growth_does_not_reclassify_the_next_string_header() {
+        let mut vm = Vm::new();
+        vm.ob_start(None, 0, 112, ZStr::from("default output handler"));
+        crate::mem::calibrate();
+        let before = crate::mem::usage_now();
+        let ordinary = ZStr::new(Vec::new());
+        let ordinary_charge = crate::mem::usage_now() - before;
+        drop(ordinary);
+        vm.output_write(&[b'x'; 17000]);
+        assert_eq!(vm.ob[0].data.capacity(), 32768);
+        let before = crate::mem::usage_now();
+        let following = ZStr::new(Vec::new());
+        assert_eq!(crate::mem::usage_now() - before, ordinary_charge);
+        drop(following);
+        vm.ob_discard_all();
+    }
+
+    #[test]
+    fn returned_output_payload_cannot_debit_a_later_request() {
+        let mut vm = Vm::new();
+        vm.ob_start(None, 0, 112, ZStr::from("default output handler"));
+        vm.output_write(b"retained output");
+        let old = vm.ob_end(false).unwrap();
+        let capacity = old.capacity();
+        drop(vm);
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let before = crate::mem::usage_now();
+        crate::mem::raw_next();
+        let current = crate::byte_buffer::ByteBuffer::with_capacity(capacity);
+        let live = crate::mem::usage_now();
+        assert!(live > before);
+        assert_eq!(&old[..], b"retained output");
+        drop(old);
+        assert_eq!(crate::mem::usage_now(), live);
+        drop(current);
+        assert_eq!(crate::mem::usage_now(), before);
+    }
 }

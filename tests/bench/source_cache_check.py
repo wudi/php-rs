@@ -48,6 +48,7 @@ echo __FILE__, "\\n";
 
 
 CORPUS = (
+    'output/owned_buffer_lifecycle.php',
     'oop/traits.php', 'oop/inheritance.php', 'oop/trait_abstract_satisfied.php',
     'oop/static_cell_location_reentry.php', 'oop/temporary_location_cleanup.php',
     'oop/declared_location_reentry.php', 'oop/dynamic_location_reentry.php',

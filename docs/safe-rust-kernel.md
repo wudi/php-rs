@@ -1331,6 +1331,119 @@ Saved checkpoint-23 executable SHA-256 values: macOS
 `af449c423fc5a8b29d5dad528bdc15851e77162073e1190d1d88580b27ec2566`, Linux
 `472c5ec2c6a5cc51364fcbc81d07b3f3de347936537673df112a7cdd74b1e3bf`.
 
+Checkpoint 24 migrates the raw payload stored by every `ObBuffer` to
+`ByteBuffer`, including allocation, growth, cleanup, handler moves and the bytes
+returned by `ob_end`. The output layer now forbids unsafe code. Its sole native
+`fcntl(F_GETFD)` query lives in `vm/output_fd.rs`, whose only exception is that
+OS ABI call; it accepts a descriptor integer and accesses no Rust-owned memory.
+This removes no allocator-header unsafe by itself: it removes another payload
+family's dependence on those headers.
+
+The owner ticket adds eight bytes to the payload wrapper. Zend stores output
+handler flags as C `int` (`main/php_output.h`); using `i32` for the stored field
+recovers padding, preserving the existing 88-byte default-provider / 80-byte
+reduced-provider `ObBuffer` stride on 64-bit targets. Compile-time assertions
+protect both layouts. The PHP-facing input remains `i64` and truncates into the
+stored flags as the reference's C call does. Existing status flag masking is
+unchanged. Allocation sizes and the 4 KiB/16 KiB growth policy remain unchanged.
+
+Two regression tests failed on checkpoint 23 before this change and pass with
+owned buffers. First, calling `raw_next()` before an existing Vec reallocation
+left a marker for an unrelated later allocation: a following ordinary string
+header was charged 20 bytes rather than its normal 36. Existing buffers now
+retain raw provenance through their owner ticket; only a zero-capacity buffer
+arms the marker. Second, dropping returned output bytes after a request reset
+incorrectly debited the next request by the old capacity. The returned
+`ByteBuffer` retains its request epoch and cannot charge or debit a later heap.
+
+`owned_buffer_lifecycle.php` compares binary snapshots, nested buffers, chunked
+callbacks, cleanup and returned raw content with pinned PHP. The same case is
+included in the repeated HTTP source-cache corpus. Callback-produced Vecs,
+`Out::Capture`, stderr and SAPI capture buffers still use transitional accounting;
+they are separate remaining families. The global allocator and cross-stack fiber
+ownership also remain unfinished.
+
+Checkpoint 24 macOS validation passed all 1076 local differential cases,
+862 workspace tests (two ignored), 182 engine tests with shadow accounting,
+17 optimized native-extension ABI tests and 131 cross-request HTTP responses.
+Default release, tests and reduced-provider checks compiled without warnings.
+Using the same PHPT harness and corpus, checkpoint 23 and 24 both report output
+75/0/20/0 and zlib 141/3/18/0 (passed/failed/skipped/stale); every per-test verdict
+is unchanged. The three zlib failures are existing baseline discrepancies.
+
+Two sequential macOS best-of-five benchmark pairs measured ns/iteration below.
+`output_buffer` repeatedly appends eight bytes to one growing raw buffer and checks
+its returned length. No builds or suites ran during these measurements.
+
+| Benchmark | Checkpoint 23, first / repeat | Checkpoint 24, first / repeat |
+| --- | ---: | ---: |
+| empty_loop | 16.61 / 17.05 | 16.79 / 16.60 |
+| func_call | 151.48 / 150.42 | 152.45 / 149.57 |
+| array_access | 56.45 / 55.51 | 55.50 / 54.63 |
+| array_write | 76.89 / 76.60 | 76.15 / 75.94 |
+| reference_array_write | 122.55 / 121.00 | 122.87 / 121.11 |
+| prop_access | 54.98 / 55.69 | 53.64 / 54.09 |
+| prop_write | 74.79 / 75.27 | 73.95 / 75.65 |
+| prop_dimension_write | 190.21 / 189.54 | 188.93 / 187.80 |
+| dynamic_prop_write | 103.90 / 103.25 | 101.99 / 100.90 |
+| static_prop_write | 131.69 / 132.79 | 133.07 / 131.84 |
+| gc_cycles | 2951.40 / 2907.00 | 2960.40 / 2899.70 |
+| array_gc_cycles | 1584.10 / 1547.50 | 1572.30 / 1556.60 |
+| native_declared_reference | 196.25 / 196.19 | 198.04 / 197.16 |
+| weakmap_access | 144.91 / 141.66 | 143.43 / 140.94 |
+| weakmap_reference_write | 160.75 / 161.06 | 160.25 / 158.76 |
+| reference_churn | 81.75 / 80.65 | 80.24 / 80.03 |
+| string_concat | 142.40 / 143.28 | 143.50 / 141.96 |
+| string_churn | 281.44 / 280.85 | 278.67 / 275.55 |
+| string_copy | 30.18 / 29.62 | 30.33 / 32.60 |
+| string_cow | 183.38 / 183.27 | 185.03 / 183.65 |
+| fiber_switch | 590.28 / 586.04 | 588.83 / 593.20 |
+| string_ascii | 487.05 / 478.43 | 476.21 / 477.96 |
+| output_buffer | 33.63 / 34.75 | 33.19 / 33.23 |
+
+The affected append benchmark is about 1–4% faster in these pairs; these samples
+establish no general speedup. Shared string copy varies from roughly unchanged
+to 10% slower in the repeat, while the output migration does not change its
+implementation. Other differences are mostly a few percent or smaller.
+
+Three CLI RSS samples of the same 80,000-byte output workload were
+24772608–24821760 bytes before and 24641536–24788992 after. Modeled live-buffer
+usage above the starting point changes from 82156 to 82172 bytes, consistent with
+the corrected 16-byte raw-marker classification difference; holding the returned
+PHP string is 82148 bytes in both, and the final retained delta is 192 in both.
+Pinned PHP reports 82176/82048/128 bytes for those three deltas. These are
+within-engine comparisons, not a claim of exact Zend heap parity.
+
+Linux checkpoint 24 passed 182 optimized engine tests with shadow accounting,
+131 cross-request responses and 46 focused output/memory/WeakMap/SPL/string
+cases, including fatal bytes and exit codes. Release and optimized tests compiled
+without warnings. One sequential best-of-seven pair measured ns/iteration:
+
+| Benchmark | Checkpoint 23 | Checkpoint 24 |
+| --- | ---: | ---: |
+| empty_loop | 17.14 | 17.39 |
+| gc_cycles | 2703.11 | 2751.61 |
+| weakmap_access | 141.41 | 141.69 |
+| weakmap_reference_write | 154.45 | 157.65 |
+| reference_churn | 65.70 | 66.97 |
+| string_concat | 125.85 | 127.46 |
+| string_churn | 257.92 | 259.49 |
+| string_copy | 32.28 | 32.27 |
+| string_cow | 158.21 | 152.93 |
+| fiber_switch | 583.34 | 579.16 |
+| string_ascii | 428.51 | 428.57 |
+| output_buffer | 41.68 | 42.39 |
+
+Output appends are about 1.7% slower in this Linux pair. Other differences are
+roughly 0–3%; these single pairs do not establish a durable trend. Three Linux
+per-child peak RSS samples (getrusage, converted from KiB) were
+40624128–40628224 bytes before and 40558592–40574976 after. Modeled deltas match
+the macOS measurements, including the corrected 16-byte live-buffer difference.
+
+Saved checkpoint-24 executable SHA-256 values: macOS
+`52fc2a719efc08c44b64944199eb74b3632c31a68aff37c08de7a31467032998`, Linux
+`1181432d005f2bfd22541694db717f4b0c7751da93b3fb9c8c4a771e09a82e07`.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

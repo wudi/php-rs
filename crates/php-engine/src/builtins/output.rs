@@ -312,7 +312,7 @@ fn ob_get_status(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 flags |= 0x2000;
             }
         }
-        a.set(Key::from("flags"), Zval::Long(flags & 0xffff));
+        a.set(Key::from("flags"), Zval::Long(i64::from(flags & 0xffff)));
         a.set(Key::from("level"), Zval::Long(level as i64));
         a.set(Key::from("chunk_size"), Zval::Long(b.chunk_size as i64));
         // `handler->buffer.size`: the real capacity, grown in whole

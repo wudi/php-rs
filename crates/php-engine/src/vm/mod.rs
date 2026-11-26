@@ -16,6 +16,7 @@ mod native_stack;
 pub mod objects;
 pub mod ops;
 pub mod output;
+mod output_fd;
 pub mod paths;
 pub mod typecheck;
 
@@ -321,10 +322,11 @@ pub struct BuiltinConstants {
 
 /// Output buffer level (`ob_start`).
 pub struct ObBuffer {
-    pub data: Vec<u8>,
+    pub data: crate::byte_buffer::ByteBuffer,
     pub callback: Option<Zval>,
     pub chunk_size: usize,
-    pub flags: i64,
+    /// Zend's handler flags are a C int; the input API still accepts a PHP long.
+    pub flags: i32,
     pub name: ZStr,
     /// PHP_OUTPUT_HANDLER_DISABLED: a handler that threw is no longer called
     pub disabled: bool,
@@ -333,6 +335,16 @@ pub struct ObBuffer {
     #[cfg(feature = "ext-zlib")]
     pub gz_ctx: Option<Box<crate::builtins::zlib_ob::ObCtx>>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    // The inline buffer ticket uses space recovered from flags and padding;
+    // Vec<ObBuffer> must keep its existing allocation/accounting stride.
+    #[cfg(feature = "ext-zlib")]
+    assert!(std::mem::size_of::<ObBuffer>() == 88);
+    #[cfg(not(feature = "ext-zlib"))]
+    assert!(std::mem::size_of::<ObBuffer>() == 80);
+};
 
 /// What the `cli-server` SAPI knows about the request it is serving. Filled in
 /// by `php-cli` before `run_main`, read by `$_SERVER` registration, `$_GET`/
