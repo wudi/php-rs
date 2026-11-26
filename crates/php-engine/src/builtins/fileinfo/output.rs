@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Formatting and diagnostics for the magic rule evaluator.
 
 use std::ffi::{CStr, c_int};
@@ -6,28 +8,14 @@ use super::{magic_set, state};
 
 macro_rules! render {
     ($format:expr $(, $arg:expr)* $(,)?) => {{
-        let format = $format;
-        // All arguments at these call sites are plain values or pointers.
-        let len = libc::snprintf(std::ptr::null_mut(), 0, format $(, $arg)*);
-        let mut bytes = Vec::new();
-        if len >= 0 && bytes.try_reserve_exact(len as usize + 1).is_ok() {
-            bytes.resize(len as usize + 1, 0u8);
-            let written = libc::snprintf(bytes.as_mut_ptr().cast(), bytes.len(), format $(, $arg)*);
-            bytes.truncate(if written < 0 { 0 } else { (written as usize).min(len as usize) });
-        }
-        bytes
+        $crate::builtins::fileinfo::printf::render($format, &[$($crate::builtins::fileinfo::printf::Argument::from($arg)),*])
     }};
 }
-
 macro_rules! file_printf {
     ($ms:expr, $format:expr $(, $arg:expr)* $(,)?) => {{
         let ms = &mut *$ms;
-        if $crate::builtins::fileinfo::state::has_error(ms) {
-            0
-        } else {
-            let mut bytes = [0u8; 1025];
-            let len = libc::snprintf(bytes.as_mut_ptr().cast(), bytes.len(), $format $(, $arg)*);
-            $crate::builtins::fileinfo::output::append_formatted(ms, &bytes, len)
+        if $crate::builtins::fileinfo::state::has_error(ms) { 0 } else {
+            $crate::builtins::fileinfo::output::formatted(ms, $format, &[$($crate::builtins::fileinfo::printf::Argument::from($arg)),*])
         }
     }};
 }
@@ -171,18 +159,37 @@ pub(super) fn print_rule(ms: &mut magic_set, format: &CStr, argument: RuleArgume
             return -1;
         }
     };
-    unsafe {
-        match argument {
-            RuleArgument::Text(value) => file_printf!(&mut *ms, format.as_ptr(), value.as_ptr()),
-            RuleArgument::Word(value) if signed => {
-                file_printf!(&mut *ms, format.as_ptr(), value as c_int)
-            }
-            RuleArgument::Word(value) => file_printf!(&mut *ms, format.as_ptr(), value),
-            RuleArgument::Quad(value) if signed => {
-                file_printf!(&mut *ms, format.as_ptr(), value as i64)
-            }
-            RuleArgument::Quad(value) => file_printf!(&mut *ms, format.as_ptr(), value),
-            RuleArgument::Float(value) => file_printf!(&mut *ms, format.as_ptr(), value),
+    let arg = match argument {
+        RuleArgument::Text(value) => super::printf::Argument::Text(value),
+        RuleArgument::Word(value) if signed => super::printf::Argument::Signed(value as c_int),
+        RuleArgument::Word(value) => super::printf::Argument::Unsigned(value),
+        RuleArgument::Quad(value) if signed => super::printf::Argument::Signed64(value as i64),
+        RuleArgument::Quad(value) => super::printf::Argument::Unsigned64(value),
+        RuleArgument::Float(value) => super::printf::Argument::Float(value),
+    };
+    formatted(ms, format, &[arg])
+}
+
+pub(super) fn formatted(
+    ms: &mut magic_set,
+    format: &CStr,
+    args: &[super::printf::Argument<'_>],
+) -> c_int {
+    if state::has_error(ms) {
+        return 0;
+    }
+    let mut bytes = [0u8; 1025];
+    match super::printf::write(&mut bytes, format, args) {
+        Ok(len) => append_formatted(ms, &bytes, len),
+        Err(reason) => {
+            state::clear_output(ms);
+            error(
+                ms,
+                0,
+                0,
+                format!("Bad magic format `{}' ({reason})", format.to_string_lossy()).as_bytes(),
+            );
+            -1
         }
     }
 }

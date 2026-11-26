@@ -161,3 +161,25 @@ mod tests {
         }
     }
 }
+
+#[allow(unsafe_code)]
+pub(super) fn is_lower(byte: u8) -> bool {
+    unsafe { libc::islower(byte.into()) != 0 }
+}
+#[allow(unsafe_code)]
+pub(super) fn is_upper(byte: u8) -> bool {
+    unsafe { libc::isupper(byte.into()) != 0 }
+}
+#[allow(unsafe_code)]
+pub(super) fn to_lower(byte: u8) -> c_int {
+    unsafe { libc::tolower(byte.into()) }
+}
+#[allow(unsafe_code)]
+pub(super) fn to_upper(byte: u8) -> c_int {
+    unsafe { libc::toupper(byte.into()) }
+}
+// The native difference's magnitude is PHP-visible, not just its sign.
+#[allow(unsafe_code)]
+pub(super) fn compare_guid(left: &[u8; 16], right: &[u8; 16]) -> c_int {
+    unsafe { libc::memcmp(left.as_ptr().cast(), right.as_ptr().cast(), 16) }
+}

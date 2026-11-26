@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 /*-
  * Copyright (c) 2008 Christos Zoulas
  * All rights reserved.
@@ -27,7 +28,7 @@
 //! Parsing and classification of Composite Document Files.
 
 use super::output::file_printf;
-use std::ffi::{CStr, c_char, c_int};
+use std::ffi::{CStr, c_int};
 use std::io::Write;
 
 use super::{
@@ -38,18 +39,18 @@ use super::{
     magic_set,
 };
 
-fn write_text(output: &mut [c_char], text: &[u8]) {
+fn write_text(output: &mut [u8], text: &[u8]) {
     if output.is_empty() {
         return;
     }
     let len = text.len().min(output.len() - 1);
     for (out, &byte) in output[..len].iter_mut().zip(text) {
-        *out = byte as c_char;
+        *out = byte;
     }
     output[len] = 0;
 }
 
-fn cdf_print_property_name(output: &mut [c_char], id: u32) {
+fn cdf_print_property_name(output: &mut [u8], id: u32) {
     const NAMES: [&[u8]; 19] = [
         b"Code page",
         b"Title",
@@ -86,7 +87,7 @@ fn cdf_print_property_name(output: &mut [c_char], id: u32) {
     write_text(output, text);
 }
 
-fn cdf_print_elapsed_time(output: &mut [c_char], ticks: i64) {
+fn cdf_print_elapsed_time(output: &mut [u8], ticks: i64) {
     let seconds = ticks / 10_000_000;
     let days = seconds / 86_400;
     let hours = seconds / 3_600 % 24;
@@ -157,11 +158,11 @@ impl Output<'_> {
     }
 
     fn classify(&mut self, description: &CStr, mime: &CStr) -> c_int {
-        let result = unsafe {
+        let result = {
             if self.description() {
-                file_printf!(self.ms, c"%s".as_ptr(), description.as_ptr())
+                file_printf!(self.ms, c"%s", &(description))
             } else if self.flags & MIME_TYPE != 0 {
-                file_printf!(self.ms, c"%s".as_ptr(), mime.as_ptr())
+                file_printf!(self.ms, c"%s", &(mime))
             } else {
                 0
             }
@@ -171,10 +172,7 @@ impl Output<'_> {
 
     fn fallback(&mut self, reason: &CStr) -> c_int {
         let status = self.classify(DOCUMENT, c"application/x-ole-storage");
-        if status > 0
-            && self.description()
-            && unsafe { file_printf!(self.ms, c", %s".as_ptr(), reason.as_ptr()) } < 0
-        {
+        if status > 0 && self.description() && { file_printf!(self.ms, c", %s", &(reason)) } < 0 {
             return -1;
         }
         status
@@ -186,44 +184,36 @@ impl Output<'_> {
         if description {
             cdf_print_property_name(&mut name, property.id);
         }
-        let name = name.as_ptr();
+        let name = &name;
         let ms = &mut *self.ms;
         match property.kind {
             1 | 0x47 => 0,
             2 | 3 | 4 | 5 | 0x13 if !description => 0,
-            2 => unsafe {
+            2 => {
                 file_printf!(
                     ms,
-                    c", %s: %hd".as_ptr(),
+                    c", %s: %hd",
                     name,
                     property.scalar as u16 as i16 as c_int,
                 )
-            },
-            3 => unsafe {
+            }
+            3 => {
+                file_printf!(ms, c", %s: %d", name, property.scalar as u32 as i32)
+            }
+            0x13 => {
+                file_printf!(ms, c", %s: %u", name, property.scalar as u32)
+            }
+            4 => {
                 file_printf!(
                     ms,
-                    c", %s: %d".as_ptr(),
-                    name,
-                    property.scalar as u32 as i32
-                )
-            },
-            0x13 => unsafe { file_printf!(ms, c", %s: %u".as_ptr(), name, property.scalar as u32) },
-            4 => unsafe {
-                file_printf!(
-                    ms,
-                    c", %s: %g".as_ptr(),
+                    c", %s: %g",
                     name,
                     f64::from(f32::from_bits(property.scalar as u32)),
                 )
-            },
-            5 => unsafe {
-                file_printf!(
-                    ms,
-                    c", %s: %g".as_ptr(),
-                    name,
-                    f64::from_bits(property.scalar),
-                )
-            },
+            }
+            5 => {
+                file_printf!(ms, c", %s: %g", name, f64::from_bits(property.scalar),)
+            }
             STRING | WIDE_STRING => {
                 let text = property.text.unwrap_or_default();
                 if text.len() <= 1 {
@@ -238,7 +228,7 @@ impl Output<'_> {
                     .step_by(stride)
                     .take_while(|&byte| byte != 0)
                 {
-                    if unsafe { libc::isprint(c_int::from(byte)) } != 0 {
+                    if super::format_native::is_print(byte) {
                         printable[len] = byte;
                         len += 1;
                         if len == printable.len() - 1 {
@@ -247,14 +237,7 @@ impl Output<'_> {
                     }
                 }
                 if description && len != 0 {
-                    return unsafe {
-                        file_printf!(
-                            ms,
-                            c", %s: %s".as_ptr(),
-                            name,
-                            printable.as_ptr().cast::<c_char>(),
-                        )
-                    };
+                    return file_printf!(ms, c", %s: %s", name, &(printable),);
                 }
                 if !description && mime.is_none() && property.id == 18 {
                     *mime = application_mime(&printable[..len], APPLICATIONS);
@@ -267,22 +250,20 @@ impl Output<'_> {
                     return 0;
                 }
                 let mut time = [0; 128];
-                unsafe {
+                {
                     if ticks < 1_000_000_000_000_000 {
                         cdf_print_elapsed_time(&mut time, ticks);
                     } else {
                         let seconds = timestamp_seconds(ticks);
                         let bytes = ctime(seconds);
                         for (out, byte) in time.iter_mut().zip(bytes) {
-                            *out = byte as c_char;
+                            *out = byte;
                         }
-                        if let Some(newline) =
-                            time.iter_mut().find(|byte| **byte == b'\n' as c_char)
-                        {
+                        if let Some(newline) = time.iter_mut().find(|byte| **byte == b'\n') {
                             *newline = 0;
                         }
                     }
-                    file_printf!(ms, c", %s: %s".as_ptr(), name, time.as_ptr())
+                    file_printf!(ms, c", %s: %s", name, &(time))
                 }
             }
             _ => -1,
@@ -303,31 +284,17 @@ impl Output<'_> {
             let low = c_int::from(summary.os_version & 255);
             let high = c_int::from(summary.os_version >> 8);
             let ms = &mut *self.ms;
-            if unsafe {
-                file_printf!(
-                    ms,
-                    c"%s, %s Endian".as_ptr(),
-                    DOCUMENT.as_ptr(),
-                    endian.as_ptr(),
-                )
-            } < 0
-            {
+            if { file_printf!(ms, c"%s, %s Endian", &(DOCUMENT), &(endian),) } < 0 {
                 return -2;
             }
-            let status = unsafe {
+            let status = {
                 match summary.os {
-                    2 => file_printf!(ms, c", Os: Windows, Version %d.%d".as_ptr(), low, high),
-                    1 => file_printf!(ms, c", Os: MacOS, Version %d.%d".as_ptr(), high, low),
-                    os => file_printf!(
-                        ms,
-                        c", Os %d, Version: %d.%d".as_ptr(),
-                        c_int::from(os),
-                        low,
-                        high,
-                    ),
+                    2 => file_printf!(ms, c", Os: Windows, Version %d.%d", low, high),
+                    1 => file_printf!(ms, c", Os: MacOS, Version %d.%d", high, low),
+                    os => file_printf!(ms, c", Os %d, Version: %d.%d", c_int::from(os), low, high,),
                 }
             };
-            if status < 0 || (msi && unsafe { file_printf!(ms, c", MSI Installer".as_ptr()) } < 0) {
+            if status < 0 || (msi && { file_printf!(ms, c", MSI Installer") } < 0) {
                 return -2;
             }
         }
@@ -346,7 +313,7 @@ impl Output<'_> {
                     })
                 })
                 .unwrap_or(c"vnd.ms-office");
-            if unsafe { file_printf!(self.ms, c"application/%s".as_ptr(), mime.as_ptr()) } < 0 {
+            if { file_printf!(self.ms, c"application/%s", &(mime)) } < 0 {
                 return -2;
             }
         }

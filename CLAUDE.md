@@ -227,7 +227,9 @@ Cross-cutting details:
   directives, values and diagnostic paths. Native token conversions in
   `database_native.rs` validate returned end addresses before returning Rust
   suffixes, preserving native errno and GUID field-width behavior. Filesystem
-  padding writes remain migration work, not an external ABI exemption. Operand buffers in `format_bytes.rs`, calendar arithmetic in
+  padding uses safe `Vec::resize`; only a single-read OS adapter marks bytes
+  initialized by the kernel. The fileinfo root denies unsafe; Rust logic modules
+  forbid it. Native helpers retain scoped ABI exceptions. Operand buffers in `format_bytes.rs`, calendar arithmetic in
   `cdf_time.rs`, and rule argument validation in `rule_format.rs` forbid unsafe.
   Text arguments borrow `CStr`; dynamic rule formats are bounded and validated
   before typed native printf dispatch. `format_native.rs` contains only actual
@@ -239,7 +241,12 @@ Cross-cutting details:
   computes local parent/current results and commits them in native write order,
   so coincident levels cannot create aliased mutable references. Rule traversal
   and formatting now have ordinary safe function interfaces. Native printf macros
-  still prevent an unsafe prohibition on the whole driver.
+  are now typed: `printf.rs` validates conversions and argument widths before
+  a sealed `printf_native.rs` dispatch. Text and unpadded precision use bounded
+  Rust bytes; padded text and numeric conversions retain host printf behavior.
+  Regex escaping/matching APIs forbid unsafe; foreign PCRE2 handles live only in
+  `regex_native.rs`. Host qsort moves Copy integer proxies of the original
+  16-byte stride; owned rule records are permuted with safe Rust swaps.
 - `builtins/extensions.rs` owns the static extension identities, versions, PHP module
   order and Zend extension membership. Module introspection, CLI `-m` and Composer's
   platform inventory use this registry; declaration ownership and ordering still come

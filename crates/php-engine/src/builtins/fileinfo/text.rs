@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 /*
  * Copyright (c) Ian F. Darwin 1986-1995.
  * Software written by Ian F. Darwin and others;
@@ -35,7 +36,7 @@
 //! Text details and the encoding used by fileinfo's soft magic rules.
 
 use super::output::{file_oomem, file_printf, file_separator};
-use std::ffi::{c_char, c_int, c_ulong};
+use std::ffi::{c_int, c_ulong};
 use std::io::{self, Write};
 
 use super::detectors::{APPLE, CONTINUE, EXTENSION, MIME_ENCODING, MIME_TYPE, NO_CHECK_SOFT};
@@ -242,7 +243,7 @@ pub(super) fn probe(
                     return rule_result;
                 }
             }
-            if unsafe { file_printf!(ms, c"text/plain".as_ptr()) } == -1 {
+            if { file_printf!(ms, c"text/plain") } == -1 {
                 return rule_result;
             }
         }
@@ -254,7 +255,7 @@ pub(super) fn probe(
         match { replace_text_suffix(ms, b" text") } {
             0 => match { replace_text_suffix(ms, b" text executable") } {
                 0 => {
-                    if unsafe { file_printf!(ms, c", ".as_ptr()) } == -1 {
+                    if { file_printf!(ms, c", ") } == -1 {
                         return rule_result;
                     }
                 }
@@ -265,9 +266,9 @@ pub(super) fn probe(
             _ => {}
         }
     }
-    if unsafe { file_printf!(ms, c"%s".as_ptr(), code.as_ptr()) } == -1
-        || unsafe { file_printf!(ms, c" text".as_ptr()) } == -1
-        || (executable && unsafe { file_printf!(ms, c" executable".as_ptr()) } == -1)
+    if { file_printf!(ms, c"%s", &(code)) } == -1
+        || { file_printf!(ms, c" text") } == -1
+        || (executable && { file_printf!(ms, c" executable") } == -1)
     {
         return rule_result;
     }
@@ -276,9 +277,7 @@ pub(super) fn probe(
     if write_details(decoded, &mut output).is_err() {
         return rule_result;
     }
-    if details[0] != 0
-        && unsafe { file_printf!(ms, c"%s".as_ptr(), details.as_ptr().cast::<c_char>()) } == -1
-    {
+    if details[0] != 0 && { file_printf!(ms, c"%s", &(details)) } == -1 {
         return rule_result;
     }
     1

@@ -1,7 +1,9 @@
+#![forbid(unsafe_code)]
+
 //! Traversal of the loaded magic rule groups.
 
 use super::output::file_error;
-use std::ffi::{c_char, c_int};
+use std::ffi::c_int;
 
 use super::{
     buffer::Buffer,
@@ -114,13 +116,8 @@ pub(super) fn match_named(
         let Some(group) = find_named(ms, name) else {
             let mut terminated = [0u8; 129];
             terminated[..name.len()].copy_from_slice(name);
-            unsafe {
-                file_error!(
-                    &mut *ms,
-                    0,
-                    c"cannot find entry `%s'".as_ptr(),
-                    terminated.as_ptr().cast::<c_char>()
-                );
+            {
+                file_error!(&mut *ms, 0, c"cannot find entry `%s'", &(terminated));
             }
             return -1;
         };

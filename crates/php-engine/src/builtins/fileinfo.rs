@@ -1,6 +1,6 @@
 //! ext/fileinfo (`ext/fileinfo/fileinfo.c`) using the Rust libmagic port.
 
-#![allow(unsafe_op_in_unsafe_fn)]
+#![deny(unsafe_code)]
 
 mod buffer;
 mod buffer_native;
@@ -25,7 +25,10 @@ mod offset;
 mod offset_native;
 mod operand;
 mod output;
+mod printf;
+mod printf_native;
 mod regex;
+mod regex_native;
 mod rule;
 mod rule_database;
 mod rule_format;
@@ -67,7 +70,7 @@ thread_local! {
 fn capture_diagnostic(err_type: i32, bytes: &[u8]) {
     let bytes = bytes.split(|&byte| byte == 0).next().unwrap_or_default();
     let message = String::from_utf8_lossy(bytes);
-    let message = message.trim_end_matches(['\n', '\r']).to_owned();
+    let message = message.into_owned();
     CAPTURED_ERRORS.with(|cell| cell.borrow_mut().push((err_type, message)));
 }
 

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 /*
  * Copyright (c) Ian F. Darwin 1986-1995.
  * Software written by Ian F. Darwin and others;
@@ -29,7 +30,7 @@
 //! Rule and continuation traversal for the v19 magic database.
 
 use super::output::{RuleArgument, file_error, file_magerror, file_printf, print_rule};
-use std::ffi::{c_char, c_int};
+use std::ffi::c_int;
 
 use super::{
     buffer::Buffer,
@@ -140,23 +141,23 @@ fn read_rule(
     let m = rule;
     let (indir_max, name_max) = (ms.indirect_max, ms.name_max);
     if state.indirect >= indir_max {
-        unsafe {
+        {
             file_error!(
                 &mut *ms,
                 0,
-                c"indirect count (%hu) exceeded".as_ptr(),
-                c_int::from(state.indirect),
+                c"indirect count (%hu) exceeded",
+                u32::from(state.indirect),
             )
         };
         return -1;
     }
     if state.named >= name_max {
-        unsafe {
+        {
             file_error!(
                 &mut *ms,
                 0,
-                c"name use count (%hu) exceeded".as_ptr(),
-                c_int::from(state.named),
+                c"name use count (%hu) exceeded",
+                u32::from(state.named),
             )
         };
         return -1;
@@ -261,13 +262,13 @@ fn read_rule(
                     super::format_bytes::c_text(&description),
                     RuleArgument::Word(offset),
                 ) < 0)
-                || unsafe {
+                || {
                     file_printf!(
                         &mut *ms,
-                        c"%s".as_ptr(),
-                        output
+                        c"%s",
+                        &(output
                             .as_ref()
-                            .map_or(c"(null)".as_ptr(), |bytes| bytes.as_ptr().cast())
+                            .map_or(b"(null)".as_slice(), |bytes| bytes.as_slice()))
                     )
                 } < 0
             {
@@ -279,15 +280,7 @@ fn read_rule(
     }
     if m.kind == NAME {
         let description = super::format_bytes::terminated::<65>(&m.description);
-        if flags & NO_DESCRIPTION == 0
-            && unsafe {
-                file_printf!(
-                    &mut *ms,
-                    c"%s".as_ptr(),
-                    description.as_ptr().cast::<c_char>()
-                )
-            } < 0
-        {
+        if flags & NO_DESCRIPTION == 0 && { file_printf!(&mut *ms, c"%s", &(description)) } < 0 {
             return -1;
         }
         return 1;
@@ -317,15 +310,15 @@ fn read_rule(
     let mask = u64::from_ne_bytes(m.operands[..8].try_into().unwrap());
     let converted = convert(&mut ms.value, m.kind, mask, string_flags, m.mask_op, flip);
     if converted < 0 {
-        unsafe {
+        {
             match converted {
-                -1 => file_magerror!(&mut *ms, c"zerodivide in mconvert()".as_ptr()),
+                -1 => file_magerror!(&mut *ms, c"zerodivide in mconvert()"),
                 -2 => {
                     super::database::checked_pstring_width(ms, string_flags);
                 }
                 -3 => file_magerror!(
                     &mut *ms,
-                    c"invalid type %d in mconvert()".as_ptr(),
+                    c"invalid type %d in mconvert()",
                     c_int::from(m.kind),
                 ),
                 _ => {}
@@ -361,13 +354,8 @@ fn prepare_rule<'a>(
             return false;
         }
         if base != 0 {
-            unsafe {
-                file_magerror!(
-                    &mut *ms,
-                    c"non zero offset %zu at level %u".as_ptr(),
-                    base,
-                    level
-                )
+            {
+                file_magerror!(&mut *ms, c"non zero offset %zu at level %u", base, level)
             };
             return false;
         }
@@ -561,10 +549,9 @@ pub(super) fn match_group(
                             return -1;
                         }
                     }
-                    if !top
-                        && state.separator != 0
-                        && rule.flags & NO_SPACE == 0
-                        && unsafe { file_printf!(&mut *ms, c" ".as_ptr()) } == -1
+                    if !top && state.separator != 0 && rule.flags & NO_SPACE == 0 && {
+                        file_printf!(&mut *ms, c" ")
+                    } == -1
                     {
                         return -1;
                     }

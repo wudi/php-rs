@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Compiled magic database decoding and rule value conversion.
 
 use super::operand::pstring_width;
@@ -5,7 +7,7 @@ use super::output::{file_badread, file_error, file_magerror, file_magwarn, file_
 use super::rule::{RECORD_SIZE, Rule as WireRule};
 use super::rule_database::{MagicMap, RuleMaps};
 use super::{database_native as native, format_bytes::c_text, format_native::is_space};
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulonglong, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulonglong};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -164,9 +166,9 @@ pub(super) fn load(ms: &mut magic_set, paths: Option<&CStr>) -> c_int {
     if loaded {
         return 0;
     }
-    unsafe {
+    {
         clear_database(ms);
-        file_error!(ms, 0, c"could not find any valid magic files!".as_ptr());
+        file_error!(ms, 0, c"could not find any valid magic files!");
     }
     -1
 }
@@ -212,11 +214,8 @@ fn sign_extend_rule(ms: &mut magic_set, rule: &Rule, value: u64) -> u64 {
         return extended;
     }
     if { magic_getflags(ms) } & CHECK != 0 {
-        unsafe {
-            file_magwarn!(
-                c"cannot happen: m->type=%d\n".as_ptr(),
-                c_int::from(rule.kind),
-            )
+        {
+            file_magwarn!(c"cannot happen: m->type=%d\n", c_int::from(rule.kind),)
         };
     }
     libc::c_ulong::MAX as u64
@@ -241,14 +240,16 @@ fn validate_string_modifiers(ms: &mut magic_set, kind: u8, range: u32, flags: u3
                 17 if flags & 2 != 0 => c"'/w' not allowed on regex\n",
                 5 | 13 | 17..=20 => return true,
                 _ => {
-                    unsafe {
-                        file_magwarn!(c"coding error: m->type=%d\n".as_ptr(), c_int::from(kind),)
+                    {
+                        file_magwarn!(c"coding error: m->type=%d\n", c_int::from(kind),)
                     };
                     return false;
                 }
             }
         };
-    unsafe { file_magwarn!(c"%s".as_ptr(), warning.as_ptr()) };
+    {
+        file_magwarn!(c"%s", &(warning))
+    };
     false
 }
 
@@ -268,13 +269,17 @@ fn parse_string_modifiers<'a>(
         }
         if byte.is_ascii_digit() && kind != 41 {
             if have_range && check {
-                unsafe { file_magwarn!(c"multiple ranges".as_ptr()) };
+                {
+                    file_magwarn!(c"multiple ranges")
+                };
             }
             have_range = true;
             let parsed = native::unsigned_long(cursor);
             *range = parsed.value as u32;
             if *range == 0 {
-                unsafe { file_magwarn!(c"zero range".as_ptr()) };
+                {
+                    file_magwarn!(c"zero range")
+                };
             }
             cursor = parsed.tail;
         } else {
@@ -282,11 +287,8 @@ fn parse_string_modifiers<'a>(
                 (41, b'r') => 0,
                 (41, _) => {
                     if check {
-                        unsafe {
-                            file_magwarn!(
-                                c"indirect modifier `%c' invalid".as_ptr(),
-                                c_int::from(byte),
-                            )
+                        {
+                            file_magwarn!(c"indirect modifier `%c' invalid", c_int::from(byte),)
                         };
                     }
                     return None;
@@ -308,11 +310,8 @@ fn parse_string_modifiers<'a>(
                 (_, b'f') => 14,
                 _ => {
                     if check {
-                        unsafe {
-                            file_magwarn!(
-                                c"string modifier `%c' invalid".as_ptr(),
-                                c_int::from(byte),
-                            )
+                        {
+                            file_magwarn!(c"string modifier `%c' invalid", c_int::from(byte),)
                         };
                     }
                     return None;
@@ -365,7 +364,9 @@ fn parse_offset<'a>(
     }
     if rule.level() == 0 && rule.flags & (RELATIVE | RELATIVE_RESULT) != 0 {
         if check {
-            unsafe { file_magwarn!(c"relative offset at level 0".as_ptr()) };
+            {
+                file_magwarn!(c"relative offset at level 0")
+            };
         }
         return None;
     }
@@ -377,7 +378,9 @@ fn parse_offset<'a>(
     rule.offset = parsed.value as i32;
     if parsed.tail.to_bytes().len() == cursor.to_bytes().len() {
         if check {
-            unsafe { file_magwarn!(c"offset `%s' invalid".as_ptr(), cursor.as_ptr()) };
+            {
+                file_magwarn!(c"offset `%s' invalid", &(cursor))
+            };
         }
         return None;
     }
@@ -411,11 +414,8 @@ fn parse_offset<'a>(
             b'Q' => 26,
             _ => {
                 if check {
-                    unsafe {
-                        file_magwarn!(
-                            c"indirect offset type `%c' invalid".as_ptr(),
-                            c_int::from(byte),
-                        );
+                    {
+                        file_magwarn!(c"indirect offset type `%c' invalid", c_int::from(byte),);
                     }
                 }
                 return None;
@@ -443,7 +443,9 @@ fn parse_offset<'a>(
         rule.indirect_offset = parsed.value as i32;
         if parsed.tail.to_bytes().len() == cursor.to_bytes().len() {
             if check {
-                unsafe { file_magwarn!(c"in_offset `%s' invalid".as_ptr(), cursor.as_ptr()) };
+                {
+                    file_magwarn!(c"in_offset `%s' invalid", &(cursor))
+                };
             }
             return None;
         }
@@ -452,7 +454,9 @@ fn parse_offset<'a>(
     }
     if first(cursor) != b')' || (nested && cursor.to_bytes().get(1) != Some(&b')')) {
         if check {
-            unsafe { file_magwarn!(c"missing ')' in indirect offset".as_ptr()) };
+            {
+                file_magwarn!(c"missing ')' in indirect offset")
+            };
         }
         return None;
     }
@@ -479,7 +483,9 @@ fn parse_modifiers<'a>(
         if !string {
             rule.mask_op = 0x40;
         } else if check {
-            unsafe { file_magwarn!(c"'~' invalid for string types".as_ptr()) };
+            {
+                file_magwarn!(c"'~' invalid for string types")
+            };
         }
         cursor = &cursor[1..];
     }
@@ -502,7 +508,9 @@ fn parse_modifiers<'a>(
     }
     if byte != b'/' {
         if check {
-            unsafe { file_magwarn!(c"invalid string/indirect op: `%c'".as_ptr(), type_start) };
+            {
+                file_magwarn!(c"invalid string/indirect op: `%c'", type_start)
+            };
         }
         return None;
     }
@@ -523,8 +531,8 @@ fn parse_value<'a>(
         let pattern = c_text(&rule.operands[8..]);
         if next.is_none() {
             if { magic_getflags(ms) } & 0x40 != 0 {
-                unsafe {
-                    file_magwarn!(c"cannot get string from `%s'".as_ptr(), pattern.as_ptr(),)
+                {
+                    file_magwarn!(c"cannot get string from `%s'", &(pattern),)
                 };
             }
         } else if rule.kind == 17 && !super::regex::validate(pattern.to_bytes()) {
@@ -567,16 +575,15 @@ fn parse_value<'a>(
             let value = { sign_extend_rule(ms, rule, raw) };
             rule.operands[8..16].copy_from_slice(&value.to_ne_bytes());
             if parsed.tail.to_bytes().len() == input.to_bytes().len() {
-                unsafe { file_magwarn!(c"Unparsable number `%s'".as_ptr(), input.as_ptr()) };
+                {
+                    file_magwarn!(c"Unparsable number `%s'", &(input))
+                };
                 return None;
             }
             let width = numeric_width(rule.kind);
             if !matches!(width, 1 | 2 | 4 | 8) {
-                unsafe {
-                    file_magwarn!(
-                        c"Expected numeric type got `%s'".as_ptr(),
-                        type_name.as_ptr()
-                    )
+                {
+                    file_magwarn!(c"Expected numeric type got `%s'", &(type_name))
                 };
                 return None;
             }
@@ -590,10 +597,10 @@ fn parse_value<'a>(
                 let high_bits = u64::MAX << (width * 8);
                 let high = magnitude & high_bits;
                 if high != 0 && high != high_bits {
-                    unsafe {
+                    {
                         file_magwarn!(
-                            c"Overflow for numeric type `%s' value %#llx".as_ptr(),
-                            type_name.as_ptr(),
+                            c"Overflow for numeric type `%s' value %#llx",
+                            &(type_name),
                             magnitude as c_ulonglong,
                         );
                     }
@@ -621,7 +628,9 @@ fn parse_string<'a>(ms: &mut magic_set, rule: &mut Rule, input: &'a CStr) -> Opt
             break;
         }
         if written == value.len() - 1 {
-            unsafe { file_error!(ms, 0, c"string too long: `%s'".as_ptr(), input.as_ptr()) };
+            {
+                file_error!(ms, 0, c"string too long: `%s'", &(input))
+            };
             return None;
         }
         cursor += 1;
@@ -677,11 +686,11 @@ fn parse_string<'a>(ms: &mut magic_set, rule: &mut Rule, input: &'a CStr) -> Opt
         let flag = u32::from_ne_bytes(flags[4..8].try_into().unwrap()) & 0xf80;
         let width = pstring_width(flag);
         if width == 0 {
-            unsafe {
+            {
                 file_error!(
                     ms,
                     0,
-                    c"corrupt magic file (bad pascal string length %d)".as_ptr(),
+                    c"corrupt magic file (bad pascal string length %d)",
                     flag as c_int,
                 );
             }
@@ -864,16 +873,18 @@ fn parse_rule_body(
     let mut cursor = &input[consumed..];
     if kind == 0 {
         if check {
-            unsafe { file_magwarn!(c"type `%s' invalid".as_ptr(), cursor.as_ptr()) };
+            {
+                file_magwarn!(c"type `%s' invalid", &(cursor))
+            };
         }
         return -1;
     }
     if kind == 45 && rule.level != 0 {
         if check {
-            unsafe {
+            {
                 file_magwarn!(
-                    c"`name%s' entries can only be declared at top level".as_ptr(),
-                    cursor.as_ptr(),
+                    c"`name%s' entries can only be declared at top level",
+                    &(cursor),
                 );
             }
         }
@@ -892,7 +903,9 @@ fn parse_rule_body(
     let next = token.get(1).copied().unwrap_or(0);
     let (relation, len) = match token.first().copied() {
         Some(op @ (b'>' | b'<')) if check && next == b'=' => {
-            unsafe { file_magwarn!(c"%c= not supported".as_ptr(), c_int::from(op)) };
+            {
+                file_magwarn!(c"%c= not supported", c_int::from(op))
+            };
             return -1;
         }
         Some(op @ (b'>' | b'<' | b'&' | b'^' | b'=')) => (op, 1 + usize::from(next == b'=')),
@@ -933,11 +946,8 @@ fn parse_rule_body(
         rule.description[1..1 + len].copy_from_slice(&bytes[..len]);
     }
     if check && description.len() >= max {
-        unsafe {
-            file_magwarn!(
-                c"description `%s' truncated".as_ptr(),
-                rule.description.as_ptr(),
-            )
+        {
+            file_magwarn!(c"description `%s' truncated", &(rule.description),)
         };
     }
     0
@@ -945,9 +955,9 @@ fn parse_rule_body(
 
 fn parse_strength(ms: &mut magic_set, rule: &mut Rule, line: &CStr) -> bool {
     if rule.factor_op != 0 {
-        unsafe {
+        {
             file_magwarn!(
-                c"Current entry already has a strength type: %c %d".as_ptr(),
+                c"Current entry already has a strength type: %c %d",
                 c_int::from(rule.factor_op),
                 c_int::from(rule.factor),
             );
@@ -957,11 +967,11 @@ fn parse_strength(ms: &mut magic_set, rule: &mut Rule, line: &CStr) -> bool {
     if rule.kind == 45 {
         let mut text = [0; 512];
         let value = &rule.operands[8..];
-        unsafe {
+        {
             super::format::file_printable((*ms).flags, &mut text, value);
-            let name = text.as_ptr();
+            let name = &text;
             file_magwarn!(
-                c"%s: Strength setting is not supported in \"name\" magic entries".as_ptr(),
+                c"%s: Strength setting is not supported in \"name\" magic entries",
                 name,
             );
         }
@@ -972,7 +982,9 @@ fn parse_strength(ms: &mut magic_set, rule: &mut Rule, line: &CStr) -> bool {
     if matches!(op, b'+' | b'-' | b'*' | b'/') {
         number = skip_rule_space(&number[1..]);
     } else if op != 0 {
-        unsafe { file_magwarn!(c"Unknown factor op `%c'".as_ptr(), c_int::from(op)) };
+        {
+            file_magwarn!(c"Unknown factor op `%c'", c_int::from(op))
+        };
         return false;
     }
     // A suffix of the C string shares its terminator even when empty.
@@ -980,13 +992,17 @@ fn parse_strength(ms: &mut magic_set, rule: &mut Rule, line: &CStr) -> bool {
     let factor = parsed.value;
     let next = first(parsed.tail);
     if factor > 255 {
-        unsafe { file_magwarn!(c"Too large factor `%lu'".as_ptr(), factor) };
+        {
+            file_magwarn!(c"Too large factor `%lu'", factor)
+        };
     } else if next != 0 && !is_space(next) {
-        unsafe { file_magwarn!(c"Bad factor `%s'".as_ptr(), number.as_ptr()) };
+        {
+            file_magwarn!(c"Bad factor `%s'", &(number))
+        };
     } else if factor == 0 && op == b'/' {
-        unsafe {
+        {
             file_magwarn!(
-                c"Cannot have factor op `%c' and factor %u".as_ptr(),
+                c"Cannot have factor op `%c' and factor %u",
                 c_int::from(op),
                 0 as c_uint,
             )
@@ -1025,22 +1041,22 @@ fn parse_annotation(
         } else {
             field.len()
         };
-        unsafe {
+        {
             file_magwarn!(
-                c"Current entry already has a %s type `%.*s', new type `%s'".as_ptr(),
-                name.as_ptr(),
+                c"Current entry already has a %s type `%.*s', new type `%s'",
+                &(name),
                 old_len as c_int,
-                field.as_ptr().cast::<c_char>(),
-                line.as_ptr(),
+                &(field),
+                &(line),
             );
         }
         return false;
     }
     if rule.description[0] == 0 {
-        unsafe {
+        {
             file_magwarn!(
-                c"Current entry does not yet have a description for adding a %s type".as_ptr(),
-                name.as_ptr(),
+                c"Current entry does not yet have a description for adding a %s type",
+                &(name),
             )
         };
         return false;
@@ -1060,21 +1076,16 @@ fn parse_annotation(
                 field[copied - 1] = 0;
             }
             if { magic_getflags(ms) } & 0x40 != 0 {
-                unsafe {
-                    file_magwarn!(
-                        c"%s type `%s' truncated %zu".as_ptr(),
-                        name.as_ptr(),
-                        line.as_ptr(),
-                        copied,
-                    )
+                {
+                    file_magwarn!(c"%s type `%s' truncated %zu", &(name), &(line), copied,)
                 };
             }
         } else if !is_space(next) && !good(next) {
-            unsafe {
+            {
                 file_magwarn!(
-                    c"%s type `%s' has bad char '%c'".as_ptr(),
-                    name.as_ptr(),
-                    line.as_ptr(),
+                    c"%s type `%s' has bad char '%c'",
+                    &(name),
+                    &(line),
                     c_int::from(next),
                 )
             };
@@ -1084,7 +1095,9 @@ fn parse_annotation(
         field[copied] = 0;
     }
     if copied == 0 {
-        unsafe { file_magerror!(ms, c"Bad magic entry '%s'".as_ptr(), line.as_ptr()) };
+        {
+            file_magerror!(ms, c"Bad magic entry '%s'", &(line))
+        };
         return false;
     }
     true
@@ -1192,26 +1205,25 @@ fn check_description_format(rule: &Rule) -> bool {
     };
     let (name, format) = RULE_TYPES[usize::from(rule.kind)];
     let spec = &desc.to_bytes()[start + 1..];
-    unsafe {
+    {
         if matches!(format, DescriptionFormat::None) {
             file_magwarn!(
-                c"No format string for `%s' with description `%s'".as_ptr(),
-                desc.as_ptr(),
-                name.as_ptr(),
+                c"No format string for `%s' with description `%s'",
+                &(desc),
+                &(name),
             );
         } else if let Err(reason) = check_conversion(spec, rule.kind, format) {
             file_magwarn!(
-                c"Printf format is %s for type `%s' in description `%s'".as_ptr(),
-                reason.as_ptr(),
-                name.as_ptr(),
-                desc.as_ptr(),
+                c"Printf format is %s for type `%s' in description `%s'",
+                &(reason),
+                &(name),
+                &(desc),
             );
         } else if spec.contains(&b'%') {
             file_magwarn!(
-                c"Too many format strings (should have at most one) for `%s' with description `%s'"
-                    .as_ptr(),
-                name.as_ptr(),
-                desc.as_ptr(),
+                c"Too many format strings (should have at most one) for `%s' with description `%s'",
+                &(name),
+                &(desc),
             );
         } else {
             return true;
@@ -1285,19 +1297,22 @@ fn parse_rule(
     }
     if level != 0 {
         if entry.rules.is_none() {
-            unsafe { file_magerror!(ms, c"No current entry for continuation".as_ptr()) };
+            {
+                file_magerror!(ms, c"No current entry for continuation")
+            };
             return -1;
         }
         let Some(previous) = entry.count.checked_sub(1) else {
-            unsafe { file_magerror!(ms, c"Continuations present with 0 count".as_ptr()) };
+            {
+                file_magerror!(ms, c"Continuations present with 0 count")
+            };
             return -1;
         };
         let previous_level = entry.rules.as_ref().unwrap()[previous as usize].level;
         if level > usize::from(previous_level) + 1 {
-            unsafe {
+            {
                 file_magwarn!(
-                    c"New continuation level %u is more than one larger than current level %u"
-                        .as_ptr(),
+                    c"New continuation level %u is more than one larger than current level %u",
                     level as c_uint,
                     c_uint::from(previous_level),
                 )
@@ -1344,7 +1359,9 @@ fn parse_rule(
         Ok(parsed) => parsed,
         Err(name) => {
             if { magic_getflags(ms) } & CHECK != 0 {
-                unsafe { file_magwarn!(c"syntax error: `%s'".as_ptr(), name.as_ptr()) };
+                {
+                    file_magwarn!(c"syntax error: `%s'", &(name))
+                };
             }
             return -1;
         }
@@ -1380,13 +1397,8 @@ fn parse_text_file(
         Err(error) => {
             let errno = error.raw_os_error().unwrap_or(libc::EIO);
             if errno != libc::ENOENT {
-                unsafe {
-                    file_error!(
-                        ms,
-                        errno,
-                        c"cannot read magic file `%s'".as_ptr(),
-                        path.as_ptr(),
-                    )
+                {
+                    file_error!(ms, errno, c"cannot read magic file `%s'", &(path),)
                 };
             }
             return false;
@@ -1419,25 +1431,15 @@ fn parse_text_file(
                         && directive.starts_with(name.to_bytes())
                 });
                 let Some((index, name)) = selected else {
-                    unsafe {
-                        file_error!(
-                            ms,
-                            0,
-                            c"Unknown !: entry `%s'".as_ptr(),
-                            line.as_ptr().cast::<c_char>(),
-                        )
+                    {
+                        file_error!(ms, 0, c"Unknown !: entry `%s'", &(line),)
                     };
                     success = false;
                     continue;
                 };
                 if entry.rules.is_none() {
-                    unsafe {
-                        file_error!(
-                            ms,
-                            0,
-                            c"No current entry for :!%s type".as_ptr(),
-                            name.as_ptr(),
-                        )
+                    {
+                        file_error!(ms, 0, c"No current entry for :!%s type", &(name),)
                     };
                     success = false;
                     continue;
@@ -1539,19 +1541,24 @@ fn literal_regex_weight(pattern: &[u8]) -> usize {
     weight.max(1)
 }
 
+pub(super) fn warn_strength_factor(op: u8) {
+    if op != 0 {
+        file_magwarn!(c"Unsupported factor_op in default %d", c_int::from(op));
+    }
+}
+
 pub(super) fn rule_strength(rule: &Rule) -> usize {
+    if rule.kind == 3 {
+        warn_strength_factor(rule.factor_op);
+    }
+    strength_without_warning(rule)
+}
+
+fn strength_without_warning(rule: &Rule) -> usize {
     const MULTIPLIER: usize = 10;
     let length = usize::from(rule.value_len);
     let weight = |len: usize| len * (MULTIPLIER / len.max(1)).max(1);
     let mut strength = if rule.kind == 3 {
-        if rule.factor_op != 0 {
-            unsafe {
-                file_magwarn!(
-                    c"Unsupported factor_op in default %d".as_ptr(),
-                    c_int::from(rule.factor_op),
-                )
-            };
-        }
         0
     } else {
         let width = match rule.kind {
@@ -1679,24 +1686,94 @@ fn classify_entries(ms: &mut magic_set, entries: &mut [TextEntry]) {
     }
 }
 
-unsafe extern "C" fn compare_entries(left: *const c_void, right: *const c_void) -> c_int {
-    let left = &unsafe { &*left.cast::<TextEntry>() }
-        .rules
-        .as_ref()
-        .unwrap()[0];
-    let right = &unsafe { &*right.cast::<TextEntry>() }
-        .rules
-        .as_ref()
-        .unwrap()[0];
-    rule_strength(right)
-        .cmp(&rule_strength(left))
-        .then_with(|| right.compare_wire(left)) as c_int
+// Match the native 16-byte descriptor stride, while C only moves Copy integers.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct SortEntry {
+    rank: u32,
+    unsupported_factor: u8,
+    reserved: [u8; 3],
+    source: usize,
+}
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<SortEntry>() == size_of::<TextEntry>());
+
+pub(super) fn compare_sort_entries(left: &SortEntry, right: &SortEntry) -> std::cmp::Ordering {
+    // Match the old comparator's right-then-left strength evaluation, including
+    // its diagnostic side effects; the preliminary rank computation is silent.
+    warn_strength_factor(right.unsupported_factor);
+    warn_strength_factor(left.unsupported_factor);
+    left.rank.cmp(&right.rank)
+}
+
+fn compare_entries_silently(left: &TextEntry, right: &TextEntry) -> std::cmp::Ordering {
+    let left = &left.rules.as_ref().unwrap()[0];
+    let right = &right.rules.as_ref().unwrap()[0];
+    strength_without_warning(right)
+        .cmp(&strength_without_warning(left))
+        .then_with(|| right.compare_wire(left))
+}
+
+fn sort_entries(entries: &mut [TextEntry]) -> Option<()> {
+    if entries.len() < 2 {
+        return Some(());
+    }
+    let (mut order, mut proxies): (Vec<usize>, Vec<SortEntry>) = {
+        // Native sorting metadata, like libc's own scratch storage, is excluded
+        // from PHP charges. No pause spans a diagnostic-producing comparison.
+        let _pause = crate::mem::pause();
+        (
+            (0..entries.len()).collect(),
+            entries
+                .iter()
+                .enumerate()
+                .map(|(source, entry)| {
+                    let root = &entry.rules.as_ref().unwrap()[0];
+                    SortEntry {
+                        rank: 0,
+                        unsupported_factor: if root.kind == 3 { root.factor_op } else { 0 },
+                        reserved: [0; 3],
+                        source,
+                    }
+                })
+                .collect(),
+        )
+    };
+    order.sort_unstable_by(|&left, &right| {
+        compare_entries_silently(&entries[left], &entries[right])
+    });
+    let mut rank = 0u32;
+    for position in 0..order.len() {
+        if position != 0
+            && !compare_entries_silently(&entries[order[position - 1]], &entries[order[position]])
+                .is_eq()
+        {
+            rank = rank.checked_add(1)?;
+        }
+        proxies[order[position]].rank = rank;
+    }
+    native::sort_entries(&mut proxies);
+    // Convert target-order source indices into a destination permutation, then
+    // move Rust owners only through ordinary safe swaps.
+    for (destination, entry) in proxies.iter().enumerate() {
+        order[entry.source] = destination;
+    }
+    for source in 0..order.len() {
+        while order[source] != source {
+            let destination = order[source];
+            entries.swap(source, destination);
+            order.swap(source, destination);
+        }
+    }
+    Some(())
 }
 
 fn load_text_database(ms: &mut magic_set, path: &CStr) -> Option<MagicMap> {
     let flags = { magic_getflags(ms) };
     if flags & CHECK != 0 {
-        unsafe { file_magwarn!(c"using regular magic file \x60%s'".as_ptr(), path.as_ptr(),) };
+        {
+            file_magwarn!(c"using regular magic file \x60%s'", &(path),)
+        };
     }
     {
         super::magic_setflags(ms, flags | CHECK)
@@ -1715,14 +1792,7 @@ fn load_text_database(ms: &mut magic_set, path: &CStr) -> Option<MagicMap> {
             classify_entries(ms, entries)
         };
         // PHP uses the host's qsort. Equal roots may have distinct continuations.
-        unsafe {
-            libc::qsort(
-                entries.as_mut_ptr().cast(),
-                entries.len(),
-                size_of::<TextEntry>(),
-                Some(compare_entries),
-            );
-        }
+        sort_entries(entries)?;
         if let Some(default) = entries.iter().position(|entry| {
             entry.rules.as_ref().unwrap()[0].level == 0
                 && entry.rules.as_ref().unwrap()[0].kind == 3
@@ -1731,9 +1801,9 @@ fn load_text_database(ms: &mut magic_set, path: &CStr) -> Option<MagicMap> {
                 .iter()
                 .find(|entry| entry.rules.as_ref().unwrap()[0].level == 0)
             {
-                unsafe {
+                {
                     (*ms).line = next.rules.as_ref().unwrap()[0].line as usize;
-                    file_magwarn!(c"level 0 \"default\" did not sort last".as_ptr());
+                    file_magwarn!(c"level 0 \"default\" did not sort last");
                 }
             }
         }
@@ -1770,12 +1840,12 @@ fn load_file(ms: &mut magic_set, path: &CStr, name: &CStr) -> Option<Vec<u8>> {
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
         Err(error) => {
-            unsafe {
+            {
                 file_error!(
                     ms,
                     error.raw_os_error().unwrap_or(0),
-                    c"cannot stat `%s'".as_ptr(),
-                    name.as_ptr(),
+                    c"cannot stat `%s'",
+                    &(name),
                 )
             };
             return None;
@@ -1784,14 +1854,8 @@ fn load_file(ms: &mut magic_set, path: &CStr, name: &CStr) -> Option<Vec<u8>> {
     let len = metadata.len();
     if len < 8 || len > isize::MAX as u64 {
         let size = if len < 8 { c"small" } else { c"large" };
-        unsafe {
-            file_error!(
-                ms,
-                0,
-                c"file `%s' is too %s".as_ptr(),
-                name.as_ptr(),
-                size.as_ptr()
-            )
+        {
+            file_error!(ms, 0, c"file `%s' is too %s", &(name), &(size))
         };
         return None;
     }
@@ -1811,11 +1875,11 @@ fn load_file(ms: &mut magic_set, path: &CStr, name: &CStr) -> Option<Vec<u8>> {
         result => {
             if let Err(error) = result {
                 let errno = error.raw_os_error().unwrap_or(libc::EIO);
-                unsafe {
+                {
                     let bytes = super::output::render!(
-                        c"Read of 8192 bytes failed with errno=%d %s".as_ptr(),
+                        c"Read of 8192 bytes failed with errno=%d %s",
                         errno,
-                        libc::strerror(errno),
+                        &super::format_native::error_text(errno),
                     );
                     super::capture_diagnostic(8, &bytes);
                 }
@@ -1829,31 +1893,31 @@ fn load_file(ms: &mut magic_set, path: &CStr, name: &CStr) -> Option<Vec<u8>> {
 }
 
 fn report_header_error(ms: &mut magic_set, name: &CStr, len: usize, error: HeaderError) {
-    unsafe {
+    {
         match error {
-            HeaderError::Magic => file_error!(ms, 0, c"bad magic in `%s'".as_ptr(), name.as_ptr()),
+            HeaderError::Magic => file_error!(ms, 0, c"bad magic in `%s'", &(name)),
             HeaderError::Version(version) => file_error!(
                 ms,
                 0,
-                c"File %d supports only version %d magic files. `%s' is version %d".as_ptr(),
+                c"File %d supports only version %d magic files. `%s' is version %d",
                 546 as c_int,
                 VERSION as c_int,
-                name.as_ptr(),
+                &(name),
                 version as c_int,
             ),
             HeaderError::Size => file_error!(
                 ms,
                 0,
-                c"Size of `%s' %llu is not a multiple of %zu".as_ptr(),
-                name.as_ptr(),
+                c"Size of `%s' %llu is not a multiple of %zu",
+                &(name),
                 len as c_ulonglong,
                 RECORD_SIZE,
             ),
             HeaderError::Count(total) => file_error!(
                 ms,
                 0,
-                c"Inconsistent entries in `%s' %u != %llu".as_ptr(),
-                name.as_ptr(),
+                c"Inconsistent entries in `%s' %u != %llu",
+                &(name),
                 (len / RECORD_SIZE) as u32,
                 total as c_ulonglong,
             ),
@@ -1895,11 +1959,11 @@ pub(super) fn checked_pstring_width(ms: &mut magic_set, flags: u32) -> usize {
     let length_flag = flags & PASCAL_LENGTH;
     let width = pstring_width(length_flag);
     if width == 0 {
-        unsafe {
+        {
             file_error!(
                 ms,
                 0,
-                c"corrupt magic file (bad pascal string length %d)".as_ptr(),
+                c"corrupt magic file (bad pascal string length %d)",
                 length_flag as c_int,
             )
         };

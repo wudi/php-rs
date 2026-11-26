@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 /*
  * Copyright (c) Ian F. Darwin 1986-1995.
  * Software written by Ian F. Darwin and others;
@@ -36,7 +37,7 @@ const IGNORE_UPPERCASE: u32 = 1 << 3;
 const FULL_WORD: u32 = 1 << 14;
 
 fn is_space(byte: u8) -> bool {
-    unsafe { libc::isspace(byte.into()) != 0 }
+    super::format_native::is_space(byte)
 }
 
 fn compare(pattern: &[u8], data: &[u8], flags: u32) -> i32 {
@@ -61,11 +62,11 @@ fn compare(pattern: &[u8], data: &[u8], flags: u32) -> i32 {
             return 1;
         }
         let actual = data[offset];
-        let difference = unsafe {
-            if flags & IGNORE_LOWERCASE != 0 && libc::islower(expected.into()) != 0 {
-                libc::tolower(actual.into()) - i32::from(expected)
-            } else if flags & IGNORE_UPPERCASE != 0 && libc::isupper(expected.into()) != 0 {
-                libc::toupper(actual.into()) - i32::from(expected)
+        let difference = {
+            if flags & IGNORE_LOWERCASE != 0 && super::format_native::is_lower(expected) {
+                super::format_native::to_lower(actual) - i32::from(expected)
+            } else if flags & IGNORE_UPPERCASE != 0 && super::format_native::is_upper(expected) {
+                super::format_native::to_upper(actual) - i32::from(expected)
             } else if flags & COMPACT_SPACE != 0 && is_space(expected) {
                 if !is_space(actual) {
                     return 1;
@@ -283,7 +284,9 @@ pub(super) fn check_rule(
             };
             let matched = compare_float(actual, expected, relation);
             if matched < 0 {
-                unsafe { file_magerror!(&mut *ms, diagnostic.as_ptr(), c_int::from(relation)) };
+                {
+                    file_magerror!(&mut *ms, diagnostic, c_int::from(relation))
+                };
             }
             return matched;
         }
@@ -345,15 +348,17 @@ pub(super) fn check_rule(
             return status.max(0);
         }
         49 => {
-            let difference =
-                unsafe { libc::memcmp(operand.as_ptr().cast(), value.as_ptr().cast(), 16) };
+            let difference = super::format_native::compare_guid(
+                operand.first_chunk().unwrap(),
+                value.first_chunk().unwrap(),
+            );
             (difference as u64, 0)
         }
         _ => {
-            unsafe {
+            {
                 file_magerror!(
                     &mut *ms,
-                    c"invalid type %d in magiccheck()".as_ptr(),
+                    c"invalid type %d in magiccheck()",
                     c_int::from(kind),
                 )
             };
@@ -366,10 +371,10 @@ pub(super) fn check_rule(
     }
     let matched = compare_integer(actual, expected, relation, c_int::from(unsigned));
     if matched < 0 {
-        unsafe {
+        {
             file_magerror!(
                 &mut *ms,
-                c"cannot happen: invalid relation `%c'".as_ptr(),
+                c"cannot happen: invalid relation `%c'",
                 c_int::from(relation),
             )
         };
