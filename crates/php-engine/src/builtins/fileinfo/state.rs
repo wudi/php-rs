@@ -1,38 +1,20 @@
 //! Fileinfo request state and output buffers.
 
 use super::output::{file_error, file_oomem};
-use std::ffi::{CStr, c_char, c_int, c_void};
-use std::mem::size_of;
+use std::cell::RefCell;
+use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
+use std::rc::Rc;
 
 use super::offset::Search;
 
 const HAD_ERROR: c_int = 1;
 const RAW: c_int = 0x100;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct Level {
-    pub(super) offset: i32,
-    pub(super) matched: c_int,
-    pub(super) last_match: c_int,
-}
-
-#[repr(C)]
-pub(super) struct Continuations {
-    len: usize,
-    pub(super) levels: *mut Level,
-}
-
-#[repr(C)]
-struct Output {
-    buffer: *mut c_char,
-    len: usize,
-    printable: *mut c_char,
-}
+pub(super) use super::storage::SavedOutput;
+use super::storage::{Continuations, Level, Output};
 
 #[allow(non_camel_case_types)]
-#[repr(C)]
 pub(super) struct magic_set {
     pub(super) database: *mut c_void,
     continuations: Continuations,
@@ -53,39 +35,51 @@ pub(super) struct magic_set {
     pub(super) encoding_max: usize,
 }
 
-pub(super) fn magic_open(flags: c_int) -> *mut magic_set {
-    let ms = unsafe { libc::calloc(1, size_of::<magic_set>()) }.cast::<magic_set>();
-    if ms.is_null() {
-        return ms;
+#[derive(Clone)]
+pub(super) struct MagicHandle(Rc<RefCell<magic_set>>);
+
+impl MagicHandle {
+    /// Only the synchronous rule engine runs inside this borrow. PHP stream,
+    /// diagnostic and conversion callbacks must run before/after it.
+    pub(super) fn with<R>(&self, f: impl FnOnce(&mut magic_set) -> R) -> R {
+        f(&mut self.0.borrow_mut())
     }
-    let len = 10;
-    let levels = unsafe { libc::calloc(len, size_of::<Level>()) }.cast::<Level>();
-    if levels.is_null() {
-        unsafe { libc::free(ms.cast()) };
-        return ptr::null_mut();
-    }
-    unsafe {
-        (*ms).continuations = Continuations { len, levels };
-        (*ms).error = -1;
-        (*ms).flags = flags;
-        (*ms).indirect_max = 50;
-        (*ms).name_max = 100;
-        (*ms).regex_max = 8192;
-        (*ms).bytes_max = 7 * 1024 * 1024;
-        (*ms).encoding_max = 64 * 1024;
-    }
-    ms
 }
 
-pub(super) unsafe fn magic_close(ms: *mut magic_set) {
-    if !ms.is_null() {
-        unsafe {
-            super::database::clear_database(ms);
-            libc::free((*ms).output.printable.cast());
-            libc::free((*ms).output.buffer.cast());
-            libc::free((*ms).continuations.levels.cast());
-            libc::free(ms.cast());
-        }
+pub(super) fn magic_open(flags: c_int) -> Option<MagicHandle> {
+    let continuations = Continuations::new()?;
+    let _pause = crate::mem::pause();
+    Some(MagicHandle(Rc::new(RefCell::new(magic_set {
+        database: ptr::null_mut(),
+        continuations,
+        output: Output::default(),
+        offset: 0,
+        end_offset: 0,
+        error: -1,
+        flags,
+        event_flags: 0,
+        line: 0,
+        mode: 0,
+        search: Search {
+            start: ptr::null(),
+            len: 0,
+            offset: 0,
+            match_len: 0,
+        },
+        value: [0; 16],
+        indirect_max: 50,
+        name_max: 100,
+        regex_max: 8192,
+        bytes_max: 7 * 1024 * 1024,
+        encoding_max: 64 * 1024,
+    }))))
+}
+
+impl Drop for magic_set {
+    fn drop(&mut self) {
+        // The database still owns C-shaped rule maps; migrate that graph next.
+        // The root, continuations and output buffers have ordinary Rust owners.
+        unsafe { super::database::clear_database(self) };
     }
 }
 
@@ -106,7 +100,9 @@ pub(super) unsafe fn magic_error(ms: *mut magic_set) -> *const c_char {
         return c"Magic database is not open".as_ptr();
     };
     if ms.event_flags & HAD_ERROR != 0 {
-        ms.output.buffer
+        ms.output
+            .bytes()
+            .map_or(ptr::null(), |bytes| bytes.as_ptr().cast())
     } else {
         ptr::null()
     }
@@ -129,13 +125,7 @@ pub(super) unsafe fn file_reset(ms: *mut magic_set, check_loaded: c_int) -> c_in
         return -1;
     }
     unsafe {
-        libc::free((*ms).output.buffer.cast());
-        libc::free((*ms).output.printable.cast());
-        (*ms).output = Output {
-            buffer: ptr::null_mut(),
-            len: 0,
-            printable: ptr::null_mut(),
-        };
+        (*ms).output = Output::default();
         (*ms).event_flags &= !HAD_ERROR;
         (*ms).error = -1;
     }
@@ -147,81 +137,48 @@ pub(super) unsafe fn file_getbuffer(ms: *mut magic_set) -> *const c_char {
     if state.event_flags & HAD_ERROR != 0 {
         return ptr::null();
     }
-    if state.flags & RAW != 0 || state.output.buffer.is_null() {
-        return state.output.buffer;
+    if state.flags & RAW != 0 || state.output.bytes().is_none() {
+        return state
+            .output
+            .bytes()
+            .map_or(ptr::null(), |bytes| bytes.as_ptr().cast());
     }
-    let bytes = unsafe { CStr::from_ptr(state.output.buffer) }.to_bytes();
-    let Some(size) = bytes.len().checked_mul(4).and_then(|n| n.checked_add(1)) else {
-        unsafe { file_oomem(ms, bytes.len()) };
-        return ptr::null();
-    };
-    let printable = unsafe { libc::realloc(state.output.printable.cast(), size) }.cast::<u8>();
-    if printable.is_null() {
-        unsafe { file_oomem(ms, size) };
-        return ptr::null();
-    }
-    state.output.printable = printable.cast();
-    let mut cursor = printable;
-    for &byte in bytes {
-        if unsafe { libc::isprint(c_int::from(byte)) } != 0 {
-            unsafe { cursor.write(byte) };
-            cursor = unsafe { cursor.add(1) };
-        } else {
-            let escaped = [
-                b'\\',
-                b'0' + (byte >> 6),
-                b'0' + ((byte >> 3) & 7),
-                b'0' + (byte & 7),
-            ];
-            unsafe { ptr::copy_nonoverlapping(escaped.as_ptr(), cursor, escaped.len()) };
-            cursor = unsafe { cursor.add(escaped.len()) };
+    match state
+        .output
+        .printable(|byte| unsafe { libc::isprint(c_int::from(byte)) } != 0)
+    {
+        Ok(bytes) => bytes.as_ptr().cast(),
+        Err(size) => {
+            unsafe { file_oomem(ms, size) };
+            ptr::null()
         }
     }
-    unsafe { cursor.write(0) };
-    printable.cast()
 }
 
 pub(super) unsafe fn file_check_mem(ms: *mut magic_set, level: u32) -> c_int {
-    let level = level as usize;
-    let continuations = unsafe { &mut (*ms).continuations };
-    if level >= continuations.len {
-        let len = level + 20;
-        let size = len * size_of::<Level>();
-        let levels = unsafe { libc::realloc(continuations.levels.cast(), size) }.cast::<Level>();
-        if levels.is_null() {
+    match unsafe { &mut *ms }.continuations.check(level) {
+        Ok(()) => 0,
+        Err(size) => {
             unsafe { file_oomem(ms, size) };
-            return -1;
+            -1
         }
-        unsafe {
-            levels
-                .add(continuations.len)
-                .write_bytes(0, len - continuations.len)
-        };
-        *continuations = Continuations { len, levels };
     }
-    let current = unsafe { &mut *continuations.levels.add(level) };
-    current.matched = 0;
-    current.last_match = 0;
-    0
 }
 
 pub(super) unsafe fn level(ms: *mut magic_set, level: u32) -> *mut Level {
-    unsafe { (*ms).continuations.levels.add(level as usize) }
+    unsafe { &mut *ms }.continuations.level(level)
 }
 
 pub(super) unsafe fn enter_named(ms: *mut magic_set) -> Option<(Continuations, u32)> {
     let state = unsafe { &mut *ms };
-    let len = state.continuations.len;
-    let levels = unsafe { libc::malloc(len * size_of::<Level>()) }.cast::<Level>();
-    if levels.is_null() {
+    let Some(levels) = state.continuations.copy() else {
         let errno = std::io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(libc::ENOMEM);
         unsafe { file_error!(ms, errno, c"can't allocate continuation".as_ptr()) };
         return None;
-    }
-    unsafe { ptr::copy_nonoverlapping(state.continuations.levels, levels, len) };
-    let saved = std::mem::replace(&mut state.continuations, Continuations { len, levels });
+    };
+    let saved = std::mem::replace(&mut state.continuations, levels);
     Some((saved, state.end_offset))
 }
 
@@ -234,7 +191,6 @@ pub(super) unsafe fn leave_named(
 ) {
     let state = unsafe { &mut *ms };
     state.value[0] = matched as u64;
-    unsafe { libc::free(state.continuations.levels.cast()) };
     state.continuations = saved;
     state.offset = offset;
     state.end_offset = end_offset;
@@ -245,36 +201,11 @@ pub(super) unsafe fn has_error(ms: *const magic_set) -> bool {
 }
 
 pub(super) unsafe fn clear_output(ms: *mut magic_set) {
-    let output = unsafe { &mut (*ms).output };
-    unsafe { libc::free(output.buffer.cast()) };
-    output.buffer = ptr::null_mut();
-    output.len = 0;
+    unsafe { &mut *ms }.output.clear();
 }
 
 pub(super) unsafe fn append_output(ms: *mut magic_set, bytes: &[u8]) -> bool {
-    let output = unsafe { &mut (*ms).output };
-    // The first printf retained its reported length, even with an embedded
-    // NUL. Subsequent appends used "%s%s" and therefore stopped at each NUL.
-    let (prefix, bytes) = if output.buffer.is_null() {
-        (0, bytes)
-    } else {
-        (
-            unsafe { CStr::from_ptr(output.buffer) }.to_bytes().len(),
-            bytes.split(|&byte| byte == 0).next().unwrap_or_default(),
-        )
-    };
-    let len = prefix + bytes.len();
-    let buffer = unsafe { libc::realloc(output.buffer.cast(), len + 1) }.cast::<u8>();
-    if buffer.is_null() {
-        return false;
-    }
-    unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.add(prefix), bytes.len());
-        buffer.add(len).write(0);
-    }
-    output.buffer = buffer.cast();
-    output.len = len;
-    true
+    unsafe { &mut *ms }.output.append(bytes)
 }
 
 pub(super) unsafe fn set_error(ms: *mut magic_set, errno: c_int) {
@@ -285,27 +216,22 @@ pub(super) unsafe fn set_error(ms: *mut magic_set, errno: c_int) {
 }
 
 pub(super) unsafe fn printed_len(ms: *mut magic_set) -> usize {
-    unsafe { (*ms).output.len }
+    unsafe { &*ms }.output.printed_len()
 }
 
-pub(super) unsafe fn output(ms: *mut magic_set) -> *mut c_char {
-    unsafe { (*ms).output.buffer }
+pub(super) unsafe fn output(ms: *mut magic_set) -> *const c_char {
+    unsafe { &*ms }
+        .output
+        .bytes()
+        .map_or(ptr::null(), |bytes| bytes.as_ptr().cast())
+}
+
+pub(super) fn output_mut(ms: &mut magic_set) -> Option<&mut [u8]> {
+    ms.output.visible_mut()
 }
 
 pub(super) unsafe fn trim_separator(ms: *mut magic_set) {
-    let buffer = unsafe { output(ms) };
-    if !buffer.is_null() {
-        let bytes = unsafe { CStr::from_ptr(buffer) }.to_bytes();
-        if bytes.len() > 3 && bytes.ends_with(b"\n- ") {
-            unsafe { buffer.add(bytes.len() - 3).write(0) };
-        }
-    }
-}
-
-pub(super) struct SavedOutput {
-    buffer: *mut c_char,
-    len: usize,
-    offset: u32,
+    unsafe { &mut *ms }.output.trim_separator();
 }
 
 pub(super) unsafe fn push_buffer(ms: *mut magic_set) -> Option<SavedOutput> {
@@ -313,20 +239,14 @@ pub(super) unsafe fn push_buffer(ms: *mut magic_set) -> Option<SavedOutput> {
     if state.event_flags & HAD_ERROR != 0 {
         return None;
     }
-    Some(SavedOutput {
-        buffer: std::mem::replace(&mut state.output.buffer, ptr::null_mut()),
-        len: std::mem::take(&mut state.output.len),
-        offset: std::mem::take(&mut state.offset),
-    })
+    Some(state.output.push(std::mem::take(&mut state.offset)))
 }
 
-pub(super) unsafe fn pop_buffer(ms: *mut magic_set, saved: SavedOutput) -> *mut c_char {
+pub(super) unsafe fn pop_buffer(ms: *mut magic_set, saved: SavedOutput) -> Option<Vec<u8>> {
     let state = unsafe { &mut *ms };
     if state.event_flags & HAD_ERROR != 0 {
-        unsafe { libc::free(saved.buffer.cast()) };
-        return ptr::null_mut();
+        return None;
     }
-    state.output.len = saved.len;
     state.offset = saved.offset;
-    std::mem::replace(&mut state.output.buffer, saved.buffer)
+    state.output.pop(saved)
 }

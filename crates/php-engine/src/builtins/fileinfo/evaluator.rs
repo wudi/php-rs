@@ -287,7 +287,7 @@ unsafe fn read_rule(
             eprintln!("indirect @offs={offset}[{status}]");
         }
         let output = unsafe { super::state::pop_buffer(ms, saved) };
-        if output.is_null() && unsafe { super::state::has_error(ms) } {
+        if output.is_none() && unsafe { super::state::has_error(ms) } {
             return -1;
         }
         let mut outcome = status;
@@ -299,18 +299,16 @@ unsafe fn read_rule(
                     file_printf!(
                         ms,
                         c"%s".as_ptr(),
-                        if output.is_null() {
-                            c"(null)".as_ptr()
-                        } else {
-                            output
-                        }
+                        output
+                            .as_ref()
+                            .map_or(c"(null)".as_ptr(), |bytes| bytes.as_ptr().cast())
                     )
                 } < 0
             {
                 outcome = -1;
             }
         }
-        unsafe { libc::free(output.cast()) };
+        drop(output);
         return outcome;
     }
     if m.kind == NAME {

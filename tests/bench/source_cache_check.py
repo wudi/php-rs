@@ -62,6 +62,8 @@ CORPUS = (
     'strings/owned_producers.php',
     'gc/typed_property_read_pin.php', 'gc/collector_array_reentry.php',
     'fileinfo/der_rules.php',
+    'fileinfo/owned_storage.php',
+    'fileinfo/state_reentry.php',
     'functions/count_opcode.php', 'php_src_lang/fiber_resume_state.php',
     'operators/integer_operand_fast_paths.php',
     'functions/generator_manual.php', 'arrays/destructuring.php',

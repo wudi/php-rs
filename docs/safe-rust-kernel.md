@@ -1512,6 +1512,190 @@ state identity and lifetime handling. Establish a complete fileinfo-suite
 baseline before changing this subsystem, then compare per-test verdicts and
 custom databases, CDF/DER/binary probes, errors, flags and stream callbacks.
 
+Checkpoint 25 replaces fileinfo's root-state, continuation-array and output
+buffer ownership. `FinfoObj` now holds an optional pointer-sized `MagicHandle`
+(`Rc<RefCell<magic_set>>`) rather than an owning raw pointer. A call retains the
+state identity it entered with. A synchronous core operation borrows it only
+through `MagicHandle::with`; PHP conversions, stream callbacks and diagnostic
+handlers run after that borrow ends. Reconstructing an object can replace its
+handle without destroying state retained by an active call. Temporary option
+restoration applies to that retained state, not a newly constructed instance.
+
+The root is initialized explicitly, without calloc or an unsafe close function.
+Its Drop still releases the unmigrated database graph, then ordinary Rust owners
+release storage. `storage.rs` forbids unsafe code: checked Vec growth owns all
+continuation levels, named rules copy/move their level owners, output buffers
+are NUL-terminated Vecs and nested `SavedOutput` moves ownership rather than
+passing malloc pointers to a caller for free. Failed/abandoned nesting releases
+saved buffers through Drop. Text suffix replacement now uses a bounded mutable
+slice rather than reconstructing it from strlen and a raw buffer pointer.
+
+First formatted output retains its reported length even with embedded NUL;
+subsequent appends use the first NUL in each operand. Printable output retains
+native locale `isprint` classification and four-byte octal escapes. Separator
+trimming and text-suffix rewriting change visible bytes without rewriting the
+reported length, as before. The continuation growth rule remains `level + 20`,
+new levels are zeroed and named-rule exit restores offsets and the saved owner.
+New Rust allocations pause PHP request accounting, matching the previous libc
+heap boundary. Spare output capacity can now be retained until reset rather
+than shrinking on each append; physical allocation layouts are not claimed to
+match the old C-shaped storage. Fallible Vec reservations retain explicit error
+paths; allocation of the root Rc uses Rust's ordinary host-OOM behavior.
+
+Owned result/error snapshots leave the state borrow before diagnostics execute.
+These transient copies are excluded from PHP accounting; the final returned PHP
+string is still allocated at the original conversion point. An added stream
+reentry case exposed a pre-existing output-order discrepancy. Pinned
+`ext/fileinfo/libmagic/magic.c:file_or_stream` resets output before reading the
+stream; a nested detection in `stream_read` can therefore leave output that the
+outer classification appends to. The stream path now resets before reads, ends
+the state borrow for callbacks, and evaluates the collected bytes without a
+second reset. Its inner/outer result is compared directly with pinned PHP.
+
+`owned_storage.php` grows 48 named continuation levels, recursively nests
+indirect output, repeats classification and reconstructs the detector.
+`state_reentry.php` uses the same detector from stream open/read callbacks and
+changes flags during the callback. Both join the warm HTTP-cache corpus. Five
+Rust tests cover NUL/reporting behavior, nested transfers, escaping/trimming,
+continuation restoration and exclusion of the entire storage family from PHP
+heap charges. A read-only ownership audit checked the final callback boundaries.
+
+This does not finish fileinfo: database/rule ownership, evaluator raw views,
+input/search views, several C-shaped algorithm ports and the module's blanket
+unsafe allowance remain migration work. The root handle does not exempt those
+internal operations as foreign ABI. Fiber transfer pointers and the counting
+global allocator likewise remain unfinished.
+
+Checkpoint 25 macOS validation passed all 1078 local differential cases,
+867 workspace tests (two ignored), 187 engine tests with shadow accounting and
+137 cross-request HTTP responses. All 35 focused fileinfo cases match pinned PHP,
+including the added stream reentry output that differed on checkpoint 24.
+Default release, tests and reduced-provider checks compiled without warnings.
+
+The full fileinfo PHPT corpus is 64/0/1/0 (passed/failed/skipped/stale) on
+both checkpoint 24 and 25, with every per-test verdict unchanged. Two sequential
+macOS best-of-five pairs measured ns/iteration below. `fileinfo_storage` reuses a
+detector with named continuation growth and indirect output. No builds or suites
+ran during these measurements.
+
+| Benchmark | Checkpoint 24, first / repeat | Checkpoint 25, first / repeat |
+| --- | ---: | ---: |
+| empty_loop | 16.84 / 17.32 | 17.03 / 16.63 |
+| func_call | 152.06 / 151.84 | 151.64 / 153.17 |
+| array_access | 56.95 / 55.75 | 56.50 / 56.03 |
+| array_write | 77.49 / 77.67 | 78.74 / 78.49 |
+| reference_array_write | 122.28 / 121.21 | 123.42 / 123.03 |
+| prop_access | 54.86 / 55.72 | 56.98 / 56.81 |
+| prop_write | 74.78 / 74.44 | 74.11 / 74.21 |
+| prop_dimension_write | 188.49 / 189.04 | 191.54 / 190.39 |
+| dynamic_prop_write | 101.34 / 101.48 | 101.76 / 103.33 |
+| static_prop_write | 133.13 / 133.88 | 133.29 / 132.60 |
+| gc_cycles | 2940.45 / 2938.20 | 2982.80 / 2974.30 |
+| array_gc_cycles | 1591.50 / 1583.10 | 1588.55 / 1583.05 |
+| native_declared_reference | 199.12 / 196.06 | 201.54 / 200.81 |
+| weakmap_access | 143.91 / 143.17 | 145.06 / 143.06 |
+| weakmap_reference_write | 160.88 / 160.35 | 161.44 / 161.52 |
+| reference_churn | 78.97 / 79.36 | 80.03 / 79.21 |
+| string_concat | 144.76 / 144.50 | 143.66 / 143.65 |
+| string_churn | 283.28 / 281.04 | 282.50 / 281.05 |
+| string_copy | 29.82 / 31.07 | 31.26 / 30.86 |
+| string_cow | 187.97 / 186.82 | 190.02 / 191.10 |
+| fiber_switch | 600.81 / 595.22 | 591.78 / 595.54 |
+| string_ascii | 481.36 / 481.77 | 473.63 / 479.85 |
+| output_buffer | 35.52 / 35.71 | 34.96 / 35.91 |
+| fileinfo_storage | 4263.95 / 4281.95 | 4314.25 / 4245.50 |
+
+The affected workload varies from 1.2% slower to 0.9% faster in these pairs.
+Most other changes are a few percent or smaller; no general speedup is claimed.
+An exact-reservation prototype measured 23–28% slower on the affected workload:
+forcing every small printf append through a copying realloc was unnecessary.
+The final output Vec uses standard amortized growth, keeping extra native
+capacity until reset without changing PHP charges or visible/reporting lengths.
+
+Three CLI RSS samples of a detector reused for 1000 classifications with 48 named
+levels were 25853952–26279936 bytes before and 25903104–26165248 after. Constructed,
+live and post-drop modeled usage deltas remain 7060/7108/6892 bytes on both;
+modeled peak is 528868 bytes on both. These are within-engine measurements,
+not exact Zend heap parity or a bulk-instance memory measurement.
+
+The final optimized native-extension ABI suite passed all 17 tests with zero
+warnings. Linux passed all 187 optimized engine tests with shadow accounting,
+137 cross-request responses and 81 focused fileinfo/output/memory/WeakMap/SPL/
+string cases against pinned PHP, including fatal bytes and exit codes. Release
+and optimized tests compiled without warnings. One sequential best-of-seven
+Linux pair measured ns/iteration:
+
+| Benchmark | Checkpoint 24 | Checkpoint 25 |
+| --- | ---: | ---: |
+| empty_loop | 17.57 | 17.74 |
+| gc_cycles | 2816.70 | 2824.67 |
+| weakmap_access | 145.04 | 143.64 |
+| weakmap_reference_write | 158.68 | 165.67 |
+| reference_churn | 68.53 | 68.41 |
+| string_concat | 128.46 | 127.92 |
+| string_churn | 263.15 | 263.64 |
+| string_copy | 34.05 | 32.32 |
+| string_cow | 160.55 | 159.05 |
+| fiber_switch | 589.41 | 591.99 |
+| string_ascii | 433.91 | 426.69 |
+| output_buffer | 42.02 | 43.94 |
+| fileinfo_storage | 3245.93 | 3819.04 |
+
+The affected Linux workload is about 18% slower, unlike the neutral macOS pairs.
+Two additional isolated best-of-seven pairs confirm the cost: baseline
+3245.76/3270.07 ns versus candidate 3859.11/3831.95 ns, about 17–19% slower.
+Their empty-loop controls were 21.06/18.38 versus 18.25/18.68 ns. This is a
+remaining platform-specific performance cost of the migration, not a claim that
+all targets are performance-neutral; further profiling is needed to attribute
+it. The original full-pair differences on other workloads are about 5% or less.
+
+Three Linux per-child RSS samples of the same reused-detector workload were
+41472000–41484288 bytes before and 41484288–41496576 after (getrusage, converted
+from KiB). Constructed/live/post-drop modeled deltas are 7060/7060/6844 bytes,
+and modeled peak is 528704 bytes, identical between versions within Linux.
+
+Saved checkpoint-25 executable SHA-256 values before the final Composer
+rebase: macOS
+`f5f561ebba7cd0fa9e1908353bf60ed305796d91b8c5338878b297c63b44b009`, Linux
+`baa4d8f76dfdfd128d557798204a6021586a708f81372cf6b9497db4a79b4d51`.
+
+During the final sync, master advanced to `736d9811` with Composer CLI work.
+The rebase completed without conflicts. `git diff 98a6f800 HEAD --
+crates/php-engine` is empty; both engine trees have object ID
+`557f6466ef7f31791ceed168eb2d4ed936dfaacb`. Cargo dependencies/build configuration
+also remain unchanged. An independent scope audit checked that `--run` and `-S`
+do not enter the Composer dispatch path. The performance/RSS comparisons above
+were measured before this CLI integration, not on the repacked final executable.
+
+The rebased CLI was rebuilt, then passed all 1078 local differential cases,
+867 workspace tests (two ignored), 187 shadow engine tests, 35 focused fileinfo
+cases, 137 cross-request responses and 17 optimized native ABI tests. Default
+release, tests and reduced-provider checks have zero warnings. Fileinfo PHPT
+verdicts remain 64/0/1/0 between the original and rebased checkpoint-25 executables.
+Composer version/list entry-point smoke checks also exit successfully.
+
+The rebased Linux executable passed all 187 optimized shadow engine tests,
+137 cross-request responses and 81 focused cases, with zero release/test
+warnings. A sequential best-of-seven integration probe compares the original
+checkpoint-25 executable with its Composer-rebased counterpart:
+
+| Platform / benchmark | Original checkpoint 25 | After Composer rebase |
+| --- | ---: | ---: |
+| macOS empty loop (ns) | 16.75 | 17.67 |
+| macOS fileinfo storage (ns) | 4284.00 | 4227.85 |
+| Linux empty loop (ns) | 17.72 | 17.63 |
+| Linux fileinfo storage (ns) | 3755.41 | 3701.16 |
+
+Fileinfo differs about 1–2% in these integration samples; the macOS empty loop
+varies about 5.5%. Within each platform, the constructed/live/post-drop usage
+and peak snapshots are byte-identical to those recorded above. This integration
+comparison does not replace the checkpoint-24 versus checkpoint-25 Linux cost
+measurement or establish a general performance claim.
+
+Final Composer-rebased executable SHA-256 values: macOS
+`f00054c5f37f6dc93f4e04ee7995934e77b094581532b9f4faac3eccb52ed071`, Linux
+`d1edc28b130e9a5d3ee44e2309bf108c891888b5b906e2ff647255d0b6c8e4ae`.
+
 ### 8. Close the external ABI boundary and enforce it
 
 Move unavoidable ABI operations into small adapters with ownership/lifetime
