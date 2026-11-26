@@ -1444,6 +1444,181 @@ Saved checkpoint-24 executable SHA-256 values: macOS
 `52fc2a719efc08c44b64944199eb74b3632c31a68aff37c08de7a31467032998`, Linux
 `1181432d005f2bfd22541694db717f4b0c7751da93b3fb9c8c4a771e09a82e07`.
 
+#### Operator-producer checkpoint 35: implementation and verification plan
+
+The remaining array family cannot be migrated by adding a ticket to ArrayBody:
+that changes its inline parent/header allocation and leaves direct Rc::make_mut,
+GC Weak owners and Box<ZArray> allocations outside the boundary. Nor can a
+header ticket live in a replaceable ZArray payload: extracting that payload
+would detach the ticket from the allocation. Array header, boxed owner, weak
+identity, COW and iterative bucket teardown must be designed together before
+changing their layouts. This family remains allocator-observed.
+
+The independently movable next producer group is string operators. The plan is:
+
+1. VM `&`, `|`, `^` and compiler constant folding share a typed byte-operation
+   helper returning ByteBuffer. Copy exactly the required output length and
+   mutate a bounded slice; do not adopt an already allocated Vec.
+2. VM `~` and Perl-style string increment construct ByteBuffer at their original
+   allocation points. Preserve increment's intermediate/carry allocation and
+   release order. Builtin str_increment has a different allocation algorithm
+   and remains a separate producer.
+3. Integer-to-PHP-string and integer-key stringification render with the existing
+   itoa dependency's stack buffer, then copy directly into an owned ByteBuffer.
+   Preserve i64::to_string's 19-byte nonnegative/20-byte negative capacity even
+   for shorter output: the intermediate formatting allocation affects
+   observable peak charges.
+   Internal APIs that require Vec retain their existing `long_to_bytes` path;
+   this checkpoint does not claim those allocations are migrated.
+4. Verify raw/ordinary allocation kinds, excluded compiler buffers, capacities,
+   peaks, transfers, final drop and old-request release against the independent
+   physical observer. Run literal/runtime binary operator, increment and integer
+   boundary cases against the pinned PHP, including cold/warm HTTP requests.
+5. Run workspace/shadow tests, zero-warning default/reduced checks, full local
+   differential cases and focused php-src operator suites. Record remaining
+   global allocator and Fiber unsafe explicitly; they are not ABI exemptions.
+
+Checkpoint 35 implementation now uses this producer boundary. Integer buffers
+intentionally retain spare capacity: a direct exact-length implementation
+reduced the memory probe's transient peak by eight bytes despite identical
+text output. A legacy-capacity comparison also caught that nonnegative values
+reserve 19 rather than 20 bytes. Final tests compare both bytes and capacities
+against long_to_bytes, including raw allocations; shorter output is not a
+reason to change the allocation request. Intermediate logs/binaries are kept
+separately in `stage35-pre-integer-capacity-fix` and
+`stage35-pre-sign-capacity-fix`, outside the final evidence.
+
+Final macOS validation: release and default/reduced-provider checks have zero
+warnings, 233 shadow-enabled engine tests pass, 919 workspace tests pass with
+two ignored, all 1092 local differential cases match, and all 179 cold/warm
+HTTP responses match. The new binary-byte/operator/increment/integer case
+matches all 5197 bytes and exit 0. Both versions have identical per-test
+php-src verdicts: tests/lang/operators 58/0/6/0 and Zend/tests/in-de-crement
+35/0/4/0 (pass/fail/skip/stale).
+
+Two sequential macOS best-of-five pairs, ns/iteration:
+
+| Benchmark | Checkpoint 34, pairs 1 / 2 | Checkpoint 35, pairs 1 / 2 |
+| --- | ---: | ---: |
+| empty_loop | 16.33 / 17.09 | 16.09 / 15.92 |
+| func_call | 150.67 / 149.93 | 150.43 / 148.91 |
+| array_write | 76.27 / 76.08 | 75.88 / 75.22 |
+| prop_write | 72.65 / 72.72 | 73.06 / 73.52 |
+| gc_cycles | 2856.80 / 2856.70 | 2844.35 / 2839.85 |
+| fiber_switch | 577.48 / 576.82 | 577.53 / 582.42 |
+| string_bitwise | 382.19 / 377.27 | 399.06 / 390.25 |
+| string_increment | 234.01 / 233.54 | 256.44 / 251.68 |
+| integer_string | 78.11 / 78.29 | 86.72 / 85.90 |
+
+The targeted workloads regress about 3–4%, 8–10%, and 10–11% respectively.
+Control measurements do not show a broad interpreter slowdown, but these
+samples do not establish performance neutrality or a general bound.
+
+The six modeled memory tuples are identical before/after, over three runs:
+
+| Producer | Live delta | Peak delta | After-release delta |
+| --- | ---: | ---: | ---: |
+| OR | 855320 | 855332 | 48 |
+| AND | 743272 | 743284 | 0 |
+| XOR | 743272 | 743284 | 0 |
+| NOT | 855272 | 855284 | 0 |
+| increment | 343372 | 343384 | 100 |
+| integer | 375272 | 375284 | 0 |
+
+Every real peak is 2097152 bytes. Nonzero after-release deltas are retained in
+the comparison, not normalized away. Per-child macOS peak RSS spans
+27770880–27836416 bytes before and 27934720–27983872 after, about 0.1–0.2 MiB
+higher in these samples. This is process RSS, distinct from PHP modeled usage.
+Saved macOS executable SHA-256:
+`9d45ac83b37cf0d667124f4fede4eda42d7ceebda084b383d17a6b904b6db5aa`.
+
+Linux release/shadow-test builds also have zero warnings; all 233 optimized
+engine tests and 179 cross-request responses pass. Of 91 focused string/operator,
+output, WeakMap and memory comparisons, 90 match the pinned Linux PHP reference;
+strcmp_sprintf_scanf.php retains its byte-identical baseline discrepancy
+(strcmp magnitude 32 instead of the reference's 1).
+The six modeled memory tuples are identical to the Linux baseline over three
+runs (Linux OR has 855272 live / 855284 peak / 0 after-release; other rows
+match the macOS table). Linux peak RSS spans 42418176–42426368 bytes before
+and 42229760–42270720 after; the platform samples do not establish a universal
+process-memory improvement.
+
+One sequential Linux best-of-five pair, ns/iteration:
+
+| Benchmark | Checkpoint 34 | Checkpoint 35 |
+| --- | ---: | ---: |
+| empty_loop | 17.14 | 17.86 |
+| func_call | 148.42 | 146.05 |
+| array_write | 88.38 | 79.94 |
+| prop_write | 73.17 | 73.37 |
+| gc_cycles | 2681.22 | 2707.12 |
+| fiber_switch | 566.98 | 581.02 |
+| string_bitwise | 346.10 | 357.94 |
+| string_increment | 220.41 | 225.61 |
+| integer_string | 66.29 | 78.98 |
+
+The Linux integer conversion workload is about 19% slower; the other two
+targeted workloads regress about 3% and 2%. This is a measured migration cost,
+not evidence of performance neutrality. Saved Linux executable SHA-256:
+`c6fdf3dc527ddf8d2dbe014c6b0dc727f954abf0a2cc061913ce5b415d4d9e73`.
+Logs and probes are under `target/safe-kernel/stage35-*`; the temporary Linux
+container is removed after verification, preserving the isolated build caches.
+
+Global allocator interception, unmigrated Vec producers, arrays/objects/frames
+and Fiber cross-stack ownership remain active work. This checkpoint adds no
+unsafe exception and does not establish an unsafe-free allocator or kernel.
+
+#### Next array-header boundary: design to implement and verify
+
+Use the existing eight-byte ZArray reserve rather than increasing its owning
+allocation. Bare ZArray becomes 152 bytes. A private `#[repr(C)] ArrayData`
+contains that table first and an eight-byte fixed-header allocation ticket
+second, restoring a 160-byte payload. Opaque ArrayHandle(Rc<ArrayData>) and
+BoxArray(Box<ArrayData>) remain pointer-sized; their physical requests remain
+176 and 160 bytes respectively. Compile-time assertions must cover all these
+layouts and the 16-byte Zval. Bare ZArray still owns its table storage but no
+heap header. Mutable access to it cannot extract the enclosing header ticket.
+
+The private descriptor's Clone copies the table with an unowned header ticket:
+a standalone descriptor has no allocated header. The opaque COW operation
+reserves a new header ticket and arms the physical observer scope *before*
+calling Rc::make_mut. It installs that prepared ticket before returning mutable
+table access. Thus strong-owner COW keeps the original allocation/charge order,
+including header-before-bucket cloning. The temporarily unowned descriptor must
+never escape the operation. Panic unwinding releases the prepared ticket; it
+must not claim panic formatting allocations. No raw Rc or mutable descriptor
+is exposed to callers.
+
+Weak-only disassociation also allocates a new physical header. Give it a new
+ticket capturing the current epoch/raw kind, and retire the moved old ticket
+after the move. Keeping the old ticket unchanged would incorrectly assign the
+new physical header to the old request or raw kind. The independent observer
+still retains the old physical header until its Weak expires: explicitly test
+that intentional lifetime difference. The strong=1, weak=0 path uses get_mut
+and creates no ticket/allocation. Single-threaded count checks and ticket setup
+must invoke no PHP callback.
+
+Normal descriptor field destruction drops the table before the header ticket.
+Successful try_unwrap/Box extraction retires the header when its physical
+allocation ends and returns the bare table with its bucket ownership intact.
+Audit recursive ArrayBody destruction and every into_body/detach extraction;
+transferred bucket iterators must keep their eventual storage tickets until
+the last bucket/allocation is released.
+
+GC uses an opaque WeakArray over Weak<ArrayData>. Array addresses remain
+identity-only values; a first-field cast may preserve existing keys without
+dereferencing a raw pointer. Verify ArrayBody::copy's recursive-reference
+comparison against the original table address. Preserve Graph::clear before
+callbacks/COW. Migrate every Rc/Weak/Box array owner and constructor together;
+only then may array-body storage acquire tickets without exposing incidental
+inline Rust-layout changes to legacy accounting.
+
+Required targeted verification includes shared and weak-only COW, self-reference
+copy, exact header/bucket event order, raw/excluded/retired requests, header
+extraction, deep iterative teardown, GC callback reentry and cold/warm cache
+loads. This is a design for the next boundary, not an implemented migration or
+permission to remove Counting yet.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

@@ -60,6 +60,7 @@ CORPUS = (
     'strings/shared_storage_transfer.php',
     'strings/buffer_capacity_growth.php',
     'strings/owned_producers.php',
+    'strings/owned_operator_producers.php',
     'gc/typed_property_read_pin.php', 'gc/collector_array_reentry.php',
     'fileinfo/der_rules.php',
     'fileinfo/cdf_master_sat.php',
