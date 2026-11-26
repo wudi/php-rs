@@ -11,7 +11,9 @@ use std::cell::{Cell, RefCell};
 use std::num::NonZeroUsize;
 use std::rc::{Rc, Weak};
 
-use hashbrown::HashTable;
+#[path = "array_index.rs"]
+mod index;
+use index::HashIndex;
 
 use crate::array_storage::ArraySlot;
 use crate::owned_vec::{DropStack, OwnedVec};
@@ -247,7 +249,7 @@ use cursor_map::CursorMap;
 struct ArrayBody {
     data: OwnedVec<Bucket>,
     /// `None` = packed.
-    index: Option<HashTable<u32>>,
+    index: Option<HashIndex>,
     n_live: u32,
     /// `nNextFreeElement`; the absent state appends at 0. Keep presence
     /// separate so an explicitly stored i64::MIN remains distinguishable.
@@ -1064,7 +1066,7 @@ impl ArrayBody {
                 None => self.data.len() as u32,
             };
         }
-        let mut ix = HashTable::with_capacity(self.data.len().max(8));
+        let mut ix = HashIndex::with_capacity(self.data.len().max(8));
         for (p, b) in self.data.iter().enumerate() {
             ix.insert_unique(hash_key(&b.key), p as u32, |_| 0);
         }
@@ -1206,7 +1208,7 @@ impl ArrayBody {
         }
         if !packed && rehash {
             self.compact();
-            let mut index = HashTable::with_capacity(self.data.len().max(8));
+            let mut index = HashIndex::with_capacity(self.data.len().max(8));
             for (position, bucket) in self.data.iter().enumerate() {
                 index.insert_unique(hash_key(&bucket.key), position as u32, |_| 0);
             }
@@ -1239,9 +1241,7 @@ impl ArrayBody {
     fn remove_at_displaced(&mut self, p: usize) -> crate::slot::DisplacedValue {
         if let Some(ix) = &mut self.index {
             let h = hash_key(&self.data[p].key);
-            if let Ok(e) = ix.find_entry(h, |&q| q as usize == p) {
-                e.remove();
-            }
+            ix.remove(h, |&q| q as usize == p);
         }
         let old = self.data[p].val.remove();
         // Zend releases a deleted string key even when its bucket remains a

@@ -73,6 +73,7 @@ impl StringFlags {
 
 thread_local! {
     static EPOCH: Cell<u64> = const { Cell::new(0) };
+    static NEXT_OPAQUE_ID: Cell<u64> = const { Cell::new(1) };
     static LEDGER: RefCell<Ledger> = const {
         RefCell::new(Ledger { records: Vec::new(), free: Vec::new() })
     };
@@ -156,6 +157,51 @@ impl BufferAllocation {
             crate::mem::note_free_kind(old_size, raw, old);
         } else {
             crate::mem::note_reallocation(old, old_size, new, new_size, raw);
+        }
+    }
+}
+
+/// A move-only lease for an opaque buffer whose dependency exposes its size
+/// but not its address. The payload must be destroyed before this lease.
+pub(crate) struct OpaqueAllocation {
+    allocation: BufferAllocation,
+    identity: NonZeroU64,
+    bytes: usize,
+}
+
+impl OpaqueAllocation {
+    pub(crate) fn new(allocation: BufferAllocation, bytes: usize) -> Self {
+        let identity = NEXT_OPAQUE_ID.with(|next| {
+            let id = next.get();
+            next.set(
+                id.checked_add(1)
+                    .expect("opaque allocation identity exhausted"),
+            );
+            NonZeroU64::new(id).unwrap()
+        });
+        if bytes != 0 && allocation.active() {
+            crate::mem::note_opaque_alloc(bytes, allocation.state & 255 == 3, identity);
+        }
+        Self {
+            allocation,
+            identity,
+            bytes,
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for OpaqueAllocation {
+    fn drop(&mut self) {
+        if self.bytes != 0 && self.allocation.active() {
+            crate::mem::note_opaque_free(
+                self.bytes,
+                self.allocation.state & 255 == 3,
+                self.identity,
+            );
         }
     }
 }

@@ -7,6 +7,22 @@
 #![forbid(unsafe_code)]
 
 use super::{INFALLIBLE, real_page};
+use std::num::{NonZeroU64, NonZeroUsize};
+
+/// Identity is equality-only: opaque dependency buffers never impersonate a
+/// physical address or require a pointer to their private allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AllocationIdentity {
+    None,
+    Physical(NonZeroUsize),
+    Logical(NonZeroU64),
+}
+
+impl From<usize> for AllocationIdentity {
+    fn from(address: usize) -> Self {
+        NonZeroUsize::new(address).map_or(Self::None, Self::Physical)
+    }
+}
 
 pub(super) const SMALL_BYTES_I: usize = 0;
 pub(super) const LARGE_PAGES_I: usize = 1;
@@ -14,15 +30,14 @@ pub(super) const HUGE_BYTES_I: usize = 2;
 pub(super) const CHUNKS_I: usize = 3;
 pub(super) const FREE_PAGES_I: usize = 4;
 pub(super) const TAIL_FREE_I: usize = 5;
-pub(super) const TAIL_PTR_I: usize = 6;
-pub(super) const PEAK_I: usize = 7;
-pub(super) const REAL_PEAK_I: usize = 8;
-pub(super) const LIMIT_I: usize = 9;
-pub(super) const OVERFLOW_I: usize = 10;
-pub(super) const HARD_TRIED_I: usize = 11;
-pub(super) const BASE_I: usize = 12;
-pub(super) const BASE_REAL_I: usize = 13;
-pub(super) const N: usize = 14;
+pub(super) const PEAK_I: usize = 6;
+pub(super) const REAL_PEAK_I: usize = 7;
+pub(super) const LIMIT_I: usize = 8;
+pub(super) const OVERFLOW_I: usize = 9;
+pub(super) const HARD_TRIED_I: usize = 10;
+pub(super) const BASE_I: usize = 11;
+pub(super) const BASE_REAL_I: usize = 12;
+pub(super) const N: usize = 13;
 pub(super) const PAGE: usize = 4096;
 /// Zend maps small/large runs in 2 MiB chunks, reserving the first page.
 pub(super) const CHUNK: usize = 2 * 1024 * 1024;
@@ -41,6 +56,7 @@ pub(super) const REF_BASE_PAGES: usize = 164;
 #[derive(Clone, Copy)]
 pub(super) struct Model {
     pub(super) values: [usize; N],
+    tail: AllocationIdentity,
 }
 
 impl Model {
@@ -49,7 +65,10 @@ impl Model {
         values[LIMIT_I] = usize::MAX;
         values[BASE_I] = REF_BASE;
         values[BASE_REAL_I] = CHUNK;
-        Self { values }
+        Self {
+            values,
+            tail: AllocationIdentity::None,
+        }
     }
 
     fn add(&mut self, index: usize, bytes: usize) {
@@ -169,7 +188,7 @@ impl Model {
         }
     }
 
-    pub(super) fn note_alloc_kind(&mut self, n: usize, raw: bool, ptr: usize) {
+    pub(super) fn note_alloc_kind(&mut self, n: usize, raw: bool, ptr: AllocationIdentity) {
         let req = zend_size_kind(n, raw);
         if req > MAX_LARGE {
             // huge: a page-aligned mapping, checked against the whole limit
@@ -178,7 +197,7 @@ impl Model {
                 self.record_overflow(mapped);
             }
             self.add(HUGE_BYTES_I, mapped);
-            self.values[TAIL_PTR_I] = 0;
+            self.tail = AllocationIdentity::None;
         } else if req > MAX_SMALL {
             // large run: whole pages from the chunk, Zend's check on a new chunk
             let pages = pages_for(req);
@@ -199,9 +218,9 @@ impl Model {
             // The first large run sits at the end of the used pages, with all the
             // free pages after it: `zend_mm_realloc_heap` extends into exactly
             // those. Later runs first reuse freed gaps below it.
-            if self.values[TAIL_PTR_I] == 0 {
+            if self.tail == AllocationIdentity::None {
                 self.values[TAIL_FREE_I] = rest;
-                self.values[TAIL_PTR_I] = ptr;
+                self.tail = ptr;
             }
         } else {
             // bin-sized blocks share pages: Zend grabs a new page run whenever the
@@ -275,7 +294,7 @@ impl Model {
         false
     }
 
-    pub(super) fn note_free_kind(&mut self, n: usize, raw: bool, ptr: usize) {
+    pub(super) fn note_free_kind(&mut self, n: usize, raw: bool, ptr: AllocationIdentity) {
         let req = zend_size_kind(n, raw);
         if req > MAX_LARGE {
             self.sub(HUGE_BYTES_I, align(req, real_page()));
@@ -293,18 +312,18 @@ impl Model {
                 self.add(FREE_PAGES_I, pages_for(before) - pages_for(before - ch));
             }
         }
-        if ptr != 0 && self.values[TAIL_PTR_I] == ptr {
-            self.values[TAIL_PTR_I] = 0;
+        if ptr != AllocationIdentity::None && self.tail == ptr {
+            self.tail = AllocationIdentity::None;
         }
     }
 
     pub(super) fn note_grow(
         &mut self,
-        old_ptr: usize,
+        old_ptr: AllocationIdentity,
         old_n: usize,
         new_n: usize,
         raw: bool,
-        new_ptr: usize,
+        new_ptr: AllocationIdentity,
     ) -> bool {
         let old_req = zend_size_kind(old_n, raw);
         let new_req = zend_size_kind(new_n, raw);
@@ -338,14 +357,14 @@ impl Model {
                 self.sub(LARGE_PAGES_I, old_pages);
                 self.add(FREE_PAGES_I, old_pages);
             }
-            self.values[TAIL_PTR_I] = 0;
+            self.tail = AllocationIdentity::None;
             self.raise_peaks();
             return true;
         }
         if old_req > MAX_SMALL
             && new_req > MAX_SMALL
-            && old_ptr != 0
-            && old_ptr == self.values[TAIL_PTR_I]
+            && old_ptr != AllocationIdentity::None
+            && old_ptr == self.tail
         {
             let old_pages = pages_for(old_req);
             let new_pages = pages_for(new_req);
@@ -357,7 +376,7 @@ impl Model {
                 self.add(LARGE_PAGES_I, delta);
                 self.sub(FREE_PAGES_I, delta);
                 self.sub(TAIL_FREE_I, delta);
-                self.values[TAIL_PTR_I] = new_ptr;
+                self.tail = new_ptr;
                 self.raise_peaks();
                 return true;
             }
@@ -367,9 +386,9 @@ impl Model {
 
     pub(super) fn note_reallocation(
         &mut self,
-        old: usize,
+        old: AllocationIdentity,
         old_size: usize,
-        new: usize,
+        new: AllocationIdentity,
         new_size: usize,
         raw: bool,
     ) {
@@ -380,7 +399,7 @@ impl Model {
             if !self.note_grow(old, old_size, new_size, raw, new) {
                 self.note_alloc_kind(new_size, raw, new);
                 self.note_free_kind(old_size, raw, old);
-                self.values[TAIL_PTR_I] = new;
+                self.tail = new;
                 self.values[TAIL_FREE_I] = self.values[FREE_PAGES_I];
             }
         } else {
@@ -410,7 +429,7 @@ impl Model {
         self.values[CHUNKS_I] = 1;
         self.values[FREE_PAGES_I] = CHUNK_PAGES;
         self.values[TAIL_FREE_I] = CHUNK_PAGES;
-        self.values[TAIL_PTR_I] = 0;
+        self.tail = AllocationIdentity::None;
         self.values[OVERFLOW_I] = 0;
         self.values[HARD_TRIED_I] = 0;
         self.values[LIMIT_I] = usize::MAX;
@@ -444,4 +463,57 @@ pub(super) fn charged(n: usize, raw: bool) -> usize {
 
 pub(super) fn pages_for(bytes: usize) -> usize {
     bytes.div_ceil(PAGE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn logical(id: u64) -> AllocationIdentity {
+        AllocationIdentity::Logical(NonZeroU64::new(id).unwrap())
+    }
+
+    #[test]
+    fn matching_numeric_ids_in_different_domains_cannot_clear_or_grow_a_tail() {
+        for (tail, other) in [(42.into(), logical(42)), (logical(42), 42.into())] {
+            let mut model = Model::new();
+            model.reset_request_model();
+            model.note_alloc_kind(8192, true, tail);
+            model.note_alloc_kind(8192, true, other);
+            assert_eq!(model.tail, tail);
+            assert!(!model.note_grow(other, 8192, 12288, true, other));
+            model.note_free_kind(8192, true, other);
+            assert_eq!(model.tail, tail);
+            assert!(model.note_grow(tail, 8192, 12288, true, tail));
+            model.note_free_kind(12288, true, tail);
+            assert_eq!(model.tail, AllocationIdentity::None);
+            assert_eq!(model.usage_raw(), 0);
+        }
+    }
+
+    #[test]
+    fn logical_and_physical_traces_have_identical_accounting_and_reset_semantics() {
+        for raw in [false, true] {
+            let mut physical = Model::new();
+            let mut opaque = Model::new();
+            physical.reset_request_model();
+            opaque.reset_request_model();
+            for n in [32, 8192, 12288, CHUNK + PAGE, CHUNK * 2] {
+                physical.note_alloc_kind(n, raw, 1.into());
+                opaque.note_alloc_kind(n, raw, logical(1));
+                assert_eq!(physical.values, opaque.values);
+                physical.note_reallocation(1.into(), n, 2.into(), n * 2, raw);
+                opaque.note_reallocation(logical(1), n, logical(2), n * 2, raw);
+                assert_eq!(physical.values, opaque.values);
+                physical.note_free_kind(n * 2, raw, 2.into());
+                opaque.note_free_kind(n * 2, raw, logical(2));
+                assert_eq!(physical.values, opaque.values);
+            }
+            physical.reset_request_model();
+            opaque.reset_request_model();
+            assert_eq!(physical.values, opaque.values);
+            assert_eq!(physical.tail, AllocationIdentity::None);
+            assert_eq!(opaque.tail, AllocationIdentity::None);
+        }
+    }
 }

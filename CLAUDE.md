@@ -182,8 +182,14 @@ Cross-cutting details:
   in-place collection, including shuffle's conversion to smaller values. A
   consuming iterator keeps its charge until physical release. Deep destruction
   keeps the original 32-byte iterator stride in its owned DFS stack, with lease
-  bookkeeping excluded from PHP charges. Index/cursor/other storage remains
-  transitional; see the migration plan for the independent-observer gates.
+  bookkeeping excluded from PHP charges. The mixed-table hash index now owns
+  its opaque buffer via hashbrown's safe allocation_size API and a logical
+  allocation ID. A boxed 32-byte Rust descriptor leaves room for its inline
+  24-byte lease within the existing 32-byte index field; array layouts stay
+  unchanged, with one extra lookup indirection. Descriptor metadata is excluded
+  from PHP charges. Physical and logical model IDs occupy separate typed domains.
+  Cursor and other storage remain transitional; see the migration plan for
+  independent-observer gates and measured CPU/RSS costs.
 - Request accounting uses the safe explicit-state model in `mem/heap_model.rs`.
   The counting global allocator remains transitional for unmigrated allocations.
   Reference headers use a move-only four-byte ticket; fixed-size small headers
