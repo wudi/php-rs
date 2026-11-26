@@ -1889,6 +1889,156 @@ verification, retaining the isolated build caches. The full goal remains active:
 hash-index/cursor and other allocation families, Fiber ownership, and the final
 ABI exception audit still need implementation and verification.
 
+#### Hash-index checkpoint 38: implementation and verification plan
+
+Own the opaque hashbrown buffer through a private HashIndex. Hashbrown 0.17.1
+exposes safe allocation_size() and capacity() but no public allocation base;
+use these APIs rather than private-layout inspection or a custom allocator.
+AllocationIdentity separates physical NonZeroUsize addresses from logical
+NonZeroU64 identities. The model only compares identities, never dereferences or
+performs arithmetic on them; equal numeric values in different domains cannot
+clear or grow one another's page-run tail. Reset clears the typed tail.
+
+HashIndex holds an excluded Box<HashTable<u32>> descriptor (eight bytes) and a
+move-only OpaqueAllocation lease (24 bytes). Both HashIndex and its Option stay
+32 bytes, retaining ArrayBody=144, ArrayStorage=160, ZArray=160, ArrayData=168 and
+all inline parent sizes. The tradeoff is one lookup indirection and an excluded
+32-byte descriptor allocation per mixed table. This isolates ownership from
+CursorMap clone/clone_from/clear/take semantics and avoids splitting a live
+index's ownership between unrelated cursor operations. The lease cannot escape
+its table; declaration-order drop releases the physical table before its lease.
+Measure this tradeoff rather than assuming it is free.
+
+Construction and clone capture current epoch/pause/raw provenance before the
+hashbrown allocation. Growth captures a fresh current context, marks just the
+controlled physical allocation, reads allocation_size after mutation, charges
+the new logical allocation BEFORE retiring the old lease, preserving the old
+new-then-free peak. Hashbrown 0.17.1's reserve_rehash_inner either rehashes in
+place or allocates a strictly larger table; equal sizes preserve the lease.
+The no-growth path (len < public capacity) bypasses allocation scopes entirely.
+Index hash callbacks only read keys: no PHP callback, allocation or unwinding is
+permitted inside the controlled scope. A Rust panic inside hashbrown's resize
+callback could create and free an unobservable temporary buffer; such callbacks
+are outside this private API's contract. Existing callers satisfy the contract.
+
+Verify domain-collision isolation, physical/logical arithmetic trace parity,
+independent real-allocation observations across growth/COW/deletion/drop,
+tombstone-only rehash, ordinary/raw changes, compiler-excluded provenance and
+retired-request replacement. Add a deterministic PHP lifecycle case plus warm
+HTTP coverage; manually compare the pinned reference as well as saved checkpoint
+37. Run release/default/reduced-provider, workspace, full local differential,
+standard array/SPL/Zend PHPT, native ABI and Linux optimized gates. Record CPU,
+modeled heap and RSS costs against checkpoint 37 before retaining the design.
+Cursor buffers and other producers, GlobalAlloc removal, Fiber ownership and
+the final ABI audit remain subsequent work.
+
+Checkpoint-38 macOS release/default/reduced-provider checks have zero warnings.
+All 251 shadow-enabled engine tests, 933 workspace tests (two ignored), 1095
+local differential cases and 188 cross-request HTTP responses pass. The new
+index lifecycle case matches all 477 bytes and exit 0 against the pinned
+reference and checkpoint 37. The release executable SHA-256 is
+`5a94743f4215c6576ae0955c256e30aa64f5ab0a3953f77b5c45bedced9a36e3`.
+The standard-array 852 verdicts are identical (826/17/9/0); SPL's 803 verdicts
+are also identical (795/5/2/1) against the freshly remeasured checkpoint 37.
+
+All 17 optimized native ABI tests pass, including native callbacks across
+Fiber suspension/resumption. The complete 7091-case PHPT comparison found no new deterministic failure.
+Zend reports 5270/33/130/3 before and 5272/31/130/3 after; only the known random
+attributes/deprecated/message_004.phpt and
+non-rep-float-as-int-extra1.phpt change (both fail to pass). Array and SPL retain
+every individual verdict, not just matching totals.
+
+Two sequential macOS best-of-five CPU pairs, ns/iteration:
+
+| Benchmark | Checkpoint 37, pairs 1 / 2 | Checkpoint 38, pairs 1 / 2 |
+| --- | ---: | ---: |
+| empty_loop | 16.55 / 16.17 | 16.76 / 16.25 |
+| func_call | 155.71 / 152.33 | 153.33 / 151.61 |
+| array_access | 57.47 / 56.12 | 56.97 / 54.83 |
+| array_write | 78.29 / 76.39 | 78.14 / 79.53 |
+| reference_array_write | 125.24 / 125.20 | 124.28 / 122.15 |
+| prop_access | 56.47 / 57.00 | 59.14 / 55.74 |
+| prop_write | 73.86 / 73.88 | 73.14 / 73.47 |
+| prop_dimension_write | 191.57 / 189.16 | 192.10 / 190.55 |
+| dynamic_prop_write | 103.40 / 103.67 | 100.70 / 101.75 |
+| gc_cycles | 2927.15 / 2913.20 | 2912.75 / 2928.45 |
+| array_gc_cycles | 1603.05 / 1605.45 | 1609.45 / 1619.30 |
+| fiber_switch | 583.33 / 585.99 | 587.99 / 588.86 |
+| string_bitwise | 409.11 / 411.90 | 416.50 / 431.67 |
+| integer_string | 89.01 / 91.12 | 90.84 / 88.22 |
+| array_hash_access | 56.12 / 54.85 | 55.03 / 56.23 |
+| array_hash_cow | 7798.00 / 7958.60 | 7952.60 / 7936.70 |
+| array_hash_create | 293.03 / 292.67 | 316.42 / 319.09 |
+| array_bucket_cow | 6289.80 / 6286.40 | 6442.00 / 6451.30 |
+
+The mixed-index read samples vary about -2% to +3%, and large mixed COW is
+about -0.3% to +2%. Small mixed-table creation is consistently 8–9% slower;
+packed 1024-bucket COW is about 2.4–2.6% slower. This change also widens the
+copied model state from 112 to 120 bytes on these 64-bit platforms. Neither
+these finite samples nor the control variations prove performance neutrality
+or attribute every difference specifically to the boxed index.
+
+Three macOS ordinary memory probes preserve all four checkpoint-37 modeled
+usage/peak/real-peak/after-release tuples. RSS ranges overlap at
+42582016–42844160 bytes before versus 42467328–42647552 after. The packed deep
+probe preserves `9200000:48:9202576:12599296` and measures RSS
+50118656–50233344 before versus 49643520–49758208 after. A new 50000-level MIXED
+probe preserves `12200000:48:12200060:16793600` (live, released, peak deltas and
+real peak) but increases RSS from 55885824–56131584 to 57688064–57982976 bytes,
+about 1.5–2 MiB. The excluded per-table descriptor has a real memory cost.
+
+Final Linux release and optimized shadow builds have zero warnings; all 251
+engine tests and 188 cross-request HTTP responses pass. Of 133 focused
+comparisons, 132 match the pinned reference; strcmp_sprintf_scanf.php retains
+the byte-identical checkpoint-37 discrepancy (strcmp magnitude 32 versus 1).
+The saved Linux release executable matches the tested container executable:
+SHA-256 `941cca6dae4a30c23d07f78aefa764da485c505c50f56f8d8627b6118661d165`.
+
+One sequential Linux best-of-five CPU pair, ns/iteration:
+
+| Benchmark | Checkpoint 37 | Checkpoint 38 |
+| --- | ---: | ---: |
+| empty_loop | 16.91 | 16.84 |
+| func_call | 145.82 | 146.85 |
+| array_access | 53.34 | 54.65 |
+| array_write | 78.39 | 79.50 |
+| reference_array_write | 116.35 | 116.22 |
+| prop_access | 52.10 | 52.50 |
+| prop_write | 72.12 | 76.33 |
+| prop_dimension_write | 190.04 | 186.42 |
+| dynamic_prop_write | 94.63 | 94.82 |
+| gc_cycles | 2702.43 | 2715.65 |
+| array_gc_cycles | 1533.47 | 1596.53 |
+| fiber_switch | 575.15 | 580.14 |
+| string_bitwise | 360.50 | 355.39 |
+| integer_string | 79.93 | 75.89 |
+| array_hash_access | 54.15 | 53.17 |
+| array_hash_cow | 7831.12 | 7808.84 |
+| array_hash_create | 277.81 | 296.41 |
+| array_bucket_cow | 5511.89 | 5530.99 |
+
+Mixed-table creation is about 6.7% slower in this sample; mixed reads are about
+1.8% faster and large mixed COW about 0.3% faster. The existing packed-COW
+Linux cost from checkpoint 37 remains: this comparison is another 0.3% slower,
+not a recovery of that earlier 12–18% regression. These are finite workload
+measurements, not a general performance bound.
+
+All modeled Linux memory tuples match checkpoint 37 over three runs. Ordinary
+RSS is 52195328–52207616 bytes before versus 51875840 after; packed deep RSS is
+59330560–59338752 before versus 58875904–58970112 after, with unchanged tuple
+`9200000:0:9202528:12587008`. Mixed deep retains
+`12200000:0:12200012:16781312` but RSS increases from 64925696–64933888 to
+67661824–67674112 bytes (about 2.6 MiB). There is no universal RSS improvement.
+
+Repeated harness checks reproduce both pass and fail for each of the two
+random Zend tests on EACH saved binary. First differences are value-a/value-b
+and exponents 40/41/42, confirming the random verdict changes. All final logs,
+per-test verdicts, probes and saved executables are under
+`target/safe-kernel/stage38-*`. The isolated test container is removed after
+verification, retaining its build caches. This checkpoint migrates the hash
+index, not CursorMap or other producers. GlobalAlloc interception, Fiber
+VM/yielder ownership and final ABI exception enforcement still remain active.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

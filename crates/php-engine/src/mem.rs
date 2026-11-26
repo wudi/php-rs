@@ -104,19 +104,19 @@ pub fn reset_peak() {
 }
 pub fn note_alloc(n: usize) {
     #[cfg(feature = "heap-accounting-shadow")]
-    heap_shadow::run(|model| model.note_alloc_kind(n, false, 0));
-    with_model(|model| model.note_alloc_kind(n, false, 0));
+    heap_shadow::run(|model| model.note_alloc_kind(n, false, 0.into()));
+    with_model(|model| model.note_alloc_kind(n, false, 0.into()));
 }
 pub fn note_free(n: usize) {
     #[cfg(feature = "heap-accounting-shadow")]
-    heap_shadow::run(|model| model.note_free_kind(n, false, 0));
-    with_model(|model| model.note_free_kind(n, false, 0));
+    heap_shadow::run(|model| model.note_free_kind(n, false, 0.into()));
+    with_model(|model| model.note_free_kind(n, false, 0.into()));
 }
 pub(crate) fn note_alloc_kind(n: usize, raw: bool, ptr: usize) {
-    with_model(|model| model.note_alloc_kind(n, raw, ptr));
+    with_model(|model| model.note_alloc_kind(n, raw, ptr.into()));
 }
 pub(crate) fn note_free_kind(n: usize, raw: bool, ptr: usize) {
-    with_model(|model| model.note_free_kind(n, raw, ptr));
+    with_model(|model| model.note_free_kind(n, raw, ptr.into()));
 }
 pub(crate) fn note_reallocation(
     old: usize,
@@ -125,8 +125,17 @@ pub(crate) fn note_reallocation(
     new_size: usize,
     raw: bool,
 ) {
-    with_model(|model| model.note_reallocation(old, old_size, new, new_size, raw));
+    with_model(|model| model.note_reallocation(old.into(), old_size, new.into(), new_size, raw));
 }
+/// Opaque dependency allocations use a separate identity domain. No address
+/// arithmetic, allocator-header access or fabricated pointer is involved.
+pub(crate) fn note_opaque_alloc(n: usize, raw: bool, id: std::num::NonZeroU64) {
+    with_model(|model| model.note_alloc_kind(n, raw, AllocationIdentity::Logical(id)));
+}
+pub(crate) fn note_opaque_free(n: usize, raw: bool, id: std::num::NonZeroU64) {
+    with_model(|model| model.note_free_kind(n, raw, AllocationIdentity::Logical(id)));
+}
+
 /// Check a PHP preflight request Rust does not itself allocate. Record the
 /// first soft trip for reporting at a VM safepoint.
 pub fn demand(request: usize) -> bool {
@@ -489,7 +498,7 @@ unsafe impl GlobalAlloc for Counting {
                 model.note_alloc_kind(
                     observed_request(tag, l.size()),
                     tag & 3 == TAG_RAW,
-                    p as usize + h,
+                    (p as usize + h).into(),
                 )
             });
         }
@@ -516,7 +525,7 @@ unsafe impl GlobalAlloc for Counting {
                 model.note_alloc_kind(
                     observed_request(tag, l.size()),
                     tag & 3 == TAG_RAW,
-                    p as usize + h,
+                    (p as usize + h).into(),
                 )
             });
         }
@@ -540,7 +549,7 @@ unsafe impl GlobalAlloc for Counting {
                 model.note_free_kind(
                     observed_request(tag, l.size()),
                     tag & 3 == TAG_RAW,
-                    p as usize,
+                    (p as usize).into(),
                 )
             });
         }
@@ -571,9 +580,9 @@ unsafe impl GlobalAlloc for Counting {
         if tag != TAG_NONE {
             heap_shadow::run(|model| {
                 model.note_reallocation(
-                    p as usize,
+                    (p as usize).into(),
                     observed_request(tag, l.size()),
-                    q as usize + h,
+                    (q as usize + h).into(),
                     observed_request(tag, new_size),
                     tag & 3 == TAG_RAW,
                 )
