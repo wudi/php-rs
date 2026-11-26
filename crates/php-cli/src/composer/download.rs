@@ -22,7 +22,7 @@ use super::{
     cache::Cache,
     git_source,
     install::{Package, archive_dist, extract_package},
-    progress::{ActiveTransfer, PackageProgress},
+    progress::{ActiveTransfer, PackageProgress, TaskKind},
     script_callbacks::PreFileDownloadOutcome,
     scripts::Scripts,
     tree_cache::TreeCache,
@@ -582,8 +582,13 @@ fn install_packages(
                             delayed.transfer
                         } else {
                             if let Some(source) = &package.git {
-                                let _git_transfer = progress
-                                    .map(|p| p.begin_transfer(&package.name, &package.version));
+                                let _git_transfer = progress.map(|p| {
+                                    p.begin_task(
+                                        &package.name,
+                                        &package.version,
+                                        TaskKind::CloningGit,
+                                    )
+                                });
                                 match source.prepare(
                                     transport.secure_http,
                                     transport.offline,
@@ -634,6 +639,14 @@ fn install_packages(
                         let pkg_context =
                             hook.map(|_| Value::Object(package.metadata.clone()));
                         loop {
+                            let initial_kind = if !transfer.checked_cache && cache.is_some() {
+                                TaskKind::RestoringCache
+                            } else {
+                                TaskKind::Downloading
+                            };
+                            let mut active_transfer = progress.map(|p| {
+                                p.begin_task(&package.name, &package.version, initial_kind)
+                            });
                             if !transfer.checked_cache {
                                 if let Some(hook) = hook {
                                     let initial_opts = transfer.initial_transport_options(package);
@@ -657,6 +670,7 @@ fn install_packages(
                                     (cache, &trees, destination.as_deref())
                                     && cache.restore_tree(package, cache_key, trees, dest, work)
                                 {
+                                    drop(active_transfer);
                                     if show_item_lines {
                                         super::install::report_tree_restore(package, progress);
                                     }
@@ -678,6 +692,9 @@ fn install_packages(
                                             pkg_context.as_ref().unwrap(),
                                         )?;
                                     }
+                                    if let Some(active) = active_transfer.as_mut() {
+                                        active.set_extracting();
+                                    }
                                     let extracted = destination.as_deref().map_or(Ok(()), |dest| {
                                         extract_package(
                                             package,
@@ -692,6 +709,7 @@ fn install_packages(
                                     });
                                     std::fs::remove_file(&archive)?;
                                     if extracted.is_ok() {
+                                        drop(active_transfer);
                                         if let Some(progress) = progress {
                                             progress.complete_cached(&package.name);
                                         }
@@ -704,6 +722,11 @@ fn install_packages(
                                     }
                                 }
                                 transfer.checked_cache = true;
+                                if initial_kind != TaskKind::Downloading
+                                    && let Some(active) = active_transfer.as_mut()
+                                {
+                                    active.set_downloading();
+                                }
                                 if vendor.is_none() && show_item_lines {
                                     let line = format!(
                                         "  - Downloading {} ({})",
@@ -720,8 +743,6 @@ fn install_packages(
                                 Some(request) => request,
                                 slot @ None => slot.insert(http_request()?),
                             };
-                            let mut active_transfer = progress
-                                .map(|p| p.begin_transfer(&package.name, &package.version));
                             let (cache_key, final_url) = match fetch(
                                 request,
                                 &archive,

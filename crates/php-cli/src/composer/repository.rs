@@ -2094,8 +2094,11 @@ impl Client {
         cache: Option<&Path>,
         progress: &super::progress::MetadataProgress,
     ) -> Result<Vec<Value>> {
+        progress.prepare_lanes(indexes.len());
         self.parallel(indexes, |request, (name, index)| {
+            let _lane = progress.begin_package(name);
             let value = self.index(request, index, cache)?;
+            drop(_lane);
             progress.record_package(name);
             Ok(value)
         })

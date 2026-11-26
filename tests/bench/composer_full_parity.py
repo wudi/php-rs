@@ -1617,22 +1617,27 @@ def verify_indicatif_progress_bar(root, native, env):
         )
         cache_env = {"COMPOSER_CACHE_DIR": str(proj / "cache")}
 
-        # 1. Cold PTY update: metadata spinner, solver spinner, main bar + child download bars, autoload spinner
+        # 1. Cold PTY update: metadata multi-lane, solver spinner, main bar + concurrent lanes, autoload spinner
         rc, out = run_pty([*native, "update", "--no-audit", "--no-interaction"], proj, cache_env)
         assert rc == 0, out
         plain = ansi_re.sub("", out)
         assert "Resolved metadata for 4 packages" in plain, plain
         assert "Resolved 4 dependencies" in plain, plain
         assert "Installing" in plain and "━" in plain and "↓" in plain, plain
+        assert "├─" in plain and "└─" in plain, plain
+        assert "⇣" in plain, plain
+        assert "active" in plain, plain
         assert "Installed 4 packages" in plain and "downloaded" in plain, plain
         assert "Generated autoload files" in plain, plain
         assert "Extracting archive" not in plain, plain
 
-        # 2. Warm cached PTY install
+        # 2. Warm cached PTY install (concurrent cache restore lanes)
         shutil.rmtree(proj / "vendor")
         rc, out = run_pty([*native, "install", "--no-interaction"], proj, cache_env)
         assert rc == 0, out
-        assert "Installed 4 packages (all cached)" in ansi_re.sub("", out), out
+        plain_b = ansi_re.sub("", out)
+        assert "Installed 4 packages (all cached)" in plain_b, plain_b
+        assert "├─" in plain_b and "└─" in plain_b, plain_b
 
         # 3. PTY with --no-progress -> classic plain lines
         shutil.rmtree(proj / "vendor")

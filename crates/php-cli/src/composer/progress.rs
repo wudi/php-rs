@@ -1,12 +1,14 @@
 use std::cell::RefCell;
 use std::env;
 use std::io::IsTerminal;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-const MAX_ACTIVE_DOWNLOAD_BARS: usize = 4;
+const MAX_PACKAGE_LANES: usize = 6;
+const MAX_METADATA_LANES: usize = 4;
 const DRAW_HZ: u8 = 20;
 const TICK_INTERVAL: Duration = Duration::from_millis(80);
 const SPINNER_TICKS: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "✓"];
@@ -123,6 +125,47 @@ fn finished_line(color: bool, message: &str, elapsed: Duration) -> String {
     }
 }
 
+fn idle_lane_style(connector: &'static str, color: bool) -> ProgressStyle {
+    let template = if color {
+        format!("    \x1b[2m{connector} ·\x1b[0m")
+    } else {
+        format!("    {connector} ·")
+    };
+    ProgressStyle::with_template(&template).expect("valid idle lane template")
+}
+
+struct LaneSlot {
+    bar: ProgressBar,
+    connector: &'static str,
+    occupied: AtomicBool,
+}
+
+impl LaneSlot {
+    fn new(bar: ProgressBar, connector: &'static str, color: bool) -> Self {
+        bar.set_style(idle_lane_style(connector, color));
+        bar.tick();
+        Self {
+            bar,
+            connector,
+            occupied: AtomicBool::new(false),
+        }
+    }
+
+    fn try_claim(&self) -> bool {
+        self.occupied
+            .compare_exchange(false, true, Relaxed, Relaxed)
+            .is_ok()
+    }
+
+    fn release(&self, color: bool) {
+        self.bar.set_style(idle_lane_style(self.connector, color));
+        self.bar.set_prefix("");
+        self.bar.set_message("");
+        self.bar.tick();
+        self.occupied.store(false, Relaxed);
+    }
+}
+
 /// Indeterminate spinner for single-phase Composer work (dependency solving, autoload dumping).
 pub(super) struct Spinner {
     bar: ProgressBar,
@@ -186,13 +229,16 @@ impl Drop for Spinner {
     }
 }
 
-/// Live progress tracker for parallel Composer repository metadata fetches.
+/// Multi-lane live progress tracker for parallel Composer repository metadata fetches.
 pub(super) struct MetadataProgress {
-    bar: ProgressBar,
+    multi: MultiProgress,
+    main: ProgressBar,
+    lanes: Mutex<Vec<LaneSlot>>,
     active: bool,
     color: bool,
     started: Instant,
     fetched: AtomicUsize,
+    in_flight: AtomicUsize,
     finished: AtomicBool,
 }
 
@@ -205,38 +251,127 @@ impl MetadataProgress {
     }
 
     fn with_target(active: bool, color: bool, target: ProgressDrawTarget) -> Self {
-        let bar = ProgressBar::with_draw_target(None, target);
+        let multi = MultiProgress::with_draw_target(target);
+        let main = multi.add(ProgressBar::new_spinner());
         if active {
             let template = if color {
-                "  {spinner:.cyan.bold} {prefix:.bold} {pos} {msg:.dim}\x1b[2m({elapsed})\x1b[0m"
+                "  {spinner:.cyan.bold} {prefix:.bold} {pos} fetched {msg:.dim}\x1b[2m({elapsed})\x1b[0m"
             } else {
-                "  {spinner} {prefix} {pos} {msg}({elapsed})"
+                "  {spinner} {prefix} {pos} fetched {msg}({elapsed})"
             };
-            bar.set_style(
+            main.set_style(
                 ProgressStyle::with_template(template)
                     .expect("valid metadata template")
                     .tick_strings(SPINNER_TICKS),
             );
-            bar.set_prefix("Fetching metadata");
-            bar.enable_steady_tick(TICK_INTERVAL);
+            main.set_prefix("Fetching metadata");
+            main.enable_steady_tick(TICK_INTERVAL);
         }
         Self {
-            bar,
+            multi,
+            main,
+            lanes: Mutex::new(Vec::new()),
             active,
             color,
             started: Instant::now(),
             fetched: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
             finished: AtomicBool::new(false),
+        }
+    }
+
+    /// Ensure up to `MAX_METADATA_LANES` concurrent lanes exist when fetching multiple packages.
+    pub(super) fn prepare_lanes(&self, batch_size: usize) {
+        if !self.active || batch_size <= 1 {
+            return;
+        }
+        let target_lanes = batch_size.min(MAX_METADATA_LANES);
+        let mut lanes = self.lanes.lock().unwrap();
+        if lanes.len() >= target_lanes {
+            return;
+        }
+        // Rebuild connector labels cleanly if growing from a smaller batch.
+        for lane in lanes.drain(..) {
+            lane.bar.finish_and_clear();
+            self.multi.remove(&lane.bar);
+        }
+        for idx in 0..target_lanes {
+            let connector = if idx + 1 == target_lanes {
+                "└─"
+            } else {
+                "├─"
+            };
+            let pb = self.multi.add(ProgressBar::new_spinner());
+            lanes.push(LaneSlot::new(pb, connector, self.color));
+        }
+    }
+
+    /// Claim a concurrent metadata lane while fetching `name`.
+    pub(super) fn begin_package(&self, name: &str) -> MetadataTask<'_> {
+        let active_now = self.in_flight.fetch_add(1, Relaxed) + 1;
+        let lane_idx = if self.active {
+            let lanes = self.lanes.lock().unwrap();
+            let mut claimed = None;
+            for (idx, lane) in lanes.iter().enumerate() {
+                if lane.try_claim() {
+                    let template = if self.color {
+                        format!(
+                            "    \x1b[2m{}\x1b[0m \x1b[36m⇣\x1b[0m {{msg:.dim}}",
+                            lane.connector
+                        )
+                    } else {
+                        format!("    {} ⇣ {{msg}}", lane.connector)
+                    };
+                    lane.bar.set_style(
+                        ProgressStyle::with_template(&template).expect("valid meta lane"),
+                    );
+                    lane.bar.set_message(truncate_label(name, 48));
+                    lane.bar.tick();
+                    claimed = Some(idx);
+                    break;
+                }
+            }
+            claimed
+        } else {
+            None
+        };
+        if self.active {
+            self.refresh_main(active_now, Some(name));
+        }
+        MetadataTask {
+            parent: self,
+            lane_idx,
         }
     }
 
     pub(super) fn record_package(&self, name: &str) {
         let count = self.fetched.fetch_add(1, Relaxed) + 1;
         if self.active {
-            self.bar.set_position(count as u64);
-            self.bar
-                .set_message(format!("· {} ", truncate_label(name, 32)));
+            self.main.set_position(count as u64);
+            let active_now = self.in_flight.load(Relaxed);
+            self.refresh_main(active_now, Some(name));
         }
+    }
+
+    fn refresh_main(&self, active_now: usize, current_pkg: Option<&str>) {
+        let msg = if active_now > 1 {
+            format!("· {active_now} active ")
+        } else if let Some(pkg) = current_pkg {
+            format!("· {} ", truncate_label(pkg, 26))
+        } else {
+            String::new()
+        };
+        self.main.set_message(msg);
+    }
+
+    fn clear_all(&self) {
+        if let Ok(lanes) = self.lanes.lock() {
+            for lane in lanes.iter() {
+                lane.bar.finish_and_clear();
+            }
+        }
+        self.main.finish_and_clear();
+        let _ = self.multi.clear();
     }
 
     pub(super) fn finish(self) {
@@ -245,7 +380,7 @@ impl MetadataProgress {
             return;
         }
         let count = self.fetched.load(Relaxed);
-        self.bar.finish_and_clear();
+        self.clear_all();
         if count > 0 {
             let noun = if count == 1 { "package" } else { "packages" };
             let line = finished_line(
@@ -261,15 +396,49 @@ impl MetadataProgress {
 impl Drop for MetadataProgress {
     fn drop(&mut self) {
         if self.active && !self.finished.load(Relaxed) {
-            self.bar.finish_and_clear();
+            self.clear_all();
         }
     }
 }
 
-/// Multi-progress bar coordinator for parallel package download, cache restore, and extraction.
+pub(super) struct MetadataTask<'a> {
+    parent: &'a MetadataProgress,
+    lane_idx: Option<usize>,
+}
+
+impl Drop for MetadataTask<'_> {
+    fn drop(&mut self) {
+        let remaining = self
+            .parent
+            .in_flight
+            .fetch_sub(1, Relaxed)
+            .saturating_sub(1);
+        if let Some(idx) = self.lane_idx.take()
+            && let Ok(lanes) = self.parent.lanes.lock()
+            && let Some(lane) = lanes.get(idx)
+        {
+            lane.release(self.parent.color);
+        }
+        if self.parent.active {
+            self.parent.refresh_main(remaining, None);
+        }
+    }
+}
+
+/// Phase state for a concurrent package worker lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TaskKind {
+    RestoringCache,
+    Downloading,
+    Extracting,
+    CloningGit,
+}
+
+/// Multi-lane progress bar coordinator for parallel package download, cache restore, and extraction.
 pub(super) struct PackageProgress {
     multi: MultiProgress,
     main: ProgressBar,
+    lanes: Vec<LaneSlot>,
     active: bool,
     color: bool,
     verbose: bool,
@@ -282,7 +451,7 @@ pub(super) struct PackageProgress {
     cached_count: AtomicUsize,
     downloaded_count: AtomicUsize,
     git_count: AtomicUsize,
-    active_slots: AtomicUsize,
+    in_flight: AtomicUsize,
     finished: AtomicBool,
 }
 
@@ -321,6 +490,7 @@ impl PackageProgress {
     ) -> Self {
         let multi = MultiProgress::with_draw_target(target);
         let main = multi.add(ProgressBar::new(total as u64));
+        let mut lanes = Vec::new();
         if active {
             let template = if total == 1 {
                 if color {
@@ -341,13 +511,26 @@ impl PackageProgress {
             );
             main.set_prefix(action);
             if let Some(single) = &single_label {
-                main.set_message(format!("{} ", truncate_label(single, 28)));
+                main.set_message(format!("{} ", truncate_label(single, 26)));
             }
             main.enable_steady_tick(TICK_INTERVAL);
+
+            let lane_count = total.min(MAX_PACKAGE_LANES);
+            lanes.reserve(lane_count);
+            for idx in 0..lane_count {
+                let connector = if idx + 1 == lane_count {
+                    "└─"
+                } else {
+                    "├─"
+                };
+                let pb = multi.add(ProgressBar::new_spinner());
+                lanes.push(LaneSlot::new(pb, connector, color));
+            }
         }
         Self {
             multi,
             main,
+            lanes,
             active,
             color,
             verbose,
@@ -360,7 +543,7 @@ impl PackageProgress {
             cached_count: AtomicUsize::new(0),
             downloaded_count: AtomicUsize::new(0),
             git_count: AtomicUsize::new(0),
-            active_slots: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
             finished: AtomicBool::new(false),
         }
     }
@@ -375,7 +558,7 @@ impl PackageProgress {
         !self.active || self.verbose
     }
 
-    /// Print a status or warning line cleanly above any active progress bars.
+    /// Print a status or warning line cleanly above the progress dashboard.
     pub(super) fn println(&self, line: impl AsRef<str>) {
         if self.active {
             let _ = self.multi.println(line.as_ref());
@@ -393,43 +576,37 @@ impl PackageProgress {
         }
     }
 
-    /// Begin tracking a network download or VCS checkout with an optional child progress bar.
-    pub(super) fn begin_transfer(&self, name: &str, version: &str) -> ActiveTransfer<'_> {
-        let label = format!("{name} ({version})");
-        let bar = if self.active && self.claim_slot() {
-            let pb = self
-                .multi
-                .insert_after(&self.main, ProgressBar::new_spinner());
-            let template = if self.color {
-                "    \x1b[36m↓\x1b[0m {prefix:<22.dim} {bytes:>9} ({bytes_per_sec})"
-            } else {
-                "    ↓ {prefix:<22} {bytes:>9} ({bytes_per_sec})"
-            };
-            pb.set_style(
-                ProgressStyle::with_template(template)
-                    .expect("valid indeterminate download template")
-                    .tick_strings(SPINNER_TICKS),
-            );
-            pb.set_prefix(truncate_label(&label, 22));
-            pb.enable_steady_tick(TICK_INTERVAL);
-            Some(pb)
-        } else {
-            None
-        };
-        ActiveTransfer {
+    /// Begin tracking a concurrent package operation in an available worker lane.
+    pub(super) fn begin_task(
+        &self,
+        name: &str,
+        version: &str,
+        kind: TaskKind,
+    ) -> ActiveTransfer<'_> {
+        let active_now = self.in_flight.fetch_add(1, Relaxed) + 1;
+        let label = truncate_label(&format!("{name} ({version})"), 20);
+        let lane_idx = if self.active { self.claim_lane() } else { None };
+        let mut transfer = ActiveTransfer {
             parent: self,
-            bar,
+            lane_idx,
+            label,
             has_total: false,
             last_bytes: 0,
+        };
+        transfer.apply_kind(kind);
+        if self.active {
+            self.refresh_summary(None, active_now);
         }
+        transfer
     }
 
-    fn claim_slot(&self) -> bool {
-        self.active_slots
-            .fetch_update(Relaxed, Relaxed, |current| {
-                (current < MAX_ACTIVE_DOWNLOAD_BARS).then_some(current + 1)
-            })
-            .is_ok()
+    fn claim_lane(&self) -> Option<usize> {
+        for (idx, lane) in self.lanes.iter().enumerate() {
+            if lane.try_claim() {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     fn add_bytes(&self, delta: u64) {
@@ -446,7 +623,7 @@ impl PackageProgress {
                     .compare_exchange(prev, now_ms, Relaxed, Relaxed)
                     .is_ok()
             {
-                self.refresh_summary(None);
+                self.refresh_summary(None, self.in_flight.load(Relaxed));
             }
         }
     }
@@ -471,27 +648,35 @@ impl PackageProgress {
             return;
         }
         self.main.inc(1);
-        self.refresh_summary(Some(name));
+        self.refresh_summary(Some(name), self.in_flight.load(Relaxed));
     }
 
-    fn refresh_summary(&self, current_pkg: Option<&str>) {
+    fn refresh_summary(&self, current_pkg: Option<&str>, active_now: usize) {
         let bytes = self.bytes_downloaded.load(Relaxed);
         let cached = self.cached_count.load(Relaxed);
         let mut parts = Vec::new();
+        if active_now > 1 {
+            parts.push(format!("{active_now} active"));
+        }
         if bytes > 0 {
             let elapsed_secs = self.started.elapsed().as_secs_f64().max(0.05);
             let rate = (bytes as f64 / elapsed_secs) as u64;
-            parts.push(format!(
-                "{} ({}/s)",
-                format_bytes(bytes),
-                format_bytes(rate)
-            ));
-        }
-        if cached > 0 {
+            if active_now > 1 {
+                parts.push(format!("{}/s", format_bytes(rate)));
+            } else {
+                parts.push(format!(
+                    "{} ({}/s)",
+                    format_bytes(bytes),
+                    format_bytes(rate)
+                ));
+            }
+        } else if cached > 0 {
             parts.push(format!("{cached} cached"));
         }
-        if let Some(pkg) = current_pkg {
-            parts.push(truncate_label(pkg, 22));
+        if active_now <= 1
+            && let Some(pkg) = current_pkg
+        {
+            parts.push(truncate_label(pkg, 18));
         }
         let msg = if parts.is_empty() {
             String::new()
@@ -551,14 +736,21 @@ impl PackageProgress {
         }
     }
 
+    fn clear_all(&self) {
+        for lane in &self.lanes {
+            lane.bar.finish_and_clear();
+        }
+        self.main.finish_and_clear();
+        let _ = self.multi.clear();
+    }
+
     pub(super) fn finish(self) {
         self.finished.store(true, Relaxed);
         if !self.active {
             return;
         }
         let summary = self.summary_message();
-        self.main.finish_and_clear();
-        let _ = self.multi.clear();
+        self.clear_all();
         let line = finished_line(self.color, &summary, self.started.elapsed());
         eprintln!("{line}");
     }
@@ -567,44 +759,132 @@ impl PackageProgress {
 impl Drop for PackageProgress {
     fn drop(&mut self) {
         if self.active && !self.finished.load(Relaxed) {
-            self.main.finish_and_clear();
-            let _ = self.multi.clear();
+            self.clear_all();
         }
     }
 }
 
-/// RAII guard for a single active network download / extraction child bar.
+/// RAII guard for a single concurrent package task occupying one fixed worker lane.
 pub(super) struct ActiveTransfer<'a> {
     parent: &'a PackageProgress,
-    bar: Option<ProgressBar>,
+    lane_idx: Option<usize>,
+    label: String,
     has_total: bool,
     last_bytes: u64,
 }
 
 impl ActiveTransfer<'_> {
+    fn lane(&self) -> Option<&LaneSlot> {
+        self.lane_idx.and_then(|idx| self.parent.lanes.get(idx))
+    }
+
+    fn apply_kind(&mut self, kind: TaskKind) {
+        let Some(lane_idx) = self.lane_idx else {
+            return;
+        };
+        let lane = &self.parent.lanes[lane_idx];
+        let conn = lane.connector;
+        let color = self.parent.color;
+        match kind {
+            TaskKind::Downloading => {
+                self.has_total = false;
+                let template = if color {
+                    format!(
+                        "    \x1b[2m{conn}\x1b[0m \x1b[36m↓\x1b[0m {{prefix:<20.dim}} {{bytes:>8}} ({{bytes_per_sec}})"
+                    )
+                } else {
+                    format!("    {conn} ↓ {{prefix:<20}} {{bytes:>8}} ({{bytes_per_sec}})")
+                };
+                lane.bar.set_style(
+                    ProgressStyle::with_template(&template)
+                        .expect("valid indeterminate download template")
+                        .tick_strings(SPINNER_TICKS),
+                );
+                lane.bar.reset_elapsed();
+                lane.bar.set_position(self.last_bytes);
+            }
+            TaskKind::Extracting => {
+                let template = if color {
+                    format!(
+                        "    \x1b[2m{conn}\x1b[0m \x1b[33m⚙\x1b[0m {{prefix:<20.dim}} extracting archive…"
+                    )
+                } else {
+                    format!("    {conn} * {{prefix:<20}} extracting archive…")
+                };
+                lane.bar.set_style(
+                    ProgressStyle::with_template(&template).expect("valid extracting template"),
+                );
+            }
+            TaskKind::RestoringCache => {
+                let template = if color {
+                    format!(
+                        "    \x1b[2m{conn}\x1b[0m \x1b[35m⚡\x1b[0m {{prefix:<20.dim}} restoring cache…"
+                    )
+                } else {
+                    format!("    {conn} ~ {{prefix:<20}} restoring cache…")
+                };
+                lane.bar.set_style(
+                    ProgressStyle::with_template(&template).expect("valid cache restore template"),
+                );
+            }
+            TaskKind::CloningGit => {
+                let template = if color {
+                    format!(
+                        "    \x1b[2m{conn}\x1b[0m \x1b[34m⎇\x1b[0m {{prefix:<20.dim}} cloning source…"
+                    )
+                } else {
+                    format!("    {conn} @ {{prefix:<20}} cloning source…")
+                };
+                lane.bar.set_style(
+                    ProgressStyle::with_template(&template).expect("valid git clone template"),
+                );
+            }
+        }
+        lane.bar.set_prefix(self.label.clone());
+        lane.bar.tick();
+    }
+
+    /// Transition lane to network download state.
+    pub(super) fn set_downloading(&mut self) {
+        self.last_bytes = 0;
+        self.apply_kind(TaskKind::Downloading);
+    }
+
+    /// Transition lane to extracting status while archive unpack runs.
+    pub(super) fn set_extracting(&mut self) {
+        self.apply_kind(TaskKind::Extracting);
+    }
+
     /// Set total expected bytes (from HTTP Content-Length) and switch to a determinate bar.
     pub(super) fn set_total_bytes(&mut self, total: u64) {
         if total == 0 {
             return;
         }
-        let Some(bar) = &self.bar else {
+        let Some(lane_idx) = self.lane_idx else {
             return;
         };
+        let lane = &self.parent.lanes[lane_idx];
         if !self.has_total {
             self.has_total = true;
+            let conn = lane.connector;
             let template = if self.parent.color {
-                "    \x1b[36m↓\x1b[0m {prefix:<22.dim} [{bar:12.green/dark_gray}] {bytes:>8}/{total_bytes:<8} {bytes_per_sec}"
+                format!(
+                    "    \x1b[2m{conn}\x1b[0m \x1b[36m↓\x1b[0m {{prefix:<20.dim}} [{{bar:12.green/dark_gray}}] {{bytes:>8}}/{{total_bytes:<8}} {{bytes_per_sec}}"
+                )
             } else {
-                "    ↓ {prefix:<22} [{bar:12}] {bytes:>8}/{total_bytes:<8} {bytes_per_sec}"
+                format!(
+                    "    {conn} ↓ {{prefix:<20}} [{{bar:12}}] {{bytes:>8}}/{{total_bytes:<8}} {{bytes_per_sec}}"
+                )
             };
-            bar.set_style(
-                ProgressStyle::with_template(template)
+            lane.bar.set_style(
+                ProgressStyle::with_template(&template)
                     .expect("valid determinate download template")
                     .progress_chars(BAR_CHARS),
             );
+            lane.bar.set_prefix(self.label.clone());
         }
-        bar.set_length(total);
-        bar.set_position(self.last_bytes.min(total));
+        lane.bar.set_length(total);
+        lane.bar.set_position(self.last_bytes.min(total));
     }
 
     /// Record bytes received in a transfer chunk.
@@ -614,51 +894,36 @@ impl ActiveTransfer<'_> {
         }
         self.last_bytes += chunk_len;
         self.parent.add_bytes(chunk_len);
-        if let Some(bar) = &self.bar {
-            bar.set_position(self.last_bytes);
+        if let Some(lane) = self.lane() {
+            lane.bar.set_position(self.last_bytes);
         }
     }
 
     /// Reset per-attempt counters on HTTP redirect or retry.
     pub(super) fn reset_attempt(&mut self) {
-        self.has_total = false;
         self.last_bytes = 0;
-        if let Some(bar) = &self.bar {
-            let template = if self.parent.color {
-                "    \x1b[36m↓\x1b[0m {prefix:<22.dim} {bytes:>9} ({bytes_per_sec})"
-            } else {
-                "    ↓ {prefix:<22} {bytes:>9} ({bytes_per_sec})"
-            };
-            bar.set_style(
-                ProgressStyle::with_template(template)
-                    .expect("valid indeterminate download template")
-                    .tick_strings(SPINNER_TICKS),
-            );
-            bar.set_position(0);
+        if self.has_total {
+            self.apply_kind(TaskKind::Downloading);
+        } else if let Some(lane) = self.lane() {
+            lane.bar.set_position(0);
         }
-    }
-
-    /// Transition child bar to extracting status while archive unpack runs.
-    pub(super) fn set_extracting(&mut self) {
-        let Some(bar) = &self.bar else {
-            return;
-        };
-        let template = if self.parent.color {
-            "    \x1b[33m⚙\x1b[0m {prefix:<22.dim} extracting..."
-        } else {
-            "    * {prefix:<22} extracting..."
-        };
-        bar.set_style(ProgressStyle::with_template(template).expect("valid extracting template"));
-        bar.tick();
     }
 }
 
 impl Drop for ActiveTransfer<'_> {
     fn drop(&mut self) {
-        if let Some(bar) = self.bar.take() {
-            bar.finish_and_clear();
-            self.parent.multi.remove(&bar);
-            self.parent.active_slots.fetch_sub(1, Relaxed);
+        let remaining = self
+            .parent
+            .in_flight
+            .fetch_sub(1, Relaxed)
+            .saturating_sub(1);
+        if let Some(idx) = self.lane_idx.take()
+            && let Some(lane) = self.parent.lanes.get(idx)
+        {
+            lane.release(self.parent.color);
+        }
+        if self.parent.active {
+            self.parent.refresh_summary(None, remaining);
         }
     }
 }
@@ -750,7 +1015,7 @@ mod tests {
             Ok(())
         }
         fn width(&self) -> u16 {
-            120
+            80
         }
     }
 
@@ -834,13 +1099,13 @@ mod tests {
     }
 
     #[test]
-    fn package_progress_renders_bars_and_caps_active_slots() {
+    fn package_progress_renders_concurrent_lanes_and_caps_slots() {
         let term = MockTerm::default();
         let target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 60);
         let progress = PackageProgress::with_target(
             "Installing",
             "Installed",
-            6,
+            8,
             None,
             true,
             false,
@@ -849,38 +1114,58 @@ mod tests {
         );
         assert!(progress.is_active());
         assert!(!progress.show_item_lines());
+        assert_eq!(progress.lanes.len(), MAX_PACKAGE_LANES);
 
-        // Claim 5 transfers; only MAX_ACTIVE_DOWNLOAD_BARS (4) child bars are created.
+        // Claim 8 concurrent tasks across 6 visual lanes; verify active count & slot cap.
         let mut transfers = Vec::new();
-        for idx in 0..5 {
-            transfers.push(progress.begin_transfer(&format!("vendor/pkg-{idx}"), "1.0.0"));
+        for idx in 0..8 {
+            let kind = match idx % 4 {
+                0 => TaskKind::Downloading,
+                1 => TaskKind::RestoringCache,
+                2 => TaskKind::Extracting,
+                _ => TaskKind::CloningGit,
+            };
+            transfers.push(progress.begin_task(&format!("vendor/pkg-{idx}"), "1.0.0", kind));
         }
-        assert_eq!(
-            progress.active_slots.load(Relaxed),
-            MAX_ACTIVE_DOWNLOAD_BARS
-        );
+        assert_eq!(progress.in_flight.load(Relaxed), 8);
+        let occupied = progress
+            .lanes
+            .iter()
+            .filter(|lane| lane.occupied.load(Relaxed))
+            .count();
+        assert_eq!(occupied, MAX_PACKAGE_LANES);
+        std::thread::sleep(Duration::from_millis(25));
+        progress.main.tick();
+
         transfers[0].set_total_bytes(2048);
         transfers[0].add_written_bytes(1024);
         transfers[0].set_extracting();
-        // 5th transfer has no child bar, but still updates aggregate byte count!
-        transfers[4].add_written_bytes(4096);
+        // Overflow task (index 7, no visual lane) still contributes aggregate bytes.
+        transfers[7].add_written_bytes(4096);
         assert_eq!(progress.bytes_downloaded.load(Relaxed), 1024 + 4096);
 
         drop(transfers);
-        assert_eq!(progress.active_slots.load(Relaxed), 0);
+        assert_eq!(progress.in_flight.load(Relaxed), 0);
+        assert!(
+            progress
+                .lanes
+                .iter()
+                .all(|lane| !lane.occupied.load(Relaxed))
+        );
 
         progress.complete_downloaded("vendor/pkg-0");
         progress.complete_cached("vendor/pkg-1");
         let summary = progress.summary_message();
-        assert!(summary.contains("Installed 6 packages"), "{summary}");
+        assert!(summary.contains("Installed 8 packages"), "{summary}");
         assert!(summary.contains("5.0 KiB downloaded"), "{summary}");
         assert!(summary.contains("1 cached"), "{summary}");
 
-        // Confirm indicatif actually rendered lines containing the bar and prefix.
         let rendered = term.output.lock().unwrap().join("\n");
         assert!(rendered.contains("Installing"), "{rendered}");
+        assert!(rendered.contains("├─"), "{rendered}");
+        assert!(rendered.contains("└─"), "{rendered}");
+        assert!(rendered.contains("8 active"), "{rendered}");
         assert!(rendered.contains("vendor/pkg-0"), "{rendered}");
-        // Monochrome mode must emit zero ANSI color escapes.
         assert!(
             !rendered.contains("\x1b["),
             "unexpected ANSI in monochrome: {rendered:?}"
@@ -900,7 +1185,7 @@ mod tests {
             ProgressDrawTarget::hidden(),
         );
         {
-            let mut t = single.begin_transfer("laravel/laravel", "v13.11.0");
+            let mut t = single.begin_task("laravel/laravel", "v13.11.0", TaskKind::Downloading);
             t.set_total_bytes(2048);
             t.add_written_bytes(2048);
             t.reset_attempt();
@@ -943,14 +1228,24 @@ mod tests {
     }
 
     #[test]
-    fn metadata_progress_records_and_renders() {
+    fn metadata_progress_renders_concurrent_lanes() {
         let term = MockTerm::default();
         let target = ProgressDrawTarget::term_like_with_hz(Box::new(term.clone()), 60);
         let meta = MetadataProgress::with_target(true, false, target);
+        meta.prepare_lanes(6);
+        let _t1 = meta.begin_package("symfony/console");
+        let _t2 = meta.begin_package("psr/log");
+        assert_eq!(meta.in_flight.load(Relaxed), 2);
+        drop(_t1);
         meta.record_package("symfony/console");
+        drop(_t2);
         meta.record_package("psr/log");
         assert_eq!(meta.fetched.load(Relaxed), 2);
+        assert_eq!(meta.in_flight.load(Relaxed), 0);
         let rendered = term.output.lock().unwrap().join("\n");
         assert!(rendered.contains("Fetching metadata"), "{rendered}");
+        assert!(rendered.contains("├─"), "{rendered}");
+        assert!(rendered.contains("⇣"), "{rendered}");
+        assert!(rendered.contains("2 active"), "{rendered}");
     }
 }
