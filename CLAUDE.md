@@ -192,6 +192,9 @@ Cross-cutting details:
   CursorPositions moves directly from splice's producer into the rebuilt table.
   Narrow u32 copies preserve std Vec clone/clone_from capacities and provenance;
   only the boxed Rust descriptor grows from 24 to 32 bytes, outside PHP charges.
+  Splice's liveness scratch is an owned bool buffer reused after a full reset
+  for each cursor. The preallocated u32 output and callback-free loop preserve
+  the old scratch peak/limits while removing repeated temporary allocations.
   Other snapshots/input producers remain transitional; see the migration plan
   for independent-observer gates and measured CPU/RSS costs.
 - Request accounting uses the safe explicit-state model in `mem/heap_model.rs`.

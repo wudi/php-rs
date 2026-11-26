@@ -87,6 +87,7 @@ CORPUS = (
     'arrays/owned_bucket_lifecycle.php',
     'arrays/owned_index_lifecycle.php',
     'arrays/owned_cursor_lifecycle.php',
+    'arrays/owned_splice_scratch.php',
     'reflection/default_value_format.php', 'reflection/trait_aliases.php',
     'reflection/interface_order.php', 'closures/fcc_constexpr.php',
 )

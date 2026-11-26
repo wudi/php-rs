@@ -2241,6 +2241,196 @@ producers and other allocation families still depend on Counting. They are
 not exemptions from the goal. Global allocator interception, Fiber VM/yielder
 ownership and final ABI exception enforcement remain active subsequent work.
 
+#### Splice scratch checkpoint 40: implementation and verification plan
+
+Migrate splice_map_one's per-position Vec<bool> producer to explicit owned
+storage. First test the model equivalence of repeated scratch allocation/free
+versus one held allocation: full counters, tail identity, usage/peaks, first
+soft overflow and infallible hard decisions, with small/large/huge sizes,
+raw/ordinary kind, calibrated state, constrained free pages and limits. In the
+large branch a first insufficient-page allocation leaves CHUNK_PAGES-pages free;
+its release restores CHUNK_PAGES, so later equal-sized large requests fit. Do
+not infer repeated chunk growth merely from insufficient INITIAL free pages.
+
+If the arithmetic proof/tests hold, preallocate the output positions exactly
+as before, then allocate one OwnedVec<bool> working buffer with exact n bytes.
+Initialize it from val.is_undef (not the slot's distinct hole metadata); reset
+all flags from immutable input before every later cursor. splice_map_one accepts
+a mutable bool slice and retains its integer algorithm. There is no second
+liveness template allocation. Empty input still maps its one-past-end cursor.
+
+Holding scratch across positions is allowed only because n+1 output slots are
+already reserved, all n+1 writes contain plain u32, and no callback, other
+allocation, epoch/raw change or observable model read occurs between positions.
+The first scratch birth stays after output allocation, and scratch release stays
+before returning to the caller's clone/extraction/destructor work. Test the reset
+against independent fresh working buffers, including all-hole flags, packed/hash,
+used/unused return and one-past-end. Compare physical events independently, then
+compare pinned PHP and saved checkpoint 39 behavior, modeled memory/limits and
+CPU/RSS; shadow agreement alone does not prove equivalence to the old eventstream.
+
+Run optimized/default/reduced-provider, workspace/full local differential,
+array/SPL/Zend PHPT, native ABI and Linux optimized/HTTP/focused gates. Preserve
+all array/header layouts; this is local scratch ownership. Other snapshot/input
+and string/frame/object producers, global allocator removal, Fiber ownership
+and the final ABI audit remain subsequent work.
+
+The model fixed-point test passes 2912 configurations (raw/kind, infallible,
+calibration, 13 request sizes, seven free-page cases including the exact
+request boundary, and four limits), checking eight cycles each. Every cycle
+matches the held-buffer final values, tail identity and usage/peaks. A separate
+fresh-buffer oracle enumerates every hole mask through six positions, both
+packed/hash and used-return modes, offsets/lengths/replacements and every cursor,
+verifying full scratch reset. Physical-observer tests cover bool buffers at bin,
+page and huge boundaries plus a retired source/current request/compiler pause.
+The native signal handler only queues atomics; PHP signal dispatch occurs at VM
+safepoints, outside this pure block (`pcntl.rs` signal_handler/dispatch_interrupt).
+
+Current macOS release/default/reduced-provider checks have zero warnings. All
+260 shadow-enabled engine tests, 939 workspace tests (two ignored), 1097 local
+PHP differential cases and 194 cross-request HTTP responses pass. The new
+scratch lifecycle case matches 909 bytes and exit 0 against saved checkpoint 39
+and the pinned reference, then again on the new executable. Its SHA-256 is
+`2742bab42af15794f84708850a0ab4e075c3eb2a9d3b61115c4b15b9826767cc`.
+An early best-of-five splice probe measures 49025.60 to 46359.40 ns/iteration,
+with empty controls 17.11 to 15.66; final repeated measurements follow below.
+
+The first 48 saved-baseline limit probes cover sizes 128/3073/8193/16385,
+2M/4M/8M limits, packed/hash and used/unused return. All merged output and exit
+codes match: 36 successful runs preserve every reported usage/peak value, and
+12 OOM runs preserve their exact fatal diagnostics. Those failures occur during
+source construction; additional source-first tight-limit probes are required
+before using them as evidence about failure inside splice itself.
+
+All 17 optimized native ABI tests pass. The complete 7091-case PHPT comparison
+finds only three known random-output flips. Standard array is 827/16/9/0 before
+versus 826/17/9/0 after (only array_rand.phpt pass to fail); SPL's 803 verdicts
+are identical at 795/5/2/1. Zend is 5268/35/130/3 before versus 5270/33/130/3
+after over 5436 tests: only attributes/deprecated/class_constants/
+value_unknown_at_compile_time_001.phpt and attributes/deprecated/message_004.phpt
+change, both fail to pass. Their sources select random keys, Clazz-a/b and
+value-a/b. Final verbose repeat checks are recorded below; no new deterministic
+failure was found.
+
+Two sequential macOS best-of-five CPU pairs, ns/iteration:
+
+| Benchmark | Checkpoint 39, pairs 1 / 2 | Checkpoint 40, pairs 1 / 2 |
+| --- | ---: | ---: |
+| empty_loop | 16.37 / 16.41 | 15.74 / 16.12 |
+| func_call | 149.85 / 149.75 | 147.47 / 148.05 |
+| array_access | 55.78 / 55.98 | 53.80 / 53.60 |
+| array_write | 74.39 / 75.71 | 76.64 / 77.03 |
+| reference_array_write | 122.46 / 121.50 | 122.54 / 122.53 |
+| prop_access | 58.14 / 58.16 | 53.61 / 52.99 |
+| prop_write | 72.08 / 72.50 | 69.33 / 71.34 |
+| prop_dimension_write | 188.56 / 189.90 | 187.14 / 188.70 |
+| dynamic_prop_write | 101.11 / 101.69 | 99.15 / 99.13 |
+| gc_cycles | 2873.45 / 2883.50 | 2897.30 / 2898.85 |
+| array_gc_cycles | 1607.45 / 1598.50 | 1601.15 / 1610.45 |
+| fiber_switch | 587.78 / 587.59 | 584.43 / 575.10 |
+| string_bitwise | 420.19 / 416.63 | 416.73 / 420.94 |
+| integer_string | 87.90 / 89.49 | 90.73 / 89.02 |
+| array_hash_access | 56.42 / 54.78 | 54.16 / 54.09 |
+| array_hash_cow | 7763.50 / 7776.90 | 7675.00 / 7801.40 |
+| array_hash_create | 311.19 / 312.37 | 308.85 / 311.20 |
+| array_bucket_cow | 6404.70 / 6418.10 | 6145.60 / 6171.90 |
+| array_cursor_splice | 51147.00 / 51243.80 | 48918.30 / 48872.00 |
+
+The combined splice/COW/prepend workload is about 4.4–4.6% faster in these
+samples; empty-loop controls are about 1.8–3.8% faster too. Other workloads vary
+as the table records. These finite measurements do not establish a general
+performance gain or attribute every code-generation change to scratch reuse.
+
+Every output from all three runs per binary matches checkpoint 39 for EACH
+macOS memory probe: the ordinary four-row report, packed deep
+`9200000:48:9202576:12599296`, mixed deep
+`12200000:48:12200060:16793600` and all three retained-cursor rows documented in
+checkpoint 39. RSS ranges in bytes are ordinary 42647552–42827776 before /
+42352640–42450944 after; packed deep 49954816–50003968 / 49627136–49692672;
+mixed deep 57950208–57982976 / 57638912–57720832; retained cursors
+82444288–82477056 / 82034688–82165760. Small differences also occur in probes
+that do not splice, so these are not proof of universal process-memory savings
+caused by scratch reuse.
+
+Final source-first tight-limit probes resolve the initial probe limitation:
+12 cases construct input before setting memory_limit to the current real heap.
+Sizes 3073/8193/32769 cross used/unused return and packed/hash modes. All full
+outputs/exit codes match checkpoint 39. Eight succeed with identical modeled
+usage/peaks; four at 32769 fail INSIDE array_splice, preserving exact fatal text,
+allocation request (2097152 bytes), line and stack trace. There are 60 total
+limit probes across the two groups, 16 matching fatal exits and 44 successes;
+only the four source-first failures are evidence about OOM during splice.
+
+Final Linux release and optimized shadow builds have zero warnings. All 260
+engine tests and 194 cross-request HTTP responses pass. Of 135 focused
+comparisons, 134 match the pinned reference; strcmp_sprintf_scanf.php retains
+its byte-identical checkpoint-39 discrepancy (strcmp magnitude 32 versus 1).
+The saved default Linux executable matches the tested container binary:
+SHA-256 `7b5e351017fe1ad4400a6856a8d1ead28317c02c2fbece948c2a850a7b686b1f`.
+
+One sequential Linux best-of-five CPU pair, ns/iteration:
+
+| Benchmark | Checkpoint 39 | Checkpoint 40 |
+| --- | ---: | ---: |
+| empty_loop | 16.84 | 16.76 |
+| func_call | 145.55 | 146.11 |
+| array_access | 53.50 | 53.48 |
+| array_write | 79.43 | 75.99 |
+| reference_array_write | 115.21 | 108.43 |
+| prop_access | 52.89 | 52.28 |
+| prop_write | 75.58 | 75.32 |
+| prop_dimension_write | 187.79 | 183.08 |
+| dynamic_prop_write | 94.79 | 95.26 |
+| gc_cycles | 2724.44 | 2719.65 |
+| array_gc_cycles | 1583.39 | 1581.80 |
+| fiber_switch | 579.07 | 580.19 |
+| string_bitwise | 357.58 | 356.00 |
+| integer_string | 75.23 | 75.03 |
+| array_hash_access | 51.97 | 55.47 |
+| array_hash_cow | 7793.13 | 7651.57 |
+| array_hash_create | 307.56 | 294.53 |
+| array_bucket_cow | 5541.13 | 5394.31 |
+| array_cursor_splice | 28993.79 | 27666.39 |
+
+Linux combined splice/COW/prepend is about 4.6% faster in this sample, with
+nearly unchanged empty-loop controls. Hash reads are about 6.7% slower while
+other controls vary; these results do not establish general CPU neutrality.
+A separate retained-map empty-table COW probe does no position computation in
+its timed loop; two sequential best-of-five pairs are:
+
+| Platform / benchmark | Checkpoint 39, pairs 1 / 2 | Checkpoint 40, pairs 1 / 2 |
+| --- | ---: | ---: |
+| macOS empty_loop | 16.53 / 15.98 | 15.70 / 15.63 |
+| macOS cursor COW | 206.49 / 207.26 | 210.17 / 210.19 |
+| Linux empty_loop | 16.74 / 16.75 | 16.77 / 16.70 |
+| Linux cursor COW | 181.74 / 181.12 | 181.53 / 178.58 |
+
+That COW sample is 1.4–1.8% slower on macOS and 0.1–1.4% faster on Linux;
+control changes and unrelated code generation limit causal attribution.
+
+Every output from all six Linux memory runs per probe matches checkpoint 39:
+ordinary four-row report, packed deep `9200000:0:9202528:12587008`, mixed deep
+`12200000:0:12200012:16781312` and all three retained-cursor rows. RSS ranges
+(bytes) are ordinary 51539968–51589120 before / 51425280–51441664 after; packed
+deep 58687488–58736640 / 58568704–58576896; mixed deep 67477504–67510272 /
+67350528–67358720; retained cursors 76865536–76886016 / 76783616–76890112.
+These small/overlapping shifts are not claimed as universal memory savings.
+
+Final verbose harness repeats reproduce BOTH pass and fail for each of the
+three changed random tests on EACH saved executable. Checks take six attempts
+per case except candidate array_rand, which takes ten; first differences are
+sampled keys, Clazz-a/Clazz-b and value-a/value-b. No new deterministic PHPT
+failure remains unexplained. Default macOS/Linux binary identities remain
+unchanged through all gates. Seven compiler-log warning checks, formatting and
+diff checks pass. Logs, comparison verdicts, limit scripts/output, saved binaries
+and CPU/RSS measurements remain under `target/safe-kernel/stage40-*`. The owned
+test container is removed after verification, retaining isolated build caches.
+
+Splice scratch now has explicit ownership and reuse. This is progress toward
+removing the global hook, not completion: other snapshot/input producers,
+string/frame/object storage, raw-next consumption still coupled to Counting,
+Fiber VM/yielder ownership and final ABI exception enforcement remain open.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin
