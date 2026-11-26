@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 /*-
  * Copyright (c) 2023 Christos Zoulas
  * All rights reserved.

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 /*-
  * Copyright (c) 2019 Christos Zoulas
  * All rights reserved.
@@ -205,15 +206,15 @@ fn probe(
         let status = if matches!(detector, Detector::Cdf) {
             super::cdf::detect(ms, buffer, flags)
         } else if let Some((description, mime)) = detector.detect(flags, input, looks_text != 0) {
-            let written = unsafe {
+            let written = {
                 if flags & MIME_TYPE != 0 {
-                    file_printf!(ms, c"%s".as_ptr(), mime.as_ptr())
+                    file_printf!(ms, c"%s", &(mime))
                 } else if flags & MIME_ENCODING != 0 {
                     0
                 } else if let (Detector::Csv, Some(code)) = (&detector, code) {
-                    file_printf!(ms, c"CSV %s text".as_ptr(), code.as_ptr())
+                    file_printf!(ms, c"CSV %s text", &(code))
                 } else {
-                    file_printf!(ms, c"%s".as_ptr(), description.as_ptr())
+                    file_printf!(ms, c"%s", &(description))
                 }
             };
             if written == -1 { -1 } else { 1 }
@@ -284,20 +285,19 @@ fn default_output(ms: &mut magic_set, flags: c_int, len: usize) -> c_int {
     } else if flags & EXTENSION != 0 {
         c"???"
     } else {
-        return unsafe {
+        return {
             file_printf!(
                 ms,
-                c"%s".as_ptr(),
-                match len {
+                c"%s",
+                &(match len {
                     0 => c"empty",
                     1 => c"very short file (no magic)",
                     _ => c"data",
-                }
-                .as_ptr(),
+                }),
             )
         };
     };
-    if unsafe { file_printf!(ms, c"%s".as_ptr(), description.as_ptr()) } == -1 {
+    if { file_printf!(ms, c"%s", &(description)) } == -1 {
         -1
     } else {
         1
@@ -306,10 +306,10 @@ fn default_output(ms: &mut magic_set, flags: c_int, len: usize) -> c_int {
 
 fn append_charset(ms: &mut magic_set, flags: c_int, charset: &CStr, mut result: c_int) -> c_int {
     if flags & MIME_ENCODING != 0 {
-        if flags & MIME_TYPE != 0 && unsafe { file_printf!(ms, c"; charset=".as_ptr()) } == -1 {
+        if flags & MIME_TYPE != 0 && { file_printf!(ms, c"; charset=") } == -1 {
             result = -1;
         }
-        if unsafe { file_printf!(ms, c"%s".as_ptr(), charset.as_ptr()) } == -1 {
+        if { file_printf!(ms, c"%s", &(charset)) } == -1 {
             result = -1;
         }
     }

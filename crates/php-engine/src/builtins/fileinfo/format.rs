@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 /*
  * Copyright (c) Ian F. Darwin 1986-1995.
  * Software written by Ian F. Darwin and others;
@@ -29,7 +30,7 @@
 //! Formatting for libmagic's rule operands.
 
 use super::output::{RuleArgument, file_magerror, file_oomem, file_printf, print_rule};
-use std::ffi::{c_char, c_int};
+use std::ffi::c_int;
 use std::io::Write;
 
 use super::magic_set;
@@ -110,14 +111,8 @@ pub(super) fn annotation(
     // Copy the selected bytes into a terminated string for the shared writer.
     let mut text_buffer = [0u8; 129];
     text_buffer[..text.len()].copy_from_slice(text);
-    if print_separator(ms, first_line) == -1
-        || unsafe {
-            file_printf!(
-                &mut *ms,
-                c"%s".as_ptr(),
-                text_buffer.as_ptr().cast::<c_char>()
-            )
-        } == -1
+    if print_separator(ms, first_line) == -1 || { file_printf!(&mut *ms, c"%s", &(text_buffer)) }
+        == -1
     {
         -1
     } else {
@@ -291,9 +286,7 @@ pub(super) fn description(ms: &mut magic_set, rule: &Rule, current_input: &[u8])
     let entry = rule;
     let original = terminated::<65>(before_nul(&entry.description));
     if matches!(entry.kind, 3 | 47) {
-        return unsafe {
-            file_printf!(&mut *ms, c"%s".as_ptr(), original.as_ptr().cast::<c_char>())
-        };
+        return file_printf!(&mut *ms, c"%s", &(original));
     }
     if matches!(entry.kind, 41 | 45 | 46) {
         return 0;
@@ -439,10 +432,10 @@ pub(super) fn description(ms: &mut magic_set, rule: &Rule, current_input: &[u8])
             file_fmtnum(&mut text[..128], c_text(&number), 8);
         }
         _ => {
-            unsafe {
+            {
                 file_magerror!(
                     &mut *ms,
-                    c"invalid m->type (%d) in mprint()".as_ptr(),
+                    c"invalid m->type (%d) in mprint()",
                     c_int::from(entry.kind),
                 )
             };

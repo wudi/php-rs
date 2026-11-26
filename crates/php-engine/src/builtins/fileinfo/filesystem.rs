@@ -1,9 +1,11 @@
 //! Local path handling for Fileinfo.
 
+#![forbid(unsafe_code)]
+
 use std::fs::File;
-use std::io;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use super::{Detection, MagicHandle, file_reset, with_error_capture};
@@ -29,13 +31,12 @@ pub(super) fn classify(vm: &mut Vm, magic: &MagicHandle, path: &[u8], fname: &st
         }
     };
 
-    let fd = file.as_raw_fd();
-    let mut stat = std::mem::MaybeUninit::uninit();
-    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+    let Ok(metadata) = file.metadata() else {
         return Zval::Bool(false);
-    }
-    let stat = unsafe { stat.assume_init() };
-    if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+    };
+    let mode = metadata.mode() as libc::mode_t;
+    let size = metadata.size() as libc::off_t;
+    if mode & libc::S_IFMT == libc::S_IFDIR {
         return Zval::from("directory");
     }
 
@@ -51,23 +52,18 @@ pub(super) fn classify(vm: &mut Vm, magic: &MagicHandle, path: &[u8], fname: &st
         return Zval::Bool(false);
     }
 
-    let len = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), max) };
-    let len = if len < 0 {
-        let errno = io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO);
-        let reason = crate::builtins::streams::os_error_text(errno);
-        vm.notice(format!(
-            "{fname}(): Read of 8192 bytes failed with errno={errno} {reason}"
-        ));
-        0
-    } else {
-        len as usize
+    let len = match super::buffer_native::read_prefix(file.as_fd(), &mut bytes, max) {
+        Ok(len) => len,
+        Err(error) => {
+            let errno = error.raw_os_error().unwrap_or(libc::EIO);
+            let reason = crate::builtins::streams::os_error_text(errno);
+            vm.notice(format!(
+                "{fname}(): Read of 8192 bytes failed with errno={errno} {reason}"
+            ));
+            0
+        }
     };
-    unsafe {
-        bytes.as_mut_ptr().add(len).write_bytes(0, READ_PADDING);
-        bytes.set_len(len + READ_PADDING);
-    }
+    bytes.resize(len + READ_PADDING, 0);
 
     // Keep the file open through detection so end-relative rules and CDF
     // can read beyond the front buffer using the original descriptor.
@@ -78,8 +74,8 @@ pub(super) fn classify(vm: &mut Vm, magic: &MagicHandle, path: &[u8], fname: &st
                     state,
                     Some(super::buffer::FileInfo {
                         fd: file.as_fd(),
-                        mode: stat.st_mode,
-                        size: stat.st_size,
+                        mode,
+                        size,
                     }),
                     &bytes[..len],
                 ) >= 0;
