@@ -156,50 +156,38 @@ unsafe fn file_fmttime(buffer: *mut c_char, capacity: usize, value: u16) -> *mut
     unsafe { format_calendar(buffer, capacity, &tm, c"%T", b"*Invalid time*") }
 }
 
-/// # Safety
-/// The magic set must be live. Input must point to len readable bytes and
-/// output to capacity writable bytes. Both buffers must be disjoint.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn file_printable(
-    ms: *mut magic_set,
-    buffer: *mut c_char,
-    capacity: usize,
-    input: *const u8,
-    len: usize,
-) -> *mut c_char {
-    if capacity == 0 {
-        return buffer;
+/// Escaping receives bounded disjoint Rust buffers; native isprint preserves locale behavior.
+pub(super) fn file_printable(flags: c_int, buffer: &mut [c_char], input: &[u8]) {
+    if buffer.is_empty() {
+        return;
     }
-    let raw = unsafe { super::magic_getflags(ms) } & RAW != 0;
+    let capacity = buffer.len();
+    let raw = flags & RAW != 0;
     let _locale = (!raw).then(super::super::locale::locale_lock);
     let mut written = 0;
-    for i in 0..len {
-        if written == capacity - 1 {
-            break;
-        }
-        let byte = unsafe { input.add(i).read() };
-        if byte == 0 {
+    for &byte in input {
+        if written == capacity - 1 || byte == 0 {
             break;
         }
         if raw || unsafe { libc::isprint(byte.into()) } != 0 {
-            unsafe { buffer.add(written).write(byte as c_char) };
+            buffer[written] = byte as c_char;
             written += 1;
         } else {
             if capacity - written < 5 {
                 break;
             }
-            let escaped = [
+            for byte in [
                 b'\\',
                 b'0' + (byte >> 6),
                 b'0' + ((byte >> 3) & 7),
                 b'0' + (byte & 7),
-            ];
-            unsafe { ptr::copy_nonoverlapping(escaped.as_ptr(), buffer.add(written).cast(), 4) };
-            written += 4;
+            ] {
+                buffer[written] = byte as c_char;
+                written += 1;
+            }
         }
     }
-    unsafe { buffer.add(written).write(0) };
-    buffer
+    buffer[written] = 0;
 }
 
 // libmagic uses %[-0-9.]*s to select a string operand for numeric rules.
@@ -237,7 +225,7 @@ fn expand(mut input: &[u8], executable: bool, output: &mut [u8]) -> Option<()> {
     output.write_all(input).ok()
 }
 
-pub(super) unsafe fn print_separator(ms: *mut magic_set, first_line: c_int) -> c_int {
+pub(super) unsafe fn print_separator(ms: &mut magic_set, first_line: c_int) -> c_int {
     if first_line != 0 {
         0
     } else {
@@ -246,7 +234,7 @@ pub(super) unsafe fn print_separator(ms: *mut magic_set, first_line: c_int) -> c
 }
 
 pub(super) unsafe fn annotation(
-    ms: *mut magic_set,
+    ms: &mut magic_set,
     rule: &super::evaluator::Rule,
     flags: c_int,
     first_line: c_int,
@@ -260,7 +248,7 @@ pub(super) unsafe fn annotation(
         before_nul(&rule.extension)
     } else if flags & MIME_TYPE != 0 && rule.mime[0] != 0 {
         let mime = before_nul(&rule.mime);
-        let executable = unsafe { (*ms).mode & 0o111 != 0 };
+        let executable = ms.mode & 0o111 != 0;
         if expand(mime, executable, &mut formatted).is_none() {
             mime
         } else {
@@ -273,7 +261,13 @@ pub(super) unsafe fn annotation(
     let mut text_buffer = [0u8; 129];
     text_buffer[..text.len()].copy_from_slice(text);
     if unsafe { print_separator(ms, first_line) } == -1
-        || unsafe { file_printf!(ms, c"%s".as_ptr(), text_buffer.as_ptr().cast::<c_char>()) } == -1
+        || unsafe {
+            file_printf!(
+                &mut *ms,
+                c"%s".as_ptr(),
+                text_buffer.as_ptr().cast::<c_char>()
+            )
+        } == -1
     {
         -1
     } else {
@@ -435,13 +429,13 @@ unsafe fn dump_operand(mut output: impl Write, rule: &Rule) -> std::io::Result<(
     Ok(())
 }
 
-pub(super) unsafe fn debug_rule(ms: *mut magic_set, rule: *const Rule, offset: u32) {
-    let value = unsafe { &(*ms).value };
+pub(super) unsafe fn debug_rule(ms: &mut magic_set, rule: &Rule, offset: u32) {
+    let value = &ms.value;
     let mut stderr = std::io::stderr().lock();
     let _ = write!(stderr, "mget/{} @{}: ", value.len(), offset as i32);
     let _ = write_escaped(&mut stderr, value);
     let _ = stderr.write_all(b"\n\n");
-    let _ = unsafe { dump_rule(&mut stderr, &*rule) };
+    let _ = unsafe { dump_rule(&mut stderr, rule) };
 }
 
 unsafe fn file_print_guid(buffer: *mut c_char, capacity: usize, bytes: &[u8; 16]) -> c_int {
@@ -507,30 +501,28 @@ fn trim_space(bytes: &[u8]) -> (usize, usize) {
 }
 
 /// The magic state and rule must remain valid during formatting.
-pub(super) unsafe fn description(
-    ms: *mut magic_set,
-    rule: *const Rule,
-    current_input: &[u8],
-) -> c_int {
-    let entry = unsafe { &*rule };
+pub(super) unsafe fn description(ms: &mut magic_set, rule: &Rule, current_input: &[u8]) -> c_int {
+    let entry = rule;
     let original = terminated::<65>(before_nul(&entry.description));
     if matches!(entry.kind, 3 | 47) {
-        return unsafe { file_printf!(ms, c"%s".as_ptr(), original.as_ptr().cast::<c_char>()) };
+        return unsafe {
+            file_printf!(&mut *ms, c"%s".as_ptr(), original.as_ptr().cast::<c_char>())
+        };
     }
     if matches!(entry.kind, 41 | 45 | 46) {
         return 0;
     }
 
     let mut expanded = [0; 65];
-    let executable = unsafe { (*ms).mode & 0o111 != 0 };
+    let executable = ms.mode & 0o111 != 0;
     let format = if expand(before_nul(&original), executable, &mut expanded).is_some() {
         expanded.as_ptr().cast::<c_char>()
     } else {
         original.as_ptr().cast::<c_char>()
     };
-    let value = unsafe { &raw mut (*ms).value };
-    let search = unsafe { &raw mut (*ms).search };
-    let bytes = unsafe { &mut *value };
+    let flags = ms.flags;
+    let search = &ms.search;
+    let bytes = &mut ms.value;
     let modifiers = u32::from_ne_bytes(entry.operands[4..8].try_into().unwrap());
     let operand = &entry.operands[8..];
     let mut text = [0 as c_char; 512];
@@ -604,7 +596,7 @@ pub(super) unsafe fn description(
                     &bytes[..end]
                 }
             };
-            unsafe { file_printable(ms, output, text.len(), string.as_ptr(), string.len()) };
+            file_printable(flags, &mut text, string);
         }
         6 | 9 | 12 | 21 | 14..=16 | 22 | 27..=32 | 42..=44 => {
             let (timestamp, flags) = match entry.kind {
@@ -639,9 +631,10 @@ pub(super) unsafe fn description(
             };
         }
         17 | 20 => {
-            let search = unsafe { &*search };
+            let search = &*search;
             let Some(matched) = search.matched(current_input) else {
-                unsafe { file_oomem(ms, search.match_len) };
+                let size = search.match_len;
+                unsafe { file_oomem(ms, size) };
                 return -1;
             };
             let data = before_nul(matched);
@@ -651,7 +644,7 @@ pub(super) unsafe fn description(
             } else {
                 data
             };
-            unsafe { file_printable(ms, output, text.len(), data.as_ptr(), data.len()) };
+            file_printable(flags, &mut text, data);
         }
         49 => {
             unsafe { file_print_guid(output, 128, bytes[..16].try_into().unwrap()) };
@@ -671,7 +664,7 @@ pub(super) unsafe fn description(
         _ => {
             unsafe {
                 file_magerror!(
-                    ms,
+                    &mut *ms,
                     c"invalid m->type (%d) in mprint()".as_ptr(),
                     c_int::from(entry.kind),
                 )
@@ -688,4 +681,26 @@ pub(super) unsafe fn description(
         return -1;
     }
     result
+}
+
+#[cfg(test)]
+mod printable_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_escaping_reserves_terminator_and_preserves_unused_bytes() {
+        let mut short = [b'#' as c_char; 4];
+        file_printable(0, &mut short, b"\x01");
+        assert_eq!(short, [0, b'#' as c_char, b'#' as c_char, b'#' as c_char]);
+        let mut exact = [b'#' as c_char; 6];
+        file_printable(0, &mut exact, b"\x01\0ignored");
+        assert_eq!(exact.map(|byte| byte as u8), *b"\\001\0#");
+        let mut raw = [b'#' as c_char; 3];
+        file_printable(RAW, &mut raw, b"\x01\0ignored");
+        assert_eq!(raw.map(|byte| byte as u8), [1, 0, b'#']);
+        file_printable(0, &mut [], b"abc");
+        let mut single = [b'#' as c_char];
+        file_printable(0, &mut single, b"abc");
+        assert_eq!(single, [0]);
+    }
 }

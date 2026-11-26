@@ -247,45 +247,43 @@ fn native_u64(bytes: &[u8]) -> u64 {
 
 /// The rule and magic state must be valid and exclusively accessible.
 pub(super) unsafe fn check_rule(
-    ms: *mut magic_set,
-    rule: *const Rule,
+    ms: &mut magic_set,
+    rule: &Rule,
     flags: c_int,
     current_input: &[u8],
 ) -> c_int {
-    let value = unsafe { &raw mut (*ms).value };
-    let search = unsafe { &raw mut (*ms).search };
-    let kind = unsafe { (*rule).kind };
-    let relation = unsafe { (*rule).relation };
-    let unsigned = unsafe { (*rule).flags } & 0x08 != 0;
-    let operands = unsafe { &(*rule).operands };
+    let value = &mut ms.value;
+    let search = &mut ms.search;
+    let kind = rule.kind;
+    let relation = rule.relation;
+    let unsigned = rule.flags & 0x08 != 0;
+    let operands = &rule.operands;
     let mask_flags = native_u32(&operands[4..]);
     let operand = &operands[8..];
-    let pattern_len = usize::from(unsafe { (*rule).value_len });
+    let pattern_len = usize::from(rule.value_len);
     let expected = native_u64(operand);
     let (mut actual, expected) = match kind {
-        1 => (u64::from(unsafe { (*value)[0] }), expected),
-        2 | 7 | 10 | 53..=58 => (u64::from(native_u16(unsafe { &*value })), expected),
-        4 | 6 | 8 | 9 | 11 | 12 | 14..=16 | 21..=23 => {
-            (u64::from(native_u32(unsafe { &*value })), expected)
-        }
-        24..=32 | 42..=44 | 50 => (native_u64(unsafe { &*value }), expected),
+        1 => (u64::from(value[0]), expected),
+        2 | 7 | 10 | 53..=58 => (u64::from(native_u16(value)), expected),
+        4 | 6 | 8 | 9 | 11 | 12 | 14..=16 | 21..=23 => (u64::from(native_u32(value)), expected),
+        24..=32 | 42..=44 | 50 => (native_u64(value), expected),
         33..=38 => {
             let (actual, expected, diagnostic) = if kind <= 35 {
                 (
-                    f64::from(f32::from_bits(native_u32(unsafe { &*value }))),
+                    f64::from(f32::from_bits(native_u32(value))),
                     f64::from(f32::from_bits(native_u32(operand))),
                     c"cannot happen with float: invalid relation `%c'",
                 )
             } else {
                 (
-                    f64::from_bits(native_u64(unsafe { &*value })),
+                    f64::from_bits(native_u64(value)),
                     f64::from_bits(expected),
                     c"cannot happen with double: invalid relation `%c'",
                 )
             };
             let matched = compare_float(actual, expected, relation);
             if matched < 0 {
-                unsafe { file_magerror!(ms, diagnostic.as_ptr(), c_int::from(relation)) };
+                unsafe { file_magerror!(&mut *ms, diagnostic.as_ptr(), c_int::from(relation)) };
             }
             return matched;
         }
@@ -296,13 +294,13 @@ pub(super) unsafe fn check_rule(
             } else {
                 mask_flags
             };
-            let difference = operand.get(..pattern_len).map_or(1, |pattern| {
-                compare_string(pattern, unsafe { &*value }, modifiers)
-            });
+            let difference = operand
+                .get(..pattern_len)
+                .map_or(1, |pattern| compare_string(pattern, value, modifiers));
             (difference, 0)
         }
         20 => {
-            let search = unsafe { &mut *search };
+            let search = &mut *search;
             let Some(input) = search.region(current_input) else {
                 return 0;
             };
@@ -321,7 +319,7 @@ pub(super) unsafe fn check_rule(
             (difference, 0)
         }
         17 => {
-            let search = unsafe { &mut *search };
+            let search = &mut *search;
             let input = search.region(current_input).unwrap_or_default();
             let Some(pattern) = operand.get(..pattern_len) else {
                 return -1;
@@ -335,26 +333,26 @@ pub(super) unsafe fn check_rule(
                 Err(()) => return -1,
             }
         }
-        46 => return c_int::from(native_u64(unsafe { &*value }) != 0),
+        46 => return c_int::from(native_u64(value) != 0),
         41 | 45 => return 1,
         48 => {
-            let search = unsafe { &*search };
+            let search = &*search;
             let input = search.region(current_input).unwrap_or_default();
-            let status = super::der::match_rule(input, operand, unsafe { &mut *value })
-                .map_or(-1, c_int::from);
+            let status = super::der::match_rule(input, operand, value).map_or(-1, c_int::from);
             if status < 0 && flags & 1 != 0 {
                 eprintln!("EOF comparing DER entries");
             }
             return status.max(0);
         }
         49 => {
-            let difference = unsafe { libc::memcmp(operand.as_ptr().cast(), value.cast(), 16) };
+            let difference =
+                unsafe { libc::memcmp(operand.as_ptr().cast(), value.as_ptr().cast(), 16) };
             (difference as u64, 0)
         }
         _ => {
             unsafe {
                 file_magerror!(
-                    ms,
+                    &mut *ms,
                     c"invalid type %d in magiccheck()".as_ptr(),
                     c_int::from(kind),
                 )
@@ -370,13 +368,13 @@ pub(super) unsafe fn check_rule(
     if matched < 0 {
         unsafe {
             file_magerror!(
-                ms,
+                &mut *ms,
                 c"cannot happen: invalid relation `%c'".as_ptr(),
                 c_int::from(relation),
             )
         };
     } else if flags & 1 != 0 {
-        debug_comparison(unsafe { &*rule }, actual, expected, matched);
+        debug_comparison(rule, actual, expected, matched);
     }
     matched
 }

@@ -213,16 +213,7 @@ pub(super) unsafe fn probe(
         }
         const TEXT_RULE: c_int = 0x40;
         let decoded_buffer = buffer.with_contents(&encoded);
-        let result = unsafe {
-            file_softmagic(
-                ms,
-                &decoded_buffer,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                TEXT_RULE,
-                looks_text,
-            )
-        };
+        let result = unsafe { file_softmagic(&mut *ms, &decoded_buffer, TEXT_RULE, looks_text) };
         drop(decoded_buffer);
         need_separator = result != 0;
         if need_separator {

@@ -3,6 +3,28 @@
 
 #![forbid(unsafe_code)]
 
+/// Shared by a synchronous rule traversal and its nested lookups.
+/// Indirect depth is cumulative; named depth is restored after each named call.
+pub(super) struct MatchState {
+    pub(super) indirect: u16,
+    pub(super) named: u16,
+    pub(super) printed: i32,
+    pub(super) separator: i32,
+    pub(super) first_line: i32,
+}
+
+impl Default for MatchState {
+    fn default() -> Self {
+        Self {
+            indirect: 0,
+            named: 0,
+            printed: 0,
+            separator: 0,
+            first_line: 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Level {
     pub(super) offset: i32,

@@ -57,7 +57,6 @@
 
 use super::output::{file_printf, file_separator};
 use std::ffi::{CStr, c_int};
-use std::ptr;
 
 use super::{
     buffer::{Buffer, FileInfo},
@@ -257,16 +256,7 @@ unsafe fn rule_probe(
     result: &mut c_int,
 ) {
     if flags & NO_CHECK_SOFT == 0 {
-        let status = unsafe {
-            file_softmagic(
-                ms,
-                buffer,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                BINARY_RULE,
-                looks_text,
-            )
-        };
+        let status = unsafe { file_softmagic(&mut *ms, buffer, BINARY_RULE, looks_text) };
         *matched = status;
         if flags & DEBUG != 0 {
             eprintln!("[try softmagic {status}]");

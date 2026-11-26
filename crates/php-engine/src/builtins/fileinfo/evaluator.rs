@@ -35,6 +35,7 @@ use super::{
     buffer::Buffer,
     detectors::{APPLE, CONTINUE, EXTENSION, MIME_ENCODING, MIME_TYPE},
     magic_set,
+    storage::MatchState,
 };
 
 const DEBUG: c_int = 1;
@@ -96,19 +97,32 @@ fn debug_hex(value: u32) -> String {
     }
 }
 
-unsafe fn rule_limits(ms: *mut magic_set) -> (u16, u16, usize) {
-    unsafe {
-        (
-            (*ms).indirect_max,
-            (*ms).name_max,
-            usize::from((*ms).regex_max),
-        )
-    }
+fn copy_rule_input(
+    ms: &mut magic_set,
+    rule: &Rule,
+    input: Option<&[u8]>,
+    len: usize,
+    offset: u32,
+    indirect: c_int,
+    range: u32,
+    string_flags: u32,
+) {
+    super::offset::copy_input(
+        &mut ms.search,
+        &mut ms.value,
+        rule.kind,
+        indirect,
+        input.map(|bytes| &bytes[..len]),
+        offset,
+        range,
+        string_flags,
+        usize::from(ms.regex_max),
+    );
 }
 
 unsafe fn read_rule(
-    ms: *mut magic_set,
-    rule: *const Rule,
+    ms: &mut magic_set,
+    rule: &Rule,
     buffer: &Buffer<'_>,
     input: Option<&[u8]>,
     base: usize,
@@ -116,76 +130,60 @@ unsafe fn read_rule(
     mode: c_int,
     text: c_int,
     flip: c_int,
-    indirect: *mut u16,
-    named: *mut u16,
-    printed: *mut c_int,
-    separator: *mut c_int,
-    first_line: *mut c_int,
-    result: *mut c_int,
-    found: *mut c_int,
+    state: &mut MatchState,
+    result: &mut c_int,
+    found: &mut c_int,
     flags: c_int,
 ) -> c_int {
-    use super::offset::copy_input;
     use super::operand::{convert, flip_type};
 
-    let m = unsafe { &*rule };
-    let (indir_max, name_max, regex_max) = unsafe { rule_limits(ms) };
-    if unsafe { *indirect } >= indir_max {
+    let m = rule;
+    let (indir_max, name_max) = (ms.indirect_max, ms.name_max);
+    if state.indirect >= indir_max {
         unsafe {
             file_error!(
-                ms,
+                &mut *ms,
                 0,
                 c"indirect count (%hu) exceeded".as_ptr(),
-                c_int::from(*indirect),
+                c_int::from(state.indirect),
             )
         };
         return -1;
     }
-    if unsafe { *named } >= name_max {
+    if state.named >= name_max {
         unsafe {
             file_error!(
-                ms,
+                &mut *ms,
                 0,
                 c"name use count (%hu) exceeded".as_ptr(),
-                c_int::from(*named),
+                c_int::from(state.named),
             )
         };
         return -1;
     }
-    let value = unsafe { &raw mut (*ms).value };
-    let search = unsafe { &raw mut (*ms).search };
-    let current = unsafe { &raw mut (*ms).offset };
     let data = input.unwrap_or_default();
     let len = data.len();
-    let mut offset = unsafe { *current };
+    let mut offset = ms.offset;
     let range = u32::from_ne_bytes(m.operands[..4].try_into().unwrap());
     let string_flags = u32::from_ne_bytes(m.operands[4..8].try_into().unwrap());
-    let copy = |indirect, len: usize, offset| unsafe {
-        copy_input(
-            &mut *search,
-            &mut *value,
-            m.kind,
-            indirect,
-            input.map(|data| &data[..len]),
-            offset,
-            range,
-            string_flags,
-            regex_max,
-        )
-    };
     let indirect_flag = m.flags & 1;
-    copy(
-        c_int::from(indirect_flag),
+    copy_rule_input(
+        ms,
+        m,
+        input,
         len as u32 as usize,
         offset.wrapping_add(base as u32),
+        c_int::from(indirect_flag),
+        range,
+        string_flags,
     );
     if flags & DEBUG != 0 {
         eprintln!(
             "mget(type={}, flag={}, offset={offset}, o={base}, nbytes={len}, il={}, nc={})",
             m.kind,
             debug_hex(u32::from(m.flags)),
-            unsafe { *indirect },
-            unsafe { *named },
+            state.indirect,
+            state.named,
         );
         unsafe { super::format::debug_rule(ms, rule, offset) };
     }
@@ -194,7 +192,7 @@ unsafe fn read_rule(
         let kind = flip_type(m.indirect_kind, flip);
         let Some(resolved) = super::offset::indirect_offset(
             data,
-            unsafe { &*value },
+            &ms.value,
             offset,
             kind,
             m.indirect_op,
@@ -214,8 +212,7 @@ unsafe fn read_rule(
                 }
                 return 0;
             }
-            offset =
-                offset.wrapping_add(unsafe { (*super::state::level(ms, level - 1)).offset } as u32);
+            offset = offset.wrapping_add(super::state::level(ms, level - 1).offset as u32);
             if offset == 0 {
                 if flags & DEBUG != 0 {
                     eprintln!("indirect *zero* offset");
@@ -226,8 +223,8 @@ unsafe fn read_rule(
                 eprintln!("indirect +offs={offset}");
             }
         }
-        copy(0, len, offset);
-        unsafe { *current = offset };
+        copy_rule_input(ms, m, input, len, offset, 0, range, string_flags);
+        ms.offset = offset;
         if flags & DEBUG != 0 {
             unsafe { super::format::debug_rule(ms, rule, offset) };
         }
@@ -240,22 +237,18 @@ unsafe fn read_rule(
         if offset == 0 || offset as usize > len {
             return 0;
         }
-        let Some(saved) = (unsafe { super::state::push_buffer(ms) }) else {
+        let Some(saved) = super::state::push_buffer(ms) else {
             return -1;
         };
         let data = &data[offset as usize..];
         let sub = buffer.with_contents(data);
-        unsafe { *indirect += 1 };
-        let status = unsafe {
-            super::groups::php_rs_magic_match_indirect(
-                ms, &sub, text, indirect, named, printed, separator, first_line,
-            )
-        };
+        state.indirect += 1;
+        let status = unsafe { super::groups::match_indirect(ms, &sub, text, state) };
         drop(sub);
         if flags & DEBUG != 0 {
             eprintln!("indirect @offs={offset}[{status}]");
         }
-        let output = unsafe { super::state::pop_buffer(ms, saved) };
+        let output = super::state::pop_buffer(ms, saved);
         if output.is_none() && unsafe { super::state::has_error(ms) } {
             return -1;
         }
@@ -266,7 +259,7 @@ unsafe fn read_rule(
                 && unsafe { print_rule(ms, description, RuleArgument::Word(offset)) } < 0)
                 || unsafe {
                     file_printf!(
-                        ms,
+                        &mut *ms,
                         c"%s".as_ptr(),
                         output
                             .as_ref()
@@ -282,8 +275,13 @@ unsafe fn read_rule(
     }
     if m.kind == NAME {
         if flags & NO_DESCRIPTION == 0
-            && unsafe { file_printf!(ms, c"%s".as_ptr(), m.description.as_ptr().cast::<c_char>()) }
-                < 0
+            && unsafe {
+                file_printf!(
+                    &mut *ms,
+                    c"%s".as_ptr(),
+                    m.description.as_ptr().cast::<c_char>()
+                )
+            } < 0
         {
             return -1;
         }
@@ -308,30 +306,22 @@ unsafe fn read_rule(
     }
     if m.kind == 46 {
         return unsafe {
-            super::groups::php_rs_magic_match_named(
-                ms, rule, buffer, offset, base, mode, text, flip, indirect, named, printed,
-                separator, first_line, result, found,
+            super::groups::match_named(
+                ms, rule, buffer, offset, base, mode, text, flip, state, result, found,
             )
         };
     }
     let mask = u64::from_ne_bytes(m.operands[..8].try_into().unwrap());
-    let converted = convert(
-        unsafe { &mut *value },
-        m.kind,
-        mask,
-        string_flags,
-        m.mask_op,
-        flip,
-    );
+    let converted = convert(&mut ms.value, m.kind, mask, string_flags, m.mask_op, flip);
     if converted < 0 {
         unsafe {
             match converted {
-                -1 => file_magerror!(ms, c"zerodivide in mconvert()".as_ptr()),
+                -1 => file_magerror!(&mut *ms, c"zerodivide in mconvert()".as_ptr()),
                 -2 => {
                     super::database::checked_pstring_width(ms, string_flags);
                 }
                 -3 => file_magerror!(
-                    ms,
+                    &mut *ms,
                     c"invalid type %d in mconvert()".as_ptr(),
                     c_int::from(m.kind),
                 ),
@@ -348,7 +338,7 @@ const INDIRECT_RELATIVE: u8 = 0x04;
 const FROM_END: u8 = 0x80;
 
 unsafe fn prepare_rule<'a>(
-    ms: *mut magic_set,
+    ms: &mut magic_set,
     rule: &Rule,
     view: &mut Option<&'a [u8]>,
     source: &'a Buffer<'_>,
@@ -356,8 +346,6 @@ unsafe fn prepare_rule<'a>(
     level: u32,
     flags: c_int,
 ) -> bool {
-    let current = unsafe { &raw mut (*ms).offset };
-    let end = unsafe { &raw mut (*ms).end_offset };
     let relative = rule.flags & (RELATIVE | INDIRECT_RELATIVE) != 0;
     let from_end = rule.flags & FROM_END != 0;
     let offset = if from_end {
@@ -370,25 +358,29 @@ unsafe fn prepare_rule<'a>(
             return false;
         }
         if base != 0 {
-            unsafe { file_magerror!(ms, c"non zero offset %zu at level %u".as_ptr(), base, level) };
+            unsafe {
+                file_magerror!(
+                    &mut *ms,
+                    c"non zero offset %zu at level %u".as_ptr(),
+                    base,
+                    level
+                )
+            };
             return false;
         }
         let Some((input, start)) = source.tail_view(rule.offset as usize) else {
             return false;
         };
-        unsafe {
-            *view = input;
-            end.write(start as u32);
-            current.write(start as u32);
-        }
+
+        *view = input;
+        ms.end_offset = start as u32;
+        ms.offset = start as u32;
     } else if level == 0 || from_end {
-        unsafe {
-            *view = source.input();
-            end.write(0);
-            current.write(offset as u32);
-        }
+        *view = source.input();
+        ms.end_offset = 0;
+        ms.offset = offset as u32;
     } else {
-        unsafe { current.write((*end).wrapping_add(offset as u32)) };
+        ms.offset = ms.end_offset.wrapping_add(offset as u32);
     }
     if flags & 1 != 0 {
         let front = view.map_or(std::ptr::null(), |bytes| bytes.as_ptr());
@@ -397,119 +389,106 @@ unsafe fn prepare_rule<'a>(
         let (source_front, source_len, source_tail) = source.debug_parts();
         eprintln!(
             "bb=[{front:p},{len},{tail}], {} [b={source_front:p},{source_len},{source_tail}], [o={}, c={level}]",
-            unsafe { (*ms).offset } as i32,
+            ms.offset as i32,
             debug_hex(offset as u32)
         );
     }
     if level != 0 && rule.flags & RELATIVE != 0 {
-        let parent = unsafe { (*super::state::level(ms, level - 1)).offset };
-        unsafe { *current = (*current).wrapping_add(parent as u32) };
+        let parent = super::state::level(ms, level - 1).offset;
+        ms.offset = ms.offset.wrapping_add(parent as u32);
     }
     true
 }
 
-unsafe fn finish_rule(
-    ms: *mut magic_set,
-    rule: *const Rule,
+fn finish_rule(
+    ms: &mut magic_set,
+    rule: &Rule,
     current_input: &[u8],
     offset: usize,
     level: u32,
 ) -> c_int {
-    unsafe {
-        let previous = if (*rule).level == 0 {
-            std::ptr::null_mut()
-        } else {
-            &raw mut (*super::state::level(ms, u32::from((*rule).level) - 1)).offset
-        };
-        let search = &(*ms).search;
-        // Other rule kinds do not consume the search region. Do not borrow a
-        // previous rule's region just to calculate an unrelated offset.
-        let input = if (*rule).kind == 48 {
-            search.region(current_input).unwrap_or_default()
-        } else {
-            &[]
-        };
-        let len = current_input.len();
-        super::offset::continuation_offset(
-            &*rule,
-            len,
-            offset,
-            (*ms).offset,
-            &mut (*ms).value,
-            input,
-            search.offset,
-            search.match_len,
-            previous.as_mut(),
-            &mut (*super::state::level(ms, level)).offset,
-        )
+    let previous_level = rule.level.checked_sub(1).map(u32::from);
+    let mut previous = previous_level.map(|level| super::state::level(ms, level).offset);
+    let mut next = super::state::level(ms, level).offset;
+    let search = &ms.search;
+    let input = if rule.kind == 48 {
+        search.region(current_input).unwrap_or_default()
+    } else {
+        &[]
+    };
+    let status = super::offset::continuation_offset(
+        rule,
+        current_input.len(),
+        offset,
+        ms.offset,
+        &mut ms.value,
+        input,
+        search.offset,
+        search.match_len,
+        previous.as_mut(),
+        &mut next,
+    );
+    // DER may update its parent before the current-level write. Commit in that
+    // order, without simultaneously borrowing potentially coincident levels.
+    if let Some((level, previous)) = previous_level.zip(previous) {
+        super::state::level(ms, level).offset = previous;
     }
+    if status >= 0 {
+        super::state::level(ms, level).offset = next;
+    }
+    status
 }
 
-/// # Safety
-/// The magic set, rule array and buffer must remain valid throughout matching.
-/// The counters and output flags must point to distinct writable storage.
-/// Result and found may be null to start a new match.
-pub(super) unsafe fn php_rs_magic_match_group(
-    ms: *mut magic_set,
-    rules: *const Rule,
-    count: usize,
+/// Legacy formatting contracts remain inside the synchronous engine.
+pub(super) unsafe fn match_group(
+    ms: &mut magic_set,
+    rules: &[Rule],
     buffer: &Buffer<'_>,
     offset: usize,
     mode: c_int,
     text: c_int,
     flip: c_int,
-    indirect: *mut u16,
-    named: *mut u16,
-    printed: *mut c_int,
-    separator: *mut c_int,
-    first_line: *mut c_int,
-    mut result: *mut c_int,
-    mut found: *mut c_int,
+    state: &mut MatchState,
+    result: &mut c_int,
+    found: &mut c_int,
 ) -> c_int {
-    let (mut local_result, mut local_found) = (0, 0);
-    if result.is_null() {
-        result = &raw mut local_result;
-    }
-    if found.is_null() {
-        found = &raw mut local_found;
-    }
-    let flags = unsafe { super::magic_getflags(ms) };
+    let flags = ms.flags;
     let print = flags & (MIME_TYPE | MIME_ENCODING | APPLE | EXTENSION) == 0;
-    if unsafe { super::state::file_check_mem(ms, 0) } == -1 {
+    if super::state::file_check_mem(ms, 0) == -1 {
         return -1;
     }
 
     let mut view = None;
     let mut index = 0;
-    'groups: while index < count {
+    'groups: while index < rules.len() {
         let root = index;
         index += 1;
-        while index < count && unsafe { (*rules.add(index)).level } != 0 {
+        while index < rules.len() && rules[index].level != 0 {
             index += 1;
         }
         let mut level = 0;
         for position in root..index {
-            let rule = unsafe { rules.add(position) };
+            let rule = &rules[position];
             let top = position == root;
             if top {
-                if !unsafe { (*rule).eligible(mode, text != 0) } {
+                if !rule.eligible(mode, text != 0) {
                     continue 'groups;
                 }
             } else {
-                unsafe { (*ms).line = (*rule).line as usize };
-                let rule_level = u32::from(unsafe { (*rule).level });
+                ms.line = rule.line as usize;
+                let rule_level = u32::from(rule.level);
                 if level < rule_level {
                     continue;
                 }
                 level = rule_level;
             }
-            if !unsafe { prepare_rule(ms, &*rule, &mut view, buffer, offset, level, flags) } {
+            if !unsafe { prepare_rule(ms, rule, &mut view, buffer, offset, level, flags) } {
                 continue 'groups;
             }
             if top {
-                unsafe { (*ms).line = (*rule).line as usize };
-            } else if matches!(unsafe { (*rule).conditional }, 2 | 3)
-                && unsafe { (*super::state::level(ms, level)).last_match } == 1
+                ms.line = rule.line as usize;
+            } else if matches!(rule.conditional, 2 | 3)
+                && super::state::level(ms, level).last_match == 1
             {
                 continue;
             }
@@ -517,13 +496,13 @@ pub(super) unsafe fn php_rs_magic_match_group(
             let input = view;
             let read = unsafe {
                 read_rule(
-                    ms, rule, buffer, input, offset, level, mode, text, flip, indirect, named,
-                    printed, separator, first_line, result, found, flags,
+                    ms, rule, buffer, input, offset, level, mode, text, flip, state, result, found,
+                    flags,
                 )
             };
             let matched = match read {
                 -1 => return -1,
-                0 if unsafe { (*rule).relation } != b'!' => {
+                0 if rule.relation != b'!' => {
                     if top {
                         continue 'groups;
                     }
@@ -531,11 +510,9 @@ pub(super) unsafe fn php_rs_magic_match_group(
                 }
                 0 => 1,
                 _ => {
-                    if unsafe { (*rule).kind } == INDIRECT {
-                        unsafe {
-                            *found = 1;
-                            *result = 1
-                        };
+                    if rule.kind == INDIRECT {
+                        *found = 1;
+                        *result = 1;
                     }
                     unsafe {
                         super::matching::check_rule(ms, rule, flags, input.unwrap_or_default())
@@ -549,45 +526,46 @@ pub(super) unsafe fn php_rs_magic_match_group(
                 if top {
                     continue 'groups;
                 }
-                unsafe { (*super::state::level(ms, level)).last_match = 0 };
+                super::state::level(ms, level).last_match = 0;
                 continue;
             }
             if !top {
-                let state = unsafe { &mut *super::state::level(ms, level) };
-                state.last_match = 1;
-                match unsafe { (*rule).kind } {
-                    CLEAR => state.matched = 0,
-                    DEFAULT if state.matched != 0 => continue,
-                    _ => state.matched = 1,
+                let continuation = super::state::level(ms, level);
+                continuation.last_match = 1;
+                match rule.kind {
+                    CLEAR => continuation.matched = 0,
+                    DEFAULT if continuation.matched != 0 => continue,
+                    _ => continuation.matched = 1,
                 }
             }
-            let annotation = unsafe { super::format::annotation(ms, &*rule, flags, *first_line) };
+            let annotation =
+                unsafe { super::format::annotation(ms, rule, flags, state.first_line) };
             if annotation != 0 {
-                unsafe {
-                    *found = 1;
-                    *separator = 1;
-                    *printed = 1;
-                    *result = 1;
-                    if top {
-                        *first_line = 0;
-                    }
+                *found = 1;
+                state.separator = 1;
+                state.printed = 1;
+                *result = 1;
+                if top {
+                    state.first_line = 0;
                 }
+
                 return annotation;
             }
 
-            if unsafe { (*rule).description[0] } != 0 {
-                unsafe { *found = 1 };
+            if rule.description[0] != 0 {
+                *found = 1;
                 if print {
-                    unsafe { *result = 1 };
-                    if top || unsafe { *printed } == 0 {
-                        unsafe { *printed = 1 };
-                        if unsafe { super::format::print_separator(ms, *first_line) } == -1 {
+                    *result = 1;
+                    if top || state.printed == 0 {
+                        state.printed = 1;
+                        if unsafe { super::format::print_separator(ms, state.first_line) } == -1 {
                             return -1;
                         }
                     }
                     if !top
-                        && unsafe { *separator != 0 && (*rule).flags & NO_SPACE == 0 }
-                        && unsafe { file_printf!(ms, c" ".as_ptr()) } == -1
+                        && state.separator != 0
+                        && rule.flags & NO_SPACE == 0
+                        && unsafe { file_printf!(&mut *ms, c" ".as_ptr()) } == -1
                     {
                         return -1;
                     }
@@ -596,33 +574,178 @@ pub(super) unsafe fn php_rs_magic_match_group(
                     {
                         return -1;
                     }
-                    unsafe { *separator = 1 };
+                    state.separator = 1;
                 }
             }
 
-            if unsafe { finish_rule(ms, rule, input.unwrap_or_default(), offset, level) } <= 0 {
+            if finish_rule(ms, rule, input.unwrap_or_default(), offset, level) <= 0 {
                 if top {
                     continue 'groups;
                 }
             } else {
                 level += 1;
             }
-            if unsafe { super::state::file_check_mem(ms, level) } == -1 {
+            if super::state::file_check_mem(ms, level) == -1 {
                 return -1;
             }
         }
-        if unsafe { *printed } != 0 {
-            unsafe { *first_line = 0 };
+        if state.printed != 0 {
+            state.first_line = 0;
         }
-        if unsafe { *found } != 0 {
+        if *found != 0 {
             if flags & CONTINUE == 0 {
-                return unsafe { *result };
+                return *result;
             }
-            unsafe {
-                *printed = 0;
-                *first_line = 0
-            };
+
+            state.printed = 0;
+            state.first_line = 0;
         }
     }
-    unsafe { *result }
+    *result
+}
+
+#[cfg(test)]
+mod traversal_tests {
+    use super::super::{
+        rule_database::{MagicMap, RuleMaps},
+        state::{level, magic_open},
+    };
+    use super::*;
+    use std::rc::Rc;
+
+    #[test]
+    fn continuation_offsets_commit_parent_before_current_and_preserve_failed_results() {
+        let magic = magic_open(0).unwrap();
+        magic.with(|ms| {
+            let mut rule = Rule::ZERO;
+            rule.kind = 48;
+            rule.level = 1;
+            let data = [0x30, 3, 2, 1, 0, 0];
+            copy_rule_input(ms, &rule, Some(&data), data.len(), 0, 0, 0, 0);
+            level(ms, 0).offset = 11;
+            level(ms, 1).offset = 17;
+            assert_eq!(finish_rule(ms, &rule, &data, 0, 1), 1);
+            assert_eq!(level(ms, 0).offset, 5);
+            assert_eq!(level(ms, 1).offset, 2);
+            // Malformed compiled input can make parent/current identify one
+            // level. The current write still follows the parent write.
+            level(ms, 0).offset = 11;
+            assert_eq!(finish_rule(ms, &rule, &data, 0, 0), 1);
+            assert_eq!(level(ms, 0).offset, 2);
+            rule.kind = 1;
+            ms.offset = 10;
+            level(ms, 0).offset = 11;
+            level(ms, 1).offset = 17;
+            assert_eq!(finish_rule(ms, &rule, &data, 0, 1), -1);
+            assert_eq!(level(ms, 0).offset, 11);
+            assert_eq!(level(ms, 1).offset, 17);
+        });
+    }
+
+    #[test]
+    fn empty_groups_keep_shared_results_and_indirect_empty_database_returns_minus_one() {
+        let magic = magic_open(0).unwrap();
+        magic.with(|ms| {
+            let buffer = Buffer::new(None, b"abc");
+            let mut state = MatchState {
+                indirect: 7,
+                named: 3,
+                printed: 1,
+                separator: 9,
+                first_line: 0,
+            };
+            let (mut result, mut found) = (7, 1);
+            assert_eq!(
+                unsafe {
+                    match_group(
+                        ms,
+                        &[],
+                        &buffer,
+                        0,
+                        0x20,
+                        0,
+                        0,
+                        &mut state,
+                        &mut result,
+                        &mut found,
+                    )
+                },
+                7
+            );
+            assert_eq!((result, found), (7, 1));
+            assert_eq!(
+                unsafe { super::super::groups::match_indirect(ms, &buffer, 0, &mut state) },
+                -1
+            );
+            assert_eq!(
+                unsafe { super::super::groups::file_softmagic(ms, &buffer, 0x20, 0) },
+                0
+            );
+            assert_eq!(
+                (
+                    state.indirect,
+                    state.named,
+                    state.separator,
+                    state.first_line
+                ),
+                (7, 3, 9, 0)
+            );
+        });
+    }
+
+    #[test]
+    fn named_calls_restore_depth_and_keep_shared_result_and_prior_found() {
+        for (initial_result, initial_found, name_max, expected, separator) in [
+            (7, 1, 100, 1, 9),
+            (0, 1, 100, 1, 9),
+            (1, 0, 100, 1, 0),
+            (0, 0, 4, 1, 9),
+        ] {
+            let magic = magic_open(0).unwrap();
+            magic.with(|ms| {
+                let mut definition = Rule::ZERO;
+                definition.kind = NAME;
+                definition.operands[8..13].copy_from_slice(b"noop\0");
+                ms.database = Some(Rc::new(RuleMaps(vec![MagicMap::owned([
+                    vec![],
+                    vec![definition],
+                ])])));
+                ms.name_max = name_max;
+                ms.end_offset = 19;
+                let mut caller = definition;
+                caller.kind = 46;
+                caller.flags = NO_SPACE;
+                let buffer = Buffer::new(None, b"abc");
+                let mut state = MatchState {
+                    named: 3,
+                    separator: 9,
+                    ..MatchState::default()
+                };
+                let (mut result, mut found) = (initial_result, initial_found);
+                assert_eq!(
+                    unsafe {
+                        super::super::groups::match_named(
+                            ms,
+                            &caller,
+                            &buffer,
+                            2,
+                            0,
+                            0x20,
+                            0,
+                            0,
+                            &mut state,
+                            &mut result,
+                            &mut found,
+                        )
+                    },
+                    expected
+                );
+                assert_eq!((state.named, state.separator), (3, separator));
+                assert_eq!((result, found), (initial_result, initial_found));
+                assert_eq!((ms.offset, ms.end_offset), (2, 19));
+                assert_eq!(u64::from_ne_bytes(ms.value[..8].try_into().unwrap()), 0);
+                assert_eq!(unsafe { super::super::state::has_error(ms) }, name_max == 4);
+            });
+        }
+    }
 }

@@ -221,8 +221,14 @@ Cross-cutting details:
   streams/tables/directories own Vec storage and string properties borrow bounded
   stream slices. Their original allocation demands remain explicit; new Rust
   metadata is excluded from PHP charges. `cdf_native.rs` only sets native errno.
-  Parser/evaluator/output raw-state APIs and timestamp helper buffers remain
+  Parser/detector/output raw-state APIs and timestamp helper buffers remain
   migration work, not external ABI exemptions.
+  Rule traversal now borrows the magic state, rule slices and a stack-owned
+  `storage::MatchState`; counters and result flags use exclusive Rust borrows.
+  Continuation access returns bounded mutable references. Offset completion
+  computes local parent/current results and commits them in native write order,
+  so coincident levels cannot create aliased mutable references. Legacy output
+  and formatting contracts still prevent an unsafe prohibition on the whole driver.
 - `builtins/extensions.rs` owns the static extension identities, versions, PHP module
   order and Zend extension membership. Module introspection, CLI `-m` and Composer's
   platform inventory use this registry; declaration ownership and ordering still come
