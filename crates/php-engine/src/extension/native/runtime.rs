@@ -1,5 +1,5 @@
 use super::{ClassHooks, NativeModule, abi, context};
-use crate::args::Arguments as CallArgs;
+use crate::args::{ArgumentValues, Arguments as CallArgs};
 use crate::extension::{
     IniStage, ProcessContext, ProcessData, ProcessState, RequestState, RetainedValue,
 };
@@ -116,7 +116,7 @@ pub(crate) fn start_request(vm: &mut Vm, module: &'static NativeModule) -> Resul
             vm,
             module,
             Some((state, data.clone())),
-            Vec::new(),
+            ArgumentValues::default(),
             context::Phase::Request,
         );
         let status = context::invoke(&mut context, |env| unsafe {
@@ -140,8 +140,13 @@ pub(crate) fn shutdown_request(vm: &mut Vm, module: &'static NativeModule, post:
     let Ok(data) = request(vm, module) else {
         return;
     };
-    let mut context =
-        context::Context::request(vm, module, Some(data), Vec::new(), context::Phase::Cleanup);
+    let mut context = context::Context::request(
+        vm,
+        module,
+        Some(data),
+        ArgumentValues::default(),
+        context::Phase::Cleanup,
+    );
     let status = context::invoke(&mut context, |env| unsafe { callback(env) });
     report_status(vm, module, status);
 }
@@ -184,7 +189,7 @@ pub(crate) fn dispatch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm,
         module,
         Some(data),
-        args.to_vec(),
+        args.to_values(),
         context::Phase::Function,
     );
     let status = context::invoke(&mut context, |env| unsafe { callback(env) });
@@ -310,7 +315,7 @@ pub(super) fn modify_ini(
     } else {
         context::Phase::Ini
     };
-    let mut context = context::Context::request(vm, module, data, Vec::new(), phase);
+    let mut context = context::Context::request(vm, module, data, ArgumentValues::default(), phase);
     let stage = match stage {
         IniStage::Startup => 0,
         IniStage::Runtime => 1,

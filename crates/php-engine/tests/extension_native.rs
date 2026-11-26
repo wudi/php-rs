@@ -227,6 +227,21 @@ fn c_callbacks_can_suspend_and_resume_in_non_stack_fibre_order() {
     );
 }
 #[test]
+fn c_argument_snapshots_survive_out_of_order_resumes_and_exception_cleanup() {
+    let module = Module::build(&[]);
+    let _request = RequestGuard::begin();
+    let mut vm = Vm::with_extensions("cli", module.registry()).unwrap();
+    assert_eq!(
+        run(
+            &mut vm,
+            include_str!("native/argument_snapshot.php")
+                .strip_prefix("<?php\n")
+                .unwrap(),
+        ),
+        "a:b:4:13:13:A:A:done-a;drop-A;3:25:25:B:B:done-b;drop-B;stopped;drop-throw;"
+    );
+}
+#[test]
 fn c_startup_failures_cleanup_partial_native_data() {
     let module = Module::build(&["FAIL_REQUEST"]);
     let registry = module.registry();

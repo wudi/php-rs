@@ -111,6 +111,18 @@ static phprs_status array_ops(phprs_env env) {
 static phprs_status factory(phprs_env env) { phprs_value object,value; void *data; TRY(api->object_allocate(env,BYTES("NativeDemo\\FactoryCounter"),&object)); TRY(api->resource_get(env,object,&data)); TRY(api->get_arg(env,0,&value)); TRY(api->get_int(env,value,&((counter*)data)->value)); return api->set_return(env,object); }
 static phprs_status write_bytes(phprs_env env) { phprs_value value; phprs_bytes bytes; TRY(api->get_arg(env,0,&value)); TRY(api->get_bytes(env,value,&bytes)); return api->write_output(env,bytes); }
 static phprs_status argc_value(phprs_env env) { uint32_t count; TRY(api->get_arg_count(env,&count)); return return_int(env,count); }
+static phprs_status after_callback(phprs_env env) {
+    phprs_value callback,before,tail,called,after,tail_after,array,count_value;
+    uint32_t count;
+    TRY(api->get_arg(env,0,&callback)); TRY(api->get_arg(env,1,&before)); TRY(api->get_arg(env,2,&tail));
+    TRY(api->call(env,callback,0,&called));
+    TRY(api->get_arg_count(env,&count)); TRY(api->get_arg(env,1,&after)); TRY(api->get_arg(env,2,&tail_after));
+    TRY(api->array_new(env,&array)); TRY(api->make_int(env,count,&count_value));
+    TRY(api->array_push(env,array,count_value)); TRY(api->array_push(env,array,before));
+    TRY(api->array_push(env,array,after)); TRY(api->array_push(env,array,tail));
+    TRY(api->array_push(env,array,tail_after)); TRY(api->array_push(env,array,called));
+    return api->set_return(env,array);
+}
 static phprs_status scalar_values(phprs_env env) { phprs_value array,value; uint32_t boolean,kind; double floating; TRY(api->array_new(env,&array)); TRY(api->make_bool(env,1,&value)); TRY(api->get_bool(env,value,&boolean)); if(boolean!=1)return PHPRS_HOST_FAILURE; TRY(api->array_push(env,array,value)); TRY(api->make_float(env,3.5,&value)); TRY(api->get_float(env,value,&floating)); if(floating!=3.5)return PHPRS_HOST_FAILURE; TRY(api->array_push(env,array,value)); TRY(api->make_null(env,&value)); TRY(api->value_kind(env,value,&kind)); if(kind!=PHPRS_NULL)return PHPRS_HOST_FAILURE; TRY(api->array_push(env,array,value)); return api->set_return(env,array); }
 static phprs_status nullable_modify(phprs_env env,phprs_bytes value,uint32_t stage) { (void)stage; void *p; TRY(api->module_data(env,owner,0,&p)); atomic_store(&((shared*)p)->nullable,value.data?2:1); return PHPRS_OK; }
 static phprs_status nullable_state(phprs_env env) { void *p; TRY(api->module_data(env,owner,0,&p)); return return_int(env,atomic_load(&((shared*)p)->nullable)); }
@@ -119,6 +131,7 @@ static phprs_status ini_modify(phprs_env env,phprs_bytes value,uint32_t stage) {
 #define FN(name,source,callback) {PHPRS_BYTES("NativeDemo\\" name),PHPRS_BYTES("namespace NativeDemo; " source),callback}
 static const phprs_function functions[]={
  FN("factory","function factory(int $value = 1): FactoryCounter {}",factory),
+ FN("after_callback","function after_callback(callable $callback, mixed &$value, mixed $tail, mixed ...$rest): array {}",after_callback),
  FN("write","function write(string $value): void {}",write_bytes),FN("argc","function argc(int $optional = 3): int {}",argc_value),FN("scalars","function scalars(): array {}",scalar_values),
  FN("config_length","function config_length(): int {}",config_length),
  FN("nullable","function nullable(): int {}",nullable_state),
