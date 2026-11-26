@@ -62,6 +62,8 @@ CORPUS = (
     'strings/owned_producers.php',
     'gc/typed_property_read_pin.php', 'gc/collector_array_reentry.php',
     'fileinfo/der_rules.php',
+    'fileinfo/cdf_master_sat.php',
+    'fileinfo/cdf_short_stream.php',
     'fileinfo/owned_storage.php',
     'fileinfo/owned_database.php',
     'fileinfo/eval_views.php',

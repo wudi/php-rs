@@ -30,7 +30,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::OnceCell;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::BorrowedFd;
 
 #[derive(Clone, Copy)]
 pub(super) struct FileInfo<'a> {
@@ -64,8 +64,8 @@ impl<'a> Buffer<'a> {
         self.file.map_or(0, |file| file.mode)
     }
 
-    pub(super) fn fd(&self) -> libc::c_int {
-        self.file.map_or(-1, |file| file.fd.as_raw_fd())
+    pub(super) fn descriptor(&self) -> Option<BorrowedFd<'_>> {
+        self.file.map(|file| file.fd)
     }
 
     pub(super) fn input(&self) -> Option<&[u8]> {
@@ -127,7 +127,7 @@ mod tests {
     use super::*;
     use std::fs::{File, OpenOptions};
     use std::io::{Seek, SeekFrom, Write};
-    use std::os::fd::AsFd;
+    use std::os::fd::{AsFd, AsRawFd};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn file(bytes: &[u8]) -> File {
@@ -189,7 +189,10 @@ mod tests {
         assert_eq!(empty.tail_view(0), Some((None, 0)));
         assert!(empty.tail_view(1).is_none());
         let sub = empty.with_contents(b"xy");
-        assert_eq!(sub.fd(), empty.fd());
+        assert_eq!(
+            sub.descriptor().unwrap().as_raw_fd(),
+            empty.descriptor().unwrap().as_raw_fd()
+        );
         assert_eq!(sub.mode(), empty.mode());
         assert!(sub.fill());
         assert_eq!(sub.tail_view(1), Some((Some(b"bc".as_slice()), 1)));
