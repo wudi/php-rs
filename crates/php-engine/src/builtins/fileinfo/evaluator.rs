@@ -120,7 +120,7 @@ fn copy_rule_input(
     );
 }
 
-unsafe fn read_rule(
+fn read_rule(
     ms: &mut magic_set,
     rule: &Rule,
     buffer: &Buffer<'_>,
@@ -185,7 +185,7 @@ unsafe fn read_rule(
             state.indirect,
             state.named,
         );
-        unsafe { super::format::debug_rule(ms, rule, offset) };
+        super::format::debug_rule(ms, rule, offset);
     }
 
     if indirect_flag != 0 {
@@ -226,7 +226,7 @@ unsafe fn read_rule(
         copy_rule_input(ms, m, input, len, offset, 0, range, string_flags);
         ms.offset = offset;
         if flags & DEBUG != 0 {
-            unsafe { super::format::debug_rule(ms, rule, offset) };
+            super::format::debug_rule(ms, rule, offset);
         }
     }
 
@@ -243,7 +243,7 @@ unsafe fn read_rule(
         let data = &data[offset as usize..];
         let sub = buffer.with_contents(data);
         state.indirect += 1;
-        let status = unsafe { super::groups::match_indirect(ms, &sub, text, state) };
+        let status = super::groups::match_indirect(ms, &sub, text, state);
         drop(sub);
         if flags & DEBUG != 0 {
             eprintln!("indirect @offs={offset}[{status}]");
@@ -254,9 +254,13 @@ unsafe fn read_rule(
         }
         let mut outcome = status;
         if status == 1 {
-            let description = m.description.as_ptr().cast::<c_char>();
+            let description = super::format_bytes::terminated::<65>(&m.description);
             if (flags & NO_DESCRIPTION == 0
-                && unsafe { print_rule(ms, description, RuleArgument::Word(offset)) } < 0)
+                && print_rule(
+                    ms,
+                    super::format_bytes::c_text(&description),
+                    RuleArgument::Word(offset),
+                ) < 0)
                 || unsafe {
                     file_printf!(
                         &mut *ms,
@@ -274,12 +278,13 @@ unsafe fn read_rule(
         return outcome;
     }
     if m.kind == NAME {
+        let description = super::format_bytes::terminated::<65>(&m.description);
         if flags & NO_DESCRIPTION == 0
             && unsafe {
                 file_printf!(
                     &mut *ms,
                     c"%s".as_ptr(),
-                    m.description.as_ptr().cast::<c_char>()
+                    description.as_ptr().cast::<c_char>()
                 )
             } < 0
         {
@@ -305,11 +310,9 @@ unsafe fn read_rule(
         return 0;
     }
     if m.kind == 46 {
-        return unsafe {
-            super::groups::match_named(
-                ms, rule, buffer, offset, base, mode, text, flip, state, result, found,
-            )
-        };
+        return super::groups::match_named(
+            ms, rule, buffer, offset, base, mode, text, flip, state, result, found,
+        );
     }
     let mask = u64::from_ne_bytes(m.operands[..8].try_into().unwrap());
     let converted = convert(&mut ms.value, m.kind, mask, string_flags, m.mask_op, flip);
@@ -337,7 +340,7 @@ const RELATIVE: u8 = 0x02;
 const INDIRECT_RELATIVE: u8 = 0x04;
 const FROM_END: u8 = 0x80;
 
-unsafe fn prepare_rule<'a>(
+fn prepare_rule<'a>(
     ms: &mut magic_set,
     rule: &Rule,
     view: &mut Option<&'a [u8]>,
@@ -440,7 +443,7 @@ fn finish_rule(
 }
 
 /// Legacy formatting contracts remain inside the synchronous engine.
-pub(super) unsafe fn match_group(
+pub(super) fn match_group(
     ms: &mut magic_set,
     rules: &[Rule],
     buffer: &Buffer<'_>,
@@ -482,7 +485,7 @@ pub(super) unsafe fn match_group(
                 }
                 level = rule_level;
             }
-            if !unsafe { prepare_rule(ms, rule, &mut view, buffer, offset, level, flags) } {
+            if !prepare_rule(ms, rule, &mut view, buffer, offset, level, flags) {
                 continue 'groups;
             }
             if top {
@@ -494,12 +497,10 @@ pub(super) unsafe fn match_group(
             }
 
             let input = view;
-            let read = unsafe {
-                read_rule(
-                    ms, rule, buffer, input, offset, level, mode, text, flip, state, result, found,
-                    flags,
-                )
-            };
+            let read = read_rule(
+                ms, rule, buffer, input, offset, level, mode, text, flip, state, result, found,
+                flags,
+            );
             let matched = match read {
                 -1 => return -1,
                 0 if rule.relation != b'!' => {
@@ -514,9 +515,8 @@ pub(super) unsafe fn match_group(
                         *found = 1;
                         *result = 1;
                     }
-                    unsafe {
-                        super::matching::check_rule(ms, rule, flags, input.unwrap_or_default())
-                    }
+
+                    super::matching::check_rule(ms, rule, flags, input.unwrap_or_default())
                 }
             };
             if matched == -1 {
@@ -538,8 +538,7 @@ pub(super) unsafe fn match_group(
                     _ => continuation.matched = 1,
                 }
             }
-            let annotation =
-                unsafe { super::format::annotation(ms, rule, flags, state.first_line) };
+            let annotation = super::format::annotation(ms, rule, flags, state.first_line);
             if annotation != 0 {
                 *found = 1;
                 state.separator = 1;
@@ -558,7 +557,7 @@ pub(super) unsafe fn match_group(
                     *result = 1;
                     if top || state.printed == 0 {
                         state.printed = 1;
-                        if unsafe { super::format::print_separator(ms, state.first_line) } == -1 {
+                        if super::format::print_separator(ms, state.first_line) == -1 {
                             return -1;
                         }
                     }
@@ -569,9 +568,7 @@ pub(super) unsafe fn match_group(
                     {
                         return -1;
                     }
-                    if unsafe { super::format::description(ms, rule, input.unwrap_or_default()) }
-                        == -1
-                    {
+                    if super::format::description(ms, rule, input.unwrap_or_default()) == -1 {
                         return -1;
                     }
                     state.separator = 1;
@@ -656,29 +653,27 @@ mod traversal_tests {
             };
             let (mut result, mut found) = (7, 1);
             assert_eq!(
-                unsafe {
-                    match_group(
-                        ms,
-                        &[],
-                        &buffer,
-                        0,
-                        0x20,
-                        0,
-                        0,
-                        &mut state,
-                        &mut result,
-                        &mut found,
-                    )
-                },
+                match_group(
+                    ms,
+                    &[],
+                    &buffer,
+                    0,
+                    0x20,
+                    0,
+                    0,
+                    &mut state,
+                    &mut result,
+                    &mut found,
+                ),
                 7
             );
             assert_eq!((result, found), (7, 1));
             assert_eq!(
-                unsafe { super::super::groups::match_indirect(ms, &buffer, 0, &mut state) },
+                super::super::groups::match_indirect(ms, &buffer, 0, &mut state),
                 -1
             );
             assert_eq!(
-                unsafe { super::super::groups::file_softmagic(ms, &buffer, 0x20, 0) },
+                super::super::groups::file_softmagic(ms, &buffer, 0x20, 0),
                 0
             );
             assert_eq!(
@@ -723,21 +718,19 @@ mod traversal_tests {
                 };
                 let (mut result, mut found) = (initial_result, initial_found);
                 assert_eq!(
-                    unsafe {
-                        super::super::groups::match_named(
-                            ms,
-                            &caller,
-                            &buffer,
-                            2,
-                            0,
-                            0x20,
-                            0,
-                            0,
-                            &mut state,
-                            &mut result,
-                            &mut found,
-                        )
-                    },
+                    super::super::groups::match_named(
+                        ms,
+                        &caller,
+                        &buffer,
+                        2,
+                        0,
+                        0x20,
+                        0,
+                        0,
+                        &mut state,
+                        &mut result,
+                        &mut found,
+                    ),
                     expected
                 );
                 assert_eq!((state.named, state.separator), (3, separator));

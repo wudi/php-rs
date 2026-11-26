@@ -33,7 +33,7 @@ use std::io::Write;
 use super::{
     buffer::Buffer,
     cdf_decode::*,
-    cdf_time::{php_rs_cdf_ctime, php_rs_cdf_timestamp_seconds},
+    cdf_time::{ctime, timestamp_seconds},
     detectors::{APPLE, EXTENSION, MIME_ENCODING, MIME_TYPE},
     magic_set,
 };
@@ -265,13 +265,16 @@ impl Output {
                 if !self.description() || ticks == 0 {
                     return 0;
                 }
-                let mut time = [0; 64];
+                let mut time = [0; 128];
                 unsafe {
                     if ticks < 1_000_000_000_000_000 {
                         cdf_print_elapsed_time(&mut time, ticks);
                     } else {
-                        let seconds = php_rs_cdf_timestamp_seconds(ticks);
-                        php_rs_cdf_ctime(&seconds, time.as_mut_ptr());
+                        let seconds = timestamp_seconds(ticks);
+                        let bytes = ctime(seconds);
+                        for (out, byte) in time.iter_mut().zip(bytes) {
+                            *out = byte as c_char;
+                        }
                         if let Some(newline) =
                             time.iter_mut().find(|byte| **byte == b'\n' as c_char)
                         {

@@ -26,7 +26,7 @@
 
 //! Timestamp conversion for CDF metadata and Windows-date magic rules.
 
-use std::ffi::c_char;
+#![forbid(unsafe_code)]
 use std::io::Write;
 
 const BASE_YEAR: i64 = 1601;
@@ -37,8 +37,7 @@ fn leap_years_through(year: i64) -> i64 {
     year / 4 - year / 100 + year / 400
 }
 
-#[unsafe(no_mangle)]
-pub(super) extern "C" fn php_rs_cdf_timestamp_seconds(ticks: i64) -> libc::time_t {
+pub(super) fn timestamp_seconds(ticks: i64) -> libc::time_t {
     let seconds = ticks / TICKS_PER_SECOND;
     let days = seconds / 86_400;
 
@@ -65,47 +64,52 @@ pub(super) extern "C" fn php_rs_cdf_timestamp_seconds(ticks: i64) -> libc::time_
         day -= month_days;
     }
 
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = (year - 1900) as i32;
-    tm.tm_mon = month;
-    tm.tm_mday = day as i32;
-    tm.tm_hour = (seconds / 3600 % 24) as i32;
-    tm.tm_min = (seconds / 60 % 60) as i32;
-    tm.tm_sec = (seconds % 60) as i32;
-    unsafe { libc::mktime(&mut tm) }
+    super::format_native::mktime(super::format_native::Calendar {
+        year: (year - 1900) as i32,
+        month,
+        day: day as i32,
+        hour: (seconds / 3600 % 24) as i32,
+        minute: (seconds / 60 % 60) as i32,
+        second: (seconds % 60) as i32,
+    })
 }
 
-/// # Safety
-/// Seconds must point to a readable timestamp. Buffer must point to at
-/// least 26 writable bytes disjoint from the timestamp.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_cdf_ctime(
-    seconds: *const libc::time_t,
-    buffer: *mut c_char,
-) -> *mut c_char {
-    let timestamp = unsafe { seconds.read() };
+pub(super) fn valid_timestamp(timestamp: libc::time_t) -> bool {
     let max = if size_of::<libc::time_t>() > 4 {
         0x3aff_f487_cf_i64
     } else {
         i64::from(i32::MAX)
     };
-    if i128::from(timestamp) <= i128::from(max) {
-        let mut local: libc::tm = unsafe { std::mem::zeroed() };
-        if !unsafe { libc::localtime_r(seconds, &mut local) }.is_null()
-            && !unsafe { libc::asctime_r(&local, buffer) }.is_null()
-        {
-            return buffer;
-        }
-    }
+    i128::from(timestamp) <= i128::from(max)
+}
 
-    // The original snprintf limits this diagnostic to 25 bytes plus NUL.
-    let mut text = [0u8; 26];
+pub(super) fn ctime(timestamp: libc::time_t) -> [u8; 128] {
+    if valid_timestamp(timestamp)
+        && let Some(bytes) = super::format_native::asctime(timestamp, true, false)
+    {
+        return bytes;
+    }
+    // The original snprintf limits its fallback to 25 bytes plus NUL.
+    let mut text = [0u8; 128];
     let mut output = &mut text[..25];
     if timestamp == 0 {
         let _ = write!(output, "*Bad* {:016x}\n", 0);
     } else {
         let _ = write!(output, "*Bad* 0x{:016x}\n", timestamp as u64);
     }
-    unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), buffer.cast(), text.len()) };
-    buffer
+    text
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn bad_timestamp_retains_twenty_five_byte_diagnostic_and_nul() {
+        assert!(valid_timestamp(0x3aff_f487_cf));
+        assert!(!valid_timestamp(0x3aff_f487_d0));
+        assert!(valid_timestamp(-1));
+        let bytes = ctime(i64::MAX);
+        assert_eq!(&bytes[..26], b"*Bad* 0x7fffffffffffffff\n\0");
+        assert_eq!(&bytes[26..], &[0; 102]);
+    }
 }
