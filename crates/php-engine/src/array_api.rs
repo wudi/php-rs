@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::rc::Rc;
 
-use super::{ArrayBody, ArrayEntries, BucketToken, Key};
+use super::{ArrayBody, ArrayEntries, BucketToken, CursorPositions, Key};
 use crate::array_storage::SlotRead;
 use crate::zval::Zval;
 
@@ -564,7 +564,7 @@ impl ZArray {
         Self::from_body(body)
     }
 
-    pub fn note_splice(&mut self, old: &ZArray, map: Vec<u32>) {
+    pub fn note_splice(&mut self, old: &ZArray, map: CursorPositions) {
         self.body.borrow_mut().note_splice(&old.body.borrow(), map);
     }
 
@@ -574,7 +574,7 @@ impl ZArray {
         length: i64,
         repl: usize,
         ret_used: bool,
-    ) -> Vec<u32> {
+    ) -> CursorPositions {
         self.body
             .borrow()
             .splice_cursor_map(offset, length, repl, ret_used)

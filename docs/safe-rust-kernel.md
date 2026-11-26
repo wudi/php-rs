@@ -2039,6 +2039,208 @@ verification, retaining its build caches. This checkpoint migrates the hash
 index, not CursorMap or other producers. GlobalAlloc interception, Fiber
 VM/yielder ownership and final ABI exception enforcement still remain active.
 
+#### Cursor-buffer checkpoint 39: implementation and verification plan
+
+Replace CursorMap's Option<Box<Vec<u32>>> with Option<Box<OwnedVec<u32>>>.
+The map stays eight bytes and all array/header/inline-parent layouts stay
+unchanged; only its excluded Rust descriptor grows from 24 to 32 bytes. Migrate
+the producer itself: splice_cursor_map builds an owned buffer with n+1 exact
+capacity, and the opaque public CursorPositions result moves through ZArray's
+forwarders, array_splice's tuple and note_splice. There is no arbitrary Vec
+adoption, hidden-header inspection or changed cursor/destructor ordering.
+
+Use narrow u32-only copy operations. Vec::clone allocates source LENGTH, not
+source capacity, while Vec::clone_from preserves destination capacity and uses
+amortized growth (including its minimum initial capacity). Call the actual std
+operations under the existing buffer owner: fresh copy captures current
+epoch/pause/raw kind before allocation; copy_from retains the destination's
+original provenance on reallocation. Empty/clear copies retain the old buffer
+where std does, and perform no stray allocation/marker consumption. Fixed u32
+payloads cannot run user Clone/Drop callbacks inside a physical allocation scope.
+CursorMap still boxes only metadata under pause, and take_entries moves the map
+across body replacement without retiring its lease.
+
+Validate ordinary clone versus clone_from, large growth, empty-but-reserved
+buffers, raw/excluded/retired provenance, pointer/capacity retention, independent
+physical observations, and map transfer across extraction/rebuild. Add a
+focused PHP by-reference-foreach/splice/reentry case and warm-request coverage;
+compare manually to the pinned reference and saved checkpoint 38. Run release,
+workspace/reduced-provider, full local differential, relevant PHPT and native ABI
+gates, plus Linux optimized tests/HTTP/focused comparisons. Measure splice/COW
+CPU and retained cursor-map model/RSS costs before committing. Bucket and hash
+index ownership already migrated; other producers, GlobalAlloc interception,
+Fiber ownership and final ABI enforcement remain open.
+
+The initial bulk Range.map/Vec.extend producer passed all functional gates,
+but the Linux splice/COW/prepend benchmark regressed about 60–65%, reproduced
+in two additional pairs with stable empty-loop controls. macOS's same workload
+was approximately unchanged. A separate empty-table retained-map COW benchmark
+confirmed that it really clones the 129-u32 map and measured about 4–8% macOS /
+5–7% Linux overhead; map cloning alone does not explain the combined regression.
+The initial executable, full gate results, per-test verdicts, memory probes and
+provisional documentation are archived in stage39-pre-bulk-loop-fix. A controlled
+Linux prototype restores the explicit preallocated push loop: two best-of-five
+pairs recover to approximately 28–29 microseconds, close to checkpoint 38, while
+isolated map-COW is about 1–6% slower across the two pairs. The explicit loop is retained; all
+final gates/evidence are regenerated for it rather than copied from the bulk
+variant. This establishes the workload recovery, not a compiler-independent
+explanation of the bulk code-generation difference.
+
+Retained-loop macOS release/default/reduced-provider checks have zero warnings.
+All 256 shadow-enabled engine tests, 937 workspace tests (two ignored), 1096
+local differential cases and 191 cross-request HTTP responses pass. The new
+cursor lifecycle case matches all 402 bytes and exit 0 against checkpoint 38
+and the pinned reference; old foreach/destructor-reentry cases match 74/202
+bytes as well. The tested default release executable SHA-256 is
+`7b6663724c7cfc1cfe438cc83e4bdca37d1f2f11e946e00e643b94aa5b87160e`.
+Fresh u32 copying calls std Vec::clone; copy_from calls std Vec::clone_from.
+Tests compare real Vec capacities/charges (including empty-but-reserved source,
+minimum initial capacity, large growth and clear retention) and verify that
+only a first allocation consumes raw_next; realloc/no-growth leaves that marker
+for the next independent allocation. Retired/excluded destination provenance
+survives growth, while fresh copy captures the current request. Independent
+observations cover map creation, COW, rebuild and extraction transfer.
+
+The retained-loop PHPT comparison covers 7091 tests. All 852 standard-array
+and 803 SPL verdicts remain identical (826/17/9/0 and 795/5/2/1). Zend totals
+are identical at 5270/33/130/3 over 5436 tests, but per-test comparison finds two
+opposite random flips: class_constants/value_unknown_at_compile_time_001.phpt
+changes pass to fail, constants/value_unknown_at_compile_time_001.phpt changes
+fail to pass, both under attributes/deprecated. Their sources independently choose
+suffix a/b with random_int; final repeat first-difference checks are recorded
+below. No deterministic new failure was found.
+
+Retained-loop macOS sequential best-of-five CPU pairs, ns/iteration:
+
+| Benchmark | Checkpoint 38, pairs 1 / 2 | Checkpoint 39, pairs 1 / 2 |
+| --- | ---: | ---: |
+| empty_loop | 16.12 / 15.96 | 17.10 / 16.39 |
+| func_call | 150.68 / 150.16 | 149.37 / 150.18 |
+| array_access | 55.52 / 55.86 | 54.60 / 55.53 |
+| array_write | 78.50 / 76.54 | 74.50 / 75.59 |
+| reference_array_write | 120.97 / 122.42 | 122.57 / 120.50 |
+| prop_access | 56.23 / 55.13 | 58.44 / 57.72 |
+| prop_write | 71.93 / 74.17 | 71.74 / 72.62 |
+| prop_dimension_write | 188.20 / 189.40 | 188.46 / 191.43 |
+| dynamic_prop_write | 99.71 / 101.61 | 101.30 / 100.35 |
+| gc_cycles | 2889.25 / 2877.00 | 2890.95 / 2899.40 |
+| array_gc_cycles | 1603.05 / 1604.50 | 1609.30 / 1610.20 |
+| fiber_switch | 580.37 / 586.94 | 586.68 / 583.76 |
+| string_bitwise | 418.56 / 416.71 | 419.18 / 422.95 |
+| integer_string | 91.74 / 89.03 | 87.77 / 89.34 |
+| array_hash_access | 55.45 / 55.90 | 55.33 / 55.95 |
+| array_hash_cow | 7867.20 / 7954.80 | 7796.80 / 7821.30 |
+| array_hash_create | 317.82 / 317.91 | 308.14 / 310.90 |
+| array_bucket_cow | 6391.60 / 6405.80 | 6324.80 / 6403.80 |
+| array_cursor_splice | 51173.70 / 51236.20 | 51208.30 / 51127.60 |
+
+Combined splice/COW/prepend is +0.07% / -0.21% in these samples, while property
+reads are about 4–5% slower. Empty-loop controls also vary (including +6% in the
+first pair); the table records the costs rather than asserting overall CPU
+neutrality or attributing all code-generation differences to cursor ownership.
+The separate empty-table retained-map COW probe is recorded below after both
+platforms complete, to isolate copying from splice position computation.
+
+All six outputs (three per executable) match for EVERY final macOS memory
+probe: ordinary four-row tuples, packed deep
+`9200000:48:9202576:12599296`, mixed deep
+`12200000:48:12200060:16793600`, and all retained-map rows below. RSS ranges in
+bytes are ordinary 42385408–42516480 before / 42680320–42844160 after; packed
+deep 49610752–49872896 / 49872896–50003968; mixed deep 57704448–57917440 /
+57950208–57999360; retained maps 82280448–82411520 / 82362368–82575360.
+These are small increases or overlapping ranges, not an RSS improvement claim.
+
+The retained-map workload keeps two arrays per iteration: unique splice, COW,
+then prepend (map clone_from). Sizes/counts are 0/10000, 3/10000, 129/2000;
+identical tuples are live delta, peak delta, real peak and after-release delta:
+
+| Original size | Checkpoint 38 and 39 tuple |
+| --- | --- |
+| 0 | 4732768:4732912:6291456:-8 |
+| 3 | 5212776:5213000:6291456:0 |
+| 129 | 50807272:50815576:52428800:0 |
+
+Final retained-loop native ABI tests pass all 17 cases. Linux default release
+and optimized shadow builds have zero warnings; all 256 engine tests and 191
+cross-request HTTP responses pass. Of 134 focused comparisons, 133 match the
+pinned reference; strcmp_sprintf_scanf.php retains its byte-identical
+checkpoint-38 discrepancy (strcmp magnitude 32 versus 1). The saved Linux
+executable matches the tested container binary, SHA-256
+`ca8edb61f6d9a2ad6292cafe3ac466788780dd8a4db9825bad38229eacb0c9a9`.
+
+Retained-loop Linux sequential best-of-five CPU pair, ns/iteration:
+
+| Benchmark | Checkpoint 38 | Checkpoint 39 |
+| --- | ---: | ---: |
+| empty_loop | 16.84 | 16.82 |
+| func_call | 146.07 | 145.72 |
+| array_access | 54.71 | 56.01 |
+| array_write | 77.97 | 79.49 |
+| reference_array_write | 115.82 | 113.75 |
+| prop_access | 52.83 | 53.58 |
+| prop_write | 75.98 | 76.65 |
+| prop_dimension_write | 186.56 | 188.80 |
+| dynamic_prop_write | 95.47 | 94.87 |
+| gc_cycles | 2717.63 | 2720.74 |
+| array_gc_cycles | 1588.20 | 1586.72 |
+| fiber_switch | 581.25 | 576.77 |
+| string_bitwise | 357.43 | 354.14 |
+| integer_string | 75.03 | 74.79 |
+| array_hash_access | 54.10 | 51.75 |
+| array_hash_cow | 7659.65 | 7767.29 |
+| array_hash_create | 297.74 | 307.15 |
+| array_bucket_cow | 5462.98 | 5418.83 |
+| array_cursor_splice | 28497.98 | 29308.16 |
+
+Linux combined splice/COW/prepend is about 2.8% slower in this final pair,
+rather than the bulk variant's 60–65% regression; the earlier two explicit-loop
+prototype pairs are -0.8% / +1.9%. These finite samples show recovery, not an
+exact neutrality guarantee or a proven compiler root cause. Earlier costs from
+checkpoints 37/38 are not claimed to be reversed by this cursor migration.
+
+Final separate retained-map empty-table COW measurements, two sequential
+best-of-five pairs (ns/iteration):
+
+| Platform / benchmark | Checkpoint 38, pairs 1 / 2 | Checkpoint 39, pairs 1 / 2 |
+| --- | ---: | ---: |
+| macOS empty_loop | 16.14 / 16.28 | 16.87 / 16.84 |
+| macOS cursor COW | 196.04 / 202.79 | 205.00 / 204.07 |
+| Linux empty_loop | 16.87 / 16.89 | 16.71 / 16.75 |
+| Linux cursor COW | 173.33 / 171.46 | 178.19 / 176.60 |
+
+The isolated COW path is about 0.6–4.6% slower on macOS and 2.8–3.0% on Linux.
+It retains a 129-u32 remap after splicing the source empty, then copies that
+map on each append-induced COW. Code-path review verifies no empty-array
+canonicalization skips the map clone. Controls and non-target differences are
+reported; the benchmark still includes header/bucket creation and is not a
+measurement of memcpy alone.
+
+All six outputs for EVERY Linux memory probe match checkpoint 38: ordinary
+four-row tuples, packed deep `9200000:0:9202528:12587008`, mixed deep
+`12200000:0:12200012:16781312` and the retained-map rows. The size-zero Linux
+cursor row is `4732720:4732912:6291456:-56`; the size-3 and size-129 rows match
+the macOS tuples above. RSS ranges (bytes) are ordinary 51724288–51732480 before
+/ 51654656–51666944 after; packed deep 58716160–58736640 / 58793984–58814464;
+mixed deep 67510272–67522560 / 67567616–67584000; retained maps
+76865536–76873728 / 76935168–76967936. These small shifts are not a universal
+process-memory improvement.
+
+Six repeat harness checks per changed random test on EACH saved executable
+reproduce both pass and fail. Verbose first differences are Clazz-a/Clazz-b
+and Prefix-a/Prefix-b, confirming the two per-test PHPT flips. Default macOS
+and Linux executable hashes remain unchanged through all final gates. Format,
+diff and eight current compiler-log warning checks pass. The initial bulk
+results are separate from final retained-loop evidence; logs/probes/binaries
+remain under `target/safe-kernel/stage39-*`, with the rejected version in
+stage39-pre-bulk-loop-fix. The owned test container is removed after validation,
+retaining isolated Cargo/target caches.
+
+This checkpoint migrates persistent cursor-position storage. Per-position
+splice liveness scratch still uses Vec<bool>; other array snapshots/input
+producers and other allocation families still depend on Counting. They are
+not exemptions from the goal. Global allocator interception, Fiber VM/yielder
+ownership and final ABI exception enforcement remain active subsequent work.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin
