@@ -7,6 +7,7 @@ use std::rc::Rc;
 use super::{arg, has_arg};
 use crate::array::{ArrayEntries, ArraySnapshot, CursorPositions, Key, ZArray};
 use crate::func::BuiltinFn;
+use crate::owned_vec::{OwnedRows, OwnedVec};
 use crate::vm::Vm;
 use crate::vm::ops::{to_long, truthy};
 use crate::zval::{ZRef, ZStr, Zval};
@@ -665,10 +666,11 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let n = arrays.iter().map(|a| a.len()).max().unwrap_or(0);
     // array.c:5255: ZVAL_COPY keeps a reference, so the row does too
-    let lists: Vec<Vec<Zval>> = arrays
-        .iter()
-        .map(|a| a.map_entries(|_, value| value.clone()))
-        .collect();
+    let lists = OwnedRows::from_exact_iter(
+        arrays
+            .iter()
+            .map(|a| a.map_entries_owned(|_, value| value.clone())),
+    );
     let mut out = ZArray::new();
     let call = if cb.is_null() {
         None
@@ -1603,21 +1605,21 @@ type Cmp<'a> = dyn FnMut(&mut Vm, &(Key, Zval), &(Key, Zval)) -> i32 + 'a;
 /// Sort the entries the way Zend does: `zend_sort` (Zend/zend_sort.c) with the
 /// `RETURN_STABLE_SORT` tiebreak on the original bucket index. The comparator
 /// over mixed types is not transitive, so the exact algorithm is observable.
-fn sort_entries(vm: &mut Vm, entries: &mut Vec<(Key, Zval)>, cmp: &mut Cmp) {
+fn sort_entries(vm: &mut Vm, entries: &mut ArrayEntries, cmp: &mut Cmp) {
     sort_entries_ex(vm, entries, cmp, true)
 }
 
 /// `sort_entries` with Zend's `RETURN_STABLE_SORT` tiebreak switchable: the
 /// `*_unstable` comparators used by array_diff/array_intersect have none.
-fn sort_entries_ex(vm: &mut Vm, entries: &mut Vec<(Key, Zval)>, cmp: &mut Cmp, stable: bool) {
+fn sort_entries_ex(vm: &mut Vm, entries: &mut ArrayEntries, cmp: &mut Cmp, stable: bool) {
     let n = entries.len();
     if n < 2 {
         return;
     }
-    let mut idx: Vec<usize> = (0..n).collect();
+    let mut idx = OwnedVec::from_exact_iter(0..n);
     zend_sort(vm, entries, &mut idx, 0, n, cmp, stable);
     let old = std::mem::take(entries);
-    let mut slots: Vec<Option<(Key, Zval)>> = old.into_iter().map(Some).collect();
+    let mut slots = old.map_in_place(Some);
     for i in idx {
         entries.push(slots[i].take().unwrap());
     }
@@ -1957,7 +1959,7 @@ fn do_sort(
     };
     // Sorting keeps the original table alive while comparisons run. Even a
     // built-in comparison can call userland through __toString().
-    let mut entries: Vec<(Key, Zval)> = match with_ref_array(&r, |a| {
+    let mut entries: ArrayEntries = match with_ref_array(&r, |a| {
         if user && a.is_empty() {
             return None;
         }
@@ -1976,12 +1978,12 @@ fn do_sort(
                 return None;
             }
         }
-        Some(a.map_entries(|k, v| (k.clone(), v.clone())))
+        Some(a.map_entries_owned(|k, v| (k.clone(), v.clone())))
     }) {
         Some(Some(entries)) => entries,
         _ => return Zval::Bool(true),
     };
-    let source = entries.clone();
+    let source = entries.copy_entries();
     // ARRAYG(compare_deprecation_thrown): one deprecation per sort call
     let mut deprecation_thrown = false;
     let mut cmp = |vm: &mut Vm, a: &(Key, Zval), b: &(Key, Zval)| -> i32 {
@@ -2164,6 +2166,13 @@ enum CmpKind {
 /// NULL for the first, which the stable-sort tiebreak depends on.
 type Entry = (Key, Zval);
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<Entry>() == size_of::<Option<Entry>>());
+    assert!(align_of::<Entry>() == align_of::<Option<Entry>>());
+    assert!(size_of::<Vec<Entry>>() == 24);
+};
+
 fn cmp_data_string(vm: &mut Vm, x: &Zval, y: &Zval) -> i32 {
     // string_compare_function: zval_get_tmp_string on both, then strcmp
     let a = vm.to_zstr(x);
@@ -2272,18 +2281,21 @@ fn set_lists(
     arrays: &[ArrayHandle],
     kind: CmpKind,
     user: Option<crate::vm::Call>,
-) -> Option<Vec<Vec<Entry>>> {
-    let mut lists: Vec<Vec<Entry>> = arrays
-        .iter()
-        .map(|a| a.map_entries(|k, v| (k.clone(), v.clone())))
-        .collect();
+) -> Option<OwnedRows<Entry>> {
+    let mut lists = OwnedRows::from_exact_iter(
+        arrays
+            .iter()
+            .map(|a| a.map_entries_owned(|k, v| (k.clone(), v.clone()))),
+    );
     let cmp = SetCmp { kind, user };
     let mut c = |vm: &mut Vm, a: &Entry, b: &Entry| -> i32 { cmp.call(vm, a, b) };
-    for l in lists.iter_mut() {
-        if l.len() > 1 {
-            // the *_unstable comparators have no stable-sort tiebreak
-            sort_entries_ex(vm, l, &mut c, false);
-        }
+    for index in 0..lists.len() {
+        lists.with_row_mut(index, |entries| {
+            if entries.len() > 1 {
+                // the *_unstable comparators have no stable-sort tiebreak
+                sort_entries_ex(vm, entries, &mut c, false);
+            }
+        });
     }
     if vm.exception.is_some() {
         return None;
@@ -2365,7 +2377,7 @@ fn php_array_diff(
         },
     };
     let mut out = out_dup;
-    let mut ptrs: Vec<usize> = vec![0; lists.len()];
+    let mut ptrs = OwnedVec::from_exact_iter(std::iter::repeat_n(0usize, lists.len()));
     while ptrs[0] < lists[0].len() {
         let mut c = 1;
         for i in 1..lists.len() {
@@ -2515,7 +2527,7 @@ fn php_array_intersect(
         },
     };
     let mut out = out_dup;
-    let mut ptrs: Vec<usize> = vec![0; lists.len()];
+    let mut ptrs = OwnedVec::from_exact_iter(std::iter::repeat_n(0usize, lists.len()));
     while ptrs[0] < lists[0].len() {
         let mut c = 0;
         for i in 1..lists.len() {
@@ -3685,23 +3697,20 @@ fn array_multisort(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if cols.is_empty() {
         return Zval::Bool(false);
     }
-    let data: Vec<Vec<(Key, Zval)>> = cols
-        .iter()
-        .map(|(r, _, _)| match r.get() {
-            Zval::Arr(a) => a.map_entries(|k, v| (k.clone(), v.clone())),
-            _ => Vec::new(),
-        })
-        .collect();
+    let data = OwnedRows::from_exact_iter(cols.iter().map(|(r, _, _)| match r.get() {
+        Zval::Arr(a) => a.map_entries_owned(|k, v| (k.clone(), v.clone())),
+        _ => ArrayEntries::default(),
+    }));
     let n = data[0].len();
     if data.iter().any(|d| d.len() != n) {
         vm.value_error("Array sizes are inconsistent");
         return Zval::Null;
     }
-    let mut idx: Vec<usize> = (0..n).collect();
-    let mut keyed: Vec<(Key, Zval)> = idx
-        .iter()
-        .map(|&i| (Key::Int(i as i64), Zval::Long(i as i64)))
-        .collect();
+    let mut idx = OwnedVec::from_exact_iter(0..n);
+    let mut keyed = ArrayEntries::from_exact_iter(
+        idx.iter()
+            .map(|&i| (Key::Int(i as i64), Zval::Long(i as i64))),
+    );
     let mut cmp = |vm: &mut Vm, a: &(Key, Zval), b: &(Key, Zval)| -> i32 {
         let (Key::Int(x), Key::Int(y)) = (&a.0, &b.0) else {
             return 0;
@@ -3720,13 +3729,14 @@ fn array_multisort(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         0
     };
     sort_entries(vm, &mut keyed, &mut cmp);
-    idx = keyed
-        .iter()
-        .map(|(k, _)| if let Key::Int(i) = k { *i as usize } else { 0 })
-        .collect();
+    idx = OwnedVec::from_exact_iter(
+        keyed
+            .iter()
+            .map(|(k, _)| if let Key::Int(i) = k { *i as usize } else { 0 }),
+    );
     for (c, (r, _, _)) in cols.iter().enumerate() {
         let mut out = ZArray::new();
-        for &i in &idx {
+        for &i in idx.iter() {
             let (k, v) = &data[c][i];
             match k {
                 Key::Int(_) => {
@@ -3829,3 +3839,151 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("end", end),
     ("array_multisort", array_multisort),
 ];
+
+#[cfg(all(test, feature = "heap-accounting-shadow"))]
+mod sort_snapshot_tests {
+    use super::*;
+    use crate::mem::{self, AccountingState};
+
+    fn record(trace: &mut Vec<AccountingState>) {
+        let (owned, observed) = mem::accounting_comparison();
+        assert_eq!(owned, observed);
+        let _metadata = mem::pause();
+        trace.push(owned);
+    }
+
+    // The real pre-migration Vec pipelines are the independent allocation
+    // baseline; Zend's comparison algorithm itself is unchanged.
+    fn legacy_sort(vm: &mut Vm, entries: &mut Vec<Entry>, cmp: &mut Cmp, stable: bool) {
+        let n = entries.len();
+        if n < 2 {
+            return;
+        }
+        let mut idx: Vec<usize> = (0..n).collect();
+        zend_sort(vm, entries, &mut idx, 0, n, cmp, stable);
+        let old = std::mem::take(entries);
+        let mut slots: Vec<Option<Entry>> = old.into_iter().map(Some).collect();
+        for i in idx {
+            entries.push(slots[i].take().unwrap());
+        }
+    }
+
+    fn trace(
+        count: usize,
+        raw: bool,
+        stable: bool,
+        owned: bool,
+    ) -> (Vec<AccountingState>, Vec<i64>, usize) {
+        let (mut vm, source) = {
+            let _compiler = mem::pause();
+            let vm = Vm::new();
+            let mut source = ZArray::new();
+            for i in 0..count {
+                source.set(Key::Int(i as i64), Zval::Long(((count - i) % 7) as i64));
+            }
+            drop(source.remove(&Key::Int(1)));
+            (vm, source)
+        };
+        mem::reset_request();
+        mem::calibrate();
+        let mut trace = Vec::new();
+        if raw {
+            mem::raw_next();
+        }
+        let values;
+        let capacity;
+        if owned {
+            let mut entries = source.map_entries_owned(|key, value| (key.clone(), value.clone()));
+            let copy = entries.copy_entries();
+            record(&mut trace);
+            let mut cmp = |_: &mut Vm, a: &Entry, b: &Entry| {
+                let (Zval::Long(a), Zval::Long(b)) = (&a.1, &b.1) else {
+                    unreachable!()
+                };
+                record(&mut trace);
+                let temporary = ZStr::from_slice(
+                    &[b'x'; 4096][..[0, 1, 17, 4096][(*a as usize + *b as usize) % 4]],
+                );
+                record(&mut trace);
+                drop(temporary);
+                record(&mut trace);
+                a.cmp(b) as i32
+            };
+            sort_entries_ex(&mut vm, &mut entries, &mut cmp, stable);
+            record(&mut trace);
+            capacity = entries.capacity();
+            values = {
+                let _metadata = mem::pause();
+                entries
+                    .iter()
+                    .map(|(key, _)| {
+                        if let Key::Int(i) = key {
+                            *i
+                        } else {
+                            unreachable!()
+                        }
+                    })
+                    .collect()
+            };
+            drop(entries);
+            record(&mut trace);
+            drop(copy);
+        } else {
+            let mut entries = source.map_entries(|key, value| (key.clone(), value.clone()));
+            let copy = entries.clone();
+            record(&mut trace);
+            let mut cmp = |_: &mut Vm, a: &Entry, b: &Entry| {
+                let (Zval::Long(a), Zval::Long(b)) = (&a.1, &b.1) else {
+                    unreachable!()
+                };
+                record(&mut trace);
+                let temporary = ZStr::from_slice(
+                    &[b'x'; 4096][..[0, 1, 17, 4096][(*a as usize + *b as usize) % 4]],
+                );
+                record(&mut trace);
+                drop(temporary);
+                record(&mut trace);
+                a.cmp(b) as i32
+            };
+            legacy_sort(&mut vm, &mut entries, &mut cmp, stable);
+            record(&mut trace);
+            capacity = entries.capacity();
+            values = {
+                let _metadata = mem::pause();
+                entries
+                    .iter()
+                    .map(|(key, _)| {
+                        if let Key::Int(i) = key {
+                            *i
+                        } else {
+                            unreachable!()
+                        }
+                    })
+                    .collect()
+            };
+            drop(entries);
+            record(&mut trace);
+            drop(copy);
+        }
+        record(&mut trace);
+        if mem::next_is_raw() {
+            drop(OwnedVec::<u8>::with_capacity(1));
+        }
+        (trace, values, capacity)
+    }
+
+    #[test]
+    fn owned_sort_and_reorder_match_std_lifetimes_and_allocating_comparison_traces() {
+        for count in [0, 1, 2, 3, 5, 17, 65, 129] {
+            for raw in [false, true] {
+                for stable in [false, true] {
+                    assert_eq!(
+                        trace(count, raw, stable, true),
+                        trace(count, raw, stable, false),
+                        "count={count} raw={raw} stable={stable}"
+                    );
+                }
+            }
+        }
+    }
+}

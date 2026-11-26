@@ -2526,11 +2526,12 @@ was found. The existing proc_open_bug60120 timeout remains a failure in both
 stream runs, rather than being recategorized as a skip or pass.
 
 CPU measurements below use sequential best-of-five probes, two macOS pairs and
-one Linux pair, in ns/iteration. macOS uses the same executable path with
-hash-verified candidate restoration. Linux invokes the saved baseline and
-the default build path separately; its saved/default candidate hashes match.
-The macOS columns list first/repeat results; unrelated paths remain controls,
-not attribution evidence.
+one Linux pair, in ns/iteration. macOS invokes separate saved baseline/candidate
+files with equal-length paths; its default executable is unchanged and hash-verified.
+Linux invokes saved baseline and default build paths separately, with matching
+saved/default candidate hashes. These are not same-path comparisons. The macOS
+columns list first/repeat results; controls do not establish causal attribution.
+Checkpoint 43 adds matched-path measurements.
 
 | Probe | macOS before | macOS after | Linux before | Linux after |
 |---|---|---|---|---|
@@ -2686,9 +2687,11 @@ The rare anon/004 equality takes 47 baseline and 187 candidate repetitions;
 other repeat groups need six. No new deterministic suite failure was found.
 
 Sequential best-of-five CPU results follow in ns/iteration: two macOS pairs,
-one Linux pair. macOS uses the same executable path with hash-verified
-restoration. Linux invokes saved baseline and default candidate paths separately;
-the candidate's saved/default hashes match. Controls are not attribution evidence.
+one Linux pair. macOS invokes separate saved baseline/candidate files with
+equal-length paths, leaving the default unchanged and hash-verified. Linux uses
+separate saved/default paths with matching candidate hashes. These are not
+same-path comparisons; controls do not establish causal attribution. Checkpoint
+43 adds matched-path checks and qualifies the earlier trace costs.
 
 | Probe | macOS before | macOS after | Linux before | Linux after |
 |---|---|---|---|---|
@@ -2766,6 +2769,229 @@ gates, retaining Cargo/target cache volumes. Remaining stored/nested snapshots,
 other input/string/object/frame producers, raw-next consumption and the global
 allocator hook, Fiber ownership, C-style Rust ports and final ABI enforcement
 still gate the overall unsafe-removal objective.
+
+
+#### Nested and sorted snapshot checkpoint 43: plan
+
+Migrate all four remaining array-module map_entries call sites: the local sort
+snapshot, array_map's value rows, set-operation entry rows and multisort's data
+rows. A naive Vec<OwnedVec<T>> changes the charged row stride from 24 to 32
+bytes. Instead add an internal OwnedRows<T>: an owned outer Vec<Vec<T>> keeps
+that stride, while parallel excluded leases retain every inner allocation.
+The actual old outer sources are slice iter/map (TrustedLen), so allocate the
+exact outer capacity BEFORE the first inner projection; inner filtered snapshots
+still project then push with no live-count preallocation. Metadata reservation
+and growth are paused. mem::allocation_tag returns before consuming raw/owned
+markers while paused, so these metadata operations leave pending markers alone.
+
+Reserve both destinations before splitting an incoming owned row, then commit
+its Vec and lease without allocation or callbacks. Expose read-only row slices;
+mutable row operations temporarily reunite Vec plus lease under a restoration
+guard. Sorting can take/rebuild that owned row; success or panic restores the
+resulting buffer and its current lease. Drop rows in original forward order,
+each payload and physical buffer before its own charge retirement, then free
+the outer buffer. An explicit paired drain with a finish-on-unwind guard must
+continue this order after a first payload panic; separate field/zip drain drops
+are insufficient. Empty/ZST rows still have paired lease slots.
+
+Sort entries, exact index buffers and in-place Option slots become owned.
+Require compile-time equal entry/Option size and alignment plus existing std
+in-place pointer/capacity assertions; never reconstruct ownership from an address.
+A narrow entry-copy method invokes actual std Vec clone: Key/Zval clone only
+copies scalar values or retains handles, with no allocation/PHP, so initial
+capacity and first allocation order match the old source.clone. Do not introduce
+a generic Clone scope that could absorb allocating/user callbacks. Multisort's
+local keyed/index vectors and set-operation cursor arrays become owned too.
+Array_map's per-callback argument Vec and external API-bound snapshots remain
+explicit subsequent work, not exemptions.
+
+Prove exact outer and inner capacities, callback-visible growth states, raw and
+paused/retired epochs, empty/ZST rows, reference counts, row transfer/restoration,
+constructor/projection panic and forward payload/drop accounting. Compare actual
+old std sort/reorder traces with allocating comparators and stable/unstable
+order, including full modeled limit state. Reuse mutation/self-reference/trivial
+sort and set/multisort tests; add focused multi-array callback/throw/destructor
+cases and warm requests. Build release, measure target CPU early, then run full
+shadow/workspace/reduced-provider/local/PHPT/native-ABI gates and both-platform
+HTTP/model/RSS/CPU/tight-memory checks against saved checkpoint 42. Other producers,
+raw-next/global interception, Fiber, Rust ports and final ABI enforcement remain
+required for completion.
+
+
+
+Checkpoint 43 is implemented. No Vec-returning map_entries call remains in the
+array builtin module: array_map, ordinary/user sort, sorted set-operation rows
+and multisort all retain owned snapshots. Sort source copies, index buffers,
+Option slots, rebuilt entries and set cursors are owned too. No dependency,
+generated table, C ABI or charged parent/element layout changed. Per-callback
+argument Vec preparation and other modules' legacy producers remain open.
+
+OwnedRows keeps an actual Vec<Vec<T>> payload with the original 24-byte row
+stride. Parallel lease metadata is excluded, with both capacities reserved
+before each incoming owner is split and committed. A temporary mutable row
+reunites its existing Vec and lease; the restoration guard returns the resulting
+owner even after take/rebuild or callback panic. Paired forward cleanup releases
+each physical row before retiring its own charge, and releases the outer buffer
+last. The finish guard remains available because the initial drain is called
+from the outer Drop body, outside the guard's Drop method. A first payload panic
+therefore still drains the remaining rows as complete owners.
+
+All 276 shadow-enabled engine tests pass on both macOS and optimized Linux.
+New tests cover outer/inner/argument capacities for empty and holed rows, ZST,
+byte, 32-byte and 2048-byte outputs; constructor and first-payload panics; and
+callback panic after replacing a row with a new 65-capacity buffer. Every row
+payload Drop checks independent accounting before logging its forward order.
+Fresh entry copies retain only the original PHP handle copies and match actual
+std clone capacities, including empty copies leaving raw-next untouched. Paused
+and retired rows preserve their epochs through restoration/growth. Current-copy
+observer checks precede stale growth: the old physical realloc observer has no
+request epoch, so its stale-growth lane is not treated as the current owner oracle.
+
+Nested traces compare real std outer collect and filtered inner collect against
+OwnedRows at every allocating projection, row completion and destruction. They
+also compare downstream argument collection before its first allocating projection.
+The concrete std slice/map iterator preserves TrustedLen without a first-party
+unsafe impl. Thirty-two stable/unstable/raw/count configurations compare actual
+historical Vec-index/Option/rebuild sort pipelines with the owned implementation,
+including allocating comparator traces, complete modeled states, final keys and
+capacities. Entry/Option size and alignment compile-time checks hold on both
+64-bit platforms; std in-place pointer/capacity assertions also pass.
+
+macOS gates: 951 workspace tests pass (two ignored), default and reduced-provider
+checks have zero warnings, all 1104 local differential cases match, and all 215
+reused-process HTTP responses match. All 17 optimized native ABI tests pass.
+The two new PHP cases match 145/201 bytes and exit zero against checkpoint 42,
+the pinned reference and the candidate. Existing trivial/self-reference/callback
+mutation sorts also match. Linux release and shadow builds have zero warnings;
+all 215 HTTP responses match. Of 144 focused Linux checks, 143 match the pinned
+reference; strcmp_sprintf_scanf retains the previous binary's magnitude difference
+(32 versus 1), with identical output and exit status to that baseline.
+
+Each platform passes 54 source-first tight-memory comparisons against its saved
+checkpoint 42: 44 successes and 10 memory-limit fatals, all with identical merged
+output and exit code. The 24 new probes exercise sort/map/set/multisort at
+128/3073/16385 items with current-real/doubled-real limits; they produce 17
+successes and seven fatals. The previous 30 splice/shuffle/compact/prefix probes
+retain 27 successes and three fatals. Allocation sizes, source lines and complete
+traces are compared; a fatal is not relabeled as a pass or skip.
+
+The same PHPT harness compares all 7091 array/SPL/Zend tests. Counts are
+passed/failed/skipped/stale:
+
+| Suite | Checkpoint 42 | Checkpoint 43 |
+|---|---|---|
+| standard array (852) | 826/17/9/0 | 827/16/9/0 |
+| SPL (803) | 795/5/2/1 | 795/5/2/1 |
+| Zend (5436) | 5269/34/130/3 | 5270/33/130/3 |
+
+Every SPL verdict is unchanged. Elsewhere only array_rand, deprecated global
+constant value_unknown_at_compile_time_001, deprecated/message_004 and the
+nonrepresentable float-string conversion test change. Main-source review and
+six repetitions per case per binary reproduce both pass and fail, with first
+differences in random array keys, Prefix-a/b, value-a/b or rand(40,42).
+No new deterministic suite failure was found.
+
+CPU measurements use sequential best-of-five probes with two pairs on each
+platform, in ns/iteration. Both binaries run through the same executable path,
+with candidate restoration hash-verified. Initial separate-file macOS and
+separate-path Linux results are retained separately, not used for the main
+comparison below. Before/after columns list first/repeat values; controls are
+not causal attribution.
+
+| Probe | macOS before | macOS after | Linux before | Linux after |
+|---|---|---|---|---|
+| empty_loop | 15.03 / 15.38 | 14.98 / 15.29 | 18.00 / 18.99 | 18.92 / 16.99 |
+| func_call | 142.11 / 144.97 | 141.57 / 144.43 | 142.59 / 144.51 | 144.96 / 146.29 |
+| array_access | 52.58 / 52.74 | 51.87 / 52.15 | 56.66 / 57.42 | 56.37 / 57.28 |
+| array_write | 73.77 / 74.80 | 73.03 / 74.77 | 77.93 / 77.94 | 78.57 / 78.77 |
+| reference_array_write | 115.54 / 118.81 | 116.52 / 118.58 | 114.12 / 113.07 | 114.37 / 114.20 |
+| prop_access | 53.12 / 52.70 | 51.41 / 52.05 | 53.40 / 56.36 | 56.20 / 56.04 |
+| prop_write | 69.14 / 69.90 | 68.81 / 69.10 | 76.62 / 76.04 | 75.44 / 75.60 |
+| prop_dimension_write | 180.58 / 182.40 | 183.59 / 184.31 | 181.18 / 183.43 | 183.58 / 185.10 |
+| dynamic_prop_write | 94.82 / 96.65 | 96.07 / 96.30 | 93.46 / 95.38 | 95.97 / 95.77 |
+| gc_cycles | 2642.40 / 2683.40 | 2645.65 / 2720.30 | 2604.87 / 2642.07 | 2624.42 / 2648.70 |
+| array_gc_cycles | 1480.70 / 1508.35 | 1488.65 / 1512.50 | 1532.57 / 1551.25 | 1495.84 / 1536.18 |
+| fiber_switch | 551.13 / 554.18 | 554.92 / 567.80 | 558.16 / 563.59 | 567.18 / 564.38 |
+| string_bitwise | 396.91 / 403.08 | 394.78 / 401.21 | 349.89 / 352.74 | 350.16 / 351.06 |
+| integer_string | 85.03 / 87.81 | 86.44 / 88.43 | 75.18 / 75.95 | 76.15 / 77.55 |
+| array_hash_access | 52.39 / 52.66 | 52.70 / 51.17 | 53.93 / 55.73 | 55.26 / 55.89 |
+| array_hash_cow | 7320.00 / 7619.20 | 7190.10 / 7229.40 | 7569.25 / 7616.11 | 7727.43 / 7605.92 |
+| array_hash_create | 297.93 / 301.06 | 302.77 / 302.17 | 293.46 / 295.16 | 293.78 / 294.26 |
+| array_bucket_cow | 5834.80 / 5897.90 | 5673.40 / 5778.60 | 5341.69 / 5383.29 | 5380.75 / 5384.09 |
+| array_cursor_splice | 44215.40 / 44167.60 | 44049.90 / 44233.70 | 26340.94 / 26568.82 | 26457.54 / 26909.88 |
+| array_values_snapshot | 7243.00 / 7297.40 | 7137.00 / 7254.40 | 7326.68 / 7371.44 | 7301.06 / 7389.20 |
+| json_snapshot | 5668.60 / 5836.00 | 5747.70 / 5734.50 | 4578.22 / 4621.44 | 4617.72 / 4646.90 |
+| array_splice_replacement | 7452.00 / 7584.50 | 7467.00 / 7500.50 | 6828.06 / 6853.60 | 6858.83 / 6841.39 |
+| array_local_snapshots | 29869.00 / 30922.50 | 30644.00 / 30890.00 | 27448.22 / 27550.95 | 27518.28 / 27773.68 |
+| array_shuffle_snapshot | 2127.50 / 2139.00 | 2113.50 / 2133.50 | 2081.95 / 2119.51 | 2129.99 / 2155.37 |
+| bounded_trace_snapshot | 8230.00 / 8472.00 | 8391.00 / 8640.00 | 8403.14 / 8412.97 | 8414.93 / 8344.56 |
+| array_nested_map | 20409.00 / 20955.00 | 20735.00 / 21109.00 | 20365.76 / 20716.60 | 21089.26 / 21358.55 |
+| array_sort_snapshots | 42099.00 / 42833.00 | 41762.00 / 42036.00 | 40199.24 / 40769.82 | 41487.48 / 41798.07 |
+| array_set_snapshots | 323056.00 / 329118.00 | 338816.00 / 339422.00 | 258279.12 / 258941.37 | 256629.46 / 257705.54 |
+| array_multisort_snapshots | 15897.00 / 16543.00 | 16139.00 / 16465.00 | 16139.19 / 16370.53 | 16645.24 / 16303.28 |
+
+The new macOS targets change by +1.6%/+0.7% for map, -0.8%/-1.9% for sort,
++4.9%/+3.1% for set operations and +1.5%/-0.5% for multisort. Matched-path
+Linux gives +3.6%/+3.1%, +3.2%/+2.5%, -0.6%/-0.5% and +3.1%/-0.4%, respectively.
+These costs remain measured optimization concerns; control improvements do not
+establish recovery of older COW, hash or large array_values regressions.
+
+The initial Linux separate-path bounded-trace control was 8070.80 to 8673.14
+(+7.5%); matched-path pairs are 8403.14 to 8414.93 and 8412.97 to 8344.56.
+That approximately 7% difference does not reproduce under the matched setup.
+A scoped retrospective checkpoint-41/42 matched-path recheck gives bounded traces
+8230.03 to 8391.23 and 8395.03 to 8315.24 (+2.0%/-1.0%), while shuffle remains
+1954.82 to 2080.07 and 1966.99 to 2083.49 (+6.4%/+5.9%). Its empty-loop control
+also varies substantially. The checkpoint-35–42 macOS scripts also used separate
+saved files, not a single executable path; earlier checkpoint-41/42 descriptions
+have been corrected. Earlier separate-path trace measurements must not be
+attributed solely to ownership. This is a measurement qualification, not evidence
+of a performance fix or a general neutrality claim.
+
+All 84 complete PHP memory output records (seven probes, three runs per binary
+per platform) match their respective saved baselines. The new nested probe checks
+map results at 0/1/3/17/129/8193 items and callback-visible usage in map, sort,
+set operations and multisort string conversion. Each callback section resets
+its own peak: the earlier large-map peak would otherwise mask later local peaks.
+The affected macOS probe alone was repeated on both binaries after this adjustment;
+its original log and refreshed six-run record are both retained. The 8193-item
+map row remains `map:8193:1642600:2048188:4194304:0` on both platforms. First
+callback usage/peak pairs and final scalar results remain:
+
+| Callback | macOS usage/peak | Linux usage/peak | Final scalar results |
+|---|---|---|---|
+| map | 528992 / 553292 | 528824 / 553124 | 129 calls, 129 values, -7824 delta |
+| sort | 529048 / 529232 | 528880 / 529064 | 797 calls, -236 delta |
+| set | 577772 / 577956 | 577604 / 577788 | 2131 calls, 65 values, 8664 delta |
+| multisort | 501332 / 501516 | 501164 / 501348 | 122 calls, 480 delta |
+
+Final sort/set/multisort peaks are 541368/590092/502320 bytes on macOS and
+541200/589924/502152 on Linux. Negative deltas and platform offsets are preserved,
+not normalized. Peak process RSS ranges across three runs per binary (bytes):
+
+| Probe | macOS before | macOS after | Linux before | Linux after |
+|---|---|---|---|---|
+| ordinary arrays | 42713088–42745856 | 42778624–42844160 | 51781632–51826688 | 51560448–51691520 |
+| packed deep | 49856512–49954816 | 49922048–49954816 | 58945536–58961920 | 58798080–58822656 |
+| mixed deep | 58015744–58032128 | 57966592–58032128 | 67723264–67743744 | 67592192–67620864 |
+| retained cursor | 82477056–82575360 | 82509824–82575360 | 77168640–77185024 | 77041664–77058048 |
+| snapshots | 26509312–26607616 | 26542080–26640384 | 42156032–42180608 | 42246144–42352640 |
+| bounded/callback | 26165248–26279936 | 26296320–26345472 | 42254336–42258432 | 42180608–42188800 |
+| nested/sort callbacks | 30310400–30408704 | 30064640–30212096 | 41676800–41684992 | 41603072–41631744 |
+
+These RSS samples do not establish process-memory bounds. Excluded ownership
+metadata still consumes Rust memory. Exact PHP output and independent lifetime
+observations establish the targeted accounting behavior. Tested/saved release SHA-256 identities are macOS
+`b05bb5055ef746e88a0274279e22a5d53f9cc4f0dc67649db0ae00a07e402f1e`, Linux
+`991942c347588a00a9faa4671c71ac76032fd8f5a6b6fb1b53c3d865074ee4d2`.
+
+Logs and binaries remain under target/safe-kernel/stage43-*. Original separate-file
+macOS and separate-path Linux results, matched-path pairs, the scoped prior-checkpoint control and the
+pre-reset/refreshed memory probe records are retained for review. The isolated
+Docker container was removed after all checks and restoration; Cargo/target
+cache volumes remain. Argument-storage transfers, remaining input/string/object/
+frame producers, raw-next/global allocator interception, Fiber ownership and the
+final ABI exception audit/compiler enforcement still gate overall completion.
 
 ### 6. Remove cross-stack VM/yielder pointers
 
