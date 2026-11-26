@@ -4,7 +4,7 @@ use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
 
 use super::{arg, has_arg};
-use crate::array::{Key, ZArray};
+use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::object::ZObj;
 use crate::vm::ops::to_long;
@@ -278,8 +278,9 @@ fn debug_backtrace(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     };
     let mut bt = vm.debug_backtrace(1, opts & 1 != 0, opts & 2 != 0);
     if limit > 0 && bt.len() as i64 > limit {
-        let entries: Vec<Zval> = bt.map_entry_prefix(limit as usize, |_, value| value.clone());
-        bt = ZArray::from_list(entries);
+        let entries: ArraySnapshot<Zval> =
+            bt.map_entry_prefix_owned(limit as usize, |_, value| value.clone());
+        bt = ZArray::from_owned_list(entries);
     }
     Zval::arr(bt)
 }
@@ -297,8 +298,9 @@ fn debug_print_backtrace(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     };
     let mut bt = vm.debug_backtrace(1, false, opts & 2 != 0);
     if limit > 0 && bt.len() as i64 > limit {
-        let entries: Vec<Zval> = bt.map_entry_prefix(limit as usize, |_, value| value.clone());
-        bt = ZArray::from_list(entries);
+        let entries: ArraySnapshot<Zval> =
+            bt.map_entry_prefix_owned(limit as usize, |_, value| value.clone());
+        bt = ZArray::from_owned_list(entries);
     }
     let s = crate::vm::errors::trace_to_bytes(vm, &bt);
     // drop the trailing "{main}" line like debug_print_backtrace does

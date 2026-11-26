@@ -319,18 +319,24 @@ impl ZArray {
             .map_entries_owned(|key, value| project(key, value))
     }
 
-    /// A bounded projection with the same short, callback-free contract.
-    pub fn map_entry_prefix<R>(
+    /// A bounded owned projection with the same short, callback-free contract.
+    /// Limit zero neither invokes the projection nor allocates a buffer.
+    ///
+    /// ```compile_fail
+    /// use php_engine::array::ZArray;
+    /// let array = ZArray::new();
+    /// let escaped = array.map_entry_prefix_owned(1, |key, value| (key, value));
+    /// ```
+    pub fn map_entry_prefix_owned<R>(
         &self,
         limit: usize,
         mut project: impl FnMut(&Key, &Zval) -> R,
-    ) -> Vec<R> {
-        self.body
-            .borrow()
-            .iter()
-            .take(limit)
-            .map(|(key, value)| project(key, value))
-            .collect()
+    ) -> ArraySnapshot<R> {
+        let mut out = ArraySnapshot::default();
+        for (key, value) in self.body.borrow().iter().take(limit) {
+            out.push(project(key, value));
+        }
+        out
     }
 
     /// Visit entries without allocating read metadata. The visitor must not

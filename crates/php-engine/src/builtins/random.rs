@@ -1155,14 +1155,14 @@ fn shuffle_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(Zval::Arr(a)) = args.first().map(|v| v.deref()) else {
         return Zval::Null;
     };
-    let mut vals: Vec<Zval> = a.map_entries(|_, value| value.clone());
+    let mut vals: ArraySnapshot<Zval> = a.map_entries_owned(|_, value| value.clone());
     let Some(e) = engine_of(vm) else {
         return Zval::Null;
     };
     if !shuffle_values(vm, &mut ObjEngine(e), &mut vals) {
         return Zval::Null;
     }
-    Zval::arr(ZArray::from_list(vals))
+    Zval::arr(ZArray::from_owned_list(vals))
 }
 
 fn shuffle_bytes(vm: &mut Vm, args: &mut CallArgs) -> Zval {
