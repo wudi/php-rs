@@ -28,6 +28,8 @@
 
 //! Indirect offsets in v19 fileinfo rules.
 
+#![forbid(unsafe_code)]
+
 use std::ffi::c_int;
 
 const SIGNED: u8 = 0x20;
@@ -120,10 +122,7 @@ pub(super) fn indirect_offset(
         }
         // Libmagic parses the copied rule value with strtoull. Supply an
         // explicit terminator even when the snapshot filled the whole union.
-        let mut octal = [0u8; 129];
-        octal[..128].copy_from_slice(snapshot);
-        let _locale = super::super::locale::locale_lock();
-        let value = unsafe { libc::strtoull(octal.as_ptr().cast(), std::ptr::null_mut(), 8) };
+        let value = super::offset_native::parse_octal(snapshot);
         let value = value as i64;
         if op & INDIRECT != 0 {
             operand = value;
@@ -179,7 +178,7 @@ pub(super) fn continuation_offset(
                     length = index;
                 }
                 if rule.kind == 13 {
-                    let width = super::database::pstring_width(string_flags & 0xf80);
+                    let width = super::operand::pstring_width(string_flags & 0xf80);
                     if width == 0 {
                         return -1;
                     }
@@ -231,13 +230,34 @@ pub(super) fn continuation_offset(
     1
 }
 
-/// Shared with the C rule evaluator. The search range borrows the input.
-#[repr(C)]
+/// Current-rule offsets into the evaluator's borrowed input. No input pointer
+/// or input owner persists in the magic state. Consumers supply the current view.
+#[derive(Default)]
 pub(super) struct Search {
-    pub(super) start: *const u8,
-    pub(super) len: usize,
+    start: Option<usize>,
+    len: usize,
     pub(super) offset: usize,
     pub(super) match_len: usize,
+}
+
+impl Search {
+    pub(super) fn region<'a>(&self, input: &'a [u8]) -> Option<&'a [u8]> {
+        let start = self.start?;
+        input.get(start..start.checked_add(self.len)?)
+    }
+    pub(super) fn matched<'a>(&self, input: &'a [u8]) -> Option<&'a [u8]> {
+        let start = self.start?;
+        input.get(start..start.checked_add(self.match_len)?)
+    }
+    pub(super) fn found_string(&mut self, index: usize) {
+        self.offset = self.offset.wrapping_add(index);
+        self.match_len = self.len - index;
+    }
+    pub(super) fn found_regex(&mut self, index: usize, length: usize) {
+        self.start = self.start.and_then(|start| start.checked_add(index));
+        self.offset = self.offset.wrapping_add(index);
+        self.match_len = length;
+    }
 }
 
 const REGEX_LINE_COUNT: u32 = 1 << 11;
@@ -285,18 +305,12 @@ fn regex_region(data: &[u8], range: usize, by_line: bool, limit: usize) -> usize
     data.len()
 }
 
-/// # Safety
-/// Search and value must point to writable rule state disjoint from the
-/// input. Nonempty input must point to readable bytes and must outlive
-/// subsequent searches. The 128-byte value must be initialized for string16.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_copy_input(
-    search: *mut Search,
-    value: *mut [u8; 128],
+pub(super) fn copy_input(
+    search: &mut Search,
+    value: &mut [u8; 128],
     kind: u8,
     indirect: c_int,
-    input: *const u8,
-    len: usize,
+    input: Option<&[u8]>,
     offset: u32,
     range: u32,
     flags: u32,
@@ -304,51 +318,41 @@ pub(super) unsafe extern "C" fn php_rs_magic_copy_input(
 ) {
     let offset = offset as usize;
     let range = range as usize;
-    let data = if len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(input, len) }
-    };
+    let data = input.unwrap_or_default();
+    let len = data.len();
     let mut copy_limit = 128;
     if indirect == 0 {
         match kind {
             20 | 48 => {
                 let start = offset.min(len);
-                unsafe {
-                    (*search).start = input.wrapping_add(start);
-                    (*search).len = len - start;
-                    (*search).offset = start;
-                }
+                search.start = input.map(|_| start);
+                search.len = len - start;
+                search.offset = start;
                 return;
             }
             17 => {
-                let Some(rest) = data.get(offset..).filter(|_| !input.is_null()) else {
-                    unsafe {
-                        (*search).start = std::ptr::null();
-                        (*search).len = 0;
-                    }
+                let Some(rest) = input.and_then(|data| data.get(offset..)) else {
+                    search.start = None;
+                    search.len = 0;
                     return;
                 };
                 let len = regex_region(rest, range, flags & REGEX_LINE_COUNT != 0, regex_max);
-                unsafe {
-                    search.write(Search {
-                        start: input.add(offset),
-                        len,
-                        offset,
-                        match_len: 0,
-                    })
+                *search = Search {
+                    start: Some(offset),
+                    len,
+                    offset,
+                    match_len: 0,
                 };
                 return;
             }
             18 | 19 if offset < len => {
-                super::database::copy_string16(&data[offset..], unsafe { &mut *value }, kind == 18);
+                super::operand::copy_string16(&data[offset..], value, kind == 18);
                 return;
             }
             5 | 13 if range != 0 => copy_limit = copy_limit.min(range),
             _ => {}
         }
     }
-
     let mut bytes = [0; 128];
     if kind == 50 {
         bytes[..8].copy_from_slice(&(offset as u64).to_ne_bytes());
@@ -356,5 +360,87 @@ pub(super) unsafe extern "C" fn php_rs_magic_copy_input(
         let count = copy_limit.min(rest.len());
         bytes[..count].copy_from_slice(&rest[..count]);
     }
-    unsafe { value.write(bytes) };
+    *value = bytes;
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn null_and_empty_inputs_have_distinct_search_state() {
+        let mut search = Search::default();
+        let mut value = [0; 128];
+        search.offset = 9;
+        search.match_len = 5;
+        copy_input(&mut search, &mut value, 17, 0, None, 0, 0, 0, 8192);
+        assert!(search.region(&[]).is_none());
+        assert_eq!((search.offset, search.match_len), (9, 5));
+        copy_input(&mut search, &mut value, 17, 0, Some(&[]), 0, 0, 0, 8192);
+        assert_eq!(search.region(&[]), Some([].as_slice()));
+        assert_eq!((search.offset, search.match_len), (0, 0));
+        copy_input(&mut search, &mut value, 20, 0, None, 0, 0, 0, 8192);
+        assert!(search.region(&[]).is_none());
+    }
+
+    #[test]
+    fn regex_match_bounds_are_separate_from_the_original_region_length() {
+        let data = b"xxABCtail";
+        let mut search = Search::default();
+        let mut value = [0; 128];
+        copy_input(&mut search, &mut value, 17, 0, Some(data), 0, 0, 0, 8192);
+        assert_eq!(search.region(data), Some(data.as_slice()));
+        search.found_regex(2, 3);
+        assert_eq!(search.len, data.len());
+        assert_eq!(search.matched(data), Some(b"ABC".as_slice()));
+        assert!(search.region(data).is_none());
+        assert!(search.matched(b"new").is_none());
+        copy_input(
+            &mut search,
+            &mut value,
+            48,
+            0,
+            Some(b"\x02\x01\x2a"),
+            0,
+            0,
+            0,
+            8192,
+        );
+        assert_eq!(
+            search.region(b"\x02\x01\x2a"),
+            Some(b"\x02\x01\x2a".as_slice())
+        );
+    }
+
+    #[test]
+    fn string16_preserves_untouched_snapshot_bytes_but_plain_copy_zero_fills() {
+        let mut search = Search::default();
+        let mut value = [0xaa; 128];
+        copy_input(
+            &mut search,
+            &mut value,
+            18,
+            0,
+            Some(b"\0A\0\0"),
+            0,
+            0,
+            0,
+            8192,
+        );
+        assert_eq!(&value[..4], &[b'A', 0, 0, 0xaa]);
+        assert_eq!(value[127], 0);
+        copy_input(
+            &mut search,
+            &mut value,
+            4,
+            0,
+            Some(b"abcdef"),
+            2,
+            0,
+            0,
+            8192,
+        );
+        assert_eq!(&value[..4], b"cdef");
+        assert!(value[4..].iter().all(|&b| b == 0));
+    }
 }

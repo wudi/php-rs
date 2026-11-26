@@ -106,44 +106,25 @@ fn uses_locale(flags: u32) -> bool {
     flags & (COMPACT_SPACE | OPTIONAL_SPACE | IGNORE_LOWERCASE | IGNORE_UPPERCASE | FULL_WORD) != 0
 }
 
-/// # Safety
-/// Pattern must point to the rule's 128-byte value field. Data must point
-/// to `data_len` readable bytes.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_compare_string(
-    pattern: *const u8,
-    pattern_len: usize,
-    data: *const u8,
-    data_len: usize,
-    flags: u32,
-) -> u64 {
-    if pattern_len > VALUE_CAPACITY {
+pub(super) fn compare_string(pattern: &[u8], data: &[u8], flags: u32) -> u64 {
+    if pattern.len() > VALUE_CAPACITY {
         return 1;
     }
-    let pattern = unsafe { std::slice::from_raw_parts(pattern, pattern_len) };
-    let data = unsafe { std::slice::from_raw_parts(data, data_len) };
     let _locale = uses_locale(flags).then(super::super::locale::locale_lock);
     compare(pattern, data, flags) as u64
 }
 
-/// # Safety
-/// Pattern and data must point to readable buffers of their respective lengths.
-/// The output offset must point to one writable word disjoint from both buffers.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_search(
-    pattern: *const u8,
-    pattern_len: usize,
-    data: *const u8,
-    data_len: usize,
+pub(super) fn search_bytes(
+    pattern: &[u8],
+    data: &[u8],
     range: usize,
     flags: u32,
-    match_offset: *mut usize,
+    match_offset: &mut usize,
 ) -> u64 {
-    let Some(last) = data_len.checked_sub(pattern_len) else {
+    let pattern_len = pattern.len();
+    let Some(last) = data.len().checked_sub(pattern_len) else {
         return 1;
     };
-    let pattern = unsafe { std::slice::from_raw_parts(pattern, pattern_len) };
-    let data = unsafe { std::slice::from_raw_parts(data, data_len) };
     if flags == 0 && !pattern.is_empty() {
         // PHP's byte search includes a candidate starting exactly at range.
         let last = if range == 0 { last } else { last.min(range) };
@@ -153,7 +134,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_search(
         else {
             return 1;
         };
-        unsafe { match_offset.write(offset) };
+        *match_offset = offset;
         return 0;
     }
 
@@ -167,7 +148,7 @@ pub(super) unsafe extern "C" fn php_rs_magic_search(
     for offset in 0..end {
         difference = compare(pattern, &data[offset..], flags);
         if difference == 0 {
-            unsafe { match_offset.write(offset) };
+            *match_offset = offset;
             return 0;
         }
     }
@@ -192,13 +173,7 @@ pub(super) fn sign_extend(kind: u8, input: u64) -> Option<u64> {
     })
 }
 
-#[unsafe(no_mangle)]
-pub(super) extern "C" fn php_rs_magic_compare_integer(
-    actual: u64,
-    expected: u64,
-    relation: u8,
-    unsigned: i32,
-) -> i32 {
+pub(super) fn compare_integer(actual: u64, expected: u64, relation: u8, unsigned: i32) -> i32 {
     i32::from(match relation {
         b'x' => true,
         b'!' => actual != expected,
@@ -213,12 +188,7 @@ pub(super) extern "C" fn php_rs_magic_compare_integer(
     })
 }
 
-#[unsafe(no_mangle)]
-pub(super) extern "C" fn php_rs_magic_compare_float(
-    actual: f64,
-    expected: f64,
-    relation: u8,
-) -> i32 {
+pub(super) fn compare_float(actual: f64, expected: f64, relation: u8) -> i32 {
     i32::from(match relation {
         b'x' => true,
         b'!' => actual != expected,
@@ -276,8 +246,13 @@ fn native_u64(bytes: &[u8]) -> u64 {
 }
 
 /// The rule and magic state must be valid and exclusively accessible.
-pub(super) unsafe fn check_rule(ms: *mut magic_set, rule: *const Rule, flags: c_int) -> c_int {
-    let value = unsafe { (&raw mut (*ms).value).cast::<[u8; 128]>() };
+pub(super) unsafe fn check_rule(
+    ms: *mut magic_set,
+    rule: *const Rule,
+    flags: c_int,
+    current_input: &[u8],
+) -> c_int {
+    let value = unsafe { &raw mut (*ms).value };
     let search = unsafe { &raw mut (*ms).search };
     let kind = unsafe { (*rule).kind };
     let relation = unsafe { (*rule).relation };
@@ -308,7 +283,7 @@ pub(super) unsafe fn check_rule(ms: *mut magic_set, rule: *const Rule, flags: c_
                     c"cannot happen with double: invalid relation `%c'",
                 )
             };
-            let matched = php_rs_magic_compare_float(actual, expected, relation);
+            let matched = compare_float(actual, expected, relation);
             if matched < 0 {
                 unsafe { file_magerror!(ms, diagnostic.as_ptr(), c_int::from(relation)) };
             }
@@ -321,56 +296,39 @@ pub(super) unsafe fn check_rule(ms: *mut magic_set, rule: *const Rule, flags: c_
             } else {
                 mask_flags
             };
-            let difference = unsafe {
-                php_rs_magic_compare_string(
-                    operand.as_ptr(),
-                    pattern_len,
-                    value.cast(),
-                    VALUE_CAPACITY,
-                    modifiers,
-                )
-            };
+            let difference = operand.get(..pattern_len).map_or(1, |pattern| {
+                compare_string(pattern, unsafe { &*value }, modifiers)
+            });
             (difference, 0)
         }
         20 => {
             let search = unsafe { &mut *search };
-            if search.start.is_null() {
+            let Some(input) = search.region(current_input) else {
                 return 0;
-            }
+            };
             let mut index = 0;
             let range = native_u32(operands) as usize;
-            let difference = unsafe {
-                php_rs_magic_search(
-                    operand.as_ptr(),
-                    pattern_len.min(VALUE_CAPACITY),
-                    search.start,
-                    search.len,
-                    range,
-                    mask_flags,
-                    &raw mut index,
-                )
-            };
+            let difference = search_bytes(
+                &operand[..pattern_len.min(VALUE_CAPACITY)],
+                input,
+                range,
+                mask_flags,
+                &mut index,
+            );
             if difference == 0 {
-                search.offset = search.offset.wrapping_add(index);
-                search.match_len = search.len - index;
+                search.found_string(index);
             }
             (difference, 0)
         }
         17 => {
             let search = unsafe { &mut *search };
-            let input = if search.len == 0 || search.start.is_null() {
-                &[]
-            } else {
-                unsafe { std::slice::from_raw_parts(search.start, search.len) }
-            };
+            let input = search.region(current_input).unwrap_or_default();
             let Some(pattern) = operand.get(..pattern_len) else {
                 return -1;
             };
             match super::regex::find(pattern, input, mask_flags & 0x0c != 0) {
                 Ok(Some((index, length))) => {
-                    search.start = search.start.wrapping_add(index);
-                    search.offset = search.offset.wrapping_add(index);
-                    search.match_len = length;
+                    search.found_regex(index, length);
                     (0, 0)
                 }
                 Ok(None) => (1, 0),
@@ -381,11 +339,7 @@ pub(super) unsafe fn check_rule(ms: *mut magic_set, rule: *const Rule, flags: c_
         41 | 45 => return 1,
         48 => {
             let search = unsafe { &*search };
-            let input = if search.len == 0 || search.start.is_null() {
-                &[]
-            } else {
-                unsafe { std::slice::from_raw_parts(search.start, search.len) }
-            };
+            let input = search.region(current_input).unwrap_or_default();
             let status = super::der::match_rule(input, operand, unsafe { &mut *value })
                 .map_or(-1, c_int::from);
             if status < 0 && flags & 1 != 0 {
@@ -412,7 +366,7 @@ pub(super) unsafe fn check_rule(ms: *mut magic_set, rule: *const Rule, flags: c_
         // Every tag reaching this comparison is supported by sign extension.
         actual = sign_extend(kind, actual).unwrap_or(actual);
     }
-    let matched = php_rs_magic_compare_integer(actual, expected, relation, c_int::from(unsigned));
+    let matched = compare_integer(actual, expected, relation, c_int::from(unsigned));
     if matched < 0 {
         unsafe {
             file_magerror!(
@@ -425,4 +379,27 @@ pub(super) unsafe fn check_rule(ms: *mut magic_set, rule: *const Rule, flags: c_
         debug_comparison(unsafe { &*rule }, actual, expected, matched);
     }
     matched
+}
+
+#[cfg(test)]
+mod slice_tests {
+    use super::*;
+    #[test]
+    fn search_preserves_the_flag_dependent_range_endpoint() {
+        let mut index = 99;
+        assert_eq!(search_bytes(b"abc", b"xxabc", 2, 0, &mut index), 0);
+        assert_eq!(index, 2);
+        assert_ne!(
+            search_bytes(b"abc", b"xxABC", 2, IGNORE_LOWERCASE, &mut index),
+            0
+        );
+        assert_eq!(
+            search_bytes(b"abc", b"xxABC", 3, IGNORE_LOWERCASE, &mut index),
+            0
+        );
+        assert_eq!(index, 2);
+        assert_eq!(search_bytes(b"long", b"x", 0, 0, &mut index), 1);
+        assert_eq!(search_bytes(b"", b"x", 0, 0, &mut index), 0);
+        assert_eq!(index, 0);
+    }
 }

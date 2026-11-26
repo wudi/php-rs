@@ -423,8 +423,7 @@ unsafe fn dump_operand(mut output: impl Write, rule: &Rule) -> std::io::Result<(
             return output.write_all(b"'");
         }
         49 => {
-            let guid = [quad, u64::from_ne_bytes(value[8..16].try_into().unwrap())];
-            unsafe { file_print_guid(buffer, capacity, guid.as_ptr()) };
+            unsafe { file_print_guid(buffer, capacity, value[..16].try_into().unwrap()) };
             false
         }
         kind => return write!(output, "*bad type {kind}*"),
@@ -437,7 +436,7 @@ unsafe fn dump_operand(mut output: impl Write, rule: &Rule) -> std::io::Result<(
 }
 
 pub(super) unsafe fn debug_rule(ms: *mut magic_set, rule: *const Rule, offset: u32) {
-    let value = unsafe { &*(&raw const (*ms).value).cast::<[u8; 128]>() };
+    let value = unsafe { &(*ms).value };
     let mut stderr = std::io::stderr().lock();
     let _ = write!(stderr, "mget/{} @{}: ", value.len(), offset as i32);
     let _ = write_escaped(&mut stderr, value);
@@ -445,8 +444,7 @@ pub(super) unsafe fn debug_rule(ms: *mut magic_set, rule: *const Rule, offset: u
     let _ = unsafe { dump_rule(&mut stderr, &*rule) };
 }
 
-unsafe fn file_print_guid(buffer: *mut c_char, capacity: usize, input: *const u64) -> c_int {
-    let bytes = unsafe { &*input.cast::<[u8; 16]>() };
+unsafe fn file_print_guid(buffer: *mut c_char, capacity: usize, bytes: &[u8; 16]) -> c_int {
     let first = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
     let second = u16::from_ne_bytes(bytes[4..6].try_into().unwrap());
     let third = u16::from_ne_bytes(bytes[6..8].try_into().unwrap());
@@ -509,7 +507,11 @@ fn trim_space(bytes: &[u8]) -> (usize, usize) {
 }
 
 /// The magic state and rule must remain valid during formatting.
-pub(super) unsafe fn description(ms: *mut magic_set, rule: *const Rule) -> c_int {
+pub(super) unsafe fn description(
+    ms: *mut magic_set,
+    rule: *const Rule,
+    current_input: &[u8],
+) -> c_int {
     let entry = unsafe { &*rule };
     let original = terminated::<65>(before_nul(&entry.description));
     if matches!(entry.kind, 3 | 47) {
@@ -526,7 +528,7 @@ pub(super) unsafe fn description(ms: *mut magic_set, rule: *const Rule) -> c_int
     } else {
         original.as_ptr().cast::<c_char>()
     };
-    let value = unsafe { (&raw mut (*ms).value).cast::<[u8; 128]>() };
+    let value = unsafe { &raw mut (*ms).value };
     let search = unsafe { &raw mut (*ms).search };
     let bytes = unsafe { &mut *value };
     let modifiers = u32::from_ne_bytes(entry.operands[4..8].try_into().unwrap());
@@ -638,12 +640,11 @@ pub(super) unsafe fn description(ms: *mut magic_set, rule: *const Rule) -> c_int
         }
         17 | 20 => {
             let search = unsafe { &*search };
-            if search.start.is_null() {
+            let Some(matched) = search.matched(current_input) else {
                 unsafe { file_oomem(ms, search.match_len) };
                 return -1;
-            }
-            let data =
-                before_nul(unsafe { std::slice::from_raw_parts(search.start, search.match_len) });
+            };
+            let data = before_nul(matched);
             let data = if modifiers & (1 << 13) != 0 {
                 let (first, last) = trim_space(data);
                 &data[first..last]
@@ -653,11 +654,7 @@ pub(super) unsafe fn description(ms: *mut magic_set, rule: *const Rule) -> c_int
             unsafe { file_printable(ms, output, text.len(), data.as_ptr(), data.len()) };
         }
         49 => {
-            let guid = [
-                u64::from_ne_bytes(bytes[..8].try_into().unwrap()),
-                u64::from_ne_bytes(bytes[8..16].try_into().unwrap()),
-            ];
-            unsafe { file_print_guid(output, 128, guid.as_ptr()) };
+            unsafe { file_print_guid(output, 128, bytes[..16].try_into().unwrap()) };
         }
         53..=55 => {
             let date = u16::from_ne_bytes(bytes[..2].try_into().unwrap());
