@@ -1,6 +1,6 @@
 //! ext/standard/string.c and friends.
 
-use crate::args::Arguments as CallArgs;
+use crate::args::{ArgumentValues, Arguments as CallArgs};
 use crate::array::ArrayHandle;
 use std::borrow::Cow;
 
@@ -3137,9 +3137,9 @@ fn printf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 fn vsprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let f = s(args, 0);
-    let a: Vec<Zval> = match arg(args, 1) {
-        Zval::Arr(a) => a.map_entries(|_, value| value.clone()),
-        _ => Vec::new(),
+    let a: ArgumentValues = match arg(args, 1) {
+        Zval::Arr(a) => a.map_entries_owned(|_, value| value.clone()),
+        _ => ArgumentValues::default(),
     };
     match php_sprintf(vm, &f, &CallArgs::from(a), -1) {
         Some(o) => zs(o),
@@ -3149,9 +3149,9 @@ fn vsprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 fn vprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let f = s(args, 0);
-    let a: Vec<Zval> = match arg(args, 1) {
-        Zval::Arr(a) => a.map_entries(|_, value| value.clone()),
-        _ => Vec::new(),
+    let a: ArgumentValues = match arg(args, 1) {
+        Zval::Arr(a) => a.map_entries_owned(|_, value| value.clone()),
+        _ => ArgumentValues::default(),
     };
     match php_sprintf(vm, &f, &CallArgs::from(a), -1) {
         Some(o) => {

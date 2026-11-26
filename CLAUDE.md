@@ -129,7 +129,12 @@ Cross-cutting details:
   directly, while promoted old values retain their existing immutable version.
   Cleanup or `into_value()` happens after the storage borrow. `Argument` remains
   the separate 8-byte read view; replacing an inline value needs no read allocation.
-  Original argument-Vec capacity stays charged, while the extra Rust ownership
+  ArgumentValues retains the backing buffer owner while values live in slots;
+  unique full into_values recovers that buffer, and shared/range views copy into
+  exact-capacity owned values. Clone, stack-array construction and fresh growth
+  also retain provenance. Legacy Vec inputs remain explicitly unowned until
+  their producers migrate; no retrospective charge is inferred. Original
+  argument-buffer capacity stays charged, while the extra Rust ownership
   metadata is untracked. `Call.args` remains the Vec used to prepare a call.
   `args`, `slot`, `vm::calls` and `builtins::exif` also forbid unsafe code.
 - Writable frame paths resolve `vm::location::Slot::Frame` by an argument-store

@@ -1,6 +1,6 @@
 //! ext/standard/file.c: the minimal stream layer (plain files and stdio).
 
-use crate::args::Arguments as CallArgs;
+use crate::args::{ArgumentValues, Arguments as CallArgs};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -2078,9 +2078,9 @@ fn vfprintf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Zval::Str(s) => s.clone(),
         _ => ZStr::empty(),
     };
-    let a: Vec<Zval> = match arg(args, 2) {
-        Zval::Arr(a) => a.map_entries(|_, value| value.clone()),
-        _ => Vec::new(),
+    let a: ArgumentValues = match arg(args, 2) {
+        Zval::Arr(a) => a.map_entries_owned(|_, value| value.clone()),
+        _ => ArgumentValues::default(),
     };
     match super::string::php_sprintf(vm, &f, &CallArgs::from(a), -1) {
         Some(o) => {

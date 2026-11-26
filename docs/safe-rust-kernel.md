@@ -2993,6 +2993,162 @@ cache volumes remain. Argument-storage transfers, remaining input/string/object/
 frame producers, raw-next/global allocator interception, Fiber ownership and the
 final ABI exception audit/compiler enforcement still gate overall completion.
 
+
+#### Argument-buffer checkpoint 44: ownership and validation
+
+Let argument storage retain an OwnedVec<Zval> backing while its ValueSlots remain
+separate excluded metadata. Arguments stays 24 bytes, preserving frame/parent
+layouts. Moving an already-owned snapshot into Storage must preserve its exact
+buffer, capacity, epoch and kind; placeholders replace payloads without copying
+PHP values. Fresh empty buffers, stack-array construction and argument snapshots
+allocate through explicit owners. Legacy Vec inputs remain a named, unowned
+transition boundary with BufferAllocation::legacy: record no retrospective
+allocation and let the existing hook retain its old provenance until producers
+are migrated. This boundary is not completion or a tracked-Vec adoption API.
+
+Introduce owned to_values/consuming into_values operations. Full unique storage
+moves its slots back into the original backing and returns that owner; shared
+or range views copy values into a new exact-capacity owned buffer while keeping
+the original backing alive through the copy. ValueSlot::to_value only retains
+existing handles, so preallocation before projection matches old slice/map std
+collect. Clone uses this owned copy. Remove the old into_vec interface: current
+source search finds only a unit-test caller. Keep legacy to_vec/FromIterator
+for remaining VM/native APIs rather than discarding leases at those boundaries.
+
+Preserve backing-before-slot growth, slot-before-backing pop, and truncate's
+retired-slot cleanup outside all storage borrows. Add tracked capacity-preserving
+truncate without shrinking or retagging. Migrate formatter array snapshots,
+Reflection's positional invokeArgs bridge, compact/variadic local copies and
+mb-mail's owned argument preparation. Enforce forbid(unsafe_code) in the pure
+array builtin module. Do not broaden a native ABI exemption.
+
+Test exact capacity/pointer recovery, PHP copies/read views/retired handles,
+shared/range fallbacks, native payload reentry during truncate, raw/paused/current/
+retired epochs, and each grow/drop against independent observations and real
+std legacy pipelines. Build release before differential checks; use same-path
+CPU pairs on both platforms, per-section-reset callback memory probes, finite
+limits, workspace/shadow/reduced-provider/native ABI/HTTP and relevant PHPT.
+Remaining argument/call producers, generic legacy iterators and other allocations,
+raw-next/global interception, Fiber and final ABI enforcement still gate completion.
+
+Implementation retains the original backing through slot projection and unique
+recovery; shared/range recovery preserves the old backing until the exact-sized
+copy finishes. New tests compare complete grow/copy/truncate/drop traces against
+an independent real std Vec pipeline, including raw-next, excluded allocation and
+retired epochs. A native payload destructor reenters argument storage during
+truncate only after both storage borrows have ended. The additional Storage
+owner metadata is excluded; it still occupies physical Rust memory.
+
+Checkpoint 44 passes 281 shadow-enabled engine tests on both platforms,
+955 workspace tests (2 ignored), 1106 local differential cases, all 17 optimized
+native ABI tests and 221 warm HTTP responses on each platform. Seven relevant
+compilation logs have zero warnings, including reduced-provider checks. All 26
+focused macOS cases match the pinned reference including exit codes. Linux's
+146-case focus has 145 matches and the unchanged strcmp 32-versus-1 difference.
+A local capture-only mail command verifies the fifth mb_send_mail argument
+against the previous binary and pinned reference, including message and argv
+bytes; no mail is delivered. Finite-limit comparison against checkpoint 43
+covers 72 cases per platform: 60 successful runs and 12 identical fatal exits,
+with complete merged output compared rather than just exit status.
+
+The six PHPT suites cover 8842 tests per binary. Only array_rand, str_shuffle
+and the two random deprecated-attribute cases changed verdict. Three additional
+runs per binary for each changed test show the first difference confined to
+random keys, shuffled characters or the randomly chosen attribute suffix.
+Both saved binaries produce such differences; no new deterministic failure
+was found. Reflection, mbstring and SPL verdicts are unchanged.
+
+PHPT results:
+
+| PHPT suite | Cases | Checkpoint 43 pass/fail/skip/stale | Checkpoint 44 pass/fail/skip/stale |
+|---|---|---|---|
+| array | 852 | 827/16/9/0 | 826/17/9/0 |
+| spl | 803 | 795/5/2/1 | 795/5/2/1 |
+| zend | 5436 | 5269/34/130/3 | 5271/32/130/3 |
+| strings | 756 | 692/9/55/0 | 693/8/55/0 |
+| reflection | 544 | 533/3/8/0 | 533/3/8/0 |
+| mbstring | 451 | 424/17/10/0 | 424/17/10/0 |
+
+Both platforms run two sequential CPU pairs at the same canonical executable path,
+best of five ns/iteration. Each cell shows the first and second pair. macOS
+installs each binary by atomic replacement; Linux copies into the container
+canonical path. Both candidates are restored and hash-verified afterwards.
+
+| Benchmark | macOS 43 | macOS 44 | Linux 43 | Linux 44 |
+|---|---|---|---|---|
+| empty_loop | 15.69 / 15.79 | 16.12 / 16.20 | 19.35 / 19.24 | 17.13 / 18.65 |
+| func_call | 146.75 / 147.86 | 147.59 / 148.87 | 147.84 / 147.92 | 147.39 / 146.23 |
+| array_access | 53.38 / 53.13 | 54.66 / 56.33 | 57.12 / 57.65 | 54.72 / 55.41 |
+| array_write | 74.88 / 76.29 | 77.47 / 77.94 | 80.26 / 80.67 | 80.08 / 80.24 |
+| reference_array_write | 119.90 / 120.28 | 121.31 / 120.88 | 114.82 / 114.80 | 114.59 / 115.61 |
+| prop_access | 54.67 / 53.67 | 55.27 / 54.02 | 55.96 / 56.65 | 57.17 / 55.44 |
+| prop_write | 70.94 / 71.17 | 72.39 / 72.26 | 76.58 / 76.81 | 76.29 / 76.78 |
+| prop_dimension_write | 187.07 / 186.79 | 189.28 / 189.10 | 185.71 / 186.23 | 187.12 / 185.88 |
+| dynamic_prop_write | 98.70 / 99.53 | 100.17 / 99.33 | 96.87 / 96.82 | 97.68 / 96.91 |
+| gc_cycles | 2877.80 / 2883.40 | 2874.45 / 2886.90 | 2756.93 / 2719.72 | 2706.34 / 2707.39 |
+| array_gc_cycles | 1615.55 / 1611.25 | 1620.80 / 1623.30 | 1580.74 / 1580.03 | 1566.15 / 1582.49 |
+| fiber_switch | 585.45 / 583.01 | 605.43 / 597.54 | 577.54 / 575.66 | 603.72 / 602.95 |
+| string_bitwise | 424.02 / 417.11 | 418.67 / 420.67 | 357.00 / 356.40 | 354.97 / 356.39 |
+| integer_string | 91.97 / 89.20 | 89.05 / 90.79 | 77.08 / 76.97 | 75.76 / 76.02 |
+| array_hash_access | 52.06 / 52.97 | 52.70 / 52.90 | 55.63 / 56.87 | 56.94 / 54.60 |
+| array_hash_cow | 7682.80 / 7479.50 | 7728.90 / 7811.50 | 7797.43 / 7811.27 | 7831.41 / 7834.94 |
+| array_hash_create | 313.38 / 313.20 | 310.71 / 313.95 | 300.92 / 299.19 | 298.06 / 298.18 |
+| array_bucket_cow | 6072.10 / 6039.50 | 6285.70 / 6293.50 | 5524.49 / 5413.01 | 5526.71 / 5446.65 |
+| array_cursor_splice | 49036.70 / 49038.70 | 48908.30 / 48938.60 | 27452.09 / 27950.76 | 27638.79 / 28197.29 |
+| array_values_snapshot | 7490.90 / 7546.40 | 7746.20 / 7773.20 | 7508.88 / 7487.42 | 7553.30 / 7520.82 |
+| json_snapshot | 5888.60 / 6011.20 | 6063.00 / 6068.00 | 4680.90 / 4673.85 | 4697.91 / 4735.41 |
+| array_splice_replacement | 8117.00 / 8089.00 | 8137.50 / 8194.50 | 6960.69 / 7006.18 | 6981.38 / 6981.76 |
+| array_local_snapshots | 31702.50 / 31484.50 | 31614.00 / 31683.50 | 27829.24 / 27884.68 | 28006.87 / 28072.40 |
+| array_shuffle_snapshot | 2331.50 / 2340.50 | 2328.00 / 2346.00 | 2197.22 / 2203.76 | 2178.95 / 2182.76 |
+| bounded_trace_snapshot | 8936.00 / 9050.00 | 8961.00 / 8871.00 | 8654.03 / 8680.83 | 8467.65 / 8630.99 |
+| array_nested_map | 21852.00 / 21828.00 | 22018.00 / 21977.00 | 21661.82 / 21597.33 | 21725.13 / 21604.75 |
+| array_sort_snapshots | 44333.00 / 43959.00 | 45174.00 / 44726.00 | 42565.39 / 42517.00 | 41855.67 / 42170.23 |
+| array_set_snapshots | 354774.00 / 355230.00 | 338852.00 / 339602.00 | 259152.55 / 258564.42 | 259442.97 / 258937.11 |
+| array_multisort_snapshots | 17159.00 / 17139.00 | 17451.00 / 17388.00 | 16958.22 / 17031.01 | 16825.67 / 16756.45 |
+| argument_snapshot_format | 8082.00 / 8056.00 | 8025.00 / 7987.50 | 6912.54 / 7016.45 | 6891.94 / 6906.28 |
+| argument_variadic_copy | 2324.50 / 2336.30 | 2406.70 / 2450.10 | 2042.67 / 2035.11 | 2131.44 / 2128.01 |
+
+Peak process RSS ranges across three runs per binary (bytes):
+
+| Probe | macOS 43 | macOS 44 | Linux 43 | Linux 44 |
+|---|---|---|---|---|
+| array | 42811392–42876928 | 42532864–42745856 | 51511296–51556352 | 51462144–51494912 |
+| deep | 49905664–49938432 | 49725440–49889280 | 58642432–58662912 | 58593280–58605568 |
+| hash_deep | 57950208–58064896 | 57704448–58064896 | 67411968–67457024 | 67379200–67411968 |
+| cursor | 82493440–82526208 | 82280448–82968576 | 76890112–76906496 | 76808192–76828672 |
+| snapshot | 26509312–26607616 | 26181632–26525696 | 42160128–42201088 | 42057728–42061824 |
+| callback | 26083328–26279936 | 26083328–26263552 | 42008576–42037248 | 42000384–42074112 |
+| nested | 29966336–30261248 | 29884416–30146560 | 41467904–41492480 | 41381888–41488384 |
+| argument | 31916032–32030720 | 31768576–33374208 | 43884544–44908544 | 44818432–44838912 |
+
+All 96 complete PHP-memory outputs match checkpoint 43 (8 probes × 3 runs ×
+2 binaries × 2 platforms). Peaks reset before each callback section. The new
+argument probe covers zero/small/large capacities, formatter callbacks clearing
+the source array, typed variadic coercion and Reflection invokeArgs. An initial
+variadic probe with numeric holes hit a pre-existing null-argument behavior in
+the saved checkpoint 43 binary; that branch now reindexes before spreading.
+Formatter/reflection branches retain holes. The finite-limit variadic probe
+uses the same correction. Initial failed-probe logs remain archived. RSS
+samples and excluded metadata do not establish process-memory bounds.
+
+Saved/tested release SHA-256: macOS `3a282fa391935c98082f4f9bd977e4057e51a749d3394d682a9caff47492f4a1`; Linux `0506d7b78df953adcb80692a67bdec3c1756c71515add3a39210a981f011302c`.
+
+The formatter snapshot is 0.7/0.9% faster in the macOS pairs and 0.3/1.6%
+faster in Linux samples. Typed variadic copies are 3.5/4.9% slower on macOS and
+4.3/4.6% slower on Linux. Fiber switching is 3.4/2.5% slower on macOS and
+4.5/4.7% slower on Linux. Ordinary calls stay within approximately 1.2%.
+These results include repeatable regressions; they do not establish general
+performance neutrality or attribute all code-generation effects to ownership.
+
+Logs, finite-limit sources, initial failed-probe archives, repeated PHPT details,
+matched-path CPU samples and binaries remain under target/safe-kernel/stage44-*.
+The isolated Docker container is removed after hash/restoration verification;
+Cargo/target cache volumes remain. Legacy Arguments::to_vec/FromIterator and
+From<Vec> inputs, Vm call preparation/Call.args, native Context arguments, other
+remaining producers, raw-next/global interception, Fiber ownership and the final
+narrow ABI audit/compiler enforcement still gate overall completion. This
+checkpoint does not remove Counting or certify an unsafe-free kernel.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

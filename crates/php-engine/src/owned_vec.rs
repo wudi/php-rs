@@ -121,6 +121,11 @@ impl<T> OwnedVec<T> {
     pub(crate) fn pop(&mut self) -> Option<T> {
         self.values.pop()
     }
+    pub(crate) fn truncate(&mut self, len: usize) {
+        // Capacity and provenance do not change. Callers must release other
+        // storage borrows before truncating payloads that can reenter them.
+        self.values.truncate(len);
+    }
     pub(crate) fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
         self.values.retain(keep);
     }
@@ -163,6 +168,18 @@ impl<T> OwnedVec<T> {
         Self::reusable_as::<U>();
         let (values, lease) = self.into_parts();
         Self::reused(values.into_iter().map(map).collect(), lease)
+    }
+}
+
+impl OwnedVec<crate::zval::Zval> {
+    /// Transitional argument inputs predate explicit ownership. Keep their
+    /// provenance unknown and their physical Counting tag unchanged; never
+    /// synthesize a charge or treat an existing buffer as a fresh allocation.
+    pub(crate) fn legacy_arguments(values: Vec<crate::zval::Zval>) -> Self {
+        Self {
+            values,
+            allocation: BufferAllocation::legacy(),
+        }
     }
 }
 
