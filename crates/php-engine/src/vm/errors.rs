@@ -1071,7 +1071,7 @@ impl Vm {
         // userland frames below the call that reached the interrupt, leaving
         // only that call in the fatal's trace (trace_to_string adds {main})
         if self.oom_unwind {
-            bt = ZArray::from_list(bt.map_entry_prefix(1, |_, value| value.clone()));
+            bt = ZArray::from_owned_list(bt.map_entry_prefix_owned(1, |_, value| value.clone()));
         }
         trace_to_string(self, &bt)
     }

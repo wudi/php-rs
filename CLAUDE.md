@@ -199,8 +199,11 @@ Cross-cutting details:
   each projected item is produced before its push/grow, preserving std's
   zero-lower-hint collect capacities and per-growth accounting. Selected core,
   JSON, context/session/random and VM consumers now retain these owners across
-  callbacks and consuming iteration. Remaining snapshots/input producers stay
-  transitional; see the migration plan
+  callbacks and consuming iteration. Bounded backtrace prefixes use the same
+  project-before-push ownership with no allocation or projection at limit zero.
+  Splice replacement, compact/extract, object pointer property tables, random
+  shuffle and Zip selection also keep local owned snapshots through reentry.
+  Remaining snapshots/input producers stay transitional; see the migration plan
   for independent-observer gates and measured CPU/RSS costs.
 - Request accounting uses the safe explicit-state model in `mem/heap_model.rs`.
   The counting global allocator remains transitional for unmigrated allocations.

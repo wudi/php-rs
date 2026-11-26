@@ -5,7 +5,7 @@ use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::{arg, has_arg};
-use crate::array::{ArrayEntries, CursorPositions, Key, ZArray};
+use crate::array::{ArrayEntries, ArraySnapshot, CursorPositions, Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::{to_long, truthy};
@@ -489,13 +489,13 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(r) = ref_arr(args, 0) else {
         return Zval::new_arr();
     };
-    let repl: Vec<Zval> = match args.get(3).map(|v| v.deref()) {
-        Some(Zval::Arr(a)) => a.map_entries(|_, value| value.clone()),
-        Some(Zval::Null) | None => Vec::new(),
+    let repl: ArraySnapshot<Zval> = match args.get(3).map(|v| v.deref()) {
+        Some(Zval::Arr(a)) => a.map_entries_owned(|_, value| value.clone()),
+        Some(Zval::Null) | None => ArraySnapshot::default(),
         // `convert_to_array(repl_array)`: a Closure becomes element 0
         Some(v) => vm
             .convert_to_array(&v)
-            .map_entries(|_, value| value.clone()),
+            .map_entries_owned(|_, value| value.clone()),
     };
     let ret_used = vm.frame().flags & crate::vm::fflags::RESULT_UNUSED == 0;
     let off_arg = l(args, 1, 0);
@@ -551,7 +551,7 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     for (i, (k, v)) in entries.into_iter().enumerate() {
         let i = i as i64;
         if i == off {
-            for x in &repl {
+            for x in repl.iter() {
                 out.push(x.clone());
             }
         }
@@ -576,7 +576,7 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     }
     if off >= n {
-        for x in &repl {
+        for x in repl.iter() {
             out.push(x.clone());
         }
     }
@@ -3225,8 +3225,8 @@ fn compact_add(
             }
             seen.push(me);
             // nested arrays report the top-level argument number (array.c:2752)
-            let vals: Vec<Zval> = a.map_entries(|_, value| value.clone());
-            for x in &vals {
+            let vals: ArraySnapshot<Zval> = a.map_entries_owned(|_, value| value.clone());
+            for x in vals.iter() {
                 compact_add(vm, fi, out, x, pos, seen);
                 if vm.exception.is_some() {
                     break;
@@ -3328,7 +3328,7 @@ fn extract(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if map_only && a.is_packed() {
         return Zval::Long(0);
     }
-    let entries: Vec<(Key, Zval)> = a.map_entries(|k, v| (k.clone(), v.clone()));
+    let entries: ArraySnapshot<(Key, Zval)> = a.map_entries_owned(|k, v| (k.clone(), v.clone()));
     let mut n: i64 = 0;
     for (k, v) in entries {
         // key name, if the mode considers string keys at all
@@ -3536,12 +3536,13 @@ fn obj_ptr_op(vm: &mut Vm, o: &crate::object::ZObj, op: u8) -> Zval {
         "{name}(): Calling {name}() on an object is deprecated"
     ));
     let a = vm.object_std_props(o, false);
-    let present: Vec<(Key, Zval)> = a.map_entries(|k, v| (k.clone(), v.deref()));
+    let present: ArraySnapshot<(Key, Zval)> = a.map_entries_owned(|k, v| (k.clone(), v.deref()));
     // uninitialized typed properties stay in the object's property table as
     // holes: they hold a position but the seek steps over them
     let ce = o.ce().clone();
     let props = o.props.borrow();
-    let mut entries: Vec<(Key, Option<Zval>)> = Vec::with_capacity(ce.slots.len() + present.len());
+    let mut entries: ArraySnapshot<(Key, Option<Zval>)> =
+        ArraySnapshot::with_capacity(ce.slots.len() + present.len());
     for info in &ce.slots {
         let k = Key::Str(crate::vm::objects::mangle_prop_name(info));
         match present.iter().find(|(pk, _)| *pk == k) {

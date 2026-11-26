@@ -1807,17 +1807,25 @@ mod escaping_bucket_tests {
         let cleanup = Reenter(token.clone());
         assert!(
             table
-                .map_entry_prefix(0, move |_, _| {
+                .map_entry_prefix_owned(0, move |_, _| {
                     let _keep = &cleanup;
                     1
                 })
                 .is_empty()
         );
         let cleanup = Reenter(token.clone());
+        assert_eq!(
+            &*table.map_entry_prefix_owned(1, move |_, _| {
+                let _keep = &cleanup;
+                1
+            }),
+            &[1]
+        );
+        let cleanup = Reenter(token.clone());
         table.for_each_entry(move |_, _| {
             let _keep = &cleanup;
         });
-        assert_eq!(token.query(|v| matches!(v, Zval::Long(8))), Some(true));
+        assert_eq!(token.query(|v| matches!(v, Zval::Long(9))), Some(true));
     }
 
     #[test]
@@ -2074,6 +2082,47 @@ mod snapshot_tests {
         assert_eq!(reference.refcount(), before_ref);
     }
 
+    fn check_prefix_width<const N: usize>() {
+        for count in [0, 1, 3, 5, 17, 129] {
+            let mut source = ZArray::from_list((0..count).map(Zval::Long).collect());
+            for n in (1..count - 1).step_by(3) {
+                drop(source.remove(&Key::Int(n)));
+            }
+            for limit in [0, 1, 2, 4, 5, 17, 128, usize::MAX] {
+                let project = |_: &Key, value: &Zval| {
+                    [if let Zval::Long(n) = value {
+                        *n as u8
+                    } else {
+                        0
+                    }; N]
+                };
+                let legacy: Vec<_> = source
+                    .body
+                    .borrow()
+                    .iter()
+                    .take(limit)
+                    .map(|(key, value)| project(key, value))
+                    .collect();
+                let calls = Cell::new(0);
+                let owned = source.map_entry_prefix_owned(limit, |key, value| {
+                    calls.set(calls.get() + 1);
+                    project(key, value)
+                });
+                assert_eq!(calls.get(), source.len().min(limit));
+                assert_eq!(&*owned, legacy.as_slice());
+                assert_eq!(owned.capacity(), legacy.capacity());
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_snapshot_stops_projection_and_matches_std_capacities() {
+        check_prefix_width::<0>();
+        check_prefix_width::<1>();
+        check_prefix_width::<32>();
+        check_prefix_width::<2048>();
+    }
+
     struct Probe(Rc<Cell<usize>>);
     impl Drop for Probe {
         fn drop(&mut self) {
@@ -2101,5 +2150,137 @@ mod snapshot_tests {
             let (owned, observed) = crate::mem::accounting_comparison();
             assert_eq!(owned, observed);
         }
+    }
+
+    #[test]
+    fn bounded_projection_panic_drops_completed_items_after_body_borrow() {
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let source = ZArray::from_list((0..9).map(Zval::Long).collect());
+        let token = source.escaping_bucket_token(0);
+        struct ReenterOnDrop(BucketToken, Rc<Cell<usize>>);
+        impl Drop for ReenterOnDrop {
+            fn drop(&mut self) {
+                self.0.update(|value| *value = Zval::Long(0)).unwrap();
+                self.1.set(self.1.get() + 1);
+            }
+        }
+        let drops = Rc::new(Cell::new(0));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            source.map_entry_prefix_owned(4, |_, value| {
+                assert!(!matches!(value, Zval::Long(3)), "projection stopped");
+                ReenterOnDrop(token.clone(), drops.clone())
+            })
+        }));
+        assert!(result.is_err());
+        drop(result);
+        assert_eq!(drops.get(), 3);
+        #[cfg(feature = "heap-accounting-shadow")]
+        {
+            let (owned, observed) = crate::mem::accounting_comparison();
+            assert_eq!(owned, observed);
+        }
+    }
+
+    #[cfg(feature = "heap-accounting-shadow")]
+    #[test]
+    fn bounded_allocating_projection_trace_matches_std_at_every_step() {
+        use crate::mem::{self, AccountingState};
+        use crate::zval::ZStr;
+        fn record(trace: &mut Vec<AccountingState>) {
+            let (owned, observed) = mem::accounting_comparison();
+            assert_eq!(owned, observed);
+            let _metadata = mem::pause();
+            trace.push(owned);
+        }
+        fn trace(
+            count: i64,
+            limit: usize,
+            raw: bool,
+            owned: bool,
+        ) -> (Vec<AccountingState>, usize) {
+            let source = {
+                let _compiler = mem::pause();
+                let mut source = ZArray::from_list((0..count).map(Zval::Long).collect());
+                for n in (1..count - 1).step_by(3) {
+                    drop(source.remove(&Key::Int(n)));
+                }
+                source
+            };
+            mem::reset_request();
+            mem::calibrate();
+            let mut trace = Vec::new();
+            if raw {
+                mem::raw_next();
+            }
+            let mut project = |_: &Key, value: &Zval| {
+                let n = if let Zval::Long(n) = value {
+                    *n as usize
+                } else {
+                    0
+                };
+                let payload = ZStr::from_slice(&[b'x'; 4096][..[0, 1, 17, 4096][n % 4]]);
+                record(&mut trace);
+                payload
+            };
+            let capacity;
+            if owned {
+                let values = source.map_entry_prefix_owned(limit, &mut project);
+                capacity = values.capacity();
+                record(&mut trace);
+                drop(values);
+            } else {
+                let values: Vec<_> = source
+                    .body
+                    .borrow()
+                    .iter()
+                    .take(limit)
+                    .map(|(key, value)| project(key, value))
+                    .collect();
+                capacity = values.capacity();
+                record(&mut trace);
+                drop(values);
+            }
+            record(&mut trace);
+            (trace, capacity)
+        }
+        for raw in [false, true] {
+            for count in [0, 1, 5, 17, 129] {
+                for limit in [0, 1, 4, 5, 17, 128, usize::MAX] {
+                    assert_eq!(
+                        trace(count, limit, raw, true),
+                        trace(count, limit, raw, false),
+                        "count={count} limit={limit} raw={raw}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "heap-accounting-shadow")]
+    #[test]
+    fn bounded_snapshot_owns_current_buffer_from_paused_or_retired_source() {
+        use crate::mem;
+        let source = ZArray::from_list((0..129).map(Zval::Long).collect());
+        mem::reset_request();
+        mem::calibrate();
+        let baseline = mem::usage_now();
+        let paused = {
+            let _compiler = mem::pause();
+            source.map_entry_prefix_owned(5, |_, value| value.clone())
+        };
+        assert_eq!(mem::usage_now(), baseline);
+        drop(paused);
+        mem::raw_next();
+        let current = source.map_entry_prefix_owned(5, |_, value| value.clone());
+        assert!(mem::usage_now() > baseline);
+        let (owned, observed) = mem::accounting_comparison();
+        assert_eq!(owned, observed);
+        drop(current);
+        assert_eq!(mem::usage_now(), baseline);
+        let (owned, observed) = mem::accounting_comparison();
+        assert_eq!(owned, observed);
+        drop(source);
+        assert_eq!(mem::usage_now(), baseline);
     }
 }

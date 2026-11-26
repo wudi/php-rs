@@ -2592,6 +2592,181 @@ cache volumes are retained. Remaining legacy snapshots, inputs, raw-next
 consumption/global allocator interception, Fiber ownership and final ABI
 audit/enforcement are still required for the overall unsafe-removal goal.
 
+
+#### Bounded and callback snapshot checkpoint 42: plan
+
+Replace the remaining bounded-prefix producer with map_entry_prefix_owned,
+returning ArraySnapshot directly. Its live-filter/take iterator still has lower
+hint zero, so project then push per item; limit zero must neither project nor
+allocate, and no live-count/limit preallocation is allowed. Migrate all three
+production callers to from_owned_list and remove the Vec-returning prefix API.
+Retain the existing capture-drop reentry test and add width/limit/hole/capacity
+and allocating-projection/shadow trace comparisons against the actual std
+filtered take/map collect, including early stop, raw and paused/retired epochs.
+
+Migrate local snapshots in splice replacement, compact recursion, extract,
+object internal-pointer properties, Randomizer::shuffleArray and ZipArchive
+array selection. Also own the object pointer path's separately preallocated
+entries buffer using its unchanged capacity request. These owners stay local,
+including across callbacks, errors and destruction; short allocation scopes
+must end before reentry. Preserve PHP copies, consuming-buffer release order,
+callback-visible memory and partial-failure cleanup. Leave charged nested
+Vec<Vec<T>> and stored object/frame layouts for their own explicit design,
+not as permanent exemptions. No generic Clone, arbitrary Vec adoption or
+unsafe iterator specialization is part of this change.
+
+Reuse existing splice-destructor, extract-mode, recursive compact, random
+engine failure, backtrace-limit and Zip reference/error tests. Add focused
+cases for callback-visible snapshot retention and cleanup that existing cases
+do not exercise. Build release before manual/full local and PHPT comparisons;
+run shadow/workspace/reduced-provider/native-ABI/HTTP gates, CPU and modeled
+memory/RSS checks on both macOS and Linux. Compare against saved checkpoint 41,
+classifying every changed PHPT verdict. The allocator hook/raw-next coupling,
+remaining producers, Fiber and final exception audit still gate completion.
+
+
+Checkpoint 42 is implemented. Seven filtered snapshot call sites, all three
+bounded-prefix callers, and the object pointer path's preallocated local buffer
+now retain explicit allocation ownership. The Vec-returning prefix API is gone.
+The existing full map_entries API still serves other consumers. No heap field,
+parent stride, generated code, dependency or ABI definition changed.
+
+Capacity tests compare the actual old filtered take/map std collect against the
+owned producer across 192 count/limit/width configurations, including ZST, byte,
+32-byte and 2048-byte values. Projection counts stop at min(limit, live entries),
+and zero limit leaves capacity zero for non-ZST outputs. Seventy allocating
+projection configurations compare full accounting state at each projection,
+completion and destruction against both std collection and an independent
+physical observer. Raw/current/paused and retired-source cases pass. Capture
+cleanup reenters after the storage borrow on both empty and nonempty success
+paths; a panicking projection releases its three completed items after the body
+borrow, and those item destructors successfully mutate the original bucket.
+
+macOS gates pass: 269 shadow-enabled engine tests, 946 workspace tests (two
+ignored), all 1102 local differential cases and 209 reused-process HTTP responses.
+All 17 optimized native ABI tests pass. Default, reduced-provider and native
+build/test logs have zero warnings. The three new focused PHP cases match
+202/127/431 bytes and exit zero against checkpoint 41 and the pinned reference,
+then against the candidate. They cover compact warning-handler reentry, extracted
+references, object property holes, converted/reference splice replacements,
+shuffle-engine reentry/exception-trace retention and sensitive bounded traces.
+Existing splice-destructor, extract-mode, seeded randomizer and Zip partial
+extraction cases also match the reference; seeded randomizer's existing exit
+255 is retained, not treated as success by exit code alone.
+
+Linux release/shadow builds have zero warnings and all 269 optimized shadow
+engine tests pass. All 209 reused-process HTTP responses match. The focused
+set has 142 checks: 141 match the pinned reference, while strcmp_sprintf_scanf
+retains the saved baseline's strcmp magnitude difference (32 versus 1).
+Each platform also passes 30 source-first tight-memory probes with identical
+complete output and exit status against its saved checkpoint 41: 27 successes
+and three memory-limit fatals inside splice, shuffle and compact at 32769 items.
+Prefix depth/limit probes exercise depths 17/129, limits 1/5/17 and current-real
+versus doubled-real memory limits. Fatal allocation sizes and printed traces
+are unchanged; none is reclassified as pass or skip.
+
+The PHPT comparison covers 7291 tests with the same harness and reference.
+Counts are passed/failed/skipped/stale:
+
+| Suite | Checkpoint 41 | Checkpoint 42 |
+|---|---|---|
+| standard array (852) | 827/16/9/0 | 826/17/9/0 |
+| SPL (803) | 795/5/2/1 | 795/5/2/1 |
+| Zend (5436) | 5269/34/130/3 | 5271/32/130/3 |
+| Zip (130) | 126/1/3/0 | 126/1/3/0 |
+| random (70) | 68/1/1/0 | 67/2/1/0 |
+
+SPL and Zip have identical per-test verdicts. The only changes elsewhere are
+array_rand, anon/004, deprecated class-constant suffix/message, the nonrepresentable
+float-string conversion test and random/bug46587. Main-source review confirms
+their sampled values. Repeat checks reproduce BOTH pass and fail for every
+changed test on BOTH binaries, with first differences in sampled array keys,
+rand(1,100), Clazz-a/b, value-a/b, rand(40,42), or mt_rand(3,8), respectively.
+The rare anon/004 equality takes 47 baseline and 187 candidate repetitions;
+other repeat groups need six. No new deterministic suite failure was found.
+
+Sequential best-of-five CPU results follow in ns/iteration: two macOS pairs,
+one Linux pair. macOS uses the same executable path with hash-verified
+restoration. Linux invokes saved baseline and default candidate paths separately;
+the candidate's saved/default hashes match. Controls are not attribution evidence.
+
+| Probe | macOS before | macOS after | Linux before | Linux after |
+|---|---|---|---|---|
+| empty_loop | 16.09 / 16.86 | 15.73 / 16.96 | 19.87 | 18.67 |
+| func_call | 147.62 / 148.18 | 148.81 / 150.33 | 146.83 | 146.43 |
+| array_access | 55.56 / 53.84 | 54.54 / 53.84 | 58.65 | 58.11 |
+| array_write | 76.56 / 77.10 | 73.67 / 74.00 | 80.00 | 77.88 |
+| reference_array_write | 122.38 / 123.63 | 121.56 / 121.20 | 113.04 | 114.04 |
+| prop_access | 59.72 / 57.03 | 54.37 / 58.20 | 56.92 | 57.09 |
+| prop_write | 72.06 / 72.43 | 72.25 / 71.10 | 75.87 | 75.62 |
+| prop_dimension_write | 187.71 / 189.39 | 189.26 / 189.84 | 185.83 | 183.67 |
+| dynamic_prop_write | 101.42 / 99.52 | 99.21 / 100.67 | 96.26 | 95.87 |
+| gc_cycles | 2897.15 / 2878.35 | 2908.70 / 2890.55 | 2713.09 | 2721.48 |
+| array_gc_cycles | 1608.80 / 1608.65 | 1616.10 / 1610.15 | 1585.60 | 1575.94 |
+| fiber_switch | 588.93 / 581.38 | 581.52 / 585.42 | 577.12 | 576.72 |
+| string_bitwise | 420.44 / 422.19 | 413.02 / 422.11 | 356.47 | 357.41 |
+| integer_string | 87.65 / 86.91 | 89.32 / 88.58 | 76.78 | 76.26 |
+| array_hash_access | 53.05 / 52.72 | 54.66 / 54.55 | 55.82 | 56.63 |
+| array_hash_cow | 8031.20 / 7795.60 | 8016.40 / 7893.00 | 7844.12 | 7768.82 |
+| array_hash_create | 314.46 / 319.87 | 314.39 / 317.12 | 301.23 | 297.63 |
+| array_bucket_cow | 6409.10 / 6418.50 | 6421.00 / 6411.90 | 5416.16 | 5552.26 |
+| array_cursor_splice | 49040.90 / 49048.40 | 49142.70 / 49239.40 | 27491.20 | 27372.86 |
+| array_values_snapshot | 7766.10 / 7769.80 | 7768.40 / 7806.50 | 7536.42 | 7513.77 |
+| json_snapshot | 5872.00 / 5969.50 | 6022.30 / 6007.40 | 4634.09 | 4689.38 |
+| array_splice_replacement | 8264.00 / 8179.00 | 8177.50 / 8182.50 | 6963.14 | 7001.60 |
+| array_local_snapshots | 31483.00 / 31424.00 | 31587.50 / 31655.50 | 28068.60 | 27743.63 |
+| array_shuffle_snapshot | 2277.00 / 2229.50 | 2345.00 / 2335.00 | 2012.37 | 2161.64 |
+| bounded_trace_snapshot | 8923.00 / 8766.00 | 8886.00 / 9059.00 | 8061.53 | 8648.58 |
+
+On macOS the new splice target changes by -1.0%/+0.04%, compact/extract by
++0.3%/+0.7%, shuffle by +3.0%/+4.7%, and bounded traces by -0.4%/+3.3%.
+Linux gives +0.6%, -1.2%, +7.4% and +7.3% respectively. The empty-loop control
+also varies, so small changes are not attributed solely to ownership. The
+shuffle and bounded-trace costs remain optimization concerns, and the earlier
+checkpoint-41 large array_values regression is not claimed recovered. No unsafe
+TrustedLen specialization, generic marker around allocating clones or arbitrary
+Vec adoption was introduced to hide these costs.
+
+All 72 complete PHP memory-probe output records (six probes, three repetitions
+per binary per platform) match their respective saved baselines. These include
+ordinary arrays, packed/mixed deep arrays, retained cursors, unbounded snapshots,
+and the new bounded/callback probe. In the latter, prefix live deltas for
+limits 0/1/5/17 remain 13400/744/3240/10728 bytes on both platforms. The callback
+observation pairs and final deltas remain:
+
+| Observation | macOS | Linux |
+|---|---|---|
+| compact callback usage/peak | 572020 / 581256 | 571844 / 581080 |
+| compact final delta/peak | -284 / 634816 | -284 / 634640 |
+| shuffle callback usage/peak | 641552 / 641736 | 641376 / 641560 |
+| shuffle final delta/peak | -69312 / 643780 | -69312 / 643604 |
+
+Negative deltas and platform offsets are preserved, not normalized. Process
+peak RSS ranges (bytes) across three runs per binary are:
+
+| Probe | macOS before | macOS after | Linux before | Linux after |
+|---|---|---|---|---|
+| ordinary arrays | 42336256–42483712 | 42795008–42860544 | 52006912–52011008 | 51793920–51822592 |
+| packed deep | 49627136–49725440 | 49807360–50053120 | 59072512–59092992 | 58912768–58929152 |
+| mixed deep | 57688064–57933824 | 57982976–58048512 | 67858432–67883008 | 67735552–67760128 |
+| retained cursor | 82132992–82378752 | 82444288–82493440 | 77303808–77393920 | 77156352–77185024 |
+| snapshots | 26411008–26460160 | 26525696–26558464 | 42332160–42430464 | 42139648–42147840 |
+| bounded/callback | 25968640–26263552 | 26247168–26296320 | 42504192–42516480 | 42233856–42258432 |
+
+macOS samples rise modestly; Linux samples fall modestly. Neither establishes
+process-memory savings or bounds. The targeted PHP accounting output and
+independent lifetime observations, rather than RSS, establish this migration's
+accounting behavior. Tested/saved release SHA-256 identities are macOS
+`5a12b6d5bda28e6dcbd3d3206335c1bfe5131c2724e5d80787dbab612e1a346c`, Linux
+`b2a7f12eac878537dbcd7c44f1ceb0526c42feaa37277b6b6726ff4790bf0a38`.
+
+Logs, full limit/failure output and saved executables remain under
+target/safe-kernel/stage42-*. The owned Docker container was removed after all
+gates, retaining Cargo/target cache volumes. Remaining stored/nested snapshots,
+other input/string/object/frame producers, raw-next consumption and the global
+allocator hook, Fiber ownership, C-style Rust ports and final ABI enforcement
+still gate the overall unsafe-removal objective.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

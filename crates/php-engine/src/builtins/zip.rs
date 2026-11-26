@@ -13,7 +13,7 @@ use std::os::raw::{c_char, c_double, c_int, c_void};
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, this_obj};
-use crate::array::{Key, ZArray};
+use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::object::{Extra, ZObj};
 use crate::resource::{ResourceKind, StreamData, make_resource};
@@ -2344,7 +2344,7 @@ fn z_extract_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             if a.len() == 0 {
                 return Zval::Bool(false);
             }
-            let list: Vec<Zval> = a.map_entries(|_, v| v.deref());
+            let list: ArraySnapshot<Zval> = a.map_entries_owned(|_, v| v.deref());
             for v in list {
                 if let Zval::Str(s) = v {
                     if !extract_file(vm, za, &pathto, s.as_bytes(), -1) {
