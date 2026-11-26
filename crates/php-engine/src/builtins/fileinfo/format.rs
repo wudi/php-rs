@@ -79,7 +79,7 @@ pub(super) fn print_separator(ms: &mut magic_set, first_line: c_int) -> c_int {
     if first_line != 0 {
         0
     } else {
-        unsafe { super::output::file_separator(ms) }
+        super::output::file_separator(ms)
     }
 }
 
@@ -409,7 +409,9 @@ pub(super) fn description(ms: &mut magic_set, rule: &Rule, current_input: &[u8])
             let search = &*search;
             let Some(matched) = search.matched(current_input) else {
                 let size = search.match_len;
-                unsafe { file_oomem(ms, size) };
+                {
+                    file_oomem(ms, size)
+                };
                 return -1;
             };
             let data = before_nul(matched);
@@ -448,10 +450,9 @@ pub(super) fn description(ms: &mut magic_set, rule: &Rule, current_input: &[u8])
         }
     }
     let result = print_rule(ms, format, RuleArgument::Text(c_text(&text)));
-    if result != -1
-        && entry.kind == 13
-        && !matches!(entry.relation, b'=' | b'!')
-        && unsafe { super::database::checked_pstring_width(ms, modifiers) } == 0
+    if result != -1 && entry.kind == 13 && !matches!(entry.relation, b'=' | b'!') && {
+        super::database::checked_pstring_width(ms, modifiers)
+    } == 0
     {
         return -1;
     }

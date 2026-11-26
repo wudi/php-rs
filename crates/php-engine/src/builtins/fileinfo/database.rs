@@ -54,8 +54,8 @@ fn decode_header(data: &[u8], embedded: bool) -> Result<(bool, [u32; 2]), Header
     Ok((swap, counts))
 }
 
-pub(super) unsafe fn clear_database(ms: *mut magic_set) {
-    unsafe { &mut *ms }.database = None;
+pub(super) fn clear_database(ms: &mut magic_set) {
+    { &mut *ms }.database = None;
 }
 
 pub(super) fn rule_groups(
@@ -74,7 +74,7 @@ fn database_name(path: &[u8], suffix: &[u8]) -> CString {
     CString::new(name).expect("database name contains no interior NUL")
 }
 
-unsafe fn load_one(ms: *mut magic_set, path: *const c_char, name: *const c_char) -> c_int {
+unsafe fn load_one(ms: &mut magic_set, path: *const c_char, name: *const c_char) -> c_int {
     let map = match unsafe { map_database(ms, path, name) } {
         Some(map) => map,
         None if path.is_null() => return -1,
@@ -85,15 +85,19 @@ unsafe fn load_one(ms: *mut magic_set, path: *const c_char, name: *const c_char)
             map
         }
     };
-    let state = unsafe { &mut *ms };
+    let state = { &mut *ms };
     if state.database.is_none() {
         let mut maps = Vec::new();
         if maps.try_reserve(1).is_err() {
-            unsafe { file_oomem(ms, size_of::<MagicMap>()) };
+            {
+                file_oomem(ms, size_of::<MagicMap>())
+            };
             return -1;
         }
         if crate::mem::overflow_pending() || crate::mem::demand(size_of::<RuleMaps>()) {
-            unsafe { file_oomem(ms, size_of::<RuleMaps>()) };
+            {
+                file_oomem(ms, size_of::<RuleMaps>())
+            };
             return -1;
         }
         maps.push(map);
@@ -104,35 +108,38 @@ unsafe fn load_one(ms: *mut magic_set, path: *const c_char, name: *const c_char)
     let maps =
         Rc::get_mut(state.database.as_mut().unwrap()).expect("database is private while loading");
     if maps.0.try_reserve(1).is_err() {
-        unsafe { file_oomem(ms, size_of::<MagicMap>()) };
+        {
+            file_oomem(ms, size_of::<MagicMap>())
+        };
         return -1;
     }
     maps.0.push(map);
     0
 }
 
-unsafe fn load_named(ms: *mut magic_set, path: &CStr) -> c_int {
+unsafe fn load_named(ms: &mut magic_set, path: &CStr) -> c_int {
     let bytes = path.to_bytes();
-    let flags = unsafe { magic_getflags(ms) };
+    let flags = { magic_getflags(ms) };
     if flags & (MIME_TYPE | MIME_ENCODING) != 0 {
         let mime = database_name(bytes, b".mime.mgc");
         if unsafe { libc::access(mime.as_ptr(), libc::R_OK) } == 0 {
-            unsafe { (*ms).flags &= MIME_TYPE };
+            {
+                (*ms).flags &= MIME_TYPE
+            };
             return unsafe { load_one(ms, path.as_ptr(), mime.as_ptr()) };
         }
     }
     if bytes.windows(5).any(|part| part == b".mime") {
-        unsafe { (*ms).flags &= MIME_TYPE };
+        {
+            (*ms).flags &= MIME_TYPE
+        };
     }
     let name = database_name(bytes, b".mgc");
     unsafe { load_one(ms, path.as_ptr(), name.as_ptr()) }
 }
 
-pub(super) unsafe fn load(ms: *mut magic_set, paths: *const c_char) -> c_int {
-    if ms.is_null() {
-        return -1;
-    }
-    unsafe {
+pub(super) unsafe fn load(ms: &mut magic_set, paths: *const c_char) -> c_int {
+    {
         super::file_reset(ms, 0);
         clear_database(ms);
     }
@@ -191,14 +198,14 @@ unsafe fn skip_numeric_suffix(input: *const c_char) -> *const c_char {
     cursor
 }
 
-unsafe fn sign_extend_rule(ms: *mut magic_set, rule: &Rule, value: u64) -> u64 {
+fn sign_extend_rule(ms: &mut magic_set, rule: &Rule, value: u64) -> u64 {
     if rule.flags & 8 != 0 {
         return value;
     }
     if let Some(extended) = super::matching::sign_extend(rule.kind, value) {
         return extended;
     }
-    if unsafe { magic_getflags(ms) } & CHECK != 0 {
+    if { magic_getflags(ms) } & CHECK != 0 {
         unsafe {
             file_magwarn!(
                 c"cannot happen: m->type=%d\n".as_ptr(),
@@ -212,8 +219,8 @@ unsafe fn sign_extend_rule(ms: *mut magic_set, rule: &Rule, value: u64) -> u64 {
 const PASCAL_LENGTH: u32 = 0xf80;
 const CHECK: c_int = 0x40;
 
-unsafe fn validate_string_modifiers(ms: *mut magic_set, kind: u8, range: u32, flags: u32) -> bool {
-    if unsafe { magic_getflags(ms) } & CHECK == 0 {
+fn validate_string_modifiers(ms: &mut magic_set, kind: u8, range: u32, flags: u32) -> bool {
+    if { magic_getflags(ms) } & CHECK == 0 {
         return true;
     }
     let warning =
@@ -240,13 +247,13 @@ unsafe fn validate_string_modifiers(ms: *mut magic_set, kind: u8, range: u32, fl
 }
 
 unsafe fn parse_string_modifiers(
-    ms: *mut magic_set,
+    ms: &mut magic_set,
     kind: u8,
     mut cursor: *const c_char,
     flags: &mut u32,
     range: &mut u32,
 ) -> *const c_char {
-    let check = unsafe { magic_getflags(ms) } & CHECK != 0;
+    let check = { magic_getflags(ms) } & CHECK != 0;
     let mut have_range = false;
     loop {
         let byte = unsafe { cursor.read() as u8 };
@@ -321,19 +328,19 @@ unsafe fn parse_string_modifiers(
             cursor = unsafe { cursor.add(1) };
         }
     }
-    if kind != 41 && !unsafe { validate_string_modifiers(ms, kind, *range, *flags) } {
+    if kind != 41 && !{ validate_string_modifiers(ms, kind, *range, *flags) } {
         return ptr::null();
     }
     cursor
 }
 
 unsafe fn parse_offset(
-    ms: *mut magic_set,
+    ms: &mut magic_set,
     rule: &mut Rule,
     mut cursor: *const c_char,
     end: *mut *mut c_char,
 ) -> *const c_char {
-    let check = unsafe { magic_getflags(ms) } & CHECK != 0;
+    let check = { magic_getflags(ms) } & CHECK != 0;
     const INDIRECT: u8 = 1;
     const RELATIVE: u8 = 2;
     const RELATIVE_RESULT: u8 = 4;
@@ -454,13 +461,13 @@ fn magic_operator(byte: u8) -> Option<u8> {
 }
 
 unsafe fn parse_modifiers(
-    ms: *mut magic_set,
+    ms: &mut magic_set,
     rule: &mut Rule,
     mut cursor: *const c_char,
     type_start: c_int,
 ) -> *const c_char {
     let string = matches!(rule.kind, 5 | 13 | 17..=20 | 41 | 45 | 46 | 59);
-    let check = unsafe { magic_getflags(ms) } & CHECK != 0;
+    let check = { magic_getflags(ms) } & CHECK != 0;
     rule.mask_op = 0;
     if unsafe { cursor.read() as u8 } == b'~' {
         if !string {
@@ -483,7 +490,7 @@ unsafe fn parse_modifiers(
         rule.mask_op |= op;
         let mut end = ptr::null_mut();
         let value = unsafe { libc::strtoull(cursor, &mut end, 0) };
-        let mask = unsafe { sign_extend_rule(ms, rule, value) };
+        let mask = { sign_extend_rule(ms, rule, value) };
         rule.operands[..8].copy_from_slice(&mask.to_ne_bytes());
         return unsafe { skip_numeric_suffix(end) };
     }
@@ -536,7 +543,7 @@ unsafe fn parse_guid(input: *const c_char) -> Option<[u8; 16]> {
 }
 
 unsafe fn parse_value(
-    ms: *mut magic_set,
+    ms: &mut magic_set,
     rule: &mut Rule,
     input: *const c_char,
     type_name: *const c_char,
@@ -545,7 +552,7 @@ unsafe fn parse_value(
         let next = unsafe { parse_string(ms, rule, input) };
         let pattern = unsafe { CStr::from_ptr(rule.operands[8..].as_ptr().cast()) };
         if next.is_null() {
-            if unsafe { magic_getflags(ms) } & 0x40 != 0 {
+            if { magic_getflags(ms) } & 0x40 != 0 {
                 unsafe {
                     file_magwarn!(c"cannot get string from `%s'".as_ptr(), pattern.as_ptr(),)
                 };
@@ -588,7 +595,7 @@ unsafe fn parse_value(
         }
         _ => {
             let raw = unsafe { libc::strtoull(input, &mut end, 0) };
-            let value = unsafe { sign_extend_rule(ms, rule, raw) };
+            let value = { sign_extend_rule(ms, rule, raw) };
             rule.operands[8..16].copy_from_slice(&value.to_ne_bytes());
             if ptr::eq(input, end) {
                 unsafe { file_magwarn!(c"Unparsable number `%s'".as_ptr(), input) };
@@ -633,7 +640,7 @@ unsafe fn parse_value(
 
 // Decode the string token in a custom rule. Whitespace ends the token
 // unless escaped, and a trailing backslash consumes no output byte.
-unsafe fn parse_string(ms: *mut magic_set, rule: &mut Rule, input: *const c_char) -> *const c_char {
+unsafe fn parse_string(ms: &mut magic_set, rule: &mut Rule, input: *const c_char) -> *const c_char {
     let bytes = unsafe { CStr::from_ptr(input) }.to_bytes();
     let (flags, value) = rule.operands.split_at_mut(8);
     let mut cursor = 0;
@@ -838,13 +845,13 @@ fn keyword_kind(input: &[u8]) -> Option<(u8, usize)> {
 }
 
 unsafe fn parse_rule_body(
-    ms: *mut magic_set,
+    ms: &mut magic_set,
     rule: &mut Rule,
     input: *const c_char,
     path: *const c_char,
     type_start: c_int,
 ) -> c_int {
-    let check = unsafe { magic_getflags(ms) } & CHECK != 0;
+    let check = { magic_getflags(ms) } & CHECK != 0;
     let original = unsafe { CStr::from_ptr(input) }.to_bytes();
     let unsigned = original.first() == Some(&b'u');
     let keyword_input = if unsigned { &original[1..] } else { original };
@@ -970,7 +977,7 @@ unsafe fn parse_rule_body(
     0
 }
 
-unsafe fn parse_strength(ms: *mut magic_set, rule: &mut Rule, line: &CStr) -> bool {
+unsafe fn parse_strength(ms: &mut magic_set, rule: &mut Rule, line: &CStr) -> bool {
     if rule.factor_op != 0 {
         unsafe {
             file_magwarn!(
@@ -1028,7 +1035,7 @@ unsafe fn parse_strength(ms: *mut magic_set, rule: &mut Rule, line: &CStr) -> bo
 }
 
 unsafe fn parse_annotation(
-    ms: *mut magic_set,
+    ms: &mut magic_set,
     entry: &mut TextEntry,
     index: usize,
     line: &CStr,
@@ -1086,7 +1093,7 @@ unsafe fn parse_annotation(
             if terminate {
                 field[copied - 1] = 0;
             }
-            if unsafe { magic_getflags(ms) } & 0x40 != 0 {
+            if { magic_getflags(ms) } & 0x40 != 0 {
                 unsafe {
                     file_magwarn!(
                         c"%s type `%s' truncated %zu".as_ptr(),
@@ -1294,7 +1301,7 @@ impl RuleConditions {
 }
 
 unsafe fn parse_rule(
-    ms: *mut magic_set,
+    ms: &mut magic_set,
     entry: &mut TextEntry,
     conditions: &mut RuleConditions,
     path: &CStr,
@@ -1344,7 +1351,9 @@ unsafe fn parse_rule(
             rules.try_reserve_exact(capacity - rules.len())
         };
         if reserved.is_err() {
-            unsafe { file_oomem(ms, size) };
+            {
+                file_oomem(ms, size)
+            };
             return -1;
         }
         if entry.rules.is_none() {
@@ -1369,7 +1378,7 @@ unsafe fn parse_rule(
     let (condition, body) = match conditions.parse(level, input) {
         Ok(parsed) => parsed,
         Err(name) => {
-            if unsafe { magic_getflags(ms) } & CHECK != 0 {
+            if { magic_getflags(ms) } & CHECK != 0 {
                 unsafe { file_magwarn!(c"syntax error: `%s'".as_ptr(), name.as_ptr()) };
             }
             return -1;
@@ -1388,14 +1397,14 @@ unsafe fn parse_rule(
     {
         return -1;
     }
-    if unsafe { magic_getflags(ms) } & CHECK != 0 && !unsafe { check_description_format(rule) } {
+    if { magic_getflags(ms) } & CHECK != 0 && !unsafe { check_description_format(rule) } {
         return -1;
     }
     0
 }
 
 unsafe fn parse_text_file(
-    ms: *mut magic_set,
+    ms: &mut magic_set,
     path: &CStr,
     sets: &mut [Vec<TextEntry>; 2],
     conditions: &mut RuleConditions,
@@ -1425,7 +1434,7 @@ unsafe fn parse_text_file(
     let mut chunk = 1u32;
     let mut success = true;
     while let Some(len) = read_text_line(&mut source, &mut line) {
-        unsafe {
+        {
             (*ms).line = chunk as usize;
         }
         chunk = chunk.wrapping_add(1);
@@ -1495,7 +1504,9 @@ unsafe fn parse_text_file(
             },
         }
     }
-    unsafe { (*ms).line = chunk as usize };
+    {
+        (*ms).line = chunk as usize
+    };
     if entry.rules.is_some() {
         success &= add_entry(ms, &mut entry, sets);
     }
@@ -1503,7 +1514,7 @@ unsafe fn parse_text_file(
 }
 
 unsafe fn visit_text_files(
-    ms: *mut magic_set,
+    ms: &mut magic_set,
     path: &CStr,
     sets: &mut [Vec<TextEntry>; 2],
 ) -> bool {
@@ -1610,10 +1621,12 @@ pub(super) fn rule_strength(rule: &Rule) -> usize {
     strength.max(1) as usize + usize::from(rule.description[0] == 0)
 }
 
-fn add_entry(ms: *mut magic_set, entry: &mut TextEntry, sets: &mut [Vec<TextEntry>; 2]) -> bool {
+fn add_entry(ms: &mut magic_set, entry: &mut TextEntry, sets: &mut [Vec<TextEntry>; 2]) -> bool {
     let set = usize::from(entry.rules.as_ref().unwrap()[0].kind == 45);
     if sets[set].try_reserve(1).is_err() {
-        unsafe { file_oomem(ms, size_of::<TextEntry>()) };
+        {
+            file_oomem(ms, size_of::<TextEntry>())
+        };
         return false;
     }
     sets[set].push(std::mem::take(entry));
@@ -1659,8 +1672,8 @@ fn test_kind_flags(root_flags: u8, modifiers: u32, rule: &Rule) -> u8 {
     }
 }
 
-unsafe fn classify_entries(ms: *mut magic_set, entries: &mut [TextEntry]) {
-    let debug = unsafe { magic_getflags(ms) } & 1 != 0;
+unsafe fn classify_entries(ms: &mut magic_set, entries: &mut [TextEntry]) {
+    let debug = { magic_getflags(ms) } & 1 != 0;
     let mut root = 0;
     for index in 0..entries.len() {
         if entries[index].rules.as_ref().unwrap()[0].level == 0 {
@@ -1719,12 +1732,14 @@ unsafe extern "C" fn compare_entries(left: *const c_void, right: *const c_void) 
         .then_with(|| right.compare_wire(left)) as c_int
 }
 
-unsafe fn load_text_database(ms: *mut magic_set, path: &CStr) -> Option<MagicMap> {
-    let flags = unsafe { magic_getflags(ms) };
+unsafe fn load_text_database(ms: &mut magic_set, path: &CStr) -> Option<MagicMap> {
+    let flags = { magic_getflags(ms) };
     if flags & CHECK != 0 {
         unsafe { file_magwarn!(c"using regular magic file \x60%s'".as_ptr(), path.as_ptr(),) };
     }
-    unsafe { super::magic_setflags(ms, flags | CHECK) };
+    {
+        super::magic_setflags(ms, flags | CHECK)
+    };
     let mut sets = [Vec::new(), Vec::new()];
     let success = unsafe { visit_text_files(ms, path, &mut sets) };
     if !success {
@@ -1764,7 +1779,9 @@ unsafe fn load_text_database(ms: *mut magic_set, path: &CStr) -> Option<MagicMap
             .try_fold(0u32, |total, entry| total.checked_add(entry.count))?;
         let size = count as usize * RECORD_SIZE;
         if crate::mem::overflow_pending() || crate::mem::demand(size) {
-            unsafe { file_oomem(ms, size) };
+            {
+                file_oomem(ms, size)
+            };
             return None;
         }
         let rules = &mut groups[index];
@@ -1773,7 +1790,9 @@ unsafe fn load_text_database(ms: *mut magic_set, path: &CStr) -> Option<MagicMap
             rules.try_reserve_exact(count as usize)
         };
         if reserved.is_err() {
-            unsafe { file_oomem(ms, size) };
+            {
+                file_oomem(ms, size)
+            };
             return None;
         }
         for entry in entries {
@@ -1783,7 +1802,7 @@ unsafe fn load_text_database(ms: *mut magic_set, path: &CStr) -> Option<MagicMap
     Some(MagicMap::owned(groups))
 }
 
-fn load_file(ms: *mut magic_set, path: &CStr, name: *const c_char) -> Option<Vec<u8>> {
+fn load_file(ms: &mut magic_set, path: &CStr, name: *const c_char) -> Option<Vec<u8>> {
     let mut file = File::open(Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()))).ok()?;
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
@@ -1830,13 +1849,15 @@ fn load_file(ms: *mut magic_set, path: &CStr, name: *const c_char) -> Option<Vec
                     super::capture_diagnostic(8, &bytes);
                 }
             }
-            unsafe { file_badread(ms) };
+            {
+                file_badread(ms)
+            };
             None
         }
     }
 }
 
-fn report_header_error(ms: *mut magic_set, name: *const c_char, len: usize, error: HeaderError) {
+fn report_header_error(ms: &mut magic_set, name: *const c_char, len: usize, error: HeaderError) {
     unsafe {
         match error {
             HeaderError::Magic => file_error!(ms, 0, c"bad magic in `%s'".as_ptr(), name),
@@ -1871,7 +1892,7 @@ fn report_header_error(ms: *mut magic_set, name: *const c_char, len: usize, erro
 
 /// The caller supplies either a live path or the static, aligned embedded database.
 unsafe fn map_database(
-    ms: *mut magic_set,
+    ms: &mut magic_set,
     path: *const c_char,
     name: *const c_char,
 ) -> Option<MagicMap> {
@@ -1903,7 +1924,7 @@ unsafe fn map_database(
     Some(MagicMap::owned(groups))
 }
 
-pub(super) unsafe fn checked_pstring_width(ms: *mut magic_set, flags: u32) -> usize {
+pub(super) fn checked_pstring_width(ms: &mut magic_set, flags: u32) -> usize {
     let length_flag = flags & PASCAL_LENGTH;
     let width = pstring_width(length_flag);
     if width == 0 {

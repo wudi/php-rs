@@ -21,7 +21,7 @@ macro_rules! render {
 
 macro_rules! file_printf {
     ($ms:expr, $format:expr $(, $arg:expr)* $(,)?) => {{
-        let ms = $ms;
+        let ms = &mut *$ms;
         if $crate::builtins::fileinfo::state::has_error(ms) {
             0
         } else {
@@ -42,9 +42,9 @@ macro_rules! file_error {
 
 macro_rules! file_magerror {
     ($ms:expr, $format:expr $(, $arg:expr)* $(,)?) => {{
-        let ms = $ms;
+        let ms = &mut *$ms;
         let bytes = $crate::builtins::fileinfo::output::render!($format $(, $arg)*);
-        $crate::builtins::fileinfo::output::error(ms, 0, (*ms).line, &bytes)
+        $crate::builtins::fileinfo::output::error(ms, 0, ms.line, &bytes)
     }};
 }
 
@@ -57,48 +57,57 @@ macro_rules! file_magwarn {
 
 pub(super) use {file_error, file_magerror, file_magwarn, file_printf, render};
 
-pub(super) unsafe fn append_formatted(ms: *mut magic_set, bytes: &[u8], len: c_int) -> c_int {
+pub(super) fn append_formatted(ms: &mut magic_set, bytes: &[u8], len: c_int) -> c_int {
     let len = len.max(0) as usize;
-    let previous = unsafe { state::printed_len(ms) };
+    let previous = { state::printed_len(ms) };
     if len > 1024 || previous + len > 1024 * 1024 {
-        unsafe { state::clear_output(ms) };
+        {
+            state::clear_output(ms)
+        };
         let message = format!("Output buffer space exceeded {len}+{previous}");
-        unsafe { error(ms, 0, 0, message.as_bytes()) };
+        {
+            error(ms, 0, 0, message.as_bytes())
+        };
         return -1;
     }
-    if !unsafe { state::append_output(ms, &bytes[..len]) } {
+    if !{ state::append_output(ms, &bytes[..len]) } {
         return -1;
     }
     0
 }
 
-pub(super) unsafe fn error(ms: *mut magic_set, errno: c_int, line: usize, bytes: &[u8]) {
-    if unsafe { state::has_error(ms) } {
+pub(super) fn error(ms: &mut magic_set, errno: c_int, line: usize, bytes: &[u8]) {
+    if state::has_error(ms) {
         return;
     }
     if line != 0 {
-        unsafe {
+        {
             state::clear_output(ms);
             state::append_output(ms, format!("line {line}:").as_bytes());
         }
     }
-    let existing = unsafe { state::output(ms) };
-    if !existing.is_null() && unsafe { *existing != 0 } {
-        unsafe { state::append_output(ms, b" ") };
+    let existing =
+        state::output(ms).is_some_and(|bytes| bytes.first().is_some_and(|&byte| byte != 0));
+    if existing {
+        {
+            state::append_output(ms, b" ")
+        };
     }
-    let previous = unsafe { state::printed_len(ms) };
+    let previous = { state::printed_len(ms) };
     if bytes.len() <= 1024 && previous + bytes.len() <= 1024 * 1024 {
-        unsafe { state::append_output(ms, bytes) };
+        {
+            state::append_output(ms, bytes)
+        };
         if errno > 0 {
-            let text = unsafe { CStr::from_ptr(libc::strerror(errno)) };
-            unsafe {
+            let text = super::format_native::error_text(errno);
+            {
                 state::append_output(ms, b" (");
-                state::append_output(ms, text.to_bytes());
+                state::append_output(ms, &text);
                 state::append_output(ms, b")");
             }
         }
     } else {
-        unsafe {
+        {
             state::clear_output(ms);
             state::append_output(
                 ms,
@@ -106,16 +115,18 @@ pub(super) unsafe fn error(ms: *mut magic_set, errno: c_int, line: usize, bytes:
             );
         }
     }
-    unsafe { state::set_error(ms, errno) };
+    {
+        state::set_error(ms, errno)
+    };
 }
 
 fn current_errno() -> c_int {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-pub(super) unsafe fn file_oomem(ms: *mut magic_set, len: usize) {
+pub(super) fn file_oomem(ms: &mut magic_set, len: usize) {
     let errno = current_errno();
-    unsafe {
+    {
         error(
             ms,
             errno,
@@ -125,22 +136,24 @@ pub(super) unsafe fn file_oomem(ms: *mut magic_set, len: usize) {
     };
 }
 
-pub(super) unsafe fn file_badread(ms: *mut magic_set) {
-    unsafe { error(ms, current_errno(), 0, b"error reading") };
+pub(super) fn file_badread(ms: &mut magic_set) {
+    {
+        error(ms, current_errno(), 0, b"error reading")
+    };
 }
 
-pub(super) unsafe fn file_separator(ms: *mut magic_set) -> c_int {
-    if unsafe { state::has_error(ms) } {
+pub(super) fn file_separator(ms: &mut magic_set) -> c_int {
+    if state::has_error(ms) {
         return 0;
     }
-    unsafe { append_formatted(ms, b"\n- ", 3) }
+    append_formatted(ms, b"\n- ", 3)
 }
 
 pub(super) use super::rule_format::RuleArgument;
 use super::rule_format::check_rule_format;
 
 pub(super) fn print_rule(ms: &mut magic_set, format: &CStr, argument: RuleArgument<'_>) -> c_int {
-    if unsafe { state::has_error(ms) } {
+    if state::has_error(ms) {
         return 0;
     }
     let format_bytes = format.to_bytes();
@@ -151,7 +164,7 @@ pub(super) fn print_rule(ms: &mut magic_set, format: &CStr, argument: RuleArgume
                 "Bad magic format \x60{}' ({reason})",
                 String::from_utf8_lossy(format_bytes)
             );
-            unsafe {
+            {
                 state::clear_output(ms);
                 error(ms, 0, 0, message.as_bytes());
             }

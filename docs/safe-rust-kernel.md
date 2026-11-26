@@ -2483,6 +2483,144 @@ pre-sync and synced candidates, in ns/iteration or ns/detection:
 These integration samples do not replace the checkpoint-30 migration comparison,
 isolate the cause of timing differences or establish general performance bounds.
 
+Checkpoint 32 replaces every internal `*mut magic_set` / `*const magic_set`
+interface with an exclusive/shared Rust reference. `state.rs` now uses
+`#![forbid(unsafe_code)]`. This includes database loading, detector dispatch,
+text classification, CDF output, flags, continuation helpers and output errors;
+CDF's output driver owns a scoped mutable borrow instead of retaining a raw
+state pointer. Nullable path/cursor arguments are a separate migration task.
+No raw-state helper is retained behind an adapter.
+
+Output/error access returns bounded borrowed byte slices, including the storage's
+existing NUL terminator. Printable preparation and printable access are separate
+operations: failed preparation may update the error state before a slice is
+borrowed. `Detection::capture` copies the visible bytes while the state is borrowed,
+then releases the borrow before PHP stream/diagnostic callbacks can reenter.
+Detection success is an ordinary boolean, rather than an output pointer that
+implicitly extends the storage lifetime. Missing output and allocated empty
+output remain distinct, and successful reset still preserves the flags.
+
+Error handling retains first-error-wins, line-prefix replacement, non-UTF-8 bytes,
+the 1024-byte append and 1 MiB accumulated limits, and database checks before
+reset clears an earlier error. Native error text uses `strerror_r` into owned,
+zero-initialized storage, growing on `ERANGE`; this removes the shared `strerror`
+view without replacing native message bytes with Rust's lossy OS-error display.
+The C call is the narrow ABI exception; vector allocation is excluded from PHP
+accounting, like the output storage it replaces.
+
+Five new Rust tests cover reset/error precedence, raw/printable/empty output,
+non-UTF-8 errors, rejection of reported output overflow before slicing, the exact
+1 MiB boundary, and native error text for known/unknown errno values. Compiler
+suggestions removed obsolete `unsafe` keywords while preserving block scopes and
+Drop order. Two independent read-only reviews found no concrete lifetime or
+behavior regression. In the root fileinfo module and its child modules, lexical
+`unsafe {` sites fall from 336 to 228, unsafe functions from 54 to 21, and raw
+magic-state pointer declarations from 53 to zero (counts include test code).
+Remaining parser cursors, Rust filesystem padding writes and dynamic printf
+contracts are not justified as foreign ABI merely because libc is nearby.
+
+Checkpoint 32 pre-sync macOS gates pass 1086 local differential cases, 42 focused fileinfo
+cases, 221 shadow-accounting engine tests, 908 workspace tests (two ignored),
+161 cross-request HTTP responses, and the no-default-features all-targets check.
+Default/reduced compiler logs contain zero warnings. The fileinfo PHPT corpus is
+64 passed / 0 failed / 1 skipped / 0 stale for both the saved, synced checkpoint-31
+baseline and checkpoint 32, with no per-test verdict changes. The saved macOS
+executable SHA-256 is
+`c52521a3a615a4ac9212ba54abd588a5f2a9fb3548ecdfab145e61317ec29c67`.
+
+macOS timings below are ns/op, best of five, in two sequential baseline/candidate
+pairs against the synced checkpoint-31 binary. These are measurements of the
+whole executable, not attribution of every difference to this conversion.
+
+| Benchmark | Checkpoint 31 first / repeat | Checkpoint 32 first / repeat |
+| --- | --- | --- |
+| Empty opcode loop | 16.86 / 17.01 | 17.24 / 16.73 |
+| Function call | 153.29 / 151.37 | 151.72 / 150.40 |
+| Array write | 76.06 / 77.41 | 76.10 / 77.49 |
+| Property write | 74.07 / 74.60 | 74.35 / 74.75 |
+| Object-cycle GC | 2989.40 / 2952.90 | 2985.55 / 2983.70 |
+| Array-cycle GC | 1584.65 / 1580.35 | 1648.85 / 1642.20 |
+| Fiber switch | 586.92 / 596.12 | 595.91 / 600.91 |
+| Fileinfo storage/detection | 4190.40 / 4205.95 | 4235.85 / 4255.75 |
+| Fileinfo construction | 585.70 / 601.10 | 593.80 / 589.30 |
+| Fileinfo custom loading | 25812.00 / 26228.00 | 25996.00 / 25848.00 |
+| Fileinfo CDF | 7064.20 / 7073.80 | 7241.80 / 7232.60 |
+
+The storage probe's PHP usage/peak tuple remains 7060 / 7108 / 6892 / 528868;
+CDF remains 516384 / 516620 / 516432 / 604372. In three fresh processes, macOS
+storage RSS spans 25,968,640–26,279,936 baseline and 26,312,704–26,542,080 candidate
+bytes; CDF spans 26,656,768–26,722,304 and 26,689,536–27,049,984 bytes respectively.
+The samples therefore show a small physical-memory increase despite unchanged
+PHP-visible accounting; they do not establish an allocator-wide bound.
+
+Linux pre-sync checkpoint-32 gates pass 221 optimized shadow-accounting engine tests,
+88 focused cases and 161 cross-request HTTP responses, with zero compiler warnings.
+The owned native-error-text comparison passes on both platforms, including unknown
+errno values. The saved Linux executable SHA-256 is
+`172f04a156ef67997ddd32293efce364cb1fd4de3fb690f8046752bca6f3732c`.
+Linux best-of-seven timings are ns/op:
+
+| Benchmark | Synced checkpoint 31 | Checkpoint 32 |
+| --- | --- | --- |
+| Empty opcode loop | 17.40 | 17.22 |
+| Object-cycle GC | 2773.86 | 2751.55 |
+| Fiber switch | 583.92 | 580.73 |
+| Fileinfo storage/detection | 3672.08 | 3678.58 |
+| Fileinfo construction | 452.85 | 456.80 |
+| Fileinfo custom loading | 9018.93 | 9127.01 |
+| Fileinfo CDF | 6954.99 | 6873.97 |
+
+Linux PHP-visible memory tuples remain 7060 / 7060 / 6844 / 528704 for storage
+and 516216 / 516404 / 516216 / 604184 for CDF. Three-process storage RSS spans
+42,012,672–42,094,592 baseline and 41,771,008–41,791,488 candidate bytes; CDF
+spans 42,377,216–42,385,408 and 42,229,760–42,262,528 bytes respectively.
+Physical-memory direction therefore differs between platforms in these samples.
+
+A separate best-of-seven operand-formatting comparison, repeated in alternating
+baseline/candidate order, reports 1003.03 / 1007.43 versus 1011.93 / 1002.27 ns
+on macOS and 819.18 / 815.76 versus 824.76 / 826.76 ns on Linux. Empty-loop
+controls are 16.67 / 16.98 versus 16.60 / 16.55 ns on macOS and 18.08 / 17.45
+versus 17.77 / 17.50 ns on Linux. These measurements show a small Linux formatting
+cost; no universal zero-cost claim follows from replacing the state pointers.
+The full logs and per-test PHPT verdicts are under `target/safe-kernel/stage32-*`.
+
+After these measurements, master advanced from `a4ad502a` to `1d88c028`, changing
+only Composer's concurrent progress display and related downloader code. Rebase
+preserved the upstream `claim_lane` implementation and discarded checkpoint 31's
+obsolete `claim_slot` spelling fix; that older function no longer exists upstream.
+The engine tree before and after rebase is exactly
+`57a7eb54f9376041aa60226399e8b60c10c515b2`. Lexer, parser and AST tree hashes also
+match, and upstream's modified `progress.rs`, `download.rs` and `repository.rs`
+are byte-identical to master. The earlier `script_services` argument-ownership
+migration remains. Source proof is in `stage32-sync-source-proof.log`.
+The full 1086-case, PHPT, optimized native-ABI and migration performance results
+above are explicitly pre-sync measurements; they are not relabeled as runs on
+the final integrated executable.
+
+Post-sync integration gates pass 908 workspace tests (two ignored), 221
+shadow-accounting engine tests on each platform, 42 macOS / 88 Linux focused
+cases, and 161 cross-request HTTP responses on each platform. Formatting,
+default builds and the macOS reduced-provider all-targets check pass with zero
+compiler warnings. The final saved executable SHA-256 values are:
+
+- macOS: `9fd91ef8d6f152258985184a759068ca993162350331330a776561ae37b509fe`
+- Linux: `791ca21ae4938a562e120bf008b3c8eb3a8b68c49a946c78eaf059511bc43725`
+
+One additional best-of-five integration comparison reports ns/op below. It compares
+checkpoint 32 before/after the Composer sync, not checkpoint 31/32; these few
+samples do not isolate the cause of timing changes.
+
+| Benchmark | Pre-sync checkpoint 32 | Synced checkpoint 32 |
+| --- | --- | --- |
+| macOS empty opcode loop | 16.28 | 16.98 |
+| macOS operand formatting | 1000.53 | 1005.17 |
+| macOS fileinfo storage/detection | 4229.00 | 4167.65 |
+| macOS fileinfo CDF | 6960.00 | 7040.40 |
+| Linux empty opcode loop | 17.34 | 17.28 |
+| Linux operand formatting | 819.97 | 827.26 |
+| Linux fileinfo storage/detection | 3623.40 | 3602.74 |
+| Linux fileinfo CDF | 6785.57 | 7015.74 |
+
 ### 8. Close the external ABI boundary and enforce it
 
 Move unavoidable ABI operations into small adapters with ownership/lifetime

@@ -120,3 +120,44 @@ pub(super) fn float(output: &mut [u8], value: f64, uppercase: bool) {
         );
     }
 }
+
+// Native strerror_r writes into exclusively owned storage. Unlike strerror's
+// shared buffer, the result can be copied without another worker invalidating it.
+#[allow(unsafe_code)]
+pub(super) fn error_text(errno: c_int) -> Vec<u8> {
+    let _pause = crate::mem::pause();
+    let mut bytes = vec![0u8; 256];
+    loop {
+        let result = unsafe { libc::strerror_r(errno, bytes.as_mut_ptr().cast(), bytes.len()) };
+        if result != libc::ERANGE {
+            break;
+        }
+        let len = bytes
+            .len()
+            .checked_mul(2)
+            .expect("native error text too large");
+        bytes.resize(len, 0);
+    }
+    let len = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    bytes.truncate(len);
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[allow(unsafe_code)]
+    fn owned_error_text_matches_native_error_bytes() {
+        let _locale = super::super::super::locale::locale_lock();
+        for errno in [0, libc::ENOENT, libc::EINVAL, -1, i32::MAX] {
+            // Only this comparison reads strerror's foreign, immediately copied buffer.
+            let expected = unsafe { std::ffi::CStr::from_ptr(libc::strerror(errno)) }
+                .to_bytes()
+                .to_vec();
+            assert_eq!(super::error_text(errno), expected, "errno {errno}");
+        }
+    }
+}

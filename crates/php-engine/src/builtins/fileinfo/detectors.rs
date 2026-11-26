@@ -119,15 +119,11 @@ impl Detector {
 }
 
 /// The magic state must remain valid throughout synchronous detection.
-pub(super) unsafe fn file_buffer(
-    ms: *mut magic_set,
-    file: Option<FileInfo<'_>>,
-    input: &[u8],
-) -> c_int {
-    let flags = unsafe { super::magic_getflags(ms) };
+pub(super) fn file_buffer(ms: &mut magic_set, file: Option<FileInfo<'_>>, input: &[u8]) -> c_int {
+    let flags = { super::magic_getflags(ms) };
     let buffer = Buffer::new(file, input);
     let len = input.len();
-    let encoding_max = unsafe {
+    let encoding_max = {
         (*ms).mode = buffer.mode();
         (*ms).encoding_max
     };
@@ -149,7 +145,7 @@ pub(super) unsafe fn file_buffer(
                 code = Some(c"unknown");
             }
         }
-        if !unsafe {
+        if !{
             probe(
                 ms,
                 &buffer,
@@ -161,7 +157,7 @@ pub(super) unsafe fn file_buffer(
                 &mut result,
             )
         } {
-            unsafe {
+            {
                 rule_probe(
                     ms,
                     &buffer,
@@ -177,17 +173,17 @@ pub(super) unsafe fn file_buffer(
     }
     if matched == 0 {
         matched = 1;
-        result = unsafe { default_output(ms, flags, len) };
+        result = default_output(ms, flags, len);
     }
-    unsafe {
+    {
         super::state::trim_separator(ms);
         result = append_charset(ms, flags, charset, result);
     }
     if result != 0 { result } else { matched }
 }
 
-unsafe fn probe(
-    ms: *mut magic_set,
+fn probe(
+    ms: &mut magic_set,
     buffer: &Buffer<'_>,
     input: &[u8],
     flags: c_int,
@@ -207,7 +203,7 @@ unsafe fn probe(
             continue;
         }
         let status = if matches!(detector, Detector::Cdf) {
-            unsafe { super::cdf::detect(ms, buffer, flags) }
+            super::cdf::detect(ms, buffer, flags)
         } else if let Some((description, mime)) = detector.detect(flags, input, looks_text != 0) {
             let written = unsafe {
                 if flags & MIME_TYPE != 0 {
@@ -228,25 +224,25 @@ unsafe fn probe(
             eprintln!("[try {} {status}]", name.to_string_lossy());
         }
         *matched = status;
-        if status != 0 && unsafe { stop_after_match(ms, flags, result) } {
+        if status != 0 && { stop_after_match(ms, flags, result) } {
             return true;
         }
     }
     false
 }
 
-unsafe fn stop_after_match(ms: *mut magic_set, flags: c_int, result: &mut c_int) -> bool {
+fn stop_after_match(ms: &mut magic_set, flags: c_int, result: &mut c_int) -> bool {
     if flags & CONTINUE == 0 {
         return true;
     }
-    if unsafe { file_separator(ms) } == -1 {
+    if { file_separator(ms) } == -1 {
         *result = -1;
     }
     false
 }
 
-unsafe fn rule_probe(
-    ms: *mut magic_set,
+fn rule_probe(
+    ms: &mut magic_set,
     buffer: &Buffer<'_>,
     input: &[u8],
     flags: c_int,
@@ -256,18 +252,17 @@ unsafe fn rule_probe(
     result: &mut c_int,
 ) {
     if flags & NO_CHECK_SOFT == 0 {
-        let status = unsafe { file_softmagic(&mut *ms, buffer, BINARY_RULE, looks_text) };
+        let status = { file_softmagic(&mut *ms, buffer, BINARY_RULE, looks_text) };
         *matched = status;
         if flags & DEBUG != 0 {
             eprintln!("[try softmagic {status}]");
         }
-        if status != 0 && unsafe { stop_after_match(ms, flags, result) } {
+        if status != 0 && { stop_after_match(ms, flags, result) } {
             return;
         }
     }
     if flags & NO_CHECK_TEXT == 0 {
-        let status =
-            unsafe { super::text::probe(ms, buffer, input, encoding_max, looks_text, flags) };
+        let status = { super::text::probe(ms, buffer, input, encoding_max, looks_text, flags) };
         *matched = status;
         if flags & DEBUG != 0 {
             eprintln!("[try ascmagic {status}]");
@@ -275,7 +270,7 @@ unsafe fn rule_probe(
     }
 }
 
-unsafe fn default_output(ms: *mut magic_set, flags: c_int, len: usize) -> c_int {
+fn default_output(ms: &mut magic_set, flags: c_int, len: usize) -> c_int {
     let description = if flags & MIME_TYPE != 0 {
         if len == 0 {
             c"application/x-empty"
@@ -309,12 +304,7 @@ unsafe fn default_output(ms: *mut magic_set, flags: c_int, len: usize) -> c_int 
     }
 }
 
-unsafe fn append_charset(
-    ms: *mut magic_set,
-    flags: c_int,
-    charset: &CStr,
-    mut result: c_int,
-) -> c_int {
+fn append_charset(ms: &mut magic_set, flags: c_int, charset: &CStr, mut result: c_int) -> c_int {
     if flags & MIME_ENCODING != 0 {
         if flags & MIME_TYPE != 0 && unsafe { file_printf!(ms, c"; charset=".as_ptr()) } == -1 {
             result = -1;

@@ -42,8 +42,8 @@ use super::detectors::{APPLE, CONTINUE, EXTENSION, MIME_ENCODING, MIME_TYPE, NO_
 use super::{buffer::Buffer, groups::file_softmagic, magic_set};
 
 // PCRE2's multiline end anchor also matches just before each LF.
-unsafe fn replace_text_suffix(ms: *mut magic_set, suffix: &[u8]) -> c_int {
-    let Some(bytes) = super::state::output_mut(unsafe { &mut *ms }) else {
+fn replace_text_suffix(ms: &mut magic_set, suffix: &[u8]) -> c_int {
+    let Some(bytes) = super::state::output_mut(&mut *ms) else {
         return -1;
     };
     let len = bytes.len() - 1;
@@ -170,8 +170,8 @@ fn write_details(input: &[c_ulong], output: &mut impl Write) -> io::Result<()> {
 /// # Safety
 /// The magic set and buffer must be live and valid for the duration of
 /// this call. The input is the readable contents of that buffer.
-pub(super) unsafe fn probe(
-    ms: *mut magic_set,
+pub(super) fn probe(
+    ms: &mut magic_set,
     buffer: &Buffer<'_>,
     input: &[u8],
     encoding_max: usize,
@@ -190,7 +190,9 @@ pub(super) unsafe fn probe(
     let input = &input[..len.min(encoding_max)];
     let mut decoded = Vec::new();
     if decoded.try_reserve_exact(input.len()).is_err() {
-        unsafe { file_oomem(ms, input.len().saturating_mul(size_of::<c_ulong>())) };
+        {
+            file_oomem(ms, input.len().saturating_mul(size_of::<c_ulong>()))
+        };
         return -1;
     }
     decoded.resize(input.len(), 0);
@@ -205,7 +207,9 @@ pub(super) unsafe fn probe(
         let mut encoded = Vec::new();
         let capacity = decoded.len().saturating_mul(6);
         if encoded.try_reserve_exact(capacity).is_err() {
-            unsafe { file_oomem(ms, capacity) };
+            {
+                file_oomem(ms, capacity)
+            };
             return -1;
         }
         if encode_text(decoded, &mut encoded).is_none() {
@@ -213,7 +217,7 @@ pub(super) unsafe fn probe(
         }
         const TEXT_RULE: c_int = 0x40;
         let decoded_buffer = buffer.with_contents(&encoded);
-        let result = unsafe { file_softmagic(&mut *ms, &decoded_buffer, TEXT_RULE, looks_text) };
+        let result = { file_softmagic(&mut *ms, &decoded_buffer, TEXT_RULE, looks_text) };
         drop(decoded_buffer);
         need_separator = result != 0;
         if need_separator {
@@ -227,14 +231,14 @@ pub(super) unsafe fn probe(
         return 0;
     }
 
-    let printed = unsafe { super::state::printed_len(ms) } != 0;
+    let printed = { super::state::printed_len(ms) } != 0;
     if flags & (MIME_TYPE | MIME_ENCODING) != 0 {
         if flags & MIME_TYPE != 0 {
             if printed {
                 if flags & CONTINUE == 0 {
                     return 1;
                 }
-                if need_separator && unsafe { file_separator(ms) } == -1 {
+                if need_separator && { file_separator(ms) } == -1 {
                     return rule_result;
                 }
             }
@@ -247,8 +251,8 @@ pub(super) unsafe fn probe(
 
     let mut executable = false;
     if printed {
-        match unsafe { replace_text_suffix(ms, b" text") } {
-            0 => match unsafe { replace_text_suffix(ms, b" text executable") } {
+        match { replace_text_suffix(ms, b" text") } {
+            0 => match { replace_text_suffix(ms, b" text executable") } {
                 0 => {
                     if unsafe { file_printf!(ms, c", ".as_ptr()) } == -1 {
                         return rule_result;

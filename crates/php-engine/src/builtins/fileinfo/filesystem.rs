@@ -6,7 +6,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use super::{Detection, MagicHandle, file_getbuffer, file_reset, with_error_capture};
+use super::{Detection, MagicHandle, file_reset, with_error_capture};
 use crate::{Vm, zval::Zval};
 
 // NUL plus one union VALUETYPE for magic rules that read near the end.
@@ -72,9 +72,9 @@ pub(super) fn classify(vm: &mut Vm, magic: &MagicHandle, path: &[u8], fname: &st
     // Keep the file open through detection so end-relative rules and CDF
     // can read beyond the front buffer using the original descriptor.
     let result = with_error_capture(vm, fname, || {
-        magic.with(|state| unsafe {
-            let result = if file_reset(state, 1) < 0
-                || super::detectors::file_buffer(
+        magic.with(|state| {
+            let success = file_reset(state, 1) >= 0
+                && super::detectors::file_buffer(
                     state,
                     Some(super::buffer::FileInfo {
                         fd: file.as_fd(),
@@ -82,13 +82,8 @@ pub(super) fn classify(vm: &mut Vm, magic: &MagicHandle, path: &[u8], fname: &st
                         size: stat.st_size,
                     }),
                     &bytes[..len],
-                ) < 0
-            {
-                std::ptr::null()
-            } else {
-                file_getbuffer(state)
-            };
-            Detection::capture(state, result)
+                ) >= 0;
+            Detection::capture(state, success)
         })
     });
     result.into_zval(vm, fname, true)
