@@ -25,6 +25,7 @@ pub mod mem;
 pub mod net;
 pub mod object;
 pub mod opcode;
+mod owned_vec;
 pub mod pdo_pool;
 pub mod preload;
 pub mod ps_title;

@@ -1741,6 +1741,154 @@ removed after validation, retaining its isolated build caches. Array bucket,
 index and frame/object storage still require explicit ownership before Counting
 can be removed; Fiber VM/yielder ownership and the final ABI audit remain open.
 
+#### Bucket-buffer checkpoint 37: implementation and verification plan
+
+Replace ArrayBody's Vec<Bucket> with a 32-byte OwnedVec (Vec plus an eight-byte
+epoch/kind descriptor). ArrayBody becomes 144 bytes and ArrayStorage 160; removing
+the old eight-byte ZArray reserve preserves ZArray=160 and ArrayData=168. Other
+inline parents and the checkpoint-36 physical/logical header requests stay intact.
+New allocations, push growth and compaction construct owned buffers directly;
+arbitrary incoming Vec values are never retrospectively claimed or retagged.
+
+Consuming iteration carries a move-only lease with the original pointer/byte
+capacity. Physical Vec/IntoIter destruction precedes lease retirement, including
+Rust unwinding. The iterative array destructor keeps the old std IntoIter stride
+in an owned stack; a parallel excluded Vec holds only lease metadata. This keeps
+the stack's historical PHP requests and forward/subtree cleanup order while
+retaining each bucket charge through its exact original pop.
+
+Extraction cannot simply wrap the iterator: std's old filter/map/collect reuses
+the bucket allocation for entries, and shuffle reuses it again for smaller Zvals.
+OwnedVec applies the same standard-library in-place collection to its controlled
+Vec and transfers the existing descriptor. Equal alignment, divisible nonzero
+element sizes, pointer identity and byte capacity are checked explicitly. A future
+std that stops reusing the allocation must fail these guards/tests instead of
+silently changing provenance. No first-party unsafe SourceIter implementation or
+raw-vector reconstruction is introduced. ArrayEntries is the opaque public
+extraction result; ordinary external Vec snapshots remain separate producers.
+
+Validation includes independent observations for raw/ordinary growth, large
+capacity changes, mixed tables, compaction, COW, entry extraction and 50000-level
+iterative teardown. Dedicated tests verify charge retention after iterator
+exhaustion, same-allocation transformations (including all-filtered empty output),
+payload/producer panic cleanup, excluded/retired-request growth, and DFS pop order.
+Run the full local, workspace, warm-cache and relevant PHPT gates on the optimized
+binary, plus Linux optimized tests and measured CPU/model/RSS comparisons against
+checkpoint 36. Hash-index/cursor/other allocation families, the global hook,
+Fiber ownership and the ABI audit remain open; this checkpoint is not completion.
+
+The initial per-item builder passed compatibility gates but a 1024-bucket COW
+benchmark exposed 24% macOS / 59% Linux regressions. The builder now reserves its
+buffer before callbacks and uses std Vec::extend under the allocation-update
+unwind guard, retaining the standard bulk/TrustedLen path. Empty/ZST sources
+keep the push path to avoid arming a marker without a real buffer allocation.
+Initial logs/binaries are archived separately under stage37-pre-bulk-extend-fix;
+final evidence is regenerated after this correction.
+
+Final macOS gates pass: zero-warning release/default/reduced-provider checks;
+246 shadow-enabled engine tests, 928 workspace tests with two ignored, 1094
+matching local differential cases and 185 byte-identical cold/warm HTTP responses.
+The new PHP lifecycle case matches all 3249
+bytes and exit 0. The default release executable SHA-256 is
+`5f8b10904acc77bf8785071ec198db6da4ec99ca4610cdeb73248f2b82bcb8e5`.
+
+Per-test PHPT comparisons against the saved checkpoint-36 executable:
+
+| Suite | Checkpoint 36 pass/fail/skip/stale | Checkpoint 37 pass/fail/skip/stale |
+| --- | ---: | ---: |
+| standard array | 826/17/9/0 | 827/16/9/0 |
+| SPL | 795/5/2/1 | 795/5/2/1 |
+| Zend | 5271/32/130/3 | 5270/33/130/3 |
+
+SPL's 803 verdicts are identical. The only array change is random array_rand.phpt.
+Zend's only changes are the known random-output tests
+attributes/deprecated/constants/value_unknown_at_compile_time_001.phpt,
+attributes/deprecated/message_004.phpt and
+type_coercion/float_to_int/non-rep-float-as-int-extra1.phpt (rand(40,42) in its
+diagnostic string). No deterministic new failure was found across 7091 cases.
+
+Two sequential macOS best-of-five CPU pairs, ns/iteration:
+
+| Benchmark | Checkpoint 36, pairs 1 / 2 | Checkpoint 37, pairs 1 / 2 |
+| --- | ---: | ---: |
+| empty_loop | 16.20 / 16.86 | 16.11 / 16.14 |
+| func_call | 150.02 / 148.53 | 147.72 / 149.98 |
+| array_access | 53.94 / 53.90 | 54.86 / 56.21 |
+| array_write | 75.88 / 76.33 | 77.29 / 76.87 |
+| reference_array_write | 121.32 / 120.83 | 122.44 / 122.98 |
+| prop_access | 56.37 / 55.83 | 55.75 / 55.80 |
+| prop_write | 73.24 / 72.16 | 73.77 / 72.91 |
+| prop_dimension_write | 185.83 / 186.49 | 188.74 / 187.79 |
+| dynamic_prop_write | 100.45 / 101.28 | 101.33 / 103.07 |
+| gc_cycles | 2884.90 / 2888.60 | 2885.25 / 2888.95 |
+| array_gc_cycles | 1566.25 / 1558.15 | 1576.80 / 1580.05 |
+| fiber_switch | 576.89 / 577.52 | 583.19 / 582.17 |
+| string_bitwise | 400.87 / 398.71 | 404.50 / 410.64 |
+| integer_string | 85.95 / 86.00 | 86.69 / 86.82 |
+
+Most targeted/control differences are about 0–2%; the second array-read pair is
+about 4% slower. These finite samples do not establish performance neutrality.
+The separate pre-gate 1024-bucket COW check after the bulk-extension correction
+is 6236.90/6297.20 before versus 6239.10/6236.80 after, with empty-loop controls
+16.11/16.11 versus 16.15/16.10. The initial 24% macOS regression is no longer
+present in those samples.
+
+Three ordinary memory-probe runs preserve every checkpoint-36 modeled tuple
+(four rows of live/peak/real-peak/after-release values listed above). macOS RSS
+ranges overlap: 42516480–42680320 bytes before, 42483712–42614784 after. A
+separate 50000-level teardown probe preserves `9200000:48:9202576:12599296`
+(live delta, released delta, peak delta, real peak), but RSS increases from
+47562752–47710208 to 50167808–50511872 bytes, about 2.3–2.8 MiB. Excluding lease
+bookkeeping from PHP usage does not remove its actual process-memory cost.
+
+Final Linux release and optimized shadow builds have zero warnings. All 246
+engine tests and 185 cold/warm HTTP responses pass. Of 132 focused comparisons,
+131 match the pinned Linux PHP; strcmp_sprintf_scanf.php retains its byte-identical
+checkpoint-36 discrepancy (strcmp magnitude 32 versus 1). All 17 optimized native
+ABI tests also pass on macOS. Six repeat harness checks per version reproduce
+pass/fail changes in all four random PHPT cases; verbose first differences are
+sampled keys, Prefix-a/b, value-a/b and exponent 40/41/42, respectively.
+
+One sequential Linux best-of-five CPU pair, ns/iteration:
+
+| Benchmark | Checkpoint 36 | Checkpoint 37 |
+| --- | ---: | ---: |
+| empty_loop | 17.85 | 18.02 |
+| func_call | 147.95 | 148.12 |
+| array_access | 57.44 | 56.54 |
+| array_write | 81.11 | 81.11 |
+| reference_array_write | 120.25 | 119.41 |
+| prop_access | 53.79 | 56.81 |
+| prop_write | 74.09 | 74.52 |
+| prop_dimension_write | 185.82 | 192.18 |
+| dynamic_prop_write | 96.80 | 96.19 |
+| gc_cycles | 2765.71 | 2784.12 |
+| array_gc_cycles | 1586.81 | 1568.62 |
+| fiber_switch | 584.95 | 586.43 |
+| string_bitwise | 369.96 | 371.11 |
+| integer_string | 79.48 | 81.54 |
+
+The post-gate 1024-bucket COW pairs are macOS 6393.60/6428.70 before versus
+6335.30/6336.60 after (empty-loop controls 16.82/16.42 versus 17.30/17.53).
+Linux is 4852.31/4893.19 before versus 5715.06/5482.76 after (controls
+17.75/17.81 versus 17.75/17.55). Thus std bulk extension recovers the macOS
+regression; Linux remains about 12–18% slower on this large-COW workload instead
+of the initial 59%. That residual cost is not hidden by the small-array probes.
+These samples are not a general performance bound.
+
+Linux's four ordinary modeled memory tuples match before/after over three runs,
+including the platform's empty-array row 1568488/1568500/4194304/0. Peak RSS
+ranges are 51904512–51920896 bytes before and 51949568–51998720 after. The deep
+probe's tuple also remains identical (`9200000:0:9202528:12587008`); its RSS ranges
+overlap at 59097088–59117568 before and 59097088–59113472 after. This does not
+negate the separate macOS deep-teardown RSS increase. Saved Linux executable
+SHA-256: `16dac86912a7d6223e65a58cfda23f38879a837f3e121dfa2595608ce7b8aa11`.
+Logs, probes, old/new bulk measurements and the archived pre-fix binary are in
+`target/safe-kernel/stage37-*`. The temporary test container is removed after
+verification, retaining the isolated build caches. The full goal remains active:
+hash-index/cursor and other allocation families, Fiber ownership, and the final
+ABI exception audit still need implementation and verification.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

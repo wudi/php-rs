@@ -5,7 +5,7 @@ use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::{arg, has_arg};
-use crate::array::{Key, ZArray};
+use crate::array::{ArrayEntries, Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::{to_long, truthy};
@@ -513,7 +513,7 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => return Zval::Null,
     };
     let _alone = arr_rc == 1;
-    let (entries, cursor_map): (Vec<(Key, Zval)>, Vec<u32>) = {
+    let (entries, cursor_map): (ArrayEntries, Vec<u32>) = {
         let cur = r.borrow();
         let Zval::Arr(a) = &*cur else {
             return Zval::Null;
@@ -2120,15 +2120,15 @@ fn shuffle(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(r) = ref_arr(args, 0) else {
         return Zval::Bool(true);
     };
-    let mut vals: Vec<Zval> = match with_ref_array(&r, |a| a.take_entries()) {
-        Some(e) => e.into_iter().map(|(_, v)| v).collect(),
+    let mut vals = match with_ref_array(&r, |a| a.take_entries()) {
+        Some(e) => e.map_in_place(|(_, v)| v),
         None => return Zval::Bool(true),
     };
     let mut src = super::random::GlobalEngine;
     if !super::random::shuffle_values(vm, &mut src, &mut vals) {
         return Zval::Null;
     }
-    with_ref_array(&r, |a| *a = ZArray::from_list(vals));
+    with_ref_array(&r, |a| *a = ZArray::from_owned_list(vals));
     Zval::Bool(true)
 }
 

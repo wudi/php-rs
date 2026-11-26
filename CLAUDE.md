@@ -175,8 +175,15 @@ Cross-cutting details:
   its eight-byte header ticket outside the replaceable table. COW reserves a new
   header before bucket cloning, including weak-only header disassociation.
   Bare ZArray stays 160 bytes for inline fields; physical owned headers gain
-  eight bytes of Rust metadata while PHP charges stay 176/160 bytes. Bucket and
-  index allocations still need explicit owners before removing the global hook.
+  eight bytes of Rust metadata while PHP charges stay 176/160 bytes.
+  Bucket buffers now use `OwnedVec`; its eight-byte allocation descriptor replaces
+  the former table reserve, preserving the 160-byte ZArray and 168-byte owning
+  descriptor. Extracted `ArrayEntries` retain their allocation through std's
+  in-place collection, including shuffle's conversion to smaller values. A
+  consuming iterator keeps its charge until physical release. Deep destruction
+  keeps the original 32-byte iterator stride in its owned DFS stack, with lease
+  bookkeeping excluded from PHP charges. Index/cursor/other storage remains
+  transitional; see the migration plan for the independent-observer gates.
 - Request accounting uses the safe explicit-state model in `mem/heap_model.rs`.
   The counting global allocator remains transitional for unmigrated allocations.
   Reference headers use a move-only four-byte ticket; fixed-size small headers
