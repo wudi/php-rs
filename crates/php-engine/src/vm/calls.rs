@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use super::objects::MethodLookup;
 use super::{Call, Frame, Vm, fflags};
+use crate::args::ArgumentValues;
 use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::class::ClassEntry;
 use crate::compile::expr::{
@@ -2202,9 +2203,9 @@ impl Vm {
                 // only a constructor frame keeps its args alive; an extra clone
                 // here would postpone the args' release past `$this`'s
                 let ctor_args = if self.frames[idx].ctor_this.is_some() {
-                    self.frames[idx].args.to_vec()
+                    self.frames[idx].args.to_values()
                 } else {
-                    Vec::new()
+                    ArgumentValues::default()
                 };
                 // `zend_vm_stack_free_args` runs before `OBJ_RELEASE(call->This)`
                 // (zend_vm_def.h:4145-4152), and Frame drops `this` before `args`
@@ -3800,7 +3801,20 @@ impl Vm {
     }
 
     /// Invoke a prepared call with positional args, running to completion.
-    pub fn invoke_call(&mut self, mut call: Call, args: Vec<Zval>) -> Option<Zval> {
+    pub fn invoke_call(&mut self, call: Call, args: Vec<Zval>) -> Option<Zval> {
+        self.invoke_call_args(call, args)
+    }
+
+    /// Keep an explicitly owned snapshot alive through positional preparation.
+    pub(crate) fn invoke_call_values(&mut self, call: Call, args: ArgumentValues) -> Option<Zval> {
+        self.invoke_call_args(call, args)
+    }
+
+    fn invoke_call_args(
+        &mut self,
+        mut call: Call,
+        args: impl IntoIterator<Item = Zval>,
+    ) -> Option<Zval> {
         // zend_call_function refuses a call while an OOM is pending, even
         // before the allocating opcode has published its delayed error, and
         // does not enter another PHP call once one has been handled.
@@ -3862,12 +3876,30 @@ impl Vm {
 
     /// Call a method function on an object (destructors, magic methods).
     pub fn call_method_func(&mut self, o: ZObj, f: Rc<Func>, args: Vec<Zval>) -> Option<Zval> {
+        self.call_method_func_args(o, f, args)
+    }
+
+    pub(crate) fn call_method_func_values(
+        &mut self,
+        o: ZObj,
+        f: Rc<Func>,
+        args: ArgumentValues,
+    ) -> Option<Zval> {
+        self.call_method_func_args(o, f, args)
+    }
+
+    fn call_method_func_args(
+        &mut self,
+        o: ZObj,
+        f: Rc<Func>,
+        args: impl IntoIterator<Item = Zval>,
+    ) -> Option<Zval> {
         let mut call = Call::new(f.clone());
         call.called_scope = Some(o.ce().clone());
         if !f.is_static() || crate::builtins::ffi::wants_this(&f) {
             call.this = Some(o);
         }
-        self.invoke_call(call, args)
+        self.invoke_call_args(call, args)
     }
 
     /// `call_method_func` when the argument list has string keys.

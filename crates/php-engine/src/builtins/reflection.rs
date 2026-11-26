@@ -1829,8 +1829,8 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut CallArgs, variadic: bool) ->
         }
     };
     let mut named_params = None;
-    let call_args: Vec<Zval> = if variadic {
-        args.slice(1..).to_vec()
+    let call_args = if variadic {
+        args.slice(1..).to_values()
     } else {
         match arg(args, 1) {
             // `zend_call_function` receives the array as named_params and
@@ -1841,7 +1841,7 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut CallArgs, variadic: bool) ->
                 {
                     named_params = Some(a.clone());
                 }
-                a.map_entries(|_, value| value.clone())
+                a.map_entries_owned(|_, value| value.clone())
             }
             v => {
                 vm.arg_error(
@@ -1889,10 +1889,10 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut CallArgs, variadic: bool) ->
                 .and_then(|fr| fr.named_extra.as_ref())
                 .is_some_and(|n| !n.is_empty())
         {
-            let packed = vm.with_extra_named(&call_args);
+            let packed = vm.with_extra_named(call_args.iter());
             return vm.invoke_call_named(call, &packed).unwrap_or(Zval::Null);
         }
-        return vm.invoke_call(call, call_args).unwrap_or(Zval::Null);
+        return vm.invoke_call_values(call, call_args).unwrap_or(Zval::Null);
     }
     let Some(o) = obj else {
         vm.throw_error(
@@ -1920,12 +1920,13 @@ fn reflection_method_invoke(vm: &mut Vm, args: &mut CallArgs, variadic: bool) ->
             .and_then(|fr| fr.named_extra.as_ref())
             .is_some_and(|n| !n.is_empty())
     {
-        let packed = vm.with_extra_named(&call_args);
+        let packed = vm.with_extra_named(call_args.iter());
         return vm
             .call_method_func_named(o, f, &packed)
             .unwrap_or(Zval::Null);
     }
-    vm.call_method_func(o, f, call_args).unwrap_or(Zval::Null)
+    vm.call_method_func_values(o, f, call_args)
+        .unwrap_or(Zval::Null)
 }
 fn rm_get_closure(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(f) = get_func(&this(vm)) else {
@@ -2087,7 +2088,8 @@ fn rf_invoke(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     let packed = vm.with_extra_named(args);
                     vm.invoke_call_named(call, &packed).unwrap_or(Zval::Null)
                 } else {
-                    vm.invoke_call(call, args.to_vec()).unwrap_or(Zval::Null)
+                    vm.invoke_call_values(call, args.to_values())
+                        .unwrap_or(Zval::Null)
                 }
             }
             None => Zval::Null,
@@ -2103,7 +2105,7 @@ fn rf_invoke(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 vm.invoke_call_named(Call::new(f), &packed)
                     .unwrap_or(Zval::Null)
             } else {
-                vm.invoke_call(Call::new(f), args.to_vec())
+                vm.invoke_call_values(Call::new(f), args.to_values())
                     .unwrap_or(Zval::Null)
             }
         }

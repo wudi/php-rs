@@ -3,6 +3,7 @@ use super::{
     abi::*,
     runtime::{self, Process, Request, Resource},
 };
+use crate::args::ArgumentValues;
 use crate::array::ArrayHandle;
 use crate::array::{Key, ZArray};
 use crate::extension::{ProcessContext, RequestState};
@@ -50,7 +51,7 @@ pub(super) struct Context {
     pub module: &'static NativeModule,
     state: Option<Rc<RequestState>>,
     request: Option<Rc<Request>>,
-    args: Vec<Zval>,
+    args: ArgumentValues,
     argument_count: u32,
     this: Option<ZObj>,
     values: HashMap<Value, Zval>,
@@ -67,7 +68,7 @@ impl Context {
             module,
             state: None,
             request: None,
-            args: Vec::new(),
+            args: ArgumentValues::default(),
             argument_count: 0,
             this: None,
             values: HashMap::new(),
@@ -81,7 +82,7 @@ impl Context {
         vm: &mut Vm,
         module: &'static NativeModule,
         data: Option<(Rc<RequestState>, Rc<Request>)>,
-        args: Vec<Zval>,
+        args: ArgumentValues,
         phase: Phase,
     ) -> Self {
         let this = if phase == Phase::Function {

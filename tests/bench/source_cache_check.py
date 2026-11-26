@@ -92,6 +92,7 @@ CORPUS = (
     'arrays/owned_callback_snapshots.php', 'random/owned_shuffle_snapshot.php',
     'arrays/owned_nested_snapshots.php', 'arrays/owned_sort_snapshots.php',
     'strings/owned_argument_buffers.php', 'functions/owned_argument_snapshots.php',
+    'reflection/owned_invocation_snapshots.php', 'reflection/owned_constructor_arguments.php',
     'exceptions/owned_trace_prefix.php',
     'reflection/default_value_format.php', 'reflection/trait_aliases.php',
     'reflection/interface_order.php', 'closures/fcc_constexpr.php',

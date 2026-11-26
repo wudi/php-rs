@@ -3149,6 +3149,175 @@ remaining producers, raw-next/global interception, Fiber ownership and the final
 narrow ABI audit/compiler enforcement still gate overall completion. This
 checkpoint does not remove Counting or certify an unsafe-free kernel.
 
+#### Callback argument checkpoint 45: ownership and validation
+
+Move native Context's private argument snapshot to ArgumentValues and create it
+with Arguments::to_values at dispatch. Its buffer remains an ordinary charged
+PHP allocation when copied outside pause; the old Vec was allocator-tracked,
+not excluded. Context itself lives on the Rust stack and is opaque to the C ABI.
+Keep get_arg's PHP copies, cached original argument count, zero-argument frame
+reservation, active frame identity, API busy guard and callback teardown order.
+This change does not justify Context's raw VM/context pointers as ABI exceptions.
+
+Let positional invocation consume either the existing Vec API or an owned-values
+bridge through the same private implementation. Retain the source iterator and
+buffer lease through all by-reference warnings/wrapping and release them before
+entering the callee, exactly as Vec's consuming iteration does. Keep the old
+early-OOM/bailout checks and argument/call destruction order. Reflection function
+and method positional snapshots use the owned bridge; named branches still make
+and retain their existing copies. Method array projection stays in native order.
+The constructor cleanup snapshot likewise becomes owned, remaining alive across
+frame-argument destruction, frame removal and promoted-property assignments.
+
+Do not grow Call or Frame layouts in this step. Call.args and Frame.slots still
+need a coordinated owned-buffer transfer and parent-layout/accounting proof.
+Legacy Vec entry points remain explicit migration debt, rather than retroactively
+adopting their buffers. Their eventual migration and Counting/raw-next removal
+remain required for completion.
+
+Verify native argument reads and reference updates after callback suspension,
+two out-of-order fiber resumes, exception cleanup and payload destruction. Add
+focused reference-backed Reflection invocation and builtin-constructor cleanup
+cases; compare native-extension snapshots with the previous executable using
+the same compiled fixture. Run independent accounting/shadow, optimized native
+ABI, workspace/reduced-provider/differential/HTTP checks, relevant PHPT suites,
+two same-path CPU pairs per platform and complete callback-memory/finite-limit
+comparisons. No default physical allocation is to be relabeled as excluded.
+
+Implemented without changing Call, Frame or the external ABI layouts. Context's
+private argument field now retains the snapshot's buffer owner; process/request/
+cleanup/INI contexts use an empty owner. The shared private invocation helpers
+preserve the legacy Vec API and its early checks while accepting owned values
+without conversion or a second copy. Both Reflection method interfaces now use
+owned snapshots, including the existing otherwise-unused copy held during named
+invocation. Constructor cleanup retains its snapshot through frame retirement
+and promoted-property assignment. No pre-existing Vec buffer is reclassified.
+
+Validation passes 281 independent-accounting engine tests per platform, 956
+workspace tests (2 ignored), 1108 local differential cases and all 227 warm HTTP
+responses per platform. All 28 focused macOS cases match the pinned reference.
+Linux's 148-case focus has 147 matches and the unchanged strcmp 32-versus-1
+result. All 18 optimized native ABI tests pass on both platforms; Linux runs
+them with the shadow observer enabled. Eight relevant compilation logs have
+zero warnings, including reduced-provider checks. Finite-limit comparison
+against checkpoint 44 covers 90 cases per platform: 73 successful runs and 17
+identical fatal exits, comparing complete merged output and exit codes. The
+additional 18 cases cover Reflection function/method and native callback
+snapshot paths at 128/3073/16385 inputs and two source-first limits.
+
+The new C fixture retains argument handles across a PHP callback that suspends,
+then reads them again after two fibers resume out of nesting order. Clearing
+the original source objects and collecting cycles does not release their retained
+arguments early; reference updates are visible through both handles. Cached
+argument counts remain 4 and 3. Exception cleanup prints the catch marker before
+the temporary payload destructor. Both saved binaries produce the same complete
+75-byte result with the same compiled fixture on each platform. This is an
+old/new native-ABI comparison, not a claim that stock PHP loads this custom ABI.
+
+Six PHPT suites cover 8842 cases per binary. All aggregate counts are identical;
+only deprecated class-constant value_unknown_at_compile_time_001 and message_004
+swap pass/fail verdicts. Three extra runs per binary show the first difference
+confined to the randomly chosen a/b suffix on both old and new binaries. No new
+deterministic failure was found. All array/SPL/strings/Reflection/mbstring
+verdicts are identical.
+
+PHPT results (pass/fail/skip/stale):
+
+| Suite | Cases | Checkpoint 44 | Checkpoint 45 |
+|---|---|---|---|
+| array | 852 | 827/16/9/0 | 827/16/9/0 |
+| spl | 803 | 795/5/2/1 | 795/5/2/1 |
+| zend | 5436 | 5270/33/130/3 | 5270/33/130/3 |
+| strings | 756 | 692/9/55/0 | 692/9/55/0 |
+| reflection | 544 | 533/3/8/0 | 533/3/8/0 |
+| mbstring | 451 | 424/17/10/0 | 424/17/10/0 |
+
+Both platforms use two sequential CPU pairs at the same canonical executable
+path, best of five ns/iteration. Each cell gives the first and second pair.
+macOS atomically replaces the executable; Linux copies into the container
+canonical path. Both candidates are restored and hash-verified afterwards.
+
+| Benchmark | macOS 44 | macOS 45 | Linux 44 | Linux 45 |
+|---|---|---|---|---|
+| empty_loop | 16.29 / 16.15 | 15.75 / 15.73 | 19.36 / 18.33 | 17.14 / 17.13 |
+| func_call | 147.39 / 147.86 | 145.26 / 146.03 | 146.83 / 147.43 | 145.59 / 147.23 |
+| array_access | 56.37 / 56.28 | 53.74 / 55.51 | 55.47 / 54.71 | 55.34 / 55.57 |
+| array_write | 78.55 / 77.02 | 73.67 / 73.85 | 80.23 / 79.40 | 79.39 / 79.42 |
+| reference_array_write | 122.10 / 121.64 | 119.46 / 119.60 | 114.62 / 114.92 | 113.71 / 113.85 |
+| prop_access | 54.11 / 55.32 | 53.04 / 56.40 | 56.32 / 57.44 | 54.76 / 54.81 |
+| prop_write | 72.99 / 72.37 | 71.08 / 72.25 | 75.33 / 76.01 | 75.44 / 76.99 |
+| prop_dimension_write | 189.20 / 188.82 | 189.60 / 189.93 | 188.25 / 186.87 | 183.42 / 182.44 |
+| dynamic_prop_write | 99.69 / 100.56 | 100.74 / 101.01 | 97.36 / 97.21 | 95.91 / 97.00 |
+| gc_cycles | 2883.20 / 2886.60 | 2895.70 / 2896.80 | 2706.66 / 2706.26 | 2709.55 / 2728.95 |
+| array_gc_cycles | 1621.20 / 1620.60 | 1593.85 / 1603.50 | 1580.27 / 1586.47 | 1586.66 / 1580.24 |
+| fiber_switch | 599.37 / 605.68 | 603.80 / 602.49 | 602.36 / 614.16 | 610.67 / 612.38 |
+| string_bitwise | 413.75 / 417.60 | 418.54 / 414.55 | 355.02 / 354.02 | 358.48 / 357.55 |
+| integer_string | 88.69 / 88.43 | 87.74 / 86.92 | 76.32 / 76.47 | 76.85 / 77.55 |
+| array_hash_access | 52.63 / 54.92 | 55.70 / 52.47 | 52.71 / 54.72 | 56.66 / 54.67 |
+| array_hash_cow | 7899.00 / 7932.80 | 7408.80 / 7445.00 | 7846.34 / 7803.56 | 7759.22 / 7676.23 |
+| array_hash_create | 315.56 / 312.09 | 306.18 / 308.86 | 299.04 / 298.17 | 301.19 / 301.24 |
+| array_bucket_cow | 6275.90 / 6288.20 | 6018.40 / 6035.90 | 5373.34 / 5506.41 | 5502.03 / 5392.77 |
+| array_cursor_splice | 49014.90 / 48961.00 | 48916.50 / 49019.60 | 27507.48 / 27919.18 | 28084.45 / 27913.71 |
+| array_values_snapshot | 7763.80 / 7772.10 | 7514.00 / 7507.70 | 7514.40 / 7532.73 | 7554.51 / 7552.35 |
+| json_snapshot | 6069.60 / 6016.40 | 6015.20 / 5936.50 | 4681.56 / 4700.75 | 4768.68 / 4723.42 |
+| array_splice_replacement | 8197.50 / 8123.00 | 8122.50 / 8126.00 | 6959.47 / 7045.27 | 7029.60 / 6979.72 |
+| array_local_snapshots | 31616.00 / 31464.00 | 31700.50 / 31734.00 | 27917.37 / 27905.23 | 28059.00 / 27749.95 |
+| array_shuffle_snapshot | 2339.00 / 2343.50 | 2298.00 / 2297.50 | 2176.48 / 2126.21 | 2167.54 / 2160.21 |
+| bounded_trace_snapshot | 9026.00 / 8825.00 | 8978.00 / 9067.00 | 8621.30 / 8629.55 | 8660.09 / 8632.38 |
+| array_nested_map | 22054.00 / 22013.00 | 21875.00 / 21848.00 | 21490.64 / 21575.02 | 21547.81 / 21489.68 |
+| array_sort_snapshots | 44935.00 / 44855.00 | 44249.00 / 43932.00 | 41755.26 / 41939.68 | 42346.56 / 42551.73 |
+| array_set_snapshots | 344102.00 / 339204.00 | 343294.00 / 342282.00 | 259124.87 / 259573.55 | 260093.56 / 260609.74 |
+| array_multisort_snapshots | 17431.00 / 17316.00 | 17066.00 / 17076.00 | 16926.63 / 16908.47 | 17210.89 / 17106.43 |
+| argument_snapshot_format | 8140.00 / 8170.50 | 7812.00 / 7928.00 | 6969.81 / 6899.56 | 7002.64 / 7032.54 |
+| argument_variadic_copy | 2427.40 / 2435.80 | 2362.40 / 2374.90 | 2125.11 / 2131.79 | 2123.23 / 2133.55 |
+| argument_reflection_calls | 10259.00 / 10326.33 | 10112.00 / 10195.67 | 9519.07 / 9461.25 | 9478.54 / 9335.37 |
+
+Peak process RSS ranges across three runs per binary (bytes):
+
+| Probe | macOS 44 | macOS 45 | Linux 44 | Linux 45 |
+|---|---|---|---|---|
+| array | 42663936–42729472 | 42418176–42713088 | 51412992–51466240 | 51298304–51429376 |
+| deep | 49758208–49889280 | 49692672–49840128 | 58576896–58597376 | 58421248–58462208 |
+| hash_deep | 57819136–57950208 | 57753600–57982976 | 67375104–67403776 | 67244032–67350528 |
+| cursor | 82378752–82575360 | 82116608–82264064 | 76808192–76836864 | 76627968–76697600 |
+| snapshot | 26329088–26378240 | 26279936–26460160 | 42041344–42160128 | 41984000–42008576 |
+| callback | 26083328–26099712 | 25772032–25952256 | 42037248–42049536 | 41959424–41967616 |
+| nested | 29933568–30310400 | 29900800–30048256 | 41385984–41414656 | 41320448–41336832 |
+| argument | 31588352–31883264 | 31457280–31784960 | 44822528–44859392 | 44695552–44744704 |
+| callback_argument | 32178176–32702464 | 32178176–32276480 | 47624192–47681536 | 47538176–47558656 |
+
+All 108 complete PHP-memory outputs match checkpoint 44 (9 probes × 3 runs ×
+2 binaries × 2 platforms); all samples are checked, not only their first run.
+The ninth probe runs inside the compiled native fixture with 0/1/17/129/8193
+extra arguments. Its callback invokes ReflectionFunction::invoke and both
+ReflectionMethod positional interfaces, then clears the source array and
+collects cycles. Usage and peak readings are captured before, during and after
+these calls, plus result/release deltas. Each section resets its peak. The
+existing eight probes retain their previously corrected variadic reindexing.
+Excluded metadata and overlapping RSS samples do not establish process-memory
+bounds or zero ownership overhead.
+
+Saved/tested release SHA-256: macOS `eeb86b3d9108b94e8102c030676a2e0bc585e2a3967de5e9a86481fa5a6e1735`; Linux `a27e7f0961f25bb2b6dca561bb2569d9ea32353e67fa42bf68b954d3f104ddd7`.
+
+The new combined Reflection invocation benchmark is 1.4/1.3% faster in the macOS
+pairs and 0.4/1.3% faster in Linux samples. Ordinary calls are 1.4/1.2% faster on
+macOS and 0.8/0.1% faster on Linux. Fiber switching varies from 0.7% slower to
+0.5% faster on macOS and 1.4% slower to 0.3% faster on Linux. Linux string bitwise,
+integer conversion, hash construction, sorting and multisort include small
+repeatable regressions of roughly 1–1.7%; the formatter is 0.5/1.9% slower there.
+All samples, including noisy controls, are retained. They do not establish general
+performance neutrality, assign causal gains to ownership or demonstrate recovery
+of previous checkpoints' regressions.
+
+Logs, native fixture checks, finite-limit sources, repeated PHPT details,
+matched-path CPU samples and binaries remain under target/safe-kernel/stage45-*.
+The isolated Docker container is removed after restoration/hash verification;
+Cargo/target cache volumes remain. The existing raw Context/VM/process pointers
+and ABI scope still need their separate lifetime audit. Call.args/Frame.slots,
+other callback collections and input/string/object/frame producers, startup
+calibration, raw-next/Counting removal, safe Fiber ownership and final narrow
+ABI compiler enforcement remain required for overall completion.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

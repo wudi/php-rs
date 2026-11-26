@@ -136,6 +136,12 @@ Cross-cutting details:
   their producers migrate; no retrospective charge is inferred. Original
   argument-buffer capacity stays charged, while the extra Rust ownership
   metadata is untracked. `Call.args` remains the Vec used to prepare a call.
+  Native Context snapshots and Reflection positional invocations retain owned
+  argument values through callbacks; the owned invocation bridge shares the
+  legacy Vec entry point's preparation and source-buffer release order.
+  Constructor cleanup snapshots remain alive until after frame retirement and
+  promoted-property assignment. These transfers do not exempt native Context's
+  raw VM/context pointers from the remaining ownership audit.
   `args`, `slot`, `vm::calls` and `builtins::exif` also forbid unsafe code.
 - Writable frame paths resolve `vm::location::Slot::Frame` by an argument-store
   Weak identity and slot index on each access. The identity allocates only when
