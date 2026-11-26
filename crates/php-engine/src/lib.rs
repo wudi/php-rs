@@ -16,6 +16,7 @@ pub mod constexpr;
 pub mod extension;
 pub mod func;
 mod glob;
+mod heap_allocation;
 #[cfg(feature = "jit")]
 pub mod jit;
 pub mod mem;

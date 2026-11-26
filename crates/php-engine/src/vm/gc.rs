@@ -1465,7 +1465,7 @@ mod request_reset_tests {
     }
 
     #[test]
-    fn graph_headers_are_released_before_callback_visible_accounting() {
+    fn graph_weak_headers_do_not_retain_reference_payload_charges() {
         crate::mem::calibrate();
         let baseline = crate::mem::usage_now();
         let graph = Graph::default();
@@ -1474,7 +1474,7 @@ mod request_reset_tests {
         let retained = crate::mem::usage_now();
         assert!(retained > baseline);
         drop(reference);
-        assert_eq!(crate::mem::usage_now(), retained);
+        assert_eq!(crate::mem::usage_now(), baseline);
         graph.clear();
         assert_eq!(crate::mem::usage_now(), baseline);
     }

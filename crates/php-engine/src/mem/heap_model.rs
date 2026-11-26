@@ -1,0 +1,447 @@
+//! Allocation-free Zend heap-model arithmetic over an explicit state value.
+//!
+//! A bank belongs to one worker/request. Reads and mutations use this value
+//! directly; neither an allocator callback nor a shadow comparison selects a
+//! different ambient bank. Page size and infallible-allocation mode are the
+//! only execution-context inputs, supplied by the parent adapter.
+#![forbid(unsafe_code)]
+
+use super::{INFALLIBLE, real_page};
+
+pub(super) const SMALL_BYTES_I: usize = 0;
+pub(super) const LARGE_PAGES_I: usize = 1;
+pub(super) const HUGE_BYTES_I: usize = 2;
+pub(super) const CHUNKS_I: usize = 3;
+pub(super) const FREE_PAGES_I: usize = 4;
+pub(super) const TAIL_FREE_I: usize = 5;
+pub(super) const TAIL_PTR_I: usize = 6;
+pub(super) const PEAK_I: usize = 7;
+pub(super) const REAL_PEAK_I: usize = 8;
+pub(super) const LIMIT_I: usize = 9;
+pub(super) const OVERFLOW_I: usize = 10;
+pub(super) const HARD_TRIED_I: usize = 11;
+pub(super) const BASE_I: usize = 12;
+pub(super) const BASE_REAL_I: usize = 13;
+pub(super) const N: usize = 14;
+pub(super) const PAGE: usize = 4096;
+/// Zend maps small/large runs in 2 MiB chunks, reserving the first page.
+pub(super) const CHUNK: usize = 2 * 1024 * 1024;
+pub(super) const CHUNK_PAGES: usize = CHUNK / PAGE - 1;
+pub(super) const MAX_SMALL: usize = 3072;
+pub(super) const MAX_LARGE: usize = CHUNK - PAGE;
+/// A zend_string header and its trailing NUL, absent from a Rust byte buffer.
+pub(super) const ZEND_OVERHEAD: usize = 25;
+/// Retain the existing compatibility scale: Rust zvals/hash slots occupy
+/// roughly twice Zend's space. Large/huge payloads are charged in full.
+pub(super) const SMALL_SCALE: usize = 2;
+/// Reference startup usage and occupied pages used by legacy calibration.
+pub(super) const REF_BASE: usize = 489_000;
+pub(super) const REF_BASE_PAGES: usize = 164;
+
+#[derive(Clone, Copy)]
+pub(super) struct Model {
+    pub(super) values: [usize; N],
+}
+
+impl Model {
+    pub(super) const fn new() -> Self {
+        let mut values = [0; N];
+        values[LIMIT_I] = usize::MAX;
+        values[BASE_I] = REF_BASE;
+        values[BASE_REAL_I] = CHUNK;
+        Self { values }
+    }
+
+    fn add(&mut self, index: usize, bytes: usize) {
+        self.values[index] = self.values[index].wrapping_add(bytes);
+    }
+    fn sub(&mut self, index: usize, bytes: usize) {
+        self.values[index] = self.values[index].saturating_sub(bytes);
+    }
+    pub(super) fn peak_usage(&self) -> usize {
+        self.values[PEAK_I].max(self.usage())
+    }
+    pub(super) fn peak_real_usage(&self) -> usize {
+        self.values[REAL_PEAK_I].max(self.real_usage())
+    }
+    pub(super) fn take_overflow(&mut self) -> Option<usize> {
+        match std::mem::replace(&mut self.values[OVERFLOW_I], 0) {
+            0 => None,
+            n => Some(n),
+        }
+    }
+    pub(super) fn take_hard(&mut self) -> usize {
+        std::mem::replace(&mut self.values[HARD_TRIED_I], 0)
+    }
+    pub(super) fn usage_raw(&self) -> usize {
+        self.values[SMALL_BYTES_I] + self.values[LARGE_PAGES_I] * PAGE + self.values[HUGE_BYTES_I]
+    }
+
+    pub(super) fn real_raw(&self) -> usize {
+        self.values[CHUNKS_I].max(1) * CHUNK + self.values[HUGE_BYTES_I]
+    }
+
+    pub(super) fn usage(&self) -> usize {
+        self.usage_raw().saturating_sub(self.values[BASE_I]) + REF_BASE
+    }
+
+    pub(super) fn real_usage(&self) -> usize {
+        self.real_raw().saturating_sub(self.values[BASE_REAL_I]) + CHUNK
+    }
+
+    pub(super) fn usage_values(&self) -> [usize; 4] {
+        [
+            self.usage(),
+            self.real_usage(),
+            self.peak_usage(),
+            self.peak_real_usage(),
+        ]
+    }
+
+    pub(super) fn hard_limit(&self) -> usize {
+        let lim = self.values[LIMIT_I];
+        let g = 1024 * 1024 * 1024;
+        if lim > g {
+            lim.saturating_add(g)
+        } else {
+            lim.saturating_mul(2)
+        }
+        .min(isize::MAX as usize)
+    }
+
+    pub(super) fn calibrate_model(&mut self) {
+        self.values[BASE_I] = self.usage_raw();
+        self.values[BASE_REAL_I] = self.real_raw();
+        self.values[FREE_PAGES_I] = CHUNK_PAGES.saturating_sub(REF_BASE_PAGES);
+        self.values[TAIL_FREE_I] = CHUNK_PAGES.saturating_sub(REF_BASE_PAGES);
+        self.values[PEAK_I] = self.usage();
+        self.values[REAL_PEAK_I] = self.real_usage();
+    }
+
+    pub(super) fn calibrate_preserving_model(&mut self, [live, real, peak, real_peak]: [usize; 4]) {
+        self.calibrate_model();
+        self.values[BASE_I] = self.values[BASE_I].saturating_sub(live.saturating_sub(REF_BASE));
+        self.values[BASE_REAL_I] =
+            self.values[BASE_REAL_I].saturating_sub(real.saturating_sub(CHUNK));
+        self.values[PEAK_I] = peak.max(self.usage());
+        self.values[REAL_PEAK_I] = real_peak.max(self.real_usage());
+    }
+
+    pub(super) fn raise_peaks(&mut self) {
+        let u = self.usage();
+        if u > self.values[PEAK_I] {
+            self.values[PEAK_I] = u;
+        }
+        let r = self.real_usage();
+        if r > self.values[REAL_PEAK_I] {
+            self.values[REAL_PEAK_I] = r;
+        }
+    }
+
+    pub(super) fn record_overflow(&mut self, tried: usize) {
+        if INFALLIBLE.with(|depth| depth.get() != 0) {
+            self.record_hard(tried);
+        }
+        // the first failing request is the one Zend reports
+        if self.values[OVERFLOW_I] == 0 {
+            self.values[OVERFLOW_I] = tried;
+        }
+    }
+
+    pub(super) fn record_hard(&mut self, request: usize) {
+        if request > self.hard_limit().saturating_sub(self.real_usage()) {
+            self.values[HARD_TRIED_I] = request;
+        }
+    }
+
+    pub(super) fn take_pages(&mut self, pages: usize) {
+        let free = self.values[FREE_PAGES_I];
+        if pages <= free {
+            self.values[FREE_PAGES_I] = free - pages;
+        } else {
+            // Zend needs a whole new chunk: the limit check, which is against the
+            // chunk size (zend_mm_chunk_alloc_int), whatever the request was
+            if CHUNK > self.values[LIMIT_I].saturating_sub(self.real_usage()) {
+                self.record_overflow(CHUNK);
+            }
+            self.add(CHUNKS_I, 1);
+            self.values[FREE_PAGES_I] = CHUNK_PAGES.saturating_sub(pages);
+        }
+    }
+
+    pub(super) fn note_alloc_kind(&mut self, n: usize, raw: bool, ptr: usize) {
+        let req = zend_size_kind(n, raw);
+        if req > MAX_LARGE {
+            // huge: a page-aligned mapping, checked against the whole limit
+            let mapped = align(req, real_page());
+            if mapped > self.values[LIMIT_I].saturating_sub(self.real_usage()) {
+                self.record_overflow(mapped);
+            }
+            self.add(HUGE_BYTES_I, mapped);
+            self.values[TAIL_PTR_I] = 0;
+        } else if req > MAX_SMALL {
+            // large run: whole pages from the chunk, Zend's check on a new chunk
+            let pages = pages_for(req);
+            self.add(LARGE_PAGES_I, pages);
+            let free = self.values[FREE_PAGES_I];
+            let rest = if pages <= free {
+                self.values[FREE_PAGES_I] = free - pages;
+                free - pages
+            } else {
+                if CHUNK > self.values[LIMIT_I].saturating_sub(self.real_usage()) {
+                    self.record_overflow(CHUNK);
+                }
+                self.add(CHUNKS_I, 1);
+                let rest = CHUNK_PAGES.saturating_sub(pages);
+                self.values[FREE_PAGES_I] = rest;
+                rest
+            };
+            // The first large run sits at the end of the used pages, with all the
+            // free pages after it: `zend_mm_realloc_heap` extends into exactly
+            // those. Later runs first reuse freed gaps below it.
+            if self.values[TAIL_PTR_I] == 0 {
+                self.values[TAIL_FREE_I] = rest;
+                self.values[TAIL_PTR_I] = ptr;
+            }
+        } else {
+            // bin-sized blocks share pages: Zend grabs a new page run whenever the
+            // bins run out, and that is where the limit is checked
+            let ch = charged(n, raw);
+            let before = self.values[SMALL_BYTES_I];
+            let pages_before = pages_for(before);
+            self.add(SMALL_BYTES_I, ch);
+            let pages = pages_for(before + ch) - pages_before;
+            if pages > 0 {
+                self.take_pages(pages);
+            }
+        }
+        self.raise_peaks();
+    }
+
+    pub(super) fn demand_model(&mut self, request: usize, infallible: bool) -> bool {
+        // Zend checks the page-aligned mapping for a huge request and the whole
+        // chunk for a large one (zend_mm_alloc_huge / zend_mm_chunk_alloc)
+        if request > MAX_LARGE {
+            let Some(tried) = align_checked(request, real_page()) else {
+                // zend_mm_alloc_huge: size_t overflow is a delayed fatal with
+                // the unrounded request, not a mapping attempt
+                if infallible {
+                    self.values[HARD_TRIED_I] = request;
+                }
+                self.record_overflow(request);
+                return true;
+            };
+            if tried > self.values[LIMIT_I].saturating_sub(self.real_usage()) {
+                if infallible {
+                    self.record_hard(tried);
+                }
+                self.record_overflow(tried);
+                return true;
+            }
+            return false;
+        }
+        if request > MAX_SMALL && CHUNK > self.values[LIMIT_I].saturating_sub(self.real_usage()) {
+            if infallible {
+                self.record_hard(CHUNK);
+            }
+            self.record_overflow(CHUNK);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn demand_raw_model(&mut self, request: usize) -> bool {
+        if request > MAX_LARGE {
+            return match align_checked(align(request, 8), real_page()) {
+                Some(mapped)
+                    if mapped <= self.values[LIMIT_I].saturating_sub(self.real_usage()) =>
+                {
+                    false
+                }
+                Some(mapped) => {
+                    self.record_overflow(mapped);
+                    true
+                }
+                None => {
+                    self.record_overflow(request);
+                    true
+                }
+            };
+        }
+        if request > MAX_SMALL && CHUNK > self.values[LIMIT_I].saturating_sub(self.real_usage()) {
+            self.record_overflow(CHUNK);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn note_free_kind(&mut self, n: usize, raw: bool, ptr: usize) {
+        let req = zend_size_kind(n, raw);
+        if req > MAX_LARGE {
+            self.sub(HUGE_BYTES_I, align(req, real_page()));
+        } else if req > MAX_SMALL {
+            let pages = pages_for(req);
+            self.sub(LARGE_PAGES_I, pages);
+            self.add(FREE_PAGES_I, pages);
+        } else {
+            let ch = charged(n, raw);
+            let before = self.values[SMALL_BYTES_I];
+            if ch > before {
+                self.values[SMALL_BYTES_I] = 0;
+            } else {
+                self.sub(SMALL_BYTES_I, ch);
+                self.add(FREE_PAGES_I, pages_for(before) - pages_for(before - ch));
+            }
+        }
+        if ptr != 0 && self.values[TAIL_PTR_I] == ptr {
+            self.values[TAIL_PTR_I] = 0;
+        }
+    }
+
+    pub(super) fn note_grow(
+        &mut self,
+        old_ptr: usize,
+        old_n: usize,
+        new_n: usize,
+        raw: bool,
+        new_ptr: usize,
+    ) -> bool {
+        let old_req = zend_size_kind(old_n, raw);
+        let new_req = zend_size_kind(new_n, raw);
+
+        if old_req > MAX_LARGE {
+            // huge -> huge: the delta is what the limit is checked against
+            let old_mapped = align(old_req, real_page());
+            let new_mapped = align(new_req, real_page());
+            if new_mapped <= old_mapped {
+                // The payload grew within the existing mapping. Falling through
+                // would charge a second complete mapping before freeing this one.
+                return true;
+            }
+            if new_mapped - old_mapped > self.values[LIMIT_I].saturating_sub(self.real_usage()) {
+                self.record_overflow(new_mapped - old_mapped);
+            } else {
+                self.add(HUGE_BYTES_I, new_mapped - old_mapped);
+            }
+            self.raise_peaks();
+            return true;
+        }
+        if new_req > MAX_LARGE {
+            // large -> huge: zend_mm_realloc_slow allocates the new huge block
+            // before freeing the old run, so the whole mapping is checked
+            let old_pages = pages_for(old_req);
+            let new_mapped = align(new_req, real_page());
+            if new_mapped > self.values[LIMIT_I].saturating_sub(self.real_usage()) {
+                self.record_overflow(new_mapped);
+            } else {
+                self.add(HUGE_BYTES_I, new_mapped);
+                self.sub(LARGE_PAGES_I, old_pages);
+                self.add(FREE_PAGES_I, old_pages);
+            }
+            self.values[TAIL_PTR_I] = 0;
+            self.raise_peaks();
+            return true;
+        }
+        if old_req > MAX_SMALL
+            && new_req > MAX_SMALL
+            && old_ptr != 0
+            && old_ptr == self.values[TAIL_PTR_I]
+        {
+            let old_pages = pages_for(old_req);
+            let new_pages = pages_for(new_req);
+            let delta = new_pages.saturating_sub(old_pages);
+            if new_pages > old_pages
+                && delta <= self.values[TAIL_FREE_I]
+                && delta <= self.values[FREE_PAGES_I]
+            {
+                self.add(LARGE_PAGES_I, delta);
+                self.sub(FREE_PAGES_I, delta);
+                self.sub(TAIL_FREE_I, delta);
+                self.values[TAIL_PTR_I] = new_ptr;
+                self.raise_peaks();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn note_reallocation(
+        &mut self,
+        old: usize,
+        old_size: usize,
+        new: usize,
+        new_size: usize,
+        raw: bool,
+    ) {
+        if new_size == old_size {
+            self.note_free_kind(old_size, raw, old);
+            self.note_alloc_kind(new_size, raw, new);
+        } else if new_size > old_size {
+            if !self.note_grow(old, old_size, new_size, raw, new) {
+                self.note_alloc_kind(new_size, raw, new);
+                self.note_free_kind(old_size, raw, old);
+                self.values[TAIL_PTR_I] = new;
+                self.values[TAIL_FREE_I] = self.values[FREE_PAGES_I];
+            }
+        } else {
+            self.note_free_kind(old_size, raw, old);
+            self.note_alloc_kind(new_size, raw, new);
+        }
+    }
+
+    pub(super) fn reset_peak_model(&mut self) {
+        self.values[PEAK_I] = self.usage();
+        self.values[REAL_PEAK_I] = self.real_usage();
+    }
+
+    pub(super) fn set_limit_model(&mut self, v: usize) -> bool {
+        if v >= self.real_usage() {
+            self.values[LIMIT_I] = v;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn reset_request_model(&mut self) {
+        self.values[SMALL_BYTES_I] = 0;
+        self.values[LARGE_PAGES_I] = 0;
+        self.values[HUGE_BYTES_I] = 0;
+        self.values[CHUNKS_I] = 1;
+        self.values[FREE_PAGES_I] = CHUNK_PAGES;
+        self.values[TAIL_FREE_I] = CHUNK_PAGES;
+        self.values[TAIL_PTR_I] = 0;
+        self.values[OVERFLOW_I] = 0;
+        self.values[HARD_TRIED_I] = 0;
+        self.values[LIMIT_I] = usize::MAX;
+    }
+}
+
+pub(super) fn align(x: usize, a: usize) -> usize {
+    (x + a - 1) & !(a - 1)
+}
+
+pub(super) fn align_checked(x: usize, a: usize) -> Option<usize> {
+    x.checked_add(a - 1).map(|n| n & !(a - 1))
+}
+
+pub(super) fn zend_size_kind(n: usize, raw: bool) -> usize {
+    if raw { align(n, 8) } else { zend_size(n) }
+}
+
+pub(super) fn zend_size(n: usize) -> usize {
+    align(n + ZEND_OVERHEAD, 8)
+}
+
+pub(super) fn charged(n: usize, raw: bool) -> usize {
+    let req = zend_size_kind(n, raw);
+    if req > MAX_SMALL {
+        req
+    } else {
+        req.div_ceil(SMALL_SCALE)
+    }
+}
+
+pub(super) fn pages_for(bytes: usize) -> usize {
+    bytes.div_ceil(PAGE)
+}

@@ -677,6 +677,120 @@ explicit initialization model. Preserve preflight checks, checked arithmetic,
 pending OOM reporting and shutdown behavior. Remove `Counting`, allocation tags,
 pointer headers and `#[global_allocator]` only after coverage is complete.
 
+The first migrated family is `Reference`. A move-only four-byte owner ticket
+occupies its former location-registry field, preserving the 64-byte Reference,
+8-byte ZRef and 16-byte Zval layouts. The ticket records request epoch, allocation
+kind and an odd logical identity in an uncharged ledger. It releases the charge
+after the value and typed-property sources are destroyed. The reference
+allocation's ticket from a retired request cannot debit the new request's heap. This epoch
+guarantee does not yet cover its string/array payloads, which still use Counting.
+The transitional request is 80 bytes: the previous Rust Reference plus Rc header, rather than a
+new claim about Zend's actual structure size. Changing the accounting source and
+retuning that compatibility amount are separate steps.
+
+The physical Rc allocation is marked owner-accounted while other allocation
+families still use Counting. Weak reference locations can consequently hold
+`Weak<Reference>` directly: the Rust header may survive the last strong owner,
+but it no longer retains a PHP heap charge. This removes the serial/index
+location registry and its lookup on each access. The owner ledger remains
+transitional allocation metadata, not a location resolver.
+
+The optional `heap-accounting-shadow` feature independently feeds the previous
+physical allocation events into a second counter bank using the same safe model
+arithmetic. `mem/heap_model.rs` enforces `forbid(unsafe_code)` and takes an
+explicit model state; each lane owns a separate state value. No operation swaps
+or temporarily replaces the production counter bank. It mirrors calibration,
+preserved request allocations, limits, preflights, peak reset and soft/hard OOM
+consumption, and exposes paired Rust
+diagnostic snapshots. Normal builds compile out this observer. Compare each
+family before promoting it; references are the first ownership-authoritative
+family. A Weak-only retained header intentionally differs until the Weak expires;
+an old-request owner intentionally cannot subtract from the new request. These
+are explicit lifetime distinctions, not unexplained accounting drift. Compiler
+exclusion and one-shot raw allocation kinds retain their existing contracts.
+
+This step does not remove Counting or its unsafe headers. Strings, arrays,
+properties, frames, buffers and extension payloads still require migration,
+followed by explicit startup calibration and removal of allocator interception.
+
+The independent-state requirement is backed by an optimized Linux regression:
+the initial ambient-bank-switching prototype produced a self-branching INI test
+entry and impossible comparisons in unrelated tests under Rust 1.100.0 / LLVM
+23.1.5. Debug tests and an extracted standalone model did not reproduce it.
+With explicit independent model states, all 156 optimized engine tests pass with
+the original test inputs and assertions. The prototype was rejected; the
+underlying optimizer interaction was not independently diagnosed, so this is
+not a claim of an identified upstream compiler defect.
+
+Checkpoint 19 macOS validation: 843 workspace Rust tests passed, two ignored;
+156 engine tests passed with the shadow feature; all 1072 local differential
+cases and 17 optimized native ABI tests passed. Default/reduced builds have zero
+warnings and formatting is clean. All 119 warm-cache cross-request responses
+matched. A hand-run reference/callback/cycle probe matched the checkpoint-18
+binary and pinned PHP, including exit status. The same PHPT harness, four jobs
+and a 60-second timeout measured both versions: WeakRefs 35/0/0/0, Zend
+5270/33/130/3 and SPL 795/5/2/1 (pass/fail/skip/stale). SPL and WeakRefs have no
+verdict changes; two Zend flips involve the documented random-value tests.
+
+Two interleaved baseline/candidate pairs, best of five per benchmark, measured
+the following CPU nanoseconds per iteration. These are observations, including
+code-generation effects, rather than causal claims about individual functions.
+
+| Benchmark | Checkpoint 18 | Checkpoint 19 |
+| --- | ---: | ---: |
+| Empty loop | 19.09 | 17.86 |
+| Function call | 147.84–147.99 | 151.77–153.04 |
+| Array access | 56.59–56.77 | 55.81–55.90 |
+| Array write | 77.34–77.98 | 74.54–77.07 |
+| Reference array write | 116.34–117.26 | 118.27–118.73 |
+| Property access | 57.67–57.88 | 56.78–57.00 |
+| Property write | 70.28–70.76 | 69.05–73.29 |
+| Property dimension write | 174.96–176.44 | 177.28–180.02 |
+| Dynamic property write | 96.76–97.54 | 100.01–100.98 |
+| Static property write | 115.67–116.76 | 121.92–122.83 |
+| Object cycle GC | 2799.20–2808.90 | 2834.50–2838.90 |
+| Array cycle GC | 1501.75–1502.85 | 1534.10–1534.50 |
+| Native declared reference | 180.94–182.12 | 181.52–183.56 |
+| WeakMap access | 129.37–130.26 | 131.81–133.01 |
+| WeakMap reference write | 165.74–166.11 | 153.32–154.38 |
+| Reference creation/release | 81.41–81.59 | 83.27–84.46 |
+
+Function calls and reference creation/release are approximately 3% slower,
+and static-property writes approximately 5% slower; these remain measured costs
+to track. WeakMap shared-reference writes are approximately 7% faster. In three
+runs per version, the 10,000-map workload reported identical PHP usage at its
+four snapshots: 5359312/6447848/6447848/2277552 bytes. Baseline RSS was
+36.72–38.88 MiB and candidate RSS 36.44–39.09 MiB. Those overlapping samples establish neither
+a general RSS bound nor zero metadata cost. Saved executable replacement during
+benchmarks was followed by candidate restoration and hash verification.
+
+Linux final validation also passed: 156 optimized engine tests with the shadow
+feature, 119 warm-cache responses and all 29 focused WeakMap/memory/SPL cases
+matched the pinned reference, including OOM output and exit status. The unchanged
+INI runtime probe matched all three executables (checkpoint 18, checkpoint 19,
+reference) on both macOS and Linux, 532 bytes each. Linux release/test builds
+reported zero warnings.
+
+One Linux baseline/candidate pair, best of seven per case, measured CPU
+nanoseconds per iteration:
+
+| Benchmark | Checkpoint 18 | Checkpoint 19 |
+| --- | ---: | ---: |
+| Empty loop | 16.91 | 16.95 |
+| Object cycle GC | 2650.58 | 2681.93 |
+| WeakMap access | 128.57 | 129.33 |
+| WeakMap reference write | 152.51 | 150.48 |
+| Reference creation/release | 61.85 | 69.19 |
+
+Reference creation/release is approximately 12% slower on this Linux rig, a
+larger relative cost than on macOS. Keep this distinction when evaluating the
+owner ledger; the independent model arithmetic is safe, but allocation-owner
+metadata and request bookkeeping still have a measured cost.
+
+Saved checkpoint-19 executable SHA-256 values: macOS
+`2733ae761db30248973222e0ec69037f513de3d10d2f8af19e491e48591cf42b`, Linux
+`f7d240a4af59cbc84fdd6a51539d30b559223ecb216218964a71a82ced995a93`.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

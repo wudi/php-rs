@@ -1,5 +1,5 @@
-//! `memory_limit` enforcement: a counting global allocator feeding a model of
-//! Zend's memory manager (`Zend/zend_alloc.c`).
+//! `memory_limit` enforcement: allocation owners and a transitional counting
+//! allocator feed a model of Zend's memory manager (`Zend/zend_alloc.c`).
 //!
 //! Zend compares the limit against `real_size`: whole 2 MB chunks backing small
 //! and large runs, plus page-aligned mappings for huge requests. The counters
@@ -7,88 +7,40 @@
 //! and the fatal error's "(tried to allocate N bytes)" land in the reference's
 //! units.
 
+mod heap_model;
+use heap_model::*;
+#[cfg(feature = "heap-accounting-shadow")]
+mod heap_shadow;
+#[cfg(feature = "heap-accounting-shadow")]
+pub use heap_shadow::{AccountingState, accounting_comparison};
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{Ordering, Ordering::Relaxed};
-
-/// Zend's heap is per process; php-rs's FPM uses threads, so each worker needs
-/// its own set of counters. A `static Counter` keeps the existing call syntax
-/// while reading a thread-local slot, so a request never sees another worker's
-/// live bytes. The global allocator still runs on every thread; its `pause()`
-/// flag is already thread-local.
-#[derive(Clone, Copy)]
-struct Counter(usize);
 
 thread_local! {
-    static COUNTERS: Cell<[usize; N]> = const {
-        let mut v = [0usize; N];
-        v[LIMIT_I] = usize::MAX;
-        v[BASE_I] = REF_BASE;
-        v[BASE_REAL_I] = CHUNK;
-        Cell::new(v)
-    };
+    static OWNER_MODEL: Cell<Model> = const { Cell::new(Model::new()) };
 }
 
-impl Counter {
-    #[inline]
-    fn load(&self, _: Ordering) -> usize {
-        COUNTERS.with(|c| c.get()[self.0])
+// Model arithmetic neither allocates nor calls PHP. Work on one explicit bank;
+// no operation changes which bank another function or allocator hook observes.
+fn with_model<R>(operation: impl FnOnce(&mut Model) -> R) -> R {
+    struct Commit(Model);
+    impl Drop for Commit {
+        fn drop(&mut self) {
+            OWNER_MODEL.with(|bank| bank.set(self.0));
+        }
     }
-    #[inline]
-    fn store(&self, n: usize, _: Ordering) {
-        COUNTERS.with(|c| {
-            let mut v = c.get();
-            v[self.0] = n;
-            c.set(v);
-        })
-    }
-    #[inline]
-    fn fetch_add(&self, n: usize, _: Ordering) -> usize {
-        COUNTERS.with(|c| {
-            let mut v = c.get();
-            let old = v[self.0];
-            v[self.0] = old.wrapping_add(n);
-            c.set(v);
-            old
-        })
-    }
-    #[inline]
-    fn swap(&self, n: usize, _: Ordering) -> usize {
-        COUNTERS.with(|c| {
-            let mut v = c.get();
-            let old = std::mem::replace(&mut v[self.0], n);
-            c.set(v);
-            old
-        })
-    }
+    let mut model = Commit(OWNER_MODEL.with(Cell::get));
+    operation(&mut model.0)
+}
+fn read_model<R>(operation: impl FnOnce(&Model) -> R) -> R {
+    OWNER_MODEL.with(|bank| operation(&bank.get()))
 }
 
-const SMALL_BYTES_I: usize = 0;
-const LARGE_PAGES_I: usize = 1;
-const HUGE_BYTES_I: usize = 2;
-const CHUNKS_I: usize = 3;
-const FREE_PAGES_I: usize = 4;
-const TAIL_FREE_I: usize = 5;
-const TAIL_PTR_I: usize = 6;
-const PEAK_I: usize = 7;
-const REAL_PEAK_I: usize = 8;
-const LIMIT_I: usize = 9;
-const OVERFLOW_I: usize = 10;
-const HARD_TRIED_I: usize = 11;
-const BASE_I: usize = 12;
-const BASE_REAL_I: usize = 13;
-const N: usize = 14;
-
-const PAGE: usize = 4096;
-const CHUNK: usize = 2 * 1024 * 1024;
-/// Usable pages in a chunk (the first page holds the chunk header).
-const CHUNK_PAGES: usize = CHUNK / PAGE - 1;
-const MAX_SMALL: usize = 3072;
-/// `ZEND_MM_MAX_LARGE_SIZE`: bigger requests are mapped outside the chunks.
-const MAX_LARGE: usize = CHUNK - PAGE;
-/// `REAL_PAGE_SIZE`, the granularity of a huge mapping. `start_memory_manager`
-/// sets it from the system page size, which is 16 KiB on Apple Silicon.
+// The OS page-size query is a genuine external ABI operation; the model itself
+// only receives the cached scalar result (16 KiB on Apple Silicon, 4 KiB here
+// on Linux).
 fn real_page() -> usize {
     static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
     *PAGE_SIZE.get_or_init(|| {
@@ -96,525 +48,164 @@ fn real_page() -> usize {
         if n > 0 { n as usize } else { PAGE }
     })
 }
-/// The `zend_string` header plus its NUL: overhead PHP pays per allocation and
-/// a Rust `Vec` does not. Keeps the reported allocation sizes aligned with the
-/// reference.
-const ZEND_OVERHEAD: usize = 25;
-/// A zval and a hash slot cost this engine about twice what Zend's do (a
-/// 100k-element int-keyed array measures 4.2 MB here against 2.1 MB in the
-/// reference), so bin-sized allocations are charged at half their request to
-/// keep the counter — and the point where the limit trips — in PHP's units.
-/// Large and huge requests are real payload and are charged in full.
-const SMALL_SCALE: usize = 2;
 
-/// Live bytes in bin-sized allocations (`heap->size` terms).
-static SMALL_BYTES: Counter = Counter(SMALL_BYTES_I);
-/// Live pages handed out for large runs.
-static LARGE_PAGES: Counter = Counter(LARGE_PAGES_I);
-/// Live huge mappings, already page-aligned.
-static HUGE_BYTES: Counter = Counter(HUGE_BYTES_I);
-/// Chunks mapped so far (`real_size / ZEND_MM_CHUNK_SIZE`).
-static CHUNKS: Counter = Counter(CHUNKS_I);
-/// Free pages in the newest chunk.
-static FREE_PAGES: Counter = Counter(FREE_PAGES_I);
-/// Pages free right after the tail block (Zend extends a large run into them
-/// instead of moving it: `zend_mm_realloc_heap`).
-static TAIL_FREE: Counter = Counter(TAIL_FREE_I);
-/// The allocation currently at the tail of the newest chunk, if any.
-static TAIL_PTR: Counter = Counter(TAIL_PTR_I);
-static PEAK: Counter = Counter(PEAK_I);
-static REAL_PEAK: Counter = Counter(REAL_PEAK_I);
-/// The configured limit; `usize::MAX` is `memory_limit = -1`.
-static LIMIT: Counter = Counter(LIMIT_I);
-/// The size of the first request that exceeded the limit, 0 if none
-/// (`zend_mm_safe_error` reports it, then bails out).
-static OVERFLOW: Counter = Counter(OVERFLOW_I);
-/// The first non-fallible request past the hard limit: Zend aborts at once.
-static HARD_TRIED: Counter = Counter(HARD_TRIED_I);
-
-#[inline]
-fn align(x: usize, a: usize) -> usize {
-    (x + a - 1) & !(a - 1)
+fn hard_limit() -> usize {
+    read_model(Model::hard_limit)
+}
+/// `memory_get_usage()`, rebased onto the reference's startup heap.
+pub fn usage_now() -> usize {
+    read_model(Model::usage)
+}
+/// `memory_get_usage(true)`: chunks plus page-rounded huge mappings.
+pub fn real_usage_now() -> usize {
+    read_model(Model::real_usage)
+}
+pub fn peak_usage() -> usize {
+    read_model(Model::peak_usage)
+}
+pub fn peak_real_usage() -> usize {
+    read_model(Model::peak_real_usage)
+}
+pub fn limit() -> usize {
+    read_model(|model| model.values[LIMIT_I])
+}
+pub fn overflow_pending() -> bool {
+    read_model(|model| model.values[OVERFLOW_I] != 0)
 }
 
-/// `ZEND_MM_ALIGNED_SIZE_EX`: a huge request whose rounding wraps size_t is
-/// an integer-overflow fatal, not an allocation.
-#[inline]
-fn align_checked(x: usize, a: usize) -> Option<usize> {
-    x.checked_add(a - 1).map(|n| n & !(a - 1))
-}
-
-/// The request size Zend's allocator would have seen for this block. `raw`
-/// marks `emalloc` calls (output buffers, smart_str payloads) that carry no
-/// `zend_string` header.
-#[inline]
-fn zend_size_kind(n: usize, raw: bool) -> usize {
-    if raw { align(n, 8) } else { zend_size(n) }
-}
-
-/// The request size Zend's allocator would have seen for this block.
-#[inline]
-fn zend_size(n: usize) -> usize {
-    align(n + ZEND_OVERHEAD, 8)
-}
-
-/// The bytes this allocation contributes to the heap counters.
-#[inline]
-fn charged(n: usize, raw: bool) -> usize {
-    let req = zend_size_kind(n, raw);
-    if req > MAX_SMALL {
-        req
-    } else {
-        req.div_ceil(SMALL_SCALE)
-    }
-}
-
-#[inline]
-fn pages_for(bytes: usize) -> usize {
-    bytes.div_ceil(PAGE)
-}
-
-/// What `php -n` reports for an empty script (`memory_get_usage()`), i.e.
-/// Zend's startup heap.
-const REF_BASE: usize = 489_000;
-/// Pages of the first chunk Zend's startup heap occupies: the chunk header,
-/// the bins and the small runs. The byte counter above cannot express this
-/// (bins round every request up to a class size), yet it decides where a large
-/// run can still grow, so it is modelled separately.
-const REF_BASE_PAGES: usize = 164;
-
-/// The interpreter holds far more live memory than a started PHP process; the
-/// counters are rebased on this at startup so the reported figures and the
-/// limit share the reference's units. See `calibrate`.
-static BASE: Counter = Counter(BASE_I);
-static BASE_REAL: Counter = Counter(BASE_REAL_I);
-
-#[inline]
-fn usage_raw() -> usize {
-    SMALL_BYTES.load(Relaxed) + LARGE_PAGES.load(Relaxed) * PAGE + HUGE_BYTES.load(Relaxed)
-}
-
-#[inline]
-fn real_raw() -> usize {
-    CHUNKS.load(Relaxed).max(1) * CHUNK + HUGE_BYTES.load(Relaxed)
-}
-
-/// `memory_get_usage()`: bytes held, rebased onto the reference's heap.
-#[inline]
-fn usage() -> usize {
-    usage_raw().saturating_sub(BASE.load(Relaxed)) + REF_BASE
-}
-
-/// `memory_get_usage(true)`.
-#[inline]
-fn real_usage() -> usize {
-    real_raw().saturating_sub(BASE_REAL.load(Relaxed)) + CHUNK
-}
-
-/// Rebase the counters on the interpreter's own startup footprint so the limit
-/// and `memory_get_usage()` are comparable with the reference. Called once the
-/// engine is initialized.
-pub fn calibrate() {
-    BASE.store(usage_raw(), Relaxed);
-    BASE_REAL.store(real_raw(), Relaxed);
-    FREE_PAGES.store(CHUNK_PAGES.saturating_sub(REF_BASE_PAGES), Relaxed);
-    TAIL_FREE.store(CHUNK_PAGES.saturating_sub(REF_BASE_PAGES), Relaxed);
-    PEAK.store(usage(), Relaxed);
-    REAL_PEAK.store(real_usage(), Relaxed);
-}
-
-/// Request-owned usage to preserve while excluding compiler bookkeeping.
+/// Request-hook allocations to preserve while excluding compiler setup.
 pub(crate) struct UsageSnapshot {
-    usage: usize,
-    real: usize,
-    peak: usize,
-    real_peak: usize,
+    values: [usize; 4],
+    #[cfg(feature = "heap-accounting-shadow")]
+    observed: [usize; 4],
 }
-
 pub(crate) fn snapshot_usage() -> UsageSnapshot {
     UsageSnapshot {
-        usage: usage(),
-        real: real_usage(),
-        peak: peak_usage(),
-        real_peak: peak_real_usage(),
+        values: read_model(Model::usage_values),
+        #[cfg(feature = "heap-accounting-shadow")]
+        observed: heap_shadow::run(|model| model.usage_values()),
     }
 }
-
-/// Exclude compiler setup while retaining allocations made by request hooks.
 pub(crate) fn calibrate_preserving(live: UsageSnapshot) {
-    calibrate();
-    BASE.store(
-        BASE.load(Relaxed)
-            .saturating_sub(live.usage.saturating_sub(REF_BASE)),
-        Relaxed,
-    );
-    BASE_REAL.store(
-        BASE_REAL
-            .load(Relaxed)
-            .saturating_sub(live.real.saturating_sub(CHUNK)),
-        Relaxed,
-    );
-    PEAK.store(live.peak.max(usage()), Relaxed);
-    REAL_PEAK.store(live.real_peak.max(real_usage()), Relaxed);
+    #[cfg(feature = "heap-accounting-shadow")]
+    heap_shadow::run(|model| model.calibrate_preserving_model(live.observed));
+    with_model(|model| model.calibrate_preserving_model(live.values));
 }
-
-fn raise_peaks() {
-    let u = usage();
-    if u > PEAK.load(Relaxed) {
-        PEAK.store(u, Relaxed);
-    }
-    let r = real_usage();
-    if r > REAL_PEAK.load(Relaxed) {
-        REAL_PEAK.store(r, Relaxed);
-    }
+/// Exclude interpreter startup bookkeeping from the PHP heap model.
+pub fn calibrate() {
+    #[cfg(feature = "heap-accounting-shadow")]
+    heap_shadow::run(Model::calibrate_model);
+    with_model(Model::calibrate_model);
 }
-
-fn record_overflow(tried: usize) {
-    if INFALLIBLE.with(|depth| depth.get() != 0) {
-        record_hard(tried);
-    }
-    // the first failing request is the one Zend reports
-    if OVERFLOW.load(Relaxed) == 0 {
-        OVERFLOW.store(tried, Relaxed);
-    }
+pub fn reset_peak() {
+    #[cfg(feature = "heap-accounting-shadow")]
+    heap_shadow::run(Model::reset_peak_model);
+    with_model(Model::reset_peak_model);
 }
-
-/// `zend_mm_update_hard_limit`: twice the limit, or limit + 1G above 1G.
-fn hard_limit() -> usize {
-    let lim = LIMIT.load(Relaxed);
-    let g = 1024 * 1024 * 1024;
-    if lim > g {
-        lim.saturating_add(g)
-    } else {
-        lim.saturating_mul(2)
-    }
-    .min(isize::MAX as usize)
-}
-
-/// `zend_mm_check_limit`: only a non-fallible allocation past the remaining
-/// hard budget aborts, and fallible allocations (strings, arrays, streams)
-/// get the delayed soft error instead.
-fn record_hard(request: usize) {
-    if request > hard_limit().saturating_sub(real_usage()) {
-        HARD_TRIED.store(request, Relaxed);
-    }
-}
-
-/// Take `pages` from the newest chunk, mapping a new one when it has no room —
-/// which is exactly where Zend checks the limit (zend_alloc.c:1038).
-fn take_pages(pages: usize) {
-    let free = FREE_PAGES.load(Relaxed);
-    if pages <= free {
-        FREE_PAGES.store(free - pages, Relaxed);
-    } else {
-        // Zend needs a whole new chunk: the limit check, which is against the
-        // chunk size (zend_mm_chunk_alloc_int), whatever the request was
-        if CHUNK > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
-            record_overflow(CHUNK);
-        }
-        CHUNKS.fetch_add(1, Relaxed);
-        FREE_PAGES.store(CHUNK_PAGES.saturating_sub(pages), Relaxed);
-    }
-}
-
-/// Saturating `sub` on a counter: frees never wrap it negative. Counters are
-/// thread-local, so no CAS is needed.
-fn sub(counter: &Counter, bytes: usize) {
-    counter.store(counter.load(Relaxed).saturating_sub(bytes), Relaxed);
-}
-
-/// Account a live allocation of `n` bytes.
 pub fn note_alloc(n: usize) {
-    note_alloc_kind(n, false, 0);
+    #[cfg(feature = "heap-accounting-shadow")]
+    heap_shadow::run(|model| model.note_alloc_kind(n, false, 0));
+    with_model(|model| model.note_alloc_kind(n, false, 0));
 }
-
+pub fn note_free(n: usize) {
+    #[cfg(feature = "heap-accounting-shadow")]
+    heap_shadow::run(|model| model.note_free_kind(n, false, 0));
+    with_model(|model| model.note_free_kind(n, false, 0));
+}
 fn note_alloc_kind(n: usize, raw: bool, ptr: usize) {
-    let req = zend_size_kind(n, raw);
-    if req > MAX_LARGE {
-        // huge: a page-aligned mapping, checked against the whole limit
-        let mapped = align(req, real_page());
-        if mapped > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
-            record_overflow(mapped);
-        }
-        HUGE_BYTES.fetch_add(mapped, Relaxed);
-        TAIL_PTR.store(0, Relaxed);
-    } else if req > MAX_SMALL {
-        // large run: whole pages from the chunk, Zend's check on a new chunk
-        let pages = pages_for(req);
-        LARGE_PAGES.fetch_add(pages, Relaxed);
-        let free = FREE_PAGES.load(Relaxed);
-        let rest = if pages <= free {
-            FREE_PAGES.store(free - pages, Relaxed);
-            free - pages
-        } else {
-            if CHUNK > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
-                record_overflow(CHUNK);
-            }
-            CHUNKS.fetch_add(1, Relaxed);
-            let rest = CHUNK_PAGES.saturating_sub(pages);
-            FREE_PAGES.store(rest, Relaxed);
-            rest
-        };
-        // The first large run sits at the end of the used pages, with all the
-        // free pages after it: `zend_mm_realloc_heap` extends into exactly
-        // those. Later runs first reuse freed gaps below it.
-        if TAIL_PTR.load(Relaxed) == 0 {
-            TAIL_FREE.store(rest, Relaxed);
-            TAIL_PTR.store(ptr, Relaxed);
-        }
-    } else {
-        // bin-sized blocks share pages: Zend grabs a new page run whenever the
-        // bins run out, and that is where the limit is checked
-        let ch = charged(n, raw);
-        let before = SMALL_BYTES.load(Relaxed);
-        let pages_before = pages_for(before);
-        SMALL_BYTES.fetch_add(ch, Relaxed);
-        let pages = pages_for(before + ch) - pages_before;
-        if pages > 0 {
-            take_pages(pages);
-        }
-    }
-    raise_peaks();
+    with_model(|model| model.note_alloc_kind(n, raw, ptr));
 }
-
-/// `safe_emalloc(nmemb, size, offset)`: a request the Rust side never makes, so
-/// only the limit is checked. `request` is the figure Zend would print.
-/// Returns true when the request trips the limit.
+fn note_free_kind(n: usize, raw: bool, ptr: usize) {
+    with_model(|model| model.note_free_kind(n, raw, ptr));
+}
+fn note_reallocation(old: usize, old_size: usize, new: usize, new_size: usize, raw: bool) {
+    with_model(|model| model.note_reallocation(old, old_size, new, new_size, raw));
+}
+/// Check a PHP preflight request Rust does not itself allocate. Record the
+/// first soft trip for reporting at a VM safepoint.
 pub fn demand(request: usize) -> bool {
     demand_impl(request, false)
 }
-
-/// A plain `emalloc` (fgetcsv's line buffer): unlike the fallible string and
-/// array helpers, this is non-fallible and reaches the hard-limit abort.
+/// A non-fallible emalloc preflight also checks Zend's hard budget.
 pub fn demand_infallible(request: usize) -> bool {
     demand_impl(request, true)
 }
-
 fn demand_impl(request: usize, infallible: bool) -> bool {
-    // Zend checks the page-aligned mapping for a huge request and the whole
-    // chunk for a large one (zend_mm_alloc_huge / zend_mm_chunk_alloc)
-    if request > MAX_LARGE {
-        let Some(tried) = align_checked(request, real_page()) else {
-            // zend_mm_alloc_huge: size_t overflow is a delayed fatal with
-            // the unrounded request, not a mapping attempt
-            if infallible {
-                HARD_TRIED.store(request, Relaxed);
-            }
-            record_overflow(request);
-            return true;
-        };
-        if tried > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
-            if infallible {
-                record_hard(tried);
-            }
-            record_overflow(tried);
-            return true;
-        }
-        return false;
-    }
-    if request > MAX_SMALL && CHUNK > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
-        if infallible {
-            record_hard(CHUNK);
-        }
-        record_overflow(CHUNK);
-        return true;
-    }
-    false
+    #[cfg(feature = "heap-accounting-shadow")]
+    heap_shadow::run(|model| model.demand_model(request, infallible));
+    with_model(|model| model.demand_model(request, infallible))
 }
-
-/// Check a fallible raw allocation Zend does before a Rust `Vec` grows. The
-/// request is a plain `emalloc` size (`ZEND_MM_ALIGNED_SIZE` is applied by the
-/// allocator), so the limit error quotes the rounded mapping for huge blocks.
+/// A raw emalloc preflight excludes zend_string overhead.
 pub fn demand_raw(request: usize) -> bool {
-    if request > MAX_LARGE {
-        return match align_checked(align(request, 8), real_page()) {
-            Some(mapped) if mapped <= LIMIT.load(Relaxed).saturating_sub(real_usage()) => false,
-            Some(mapped) => {
-                record_overflow(mapped);
-                true
-            }
-            None => {
-                record_overflow(request);
-                true
-            }
-        };
-    }
-    if request > MAX_SMALL && CHUNK > LIMIT.load(Relaxed).saturating_sub(real_usage()) {
-        record_overflow(CHUNK);
-        return true;
-    }
-    false
+    #[cfg(feature = "heap-accounting-shadow")]
+    heap_shadow::run(|model| model.demand_raw_model(request));
+    with_model(|model| model.demand_raw_model(request))
 }
-
-/// `safe_emalloc` for a string payload: only a *huge* request (mapped outside
-/// the chunks) is checked up front with the request figure. A large run's own
-/// allocation reports the page run it needed, which is what Zend prints.
+/// Only huge string requests are checked before their actual allocation.
 pub fn demand_string(request: usize) -> bool {
     if request <= MAX_LARGE {
         return false;
     }
     demand(request)
 }
-
-/// Account a freed allocation of `n` bytes. Pages return to the newest chunk,
-/// so fragmentation across chunks is not modelled.
-pub fn note_free(n: usize) {
-    note_free_kind(n, false, 0);
+/// Lowering the limit below the live real heap fails.
+pub fn set_limit(value: usize) -> bool {
+    #[cfg(feature = "heap-accounting-shadow")]
+    heap_shadow::run(|model| model.set_limit_model(value));
+    with_model(|model| model.set_limit_model(value))
 }
-
-fn note_free_kind(n: usize, raw: bool, ptr: usize) {
-    let req = zend_size_kind(n, raw);
-    if req > MAX_LARGE {
-        sub(&HUGE_BYTES, align(req, real_page()));
-    } else if req > MAX_SMALL {
-        let pages = pages_for(req);
-        sub(&LARGE_PAGES, pages);
-        FREE_PAGES.fetch_add(pages, Relaxed);
-    } else {
-        let ch = charged(n, raw);
-        let before = SMALL_BYTES.load(Relaxed);
-        if ch > before {
-            SMALL_BYTES.store(0, Relaxed);
-        } else {
-            sub(&SMALL_BYTES, ch);
-            FREE_PAGES.fetch_add(pages_for(before) - pages_for(before - ch), Relaxed);
-        }
-    }
-    if ptr != 0 && TAIL_PTR.load(Relaxed) == ptr {
-        TAIL_PTR.store(0, Relaxed);
-    }
-}
-
-/// Account a realloc that grew: Zend first tries to extend a large run into
-/// the free pages after it (`zend_mm_realloc_heap`), and a huge block grows by
-/// its delta only (`zend_mm_realloc_huge`). Returns true when it stayed put.
-fn note_grow(old_ptr: usize, old_n: usize, new_n: usize, raw: bool, new_ptr: usize) -> bool {
-    let old_req = zend_size_kind(old_n, raw);
-    let new_req = zend_size_kind(new_n, raw);
-    let free_budget = || LIMIT.load(Relaxed).saturating_sub(real_usage());
-    if old_req > MAX_LARGE {
-        // huge -> huge: the delta is what the limit is checked against
-        let old_mapped = align(old_req, real_page());
-        let new_mapped = align(new_req, real_page());
-        if new_mapped <= old_mapped {
-            // The payload grew within the existing mapping. Falling through
-            // would charge a second complete mapping before freeing this one.
-            return true;
-        }
-        if new_mapped - old_mapped > free_budget() {
-            record_overflow(new_mapped - old_mapped);
-        } else {
-            HUGE_BYTES.fetch_add(new_mapped - old_mapped, Relaxed);
-        }
-        raise_peaks();
-        return true;
-    }
-    if new_req > MAX_LARGE {
-        // large -> huge: zend_mm_realloc_slow allocates the new huge block
-        // before freeing the old run, so the whole mapping is checked
-        let old_pages = pages_for(old_req);
-        let new_mapped = align(new_req, real_page());
-        if new_mapped > free_budget() {
-            record_overflow(new_mapped);
-        } else {
-            HUGE_BYTES.fetch_add(new_mapped, Relaxed);
-            sub(&LARGE_PAGES, old_pages);
-            FREE_PAGES.fetch_add(old_pages, Relaxed);
-        }
-        TAIL_PTR.store(0, Relaxed);
-        raise_peaks();
-        return true;
-    }
-    if old_req > MAX_SMALL
-        && new_req > MAX_SMALL
-        && old_ptr != 0
-        && old_ptr == TAIL_PTR.load(Relaxed)
-    {
-        let old_pages = pages_for(old_req);
-        let new_pages = pages_for(new_req);
-        let delta = new_pages.saturating_sub(old_pages);
-        if new_pages > old_pages
-            && delta <= TAIL_FREE.load(Relaxed)
-            && delta <= FREE_PAGES.load(Relaxed)
-        {
-            LARGE_PAGES.fetch_add(delta, Relaxed);
-            sub(&FREE_PAGES, delta);
-            sub(&TAIL_FREE, delta);
-            TAIL_PTR.store(new_ptr, Relaxed);
-            raise_peaks();
-            return true;
-        }
-    }
-    false
-}
-
-/// `memory_get_usage()`.
-pub fn usage_now() -> usize {
-    usage()
-}
-
-/// `memory_get_usage(true)`.
-pub fn real_usage_now() -> usize {
-    real_usage()
-}
-
-pub fn peak_usage() -> usize {
-    PEAK.load(Relaxed).max(usage())
-}
-
-pub fn peak_real_usage() -> usize {
-    REAL_PEAK.load(Relaxed).max(real_usage())
-}
-
-pub fn reset_peak() {
-    PEAK.store(usage(), Relaxed);
-    REAL_PEAK.store(real_usage(), Relaxed);
-}
-
-pub fn limit() -> usize {
-    LIMIT.load(Relaxed)
-}
-
-/// `zend_set_memory_limit`: lowering below the live heap fails (Zend first
-/// frees its cached chunks, which this model does not keep).
-pub fn set_limit(v: usize) -> bool {
-    if v >= real_usage() {
-        LIMIT.store(v, Relaxed);
-        true
-    } else {
-        false
-    }
-}
-
-/// A new request in the same process (the cli-server pool): Zend swaps in a
-/// fresh heap at request activation, so the live counters and any pending
-/// overflow start from zero and `memory_limit` applies again.
+/// Start a fresh per-worker request heap and retire the previous owner epoch.
 pub fn reset_request() {
-    SMALL_BYTES.store(0, Relaxed);
-    LARGE_PAGES.store(0, Relaxed);
-    HUGE_BYTES.store(0, Relaxed);
-    CHUNKS.store(1, Relaxed);
-    FREE_PAGES.store(CHUNK_PAGES, Relaxed);
-    TAIL_FREE.store(CHUNK_PAGES, Relaxed);
-    TAIL_PTR.store(0, Relaxed);
-    OVERFLOW.store(0, Relaxed);
-    HARD_TRIED.store(0, Relaxed);
-    LIMIT.store(usize::MAX, Relaxed);
+    crate::heap_allocation::reset_request();
+    #[cfg(feature = "heap-accounting-shadow")]
+    heap_shadow::run(Model::reset_request_model);
+    with_model(Model::reset_request_model);
+}
+/// Consume the first soft trip, leaving any delayed VM diagnostic to its caller.
+pub fn take_overflow() -> Option<usize> {
+    #[cfg(feature = "heap-accounting-shadow")]
+    heap_shadow::run(Model::take_overflow);
+    with_model(Model::take_overflow)
+}
+/// Transitional allocation-owner entry points. Logical identities are odd;
+/// addresses from Counting are alignment multiples and cannot alias them.
+pub(crate) fn charge_owned(size: usize, raw: bool, identity: usize) {
+    note_alloc_kind(size, raw, identity);
 }
 
-/// The size of the request that tripped the limit, once. The soft error is
-/// delayed until the VM leaves the script or starts another PHP call, so the
-/// later opcode that reports it uses the allocator's original location.
-pub fn take_overflow() -> Option<usize> {
-    match OVERFLOW.swap(0, Relaxed) {
-        0 => None,
-        n => Some(n),
+pub(crate) fn release_owned(size: usize, raw: bool, identity: usize) {
+    note_free_kind(size, raw, identity);
+}
+
+pub(crate) fn accounting_paused() -> bool {
+    paused()
+}
+pub(crate) fn next_is_raw() -> bool {
+    RAW_NEXT.with(Cell::get)
+}
+
+pub(crate) struct OwnedAllocationScope(bool);
+
+pub(crate) fn owned_allocation_scope(owned: bool) -> OwnedAllocationScope {
+    OwnedAllocationScope(OWNED_NEXT.with(|next| next.replace(owned)))
+}
+
+impl Drop for OwnedAllocationScope {
+    fn drop(&mut self) {
+        OWNED_NEXT.with(|next| next.set(self.0));
     }
 }
 
-#[inline]
-pub fn overflow_pending() -> bool {
-    OVERFLOW.load(Relaxed) != 0
+fn allocation_tag() -> usize {
+    if paused() {
+        return TAG_NONE;
+    }
+    let kind = if take_raw() { TAG_RAW } else { TAG_STRING };
+    if OWNED_NEXT.with(|next| next.replace(false)) {
+        kind | TAG_OWNED
+    } else {
+        kind
+    }
 }
 
 /// The first soft trip, with the file/line and limit captured when it
@@ -632,7 +223,9 @@ impl crate::vm::Vm {
     /// `zend_mm_hard_limit_error`: fprintf(stderr) then _exit(137), with no
     /// error handling, trace or shutdown. Output already written stays.
     pub fn memory_overflow(&mut self) {
-        let tried = HARD_TRIED.swap(0, Relaxed);
+        #[cfg(feature = "heap-accounting-shadow")]
+        heap_shadow::run(Model::take_hard);
+        let tried = with_model(Model::take_hard);
         if tried == 0 {
             return;
         }
@@ -732,6 +325,7 @@ thread_local! {
     /// The next allocation is a raw `emalloc` block.
     static UNTRACKED_MEASURE: Cell<Option<isize>> = const { Cell::new(None) };
     static RAW_NEXT: Cell<bool> = const { Cell::new(false) };
+    static OWNED_NEXT: Cell<bool> = const { Cell::new(false) };
     static INFALLIBLE: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -765,6 +359,8 @@ fn take_raw() -> bool {
 const TAG_NONE: usize = 0;
 const TAG_STRING: usize = 1;
 const TAG_RAW: usize = 2;
+/// Its PHP lifetime belongs to an explicit owner, not this Rust allocation.
+const TAG_OWNED: usize = 4;
 
 /// Stop charging this thread's allocations (and their frees) to the heap.
 ///
@@ -823,7 +419,7 @@ fn header(align: usize) -> usize {
     align.max(16)
 }
 
-/// Count every allocation so the VM can enforce `memory_limit`.
+/// Observe unmigrated allocations; explicit owners account migrated families.
 pub struct Counting;
 
 unsafe impl GlobalAlloc for Counting {
@@ -834,18 +430,18 @@ unsafe impl GlobalAlloc for Counting {
         if p.is_null() {
             return p;
         }
-        let tag = if paused() {
-            TAG_NONE
-        } else if take_raw() {
-            TAG_RAW
-        } else {
-            TAG_STRING
-        };
+        let tag = allocation_tag();
         unsafe { (p as *mut usize).write(tag) };
-        if tag != TAG_NONE {
-            note_alloc_kind(l.size(), tag == TAG_RAW, p as usize + h);
-        } else {
+        if tag == TAG_NONE {
             measure_untracked_delta(layout.size() as isize);
+        } else if tag & TAG_OWNED == 0 {
+            note_alloc_kind(l.size(), tag == TAG_RAW, p as usize + h);
+        }
+        #[cfg(feature = "heap-accounting-shadow")]
+        if tag != TAG_NONE {
+            heap_shadow::run(|model| {
+                model.note_alloc_kind(l.size(), tag & !TAG_OWNED == TAG_RAW, p as usize + h)
+            });
         }
         unsafe { p.add(h) }
     }
@@ -857,18 +453,18 @@ unsafe impl GlobalAlloc for Counting {
         if p.is_null() {
             return p;
         }
-        let tag = if paused() {
-            TAG_NONE
-        } else if take_raw() {
-            TAG_RAW
-        } else {
-            TAG_STRING
-        };
+        let tag = allocation_tag();
         unsafe { (p as *mut usize).write(tag) };
-        if tag != TAG_NONE {
-            note_alloc_kind(l.size(), tag == TAG_RAW, p as usize + h);
-        } else {
+        if tag == TAG_NONE {
             measure_untracked_delta(layout.size() as isize);
+        } else if tag & TAG_OWNED == 0 {
+            note_alloc_kind(l.size(), tag == TAG_RAW, p as usize + h);
+        }
+        #[cfg(feature = "heap-accounting-shadow")]
+        if tag != TAG_NONE {
+            heap_shadow::run(|model| {
+                model.note_alloc_kind(l.size(), tag & !TAG_OWNED == TAG_RAW, p as usize + h)
+            });
         }
         unsafe { p.add(h) }
     }
@@ -879,10 +475,16 @@ unsafe impl GlobalAlloc for Counting {
         let tag = unsafe { (base as *const usize).read() };
         let layout = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
         unsafe { System.dealloc(base, layout) };
-        if tag != TAG_NONE {
-            note_free_kind(l.size(), tag == TAG_RAW, p as usize);
-        } else {
+        if tag == TAG_NONE {
             measure_untracked_delta(-(layout.size() as isize));
+        } else if tag & TAG_OWNED == 0 {
+            note_free_kind(l.size(), tag == TAG_RAW, p as usize);
+        }
+        #[cfg(feature = "heap-accounting-shadow")]
+        if tag != TAG_NONE {
+            heap_shadow::run(|model| {
+                model.note_free_kind(l.size(), tag & !TAG_OWNED == TAG_RAW, p as usize)
+            });
         }
     }
 
@@ -898,25 +500,26 @@ unsafe impl GlobalAlloc for Counting {
         }
         unsafe { std::ptr::copy_nonoverlapping(p, q.add(h), l.size().min(new_size)) };
         unsafe { System.dealloc(base, old) };
+        if tag != TAG_NONE && tag & TAG_OWNED == 0 {
+            note_reallocation(
+                p as usize,
+                l.size(),
+                q as usize + h,
+                new_size,
+                tag == TAG_RAW,
+            );
+        }
+        #[cfg(feature = "heap-accounting-shadow")]
         if tag != TAG_NONE {
-            let raw = tag == TAG_RAW;
-            let qu = q as usize + h;
-            if new_size == l.size() {
-                note_free_kind(l.size(), raw, p as usize);
-                note_alloc_kind(new_size, raw, qu);
-            } else if new_size > l.size() {
-                if !note_grow(p as usize, l.size(), new_size, raw, qu) {
-                    // the old block stays live while the new one is placed
-                    note_alloc_kind(new_size, raw, qu);
-                    note_free_kind(l.size(), raw, p as usize);
-                    // the moved block becomes the top of the used pages
-                    TAIL_PTR.store(qu, Relaxed);
-                    TAIL_FREE.store(FREE_PAGES.load(Relaxed), Relaxed);
-                }
-            } else {
-                note_free_kind(l.size(), raw, p as usize);
-                note_alloc_kind(new_size, raw, q as usize + h);
-            }
+            heap_shadow::run(|model| {
+                model.note_reallocation(
+                    p as usize,
+                    l.size(),
+                    q as usize + h,
+                    new_size,
+                    tag & !TAG_OWNED == TAG_RAW,
+                )
+            });
         }
         if tag == TAG_NONE {
             measure_untracked_delta(layout.size() as isize - old.size() as isize);
@@ -959,7 +562,7 @@ mod tests {
 
     #[test]
     fn real_size_counts_whole_chunks() {
-        assert_eq!(real_usage(), CHUNK);
+        assert_eq!(real_usage_now(), CHUNK);
     }
 
     /// FPM workers are threads: one worker's live bytes and limit must not be
@@ -968,18 +571,18 @@ mod tests {
     /// on the test thread while the test itself allocates.
     #[test]
     fn counters_are_thread_local() {
-        LIMIT.store(1024, Relaxed);
+        with_model(|model| model.values[LIMIT_I] = 1024);
         let other = std::thread::spawn(|| {
-            let limit = LIMIT.load(Relaxed);
-            LIMIT.store(2048, Relaxed);
+            let limit = limit();
+            with_model(|model| model.values[LIMIT_I] = 2048);
             limit
         })
         .join()
         .unwrap();
         assert_eq!(other, usize::MAX);
-        assert_eq!(LIMIT.load(Relaxed), 1024);
+        assert_eq!(limit(), 1024);
         // The allocator runs on this very thread: leave the limit as we found
         // it so a reused test thread can't inherit a 1 KiB budget.
-        LIMIT.store(usize::MAX, Relaxed);
+        with_model(|model| model.values[LIMIT_I] = usize::MAX);
     }
 }

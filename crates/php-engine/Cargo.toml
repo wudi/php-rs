@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+heap-accounting-shadow = []
 default = [
     "ext-openssl",
     "ftp-tls",
