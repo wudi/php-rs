@@ -174,4 +174,47 @@ mod tests {
         );
         equal();
     }
+
+    #[test]
+    fn shared_string_headers_cow_growth_and_transfers_match_observations() {
+        use crate::zval::ZStr;
+        reset_request();
+        calibrate();
+        let mut bytes = Vec::with_capacity(16384);
+        bytes.resize(8192, b'a');
+        let original = ZStr::new_valid_utf8(bytes);
+        let handle = original.rc();
+        let mut copy = original.clone();
+        equal();
+        copy.make_mut().resize(32769, b'b');
+        equal();
+        let transferred = original.clone().into_vec();
+        equal();
+        drop(original);
+        drop(handle);
+        equal();
+        drop(transferred);
+        drop(copy.into_vec());
+        equal();
+    }
+
+    #[test]
+    fn retired_shared_string_header_is_an_explicit_epoch_difference() {
+        use crate::zval::ZStr;
+        reset_request();
+        calibrate();
+        let old = ZStr::new(Vec::new());
+        let handle = old.rc();
+        reset_request();
+        calibrate();
+        let current = ZStr::new(Vec::new());
+        equal();
+        drop(old);
+        equal();
+        drop(handle);
+        let (owned, observed) = accounting_comparison();
+        assert_eq!(owned.usage - observed.usage, charged(40, false));
+        drop(current);
+        equal();
+    }
 }

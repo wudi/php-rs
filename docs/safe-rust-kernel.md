@@ -677,10 +677,10 @@ explicit initialization model. Preserve preflight checks, checked arithmetic,
 pending OOM reporting and shutdown behavior. Remove `Counting`, allocation tags,
 pointer headers and `#[global_allocator]` only after coverage is complete.
 
-The first migrated family is `Reference`. A move-only four-byte owner ticket
+At checkpoint 19, the first migrated family was `Reference`. A move-only four-byte owner ticket
 occupies its former location-registry field, preserving the 64-byte Reference,
 8-byte ZRef and 16-byte Zval layouts. The ticket records request epoch, allocation
-kind and an odd logical identity in an uncharged ledger. It releases the charge
+kind and initially an odd logical identity in an uncharged ledger. It releases the charge
 after the value and typed-property sources are destroyed. The reference
 allocation's ticket from a retired request cannot debit the new request's heap. This epoch
 guarantee does not yet cover its string/array payloads, which still use Counting.
@@ -790,6 +790,113 @@ metadata and request bookkeeping still have a measured cost.
 Saved checkpoint-19 executable SHA-256 values: macOS
 `2733ae761db30248973222e0ec69037f513de3d10d2f8af19e491e48591cf42b`, Linux
 `f7d240a4af59cbc84fdd6a51539d30b559223ecb216218964a71a82ced995a93`.
+
+Checkpoint 20 extends ownership accounting to the existing 40-byte
+`Rc<Vec<u8>>` string header. The byte Vec's allocation, capacity and growth
+remain on the transitional allocator; this is not full string-buffer accounting.
+
+`ZStr` wraps an opaque `StringHandle`, both still 16 bytes. `rc()` exports that
+handle instead of a raw Rc, so callers cannot retain an unaccounted strong owner
+or introduce a Weak observer. Handles preserve Rc identity and counts for
+interning and compiler bindings. Thaw shares handles and restores per-view flags;
+its wider temporary handle vector remains excluded compiler bookkeeping.
+
+Each string handle carries an eight-byte inline ticket: a checked, non-reused
+56-bit request epoch and a flag byte. Sixteen typed flag states encode UTF8,
+interning, raw allocation kind and armed release. Invalid flag discriminants
+retain the niche needed by the 16-byte Zval enum; an unrestricted byte/word would
+lose that layout. Compile-time assertions guard ZStr/StringHandle/Zval sizes.
+
+Construction starts with an armed reservation, allocates the original Rc header
+and then disarms the completed handle. Clones copy an unarmed descriptor without
+updating any table. The last Rc owner arms release in StringHandle::drop; field
+order drops its Rc/bytes before the accounting ticket. Exclusive into_vec takes
+the Rc safely through Option, moves the original Vec and arms the retired header;
+a shared transfer clones exact length while the surviving owner retains the
+charge. Shared mutation uses Rc::new_cyclic with an unused, non-escaping Weak to
+allocate the header before Vec::clone, preserving the former Rc::make_mut order
+without unsafe initialization or an extra empty-Vec assignment.
+
+Fixed-size reference and string headers are small-bin allocations, so they need
+no tail identity. The per-allocation atomic ID is removed. Reference ledger rows
+shrink from 40 to 16 bytes (nonzero epoch plus raw kind), while strings have no
+ledger rows at all. The initial per-string shared-ledger prototype preserved
+behavior but added substantial concat/COW overhead; it was replaced by these
+inline descriptors. String-header epoch protection does not cover its byte Vec,
+which must still be migrated before Counting and allocator headers can disappear.
+
+Checkpoint 20 macOS validation: 852 workspace Rust tests passed, two ignored;
+167 engine tests passed with the shadow feature; all 1073 local differential
+cases, 17 optimized native ABI tests and 122 warm-cache cross-request responses
+passed. Default and reduced builds have zero warnings. The new binary-string,
+COW, shared binding and buffer-transfer probe matched checkpoint 19 and pinned
+PHP byte for byte, including exit status.
+
+The same PHPT harness, four jobs and a 60-second timeout measured checkpoint 19
+and checkpoint 20 respectively: WeakRefs 35/0/0/0 for both; Zend
+5269/34/130/3 versus 5270/33/130/3; SPL 795/5/2/1 for both; standard strings
+693/8/55/0 versus 692/9/55/0. The only verdict changes were the documented
+random_int test `attributes/deprecated/message_004.phpt` and unseeded
+`str_shuffle.phpt`. Both compare independently randomized output; there were
+no deterministic verdict changes.
+
+Two interleaved baseline/candidate pairs, best of five, measured CPU nanoseconds
+per iteration below. These include code-generation effects across the binary.
+
+| Benchmark | Checkpoint 19 | Checkpoint 20 |
+| --- | ---: | ---: |
+| Empty loop | 17.85–17.88 | 16.14–16.31 |
+| Function call | 151.14–153.34 | 148.49–149.03 |
+| Array access | 55.85–55.87 | 53.57–53.96 |
+| Array write | 75.08–75.78 | 75.22–75.66 |
+| Reference array write | 116.65–119.35 | 118.42–120.38 |
+| Property access | 57.51–57.67 | 54.25–54.46 |
+| Property write | 69.48–71.09 | 71.87–72.86 |
+| Property dimension write | 179.24–179.84 | 185.40–186.68 |
+| Dynamic property write | 98.04–98.63 | 100.59–102.02 |
+| Static property write | 121.84–124.53 | 129.24–129.67 |
+| Object cycle GC | 2825.10–2851.05 | 2881.35–2891.80 |
+| Array cycle GC | 1530.40–1532.75 | 1541.25–1543.50 |
+| Native declared reference | 181.62–183.10 | 190.61–192.22 |
+| WeakMap access | 129.59–133.65 | 136.88–137.09 |
+| WeakMap reference write | 152.09–154.68 | 156.46–157.49 |
+| Reference creation/release | 84.07–84.52 | 76.24–77.45 |
+| String concatenation | 118.06–118.39 | 128.13–128.77 |
+| String creation/release | 259.68–259.94 | 269.85–272.49 |
+| Shared string clone/release | 31.73 | 29.48–29.54 |
+| String COW | 157.75–158.92 | 164.52–166.43 |
+
+Concatenation costs approximately 9% more, string creation/release 4–5% and COW
+4–5%; shared clones are approximately 7% faster. Property, native-reference and
+WeakMap costs also remain visible above. A 100,000-string workload plus 100,000
+shared copies reported identical PHP usage at all three snapshots:
+11100452/15311436/489852 bytes. Three baseline RSS samples were
+55394304–55607296 bytes; candidate samples were 55918592–55984128 bytes.
+These samples do not establish a general RSS bound. All final benchmarks used
+saved executable paths and verified that the canonical candidate stayed unchanged.
+
+Linux validation passed all 167 optimized engine tests with the shadow feature,
+122 warm-cache responses and 31 focused WeakMap/memory/SPL/string cases against
+the pinned reference, including OOM bytes and exit status. Default release and
+optimized engine builds have zero warnings. A best-of-seven CPU sample measured:
+
+| Benchmark | Checkpoint 19 | Checkpoint 20 |
+| --- | ---: | ---: |
+| Empty loop | 17.10 | 17.14 |
+| Object cycle GC | 2687.66 | 2716.32 |
+| WeakMap access | 129.30 | 136.72 |
+| WeakMap reference write | 150.57 | 152.98 |
+| Reference creation/release | 68.99 | 66.05 |
+| String concatenation | 99.16 | 108.39 |
+| String creation/release | 239.58 | 248.33 |
+| Shared string clone/release | 30.09 | 31.31 |
+| String COW | 141.43 | 143.10 |
+
+Linux shared-clone performance differs from macOS: approximately 4% slower in
+this sample. Concatenation remains approximately 9% slower on both platforms.
+Saved checkpoint-20 executable SHA-256 values: macOS
+`82d1745932f14cab703a5286266b88af3c45fe3c8c66f5a95bbb910db0952e15`, Linux
+`13db1e6caaffaba01cad0d950020cba085e22d067893d3fcd220a384d26cc82d`.
 
 ### 6. Remove cross-stack VM/yielder pointers
 

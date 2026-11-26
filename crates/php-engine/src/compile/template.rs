@@ -15,7 +15,7 @@ use crate::constexpr::{CArrayItem, CClass, CExpr, NameAttr};
 use crate::func::{AttrDecl, Func, FuncBody, ParamInfo};
 use crate::opcode::{NewLive, Op, OpArray, StaticVarDecl, TryCatch};
 use crate::types::{TypeClass, TypeDecl};
-use crate::zval::{ZStr, Zval};
+use crate::zval::{StringHandle, ZStr, Zval};
 use php_ast::{BinOp, CastKind, ClassKind};
 
 type Id = usize;
@@ -277,7 +277,7 @@ impl Template {
     pub(crate) fn freeze(file: &CompiledFile, bindings: &[ZStr]) -> Option<Self> {
         let mut f = Freeze::default();
         for (i, s) in bindings.iter().enumerate() {
-            f.bindings.entry(Rc::as_ptr(&s.rc()) as usize).or_insert(i);
+            f.bindings.entry(s.buffer_identity()).or_insert(i);
         }
         f.template.main = f.code(&file.main)?;
         f.template.hoisted_functions = file
@@ -323,7 +323,7 @@ impl Template {
 
 impl Freeze {
     fn string(&mut self, s: &ZStr) -> Str {
-        let ptr = Rc::as_ptr(&s.rc()) as usize;
+        let ptr = s.buffer_identity();
         let buffer = *self.strings.entry(ptr).or_insert_with(|| {
             let id = self.template.strings.len();
             self.template.strings.push(match self.bindings.get(&ptr) {
@@ -742,7 +742,7 @@ struct Thaw<'a> {
     static_storage: Vec<Rc<std::cell::RefCell<Vec<Zval>>>>,
     callable_caches: Vec<Rc<std::cell::RefCell<Option<Rc<Func>>>>>,
     template: &'a Template,
-    strings: Vec<Option<Rc<Vec<u8>>>>,
+    strings: Vec<Option<StringHandle>>,
     arrays: Vec<Option<Rc<ZArray>>>,
     code: Vec<Option<Rc<OpArray>>>,
     functions: Vec<Option<Rc<Func>>>,
@@ -753,7 +753,7 @@ impl Thaw<'_> {
     fn string(&mut self, s: Str) -> ZStr {
         let bytes = self.strings[s.buffer]
             .get_or_insert_with(|| match &self.template.strings[s.buffer] {
-                StringBuffer::Owned(bytes) => Rc::new(bytes.clone()),
+                StringBuffer::Owned(bytes) => StringHandle::new(bytes.clone()),
                 StringBuffer::Bound(i) => self.bindings[*i].rc(),
             })
             .clone();
@@ -1123,7 +1123,7 @@ mod tests {
         let b = template.instantiate(&[]);
         assert!(Rc::ptr_eq(&a.functions[0], a.main.funcs.last().unwrap()));
         assert!(!Rc::ptr_eq(&a.functions[0], &b.functions[0]));
-        assert!(!Rc::ptr_eq(&a.main.filename.rc(), &b.main.filename.rc()));
+        assert!(!ZStr::ptr_eq(&a.main.filename, &b.main.filename));
         a.functions[0].statics.borrow_mut().push(Zval::Long(99));
         assert!(b.functions[0].statics.borrow().is_empty());
         *a.main.fn_cache[0].borrow_mut() = Some(a.functions[0].clone());
