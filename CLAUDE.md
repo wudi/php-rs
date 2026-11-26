@@ -203,6 +203,11 @@ Cross-cutting details:
   project-before-push ownership with no allocation or projection at limit zero.
   Splice replacement, compact/extract, object pointer property tables, random
   shuffle and Zip selection also keep local owned snapshots through reentry.
+  Nested array-map/set/multisort snapshots retain Vec's 24-byte row stride
+  with parallel excluded leases; temporary row owners restore their buffer on
+  callback return or panic, and paired forward cleanup retires each row charge
+  after its own physical free. Sort source copies, indices, in-place Option
+  slots and rebuilt outputs are owned without changing Zend's comparison order.
   Remaining snapshots/input producers stay transitional; see the migration plan
   for independent-observer gates and measured CPU/RSS costs.
 - Request accounting uses the safe explicit-state model in `mem/heap_model.rs`.

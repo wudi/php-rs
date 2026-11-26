@@ -90,6 +90,7 @@ CORPUS = (
     'arrays/owned_splice_scratch.php',
     'arrays/owned_snapshots.php', 'session/owned_snapshot_options.php',
     'arrays/owned_callback_snapshots.php', 'random/owned_shuffle_snapshot.php',
+    'arrays/owned_nested_snapshots.php', 'arrays/owned_sort_snapshots.php',
     'exceptions/owned_trace_prefix.php',
     'reflection/default_value_format.php', 'reflection/trait_aliases.php',
     'reflection/interface_order.php', 'closures/fcc_constexpr.php',

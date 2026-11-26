@@ -112,6 +112,9 @@ impl<T> OwnedVec<T> {
     pub(crate) fn reserve_exact(&mut self, additional: usize) {
         self.mutate(additional, |values| values.reserve_exact(additional));
     }
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.mutate(additional, |values| values.reserve(additional));
+    }
     pub(crate) fn push(&mut self, value: T) {
         self.mutate(1, |values| values.push(value));
     }
@@ -191,6 +194,25 @@ impl OwnedVec<u32> {
     }
 }
 
+// Key/Zval clones only copy scalars or retain existing handles. Keep this
+// narrow: arbitrary Clone code could allocate or invoke PHP inside the scope.
+impl OwnedVec<(crate::array::Key, crate::zval::Zval)> {
+    pub(crate) fn copy_entries(&self) -> Self {
+        let allocation = BufferAllocation::new();
+        let values = {
+            let _physical = allocation.physical_scope();
+            self.values.clone()
+        };
+        allocation.changed(
+            0,
+            0,
+            values.as_ptr() as usize,
+            values.capacity() * size_of::<(crate::array::Key, crate::zval::Zval)>(),
+        );
+        Self { values, allocation }
+    }
+}
+
 impl<T> Drop for OwnedVec<T> {
     fn drop(&mut self) {
         let values = std::mem::take(&mut self.values);
@@ -262,6 +284,122 @@ impl<T> IntoIterator for OwnedVec<T> {
             values: Some(values.into_iter()),
             _lease: lease,
         }
+    }
+}
+
+/// Preserve Vec<Vec<T>>'s charged row stride. Only leases live out of line;
+/// neither an inline OwnedVec nor a boxed row changes the original payload.
+pub(crate) struct OwnedRows<T> {
+    rows: OwnedVec<Vec<T>>,
+    leases: Vec<Option<Lease>>,
+}
+
+impl<T> OwnedRows<T> {
+    pub(crate) fn from_exact_iter(iter: impl ExactSizeIterator<Item = OwnedVec<T>>) -> Self {
+        // The original slice-iter/map collect allocates its exact outer buffer
+        // BEFORE producing the first inner snapshot.
+        let mut result = Self {
+            rows: OwnedVec::with_capacity(iter.len()),
+            leases: Vec::new(),
+        };
+        {
+            let _metadata = crate::mem::pause();
+            result.leases.reserve_exact(iter.len());
+        }
+        for row in iter {
+            // A safe ExactSizeIterator may lie. Reserve both sides while row
+            // still owns its complete pair; the two subsequent pushes cannot
+            // allocate, call user code, or unwind between half-commits.
+            result.rows.reserve(1);
+            {
+                let _metadata = crate::mem::pause();
+                result.leases.reserve(1);
+            }
+            let (values, lease) = row.into_parts();
+            {
+                let _metadata = crate::mem::pause();
+                result.leases.push(Some(lease));
+            }
+            result.rows.push(values);
+        }
+        result
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    // Keep the concrete std adapters: downstream argument Vec collection must
+    // retain slice/map's TrustedLen preallocation before its first projection.
+    pub(crate) fn iter(&self) -> std::iter::Map<std::slice::Iter<'_, Vec<T>>, fn(&Vec<T>) -> &[T]> {
+        self.rows.iter().map(Vec::as_slice)
+    }
+
+    pub(crate) fn with_row_mut<R>(
+        &mut self,
+        index: usize,
+        operation: impl FnOnce(&mut OwnedVec<T>) -> R,
+    ) -> R {
+        struct Restore<'a, T> {
+            row: &'a mut Vec<T>,
+            lease: &'a mut Option<Lease>,
+            owner: Option<OwnedVec<T>>,
+        }
+        impl<T> Drop for Restore<'_, T> {
+            fn drop(&mut self) {
+                let (values, lease) = self.owner.take().unwrap().into_parts();
+                *self.row = values;
+                *self.lease = Some(lease);
+            }
+        }
+        let row = &mut self.rows[index];
+        let lease = &mut self.leases[index];
+        let owner = OwnedVec::<T>::reused(std::mem::take(row), lease.take().unwrap());
+        let mut restore = Restore {
+            row,
+            lease,
+            owner: Some(owner),
+        };
+        operation(restore.owner.as_mut().unwrap())
+    }
+}
+
+impl<T> std::ops::Index<usize> for OwnedRows<T> {
+    type Output = [T];
+    fn index(&self, index: usize) -> &[T] {
+        &self.rows[index]
+    }
+}
+
+impl<T> Drop for OwnedRows<T> {
+    fn drop(&mut self) {
+        struct Finish<'a, T> {
+            rows: std::vec::Drain<'a, Vec<T>>,
+            leases: std::vec::Drain<'a, Option<Lease>>,
+        }
+        impl<T> Finish<'_, T> {
+            fn remaining(&mut self) {
+                for values in self.rows.by_ref() {
+                    let lease = self.leases.next().unwrap().unwrap();
+                    // Each row owns its charge during element cleanup and
+                    // retires it immediately after that row's physical free.
+                    drop(OwnedVec::<T>::reused(values, lease));
+                }
+                debug_assert!(self.leases.next().is_none());
+            }
+        }
+        impl<T> Drop for Finish<'_, T> {
+            fn drop(&mut self) {
+                self.remaining();
+            }
+        }
+        let mut finish = Finish {
+            rows: self.rows.values.drain(..),
+            leases: self.leases.drain(..),
+        };
+        // If a payload panics, Finish::drop pairs the remaining rows rather
+        // than letting two independent Drain fields release them in batches.
+        finish.remaining();
     }
 }
 
@@ -551,5 +689,342 @@ mod tests {
             drop(destination);
             equal_when_observed();
         }
+    }
+
+    fn check_row_width<const N: usize>() {
+        use crate::array::ZArray;
+        use crate::zval::Zval;
+        for count in [0, 1, 3, 9] {
+            let sources: Vec<_> = (0..count)
+                .map(|i| {
+                    let mut source =
+                        ZArray::from_list((0..[0, 1, 5, 17, 129][i % 5]).map(Zval::Long).collect());
+                    drop(source.remove(&crate::array::Key::Int(1)));
+                    source
+                })
+                .collect();
+            let legacy: Vec<Vec<[u8; N]>> = sources
+                .iter()
+                .map(|source| source.map_entries(|_, _| [3; N]))
+                .collect();
+            let owned = OwnedRows::from_exact_iter(
+                sources
+                    .iter()
+                    .map(|source| source.map_entries_owned(|_, _| [3; N])),
+            );
+            assert_eq!(owned.rows.capacity(), legacy.capacity());
+            assert_eq!(size_of::<Vec<[u8; N]>>(), 24);
+            for (i, row) in legacy.iter().enumerate() {
+                assert_eq!(&owned[i], row.as_slice());
+                assert_eq!(owned.rows[i].capacity(), row.capacity());
+            }
+            let old_projection: Vec<_> = legacy.iter().map(|_| [7u8; N]).collect();
+            let new_projection: Vec<_> = owned.iter().map(|_| [7u8; N]).collect();
+            assert_eq!(old_projection.capacity(), new_projection.capacity());
+            equal_when_observed();
+        }
+    }
+
+    #[test]
+    fn nested_rows_keep_std_outer_and_inner_capacities_including_zst() {
+        check_row_width::<0>();
+        check_row_width::<1>();
+        check_row_width::<32>();
+        check_row_width::<2048>();
+    }
+
+    #[test]
+    fn row_mutation_restores_a_rebuilt_owner_even_when_callback_panics() {
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let baseline = crate::mem::usage_now();
+        let mut rows = OwnedRows::from_exact_iter(
+            (0..3u32).map(|n| OwnedVec::from_exact_iter([n].into_iter())),
+        );
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rows.with_row_mut(1, |row| {
+                drop(std::mem::take(row));
+                row.reserve_exact(65);
+                row.push(9);
+                equal_when_observed();
+                let _panic_metadata = crate::mem::pause();
+                panic!("stop row mutation");
+            });
+        }));
+        assert!(result.is_err());
+        drop(result);
+        assert_eq!(&rows[0], &[0]);
+        assert_eq!(&rows[1], &[9]);
+        assert_eq!(&rows[2], &[2]);
+        assert_eq!(rows.rows[1].capacity(), 65);
+        equal_when_observed();
+        drop(rows);
+        assert_eq!(crate::mem::usage_now(), baseline);
+        equal_when_observed();
+    }
+
+    struct RowDropProbe {
+        id: usize,
+        log: Rc<std::cell::RefCell<Vec<usize>>>,
+        panic_once: Rc<Cell<bool>>,
+    }
+    impl Drop for RowDropProbe {
+        fn drop(&mut self) {
+            equal_when_observed();
+            {
+                let _metadata = crate::mem::pause();
+                self.log.borrow_mut().push(self.id);
+            }
+            if self.panic_once.replace(false) {
+                let _panic_metadata = crate::mem::pause();
+                panic!("stop first row payload");
+            }
+        }
+    }
+
+    #[test]
+    fn nested_row_drop_and_constructor_unwind_pair_each_payload_with_its_lease() {
+        for payload_panic in [false, true] {
+            crate::mem::reset_request();
+            crate::mem::calibrate();
+            let (log, panic_once) = {
+                let _metadata = crate::mem::pause();
+                (
+                    Rc::new(std::cell::RefCell::new(Vec::new())),
+                    Rc::new(Cell::new(payload_panic)),
+                )
+            };
+            let baseline = crate::mem::usage_now();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let rows = OwnedRows::from_exact_iter((0..4).map(|id| {
+                    if !payload_panic && id == 2 {
+                        let _panic_metadata = crate::mem::pause();
+                        panic!("stop row production");
+                    }
+                    OwnedVec::from_exact_iter(
+                        [RowDropProbe {
+                            id,
+                            log: log.clone(),
+                            panic_once: panic_once.clone(),
+                        }]
+                        .into_iter(),
+                    )
+                }));
+                drop(rows);
+            }));
+            assert!(result.is_err());
+            drop(result);
+            assert_eq!(
+                &*log.borrow(),
+                if payload_panic {
+                    &[0, 1, 2, 3][..]
+                } else {
+                    &[0, 1][..]
+                }
+            );
+            assert_eq!(crate::mem::usage_now(), baseline);
+            equal_when_observed();
+        }
+    }
+
+    #[test]
+    fn entry_copy_uses_std_clone_capacity_and_retains_only_existing_php_handles() {
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        use crate::array::{ArrayHandle, Key, ZArray};
+        use crate::zval::{ZRef, ZStr, Zval};
+        let child = ArrayHandle::new(ZArray::new());
+        let reference = ZRef::new(Zval::Long(7));
+        let string = ZStr::from_slice(b"entry copy");
+        let mut entries = OwnedVec::with_capacity(17);
+        entries.push((Key::Int(0), Zval::Arr(child.clone())));
+        entries.push((Key::Str(string.clone()), Zval::Ref(reference.clone())));
+        let before = (
+            ArrayHandle::strong_count(&child),
+            reference.refcount(),
+            string.rc().rc_count(),
+        );
+        let legacy = entries.values.clone();
+        let copy = entries.copy_entries();
+        assert_eq!(copy.capacity(), legacy.capacity());
+        assert_eq!(copy.capacity(), entries.len());
+        assert_eq!(ArrayHandle::strong_count(&child), before.0 + 2);
+        assert_eq!(reference.refcount(), before.1 + 2);
+        assert_eq!(string.rc().rc_count(), before.2 + 2);
+        equal_when_observed();
+        drop(copy);
+        drop(legacy);
+        assert_eq!(
+            (
+                ArrayHandle::strong_count(&child),
+                reference.refcount(),
+                string.rc().rc_count()
+            ),
+            before
+        );
+        let empty = OwnedVec::<(Key, Zval)>::with_capacity(17);
+        crate::mem::raw_next();
+        let copy = empty.copy_entries();
+        assert_eq!(copy.capacity(), 0);
+        assert!(crate::mem::next_is_raw());
+        let following = OwnedVec::from_exact_iter([1u8].into_iter());
+        assert!(!crate::mem::next_is_raw());
+        drop(following);
+        equal_when_observed();
+    }
+
+    #[cfg(feature = "heap-accounting-shadow")]
+    #[test]
+    fn nested_projection_trace_matches_real_std_collect_before_each_allocation() {
+        use crate::array::{Key, ZArray};
+        use crate::mem::{self, AccountingState};
+        use crate::zval::{ZStr, Zval};
+        fn record(trace: &mut Vec<(AccountingState, bool)>) {
+            let (owned, observed) = mem::accounting_comparison();
+            assert_eq!(owned, observed);
+            let raw = mem::next_is_raw();
+            let _metadata = mem::pause();
+            trace.push((owned, raw));
+        }
+        fn trace(count: usize, raw: bool, owned: bool) -> Vec<(AccountingState, bool)> {
+            let sources: Vec<_> = {
+                let _metadata = mem::pause();
+                (0..count)
+                    .map(|i| {
+                        let mut source = ZArray::from_list(
+                            (0..[0, 1, 5, 17, 129][i % 5]).map(Zval::Long).collect(),
+                        );
+                        drop(source.remove(&Key::Int(1)));
+                        source
+                    })
+                    .collect()
+            };
+            mem::reset_request();
+            mem::calibrate();
+            let mut trace = Vec::new();
+            if raw {
+                mem::raw_next();
+            }
+            let mut produce = |index: usize, source: &ZArray, owned| {
+                if index % 2 == 0 {
+                    mem::raw_next();
+                }
+                let mut project = |_: &Key, value: &Zval| {
+                    let Zval::Long(n) = value else { unreachable!() };
+                    let payload =
+                        ZStr::from_slice(&[b'x'; 4096][..[0, 1, 17, 4096][*n as usize % 4]]);
+                    record(&mut trace);
+                    payload
+                };
+                if owned {
+                    let row = source.map_entries_owned(&mut project);
+                    record(&mut trace);
+                    Ok(row)
+                } else {
+                    let row = source.map_entries(&mut project);
+                    record(&mut trace);
+                    Err(row)
+                }
+            };
+            if owned {
+                let rows =
+                    OwnedRows::from_exact_iter(sources.iter().enumerate().map(|(i, source)| {
+                        match produce(i, source, true) {
+                            Ok(row) => row,
+                            Err(_) => unreachable!(),
+                        }
+                    }));
+                record(&mut trace);
+                let arguments: Vec<_> = rows
+                    .iter()
+                    .map(|_| {
+                        record(&mut trace);
+                        ZStr::from_slice(b"argument projection")
+                    })
+                    .collect();
+                record(&mut trace);
+                drop(arguments);
+                record(&mut trace);
+                drop(rows);
+            } else {
+                let rows: Vec<Vec<ZStr>> = sources
+                    .iter()
+                    .enumerate()
+                    .map(|(i, source)| match produce(i, source, false) {
+                        Err(row) => row,
+                        Ok(_) => unreachable!(),
+                    })
+                    .collect();
+                record(&mut trace);
+                let arguments: Vec<_> = rows
+                    .iter()
+                    .map(|_| {
+                        record(&mut trace);
+                        ZStr::from_slice(b"argument projection")
+                    })
+                    .collect();
+                record(&mut trace);
+                drop(arguments);
+                record(&mut trace);
+                drop(rows);
+            }
+            record(&mut trace);
+            // Preserve the no-allocation marker observation above, then consume
+            // a still-pending marker at a real following allocation.
+            if mem::next_is_raw() {
+                drop(OwnedVec::<u8>::with_capacity(1));
+            }
+            trace
+        }
+        for count in [0, 1, 3, 9] {
+            for raw in [false, true] {
+                assert_eq!(
+                    trace(count, raw, true),
+                    trace(count, raw, false),
+                    "rows={count} raw={raw}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_rows_preserve_retired_and_paused_provenance_while_copies_are_fresh() {
+        use crate::array::Key;
+        use crate::zval::Zval;
+        let make = || {
+            OwnedRows::from_exact_iter((0..3usize).map(|n| {
+                OwnedVec::from_exact_iter([(Key::Int(n as i64), Zval::Long(n as i64))].into_iter())
+            }))
+        };
+        crate::mem::reset_request();
+        let mut retired = make();
+        let mut paused = {
+            let _compiler = crate::mem::pause();
+            make()
+        };
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let baseline = crate::mem::usage_now();
+        let fresh = retired.with_row_mut(0, |row| row.copy_entries());
+        assert!(crate::mem::usage_now() > baseline);
+        equal_when_observed();
+        drop(fresh);
+        assert_eq!(crate::mem::usage_now(), baseline);
+        let excluded = {
+            let _compiler = crate::mem::pause();
+            retired.with_row_mut(0, |row| row.copy_entries())
+        };
+        assert_eq!(crate::mem::usage_now(), baseline);
+        drop(excluded);
+        equal_when_observed();
+        retired.with_row_mut(0, |row| row.reserve_exact(8193));
+        paused.with_row_mut(1, |row| row.reserve_exact(8193));
+        assert_eq!(crate::mem::usage_now(), baseline);
+        // The old physical observer has no request epoch on realloc. From
+        // this point it observes the retired buffer's physical growth, while
+        // its explicit owner correctly keeps that growth out of this request.
+        drop(retired);
+        drop(paused);
+        assert_eq!(crate::mem::usage_now(), baseline);
     }
 }
