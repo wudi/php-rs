@@ -111,7 +111,7 @@ unsafe fn read_rule(
     ms: *mut magic_set,
     rule: *const Rule,
     buffer: *const Buffer,
-    view: *const Buffer,
+    input: Option<&[u8]>,
     base: usize,
     level: u32,
     mode: c_int,
@@ -126,8 +126,8 @@ unsafe fn read_rule(
     found: *mut c_int,
     flags: c_int,
 ) -> c_int {
-    use super::database::{php_rs_magic_convert, php_rs_magic_flip_type};
-    use super::offset::php_rs_magic_copy_input;
+    use super::offset::copy_input;
+    use super::operand::{convert, flip_type};
 
     let m = unsafe { &*rule };
     let (indir_max, name_max, regex_max) = unsafe { rule_limits(ms) };
@@ -153,21 +153,21 @@ unsafe fn read_rule(
         };
         return -1;
     }
-    let value = unsafe { (&raw mut (*ms).value).cast::<[u8; 128]>() };
+    let value = unsafe { &raw mut (*ms).value };
     let search = unsafe { &raw mut (*ms).search };
     let current = unsafe { &raw mut (*ms).offset };
-    let (_, input, len) = unsafe { (*view).input_parts() };
+    let data = input.unwrap_or_default();
+    let len = data.len();
     let mut offset = unsafe { *current };
     let range = u32::from_ne_bytes(m.operands[..4].try_into().unwrap());
     let string_flags = u32::from_ne_bytes(m.operands[4..8].try_into().unwrap());
-    let copy = |indirect, len, offset| unsafe {
-        php_rs_magic_copy_input(
-            search,
-            value,
+    let copy = |indirect, len: usize, offset| unsafe {
+        copy_input(
+            &mut *search,
+            &mut *value,
             m.kind,
             indirect,
-            input,
-            len,
+            input.map(|data| &data[..len]),
             offset,
             range,
             string_flags,
@@ -192,12 +192,7 @@ unsafe fn read_rule(
     }
 
     if indirect_flag != 0 {
-        let kind = php_rs_magic_flip_type(m.indirect_kind, flip);
-        let data = if len == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(input, len) }
-        };
+        let kind = flip_type(m.indirect_kind, flip);
         let Some(resolved) = super::offset::indirect_offset(
             data,
             unsafe { &*value },
@@ -249,9 +244,7 @@ unsafe fn read_rule(
         let Some(saved) = (unsafe { super::state::push_buffer(ms) }) else {
             return -1;
         };
-        let data = unsafe {
-            std::slice::from_raw_parts(input.add(offset as usize), len - offset as usize)
-        };
+        let data = &data[offset as usize..];
         let mut sub = unsafe { Buffer::with_contents(buffer, data) };
         unsafe { *indirect += 1 };
         let status = unsafe {
@@ -323,8 +316,14 @@ unsafe fn read_rule(
         };
     }
     let mask = u64::from_ne_bytes(m.operands[..8].try_into().unwrap());
-    let converted =
-        unsafe { php_rs_magic_convert(value, m.kind, mask, string_flags, m.mask_op, flip) };
+    let converted = convert(
+        unsafe { &mut *value },
+        m.kind,
+        mask,
+        string_flags,
+        m.mask_op,
+        flip,
+    );
     if converted < 0 {
         unsafe {
             match converted {
@@ -413,7 +412,7 @@ unsafe fn prepare_rule(
 unsafe fn finish_rule(
     ms: *mut magic_set,
     rule: *const Rule,
-    view: *const Buffer,
+    current_input: &[u8],
     offset: usize,
     level: u32,
 ) -> c_int {
@@ -426,18 +425,18 @@ unsafe fn finish_rule(
         let search = &(*ms).search;
         // Other rule kinds do not consume the search region. Do not borrow a
         // previous rule's region just to calculate an unrelated offset.
-        let input = if (*rule).kind != 48 || search.len == 0 || search.start.is_null() {
-            &[]
+        let input = if (*rule).kind == 48 {
+            search.region(current_input).unwrap_or_default()
         } else {
-            std::slice::from_raw_parts(search.start, search.len)
+            &[]
         };
-        let (_, _, len) = (*view).input_parts();
+        let len = current_input.len();
         super::offset::continuation_offset(
             &*rule,
             len,
             offset,
             (*ms).offset,
-            &mut *(&raw mut (*ms).value).cast(),
+            &mut (*ms).value,
             input,
             search.offset,
             search.match_len,
@@ -518,9 +517,17 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_group(
                 continue;
             }
 
+            // Buffer still supplies a legacy borrowed view. Decode it once per
+            // rule; no input pointer escapes into persistent Search state.
+            let (_, data, len) = unsafe { (*view).input_parts() };
+            let input = if data.is_null() {
+                None
+            } else {
+                Some(unsafe { std::slice::from_raw_parts(data, len) })
+            };
             let read = unsafe {
                 read_rule(
-                    ms, rule, buffer, view, offset, level, mode, text, flip, indirect, named,
+                    ms, rule, buffer, input, offset, level, mode, text, flip, indirect, named,
                     printed, separator, first_line, result, found, flags,
                 )
             };
@@ -540,7 +547,9 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_group(
                             *result = 1
                         };
                     }
-                    unsafe { super::matching::check_rule(ms, rule, flags) }
+                    unsafe {
+                        super::matching::check_rule(ms, rule, flags, input.unwrap_or_default())
+                    }
                 }
             };
             if matched == -1 {
@@ -592,14 +601,16 @@ pub(super) unsafe extern "C" fn php_rs_magic_match_group(
                     {
                         return -1;
                     }
-                    if unsafe { super::format::description(ms, rule) } == -1 {
+                    if unsafe { super::format::description(ms, rule, input.unwrap_or_default()) }
+                        == -1
+                    {
                         return -1;
                     }
                     unsafe { *separator = 1 };
                 }
             }
 
-            if unsafe { finish_rule(ms, rule, view, offset, level) } <= 0 {
+            if unsafe { finish_rule(ms, rule, input.unwrap_or_default(), offset, level) } <= 0 {
                 if top {
                     continue 'groups;
                 }

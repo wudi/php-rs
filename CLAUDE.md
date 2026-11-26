@@ -210,6 +210,12 @@ Cross-cutting details:
   and must not be hand-edited. Other C-shaped parser/evaluator views remain
   transitional; the original 16-byte text-entry and 40-byte map descriptor strides
   keep temporary Rust metadata accounting unchanged on 64-bit targets.
+  Rule scratch values are initialized 128-byte arrays; copy/conversion APIs use
+  slices rather than union-layout casts. Search state holds checked offsets,
+  with each consumer receiving the active rule input; it retains no input pointer.
+  `fileinfo/offset.rs` and `operand.rs` forbid unsafe. The bounded, locale-locked
+  octal `strtoull` call is isolated in `offset_native.rs`. Legacy Buffer views and
+  other parser/evaluator raw-state APIs remain migration work.
 - `builtins/extensions.rs` owns the static extension identities, versions, PHP module
   order and Zend extension membership. Module introspection, CLI `-m` and Composer's
   platform inventory use this registry; declaration ownership and ordering still come

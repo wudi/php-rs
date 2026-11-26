@@ -1898,6 +1898,97 @@ performance claim. Final synced executable SHA-256 values are macOS
 `f9fc4500f902010f286c3e28293001b236944d31a4fa1ee5707897a8df36830b`, Linux
 `f459070018df9d88e7ac9c1496924a7be49455e40cf4af23cc08d2a985b8c300`.
 
+Checkpoint 27 removes the persistent Search input pointer and scratch union
+layout conversion. `magic_set.value` is an initialized `[u8; 128]`; copying,
+endian/mask conversion, matching and formatting consume that byte representation
+directly. Named-rule exit writes its native 64-bit result into the first eight
+bytes explicitly, retaining the remaining snapshot bytes. GUID rendering takes
+bounded bytes rather than casting a pair of u64s back to a byte array.
+
+`operand.rs` forbids unsafe and owns the existing numeric/string16/Pascal helper
+algorithms. Conversion takes `&mut [u8; 128]`; internal flip/conversion symbols
+no longer pretend to be C exports. The safe matching/search APIs similarly take
+pattern/data slices and a borrowed result offset rather than reconstructing
+slices from pointer/length pairs. Their range endpoints, locale behavior, mask
+errors and width-limited writes retain the prior semantics.
+
+`Search` stores optional offsets, original region length, logical match offset
+and match length. A rule's current Buffer view is borrowed once by the legacy
+evaluator driver and passed through read/check/description/finish; no input
+address persists in the magic state. Access uses checked ranges. The original
+region and formatted-match ranges are distinct: regex advances its start but
+retains the original region length, while formatting reads only match length.
+Search rules retain their original prefix-formatting behavior. A missing input
+remains different from a present empty slice. Unrelated rules do not consume
+stale search regions after named/indirect recursion; those operations save output
+and offsets, not Search. DER continuation uses only the current rule's region.
+
+`offset.rs` now forbids unsafe. Its sole genuine foreign numeric conversion is
+isolated in `offset_native.rs`: `strtoull` receives a fully initialized 129-byte
+stack buffer with an explicit final NUL and the existing locale lock. This
+exception does not cover Rust copying, range arithmetic or numeric masking.
+The evaluator's remaining raw Buffer-to-slice view construction is explicit
+migration debt, not a C ABI exemption. Parser cursors, raw state/counter APIs,
+legacy Buffer ownership and portions of formatting/detectors remain unfinished;
+this checkpoint does not claim the whole fileinfo engine is safe Rust yet.
+
+Seven new Rust tests cover null versus empty regions, regex region/match bounds,
+view replacement, string16 untouched bytes and terminators, ordinary-copy zero
+fill, endian/mask width preservation and divide errors, float/flip conversion,
+Pascal error behavior and flag-dependent search endpoints. `eval_views.php`
+compares nested/named regex/search/DER and numeric snapshots; `eval_tail_views.php`
+checks the active tail view on small files and files beyond the 7 MiB front
+window. Both were checked against pinned PHP and the saved checkpoint-26 binary
+before migration validation, and both join the repeated HTTP corpus. Independent
+lifetime and conversion reviews found no concrete blocker. The seven tests add
+to the existing 194, bringing the engine total to 201.
+
+Checkpoint 27 macOS validation passed all 1082 local differential cases, all
+38 focused fileinfo cases, 201 engine tests with heap-accounting shadow checks,
+881 workspace tests (2 ignored), all 17 optimized native ABI tests and all 146
+warm HTTP responses. Default release and reduced-provider checks have zero
+warnings; formatting is clean. All fileinfo PHPT verdicts match the saved,
+master-synced checkpoint-26 binary: 64 passed, 0 failed, 1 skipped, 0 stale.
+
+Sequential best-of-five macOS samples, in ns/iteration:
+
+| Benchmark | Checkpoint 26, first / repeat | Checkpoint 27, first / repeat |
+| --- | ---: | ---: |
+| Empty loop | 17.05 / 16.67 | 17.08 / 16.66 |
+| Fileinfo matching | 4265.20 / 4277.15 | 4204.05 / 4228.55 |
+| Fileinfo construction | 591.00 / 587.60 | 605.90 / 603.10 |
+| Text database loading | 26136.00 / 25624.00 | 25642.00 / 25792.00 |
+
+Matching is roughly 1% faster in these samples, construction roughly 2.5%
+slower, and text loading varies within 2%; these do not establish general
+performance neutrality. Three macOS memory probes per binary report identical
+modeled constructed/live/post-drop usage and peak: 7060/7108/6892/528868 bytes.
+Observed process peaks span 25,755,648–25,837,568 bytes for checkpoint 26 and
+25,657,344–25,919,488 for checkpoint 27. These are within-engine samples, not
+exact Zend or general process-memory bounds. The saved macOS executable SHA-256
+is `509704e72742bd3d3108ec466f9bc8874b513f129f757d68d09be1f9d67d1030`.
+Logs and saved executables remain under `target/safe-kernel/stage27-*`.
+
+Linux release and optimized engine-test builds also have zero warnings. All 201
+shadow-accounting engine tests pass, all 146 warm HTTP responses match pinned
+PHP, and all 84 focused fileinfo/output/WeakMap/memory/string cases match output
+and exit status. Sequential best-of-seven samples compare the saved,
+master-synced checkpoint-26 binary with checkpoint 27, in ns/iteration:
+
+| Benchmark | Checkpoint 26 | Checkpoint 27 |
+| --- | ---: | ---: |
+| Empty loop | 18.12 | 18.58 |
+| Fileinfo matching | 3740.56 | 3695.20 |
+| Fileinfo construction | 452.41 | 445.79 |
+| Text database loading | 9034.40 | 9108.82 |
+
+These single-pair samples show roughly 1% faster matching/construction and 0.8%
+slower loading, without establishing a general speed claim. Three Linux memory
+probes per binary report identical modeled usage/peak: 7060/7060/6844/528704
+bytes. Observed process peaks span 41,619,456–41,635,840 bytes for checkpoint 26
+and 41,590,784–41,607,168 for checkpoint 27. The saved Linux executable SHA-256
+is `f8518199c7c0d81e8a036ec0f6d5b10d852a5095c03f45f0bc31bc48e2837535`.
+
 ### 8. Close the external ABI boundary and enforce it
 
 Move unavoidable ABI operations into small adapters with ownership/lifetime

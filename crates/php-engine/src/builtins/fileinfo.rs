@@ -16,6 +16,8 @@ mod groups;
 mod json;
 mod matching;
 mod offset;
+mod offset_native;
+mod operand;
 mod output;
 mod regex;
 mod rule;

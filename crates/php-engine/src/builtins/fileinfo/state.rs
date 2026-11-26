@@ -27,7 +27,7 @@ pub(super) struct magic_set {
     pub(super) line: usize,
     pub(super) mode: libc::mode_t,
     pub(super) search: Search,
-    pub(super) value: [u64; 16],
+    pub(super) value: [u8; 128],
     pub(super) indirect_max: u16,
     pub(super) name_max: u16,
     pub(super) regex_max: u16,
@@ -60,13 +60,8 @@ pub(super) fn magic_open(flags: c_int) -> Option<MagicHandle> {
         event_flags: 0,
         line: 0,
         mode: 0,
-        search: Search {
-            start: ptr::null(),
-            len: 0,
-            offset: 0,
-            match_len: 0,
-        },
-        value: [0; 16],
+        search: Search::default(),
+        value: [0; 128],
         indirect_max: 50,
         name_max: 100,
         regex_max: 8192,
@@ -182,7 +177,7 @@ pub(super) unsafe fn leave_named(
     matched: c_int,
 ) {
     let state = unsafe { &mut *ms };
-    state.value[0] = matched as u64;
+    state.value[..8].copy_from_slice(&(matched as u64).to_ne_bytes());
     state.continuations = saved;
     state.offset = offset;
     state.end_offset = end_offset;
