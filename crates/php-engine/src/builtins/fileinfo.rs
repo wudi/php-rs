@@ -18,6 +18,8 @@ mod matching;
 mod offset;
 mod output;
 mod regex;
+mod rule;
+mod rule_database;
 mod simh;
 mod state;
 mod storage;

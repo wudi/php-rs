@@ -1696,6 +1696,208 @@ Final Composer-rebased executable SHA-256 values: macOS
 `f00054c5f37f6dc93f4e04ee7995934e77b094581532b9f4faac3eccb52ed071`, Linux
 `d1edc28b130e9a5d3ee44e2309bf108c891888b5b906e2ff647255d0b6c8e4ae`.
 
+Checkpoint 26 replaces the database owning-pointer graph. `magic_set.database`
+is now an optional `Rc<RuleMaps>`; maps own typed rule arrays through ordinary
+Box/Vec values. `TextEntry` owns its growing initialized rule Vec, rather than a
+realloc pointer, and final groups copy typed records rather than raw structs.
+Clearing/replacing the database and dropping the root require no unsafe Drop
+implementation or manual free. Raw parser state/input views remain separate
+unfinished work.
+
+`rule_database.rs` forbids unsafe code. A matching group retains its immutable
+database owner and a checked map/set/subrange. Named lookups use checked slices
+and return an owning subgroup, so recursive matching does not borrow a database
+field across mutable state operations. Loading starts by replacing the old owner;
+newly loaded maps are private until publication. Rule pointers passed to the
+remaining legacy matcher are read-only views, not owners or reconstruction keys.
+
+The 64-bit map descriptor remains 40 bytes: a storage Box and two checked ranges.
+The text-sort descriptor remains 16 bytes: an optional Vec-owner Box plus count
+and capacity. Compile-time assertions protect the existing charged metadata Vec
+strides and host qsort element shape. Native rule/byte storage and added ownership
+metadata allocate under `mem::pause`, matching the replaced libc heap boundary;
+the existing metadata Vecs remain allocator-observed. Existing payload preflights,
+10-record parser growth steps and the 24-byte database-root preflight are retained.
+Root/metadata Box/Rc allocations use Rust's normal host-OOM behavior, while Vec
+reservations retain fallible paths. Payload arrays and database snapshots contain
+no PHP references and do not alter collector roots or PHP debug refcounts.
+
+`rule.rs` also forbids unsafe code. It decodes v19's fixed 432-byte record with
+checked field extraction, explicit scalar endian conversion and the original
+string/numeric operand swap boundaries. External compiled files are decoded into
+owned typed Vecs after the existing header/size/count validation. This temporarily
+holds both input bytes and decoded records; it is not an in-place zero-copy
+external loader. There are no arbitrary byte-to-Rule casts, alignment workarounds
+or writable pointers into the embedded database.
+
+The embedded image is decoded in independent 64-record const blocks, with no
+runtime full-database allocation/copy for each object. A generated chunk-index
+include avoids unbounded const-evaluation queries; regenerate it with
+`python3 scripts/gen_fileinfo_chunks.py`. Regeneration is byte-identical. The
+375 blocks contain 23970 visible rules (16771 normal, 7199 named); padding after
+the final record is inaccessible through the published ranges. Compile-time
+header/count checks replace validation of the trusted embedded blob at runtime.
+The old swapped-embedded-copy preflight is retained on non-native database-endian
+targets even though the compiler has already converted the static image.
+
+Text sorting retains the host's actual qsort, including equal-root ordering with
+different continuations. Its comparator now compares typed fields in host wire
+byte order, omitting only the source line, without reading Rust structs as byte
+slices or copying full records per comparison. The C callback receives valid
+live text-entry descriptors, performs read-only comparisons without PHP calls,
+and cannot unwind on these validated parser entries. This is genuine existing
+C interoperability; it does not exempt other C-shaped Rust parser algorithms.
+
+Seven Rust tests cover every wire field and reserved byte, all 256 kind/endian
+operand boundaries, every embedded record, source-line-excluding sort order,
+header bounds/count overflow, owner-retained subgroups and static set ranges.
+`owned_database.php` compares two compiled sets, named matching, mixed string/
+numeric records in both byte orders, and independent detector ownership after
+rewriting the source file. It also joins the warm HTTP-cache corpus. Read-only
+ownership and codec audits found no concrete blocker; production binary searches
+confirm one record payload and no full raw source blob alongside the typed image.
+
+This completes the database storage ownership conversion, not the whole fileinfo
+port: raw text-parser cursors, scratch/input/search views, formatting and several
+C-shaped detector algorithms still require migration. The blanket unsafe-op
+allowance remains debt. Global allocator interception and fiber transfer pointers
+also remain unfinished.
+
+Checkpoint 26 macOS validation passed all 1079 local differential cases,
+874 workspace tests (two ignored), 194 engine tests with shadow accounting,
+36 focused fileinfo cases, 140 cross-request responses and 17 optimized native
+ABI tests. Release, tests and reduced-provider checks compiled without warnings.
+The same full fileinfo PHPT corpus reports 64/0/1/0 (passed/failed/skipped/stale)
+on checkpoint 25 and 26; every per-test verdict is unchanged.
+
+Two sequential macOS best-of-five pairs measured ns/iteration below.
+`fileinfo_construct` measures shared embedded-database construction;
+`fileinfo_load` parses/sorts a 32-root custom text database; `fileinfo_storage`
+reuses a detector with named/indirect matching. No builds or suites ran during
+the measurements.
+
+| Benchmark | Checkpoint 25, first / repeat | Checkpoint 26, first / repeat |
+| --- | ---: | ---: |
+| empty_loop | 17.74 / 17.28 | 16.91 / 17.25 |
+| func_call | 153.82 / 153.25 | 152.20 / 152.00 |
+| array_access | 56.70 / 56.44 | 55.44 / 56.51 |
+| array_write | 80.30 / 79.89 | 77.11 / 77.33 |
+| reference_array_write | 122.73 / 122.85 | 122.39 / 121.46 |
+| prop_access | 58.38 / 59.54 | 57.76 / 56.88 |
+| prop_write | 74.65 / 74.12 | 74.15 / 74.97 |
+| prop_dimension_write | 189.88 / 190.31 | 188.33 / 188.27 |
+| dynamic_prop_write | 102.55 / 101.09 | 102.29 / 101.39 |
+| static_prop_write | 132.35 / 133.91 | 131.69 / 130.88 |
+| gc_cycles | 2931.75 / 2957.75 | 2943.10 / 2926.65 |
+| array_gc_cycles | 1636.15 / 1646.50 | 1574.75 / 1601.80 |
+| native_declared_reference | 193.34 / 195.18 | 195.77 / 194.06 |
+| weakmap_access | 148.88 / 143.64 | 142.38 / 142.25 |
+| weakmap_reference_write | 161.71 / 160.57 | 159.38 / 160.31 |
+| reference_churn | 82.07 / 81.00 | 77.01 / 79.12 |
+| string_concat | 144.02 / 145.24 | 145.80 / 142.65 |
+| string_churn | 286.50 / 279.02 | 281.53 / 280.79 |
+| string_copy | 29.80 / 32.27 | 29.70 / 29.89 |
+| string_cow | 192.57 / 188.09 | 186.64 / 188.17 |
+| fiber_switch | 594.94 / 594.47 | 590.13 / 597.56 |
+| string_ascii | 483.73 / 484.42 | 477.85 / 480.31 |
+| output_buffer | 36.62 / 36.55 | 32.68 / 36.01 |
+| fileinfo_storage | 4192.55 / 4205.10 | 4296.25 / 4297.95 |
+| fileinfo_construct | 579.20 / 571.30 | 609.80 / 596.50 |
+| fileinfo_load | 24546.00 / 24416.00 | 25754.00 / 25354.00 |
+
+Matching is about 2–3% slower, construction about 4–5% slower and text loading
+about 4–5% slower in these pairs. Most other changes are a few percent; these
+samples establish no general speedup. Three reused-detector RSS samples were
+25755648–26099712 bytes before and 26034176–26214400 after. Constructed/live/
+post-drop modeled deltas remain 7060/7108/6892 bytes and peak remains 528868,
+identical between versions. This is not a bulk-instance/external-database peak
+measurement or a claim of exact Zend heap parity.
+
+The production executable is 50242272 bytes versus 50223328 before: an 18944-byte
+increase. Byte searches find the full original blob once in the baseline and
+zero times in the candidate; the complete native-order record payload appears
+exactly once in each. This confirms the typed const image did not add a second
+10 MB runtime blob. Test binaries deliberately retain source bytes as an
+independent full-image verification oracle.
+
+Linux checkpoint 26 passed all 194 optimized shadow engine tests, 140
+cross-request responses and 82 focused cases against pinned PHP, including exit
+codes. Release and tests compiled without warnings. One sequential best-of-seven
+pair measured ns/iteration:
+
+| Benchmark | Checkpoint 25 | Checkpoint 26 |
+| --- | ---: | ---: |
+| empty_loop | 16.90 | 17.71 |
+| gc_cycles | 2747.09 | 2769.95 |
+| weakmap_access | 157.69 | 142.34 |
+| weakmap_reference_write | 172.96 | 163.59 |
+| reference_churn | 66.39 | 69.02 |
+| string_concat | 127.55 | 126.80 |
+| string_churn | 259.30 | 259.81 |
+| string_copy | 33.09 | 33.32 |
+| string_cow | 170.52 | 160.61 |
+| fiber_switch | 584.52 | 579.53 |
+| string_ascii | 424.33 | 419.08 |
+| output_buffer | 45.13 | 42.83 |
+| fileinfo_storage | 3657.12 | 3745.53 |
+| fileinfo_construct | 452.28 | 454.31 |
+| fileinfo_load | 8297.58 | 9230.63 |
+
+Linux matching is about 2.4% slower, shared construction roughly unchanged and
+text loading about 11% slower in this pair. Empty-loop time varies about 4.8%;
+other changes range around -10% to +5%, so these samples do not isolate every
+cause or establish a durable trend. Three Linux per-child RSS samples were
+42045440–42127360 bytes before and 42041344–42135552 after (getrusage, converted
+from KiB). Modeled constructed/live/post-drop deltas remain 7060/7060/6844 bytes
+and peak remains 528704 bytes within Linux.
+
+Saved checkpoint-26 executable SHA-256 values before the final master sync:
+macOS `d0c9d631f247ffd248f617f291c9e1f0217d91498e115b41577d0b991fd62c1a`,
+Linux `825cf8fbee49b731a6a0c7e99faa0eb41e912110a60c0e398e10a4140a94a330`.
+
+Final sync rebased checkpoint 26 onto master `9e911f5e`. The new upstream
+changes are Composer implementation work and one compiler fix: integer
+break/continue depths now unwrap parenthesized expressions. Fileinfo source is
+byte-identical to the pre-rebase checkpoint (`git diff e3cd5ce9 HEAD --
+crates/php-engine/src/builtins/fileinfo crates/php-engine/src/builtins/fileinfo.rs`
+is empty). Cargo dependencies/features/build configuration and ordinary CLI
+entry paths are unchanged. An independent diff audit and direct inspection of
+`compile_break_continue` established this validation scope.
+
+The rebuilt macOS CLI passed 58 focused fileinfo/control-flow cases, including
+`break_continue_parenthesized.php`, all 194 shadow engine tests, 874 workspace
+tests (two ignored), reduced-provider checks and 140 cross-request responses.
+Default release and compiler checks have zero warnings. Fileinfo PHPT remains
+64/0/1/0, with no per-test verdict changes between original and rebased binaries.
+The full 1079-case run above is pre-rebase evidence; post-rebase validation adds
+focused coverage of the upstream compiler change rather than claiming a new
+full-corpus count. Performance/RSS results above also refer to pre-rebase
+artifacts, retained separately from the repacked final executables.
+
+The rebased Linux executable also passed all 194 optimized shadow engine tests,
+104 focused fileinfo/control-flow/output/memory/WeakMap/SPL/string cases and
+140 cross-request responses. Release and optimized tests have zero warnings.
+A sequential best-of-seven integration comparison measured ns/iteration:
+
+| Platform / benchmark | Original checkpoint 26 | After master sync |
+| --- | ---: | ---: |
+| macOS empty loop | 16.67 | 16.82 |
+| macOS fileinfo storage | 4325.00 | 4275.05 |
+| macOS fileinfo construction | 607.60 | 596.50 |
+| macOS text database loading | 26026.00 | 25772.00 |
+| Linux empty loop | 17.94 | 17.70 |
+| Linux fileinfo storage | 3793.03 | 3723.11 |
+| Linux fileinfo construction | 459.48 | 447.14 |
+| Linux text database loading | 9057.01 | 9211.60 |
+
+Fileinfo timing differences are within roughly 3% in this integration sample.
+Within each platform, constructed/live/post-drop modeled usage and peak are
+identical to the original checkpoint-26 snapshots. These integration samples do
+not replace the checkpoint-25 migration comparison or establish a general
+performance claim. Final synced executable SHA-256 values are macOS
+`f9fc4500f902010f286c3e28293001b236944d31a4fa1ee5707897a8df36830b`, Linux
+`f459070018df9d88e7ac9c1496924a7be49455e40cf4af23cc08d2a985b8c300`.
+
 ### 8. Close the external ABI boundary and enforce it
 
 Move unavoidable ABI operations into small adapters with ownership/lifetime

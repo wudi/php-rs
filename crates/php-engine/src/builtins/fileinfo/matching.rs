@@ -276,7 +276,7 @@ fn native_u64(bytes: &[u8]) -> u64 {
 }
 
 /// The rule and magic state must be valid and exclusively accessible.
-pub(super) unsafe fn check_rule(ms: *mut magic_set, rule: *mut Rule, flags: c_int) -> c_int {
+pub(super) unsafe fn check_rule(ms: *mut magic_set, rule: *const Rule, flags: c_int) -> c_int {
     let value = unsafe { (&raw mut (*ms).value).cast::<[u8; 128]>() };
     let search = unsafe { &raw mut (*ms).search };
     let kind = unsafe { (*rule).kind };

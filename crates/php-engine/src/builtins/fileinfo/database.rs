@@ -1,12 +1,15 @@
 //! Compiled magic database decoding and rule value conversion.
 
 use super::output::{file_badread, file_error, file_magerror, file_magwarn, file_oomem};
+use super::rule::{RECORD_SIZE, Rule as WireRule};
+use super::rule_database::{MagicMap, RuleMaps};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::ptr::{self, NonNull};
+use std::ptr;
+use std::rc::Rc;
 
 use super::{
     detectors::{MIME_ENCODING, MIME_TYPE},
@@ -14,14 +17,6 @@ use super::{
     magic_getflags, magic_set,
 };
 
-const EMBEDDED_BYTES: &[u8; 10_355_712] = include_bytes!("../../../third_party/fileinfo/magic.mgc");
-
-#[repr(align(8))]
-struct AlignedDatabase([u8; EMBEDDED_BYTES.len()]);
-
-static EMBEDDED_DATABASE: AlignedDatabase = AlignedDatabase(*EMBEDDED_BYTES);
-
-const RECORD_SIZE: usize = size_of::<Rule>();
 const VERSION: u32 = 19;
 const MAGIC: u32 = 0xf11e_041c;
 
@@ -58,91 +53,15 @@ fn decode_header(data: &[u8], embedded: bool) -> Result<(bool, [u32; 2]), Header
     Ok((swap, counts))
 }
 
-fn swap_records(records: &mut [u8]) {
-    for record in records.chunks_exact_mut(RECORD_SIZE) {
-        record[0..2].reverse(); // Continuation level.
-        for word in record[12..24].chunks_exact_mut(4) {
-            word.reverse(); // Offset, indirect offset, source line.
-        }
-        // IS_LIBMAGIC_STRING in libmagic/file.h. String values are byte
-        // sequences, while numeric records hold an eight-byte mask and value.
-        if matches!(record[6], 5 | 13 | 17..=20 | 41 | 45 | 46 | 59) {
-            record[24..28].reverse();
-            record[28..32].reverse();
-        } else {
-            record[24..32].reverse();
-            record[32..40].reverse();
-        }
-    }
-}
-
-struct MagicMap {
-    data: *mut u8,
-    allocation_type: c_int,
-    rules: [*mut Rule; 2],
-    counts: [u32; 2],
-}
-
-impl Drop for MagicMap {
-    fn drop(&mut self) {
-        unsafe {
-            if self.data.is_null() {
-                for rules in self.rules {
-                    libc::free(rules.cast());
-                }
-            } else if self.allocation_type != 0 {
-                libc::free(self.data.cast());
-            }
-        }
-    }
-}
-
-struct RuleMaps(Vec<MagicMap>);
-
 pub(super) unsafe fn clear_database(ms: *mut magic_set) {
-    let slot = unsafe { &raw mut (*ms).database };
-    let maps = unsafe { slot.replace(ptr::null_mut()).cast::<RuleMaps>() };
-    if !maps.is_null() {
-        unsafe {
-            maps.drop_in_place();
-            libc::free(maps.cast());
-        }
-    }
+    unsafe { &mut *ms }.database = None;
 }
 
 pub(super) unsafe fn rule_groups(
     ms: *mut magic_set,
     set: usize,
-) -> impl Iterator<Item = (*mut Rule, usize)> {
-    let maps = unsafe { (*ms).database.cast::<RuleMaps>() };
-    unsafe { maps.as_ref() }.into_iter().flat_map(move |maps| {
-        maps.0
-            .iter()
-            .map(move |map| (map.rules[set], map.counts[set] as usize))
-    })
-}
-
-struct Allocation(NonNull<u8>);
-
-impl Allocation {
-    fn new(size: usize) -> Option<Self> {
-        if crate::mem::overflow_pending() || crate::mem::demand(size) {
-            return None;
-        }
-        NonNull::new(unsafe { libc::calloc(1, size) }.cast()).map(Self)
-    }
-
-    fn release(self) -> *mut u8 {
-        let ptr = self.0.as_ptr();
-        std::mem::forget(self);
-        ptr
-    }
-}
-
-impl Drop for Allocation {
-    fn drop(&mut self) {
-        unsafe { libc::free(self.0.as_ptr().cast()) };
-    }
+) -> impl Iterator<Item = super::rule_database::RuleGroup> {
+    super::rule_database::groups(unsafe { &*ms }.database.clone(), set)
 }
 
 fn database_name(path: &[u8], suffix: &[u8]) -> CString {
@@ -165,26 +84,24 @@ unsafe fn load_one(ms: *mut magic_set, path: *const c_char, name: *const c_char)
             map
         }
     };
-    let slot = unsafe { &raw mut (*ms).database };
-    if unsafe { (*slot).is_null() } {
+    let state = unsafe { &mut *ms };
+    if state.database.is_none() {
         let mut maps = Vec::new();
         if maps.try_reserve(1).is_err() {
             unsafe { file_oomem(ms, size_of::<MagicMap>()) };
             return -1;
         }
-        let Some(storage) = Allocation::new(size_of::<RuleMaps>()) else {
+        if crate::mem::overflow_pending() || crate::mem::demand(size_of::<RuleMaps>()) {
             unsafe { file_oomem(ms, size_of::<RuleMaps>()) };
             return -1;
-        };
-        maps.push(map);
-        let storage = storage.release().cast::<RuleMaps>();
-        unsafe {
-            storage.write(RuleMaps(maps));
-            slot.write(storage.cast());
         }
+        maps.push(map);
+        let _pause = crate::mem::pause();
+        state.database = Some(Rc::new(RuleMaps(maps)));
         return 0;
     }
-    let maps = unsafe { &mut *(*slot).cast::<RuleMaps>() };
+    let maps =
+        Rc::get_mut(state.database.as_mut().unwrap()).expect("database is private while loading");
     if maps.0.try_reserve(1).is_err() {
         unsafe { file_oomem(ms, size_of::<MagicMap>()) };
         return -1;
@@ -248,16 +165,12 @@ pub(super) unsafe fn load(ms: *mut magic_set, paths: *const c_char) -> c_int {
 
 #[derive(Default)]
 struct TextEntry {
-    rules: *mut Rule,
+    rules: Option<Box<Vec<Rule>>>,
     count: u32,
     capacity: u32,
 }
-
-impl Drop for TextEntry {
-    fn drop(&mut self) {
-        unsafe { libc::free(self.rules.cast()) };
-    }
-}
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<TextEntry>() == 16);
 
 const DIRECTIVES: [&CStr; 4] = [c"mime", c"apple", c"ext", c"strength"];
 
@@ -1126,9 +1039,9 @@ unsafe fn parse_annotation(
     len: usize,
 ) -> bool {
     if index == 3 {
-        return unsafe { parse_strength(ms, &mut *entry.rules, line) };
+        return unsafe { parse_strength(ms, &mut entry.rules.as_mut().unwrap()[0], line) };
     }
-    let rule = unsafe { &mut *entry.rules.add(entry.count.saturating_sub(1) as usize) };
+    let rule = &mut entry.rules.as_mut().unwrap()[entry.count.saturating_sub(1) as usize];
     let (name, field, allowed, terminate): (&CStr, &mut [u8], &[u8], bool) = match index {
         0 => (c"MIME", &mut rule.mime, b"+-/.$?:{};=", true),
         1 => (c"APPLE", &mut rule.apple, b"!+-./?", false),
@@ -1398,11 +1311,11 @@ unsafe fn parse_rule(
         .take_while(|&&byte| byte == b'>')
         .count();
     conditions.start_rule(level);
-    if level == 0 && !entry.rules.is_null() {
+    if level == 0 && entry.rules.is_some() {
         return 1;
     }
     if level != 0 {
-        if entry.rules.is_null() {
+        if entry.rules.is_none() {
             unsafe { file_magerror!(ms, c"No current entry for continuation".as_ptr()) };
             return -1;
         }
@@ -1410,7 +1323,7 @@ unsafe fn parse_rule(
             unsafe { file_magerror!(ms, c"Continuations present with 0 count".as_ptr()) };
             return -1;
         };
-        let previous_level = unsafe { (*entry.rules.add(previous as usize)).level };
+        let previous_level = entry.rules.as_ref().unwrap()[previous as usize].level;
         if level > usize::from(previous_level) + 1 {
             unsafe {
                 file_magwarn!(
@@ -1428,18 +1341,26 @@ unsafe fn parse_rule(
         if crate::mem::overflow_pending() || crate::mem::demand(size) {
             return -1;
         }
-        let rules = unsafe { libc::realloc(entry.rules.cast(), size) }.cast::<Rule>();
-        if rules.is_null() {
+        let mut fresh = Vec::new();
+        let rules = entry.rules.as_deref_mut().unwrap_or(&mut fresh);
+        let reserved = {
+            let _pause = crate::mem::pause();
+            rules.try_reserve_exact(capacity - rules.len())
+        };
+        if reserved.is_err() {
             unsafe { file_oomem(ms, size) };
             return -1;
         }
-        entry.rules = rules;
+        if entry.rules.is_none() {
+            let _pause = crate::mem::pause();
+            entry.rules = Some(Box::new(fresh));
+        }
         entry.capacity = capacity as u32;
     }
-    let rule = unsafe { entry.rules.add(entry.count as usize) };
+    let rules = entry.rules.as_deref_mut().unwrap();
+    rules.push(Rule::ZERO);
+    let rule = &mut rules[entry.count as usize];
     entry.count += 1;
-    unsafe { rule.write_bytes(0, 1) };
-    let rule = unsafe { &mut *rule };
     rule.level = level as u16;
     rule.line = newline_count as u32;
 
@@ -1539,7 +1460,7 @@ unsafe fn parse_text_file(
                     success = false;
                     continue;
                 };
-                if entry.rules.is_null() {
+                if entry.rules.is_none() {
                     unsafe {
                         file_error!(
                             ms,
@@ -1579,7 +1500,7 @@ unsafe fn parse_text_file(
         }
     }
     unsafe { (*ms).line = chunk as usize };
-    if !entry.rules.is_null() {
+    if entry.rules.is_some() {
         success &= add_entry(ms, &mut entry, sets);
     }
     success
@@ -1694,7 +1615,7 @@ pub(super) fn rule_strength(rule: &Rule) -> usize {
 }
 
 fn add_entry(ms: *mut magic_set, entry: &mut TextEntry, sets: &mut [Vec<TextEntry>; 2]) -> bool {
-    let set = usize::from(unsafe { (*entry.rules).kind } == 45);
+    let set = usize::from(entry.rules.as_ref().unwrap()[0].kind == 45);
     if sets[set].try_reserve(1).is_err() {
         unsafe { file_oomem(ms, size_of::<TextEntry>()) };
         return false;
@@ -1744,19 +1665,19 @@ fn test_kind_flags(root_flags: u8, modifiers: u32, rule: &Rule) -> u8 {
 
 unsafe fn classify_entries(ms: *mut magic_set, entries: &mut [TextEntry]) {
     let debug = unsafe { magic_getflags(ms) } & 1 != 0;
-    let mut root = ptr::null_mut::<Rule>();
-    for entry in entries {
-        if root.is_null() || unsafe { (*entry.rules).level } == 0 {
-            root = entry.rules;
+    let mut root = 0;
+    for index in 0..entries.len() {
+        if entries[index].rules.as_ref().unwrap()[0].level == 0 {
+            root = index;
         }
-        let root_rule = unsafe { &*root };
+        let root_rule = &entries[root].rules.as_ref().unwrap()[0];
         let flags = root_rule.flags;
         let modifiers = u32::from_ne_bytes(root_rule.operands[4..8].try_into().unwrap());
-        let added = test_kind_flags(flags, modifiers, unsafe { &*entry.rules });
-        unsafe { (*root).flags |= added };
+        let added = test_kind_flags(flags, modifiers, &entries[index].rules.as_ref().unwrap()[0]);
+        entries[root].rules.as_mut().unwrap()[0].flags |= added;
         if debug {
             use std::io::Write;
-            let rule = unsafe { &*entry.rules };
+            let rule = &entries[index].rules.as_ref().unwrap()[0];
             let mime = unsafe { CStr::from_ptr(rule.mime.as_ptr().cast()) }.to_bytes();
             let desc = unsafe { CStr::from_ptr(rule.description.as_ptr().cast()) }.to_bytes();
             let mut stderr = std::io::stderr().lock();
@@ -1788,24 +1709,18 @@ unsafe fn classify_entries(ms: *mut magic_set, entries: &mut [TextEntry]) {
     }
 }
 
-fn compare_rule_records(left: &Rule, right: &Rule) -> std::cmp::Ordering {
-    // Rule has the 432-byte compiled record layout with no padding.
-    // libmagic compares all bytes in host order except the source line.
-    let bytes = |rule: &Rule| rule as *const Rule as *const u8;
-    let left = unsafe { std::slice::from_raw_parts(bytes(left), RECORD_SIZE) };
-    let right = unsafe { std::slice::from_raw_parts(bytes(right), RECORD_SIZE) };
-    let line = std::mem::offset_of!(Rule, line);
-    left[..line]
-        .cmp(&right[..line])
-        .then_with(|| left[line + 4..].cmp(&right[line + 4..]))
-}
-
 unsafe extern "C" fn compare_entries(left: *const c_void, right: *const c_void) -> c_int {
-    let left = unsafe { &*(*left.cast::<TextEntry>()).rules };
-    let right = unsafe { &*(*right.cast::<TextEntry>()).rules };
+    let left = &unsafe { &*left.cast::<TextEntry>() }
+        .rules
+        .as_ref()
+        .unwrap()[0];
+    let right = &unsafe { &*right.cast::<TextEntry>() }
+        .rules
+        .as_ref()
+        .unwrap()[0];
     rule_strength(right)
         .cmp(&rule_strength(left))
-        .then_with(|| compare_rule_records(right, left)) as c_int
+        .then_with(|| right.compare_wire(left)) as c_int
 }
 
 unsafe fn load_text_database(ms: *mut magic_set, path: &CStr) -> Option<MagicMap> {
@@ -1819,12 +1734,7 @@ unsafe fn load_text_database(ms: *mut magic_set, path: &CStr) -> Option<MagicMap
     if !success {
         return None;
     }
-    let mut map = MagicMap {
-        data: ptr::null_mut(),
-        allocation_type: 1,
-        rules: [ptr::null_mut(); 2],
-        counts: [0; 2],
-    };
+    let mut groups = [Vec::new(), Vec::new()];
     for (index, entries) in sets.iter_mut().enumerate() {
         if entries.is_empty() {
             continue;
@@ -1839,16 +1749,16 @@ unsafe fn load_text_database(ms: *mut magic_set, path: &CStr) -> Option<MagicMap
                 Some(compare_entries),
             );
         }
-        if let Some(default) = entries
-            .iter()
-            .position(|entry| unsafe { (*entry.rules).level == 0 && (*entry.rules).kind == 3 })
-        {
+        if let Some(default) = entries.iter().position(|entry| {
+            entry.rules.as_ref().unwrap()[0].level == 0
+                && entry.rules.as_ref().unwrap()[0].kind == 3
+        }) {
             if let Some(next) = entries[default + 1..]
                 .iter()
-                .find(|entry| unsafe { (*entry.rules).level == 0 })
+                .find(|entry| entry.rules.as_ref().unwrap()[0].level == 0)
             {
                 unsafe {
-                    (*ms).line = (*next.rules).line as usize;
+                    (*ms).line = next.rules.as_ref().unwrap()[0].line as usize;
                     file_magwarn!(c"level 0 \"default\" did not sort last".as_ptr());
                 }
             }
@@ -1857,24 +1767,27 @@ unsafe fn load_text_database(ms: *mut magic_set, path: &CStr) -> Option<MagicMap
             .iter()
             .try_fold(0u32, |total, entry| total.checked_add(entry.count))?;
         let size = count as usize * RECORD_SIZE;
-        let Some(allocation) = Allocation::new(size) else {
+        if crate::mem::overflow_pending() || crate::mem::demand(size) {
             unsafe { file_oomem(ms, size) };
             return None;
-        };
-        let rules = allocation.release().cast::<Rule>();
-        let mut offset = 0;
-        for entry in entries {
-            let count = entry.count as usize;
-            unsafe { ptr::copy_nonoverlapping(entry.rules, rules.add(offset), count) };
-            offset += count;
         }
-        map.rules[index] = rules;
-        map.counts[index] = count;
+        let rules = &mut groups[index];
+        let reserved = {
+            let _pause = crate::mem::pause();
+            rules.try_reserve_exact(count as usize)
+        };
+        if reserved.is_err() {
+            unsafe { file_oomem(ms, size) };
+            return None;
+        }
+        for entry in entries {
+            rules.extend_from_slice(entry.rules.as_ref().unwrap());
+        }
     }
-    Some(map)
+    Some(MagicMap::owned(groups))
 }
 
-fn load_file(ms: *mut magic_set, path: &CStr, name: *const c_char) -> Option<(Allocation, usize)> {
+fn load_file(ms: *mut magic_set, path: &CStr, name: *const c_char) -> Option<Vec<u8>> {
     let mut file = File::open(Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()))).ok()?;
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
@@ -1897,10 +1810,18 @@ fn load_file(ms: *mut magic_set, path: &CStr, name: *const c_char) -> Option<(Al
         return None;
     }
     let len = len as usize;
-    let allocation = Allocation::new(len)?;
-    let data = unsafe { std::slice::from_raw_parts_mut(allocation.0.as_ptr(), len) };
-    match file.read(data) {
-        Ok(read) if read == len => Some((allocation, len)),
+    if crate::mem::overflow_pending() || crate::mem::demand(len) {
+        return None;
+    }
+    let mut data = {
+        let _pause = crate::mem::pause();
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).ok()?;
+        data.resize(len, 0);
+        data
+    };
+    match file.read(&mut data) {
+        Ok(read) if read == len => Some(data),
         result => {
             if let Err(error) = result {
                 let errno = error.raw_os_error().unwrap_or(libc::EIO);
@@ -1958,60 +1879,32 @@ unsafe fn map_database(
     path: *const c_char,
     name: *const c_char,
 ) -> Option<MagicMap> {
-    let embedded = path.is_null();
-    let (mut owned, data, len) = if embedded {
-        (
-            None,
-            EMBEDDED_DATABASE.0.as_ptr(),
-            EMBEDDED_DATABASE.0.len(),
-        )
-    } else {
-        let Some((file, len)) = load_file(ms, unsafe { CStr::from_ptr(path) }, name) else {
+    if path.is_null() {
+        if let Some(size) = super::rule::EMBEDDED_COPY_SIZE
+            && (crate::mem::overflow_pending() || crate::mem::demand(size))
+        {
             return None;
-        };
-        let data = file.0.as_ptr();
-        (Some(file), data.cast_const(), len)
-    };
-    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-    let (swap, counts) = match decode_header(bytes, embedded) {
+        }
+        return Some(MagicMap::embedded());
+    }
+    let bytes = load_file(ms, unsafe { CStr::from_ptr(path) }, name)?;
+    let (swap, counts) = match decode_header(&bytes, false) {
         Ok(header) => header,
         Err(error) => {
-            report_header_error(ms, name, len, error);
+            report_header_error(ms, name, bytes.len(), error);
             return None;
         }
     };
-    if swap || !data.cast::<Rule>().is_aligned() {
-        if owned.is_none() {
-            let Some(copy) = Allocation::new(len) else {
-                return None;
-            };
-            unsafe { ptr::copy_nonoverlapping(data, copy.0.as_ptr(), len) };
-            owned = Some(copy);
+    let mut groups = [Vec::new(), Vec::new()];
+    let mut records = bytes[RECORD_SIZE..].chunks_exact(RECORD_SIZE);
+    for (group, count) in groups.iter_mut().zip(counts) {
+        let _pause = crate::mem::pause();
+        group.try_reserve_exact(count as usize).ok()?;
+        for record in records.by_ref().take(count as usize) {
+            group.push(WireRule::decode(record, swap));
         }
     }
-    if swap {
-        let count = counts[0] as usize + counts[1] as usize;
-        let Some(allocation) = &owned else {
-            return None;
-        };
-        let rules = unsafe {
-            std::slice::from_raw_parts_mut(
-                allocation.0.as_ptr().add(RECORD_SIZE),
-                count * RECORD_SIZE,
-            )
-        };
-        swap_records(rules);
-    }
-
-    let allocation_type = c_int::from(owned.is_some());
-    let data = owned.map_or(data.cast_mut(), Allocation::release);
-    let rules = unsafe { data.cast::<Rule>().add(1) };
-    Some(MagicMap {
-        data,
-        allocation_type,
-        rules: [rules, unsafe { rules.add(counts[0] as usize) }],
-        counts,
-    })
+    Some(MagicMap::owned(groups))
 }
 
 /// # Safety
@@ -2260,4 +2153,42 @@ pub(super) unsafe extern "C" fn php_rs_magic_convert(
     };
     value[..width].copy_from_slice(&native[start..start + width]);
     1
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn compiled_headers_bound_all_record_ranges_before_decoding() {
+        for swap in [false, true] {
+            let mut bytes = vec![0; RECORD_SIZE * 2];
+            for (i, word) in [MAGIC, VERSION, 1u32, 0].into_iter().enumerate() {
+                let word = if swap { word.swap_bytes() } else { word };
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            assert!(matches!(decode_header(&bytes, false), Ok((s, [1, 0])) if s == swap));
+            let mut trailing = bytes.clone();
+            trailing.push(0);
+            assert!(matches!(
+                decode_header(&trailing, false),
+                Err(HeaderError::Size)
+            ));
+            assert!(matches!(
+                decode_header(&bytes[..15], false),
+                Err(HeaderError::Magic)
+            ));
+            for (first, second, expected) in
+                [(2u32, 0u32, 3u64), (u32::MAX, u32::MAX, 8589934591u64)]
+            {
+                for (offset, word) in [(8, first), (12, second)] {
+                    let word = if swap { word.swap_bytes() } else { word };
+                    bytes[offset..offset + 4].copy_from_slice(&word.to_ne_bytes());
+                }
+                assert!(
+                    matches!(decode_header(&bytes, false), Err(HeaderError::Count(n)) if n == expected)
+                );
+            }
+        }
+    }
 }
