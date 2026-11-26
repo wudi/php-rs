@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -74,7 +74,15 @@ pub(super) fn classify(vm: &mut Vm, magic: &MagicHandle, path: &[u8], fname: &st
     let result = with_error_capture(vm, fname, || {
         magic.with(|state| unsafe {
             let result = if file_reset(state, 1) < 0
-                || super::detectors::file_buffer(state, fd, &stat, bytes.as_ptr().cast(), len) < 0
+                || super::detectors::file_buffer(
+                    state,
+                    Some(super::buffer::FileInfo {
+                        fd: file.as_fd(),
+                        mode: stat.st_mode,
+                        size: stat.st_size,
+                    }),
+                    &bytes[..len],
+                ) < 0
             {
                 std::ptr::null()
             } else {

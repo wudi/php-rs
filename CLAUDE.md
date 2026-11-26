@@ -214,8 +214,11 @@ Cross-cutting details:
   slices rather than union-layout casts. Search state holds checked offsets,
   with each consumer receiving the active rule input; it retains no input pointer.
   `fileinfo/offset.rs` and `operand.rs` forbid unsafe. The bounded, locale-locked
-  octal `strtoull` call is isolated in `offset_native.rs`. Legacy Buffer views and
-  other parser/evaluator raw-state APIs remain migration work.
+  octal `strtoull` call is isolated in `offset_native.rs`. `buffer.rs` also forbids
+  unsafe: inputs borrow slices and file descriptors, with lazy owned tail storage.
+  Tail views cannot outlive that storage. Only synchronous seek/read uses the
+  `buffer_native.rs` OS adapter. Parser/evaluator raw-state APIs and CDF's internal
+  pointer-shaped storage remain migration work, not external ABI exemptions.
 - `builtins/extensions.rs` owns the static extension identities, versions, PHP module
   order and Zend extension membership. Module introspection, CLI `-m` and Composer's
   platform inventory use this registry; declaration ownership and ordering still come

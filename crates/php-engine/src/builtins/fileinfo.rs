@@ -3,6 +3,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 mod buffer;
+mod buffer_native;
 mod cdf;
 mod cdf_time;
 mod database;
@@ -30,7 +31,7 @@ mod text;
 use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int, c_void};
+use std::os::raw::{c_char, c_int};
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg, this_obj};
@@ -49,10 +50,10 @@ use state::{
     magic_set, magic_setflags,
 };
 
-unsafe fn magic_buffer(ms: *mut magic_set, buf: *const c_void, len: usize) -> *const c_char {
+unsafe fn magic_buffer(ms: *mut magic_set, bytes: &[u8]) -> *const c_char {
     if ms.is_null()
         || unsafe { file_reset(ms, 1) } < 0
-        || unsafe { detectors::file_buffer(ms, -1, std::ptr::null(), buf, len) } < 0
+        || unsafe { detectors::file_buffer(ms, None, bytes) } < 0
     {
         return std::ptr::null();
     }
@@ -151,16 +152,8 @@ fn identify_buffer_impl(
     with_error_capture(vm, fname, || {
         magic.with(|state| unsafe {
             let result = if reset {
-                magic_buffer(state, bytes.as_ptr().cast(), bytes.len())
-            } else if state::has_error(state)
-                || detectors::file_buffer(
-                    state,
-                    -1,
-                    std::ptr::null(),
-                    bytes.as_ptr().cast(),
-                    bytes.len(),
-                ) < 0
-            {
+                magic_buffer(state, bytes)
+            } else if state::has_error(state) || detectors::file_buffer(state, None, bytes) < 0 {
                 std::ptr::null()
             } else {
                 file_getbuffer(state)

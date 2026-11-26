@@ -172,7 +172,7 @@ fn write_details(input: &[c_ulong], output: &mut impl Write) -> io::Result<()> {
 /// this call. The input is the readable contents of that buffer.
 pub(super) unsafe fn probe(
     ms: *mut magic_set,
-    buffer: *const Buffer,
+    buffer: &Buffer<'_>,
     input: &[u8],
     encoding_max: usize,
     looks_text: c_int,
@@ -212,18 +212,18 @@ pub(super) unsafe fn probe(
             return 0;
         }
         const TEXT_RULE: c_int = 0x40;
-        let mut decoded_buffer = unsafe { Buffer::with_contents(buffer, &encoded) };
+        let decoded_buffer = buffer.with_contents(&encoded);
         let result = unsafe {
             file_softmagic(
                 ms,
-                &raw mut decoded_buffer,
+                &decoded_buffer,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 TEXT_RULE,
                 looks_text,
             )
         };
-        unsafe { super::buffer::buffer_fini(&raw mut decoded_buffer) };
+        drop(decoded_buffer);
         need_separator = result != 0;
         if need_separator {
             rule_result = result;

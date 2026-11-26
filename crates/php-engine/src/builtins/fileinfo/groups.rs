@@ -24,7 +24,7 @@ struct MatchState {
 
 unsafe fn match_groups(
     ms: *mut magic_set,
-    buffer: *const Buffer,
+    buffer: &Buffer<'_>,
     mode: c_int,
     text: c_int,
     state: MatchState,
@@ -68,10 +68,9 @@ unsafe fn match_groups(
 /// # Safety
 /// The magic set and buffer must be valid throughout evaluation. Non-null
 /// counters must point to writable storage.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn file_softmagic(
+pub(super) unsafe fn file_softmagic(
     ms: *mut magic_set,
-    buffer: *const Buffer,
+    buffer: &Buffer<'_>,
     mut indirect_count: *mut u16,
     mut name_count: *mut u16,
     mode: c_int,
@@ -102,10 +101,9 @@ pub(super) unsafe extern "C" fn file_softmagic(
 /// # Safety
 /// The magic set and buffer must be valid throughout evaluation. Counters
 /// and output flags must point to writable storage owned by the caller.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_match_indirect(
+pub(super) unsafe fn php_rs_magic_match_indirect(
     ms: *mut magic_set,
-    buffer: *const Buffer,
+    buffer: &Buffer<'_>,
     text: c_int,
     indirect_count: *mut u16,
     name_count: *mut u16,
@@ -144,11 +142,10 @@ unsafe fn find_named(ms: *mut magic_set, name: &[u8]) -> Option<super::rule_data
 /// # Safety
 /// The magic set, caller rule, and buffer must be valid throughout lookup.
 /// Counters and output flags must point to distinct writable storage.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_match_named(
+pub(super) unsafe fn php_rs_magic_match_named(
     ms: *mut magic_set,
     caller: *const Rule,
-    buffer: *const Buffer,
+    buffer: &Buffer<'_>,
     offset: u32,
     base: usize,
     mode: c_int,
