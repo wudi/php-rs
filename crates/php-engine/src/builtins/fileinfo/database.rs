@@ -1903,37 +1903,6 @@ unsafe fn map_database(
     Some(MagicMap::owned(groups))
 }
 
-/// # Safety
-/// The input must point to `len` readable bytes.
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn php_rs_magic_decode_varint(
-    input: *const u8,
-    len: usize,
-    little_endian: c_int,
-) -> u64 {
-    if input.is_null() || len == 0 {
-        return 0;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(input, len) };
-    let continuation = bytes.iter().take_while(|&&byte| byte & 0x80 != 0).count();
-    if little_endian != 0 {
-        let end = (continuation + 1).min(bytes.len());
-        // The magic rule printer shifts after each digit, including the last.
-        bytes[..end]
-            .iter()
-            .rev()
-            .fold(0, |value, byte| (value | u64::from(byte & 0x7f)) << 7)
-    } else {
-        let prefix = bytes[..continuation]
-            .iter()
-            .fold(0, |value, byte| (value | u64::from(byte & 0x7f)) << 7);
-        prefix
-            | bytes
-                .get(continuation)
-                .map_or(0, |byte| u64::from(byte & 0x7f))
-    }
-}
-
 pub(super) unsafe fn checked_pstring_width(ms: *mut magic_set, flags: u32) -> usize {
     let length_flag = flags & PASCAL_LENGTH;
     let width = pstring_width(length_flag);

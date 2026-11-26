@@ -71,6 +71,7 @@ CORPUS = (
     'fileinfo/tail_bounds.php',
     'fileinfo/state_reentry.php',
     'fileinfo/recursion_state.php',
+    'fileinfo/format_boundaries.php',
     'functions/count_opcode.php', 'php_src_lang/fiber_resume_state.php',
     'operators/integer_operand_fast_paths.php',
     'functions/generator_manual.php', 'arrays/destructuring.php',

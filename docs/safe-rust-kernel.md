@@ -2307,6 +2307,182 @@ remain measured optimization concerns; these samples do not attribute their
 cause to the traversal changes. The repeat log is
 `target/safe-kernel/stage30-linux-control-repeat.log`.
 
+Checkpoint 31 removes internal pointer-based operand-formatting buffers and
+unbounded rule text/format parameters. `format_bytes.rs` forbids unsafe and owns
+the existing bounded copy, integer/varint, GUID, date/time, trimming and escaping
+algorithms. Buffers are mutable byte slices; input is borrowed bytes or `CStr`.
+There is no raw buffer return value, address arithmetic or slice reconstruction.
+Capacity-zero behavior, final NUL reservation, embedded NUL copies, untouched
+tail bytes and the printer's unusual terminal varint shift are retained.
+
+`cdf_time.rs` also forbids unsafe. Its existing year/day arithmetic produces
+plain calendar fields; only foreign structure initialization and actual C calls
+live in `format_native.rs`. That adapter preserves `tm_isdst == 0`, the local
+datetime path's `tzset`, CDF ctime's absence of an explicit timezone refresh,
+locale locks, strtoull errno/end-pointer behavior, and native `%G`/`%g` spelling.
+The strtoull adapter accepts only base 0 or 2–36 and checks its returned end
+pointer before dereferencing it, including failure paths. Invalid-base tests
+exercise this boundary without invoking C with an unsupported parameter.
+Asctime receives initialized 128-byte storage, including for CDF metadata; its
+fallback still limits text to 25 bytes plus NUL. The adapter does not own or
+reconstruct Rust request state or implement copying/masking in unsafe code.
+
+`rule_format.rs` forbids unsafe and represents text operands as borrowed `CStr`.
+Formats themselves are bounded C strings, retaining the prior one-conversion,
+type/length and width/precision validation. The validator additionally returns
+signedness so native `%d`/`%i`/`%c` receive `c_int`, `%lld` receives `i64`, and
+unsigned conversions keep their corresponding unsigned arguments. Validation
+errors keep their previous messages. Named and indirect descriptions explicitly
+terminate their record bytes before passing them to the native writer.
+
+Private fake-C varint/timestamp exports are removed. Traversal, matching and
+formatting driver functions now accept ordinary safe Rust callers; all their
+state, rule and text/buffer lifetime requirements have typed interfaces. Raw
+parser/detector/output-state APIs and the generic printf macros still require
+migration, so the whole driver/kernel does not yet forbid unsafe. Those internal
+state operations remain explicit debt, not external ABI exemptions.
+
+Five new Rust tests cover bounded copy/NUL behavior, varint truncation/signed
+rendering, native number and GUID text, typed format rejection/signed dispatch,
+and extreme timestamp fallback. The native empty-strtoull test records the
+existing platform difference: macOS sets EINVAL while Linux accepts the empty
+numeric string as zero. `format_boundaries.php` first matched saved checkpoint
+30 and pinned PHP (1090 bytes, exit 0), covering signed/unsigned extrema,
+embedded NUL and high-byte `%c`, precision/escaping, year limits and CDF date
+metadata. It joins the repeated HTTP corpus. Independent native-helper and
+argument-lifetime reviews found no concrete blocker.
+
+A probe also records a pre-existing large-exponent float spelling discrepancy:
+the saved engine renders `1e+300`, while PHP renders `1.0e+300`. This conversion
+was already using native snprintf; it is not attributed to the buffer migration.
+The baseline/reference outputs remain in
+`target/safe-kernel/stage31-large-float-probe.*`. A direct standalone repeat in
+`stage31-large-float.php` confirms checkpoint 30/31 both produce the same 56
+bytes (exit 0), versus PHP's 60 bytes.
+
+Checkpoint 31 pre-sync macOS gates passed all 1086 local differential cases, 42 focused
+fileinfo cases, 216 engine tests with heap-accounting shadow checks, 896 workspace
+tests (2 ignored), all 17 optimized native ABI tests, and all 161 warm HTTP
+responses. Default release and reduced
+provider checks have zero warnings; formatting is clean. The saved macOS
+executable SHA-256 is
+`37d393a9f05b574b9e470a62da5f6b5e7b646520d393cfc72ee59925cf219b2a`.
+Logs and saved executables remain under `target/safe-kernel/stage31-*`.
+
+The unsupported-base/end-pointer guard was added after an initial candidate
+completed macOS checks. That candidate and its logs are archived under
+`target/safe-kernel/stage31-pre-guard/`; final validation was restarted after
+the correction. The final-candidate measurements below supersede its initial
+empty-loop regression observations and do not establish a cause for that change.
+All fileinfo PHPT verdicts match checkpoint 30: 64 passed, 0 failed, 1 skipped,
+0 stale. Sequential best-of-five macOS samples, in ns/iteration:
+
+| Benchmark | Checkpoint 30, first / repeat | Checkpoint 31, first / repeat |
+| --- | ---: | ---: |
+| Empty loop | 17.46 / 17.25 | 17.22 / 17.89 |
+| Fileinfo matching | 4350.85 / 4349.55 | 4247.85 / 4237.50 |
+| Fileinfo construction | 599.40 / 603.60 | 607.10 / 612.00 |
+| Text database loading | 26770.00 / 26918.00 | 26688.00 / 26942.00 |
+| CDF tables and summary | 7210.70 / 7189.90 | 7274.00 / 7271.30 |
+
+Matching is roughly 2% faster, construction roughly 1% slower, and CDF roughly
+1% slower in these samples. The empty loop varies from roughly 1% faster to 4%
+slower; these do not establish general performance neutrality. Three macOS probes
+per binary report identical modeled snapshots: ordinary fileinfo
+7060/7108/6892/528868 bytes and CDF 516384/516620/516432/604372 bytes. Ordinary
+observed process peaks span 26,181,632–26,443,776 bytes for checkpoint 30 and
+25,788,416–26,116,096 for checkpoint 31; CDF peaks span
+26,558,464–26,771,456 versus 26,279,936–26,525,696. These are within-engine
+samples, not exact Zend or general process-memory bounds.
+
+Pre-sync Linux release and optimized engine-test builds have zero warnings. All 216
+shadow-accounting engine tests pass, all 161 warm HTTP responses match pinned
+PHP, and all 88 focused fileinfo/output/WeakMap/memory/string cases match output
+and exit status. Sequential best-of-seven samples, in ns/iteration:
+
+| Benchmark | Checkpoint 30 | Checkpoint 31 |
+| --- | ---: | ---: |
+| Empty loop | 17.57 | 18.49 |
+| Fileinfo matching | 4165.03 | 3679.43 |
+| Fileinfo construction | 453.72 | 447.88 |
+| Text database loading | 9203.71 | 9145.46 |
+| CDF tables and summary | 6847.85 | 6861.29 |
+
+The empty loop is roughly 5% slower in this pair. Several unrelated controls
+also shift substantially: cyclic GC 2853.64 to 2774.28, string COW 178.54 to
+158.80, and fiber switches 671.31 to 587.75 ns/iteration. These single-pair
+measurements do not attribute improvements or regressions to the formatting
+change or establish general performance neutrality. Three Linux CDF memory
+probes per binary report identical modeled snapshots:
+516216/516404/516216/604184 bytes. Observed CDF process peaks span
+42,262,528–42,287,104 bytes for checkpoint 30 and 42,127,360–42,156,032 for
+checkpoint 31. The saved Linux executable SHA-256 is
+`b1b961a992e4ab3d7a946b32c0a3b8c06c09d72acd43dfc41e7f36ea7ee369b4`.
+
+Broader macOS controls from the same best-of-five pairs, in ns/iteration:
+
+| Benchmark | Checkpoint 30, first / repeat | Checkpoint 31, first / repeat |
+| --- | ---: | ---: |
+| Calls | 154.79 / 156.17 | 156.39 / 156.05 |
+| Array writes | 79.24 / 79.25 | 78.38 / 78.46 |
+| Property writes | 75.36 / 75.40 | 76.40 / 75.46 |
+| Cyclic GC | 3002.90 / 3004.65 | 3007.35 / 3020.70 |
+| String COW | 192.74 / 195.31 | 193.46 / 195.38 |
+| Fiber switches | 604.90 / 601.97 | 599.89 / 606.89 |
+
+`tests/bench/fileinfo_format.php` explicitly checks its date, float and escaped
+string results before timing repeated detection of all three. Final sequential
+best-of-seven pairs report ns/detection (and ns/iteration for the empty control):
+
+| Benchmark | Checkpoint 30, first / repeat | Checkpoint 31, first / repeat |
+| --- | ---: | ---: |
+| macOS empty loop | 16.90 / 17.43 | 17.46 / 17.32 |
+| macOS operand formatting | 1007.20 / 1005.03 | 992.97 / 1022.83 |
+| Linux empty loop | 17.73 / 17.35 | 18.93 / 17.98 |
+| Linux operand formatting | 849.85 / 828.86 | 825.14 / 826.99 |
+
+Formatting varies from roughly 3% faster to 2% slower across these pairs. The
+Linux empty loop remains roughly 4–7% slower, an unresolved measured optimization
+concern; these measurements do not establish its cause or general performance
+neutrality. These checked benchmark results supersede the earlier exploratory
+formatting samples. Full output is in `target/safe-kernel/stage31-format-bench.log`.
+
+Final synchronization advances master from `9e911f5e` to `a4ad502a`, whose
+changes are confined to built-in Composer progress reporting and its CLI-only
+indicatif dependency. Engine, lexer, parser and AST subtree identities remain
+unchanged; the engine tree is `4bb0a682e2273a92d020538fadfa89becbfb0d61`.
+The source-identity proof is in `target/safe-kernel/stage31-sync-source-proof.log`.
+A new upstream progress counter used the deprecated `fetch_update` spelling on
+Linux rustc 1.100.0; the equivalent `try_update` spelling is now used, as in the
+existing engine counters. Its ordering, closure and slot-limit behavior are
+unchanged, and it also compiles on macOS rustc 1.97.1.
+
+After synchronization and that CLI compatibility correction, macOS release and
+reduced-provider builds have zero warnings. All 216 shadow-accounting engine
+tests, 903 workspace tests (2 ignored), 42 focused fileinfo cases and 161 warm
+HTTP responses pass. Linux release and optimized engine-test builds also have
+zero warnings; all 216 engine tests, 88 focused cases and 161 warm HTTP responses
+pass. The 1086-case full differential run, fileinfo PHPT comparison and 17
+optimized native ABI tests above remain explicitly pre-sync measurements; they
+are not relabeled as post-sync runs. Both versions use identical engine sources.
+
+Final synced executable SHA-256 values are macOS
+`e0a7b065107793acc3dccc3c2f2beaff06eda006519c092a6d640bad28927f32`, Linux
+`d3cc196e2ea7770ae735447050fbf30ca37f43320452eeea9c69f783ab20187a`.
+Logs and saved executables are under `target/safe-kernel/stage31-synced-*` and
+`stage31-final-*`. Sequential best-of-five integration samples compare the
+pre-sync and synced candidates, in ns/iteration or ns/detection:
+
+| Benchmark | Pre-sync checkpoint 31 | Synced checkpoint 31 |
+| --- | ---: | ---: |
+| macOS empty loop | 17.65 | 16.91 |
+| macOS operand formatting | 1021.23 | 1016.03 |
+| Linux empty loop | 17.94 | 17.63 |
+| Linux operand formatting | 840.25 | 838.29 |
+
+These integration samples do not replace the checkpoint-30 migration comparison,
+isolate the cause of timing differences or establish general performance bounds.
+
 ### 8. Close the external ABI boundary and enforce it
 
 Move unavoidable ABI operations into small adapters with ownership/lifetime

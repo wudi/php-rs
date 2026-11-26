@@ -14,7 +14,7 @@ use super::{
 const CONTINUE: c_int = 0x20;
 const BINARY_RULE: c_int = 0x20;
 
-unsafe fn match_groups(
+fn match_groups(
     ms: &mut magic_set,
     buffer: &Buffer<'_>,
     mode: c_int,
@@ -28,20 +28,18 @@ unsafe fn match_groups(
         // Each database group starts with fresh match results, while traversal
         // counters and output flags carry through to subsequent groups.
         let (mut value, mut found) = (0, 0);
-        let status = unsafe {
-            match_group(
-                ms,
-                group.rules(),
-                buffer,
-                0,
-                mode,
-                text,
-                0,
-                state,
-                &mut value,
-                &mut found,
-            )
-        };
+        let status = match_group(
+            ms,
+            group.rules(),
+            buffer,
+            0,
+            mode,
+            text,
+            0,
+            state,
+            &mut value,
+            &mut found,
+        );
         if status != 0 {
             if status == -1 || !keep_going {
                 return status;
@@ -55,7 +53,7 @@ unsafe fn match_groups(
 }
 
 /// Legacy formatting contracts remain inside the synchronous engine.
-pub(super) unsafe fn file_softmagic(
+pub(super) fn file_softmagic(
     ms: &mut magic_set,
     buffer: &Buffer<'_>,
     mode: c_int,
@@ -63,10 +61,10 @@ pub(super) unsafe fn file_softmagic(
 ) -> c_int {
     let mut state = MatchState::default();
     let keep_going = ms.flags & CONTINUE != 0;
-    unsafe { match_groups(ms, buffer, mode, text, &mut state, keep_going, 0) }
+    match_groups(ms, buffer, mode, text, &mut state, keep_going, 0)
 }
 
-pub(super) unsafe fn match_indirect(
+pub(super) fn match_indirect(
     ms: &mut magic_set,
     buffer: &Buffer<'_>,
     text: c_int,
@@ -74,7 +72,7 @@ pub(super) unsafe fn match_indirect(
 ) -> c_int {
     // An indirect lookup stops at its first matching group, even with
     // MAGIC_CONTINUE. An empty group list returns -1 on this path.
-    unsafe { match_groups(ms, buffer, BINARY_RULE, text, state, false, -1) }
+    match_groups(ms, buffer, BINARY_RULE, text, state, false, -1)
 }
 
 fn find_named(ms: &magic_set, name: &[u8]) -> Option<super::rule_database::RuleGroup> {
@@ -93,7 +91,7 @@ fn find_named(ms: &magic_set, name: &[u8]) -> Option<super::rule_database::RuleG
     None
 }
 
-pub(super) unsafe fn match_named(
+pub(super) fn match_named(
     ms: &mut magic_set,
     caller: &Rule,
     buffer: &Buffer<'_>,
@@ -137,20 +135,18 @@ pub(super) unsafe fn match_named(
     }
     let mut named_match = 0;
     state.named += 1;
-    let status = unsafe {
-        match_group(
-            ms,
-            group.rules(),
-            buffer,
-            base.wrapping_add(offset as usize),
-            mode,
-            text,
-            flip,
-            state,
-            result,
-            &mut named_match,
-        )
-    };
+    let status = match_group(
+        ms,
+        group.rules(),
+        buffer,
+        base.wrapping_add(offset as usize),
+        mode,
+        text,
+        flip,
+        state,
+        result,
+        &mut named_match,
+    );
     state.named -= 1;
     *found |= named_match;
     leave_named(ms, saved, offset, end_offset, named_match);

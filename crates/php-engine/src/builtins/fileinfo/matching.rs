@@ -246,7 +246,7 @@ fn native_u64(bytes: &[u8]) -> u64 {
 }
 
 /// The rule and magic state must be valid and exclusively accessible.
-pub(super) unsafe fn check_rule(
+pub(super) fn check_rule(
     ms: &mut magic_set,
     rule: &Rule,
     flags: c_int,

@@ -1,6 +1,6 @@
 //! Formatting and diagnostics for the magic rule evaluator.
 
-use std::ffi::{CStr, c_char, c_int};
+use std::ffi::{CStr, c_int};
 
 use super::{magic_set, state};
 
@@ -136,107 +136,40 @@ pub(super) unsafe fn file_separator(ms: *mut magic_set) -> c_int {
     unsafe { append_formatted(ms, b"\n- ", 3) }
 }
 
-pub(super) enum RuleArgument {
-    Text(*const c_char),
-    Word(u32),
-    Quad(u64),
-    Float(f64),
-}
+pub(super) use super::rule_format::RuleArgument;
+use super::rule_format::check_rule_format;
 
-// The database may contain arbitrary bytes. Validate the conversion and its
-// argument type before calling snprintf, including for compiled magic files.
-fn check_rule_format(format: &[u8], argument: &RuleArgument) -> Result<(), String> {
-    let mut i = 0;
-    let mut used = false;
-    while i < format.len() {
-        if format[i] != b'%' {
-            i += 1;
-            continue;
-        }
-        i += 1;
-        if format.get(i) == Some(&b'%') {
-            i += 1;
-            continue;
-        }
-        while format.get(i).is_some_and(|byte| b"#0.'+- ".contains(byte)) {
-            i += 1;
-        }
-        if format.get(i) == Some(&b'*') {
-            return Err("* not allowed in format".to_owned());
-        }
-        for field in ["width", "precision"] {
-            let mut number = 0u32;
-            while let Some(digit @ b'0'..=b'9') = format.get(i) {
-                number = number
-                    .saturating_mul(10)
-                    .saturating_add(u32::from(digit - b'0'));
-                i += 1;
-            }
-            if number >= 1024 {
-                return Err(format!("field {field} too large: {number}"));
-            }
-            if field == "width" && format.get(i) == Some(&b'.') {
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        let length_start = i;
-        while format.get(i).is_some_and(|byte| b"hljztL".contains(byte)) {
-            i += 1;
-        }
-        let length = &format[length_start..i];
-        let conversion = format.get(i).copied().unwrap_or(0);
-        if !conversion.is_ascii_alphabetic() {
-            return Err(format!("bad format char: {}", char::from(conversion)));
-        }
-        let valid = match argument {
-            RuleArgument::Text(_) => length.is_empty() && conversion == b's',
-            RuleArgument::Word(_) => {
-                matches!(length, b"" | b"h" | b"hh")
-                    && b"diuoxXc".contains(&conversion)
-                    && (conversion != b'c' || length.is_empty())
-            }
-            RuleArgument::Quad(_) => length == b"ll" && b"diuoxX".contains(&conversion),
-            RuleArgument::Float(_) => {
-                matches!(length, b"" | b"l") && b"eEfFgGaA".contains(&conversion)
-            }
-        };
-        if used || !valid {
-            return Err("invalid conversion for rule operand".to_owned());
-        }
-        used = true;
-        i += 1;
-    }
-    Ok(())
-}
-
-pub(super) unsafe fn print_rule(
-    ms: *mut magic_set,
-    format: *const c_char,
-    argument: RuleArgument,
-) -> c_int {
+pub(super) fn print_rule(ms: &mut magic_set, format: &CStr, argument: RuleArgument<'_>) -> c_int {
     if unsafe { state::has_error(ms) } {
         return 0;
     }
-    let format_bytes = unsafe { CStr::from_ptr(format) }.to_bytes();
-    if let Err(reason) = check_rule_format(format_bytes, &argument) {
-        let message = format!(
-            "Bad magic format \x60{}' ({reason})",
-            String::from_utf8_lossy(format_bytes)
-        );
-        unsafe {
-            state::clear_output(ms);
-            error(ms, 0, 0, message.as_bytes());
+    let format_bytes = format.to_bytes();
+    let signed = match check_rule_format(format_bytes, &argument) {
+        Ok(signed) => signed,
+        Err(reason) => {
+            let message = format!(
+                "Bad magic format \x60{}' ({reason})",
+                String::from_utf8_lossy(format_bytes)
+            );
+            unsafe {
+                state::clear_output(ms);
+                error(ms, 0, 0, message.as_bytes());
+            }
+            return -1;
         }
-        return -1;
-    }
+    };
     unsafe {
         match argument {
-            RuleArgument::Text(value) => file_printf!(ms, format, value),
-            RuleArgument::Word(value) => file_printf!(ms, format, value),
-            RuleArgument::Quad(value) => file_printf!(ms, format, value),
-            RuleArgument::Float(value) => file_printf!(ms, format, value),
+            RuleArgument::Text(value) => file_printf!(&mut *ms, format.as_ptr(), value.as_ptr()),
+            RuleArgument::Word(value) if signed => {
+                file_printf!(&mut *ms, format.as_ptr(), value as c_int)
+            }
+            RuleArgument::Word(value) => file_printf!(&mut *ms, format.as_ptr(), value),
+            RuleArgument::Quad(value) if signed => {
+                file_printf!(&mut *ms, format.as_ptr(), value as i64)
+            }
+            RuleArgument::Quad(value) => file_printf!(&mut *ms, format.as_ptr(), value),
+            RuleArgument::Float(value) => file_printf!(&mut *ms, format.as_ptr(), value),
         }
     }
 }
