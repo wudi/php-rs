@@ -2090,6 +2090,107 @@ allocation/code-generation costs. The regression remains an optimization concern
 The ordinary matching benchmarks
 above do not cover this path and cannot establish its performance neutrality.
 
+Checkpoint 29 migrates CDF input, allocation tables, streams, directories and
+summary-property decoding to `cdf_decode.rs`, which forbids unsafe. `Info` borrows
+input and an optional live file descriptor. In-buffer reads copy checked slices;
+descriptor reads reuse the synchronous OS seek/read adapter. `cdf_native.rs`
+contains only the real thread-local errno convention, including the macOS versus
+Linux invalid-format code. No native shim replaces Rust parsing.
+
+Streams and tables own initialized byte Vecs; sector links decode little-endian
+bytes through checked indexes rather than alignment casts. Directory entries use
+typed Vec storage with the original native record layout. Function results own
+their allocations directly, removing raw output pointers, `MaybeUninit`, manual
+free/realloc, `into_raw` transfers and slice reconstruction from owning addresses.
+Failed chains release partial allocations through ordinary Rust Drop.
+
+Summary properties contain scalar values and optional borrowed text slices tied
+to the summary stream. The old union and embedded raw text pointers are gone.
+The safe property representation is larger; its excluded Rust metadata does not
+change the original 24-byte native demand/limit stride on the supported 64-bit
+targets. Initial allocation and each vector growth preserve those explicit
+preflights before pausing accounting. Stream/table byte demands and directory
+record demands also remain unchanged. The unused stream directory-length field
+is removed; byte visibility still follows the original full-sector length.
+
+Scalar widths, vector index consumption, original property count, string stride,
+master-SAT traversal, chain limits, zero-length streams and fallback descriptions
+retain their previous semantics. Property-name and elapsed-time output buffers
+now use bounded Rust writes. CDF classification still uses the legacy output
+state pointer and timestamp helpers; those internal interfaces remain migration
+debt, not C ABI exemptions.
+
+Three new Rust tests cover little-endian chain validation, missing links/cycles,
+borrowed vector-string ranges and alignment, original count consumption, excluded
+heap usage and partial-chain release. `cdf_short_stream.php` adds memory/file
+checks for valid mini-streams, out-of-range sectors, zero root length and cyclic
+mini-sector tables. Before migration validation, all 878 output bytes and exit
+status matched both pinned PHP and the saved checkpoint-28 binary. It and the
+existing CDF summary case join the warm HTTP corpus. Independent decoder and
+storage reviews found no concrete blocker. CDF has its own matching benchmark
+and memory snapshot fixture so its costs are measured directly.
+
+Checkpoint 29 macOS gates passed all 1084 local differential cases, 40 focused
+fileinfo cases, 207 engine tests with heap-accounting shadow checks, 887 workspace
+tests (2 ignored), all 17 optimized native ABI tests, and all 155 warm HTTP
+responses. Default release and reduced
+provider checks have zero warnings; formatting is clean. The saved macOS
+executable SHA-256 is
+`dd1e997cbc9f78e60debeded8d85f1b984b9c6e73bf68db1b7687cdd668ec12a`.
+Logs and saved executables remain under `target/safe-kernel/stage29-*`.
+
+All fileinfo PHPT verdicts match checkpoint 28: 64 passed, 0 failed, 1 skipped,
+0 stale. Sequential best-of-five macOS samples, in ns/iteration:
+
+| Benchmark | Checkpoint 28, first / repeat | Checkpoint 29, first / repeat |
+| --- | ---: | ---: |
+| Empty loop | 16.74 / 16.92 | 17.80 / 18.28 |
+| Fileinfo matching | 4267.45 / 4264.20 | 4220.15 / 4287.10 |
+| Fileinfo construction | 582.00 / 593.50 | 631.10 / 607.30 |
+| Text database loading | 26334.00 / 25828.00 | 25732.00 / 25828.00 |
+| CDF tables and summary | 7390.00 / 7389.70 | 7167.90 / 7123.30 |
+
+CDF improves roughly 3% in both pairs, but the empty loop is 6–8% slower and
+construction 2–8% slower. Ordinary matching and loading vary within roughly 2%.
+These samples establish neither general performance neutrality nor the cause of
+the control-loop cost; the regressions remain measured optimization concerns.
+
+Three macOS probes per binary produce identical modeled snapshots: ordinary
+fileinfo 7060/7108/6892/528868 bytes, and CDF before/result/post-drop/peak
+516384/516620/516432/604372 bytes. Ordinary observed process peaks span
+26,001,408–26,017,792 bytes for checkpoint 28 and 26,148,864–26,345,472 for
+checkpoint 29; CDF peaks span 26,476,544–26,804,224 versus
+26,689,536–26,738,688. These are within-engine samples, not exact Zend or general
+process-memory bounds.
+
+A direct 2 MiB-limit CDF-property allocation probe produces byte-identical
+checkpoint-28/29 output (394 bytes, exit 255). The reference's rounded allocation
+size is an existing discrepancy: 2408448 bytes versus the engine's 2097152-byte
+report. This probe preserves the previous limit behavior; it does not establish
+native OOM allocation-layout parity. Its source/output remain in
+`target/safe-kernel/stage29-cdf-limit*`.
+
+Linux release and optimized engine-test builds also have zero warnings. All 207
+shadow-accounting engine tests pass, all 155 warm HTTP responses match pinned
+PHP, and all 86 focused fileinfo/output/WeakMap/memory/string cases match output
+and exit status. Sequential best-of-seven samples, in ns/iteration:
+
+| Benchmark | Checkpoint 28 | Checkpoint 29 |
+| --- | ---: | ---: |
+| Empty loop | 17.58 | 17.91 |
+| Fileinfo matching | 3704.76 | 3732.53 |
+| Fileinfo construction | 452.22 | 455.30 |
+| Text database loading | 9380.22 | 9225.14 |
+| CDF tables and summary | 6864.79 | 6886.17 |
+
+The CDF difference is below 1% in this single pair; the empty loop is roughly 2%
+slower. These samples do not establish general performance neutrality. Three
+Linux CDF memory probes per binary have identical before/result/post-drop/peak
+snapshots: 516216/516404/516216/604184 bytes. Observed CDF process peaks span
+42,135,552–42,168,320 bytes for checkpoint 28 and 41,930,752–41,959,424 for
+checkpoint 29. The saved Linux executable SHA-256 is
+`f37fd8706037a3902613ccd57a8f3f55dbaaedfe29dd3952ab83d2ec079571cc`.
+
 ### 8. Close the external ABI boundary and enforce it
 
 Move unavoidable ABI operations into small adapters with ownership/lifetime

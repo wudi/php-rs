@@ -217,8 +217,12 @@ Cross-cutting details:
   octal `strtoull` call is isolated in `offset_native.rs`. `buffer.rs` also forbids
   unsafe: inputs borrow slices and file descriptors, with lazy owned tail storage.
   Tail views cannot outlive that storage. Only synchronous seek/read uses the
-  `buffer_native.rs` OS adapter. Parser/evaluator raw-state APIs and CDF's internal
-  pointer-shaped storage remain migration work, not external ABI exemptions.
+  `buffer_native.rs` OS adapter. CDF decoding in `cdf_decode.rs` forbids unsafe:
+  streams/tables/directories own Vec storage and string properties borrow bounded
+  stream slices. Their original allocation demands remain explicit; new Rust
+  metadata is excluded from PHP charges. `cdf_native.rs` only sets native errno.
+  Parser/evaluator/output raw-state APIs and timestamp helper buffers remain
+  migration work, not external ABI exemptions.
 - `builtins/extensions.rs` owns the static extension identities, versions, PHP module
   order and Zend extension membership. Module introspection, CLI `-m` and Composer's
   platform inventory use this registry; declaration ownership and ordering still come

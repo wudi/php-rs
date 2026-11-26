@@ -5,6 +5,8 @@
 mod buffer;
 mod buffer_native;
 mod cdf;
+mod cdf_decode;
+mod cdf_native;
 mod cdf_time;
 mod database;
 mod der;
