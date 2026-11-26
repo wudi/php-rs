@@ -1,94 +1,28 @@
-//! Locations in reference cells without another PHP owner or retained header.
+//! Weak locations in reference cells without another PHP owner or heap charge.
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
-use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use crate::zval::{Reference, ZRef};
+use std::rc::{Rc, Weak};
 
-#[derive(Clone, Copy)]
-pub(crate) struct ReferenceIdentity {
-    serial: u64,
-    index: u32,
-}
-
-struct Entry {
-    serial: u64,
-    value: Option<Weak<Reference>>,
-}
-
-struct Registry {
-    entries: Vec<Entry>,
-    free: Vec<u32>,
-}
-
-thread_local! {
-    static REGISTRY: RefCell<Registry> = const {
-        RefCell::new(Registry { entries: Vec::new(), free: Vec::new() })
-    };
-}
-
-static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
+/// The Rust header may outlive the cell; its owner ticket has already released
+/// the PHP charge. Weak locations need neither PHP owners nor a registry lookup.
+#[derive(Clone)]
+pub(crate) struct ReferenceIdentity(Weak<Reference>);
 
 impl ReferenceIdentity {
     pub(crate) fn capture(reference: &ZRef) -> Self {
-        REGISTRY.with(|registry| {
-            let mut registry = registry.borrow_mut();
-            let index = reference.0.location_index.get();
-            if index != 0 {
-                let entry = &registry.entries[index as usize - 1];
-                assert!(
-                    entry.value.as_ref().is_some_and(|weak| {
-                        std::ptr::eq(weak.as_ptr(), Rc::as_ptr(&reference.0))
-                    })
-                );
-                return Self {
-                    index,
-                    serial: entry.serial,
-                };
-            }
-            let serial = NEXT_SERIAL
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .expect("reference identity exhausted");
-            let _metadata = crate::mem::pause();
-            let entry = Entry {
-                serial,
-                value: Some(Rc::downgrade(&reference.0)),
-            };
-            let index = match registry.free.pop() {
-                Some(index) => {
-                    registry.entries[index as usize - 1] = entry;
-                    index
-                }
-                None => {
-                    let index = u32::try_from(registry.entries.len() + 1)
-                        .expect("reference registry exhausted");
-                    registry.entries.push(entry);
-                    index
-                }
-            };
-            reference.0.location_index.set(index);
-            Self { index, serial }
-        })
+        Self(Rc::downgrade(&reference.0))
     }
 
-    fn resolve(self) -> Option<Rc<Reference>> {
-        REGISTRY.with(|registry| {
-            let registry = registry.borrow();
-            let entry = registry.entries.get(self.index as usize - 1)?;
-            if entry.serial != self.serial {
-                return None;
-            }
-            entry.value.as_ref()?.upgrade()
-        })
+    fn resolve(&self) -> Option<Rc<Reference>> {
+        self.0.upgrade()
     }
 
     /// A temporary Rc lease is a borrow, not a PHP ZRef owner. Releasing it
     /// directly avoids an owning Drop hook and needs no GC suppression scope.
     /// If the last owning handle disappeared, Reference::drop still runs.
-    pub(crate) fn query<R>(self, read: impl FnOnce(&crate::zval::Zval) -> R) -> Option<R> {
+    pub(crate) fn query<R>(&self, read: impl FnOnce(&crate::zval::Zval) -> R) -> Option<R> {
         let reference = self.resolve();
         let value = reference.as_ref().map(|reference| reference.val.borrow());
         let mut read = Some(read);
@@ -99,7 +33,7 @@ impl ReferenceIdentity {
         result
     }
 
-    pub(crate) fn update<R>(self, update: impl FnOnce(&mut crate::zval::Zval) -> R) -> Option<R> {
+    pub(crate) fn update<R>(&self, update: impl FnOnce(&mut crate::zval::Zval) -> R) -> Option<R> {
         let reference = self.resolve();
         let mut value = reference
             .as_ref()
@@ -112,43 +46,9 @@ impl ReferenceIdentity {
         result
     }
 
-    pub(crate) fn points_to(self, reference: &ZRef) -> bool {
-        REGISTRY.with(|registry| {
-            let registry = registry.borrow();
-            registry
-                .entries
-                .get(self.index as usize - 1)
-                .is_some_and(|entry| {
-                    entry.serial == self.serial
-                        && entry.value.as_ref().is_some_and(|weak| {
-                            std::ptr::eq(weak.as_ptr(), Rc::as_ptr(&reference.0))
-                        })
-                })
-        })
+    pub(crate) fn points_to(&self, reference: &ZRef) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Rc::as_ptr(&reference.0))
     }
-}
-
-/// Called before the Rc drops its implicit weak owner. Descriptors contain
-/// integers only, so removing this Weak permits the charged allocation to die.
-pub(crate) fn retire(reference: &Reference) {
-    let index = reference.location_index.get();
-    if index == 0 {
-        return;
-    }
-    // If this TLS has already been destroyed, its weak entries are gone too.
-    let _ = REGISTRY.try_with(|registry| {
-        let mut registry = registry.borrow_mut();
-        let entry = &mut registry.entries[index as usize - 1];
-        assert!(
-            entry
-                .value
-                .as_ref()
-                .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), reference))
-        );
-        entry.value = None;
-        let _metadata = crate::mem::pause();
-        registry.free.push(index);
-    });
 }
 
 #[cfg(test)]
@@ -174,15 +74,13 @@ mod tests {
     }
 
     #[test]
-    fn reused_registry_slots_do_not_redirect_old_descriptors() {
+    fn old_descriptors_do_not_redirect_to_new_cells() {
         let old = ZRef::new(Zval::Long(1));
         let identity = ReferenceIdentity::capture(&old);
-        assert_eq!(ReferenceIdentity::capture(&old).serial, identity.serial);
+        assert!(ReferenceIdentity::capture(&old).points_to(&old));
         drop(old);
         let new = ZRef::new(Zval::Long(2));
         let replacement = ReferenceIdentity::capture(&new);
-        assert_eq!(replacement.index, identity.index);
-        assert_ne!(replacement.serial, identity.serial);
         assert!(!identity.points_to(&new));
         assert!(identity.resolve().is_none());
         assert!(matches!(
@@ -192,7 +90,7 @@ mod tests {
     }
 
     #[test]
-    fn retiring_many_references_does_not_charge_registry_free_storage() {
+    fn many_weak_locations_do_not_retain_php_reference_charges() {
         crate::mem::calibrate();
         let before = crate::mem::usage_now();
         let references: Vec<_> = (0..512).map(|i| ZRef::new(Zval::Long(i))).collect();
@@ -252,9 +150,9 @@ mod tests {
     }
 
     #[test]
-    fn metadata_fills_existing_reference_padding() {
+    fn weak_locations_preserve_reference_layout() {
         assert_eq!(std::mem::size_of::<Reference>(), 64);
         assert_eq!(std::mem::size_of::<ZRef>(), 8);
-        assert_eq!(std::mem::size_of::<ReferenceIdentity>(), 16);
+        assert_eq!(std::mem::size_of::<ReferenceIdentity>(), 8);
     }
 }

@@ -1,0 +1,177 @@
+//! Independent legacy allocation observations for the owner-accounting migration.
+//!
+//! Both lanes execute the same allocation-free arithmetic on independent state
+//! values. No allocator hook can switch the production bank. Normal builds
+//! compile this module and every observer call out entirely.
+
+#![forbid(unsafe_code)]
+
+use super::*;
+
+thread_local! {
+    static OBSERVED: Cell<Model> = const { Cell::new(Model::new()) };
+}
+
+pub(super) fn run<T>(operation: impl FnOnce(&mut Model) -> T) -> T {
+    struct Commit(Model);
+    impl Drop for Commit {
+        fn drop(&mut self) {
+            OBSERVED.with(|bank| bank.set(self.0));
+        }
+    }
+    let mut model = Commit(OBSERVED.with(Cell::get));
+    operation(&mut model.0)
+}
+
+/// Values used to compare usage, peaks and delayed/hard OOM decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccountingState {
+    pub usage: usize,
+    pub real: usize,
+    pub peak: usize,
+    pub real_peak: usize,
+    pub limit: usize,
+    pub overflow: usize,
+    pub hard_tried: usize,
+}
+
+fn state(model: &Model) -> AccountingState {
+    AccountingState {
+        usage: model.usage(),
+        real: model.real_usage(),
+        peak: model.peak_usage(),
+        real_peak: model.peak_real_usage(),
+        limit: model.values[LIMIT_I],
+        overflow: model.values[OVERFLOW_I],
+        hard_tried: model.values[HARD_TRIED_I],
+    }
+}
+
+/// The ownership model first, the old Rust-allocation observation second.
+pub fn accounting_comparison() -> (AccountingState, AccountingState) {
+    (read_model(state), run(|model| state(model)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zval::{ZRef, Zval};
+    use std::rc::Rc;
+
+    fn equal() {
+        let (owned, observed) = accounting_comparison();
+        assert_eq!(owned, observed);
+    }
+
+    #[test]
+    fn reference_churn_and_mixed_buffer_growth_match_legacy_observations() {
+        reset_request();
+        calibrate();
+        equal();
+        for size in [0, 8192, CHUNK + PAGE] {
+            let reference = ZRef::new(Zval::Long(1));
+            let mut buffer = vec![1u8; size];
+            equal();
+            buffer.resize(size * 2 + 4096, 2);
+            equal();
+            drop(reference);
+            drop(buffer);
+            equal();
+        }
+        let live = snapshot_usage();
+        let compiler = vec![1u8; 100_000];
+        calibrate_preserving(live);
+        equal();
+        drop(compiler);
+        reset_peak();
+        equal();
+    }
+
+    #[test]
+    fn weak_header_retention_is_an_explicit_lifetime_difference() {
+        reset_request();
+        calibrate();
+        let reference = ZRef::new(Zval::Null);
+        let weak = Rc::downgrade(&reference.0);
+        equal();
+        drop(reference);
+        let (owned, observed) = accounting_comparison();
+        assert_eq!(observed.usage - owned.usage, charged(80, false));
+        drop(weak);
+        equal();
+    }
+
+    #[test]
+    fn retired_request_owner_does_not_subtract_from_the_current_heap() {
+        reset_request();
+        calibrate();
+        let old = ZRef::new(Zval::Null);
+        reset_request();
+        calibrate();
+        let current = ZRef::new(Zval::Null);
+        equal();
+        drop(old);
+        let (owned, observed) = accounting_comparison();
+        assert_eq!(owned.usage - observed.usage, charged(80, false));
+        drop(current);
+        equal();
+    }
+
+    #[test]
+    fn limits_preflights_and_overflow_consumption_match() {
+        reset_request();
+        calibrate();
+        assert!(set_limit(CHUNK));
+        assert!(!set_limit(CHUNK - 1));
+        assert!(demand_string(CHUNK * 4));
+        equal();
+        assert!(take_overflow().is_some());
+        equal();
+        assert!(demand_raw(CHUNK * 4));
+        equal();
+        take_overflow();
+        assert!(demand_infallible(usize::MAX));
+        equal();
+        reset_request();
+        equal();
+    }
+
+    #[test]
+    fn executing_reference_aliases_callbacks_and_cycles_matches_observations() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = crate::Vm::new();
+        vm.capture_output();
+        assert_eq!(
+            vm.run_direct(
+                r#"
+                class Cell { public int $value = 1; }
+                function bump(&$value) { ++$value; }
+                $cell = new Cell;
+                $alias =& $cell->value;
+                $values = [&$alias];
+                for ($i = 0; $i < 100; ++$i) {
+                    bump($values[0]);
+                    $cycle = [];
+                    $cycle['self'] =& $cycle;
+                    unset($cycle);
+                }
+                gc_collect_cycles();
+                $map = new WeakMap;
+                $loose = '!';
+                $map[$cell] = null;
+                $map[$cell] =& $loose;
+                set_error_handler(function () use ($map, $cell) {
+                    unset($map[$cell]);
+                    $map[$cell] = 7;
+                });
+                ++$map[$cell];
+                restore_error_handler();
+                unset($map, $loose, $values, $alias, $cell);
+                gc_collect_cycles();
+                "#
+            ),
+            0
+        );
+        equal();
+    }
+}
