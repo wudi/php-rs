@@ -343,6 +343,55 @@ pub fn long_to_bytes(l: i64) -> Vec<u8> {
     l.to_string().into_bytes()
 }
 
+/// Render directly into an owned PHP buffer, without adopting a temporary Vec.
+pub fn long_to_buffer(l: i64) -> ByteBuffer {
+    // i64::to_string reserved 19 digits plus a negative sign, even for short values.
+    // Retain that capacity: echo/string conversions can expose its peak charge.
+    let mut bytes = ByteBuffer::with_capacity(19 + usize::from(l < 0));
+    bytes.extend_from_slice(itoa::Buffer::new().format(l).as_bytes());
+    bytes
+}
+
+/// The compiler and executor use the same allocation boundary for byte ops.
+#[derive(Clone, Copy)]
+pub(crate) enum StringBitwise {
+    Or,
+    And,
+    Xor,
+}
+
+impl StringBitwise {
+    pub(crate) fn apply(self, left: &[u8], right: &[u8]) -> ByteBuffer {
+        let (long, short) = if left.len() >= right.len() {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let mut result = ByteBuffer::from_slice(match self {
+            Self::Or => long,
+            Self::And | Self::Xor => short,
+        });
+        match self {
+            Self::Or => {
+                for (byte, other) in result.iter_mut().zip(short) {
+                    *byte |= other;
+                }
+            }
+            Self::And => {
+                for (byte, other) in result.iter_mut().zip(long) {
+                    *byte &= other;
+                }
+            }
+            Self::Xor => {
+                for (byte, other) in result.iter_mut().zip(long) {
+                    *byte ^= other;
+                }
+            }
+        }
+        result
+    }
+}
+
 /// `zend_binary_strcmp` normalized to -1/0/1.
 pub fn strcmp_norm(a: &[u8], b: &[u8]) -> i32 {
     match a.cmp(b) {
@@ -416,11 +465,11 @@ pub fn smart_strcmp(s1: &[u8], s2: &[u8]) -> i32 {
 }
 
 /// `zend_string_increment` (perl-style "a" -> "b", "Az" -> "Ba").
-pub fn str_increment(s: &[u8]) -> Vec<u8> {
+pub fn str_increment(s: &[u8]) -> ByteBuffer {
     if s.is_empty() {
-        return b"1".to_vec();
+        return ByteBuffer::from_slice(b"1");
     }
-    let mut v = s.to_vec();
+    let mut v = ByteBuffer::from_slice(s);
     let mut i = v.len();
     #[derive(PartialEq)]
     enum Last {
@@ -473,7 +522,7 @@ pub fn str_increment(s: &[u8]) -> Vec<u8> {
         Last::Digit => b'1',
         Last::None => return v,
     };
-    let mut out = Vec::with_capacity(v.len() + 1);
+    let mut out = ByteBuffer::with_capacity(v.len() + 1);
     out.push(prefix);
     out.extend_from_slice(&v);
     out
@@ -598,7 +647,7 @@ impl Vm {
             Zval::Str(s) => s.clone(),
             Zval::Undef | Zval::Null | Zval::Bool(false) => ZStr::empty(),
             Zval::Bool(true) => ZStr::from("1"),
-            Zval::Long(l) => ZStr::new(long_to_bytes(*l)),
+            Zval::Long(l) => ZStr::from_buffer(long_to_buffer(*l)),
             Zval::Double(d) => {
                 if d.is_nan() {
                     self.warn("unexpected NAN value was coerced to string");
@@ -919,21 +968,12 @@ impl Vm {
             Opcode::BwOr | Opcode::BwAnd | Opcode::BwXor => {
                 let (ad, bd) = (a.deref(), b.deref());
                 if let (Str(x), Str(y)) = (&ad, &bd) {
-                    let (long, short) = if x.len() >= y.len() { (x, y) } else { (y, x) };
-                    let r: Vec<u8> = match code {
-                        Opcode::BwOr => {
-                            let mut v = long.to_vec();
-                            for (i, c) in short.iter().enumerate() {
-                                v[i] |= c;
-                            }
-                            v
-                        }
-                        Opcode::BwAnd => {
-                            short.iter().zip(long.iter()).map(|(p, q)| p & q).collect()
-                        }
-                        _ => short.iter().zip(long.iter()).map(|(p, q)| p ^ q).collect(),
+                    let op = match code {
+                        Opcode::BwOr => StringBitwise::Or,
+                        Opcode::BwAnd => StringBitwise::And,
+                        _ => StringBitwise::Xor,
                     };
-                    return Str(ZStr::new(r));
+                    return Str(ZStr::from_buffer(op.apply(x, y)));
                 }
                 // GMP handles & | ^ itself (gmp_do_operation)
                 if let Some(v) = crate::builtins::classes::object_do_operation(self, code, a, b) {
@@ -1124,7 +1164,13 @@ impl Vm {
                 let l = self.dval_to_lval_safe(*d);
                 Zval::Long(!l)
             }
-            Zval::Str(s) => Zval::Str(ZStr::new(s.iter().map(|c| !c).collect())),
+            Zval::Str(s) => {
+                let mut bytes = ByteBuffer::from_slice(s);
+                for byte in bytes.iter_mut() {
+                    *byte = !*byte;
+                }
+                Zval::Str(ZStr::from_buffer(bytes))
+            }
             Zval::Ref(r) => {
                 let v = r.get();
                 self.bw_not(&v)
@@ -1543,7 +1589,7 @@ impl Vm {
                     }) => Zval::Double(d + 1.0),
                     None => {
                         self.deprecated(deprecation);
-                        Zval::Str(ZStr::new(str_increment(s)))
+                        Zval::Str(ZStr::from_buffer(str_increment(s)))
                     }
                 }
             }
@@ -1687,7 +1733,7 @@ impl Vm {
                 for (k, v) in a.iter() {
                     // integer keys become string property names
                     let key = match &*k {
-                        Key::Int(i) => Key::Str(ZStr::new(long_to_bytes(*i))),
+                        Key::Int(i) => Key::Str(ZStr::from_buffer(long_to_buffer(*i))),
                         k => k.clone(),
                     };
                     d.set(key, v.clone());

@@ -122,21 +122,13 @@ fn ct_eval_binary(op: BinOp, a: &Zval, b: &Zval) -> Option<Zval> {
     // `&`, `|`, `^` on two strings work on the bytes
     if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) {
         if let (Zval::Str(x), Zval::Str(y)) = (a, b) {
-            let (long, short) = if x.len() >= y.len() { (x, y) } else { (y, x) };
-            let r = match op {
-                BinOp::BitOr => {
-                    let mut v = long.to_vec();
-                    for (i, c) in short.iter().enumerate() {
-                        v[i] |= c;
-                    }
-                    v
-                }
-                _ if op == BinOp::BitAnd => {
-                    short.iter().zip(long.iter()).map(|(p, q)| p & q).collect()
-                }
-                _ => short.iter().zip(long.iter()).map(|(p, q)| p ^ q).collect(),
+            use crate::vm::ops::StringBitwise;
+            let op = match op {
+                BinOp::BitOr => StringBitwise::Or,
+                BinOp::BitAnd => StringBitwise::And,
+                _ => StringBitwise::Xor,
             };
-            return Some(Zval::Str(ZStr::new(r)));
+            return Some(Zval::Str(ZStr::from_buffer(op.apply(x, y))));
         }
     }
 

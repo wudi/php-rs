@@ -189,6 +189,11 @@ Cross-cutting details:
   COW copies and their later growth with an eight-byte epoch/kind descriptor.
   Exact-capacity concat, str_repeat, ASCII case transforms and owned template
   copies also construct these buffers directly; repetition uses std's bulk copy.
+  String bitwise operators share an owned byte producer between compiler folding
+  and execution. VM complement/increment and integer-to-PHP-string/key conversions
+  also allocate owned buffers directly; integer rendering uses itoa's stack buffer.
+  Internal Vec-returning conversions and builtin str_increment remain separate
+  legacy producers pending migration.
   Its mutable slice cannot change allocation ownership; Vec growth goes through
   individual accounted operations. Transfers retain capacity and provenance.
   The physical Rc is now 48 bytes but the PHP header request remains 40;

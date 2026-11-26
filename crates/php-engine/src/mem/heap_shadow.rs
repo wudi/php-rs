@@ -318,6 +318,82 @@ mod tests {
     }
 
     #[test]
+    fn operator_byte_producers_match_observations_and_keep_request_provenance() {
+        use crate::vm::ops::{StringBitwise, long_to_buffer, long_to_bytes, str_increment};
+        use crate::zval::ZStr;
+        reset_request();
+        calibrate();
+        for raw in [false, true] {
+            for (left, right) in [
+                (b"".as_slice(), b"".as_slice()),
+                (b"abc\0\xff".as_slice(), b"XY".as_slice()),
+                (b"".as_slice(), b"tail".as_slice()),
+            ] {
+                for op in [StringBitwise::Or, StringBitwise::And, StringBitwise::Xor] {
+                    if raw {
+                        raw_next();
+                    }
+                    let bytes = op.apply(left, right);
+                    equal();
+                    let string = ZStr::from_buffer(bytes);
+                    equal();
+                    drop(string);
+                    equal();
+                }
+            }
+            for value in [i64::MIN, -100, -1, 0, 1, 100, i64::MAX] {
+                if raw {
+                    raw_next();
+                }
+                let bytes = long_to_buffer(value);
+                equal();
+                let legacy = {
+                    let _comparison = pause();
+                    long_to_bytes(value)
+                };
+                assert_eq!(bytes.capacity(), legacy.capacity());
+                assert_eq!(&*bytes, legacy);
+                drop(legacy);
+                drop(ZStr::from_buffer(bytes));
+                equal();
+            }
+            for value in [b"".as_slice(), b"a9".as_slice(), b"ZZ99".as_slice()] {
+                if raw {
+                    raw_next();
+                }
+                let string = ZStr::from_buffer(str_increment(value));
+                equal();
+                drop(string);
+                equal();
+            }
+        }
+        let mut excluded = {
+            let _compiler = pause();
+            StringBitwise::Or.apply(b"compiler", b"literal")
+        };
+        excluded.resize(8192, b'x');
+        equal();
+        drop(excluded);
+        equal();
+
+        let old = ZStr::from_buffer(str_increment(b"ZZ99"));
+        reset_request();
+        calibrate();
+        let current = ZStr::from_buffer(long_to_buffer(i64::MIN));
+        equal();
+        let live = usage_now();
+        drop(old);
+        assert_eq!(usage_now(), live);
+        let (owned, observed) = accounting_comparison();
+        // Both the five-byte result and its header belong to the old request.
+        assert_eq!(
+            owned.usage - observed.usage,
+            charged(5, false) + charged(40, false)
+        );
+        drop(current);
+    }
+
+    #[test]
     fn compact_string_tables_preserve_raw_pause_owners_and_panic_events() {
         use crate::zval::{StringHandle, StringTable};
         reset_request();

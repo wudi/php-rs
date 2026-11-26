@@ -2175,7 +2175,7 @@ fn cmp_data_string(vm: &mut Vm, x: &Zval, y: &Zval) -> i32 {
 fn key_bytes(k: &Key) -> ZStr {
     match k {
         Key::Str(s) => s.clone(),
-        Key::Int(i) => ZStr::new(crate::vm::ops::long_to_bytes(*i)),
+        Key::Int(i) => ZStr::from_buffer(crate::vm::ops::long_to_buffer(*i)),
     }
 }
 
