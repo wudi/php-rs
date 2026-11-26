@@ -594,4 +594,40 @@ mod tests {
         drop(value);
         equal();
     }
+    #[test]
+    fn cursor_map_production_copy_rebuild_and_extraction_keep_exact_physical_charges() {
+        use crate::array::ZArray;
+        reset_request();
+        calibrate();
+        for raw in [false, true] {
+            for count in [0, 1, 3, 70, 8193] {
+                let source = ZArray::from_list((0..count).map(|n| Zval::Long(n as i64)).collect());
+                if raw {
+                    raw_next();
+                }
+                let positions = source.splice_cursor_map(0, 0, 2, false);
+                let expected = positions.to_vec();
+                equal();
+                let mut out = ZArray::new();
+                out.note_splice(&source, positions);
+                equal();
+                let mut copy = out.clone();
+                equal();
+                let entries = copy.take_entries();
+                assert_eq!(copy.splice_position(count), expected.get(count).copied());
+                equal();
+                let rebuilt = out.rebuilt_with_foreach_offset(ZArray::new(), 1);
+                assert_eq!(rebuilt.splice_position(0), expected.first().copied());
+                assert_eq!(rebuilt.splice_position(count), expected.get(count).copied());
+                equal();
+                drop(rebuilt);
+                drop(entries);
+                drop(copy);
+                drop(out);
+                drop(source);
+                drop(expected);
+                equal();
+            }
+        }
+    }
 }

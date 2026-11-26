@@ -163,6 +163,34 @@ impl<T> OwnedVec<T> {
     }
 }
 
+// Cursor positions are trivial copies. Keep these methods narrow: a generic
+// Clone implementation could allocate or call user code inside the marker.
+impl OwnedVec<u32> {
+    pub(crate) fn copy(&self) -> Self {
+        let allocation = BufferAllocation::new();
+        let values = {
+            let _physical = allocation.physical_scope();
+            self.values.clone()
+        };
+        allocation.changed(
+            0,
+            0,
+            values.as_ptr() as usize,
+            values.capacity() * size_of::<u32>(),
+        );
+        Self { values, allocation }
+    }
+
+    pub(crate) fn copy_from(&mut self, source: &Self) {
+        let additional = source.len().saturating_sub(self.len());
+        self.mutate(additional, |values| values.clone_from(&source.values));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.values.clear();
+    }
+}
+
 impl<T> Drop for OwnedVec<T> {
     fn drop(&mut self) {
         let values = std::mem::take(&mut self.values);
@@ -439,5 +467,89 @@ mod tests {
         drop(compiler.map_in_place(|v| [v[0]; 2]));
         assert_eq!(crate::mem::usage_now(), live);
         drop(current);
+    }
+    #[test]
+    fn position_copy_from_keeps_provenance_while_fresh_copy_captures_current_request() {
+        crate::mem::reset_request();
+        let mut retired = OwnedVec::from_exact_iter([7u32].into_iter());
+        let mut compiler = {
+            let _pause = crate::mem::pause();
+            OwnedVec::from_exact_iter([9u32].into_iter())
+        };
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let source = OwnedVec::from_exact_iter(0..8193u32);
+        let live = crate::mem::usage_now();
+        retired.copy_from(&source);
+        compiler.copy_from(&source);
+        assert_eq!(&*retired, &*source);
+        assert_eq!(&*compiler, &*source);
+        assert_eq!(crate::mem::usage_now(), live);
+        let fresh = retired.copy();
+        assert!(crate::mem::usage_now() > live);
+        drop(fresh);
+        assert_eq!(crate::mem::usage_now(), live);
+        let excluded = {
+            let _pause = crate::mem::pause();
+            source.copy()
+        };
+        assert_eq!(crate::mem::usage_now(), live);
+        drop(excluded);
+        retired.clear();
+        compiler.clear();
+        drop(retired);
+        drop(compiler);
+        assert_eq!(crate::mem::usage_now(), live);
+    }
+
+    #[test]
+    fn empty_position_copies_leave_the_next_raw_allocation_untouched() {
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let source = OwnedVec::<u32>::with_capacity(17);
+        let baseline = crate::mem::usage_now();
+        crate::mem::raw_next();
+        let copy = source.copy();
+        assert_eq!(copy.capacity(), 0);
+        assert!(crate::mem::next_is_raw());
+        let mut destination = OwnedVec::<u32>::new();
+        destination.copy_from(&source);
+        assert_eq!(destination.capacity(), 0);
+        assert!(crate::mem::next_is_raw());
+        assert_eq!(crate::mem::usage_now(), baseline);
+        // The marker belongs to this later allocation, not the empty copies.
+        let raw = OwnedVec::from_exact_iter([1u32, 2, 3].into_iter());
+        assert!(!crate::mem::next_is_raw());
+        equal_when_observed();
+        drop(raw);
+        drop(copy);
+        drop(destination);
+        assert_eq!(crate::mem::usage_now(), baseline);
+        equal_when_observed();
+    }
+    #[test]
+    fn position_copy_from_only_consumes_raw_marker_for_its_first_allocation() {
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let source = OwnedVec::from_exact_iter(0..8193u32);
+        for capacity in [0, 1, 8193] {
+            let mut destination = OwnedVec::with_capacity(capacity);
+            if capacity != 0 {
+                destination.push(99u32);
+            }
+            crate::mem::raw_next();
+            destination.copy_from(&source);
+            assert_eq!(&*destination, &*source);
+            // Realloc retains the original buffer's tag; it must not consume
+            // a raw marker intended for a later independent allocation.
+            assert_eq!(crate::mem::next_is_raw(), capacity != 0);
+            equal_when_observed();
+            let following = OwnedVec::from_exact_iter([1u32, 2, 3].into_iter());
+            assert!(!crate::mem::next_is_raw());
+            equal_when_observed();
+            drop(following);
+            drop(destination);
+            equal_when_observed();
+        }
     }
 }

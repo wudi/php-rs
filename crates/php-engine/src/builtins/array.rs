@@ -5,7 +5,7 @@ use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::{arg, has_arg};
-use crate::array::{ArrayEntries, Key, ZArray};
+use crate::array::{ArrayEntries, CursorPositions, Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::{to_long, truthy};
@@ -513,7 +513,7 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => return Zval::Null,
     };
     let _alone = arr_rc == 1;
-    let (entries, cursor_map): (ArrayEntries, Vec<u32>) = {
+    let (entries, cursor_map): (ArrayEntries, CursorPositions) = {
         let cur = r.borrow();
         let Zval::Arr(a) = &*cur else {
             return Zval::Null;

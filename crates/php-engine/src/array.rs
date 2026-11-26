@@ -242,6 +242,8 @@ mod owner;
 pub use owner::{ArrayHandle, BoxArray, WeakArray};
 /// Extracted entries retain the original bucket allocation and its provenance.
 pub type ArrayEntries = OwnedVec<(Key, Zval)>;
+/// Owned positions transferred from splice's producer to its rebuilt table.
+pub type CursorPositions = OwnedVec<u32>;
 #[path = "array_cursor_map.rs"]
 mod cursor_map;
 use cursor_map::CursorMap;
@@ -892,7 +894,7 @@ impl ArrayBody {
     /// Keep this table's identity across `php_splice`'s in-place rebuild and
     /// publish the cursor remap. A reassigned variable is a different table
     /// and does not come through here.
-    pub fn note_splice(&mut self, old: &ArrayBody, map: Vec<u32>) {
+    pub fn note_splice(&mut self, old: &ArrayBody, map: CursorPositions) {
         self.iter_id = old.iter_id;
         self.generation = old.generation.wrapping_add(1);
         self.foreach_offset = old.foreach_offset;
@@ -915,10 +917,10 @@ impl ArrayBody {
         length: i64,
         repl: usize,
         ret_used: bool,
-    ) -> Vec<u32> {
+    ) -> CursorPositions {
         let n = self.data.len();
         let packed = self.index.is_none();
-        let mut map = Vec::with_capacity(n + 1);
+        let mut map = OwnedVec::with_capacity(n + 1);
         for start in 0..=n {
             map.push(splice_map_one(
                 &self.data, packed, start, offset, length, repl, ret_used,

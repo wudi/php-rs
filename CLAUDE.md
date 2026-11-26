@@ -188,8 +188,12 @@ Cross-cutting details:
   24-byte lease within the existing 32-byte index field; array layouts stay
   unchanged, with one extra lookup indirection. Descriptor metadata is excluded
   from PHP charges. Physical and logical model IDs occupy separate typed domains.
-  Cursor and other storage remain transitional; see the migration plan for
-  independent-observer gates and measured CPU/RSS costs.
+  CursorMap now owns its u32 buffer too, retaining its eight-byte wrapper:
+  CursorPositions moves directly from splice's producer into the rebuilt table.
+  Narrow u32 copies preserve std Vec clone/clone_from capacities and provenance;
+  only the boxed Rust descriptor grows from 24 to 32 bytes, outside PHP charges.
+  Other snapshots/input producers remain transitional; see the migration plan
+  for independent-observer gates and measured CPU/RSS costs.
 - Request accounting uses the safe explicit-state model in `mem/heap_model.rs`.
   The counting global allocator remains transitional for unmigrated allocations.
   Reference headers use a move-only four-byte ticket; fixed-size small headers
