@@ -1,6 +1,7 @@
 //! Predefined constants and define()/defined()/constant().
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::{arg, has_arg};
@@ -497,10 +498,10 @@ fn define(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 /// `validate_constant_array_argument` + `copy_constant_array`.
 fn copy_constant_array(
     vm: &mut Vm,
-    src: &Rc<ZArray>,
+    src: &ArrayHandle,
     stack: &mut Vec<*const ZArray>,
 ) -> Option<Zval> {
-    let p = Rc::as_ptr(src);
+    let p = ArrayHandle::as_ptr(src);
     if stack.iter().any(|q| std::ptr::eq(*q, p)) {
         vm.arg_value_error(2, "cannot be a recursive array");
         return None;
@@ -516,7 +517,7 @@ fn copy_constant_array(
         out.set(k.clone(), copied);
     }
     stack.pop();
-    Some(Zval::Arr(Rc::new(out)))
+    Some(Zval::Arr(ArrayHandle::new(out)))
 }
 
 /// `self` / `parent` / `static` in `defined()` and `constant()`

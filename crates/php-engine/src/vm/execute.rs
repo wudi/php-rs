@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::{E, PathBase, Seg, Vm, fflags};
@@ -2174,7 +2175,7 @@ impl Vm {
         let Operand::Tmp(t) = op.result else { return };
         let mut arr = std::mem::take(&mut self.frames[fi].slots[t as usize]);
         if let Zval::Arr(a) = &mut arr {
-            let a = Rc::make_mut(a);
+            let a = ArrayHandle::make_mut(a);
             match key {
                 Some(k) => {
                     a.set(k, val);
@@ -2240,7 +2241,7 @@ impl Vm {
         }
         let mut arr = std::mem::take(&mut self.frames[fi].slots[t as usize]);
         if let Zval::Arr(a) = &mut arr {
-            let a = Rc::make_mut(a);
+            let a = ArrayHandle::make_mut(a);
             for (k, v) in items {
                 match k {
                     Some(k) => {
@@ -2299,7 +2300,7 @@ impl Vm {
                     *inner = Zval::new_arr();
                 }
                 if let Zval::Arr(a) = &mut *inner {
-                    let a = Rc::make_mut(a);
+                    let a = ArrayHandle::make_mut(a);
                     let (p, _) = a.lookup_or_insert(k, Zval::Null);
                     let er = a.update_at(p, super::make_ref);
                     drop(inner);
@@ -2722,7 +2723,7 @@ impl Vm {
     /// without consulting its now-stale snapshot.
     pub(crate) fn dim_key_guarded(
         &mut self,
-        a: &Rc<crate::array::ZArray>,
+        a: &ArrayHandle,
         d: &Zval,
         ctx: DimCtx,
     ) -> Option<crate::array::Key> {
@@ -2736,9 +2737,9 @@ impl Vm {
                 d.deref(),
                 Zval::Double(_) | Zval::Null | Zval::Undef | Zval::Resource(_)
             );
-        let before = Rc::strong_count(a);
+        let before = ArrayHandle::strong_count(a);
         let k = self.dim_to_key(d, ctx)?;
-        if guards && Rc::strong_count(a) < before {
+        if guards && ArrayHandle::strong_count(a) < before {
             return None;
         }
         Some(k)

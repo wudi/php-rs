@@ -7,6 +7,7 @@
 //! operations, exactly like the C code.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::{ArrayHandle, BoxArray};
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg, this_obj};
@@ -161,7 +162,7 @@ fn want_storage(vm: &mut Vm, argno: usize, v: &Zval) -> Option<ZObj> {
 }
 
 /// `object_properties_load`.
-pub(crate) fn load_members(vm: &mut Vm, o: &ZObj, members: &Rc<ZArray>) {
+pub(crate) fn load_members(vm: &mut Vm, o: &ZObj, members: &ArrayHandle) {
     let ce = o.ce().clone();
     for (k, v) in members.iter() {
         let Key::Str(s) = &*k else { continue };
@@ -177,7 +178,7 @@ pub(crate) fn load_members(vm: &mut Vm, o: &ZObj, members: &Rc<ZArray>) {
                     return;
                 }
                 let mut d = o.dyn_props.borrow_mut();
-                d.get_or_insert_with(|| Box::new(ZArray::new()))
+                d.get_or_insert_with(|| BoxArray::new(ZArray::new()))
                     .set(Key::Str(s.clone()), v.clone());
             }
         }
@@ -487,7 +488,7 @@ fn offset_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_storage(vm) else {
-        return Zval::Arr(Rc::new(ZArray::new()));
+        return Zval::Arr(ArrayHandle::new(ZArray::new()));
     };
     let mut a = vm.object_to_array(&o, true);
     let storage = with_storage(&o, |d| {
@@ -496,13 +497,13 @@ fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
             let mut entry = ZArray::new();
             entry.set(Key::from_bytes(b"obj"), Zval::Obj(obj.clone()));
             entry.set(Key::from_bytes(b"inf"), info.deref());
-            e.push(Zval::Arr(Rc::new(entry)));
+            e.push(Zval::Arr(ArrayHandle::new(entry)));
         }
-        Rc::new(e)
+        ArrayHandle::new(e)
     })
-    .unwrap_or_else(|| Rc::new(ZArray::new()));
+    .unwrap_or_else(|| ArrayHandle::new(ZArray::new()));
     a.set(mangled(b"storage"), Zval::Arr(storage));
-    Zval::Arr(Rc::new(a))
+    Zval::Arr(ArrayHandle::new(a))
 }
 
 /// `spl_set_private_debug_info_property(SplObjectStorage, ...)`.
@@ -515,7 +516,7 @@ fn mangled(name: &[u8]) -> Key {
 }
 
 /// The `[obj0, info0, obj1, info1, ...]` array `__serialize()` emits.
-fn pairs_array(o: &ZObj) -> Rc<ZArray> {
+fn pairs_array(o: &ZObj) -> ArrayHandle {
     let mut a = ZArray::new();
     with_storage(o, |d| {
         for (obj, info, _) in &d.items {
@@ -523,7 +524,7 @@ fn pairs_array(o: &ZObj) -> Rc<ZArray> {
             a.push(info.deref());
         }
     });
-    Rc::new(a)
+    ArrayHandle::new(a)
 }
 
 fn serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -549,7 +550,7 @@ fn serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
             }
         }
         buf.extend_from_slice(b"m:");
-        let members = Zval::Arr(Rc::new(vm.object_to_array(&o, false)));
+        let members = Zval::Arr(ArrayHandle::new(vm.object_to_array(&o, false)));
         super::serialize::ser_value(vm, buf, &members);
     });
     let mut out = b"x:".to_vec();
@@ -661,11 +662,11 @@ fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let storage = pairs_array(&o);
-    let members = Rc::new(vm.object_to_array(&o, false));
+    let members = ArrayHandle::new(vm.object_to_array(&o, false));
     let mut out = ZArray::new();
     out.set(Key::Int(0), Zval::Arr(storage));
     out.set(Key::Int(1), Zval::Arr(members));
-    Zval::Arr(Rc::new(out))
+    Zval::Arr(ArrayHandle::new(out))
 }
 
 fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {

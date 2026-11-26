@@ -1,6 +1,7 @@
 //! ext/standard/string.c and friends.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::borrow::Cow;
 
 use super::{arg, has_arg};
@@ -391,7 +392,7 @@ fn parse_url(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if r.fragment.is_some() {
         a.set(Key::from_bytes(b"fragment"), comp(r.fragment));
     }
-    Zval::Arr(std::rc::Rc::new(a))
+    Zval::Arr(ArrayHandle::new(a))
 }
 
 fn strtok(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1820,7 +1821,7 @@ pub(crate) fn register_variable(root: &mut ZArray, name: &[u8], val: &Zval, dept
             Some(parent) => parent
                 .update(|slot| {
                     let Zval::Arr(child) = slot else { return None };
-                    advance(std::rc::Rc::make_mut(child))
+                    advance(ArrayHandle::make_mut(child))
                 })
                 .flatten(),
         };
@@ -2149,7 +2150,7 @@ fn parse_str(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // previous value
     let mut arr = ZArray::new();
     parse_str_into(vm, &input, &mut arr);
-    *r.borrow_mut() = Zval::Arr(std::rc::Rc::new(arr));
+    *r.borrow_mut() = Zval::Arr(ArrayHandle::new(arr));
     Zval::Null
 }
 

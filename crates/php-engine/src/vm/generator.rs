@@ -2,10 +2,11 @@
 //! resuming pushes the frame back onto the stack and runs a nested execute
 //! until the next YIELD (which moves the frame back) or the end.
 
+use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::{Frame, Vm, fflags};
-use crate::array::{Key, ZArray};
+use crate::array::Key;
 use crate::object::{Extra, ZObj};
 use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::Zval;
@@ -20,7 +21,7 @@ pub enum GenState {
 }
 
 pub enum Delegate {
-    Array { arr: Rc<ZArray>, pos: usize },
+    Array { arr: ArrayHandle, pos: usize },
     Gen(ZObj),
     Iter { obj: ZObj, started: bool },
 }

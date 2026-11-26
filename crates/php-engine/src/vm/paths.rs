@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::{ArrayHandle, BoxArray};
 use std::rc::Rc;
 
 use super::execute::DimCtx;
@@ -52,7 +53,7 @@ pub(crate) enum Keep {
     Boxed(Rc<TemporaryOwner>),
     /// An array whose element is addressed by a raw slot pointer. Error
     /// handlers may replace the owner variable while that pointer is live.
-    Array(Rc<ZArray>),
+    Array(ArrayHandle),
     /// the slot just resolved belongs to this declared property: a following
     /// `[]` write must check whether the type allows an array
     /// (`zend_handle_fetch_obj_flags`' FETCH_DIM_WRITE)
@@ -79,7 +80,7 @@ pub(crate) enum Loc {
 }
 
 enum ArrayFetch {
-    Found(Slot, Option<Rc<ZArray>>),
+    Found(Slot, Option<ArrayHandle>),
     Missing(Key),
     Full,
     Changed,
@@ -226,7 +227,7 @@ impl Vm {
     ) -> ArrayFetch {
         {
             slot.array_update(self, |owner| {
-                let array = Rc::make_mut(owner);
+                let array = ArrayHandle::make_mut(owner);
                 let position = match key {
                     None => match array.push(Zval::Null) {
                         Some(position) => position,
@@ -283,7 +284,7 @@ impl Vm {
             None => {
                 let symbols = self.frames[owner]
                     .sym
-                    .get_or_insert_with(|| Box::new(ZArray::new()));
+                    .get_or_insert_with(|| BoxArray::new(ZArray::new()));
                 let (position, _) =
                     symbols.lookup_or_insert(Key::Str(ZStr::from_slice(name)), Zval::Undef);
                 Slot::Array(symbols.escaping_bucket_token(position))
@@ -547,7 +548,7 @@ impl Vm {
                 if write_fetch {
                     {
                         p.array_update(self, |a| {
-                            Rc::make_mut(a);
+                            ArrayHandle::make_mut(a);
                         })
                     };
                 }
@@ -559,7 +560,7 @@ impl Vm {
                         )
                     });
                 let guard = if slow {
-                    p.array_read(self, Rc::clone)
+                    p.array_read(self, ArrayHandle::clone)
                 } else {
                     None
                 };
@@ -578,8 +579,9 @@ impl Vm {
                     None => None,
                 };
                 if let Some(g) = guard {
-                    if p.array_read(self, |a| Rc::ptr_eq(a, &g) && Rc::strong_count(a) == 2)
-                        != Some(true)
+                    if p.array_read(self, |a| {
+                        ArrayHandle::ptr_eq(a, &g) && ArrayHandle::strong_count(a) == 2
+                    }) != Some(true)
                     {
                         return Loc::Stop;
                     }
@@ -589,14 +591,15 @@ impl Vm {
                     ArrayFetch::Missing(key) => match mode {
                         FetchMode::Unset => Loc::Stop,
                         FetchMode::Rw | FetchMode::IncDec => {
-                            let Some(guard) = p.array_read(self, Rc::clone) else {
+                            let Some(guard) = p.array_read(self, ArrayHandle::clone) else {
                                 return Loc::Err;
                             };
                             self.undefined_key(&key);
                             if self.exception.is_some() {
                                 return Loc::Err;
                             }
-                            if p.array_read(self, |a| Rc::ptr_eq(&guard, a)) != Some(true) {
+                            if p.array_read(self, |a| ArrayHandle::ptr_eq(&guard, a)) != Some(true)
+                            {
                                 return Loc::Err;
                             }
                             drop(guard);
@@ -1629,7 +1632,7 @@ impl Vm {
                 return;
             }
             let owner_released = w.keep.iter().rev().find_map(|k| match k {
-                Keep::Array(a) => Some(Rc::strong_count(a) == 1),
+                Keep::Array(a) => Some(ArrayHandle::strong_count(a) == 1),
                 _ => None,
             }) == Some(true);
             if owner_released || !(p.kind(self) == Kind::False) {
@@ -1779,7 +1782,7 @@ impl Vm {
                 // abandons the write (slow_index_convert_w's != 1 check).
                 {
                     p.array_update(self, |array| {
-                        Rc::make_mut(array);
+                        ArrayHandle::make_mut(array);
                     })
                 };
                 let slow = key.as_ref().is_some_and(|k| {
@@ -1792,7 +1795,7 @@ impl Vm {
                 // the array (a write through the same reference) loses the
                 // pointer check below; a read-only or copying handler is fine
                 let guard = if slow {
-                    p.array_read(self, Rc::clone)
+                    p.array_read(self, ArrayHandle::clone)
                 } else {
                     None
                 };
@@ -1803,7 +1806,7 @@ impl Vm {
                 if let Some(g) = guard {
                     if {
                         p.array_read(self, |array| {
-                            Rc::ptr_eq(array, &g) && Rc::strong_count(array) == 2
+                            ArrayHandle::ptr_eq(array, &g) && ArrayHandle::strong_count(array) == 2
                         })
                     } != Some(true)
                     {
@@ -1816,7 +1819,7 @@ impl Vm {
                 let self_ref = {
                     p.array_read(self, |array| match &v {
                         Zval::Ref(reference) => match &*reference.borrow() {
-                            Zval::Arr(value) => Rc::ptr_eq(array, value),
+                            Zval::Arr(value) => ArrayHandle::ptr_eq(array, value),
                             _ => false,
                         },
                         _ => false,
@@ -1827,7 +1830,7 @@ impl Vm {
                 let Zval::Arr(rc) = &mut slot else {
                     return None;
                 };
-                let a = Rc::make_mut(rc);
+                let a = ArrayHandle::make_mut(rc);
                 if self_ref {
                     let position = match k {
                         None => match a.push(Zval::Null) {
@@ -1843,7 +1846,7 @@ impl Vm {
                             pos
                         }
                     };
-                    let value = Zval::Arr(Rc::clone(rc));
+                    let value = Zval::Arr(ArrayHandle::clone(rc));
                     drop(rc.native_replace_at(position, value));
                     drop(p.replace(self, slot));
                     return Some(Zval::Null);
@@ -1985,12 +1988,14 @@ impl Vm {
                 let fetch = self.fetch_array_slot(&p, k, false, false);
                 let loc = match fetch {
                     ArrayFetch::Missing(key) => {
-                        let guard = p.array_read(self, Rc::clone)?;
+                        let guard = p.array_read(self, ArrayHandle::clone)?;
                         self.undefined_key(&key);
                         if self.exception.is_some() {
                             return None;
                         }
-                        if p.array_read(self, |array| Rc::ptr_eq(&guard, array)) != Some(true) {
+                        if p.array_read(self, |array| ArrayHandle::ptr_eq(&guard, array))
+                            != Some(true)
+                        {
                             return None;
                         }
                         drop(guard);
@@ -2614,7 +2619,7 @@ impl Vm {
                 let removed = {
                     p.array_update(self, |array| {
                         if array.contains_key(&key) {
-                            Rc::make_mut(array).remove(&key)
+                            ArrayHandle::make_mut(array).remove(&key)
                         } else {
                             None
                         }
@@ -2713,7 +2718,7 @@ mod declared_location_tests {
         let object = object(Vec::new(), Extra::None);
         let mut table = ZArray::new();
         table.set(Key::from("x"), Zval::Long(1));
-        *object.dyn_props.borrow_mut() = Some(Box::new(table));
+        *object.dyn_props.borrow_mut() = Some(BoxArray::new(table));
         let mut keep = vec![Keep::obj(object.clone())];
         let slot = dynamic_location(&object, 0, &mut keep);
         assert_eq!(object.refcount(), 2);
@@ -2964,7 +2969,7 @@ mod declared_location_tests {
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
         let target = object(Vec::new(), Extra::None);
-        *target.dyn_props.borrow_mut() = Some(Box::new(ZArray::from_entries(vec![(
+        *target.dyn_props.borrow_mut() = Some(BoxArray::new(ZArray::from_entries(vec![(
             Key::from("x"),
             Zval::Null,
         )])));

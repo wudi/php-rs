@@ -1,7 +1,7 @@
 //! Error handling, backtraces, ini, shutdown, runtime info.
 
 use crate::args::Arguments as CallArgs;
-use std::rc::Rc;
+use crate::array::ArrayHandle;
 
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
@@ -3023,11 +3023,11 @@ fn getopt(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                 if !matches!(slot.deref(), Zval::Arr(_)) {
                     let first = std::mem::replace(slot, Zval::arr(ZArray::new()));
                     if let Zval::Arr(arr) = slot {
-                        Rc::make_mut(arr).push(first);
+                        ArrayHandle::make_mut(arr).push(first);
                     }
                 }
                 if let Zval::Arr(arr) = slot {
-                    Rc::make_mut(arr).push(val);
+                    ArrayHandle::make_mut(arr).push(val);
                 }
             }
         });

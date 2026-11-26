@@ -9,6 +9,7 @@
 use super::mb_tables::{self, Info, Kind};
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -7924,7 +7925,7 @@ fn mb_parse_str(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     };
     let mut arr = ZArray::new();
     let detected = parse_str_encoding(vm, &input, &mut arr);
-    *r.borrow_mut() = Zval::Arr(std::rc::Rc::new(arr));
+    *r.borrow_mut() = Zval::Arr(ArrayHandle::new(arr));
     vm.ext.mb_http_input_identify = detected;
     Zval::Bool(detected.is_some())
 }
@@ -11031,7 +11032,7 @@ fn convert_one(vm: &mut Vm, to: Enc, list: &[Enc], s: &[u8]) -> Option<Vec<u8>> 
 
 fn convert_recursive(
     vm: &mut Vm,
-    arr: &std::rc::Rc<ZArray>,
+    arr: &ArrayHandle,
     to: Enc,
     list: &[Enc],
     seen: &mut Vec<usize>,
@@ -11039,7 +11040,7 @@ fn convert_recursive(
     if vm.stack_overflow() {
         return None;
     }
-    let id = std::rc::Rc::as_ptr(arr) as usize;
+    let id = ArrayHandle::as_ptr(arr) as usize;
     if seen.contains(&id) {
         vm.warn("mb_convert_encoding(): Cannot convert recursively referenced values");
         return None;
@@ -11123,7 +11124,7 @@ fn convert_variable(vm: &mut Vm, v: &mut Zval, from: Enc, to: Enc, seen: &mut Ve
         // SEPARATE_ARRAY: the copy is converted and then stored back, so
         // arrays shared with other variables are left untouched.
         Zval::Arr(a) => {
-            let id = std::rc::Rc::as_ptr(a) as usize;
+            let id = ArrayHandle::as_ptr(a) as usize;
             if seen.contains(&id) {
                 return true;
             }
@@ -11258,7 +11259,7 @@ fn collect_strings(vm: &mut Vm, v: &Zval, out: &mut Vec<Vec<u8>>, seen: &mut Vec
             return false;
         }
         Zval::Arr(arr) => {
-            let id = std::rc::Rc::as_ptr(arr) as usize;
+            let id = ArrayHandle::as_ptr(arr) as usize;
             if seen.contains(&id) {
                 return false;
             }
@@ -11519,11 +11520,11 @@ fn mb_check_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         _ => current(vm),
     };
     deprecate_codec(vm, enc);
-    fn walk(vm: &mut Vm, arr: &std::rc::Rc<ZArray>, enc: Enc, seen: &mut Vec<usize>) -> bool {
+    fn walk(vm: &mut Vm, arr: &ArrayHandle, enc: Enc, seen: &mut Vec<usize>) -> bool {
         if vm.stack_overflow() {
             return false;
         }
-        let id = std::rc::Rc::as_ptr(arr) as usize;
+        let id = ArrayHandle::as_ptr(arr) as usize;
         if seen.contains(&id) {
             vm.warn("mb_check_encoding(): Cannot not handle circular references");
             return false;

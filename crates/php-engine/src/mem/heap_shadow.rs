@@ -428,4 +428,118 @@ mod tests {
         drop(panic);
         equal();
     }
+
+    #[test]
+    fn array_headers_cow_box_copies_and_extraction_match_physical_observations() {
+        use crate::array::{ArrayHandle, BoxArray, ZArray};
+        reset_request();
+        calibrate();
+        for raw in [false, true] {
+            if raw {
+                raw_next();
+            }
+            let mut array = ArrayHandle::new(ZArray::new());
+            equal();
+            ArrayHandle::make_mut(&mut array).push(Zval::Long(1));
+            equal();
+            let alias = array.clone();
+            if raw {
+                raw_next();
+            }
+            let before = usage_now();
+            let separated = ArrayHandle::make_mut(&mut array);
+            // Check the known legacy requests independently of the observer's
+            // layout projection: a marker must select the header, not buckets.
+            // Bucket's 32-byte layout is asserted in array.rs.
+            assert_eq!(
+                usage_now() - before,
+                charged(176, raw) + charged(32 * separated.used(), false)
+            );
+            separated.push(Zval::Long(2));
+            equal();
+            drop(alias);
+            equal();
+            let bare = ArrayHandle::try_unwrap(array).ok().unwrap();
+            equal();
+            if raw {
+                raw_next();
+            }
+            let boxed = BoxArray::new(bare);
+            equal();
+            if raw {
+                raw_next();
+            }
+            let before = usage_now();
+            let copy = boxed.clone();
+            assert_eq!(
+                usage_now() - before,
+                charged(160, raw) + charged(32 * boxed.used(), false)
+            );
+            equal();
+            drop(copy);
+            drop(BoxArray::into_inner(boxed));
+            equal();
+        }
+        let excluded = {
+            let _compiler = pause();
+            BoxArray::new(ZArray::new())
+        };
+        equal();
+        drop(excluded);
+        equal();
+
+        assert!(set_limit(CHUNK));
+        let mut array = ArrayHandle::new(ZArray::from_list(vec![Zval::Long(1); 35000]));
+        take_overflow();
+        reset_peak();
+        let alias = array.clone();
+        ArrayHandle::make_mut(&mut array);
+        equal();
+        assert!(demand_string(CHUNK * 4));
+        assert!(take_overflow().is_some());
+        equal();
+        drop(alias);
+        drop(array);
+        equal();
+    }
+
+    #[test]
+    fn array_weak_headers_and_request_retirement_have_explicit_lifetime_differences() {
+        use crate::array::{ArrayHandle, ZArray};
+        reset_request();
+        calibrate();
+        let mut array = ArrayHandle::new(ZArray::new());
+        let weak = ArrayHandle::downgrade(&array);
+        equal();
+        ArrayHandle::make_mut(&mut array);
+        let (owned, observed) = accounting_comparison();
+        assert_eq!(observed.usage - owned.usage, charged(176, false));
+        drop(weak);
+        equal();
+        let weak = ArrayHandle::downgrade(&array);
+        drop(array);
+        let (owned, observed) = accounting_comparison();
+        assert_eq!(observed.usage - owned.usage, charged(176, false));
+        drop(weak);
+        equal();
+
+        let mut old = ArrayHandle::new(ZArray::new());
+        let weak = ArrayHandle::downgrade(&old);
+        reset_request();
+        calibrate();
+        // Leave enough current usage to observe the full legacy debit rather
+        // than clamping the observer at its calibrated baseline.
+        let anchor = ZRef::new(Zval::Null);
+        raw_next();
+        ArrayHandle::make_mut(&mut old);
+        equal();
+        drop(weak);
+        let (owned, observed) = accounting_comparison();
+        assert_eq!(owned.usage - observed.usage, charged(176, false));
+        let live = usage_now();
+        assert_eq!(ArrayHandle::strong_count(&old), 1);
+        drop(old);
+        assert_eq!(live - usage_now(), charged(176, true));
+        drop(anchor);
+    }
 }

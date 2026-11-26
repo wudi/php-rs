@@ -5,6 +5,7 @@
 //! Both paths keep the active document and callback table on a thread-local
 //! stack for the duration of their evaluation.
 
+use crate::array::ArrayHandle;
 use std::cell::RefCell;
 use std::os::raw::{c_int, c_void};
 use std::rc::Rc;
@@ -522,7 +523,7 @@ fn fetch_args(
                     let node = unsafe { ffi::php_dom_shim_xpath_nodeset_node(obj, i) };
                     a.push(node_object(vm, t, node));
                 }
-                let value = Zval::Arr(Rc::new(a));
+                let value = Zval::Arr(ArrayHandle::new(a));
                 t.keep.borrow_mut().push(value.clone());
                 value
             }

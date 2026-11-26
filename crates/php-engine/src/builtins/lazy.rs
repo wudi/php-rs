@@ -11,6 +11,7 @@
 //! The per-object state lives in [`LazyInfo`] (not in the property table) so
 //! that a proxy can hold the real instance.
 
+use crate::array::BoxArray;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -622,7 +623,7 @@ pub fn freeze_props(o: &ZObj) {
     if let Some(old) = d.as_ref() {
         entries.extend(old.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
-    *d = Some(Box::new(crate::array::ZArray::from_entries(entries)));
+    *d = Some(BoxArray::new(crate::array::ZArray::from_entries(entries)));
     drop(d);
     o.set_flag(oflags::PROPS_FROZEN);
 }

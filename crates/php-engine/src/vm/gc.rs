@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::{ArrayHandle, BoxArray, WeakArray};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -244,8 +245,8 @@ pub fn remove_root(idx: &Cell<u32>) {
     });
 }
 
-pub fn register_immutable(a: &Rc<ZArray>) {
-    IMMUTABLE.with(|s| s.borrow_mut().insert(Rc::as_ptr(a) as usize));
+pub fn register_immutable(a: &ArrayHandle) {
+    IMMUTABLE.with(|s| s.borrow_mut().insert(ArrayHandle::as_ptr(a) as usize));
     a.for_each_entry(|_, value| {
         if let Zval::Arr(child) = value {
             register_immutable(child);
@@ -255,8 +256,8 @@ pub fn register_immutable(a: &Rc<ZArray>) {
 
 /// `GC_FLAGS(ht) & IS_ARRAY_IMMUTABLE`: the table is a literal, so nothing can
 /// destroy it mid-lookup.
-pub fn is_immutable(a: &Rc<ZArray>) -> bool {
-    IMMUTABLE.with(|s| s.borrow().contains(&(Rc::as_ptr(a) as usize)))
+pub fn is_immutable(a: &ArrayHandle) -> bool {
+    IMMUTABLE.with(|s| s.borrow().contains(&(ArrayHandle::as_ptr(a) as usize)))
 }
 
 pub fn take_pending() -> bool {
@@ -387,13 +388,13 @@ struct Node {
 #[derive(Clone)]
 enum WeakNode {
     Obj(Weak<ZObject>),
-    Arr(Weak<ZArray>),
+    Arr(WeakArray),
     Ref(Weak<Reference>),
 }
 
 enum StrongNode {
     Obj(Rc<ZObject>),
-    Arr(Rc<ZArray>),
+    Arr(ArrayHandle),
     Ref(Rc<Reference>),
 }
 
@@ -444,8 +445,8 @@ impl Graph {
         self.remember(WeakNode::Obj(Rc::downgrade(value)))
     }
 
-    fn array(&self, value: &Rc<ZArray>) -> Key {
-        self.remember(WeakNode::Arr(Rc::downgrade(value)))
+    fn array(&self, value: &ArrayHandle) -> Key {
+        self.remember(WeakNode::Arr(ArrayHandle::downgrade(value)))
     }
 
     fn reference(&self, value: &Rc<Reference>) -> Key {
@@ -472,8 +473,8 @@ impl Graph {
     }
 }
 
-fn arr_key(graph: &Graph, a: &Rc<ZArray>, out: &mut Vec<Key>) {
-    let p = Rc::as_ptr(a);
+fn arr_key(graph: &Graph, a: &ArrayHandle, out: &mut Vec<Key>) {
+    let p = ArrayHandle::as_ptr(a);
     if !IMMUTABLE.with(|s| s.borrow().contains(&(p as usize))) {
         out.push(graph.array(a));
     }
@@ -1166,7 +1167,7 @@ impl Vm {
         // Arrays and references have no handles, but dismantling an object's
         // properties releases the array that is still later in `garbage`; hold
         // them too so the destroy loop never touches freed storage (gc_006).
-        let mut held_arrays: Vec<Rc<ZArray>> = Vec::new();
+        let mut held_arrays: Vec<ArrayHandle> = Vec::new();
         let mut held_refs: Vec<Rc<Reference>> = Vec::new();
         for k in &garbage {
             match c.graph.upgrade(*k).expect("live white GC node") {
@@ -1358,7 +1359,7 @@ impl Vm {
         let array_index: HashMap<_, _> = held_arrays
             .iter()
             .enumerate()
-            .map(|(index, value)| (Rc::as_ptr(value), index))
+            .map(|(index, value)| (ArrayHandle::as_ptr(value), index))
             .collect();
         let reference_index: HashMap<_, _> = held_refs
             .iter()
@@ -1394,7 +1395,7 @@ impl Vm {
                     drop(props);
                     let dynamic = o.dyn_props.borrow_mut().take();
                     if let Some(d) = dynamic {
-                        drop(Zval::arr(*d));
+                        drop(Zval::arr(BoxArray::into_inner(d)));
                     }
                     let ex = std::mem::replace(&mut *o.extra.borrow_mut(), Extra::None);
                     if !matches!(ex, Extra::None) {
@@ -1438,13 +1439,13 @@ mod request_reset_tests {
     #[test]
     fn graph_handles_count_without_owning_and_expire_safely() {
         let graph = Graph::default();
-        let array = Rc::new(ZArray::new());
+        let array = ArrayHandle::new(ZArray::new());
         let key = graph.array(&array);
         assert_eq!(graph.strong_count(key), 1);
         let Some(StrongNode::Arr(hold)) = graph.upgrade(key) else {
             panic!("live typed array handle");
         };
-        assert!(Rc::ptr_eq(&array, &hold));
+        assert!(ArrayHandle::ptr_eq(&array, &hold));
         assert_eq!(graph.strong_count(key), 2);
         drop(hold);
         drop(array);
@@ -1455,13 +1456,13 @@ mod request_reset_tests {
     #[test]
     fn dropping_graph_handles_before_callbacks_preserves_unique_array_identity() {
         let graph = Graph::default();
-        let mut array = Rc::new(ZArray::new());
-        let original = Rc::as_ptr(&array);
+        let mut array = ArrayHandle::new(ZArray::new());
+        let original = ArrayHandle::as_ptr(&array);
         graph.array(&array);
-        assert_eq!(Rc::weak_count(&array), 1);
+        assert_eq!(ArrayHandle::weak_count(&array), 1);
         graph.clear();
-        Rc::make_mut(&mut array).push(Zval::Long(1));
-        assert_eq!(Rc::as_ptr(&array), original);
+        ArrayHandle::make_mut(&mut array).push(Zval::Long(1));
+        assert_eq!(ArrayHandle::as_ptr(&array), original);
     }
 
     #[test]

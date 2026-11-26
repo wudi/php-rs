@@ -3,12 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::ArrayHandle;
 use std::cell::RefCell;
 use std::ops::Deref;
 use std::rc::{Rc, Weak};
 
 use crate::args::ArgumentsIdentity;
-use crate::array::{BucketToken, ZArray};
+use crate::array::BucketToken;
 use crate::object::ZObj;
 use crate::read_pin::ReadPin;
 use crate::zval::{ZRef, ZStr, Zval};
@@ -457,7 +458,7 @@ impl Slot {
         self.read(vm, classify)
     }
 
-    pub(crate) fn array_read<R>(&self, vm: &Vm, read: impl FnOnce(&Rc<ZArray>) -> R) -> Option<R> {
+    pub(crate) fn array_read<R>(&self, vm: &Vm, read: impl FnOnce(&ArrayHandle) -> R) -> Option<R> {
         {
             self.read(vm, |value| match value {
                 Zval::Arr(array) => Some(read(array)),
@@ -470,7 +471,7 @@ impl Slot {
     pub(crate) fn array_update<R>(
         &self,
         vm: &mut Vm,
-        update: impl FnOnce(&mut Rc<ZArray>) -> R,
+        update: impl FnOnce(&mut ArrayHandle) -> R,
     ) -> Option<R> {
         {
             self.update(vm, |value| match value {

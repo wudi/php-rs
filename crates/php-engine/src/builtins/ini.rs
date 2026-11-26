@@ -4,6 +4,7 @@
 
 use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use crate::array::{Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
@@ -1347,7 +1348,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 let Zval::Arr(rc) = slot else {
                     unreachable!("invalid ini section")
                 };
-                let a = std::rc::Rc::get_mut(rc).expect("active ini section is shared");
+                let a = ArrayHandle::get_mut(rc).expect("active ini section is shared");
                 edit(a)
             })
             .unwrap()

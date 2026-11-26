@@ -1,6 +1,7 @@
 //! ext/standard/var.c: var_dump, print_r, var_export, type functions.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::{ArrayHandle, BoxArray};
 use std::rc::Rc;
 
 use super::{arg, has_arg};
@@ -167,7 +168,7 @@ fn var_dump_into(
     // (not in front of *RECURSION*)
     if amp && !matches!(v, Zval::Ref(_)) {
         let recursive = match v {
-            Zval::Arr(a) => d.arrays.contains(&Rc::as_ptr(a)),
+            Zval::Arr(a) => d.arrays.contains(&ArrayHandle::as_ptr(a)),
             Zval::Obj(o) => !o.ce().is_enum() && vm.ext.dump_objects.contains(&o.as_ptr()),
             _ => false,
         };
@@ -196,7 +197,7 @@ fn var_dump_into(
             out.extend_from_slice(b"\"\n");
         }
         Zval::Arr(a) => {
-            let p = Rc::as_ptr(a);
+            let p = ArrayHandle::as_ptr(a);
             if d.arrays.contains(&p) {
                 out.extend_from_slice(b"*RECURSION*\n");
                 return;
@@ -387,7 +388,7 @@ fn print_r_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, indent
     match v {
         Zval::Arr(a) => {
             buf.extend_from_slice(b"Array\n");
-            let p = Rc::as_ptr(a);
+            let p = ArrayHandle::as_ptr(a);
             if d.arrays.contains(&p) {
                 buf.extend_from_slice(b" *RECURSION*");
                 return true;
@@ -562,7 +563,7 @@ fn var_export_into(vm: &mut Vm, d: &mut Dumper, buf: &mut Vec<u8>, v: &Zval, lev
             .extend_from_slice(fmt::format_double_zero_frac(*f, vm.serialize_precision).as_bytes()),
         Zval::Str(s) => export_str(buf, s),
         Zval::Arr(a) => {
-            let p = Rc::as_ptr(a);
+            let p = ArrayHandle::as_ptr(a);
             if d.arrays.contains(&p) {
                 vm.warn("var_export does not handle circular references");
                 buf.extend_from_slice(b"NULL");
@@ -706,7 +707,7 @@ fn var_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn same_referent(a: &Zval, b: &Zval) -> bool {
     match (a, b) {
         (Zval::Str(x), Zval::Str(y)) => ZStr::ptr_eq(x, y),
-        (Zval::Arr(x), Zval::Arr(y)) => Rc::ptr_eq(x, y),
+        (Zval::Arr(x), Zval::Arr(y)) => ArrayHandle::ptr_eq(x, y),
         (Zval::Obj(x), Zval::Obj(y)) => ZObj::ptr_eq(x, y),
         (Zval::Ref(x), Zval::Ref(y)) => ZRef::ptr_eq(x, y),
         (Zval::Resource(x), Zval::Resource(y)) => Rc::ptr_eq(x, y),
@@ -767,7 +768,10 @@ fn debug_zval_dump_into(
             let rc = if interned {
                 "interned ".to_string()
             } else {
-                format!("refcount({})", Rc::strong_count(a).saturating_sub(borrowed))
+                format!(
+                    "refcount({})",
+                    ArrayHandle::strong_count(a).saturating_sub(borrowed)
+                )
             };
             out.extend_from_slice(format!("array({}) {packed}{rc}{{\n", a.len()).as_bytes());
             for entry in a.entry_cursors() {
@@ -1186,7 +1190,7 @@ fn settype(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     let o = vm.new_stdclass();
                     let mut d = ZArray::new();
                     d.set(Key::from("scalar"), cur);
-                    *o.dyn_props.borrow_mut() = Some(Box::new(d));
+                    *o.dyn_props.borrow_mut() = Some(BoxArray::new(d));
                     Zval::Obj(o)
                 } else {
                     vm.cast(CAST_OBJECT, &v)

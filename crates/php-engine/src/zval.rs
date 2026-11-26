@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::ArrayHandle;
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
@@ -387,7 +388,7 @@ pub enum Zval {
     Long(i64),
     Double(f64),
     Str(ZStr),
-    Arr(Rc<ZArray>),
+    Arr(ArrayHandle),
     Obj(ZObj),
     Ref(ZRef),
     Resource(Rc<Resource>),
@@ -417,10 +418,10 @@ impl Zval {
         Zval::Str(ZStr::empty())
     }
     pub fn new_arr() -> Zval {
-        Zval::Arr(Rc::new(ZArray::new()))
+        Zval::Arr(ArrayHandle::new(ZArray::new()))
     }
     pub fn arr(a: ZArray) -> Zval {
-        Zval::Arr(Rc::new(a))
+        Zval::Arr(ArrayHandle::new(a))
     }
     #[inline]
     pub fn is_undef(&self) -> bool {
@@ -523,7 +524,7 @@ impl Zval {
             _ => None,
         }
     }
-    pub fn as_arr(&self) -> Option<&Rc<ZArray>> {
+    pub fn as_arr(&self) -> Option<&ArrayHandle> {
         match self {
             Zval::Arr(a) => Some(a),
             _ => None,
@@ -596,7 +597,7 @@ impl From<ZStr> for Zval {
 }
 impl From<ZArray> for Zval {
     fn from(a: ZArray) -> Zval {
-        Zval::Arr(Rc::new(a))
+        Zval::Arr(ArrayHandle::new(a))
     }
 }
 impl From<ZObj> for Zval {

@@ -3,6 +3,7 @@ use super::{
     abi::*,
     runtime::{self, Process, Request, Resource},
 };
+use crate::array::ArrayHandle;
 use crate::array::{Key, ZArray};
 use crate::extension::{ProcessContext, RequestState};
 use crate::object::ZObj;
@@ -139,15 +140,15 @@ impl Context {
             _ => Err(TYPE_ERROR),
         }
     }
-    fn array(&self, id: Value) -> Result<Rc<ZArray>> {
+    fn array(&self, id: Value) -> Result<ArrayHandle> {
         match self.get(id)?.deref() {
             Zval::Arr(array) => Ok(array),
             _ => Err(TYPE_ERROR),
         }
     }
-    fn arguments(&self, id: Value) -> Result<Rc<ZArray>> {
+    fn arguments(&self, id: Value) -> Result<ArrayHandle> {
         if id == 0 {
-            Ok(Rc::new(ZArray::new()))
+            Ok(ArrayHandle::new(ZArray::new()))
         } else {
             self.array(id)
         }
@@ -183,7 +184,7 @@ impl Context {
         let Zval::Arr(mut array) = original.deref() else {
             return Err(TYPE_ERROR);
         };
-        operation(Rc::make_mut(&mut array))?;
+        operation(ArrayHandle::make_mut(&mut array))?;
         let value = Zval::Arr(array);
         if let Zval::Ref(reference) = original {
             self.vm()?.assign_to_typed_ref(&reference, value);

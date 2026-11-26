@@ -7,6 +7,7 @@
  */
 
 use crate::args::Arguments as CallArgs;
+use crate::array::{ArrayHandle, BoxArray};
 use std::rc::Rc;
 
 use num_bigint::{BigInt, BigUint, Sign};
@@ -2647,9 +2648,9 @@ fn gmp_unserialize_method(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-fn load_props(o: &ZObj, props: &Rc<ZArray>) {
+fn load_props(o: &ZObj, props: &ArrayHandle) {
     let mut d = o.dyn_props.borrow_mut();
-    let slot = d.get_or_insert_with(|| Box::new(ZArray::new()));
+    let slot = d.get_or_insert_with(|| BoxArray::new(ZArray::new()));
     for (k, v) in props.iter() {
         slot.set(k.clone(), v.clone());
     }
@@ -2657,7 +2658,7 @@ fn load_props(o: &ZObj, props: &Rc<ZArray>) {
 
 /// `object_properties_load` (zend_API.c:1744): the deprecation fires per key,
 /// with the raw integer for a numeric key.
-fn load_props_checked(vm: &mut Vm, o: &ZObj, props: &Rc<ZArray>) {
+fn load_props_checked(vm: &mut Vm, o: &ZObj, props: &ArrayHandle) {
     let mut items = Vec::new();
     for (k, v) in props.iter() {
         let name = match &*k {
@@ -2671,7 +2672,7 @@ fn load_props_checked(vm: &mut Vm, o: &ZObj, props: &Rc<ZArray>) {
             return;
         }
         let mut d = o.dyn_props.borrow_mut();
-        let slot = d.get_or_insert_with(|| Box::new(ZArray::new()));
+        let slot = d.get_or_insert_with(|| BoxArray::new(ZArray::new()));
         slot.set(k, v);
     }
 }

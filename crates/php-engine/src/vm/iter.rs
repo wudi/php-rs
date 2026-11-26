@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::Vm;
@@ -43,7 +44,7 @@ pub struct PropKey {
 #[derive(Clone)]
 pub enum FeIter {
     /// by-value over an array snapshot
-    Arr { arr: Rc<ZArray>, pos: usize },
+    Arr { arr: ArrayHandle, pos: usize },
     /// by-reference over the array held in `r`
     ArrRef {
         r: ZRef,
@@ -221,7 +222,7 @@ impl Vm {
                             reset_seen: a.iter_id(),
                             shrink_seen: a.shrink_gen(),
                             splice_seen: a.splice_gen(),
-                            bound: Rc::as_ptr(&a) as usize,
+                            bound: ArrayHandle::as_ptr(&a) as usize,
                         },
                     );
                 } else {
@@ -677,7 +678,7 @@ impl Vm {
         let mut it = std::mem::replace(
             &mut self.frames[fi].iters[pos].1,
             FeIter::Arr {
-                arr: Rc::new(ZArray::new()),
+                arr: ArrayHandle::new(ZArray::new()),
                 pos: 0,
             },
         );
@@ -772,8 +773,8 @@ impl Vm {
                 let Zval::Arr(a) = &mut *inner else {
                     return None;
                 };
-                let rebound = Rc::as_ptr(a) as usize != *bound;
-                let a = Rc::make_mut(a);
+                let rebound = ArrayHandle::as_ptr(a) as usize != *bound;
+                let a = ArrayHandle::make_mut(a);
                 // `zend_array_dup_ht_iterators` carries the cursor over to a
                 // copy of the table it is iterating; only a different table
                 // re-seeds. A copy made by the `make_mut` here is the same

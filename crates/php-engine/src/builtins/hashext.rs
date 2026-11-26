@@ -3,6 +3,7 @@
 //! lacks (murmur3, xxhash) use their own crates.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -780,7 +781,7 @@ fn hash_context_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if let Some(secret) = opts.secret {
         state.set(Key::from("secret"), Zval::Str(ZStr::new(secret)));
     }
-    Zval::Arr(Rc::new(crate::array::ZArray::from_iter([
+    Zval::Arr(ArrayHandle::new(crate::array::ZArray::from_iter([
         Zval::from(algo),
         Zval::Long(0),
         Zval::arr(state),

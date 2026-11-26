@@ -12,6 +12,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::ffi::c_void;
 use std::os::raw::{c_char, c_int, c_long};
 use std::rc::Rc;
@@ -449,13 +450,13 @@ fn add_to_info(d: &mut XmlData, name: &ZStr) {
     let Zval::Ref(r) = &d.info else { return };
     let mut slot = r.borrow_mut();
     let Zval::Arr(a) = &mut *slot else { return };
-    let arr = Rc::make_mut(a);
+    let arr = ArrayHandle::make_mut(a);
     let key = Key::from_zstr(name);
     let curtag = d.curtag;
     let appended = arr
         .update(&key, |slot| {
             if let Zval::Arr(inner) = slot {
-                Rc::make_mut(inner).push(Zval::Long(curtag as i64));
+                ArrayHandle::make_mut(inner).push(Zval::Long(curtag as i64));
                 true
             } else {
                 false
@@ -476,7 +477,7 @@ fn with_value_arr<R>(data: &Zval, f: impl FnOnce(&mut ZArray) -> R) -> Option<R>
     let Zval::Ref(r) = data else { return None };
     let mut slot = r.borrow_mut();
     match &mut *slot {
-        Zval::Arr(a) => Some(f(Rc::make_mut(a))),
+        Zval::Arr(a) => Some(f(ArrayHandle::make_mut(a))),
         _ => None,
     }
 }
@@ -485,7 +486,7 @@ fn with_value_arr<R>(data: &Zval, f: impl FnOnce(&mut ZArray) -> R) -> Option<R>
 fn with_ctag<R>(data: &Zval, idx: i64, f: impl FnOnce(&mut ZArray) -> R) -> Option<R> {
     with_value_arr(data, |arr| {
         arr.update(&Key::Int(idx), |slot| match slot {
-            Zval::Arr(inner) => Some(f(Rc::make_mut(inner))),
+            Zval::Arr(inner) => Some(f(ArrayHandle::make_mut(inner))),
             _ => None,
         })
         .flatten()
@@ -665,7 +666,7 @@ unsafe extern "C" fn on_cdata(user: *mut c_void, s: *const u8, len: c_int) {
         }
         arr.update_at(n - 1, |slot| {
             let Zval::Arr(tag) = slot else { return false };
-            let tag = Rc::make_mut(tag);
+            let tag = ArrayHandle::make_mut(tag);
             let is_cdata = tag
                 .query_str(
                     b"type",

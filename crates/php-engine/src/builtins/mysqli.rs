@@ -29,6 +29,7 @@
 #![allow(non_snake_case)]
 
 use crate::args::Arguments as CallArgs;
+use crate::array::BoxArray;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -794,7 +795,7 @@ fn field_object(vm: &mut Vm, f: &ffi::ShimField) -> Zval {
     d.set(Key::from("flags"), Zval::Long(f.flags as i64));
     d.set(Key::from("type"), Zval::Long(f.ty as i64));
     d.set(Key::from("decimals"), Zval::Long(f.decimals as i64));
-    *o.dyn_props.borrow_mut() = Some(Box::new(d));
+    *o.dyn_props.borrow_mut() = Some(BoxArray::new(d));
     Zval::Obj(o)
 }
 
@@ -1120,7 +1121,7 @@ fn fetch_object_into(
             )
         };
         if ce.slots.is_empty() && ce.magic.set.is_none() {
-            *o.dyn_props.borrow_mut() = Some(Box::new(proptable(a)));
+            *o.dyn_props.borrow_mut() = Some(BoxArray::new(proptable(a)));
         } else {
             for (k, v) in a.iter() {
                 let name = match &*k {
@@ -3610,7 +3611,7 @@ fn charset_object(vm: &mut Vm, c: &Conn) -> Zval {
     // every charset mysqlnd ships is compiled in
     d.set(Key::from("state"), Zval::Long(1));
     d.set(Key::from("comment"), zstr(&cstr_bytes(cs.comment)));
-    *o.dyn_props.borrow_mut() = Some(Box::new(d));
+    *o.dyn_props.borrow_mut() = Some(BoxArray::new(d));
     Zval::Obj(o)
 }
 

@@ -2,6 +2,7 @@
 //! and modifiers, the compiled-regex cache, and the preg_* functions.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -1659,7 +1660,7 @@ fn preg_grep(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let regex = str_arg(vm, args, 0);
     let input = match arg(args, 1) {
         Zval::Arr(a) => a,
-        _ => Rc::new(ZArray::new()),
+        _ => ArrayHandle::new(ZArray::new()),
     };
     let flags = long_arg(args, 2, 0);
     let Some(pce) = get_compiled(vm, &regex) else {

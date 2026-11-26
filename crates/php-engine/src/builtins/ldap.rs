@@ -12,11 +12,11 @@
 #![allow(non_camel_case_types, non_snake_case)]
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::ptr;
-use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
@@ -1342,7 +1342,7 @@ fn do_search(vm: &mut Vm, args: &mut CallArgs, scope: c_int) -> Zval {
 #[allow(clippy::too_many_arguments)]
 fn do_search_parallel(
     vm: &mut Vm,
-    links: &Rc<ZArray>,
+    links: &ArrayHandle,
     base: &Zval,
     filter: &Zval,
     attrs: Option<&[Vec<u8>]>,

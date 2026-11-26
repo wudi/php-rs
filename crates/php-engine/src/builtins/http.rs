@@ -1,6 +1,7 @@
 //! ext/standard/http_fopen_wrapper.c: the `http://` and `https://` wrapper.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::context::{get_option, notify, notify_progress_increment, notify_progress_init};
@@ -1346,7 +1347,10 @@ fn http_build_query(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                 vm.arg_type_error(1, &m);
                 return Zval::Null;
             }
-            (Rc::new(vm.object_std_props(o, false)), Some(o.clone()))
+            (
+                ArrayHandle::new(vm.object_std_props(o, false)),
+                Some(o.clone()),
+            )
         }
         _ => return Zval::Null,
     };
@@ -1438,8 +1442,8 @@ fn get_headers(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             Some(existing) => {
                 // repeated headers become an array, appended in order
                 let list = match existing {
-                    Zval::Arr(x) => Rc::new((*x).clone()),
-                    other => Rc::new(ZArray::from_list(vec![other])),
+                    Zval::Arr(x) => ArrayHandle::new((*x).clone()),
+                    other => ArrayHandle::new(ZArray::from_list(vec![other])),
                 };
                 let mut l = (*list).clone();
                 l.push(val);

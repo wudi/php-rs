@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::{ArrayHandle, BoxArray};
 use std::rc::Rc;
 
 use super::objects::MethodLookup;
@@ -1284,7 +1285,9 @@ impl Vm {
                             self.plain_error(m);
                             return;
                         }
-                        let named = call.named.get_or_insert_with(|| Box::new(ZArray::new()));
+                        let named = call
+                            .named
+                            .get_or_insert_with(|| BoxArray::new(ZArray::new()));
                         if named.contains_key(&Key::Str(n.clone())) {
                             let m = format!(
                                 "Named parameter ${} overwrites previous argument",
@@ -1494,7 +1497,7 @@ impl Vm {
             let mut inner = r.borrow_mut();
             if let Zval::Arr(a) = &mut *inner {
                 if by_ref {
-                    let a = Rc::make_mut(a);
+                    let a = ArrayHandle::make_mut(a);
                     return Zval::Ref(a.update_at(idx, super::make_ref));
                 }
                 return a
@@ -1505,7 +1508,7 @@ impl Vm {
         }
         if let Zval::Arr(a) = z {
             if by_ref {
-                let a = Rc::make_mut(a);
+                let a = ArrayHandle::make_mut(a);
                 return Zval::Ref(a.update_at(idx, super::make_ref));
             }
             return a
@@ -3750,7 +3753,7 @@ impl Vm {
                             }
                             let value = entry.query(|_, v| v.deref())?;
                             call.named
-                                .get_or_insert_with(|| Box::new(ZArray::new()))
+                                .get_or_insert_with(|| BoxArray::new(ZArray::new()))
                                 .set(Key::Str(name.clone()), value);
                         }
                     }

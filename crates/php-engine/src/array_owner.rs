@@ -1,0 +1,266 @@
+//! Opaque allocated array headers. Bare tables never contain header tickets.
+
+#![forbid(unsafe_code)]
+
+use std::ops::{Deref, DerefMut};
+use std::rc::{Rc, Weak};
+
+use super::ZArray;
+use crate::heap_allocation::FixedHeader;
+
+const SHARED_REQUEST: usize = 176;
+const BOX_REQUEST: usize = 160;
+
+#[repr(C)]
+struct ArrayData<const REQUEST: usize> {
+    // Payload cleanup precedes retiring its header charge.
+    table: ZArray,
+    allocation: FixedHeader<REQUEST>,
+}
+
+impl<const REQUEST: usize> Clone for ArrayData<REQUEST> {
+    fn clone(&self) -> Self {
+        // The COW/Box owner prepares and installs a ticket around allocation.
+        // A bare descriptor alone owns no allocated header.
+        Self {
+            table: self.table.clone(),
+            allocation: FixedHeader::unowned(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ArrayHandle(Rc<ArrayData<SHARED_REQUEST>>);
+
+#[derive(Clone)]
+pub struct WeakArray(Weak<ArrayData<SHARED_REQUEST>>);
+
+pub struct BoxArray(Box<ArrayData<BOX_REQUEST>>);
+
+impl ArrayHandle {
+    pub fn new(table: ZArray) -> Self {
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
+        Self(Rc::new(ArrayData { table, allocation }))
+    }
+    pub fn make_mut(owner: &mut Self) -> &mut ZArray {
+        if Rc::strong_count(&owner.0) == 1 && Rc::weak_count(&owner.0) == 0 {
+            return &mut Rc::get_mut(&mut owner.0).unwrap().table;
+        }
+        // Rc allocates before cloning buckets, or moves the descriptor when
+        // disassociating Weak owners. Both allocate a fresh physical header.
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
+        let data = Rc::make_mut(&mut owner.0);
+        data.allocation = allocation;
+        &mut data.table
+    }
+    pub fn get_mut(owner: &mut Self) -> Option<&mut ZArray> {
+        Rc::get_mut(&mut owner.0).map(|data| &mut data.table)
+    }
+    pub fn strong_count(owner: &Self) -> usize {
+        Rc::strong_count(&owner.0)
+    }
+    pub fn weak_count(owner: &Self) -> usize {
+        Rc::weak_count(&owner.0)
+    }
+    pub fn as_ptr(owner: &Self) -> *const ZArray {
+        std::ptr::from_ref(&owner.0.table)
+    }
+    pub fn ptr_eq(left: &Self, right: &Self) -> bool {
+        Rc::ptr_eq(&left.0, &right.0)
+    }
+    pub fn downgrade(owner: &Self) -> WeakArray {
+        WeakArray(Rc::downgrade(&owner.0))
+    }
+    pub fn try_unwrap(owner: Self) -> Result<ZArray, Self> {
+        match Rc::try_unwrap(owner.0) {
+            Ok(ArrayData { table, allocation }) => {
+                drop(allocation);
+                Ok(table)
+            }
+            Err(owner) => Err(Self(owner)),
+        }
+    }
+}
+
+impl WeakArray {
+    pub fn as_ptr(&self) -> *const ZArray {
+        // repr(C)'s first-field address is an opaque identity, never dereferenced.
+        self.0.as_ptr().cast()
+    }
+    pub fn strong_count(&self) -> usize {
+        self.0.strong_count()
+    }
+    pub fn upgrade(&self) -> Option<ArrayHandle> {
+        self.0.upgrade().map(ArrayHandle)
+    }
+}
+
+impl BoxArray {
+    pub fn new(table: ZArray) -> Self {
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
+        Self(Box::new(ArrayData { table, allocation }))
+    }
+    pub fn into_inner(owner: Self) -> ZArray {
+        let ArrayData { table, allocation } = *owner.0;
+        drop(allocation);
+        table
+    }
+}
+
+impl Clone for BoxArray {
+    fn clone(&self) -> Self {
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
+        let mut data = self.0.clone();
+        data.allocation = allocation;
+        Self(data)
+    }
+}
+
+impl Deref for ArrayHandle {
+    type Target = ZArray;
+    fn deref(&self) -> &ZArray {
+        &self.0.table
+    }
+}
+impl Deref for BoxArray {
+    type Target = ZArray;
+    fn deref(&self) -> &ZArray {
+        &self.0.table
+    }
+}
+impl DerefMut for BoxArray {
+    fn deref_mut(&mut self) -> &mut ZArray {
+        &mut self.0.table
+    }
+}
+
+impl AsRef<ZArray> for ArrayHandle {
+    fn as_ref(&self) -> &ZArray {
+        self
+    }
+}
+impl AsRef<ZArray> for BoxArray {
+    fn as_ref(&self) -> &ZArray {
+        self
+    }
+}
+impl AsMut<ZArray> for BoxArray {
+    fn as_mut(&mut self) -> &mut ZArray {
+        self
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<ZArray>() == 160);
+    assert!(size_of::<FixedHeader<SHARED_REQUEST>>() == 8);
+    assert!(size_of::<ArrayData<SHARED_REQUEST>>() == 168);
+    assert!(size_of::<ArrayData<BOX_REQUEST>>() == 168);
+    assert!(size_of::<ArrayHandle>() == 8);
+    assert!(size_of::<WeakArray>() == 8);
+    assert!(size_of::<BoxArray>() == 8);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zval::{ZRef, Zval};
+
+    #[test]
+    fn replacing_and_extracting_payloads_cannot_move_the_header_ticket() {
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let baseline = crate::mem::usage_now();
+        let mut shared = ArrayHandle::new(ZArray::new());
+        let with_header = crate::mem::usage_now();
+        assert!(with_header > baseline);
+        let bare = std::mem::take(ArrayHandle::make_mut(&mut shared));
+        drop(bare);
+        assert_eq!(crate::mem::usage_now(), with_header);
+        let bare = ArrayHandle::try_unwrap(shared).ok().unwrap();
+        assert_eq!(crate::mem::usage_now(), baseline);
+        drop(bare);
+        let mut boxed = BoxArray::new(ZArray::new());
+        let with_header = crate::mem::usage_now();
+        drop(std::mem::take(&mut *boxed));
+        assert_eq!(crate::mem::usage_now(), with_header);
+        drop(BoxArray::into_inner(boxed));
+        assert_eq!(crate::mem::usage_now(), baseline);
+    }
+
+    #[test]
+    fn weak_disassociation_moves_payloads_and_retires_the_old_identity() {
+        let reference = ZRef::new(Zval::Long(7));
+        let mut owner = ArrayHandle::new(ZArray::from_list(vec![Zval::Ref(reference.clone())]));
+        let old = ArrayHandle::as_ptr(&owner);
+        let weak = ArrayHandle::downgrade(&owner);
+        assert_eq!(weak.as_ptr(), old);
+        assert!(ArrayHandle::get_mut(&mut owner).is_none());
+        // Cloning a table would unwrap this lone bucket reference. Moving
+        // the descriptor for weak-only COW must retain the actual wrapper.
+        drop(reference);
+        ArrayHandle::make_mut(&mut owner).set_next_free(9);
+        assert_ne!(ArrayHandle::as_ptr(&owner), old);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(ArrayHandle::weak_count(&owner), 0);
+        assert!(owner.query_int(0, Zval::is_ref).unwrap());
+    }
+
+    #[test]
+    fn clone_borrow_failure_releases_prepared_headers_without_claiming_panic_storage() {
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let mut owner = ArrayHandle::new(ZArray::new());
+        let alias = owner.clone();
+        let original = ArrayHandle::as_ptr(&owner);
+        let borrowed = alias.body.borrow_mut();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ArrayHandle::make_mut(&mut owner);
+        }));
+        assert!(panic.is_err());
+        drop(panic);
+        // The test harness may retain panic-output storage. Compare the
+        // independent allocation lane rather than assuming it allocates none.
+        #[cfg(feature = "heap-accounting-shadow")]
+        {
+            let (owned, observed) = crate::mem::accounting_comparison();
+            assert_eq!(owned, observed);
+        }
+        assert_eq!(ArrayHandle::as_ptr(&owner), original);
+        assert_eq!(ArrayHandle::strong_count(&owner), 2);
+        drop(borrowed);
+        let boxed = BoxArray::new(ZArray::new());
+        let borrowed = boxed.body.borrow_mut();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| boxed.clone()));
+        assert!(panic.is_err());
+        drop(panic);
+        #[cfg(feature = "heap-accounting-shadow")]
+        {
+            let (owned, observed) = crate::mem::accounting_comparison();
+            assert_eq!(owned, observed);
+        }
+        drop(borrowed);
+    }
+
+    #[test]
+    fn retired_and_excluded_headers_do_not_debit_the_current_heap() {
+        crate::mem::reset_request();
+        let old = ArrayHandle::new(ZArray::new());
+        let old_box = BoxArray::new(ZArray::new());
+        let excluded = {
+            let _compiler = crate::mem::pause();
+            ArrayHandle::new(ZArray::new())
+        };
+        crate::mem::reset_request();
+        crate::mem::calibrate();
+        let current = ArrayHandle::new(ZArray::new());
+        let live = crate::mem::usage_now();
+        drop((old, old_box, excluded));
+        assert_eq!(crate::mem::usage_now(), live);
+        drop(current);
+    }
+}

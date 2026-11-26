@@ -8,7 +8,7 @@
 //! `php_var_unserialize`.
 
 use crate::args::Arguments as CallArgs;
-use std::rc::Rc;
+use crate::array::ArrayHandle;
 
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
@@ -911,7 +911,7 @@ fn set_session_var(vm: &mut Vm, name: &[u8], val: Zval) {
     };
     let mut v = r.get();
     if let Zval::Arr(a) = &mut v {
-        Rc::make_mut(a).set(Key::Str(ZStr::from_slice(name)), val);
+        ArrayHandle::make_mut(a).set(Key::Str(ZStr::from_slice(name)), val);
         r.set(v);
     }
 }
@@ -2956,7 +2956,7 @@ fn session_unset(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     if let Some(r) = vm.ext.session.http_session_vars.clone() {
         let mut v = r.get();
         if let Zval::Arr(a) = &mut v {
-            *a = Rc::new(ZArray::new());
+            *a = ArrayHandle::new(ZArray::new());
             r.set(v);
         }
     }
@@ -3339,7 +3339,7 @@ fn session_start(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if let Some(r) = vm.ext.session.http_session_vars.clone() {
             let mut v = r.get();
             if let Zval::Arr(a) = &mut v {
-                *a = Rc::new(ZArray::new());
+                *a = ArrayHandle::new(ZArray::new());
                 r.set(v);
             }
         }

@@ -8,12 +8,13 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::BoxArray;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::array::{Key, ZArray};
+use crate::array::Key;
 use crate::class::ClassEntry;
 use crate::read_pin::ReadPin;
 use crate::vm::Vm;
@@ -185,7 +186,7 @@ pub struct ZObject {
     /// declared property slots (`properties_table`); Undef = uninitialized/unset
     pub props: RefCell<Vec<Zval>>,
     /// dynamic properties (and the order they were added)
-    pub dyn_props: RefCell<Option<Box<ZArray>>>,
+    pub dyn_props: RefCell<Option<BoxArray>>,
     pub flags: Cell<u32>,
     pub extra: RefCell<Extra>,
     /// active __get/__set/__isset/__unset guards: (prop name, kind bits)

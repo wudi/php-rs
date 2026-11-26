@@ -4,6 +4,7 @@
 //! IDs preserve sharing within the declaration DAG; instantiation builds fresh
 //! request-owned storage and lets the normal linker establish class scopes.
 
+use crate::array::ArrayHandle;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -252,7 +253,7 @@ struct Freeze {
 // unbound declaration graph; an unexpected cycle declines caching.
 macro_rules! begin_node {
     ($this:ident, $field:ident, $node:ident) => {{
-        let ptr = Rc::as_ptr($node) as usize;
+        let ptr = std::ptr::from_ref(&**$node) as usize;
         if let Some(id) = $this.$field.get(&ptr) {
             return *id;
         }
@@ -356,7 +357,7 @@ impl Freeze {
             Zval::Obj(_) | Zval::Ref(_) | Zval::Resource(_) => return None,
         })
     }
-    fn array(&mut self, a: &Rc<ZArray>) -> Option<Id> {
+    fn array(&mut self, a: &ArrayHandle) -> Option<Id> {
         // Only fresh constant arrays are supported. In particular, do not
         // silently discard holes or a runtime foreach/cursor history.
         if a.used() != a.len()
@@ -746,7 +747,7 @@ struct Thaw<'a> {
     callable_caches: Vec<Rc<std::cell::RefCell<Option<Rc<Func>>>>>,
     template: &'a Template,
     strings: StringTable,
-    arrays: Vec<Option<Rc<ZArray>>>,
+    arrays: Vec<Option<ArrayHandle>>,
     code: Vec<Option<Rc<OpArray>>>,
     functions: Vec<Option<Rc<Func>>>,
     classes: Vec<Option<Rc<ClassDecl>>>,
@@ -779,7 +780,7 @@ impl Thaw<'_> {
             Value::Array(i) => Zval::Arr(self.array(*i)),
         }
     }
-    fn array(&mut self, id: Id) -> Rc<ZArray> {
+    fn array(&mut self, id: Id) -> ArrayHandle {
         if let Some(a) = &self.arrays[id] {
             return a.clone();
         }
@@ -796,7 +797,7 @@ impl Thaw<'_> {
             out.set(key, self.value(v));
         }
         out.set_next_free(a.next);
-        let out = Rc::new(out);
+        let out = ArrayHandle::new(out);
         if a.immutable {
             crate::vm::gc::register_immutable(&out);
         }
@@ -1175,7 +1176,7 @@ mod tests {
                 })
                 .unwrap()
         };
-        assert!(!Rc::ptr_eq(&arr(&a), &arr(&b)));
+        assert!(!ArrayHandle::ptr_eq(&arr(&a), &arr(&b)));
         assert!(crate::vm::gc::is_immutable(&arr(&a)));
         assert_eq!(
             format!("{:?}", original.main.ops),

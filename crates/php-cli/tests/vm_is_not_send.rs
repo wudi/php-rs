@@ -65,7 +65,7 @@ fn vm_is_not_send() {
     );
     // and the compiler names the culprit: the Rc-backed zval string
     assert!(
-        stderr.contains("Rc<Vec<u8>>") || stderr.contains("Rc<ZArray>"),
+        stderr.contains("Rc<ByteBuffer>") || stderr.contains("ArrayData<176>"),
         "expected the non-Send zval type in the report, got:\n{stderr}"
     );
     let _ = std::fs::remove_dir_all(&dir);

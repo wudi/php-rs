@@ -7,6 +7,7 @@
 //! Linux. Both paths share the wire-format parser.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::ffi::{CStr, CString};
 
 use super::{arg, has_arg};
@@ -409,7 +410,7 @@ fn net_get_interfaces(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
                 let Zval::Arr(iface) = slot else {
                     unreachable!()
                 };
-                let iface = std::rc::Rc::make_mut(iface);
+                let iface = ArrayHandle::make_mut(iface);
                 if iface.get_str(b"unicast").is_none() {
                     iface.set(Key::from("unicast"), Zval::arr(ZArray::new()));
                 }
@@ -417,7 +418,7 @@ fn net_get_interfaces(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
                     let Zval::Arr(unicast) = slot else {
                         unreachable!()
                     };
-                    let unicast = std::rc::Rc::make_mut(unicast);
+                    let unicast = ArrayHandle::make_mut(unicast);
                     #[cfg(target_os = "linux")]
                     let peer = (*p).ifa_ifu;
                     #[cfg(not(target_os = "linux"))]

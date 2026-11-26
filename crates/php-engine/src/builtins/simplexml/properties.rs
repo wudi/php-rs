@@ -7,7 +7,7 @@
 //! set (`SXE_ACCESS_ELEMENTS`), `$e[...]` reads the attribute list
 //! (`SXE_ACCESS_ATTRIBS`).
 
-use std::rc::Rc;
+use crate::array::ArrayHandle;
 
 use super::zstr_bytes;
 use super::*;
@@ -1019,7 +1019,7 @@ fn properties_add(arr: &mut crate::array::ZArray, key: &[u8], value: Zval) {
         Some(cur) => match cur {
             Zval::Arr(rc) => {
                 let mut m = rc;
-                Rc::make_mut(&mut m).push(value);
+                ArrayHandle::make_mut(&mut m).push(value);
                 arr.set(k, Zval::Arr(m));
             }
             other => {

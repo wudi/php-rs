@@ -170,6 +170,13 @@ Cross-cutting details:
   release so weak handles cannot alter unique-array COW or retain headers.
   Garbage holds keep the established destructor/free order. `vm::gc` now forbids
   unsafe code and detaches array storage through its safe ownership API.
+  Arrays expose opaque `ArrayHandle`, `WeakArray` and `BoxArray` owners; raw
+  Rc/Box array owners cannot escape. A private first-field table descriptor keeps
+  its eight-byte header ticket outside the replaceable table. COW reserves a new
+  header before bucket cloning, including weak-only header disassociation.
+  Bare ZArray stays 160 bytes for inline fields; physical owned headers gain
+  eight bytes of Rust metadata while PHP charges stay 176/160 bytes. Bucket and
+  index allocations still need explicit owners before removing the global hook.
 - Request accounting uses the safe explicit-state model in `mem/heap_model.rs`.
   The counting global allocator remains transitional for unmigrated allocations.
   Reference headers use a move-only four-byte ticket; fixed-size small headers

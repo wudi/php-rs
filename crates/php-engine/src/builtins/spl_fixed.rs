@@ -6,6 +6,7 @@
 //! alongside the elements when the object is cast or dumped.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg, this_obj};
@@ -339,10 +340,10 @@ fn count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 
 fn to_array(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fixed(vm) else {
-        return Zval::Arr(Rc::new(ZArray::new()));
+        return Zval::Arr(ArrayHandle::new(ZArray::new()));
     };
     let elems = with_fixed(&o, |d| d.elems.clone()).unwrap_or_default();
-    Zval::Arr(Rc::new(ZArray::from_list(elems)))
+    Zval::Arr(ArrayHandle::new(ZArray::from_list(elems)))
 }
 
 fn from_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -459,13 +460,15 @@ fn get_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let it = vm.instantiate_raw(&ce);
-    super::spl_array::with_data(&it, |d| d.storage = Rc::new(ZArray::from_list(elems)));
+    super::spl_array::with_data(&it, |d| {
+        d.storage = ArrayHandle::new(ZArray::from_list(elems))
+    });
     Zval::Obj(it)
 }
 
 fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_fixed(vm) else {
-        return Zval::Arr(Rc::new(ZArray::new()));
+        return Zval::Arr(ArrayHandle::new(ZArray::new()));
     };
     let elems = with_fixed(&o, |d| d.elems.clone()).unwrap_or_default();
     let mut a = ZArray::from_list(elems);
@@ -475,7 +478,7 @@ fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
             a.set(Key::Str(s.clone()), v.clone());
         }
     }
-    Zval::Arr(Rc::new(a))
+    Zval::Arr(ArrayHandle::new(a))
 }
 
 fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -501,7 +504,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     }
     with_fixed(&o, |d| d.elems = elems);
-    super::spl_storage::load_members(vm, &o, &Rc::new(members));
+    super::spl_storage::load_members(vm, &o, &ArrayHandle::new(members));
     Zval::Null
 }
 

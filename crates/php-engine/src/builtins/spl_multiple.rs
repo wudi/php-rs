@@ -5,6 +5,7 @@
 //! insertion order come straight from the storage.
 
 use crate::args::Arguments as CallArgs;
+use crate::array::ArrayHandle;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg, this_obj};
@@ -276,7 +277,7 @@ fn get_all(vm: &mut Vm, o: &ZObj, current: bool) -> Zval {
             out.push(v);
         }
     }
-    Zval::Arr(Rc::new(out))
+    Zval::Arr(ArrayHandle::new(out))
 }
 
 fn current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -297,7 +298,7 @@ fn key(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 /// with the parent class name even though the object is a MultipleIterator.
 fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_mi(vm) else {
-        return Zval::Arr(Rc::new(ZArray::new()));
+        return Zval::Arr(ArrayHandle::new(ZArray::new()));
     };
     let mut a = vm.object_to_array(&o, true);
     let storage = with_mi(&o, |d| {
@@ -306,17 +307,17 @@ fn debug_info(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
             let mut entry = ZArray::new();
             entry.set(Key::from_bytes(b"obj"), Zval::Obj(obj.clone()));
             entry.set(Key::from_bytes(b"inf"), info.deref());
-            e.push(Zval::Arr(Rc::new(entry)));
+            e.push(Zval::Arr(ArrayHandle::new(entry)));
         }
-        Rc::new(e)
+        ArrayHandle::new(e)
     })
-    .unwrap_or_else(|| Rc::new(ZArray::new()));
+    .unwrap_or_else(|| ArrayHandle::new(ZArray::new()));
     let mut k = vec![0u8];
     k.extend_from_slice(b"SplObjectStorage");
     k.push(0);
     k.extend_from_slice(b"storage");
     a.set(Key::Str(crate::zval::ZStr::new(k)), Zval::Arr(storage));
-    Zval::Arr(Rc::new(a))
+    Zval::Arr(ArrayHandle::new(a))
 }
 
 /// `spl_multiple_iterator_write_dimension`: `$mi[$iterator] = $info`.

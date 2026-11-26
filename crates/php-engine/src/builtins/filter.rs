@@ -5,7 +5,7 @@
 //! the per-filter bodies keep the C names so the two can be diffed side by side.
 
 use crate::args::Arguments as CallArgs;
-use std::rc::Rc;
+use crate::array::ArrayHandle;
 
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
@@ -1342,7 +1342,7 @@ fn zval_filter_recursive(vm: &mut Vm, value: &mut Zval, filter: i64, ctx: &Ctx) 
         return;
     }
     if let Zval::Arr(a) = value {
-        let arr = Rc::make_mut(a);
+        let arr = ArrayHandle::make_mut(a);
         arr.edit_private_values(|el| {
             zval_filter_recursive(vm, el, filter, ctx);
             false
