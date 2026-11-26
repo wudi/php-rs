@@ -146,17 +146,17 @@ fn application_mime(name: &[u8], patterns: &[(&[u8], &'static CStr)]) -> Option<
     })
 }
 
-struct Output {
-    ms: *mut magic_set,
+struct Output<'a> {
+    ms: &'a mut magic_set,
     flags: c_int,
 }
 
-impl Output {
+impl Output<'_> {
     fn description(&self) -> bool {
         self.flags & (MIME_TYPE | MIME_ENCODING) == 0
     }
 
-    fn classify(&self, description: &CStr, mime: &CStr) -> c_int {
+    fn classify(&mut self, description: &CStr, mime: &CStr) -> c_int {
         let result = unsafe {
             if self.description() {
                 file_printf!(self.ms, c"%s".as_ptr(), description.as_ptr())
@@ -169,7 +169,7 @@ impl Output {
         if result < 0 { -1 } else { 1 }
     }
 
-    fn fallback(&self, reason: &CStr) -> c_int {
+    fn fallback(&mut self, reason: &CStr) -> c_int {
         let status = self.classify(DOCUMENT, c"application/x-ole-storage");
         if status > 0
             && self.description()
@@ -180,16 +180,17 @@ impl Output {
         status
     }
 
-    fn property(&self, property: &Property<'_>, mime: &mut Option<&'static CStr>) -> c_int {
+    fn property(&mut self, property: &Property<'_>, mime: &mut Option<&'static CStr>) -> c_int {
+        let description = self.description();
         let mut name = [0; 64];
-        if self.description() {
+        if description {
             cdf_print_property_name(&mut name, property.id);
         }
         let name = name.as_ptr();
-        let ms = self.ms;
+        let ms = &mut *self.ms;
         match property.kind {
             1 | 0x47 => 0,
-            2 | 3 | 4 | 5 | 0x13 if !self.description() => 0,
+            2 | 3 | 4 | 5 | 0x13 if !description => 0,
             2 => unsafe {
                 file_printf!(
                     ms,
@@ -245,7 +246,7 @@ impl Output {
                         }
                     }
                 }
-                if self.description() && len != 0 {
+                if description && len != 0 {
                     return unsafe {
                         file_printf!(
                             ms,
@@ -255,14 +256,14 @@ impl Output {
                         )
                     };
                 }
-                if !self.description() && mime.is_none() && property.id == 18 {
+                if !description && mime.is_none() && property.id == 18 {
                     *mime = application_mime(&printable[..len], APPLICATIONS);
                 }
                 0
             }
             0x40 => {
                 let ticks = property.scalar as i64;
-                if !self.description() || ticks == 0 {
+                if !description || ticks == 0 {
                     return 0;
                 }
                 let mut time = [0; 128];
@@ -288,7 +289,7 @@ impl Output {
         }
     }
 
-    fn summary(&self, doc: &Document, stream: &Stream) -> c_int {
+    fn summary(&mut self, doc: &Document, stream: &Stream) -> c_int {
         let Some((summary, properties)) = stream.bytes().and_then(unpack_summary) else {
             return -1;
         };
@@ -301,7 +302,7 @@ impl Output {
             };
             let low = c_int::from(summary.os_version & 255);
             let high = c_int::from(summary.os_version >> 8);
-            let ms = self.ms;
+            let ms = &mut *self.ms;
             if unsafe {
                 file_printf!(
                     ms,
@@ -352,7 +353,7 @@ impl Output {
         1
     }
 
-    fn directory(&self, entries: &[DirectoryEntry]) -> c_int {
+    fn directory(&mut self, entries: &[DirectoryEntry]) -> c_int {
         const TYPES: &[(&CStr, &CStr, &[(&CStr, c_int)])] = &[
             (
                 c"CDFV2 Encrypted",
@@ -430,7 +431,7 @@ impl Document<'_> {
     }
 }
 
-pub(super) unsafe fn detect(ms: *mut magic_set, buffer: &Buffer<'_>, flags: c_int) -> c_int {
+pub(super) fn detect(ms: &mut magic_set, buffer: &Buffer<'_>, flags: c_int) -> c_int {
     if flags & (APPLE | EXTENSION) != 0 {
         return 0;
     }
@@ -439,7 +440,7 @@ pub(super) unsafe fn detect(ms: *mut magic_set, buffer: &Buffer<'_>, flags: c_in
         fd: buffer.descriptor(),
         buffer: input,
     };
-    let output = Output { ms, flags };
+    let mut output = Output { ms, flags };
     let Some(header) = read_header(&info) else {
         return 0;
     };

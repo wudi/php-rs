@@ -249,7 +249,7 @@ fn read_rule(
             eprintln!("indirect @offs={offset}[{status}]");
         }
         let output = super::state::pop_buffer(ms, saved);
-        if output.is_none() && unsafe { super::state::has_error(ms) } {
+        if output.is_none() && { super::state::has_error(ms) } {
             return -1;
         }
         let mut outcome = status;
@@ -737,7 +737,7 @@ mod traversal_tests {
                 assert_eq!((result, found), (initial_result, initial_found));
                 assert_eq!((ms.offset, ms.end_offset), (2, 19));
                 assert_eq!(u64::from_ne_bytes(ms.value[..8].try_into().unwrap()), 0);
-                assert_eq!(unsafe { super::super::state::has_error(ms) }, name_max == 4);
+                assert_eq!({ super::super::state::has_error(ms) }, name_max == 4);
             });
         }
     }

@@ -221,19 +221,22 @@ Cross-cutting details:
   streams/tables/directories own Vec storage and string properties borrow bounded
   stream slices. Their original allocation demands remain explicit; new Rust
   metadata is excluded from PHP charges. `cdf_native.rs` only sets native errno.
-  Parser/detector/output raw-state APIs remain migration work, not external ABI
-  exemptions. Operand buffers in `format_bytes.rs`, calendar arithmetic in
+  Magic-state APIs borrow Rust references; output/error views borrow bounded
+  slices and are snapshotted before PHP callbacks. `state.rs` forbids unsafe.
+  Raw parser cursors and filesystem padding writes remain migration work,
+  not external ABI exemptions. Operand buffers in `format_bytes.rs`, calendar arithmetic in
   `cdf_time.rs`, and rule argument validation in `rule_format.rs` forbid unsafe.
   Text arguments borrow `CStr`; dynamic rule formats are bounded and validated
   before typed native printf dispatch. `format_native.rs` contains only actual
-  calendar/ctype/numeric/float ABI operations.
+  calendar/ctype/numeric/float/error-text ABI operations. Native error text uses
+  `strerror_r` with owned storage, retaining the original raw bytes.
   Rule traversal now borrows the magic state, rule slices and a stack-owned
   `storage::MatchState`; counters and result flags use exclusive Rust borrows.
   Continuation access returns bounded mutable references. Offset completion
   computes local parent/current results and commits them in native write order,
   so coincident levels cannot create aliased mutable references. Rule traversal
-  and formatting now have ordinary safe function interfaces. Legacy output state
-  and printf macros still prevent an unsafe prohibition on the whole driver.
+  and formatting now have ordinary safe function interfaces. Native printf macros
+  still prevent an unsafe prohibition on the whole driver.
 - `builtins/extensions.rs` owns the static extension identities, versions, PHP module
   order and Zend extension membership. Module introspection, CLI `-m` and Composer's
   platform inventory use this registry; declaration ownership and ordering still come

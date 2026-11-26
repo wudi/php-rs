@@ -142,10 +142,10 @@ impl Output {
         true
     }
 
-    pub(super) fn printable(
+    pub(super) fn prepare_printable(
         &mut self,
         mut is_print: impl FnMut(u8) -> bool,
-    ) -> Result<&[u8], usize> {
+    ) -> Result<(), usize> {
         let bytes = self.buffer.as_deref().unwrap_or_default();
         let bytes = &bytes[..visible_len(bytes)];
         let size = bytes
@@ -171,7 +171,17 @@ impl Output {
             }
         }
         self.printable.push(0);
-        Ok(&self.printable)
+        Ok(())
+    }
+
+    pub(super) fn printable_bytes(&self) -> &[u8] {
+        &self.printable
+    }
+
+    #[cfg(test)]
+    pub(super) fn printable(&mut self, is_print: impl FnMut(u8) -> bool) -> Result<&[u8], usize> {
+        self.prepare_printable(is_print)?;
+        Ok(self.printable_bytes())
     }
 
     pub(super) fn trim_separator(&mut self) {

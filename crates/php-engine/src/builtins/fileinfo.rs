@@ -35,8 +35,8 @@ mod text;
 
 use crate::args::Arguments as CallArgs;
 use std::cell::RefCell;
-use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int};
+use std::ffi::CString;
+use std::os::raw::c_int;
 use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg, this_obj};
@@ -55,14 +55,8 @@ use state::{
     magic_set, magic_setflags,
 };
 
-unsafe fn magic_buffer(ms: *mut magic_set, bytes: &[u8]) -> *const c_char {
-    if ms.is_null()
-        || unsafe { file_reset(ms, 1) } < 0
-        || unsafe { detectors::file_buffer(ms, None, bytes) } < 0
-    {
-        return std::ptr::null();
-    }
-    unsafe { file_getbuffer(ms) }
+fn magic_buffer(ms: &mut magic_set, bytes: &[u8]) -> bool {
+    file_reset(ms, 1) >= 0 && detectors::file_buffer(ms, None, bytes) >= 0
 }
 
 thread_local! {
@@ -97,26 +91,20 @@ struct Detection {
 }
 
 impl Detection {
-    unsafe fn capture(state: &mut magic_set, result: *const c_char) -> Self {
-        // These copies replace borrowed libmagic output views, not PHP strings.
+    fn capture(state: &mut magic_set, success: bool) -> Self {
+        // Snapshots replace borrowed native-style views, not PHP owning strings.
         let _pause = crate::mem::pause();
-        if !result.is_null() {
+        if success && let Some(bytes) = file_getbuffer(state) {
             return Self {
-                bytes: Some(unsafe { CStr::from_ptr(result) }.to_bytes().to_vec()),
+                bytes: Some(format_bytes::c_text(bytes).to_bytes().to_vec()),
                 error: None,
             };
         }
-        let error = unsafe { magic_error(state) };
+        let errno = magic_errno(state);
         Self {
             bytes: None,
-            error: if error.is_null() {
-                None
-            } else {
-                Some((
-                    unsafe { magic_errno(state) },
-                    unsafe { CStr::from_ptr(error) }.to_bytes().to_vec(),
-                ))
-            },
+            error: magic_error(state)
+                .map(|bytes| (errno, format_bytes::c_text(bytes).to_bytes().to_vec())),
         }
     }
 
@@ -144,7 +132,7 @@ fn identify_buffer(vm: &mut Vm, magic: &MagicHandle, bytes: &[u8], fname: &str) 
 }
 
 fn prepare_stream(magic: &MagicHandle) -> bool {
-    magic.with(|state| unsafe { file_reset(state, 1) == 0 })
+    magic.with(|state| file_reset(state, 1) == 0)
 }
 
 fn identify_buffer_impl(
@@ -155,15 +143,13 @@ fn identify_buffer_impl(
     reset: bool,
 ) -> Detection {
     with_error_capture(vm, fname, || {
-        magic.with(|state| unsafe {
-            let result = if reset {
+        magic.with(|state| {
+            let success = if reset {
                 magic_buffer(state, bytes)
-            } else if state::has_error(state) || detectors::file_buffer(state, None, bytes) < 0 {
-                std::ptr::null()
             } else {
-                file_getbuffer(state)
+                !state::has_error(state) && detectors::file_buffer(state, None, bytes) >= 0
             };
-            Detection::capture(state, result)
+            Detection::capture(state, success)
         })
     })
 }
@@ -689,15 +675,11 @@ fn mime_content_type_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             if magic.with(|state| unsafe { database::load(state, std::ptr::null()) }) == -1 {
                 let (errno, err_str) = magic.with(|state| {
                     let _pause = crate::mem::pause();
-                    let err = unsafe { magic_error(state) };
-                    let text = if err.is_null() {
-                        String::new()
-                    } else {
-                        unsafe { CStr::from_ptr(err) }
-                            .to_string_lossy()
-                            .into_owned()
-                    };
-                    (unsafe { magic_errno(state) }, text)
+                    let err = magic_error(state);
+                    let text = err.map_or_else(String::new, |bytes| {
+                        String::from_utf8_lossy(format_bytes::c_text(bytes).to_bytes()).into_owned()
+                    });
+                    (magic_errno(state), text)
                 });
                 vm.warn(format!(
                     "mime_content_type(): Failed identify data {errno}:{err_str}"
