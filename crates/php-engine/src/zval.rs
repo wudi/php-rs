@@ -8,6 +8,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::array::ZArray;
+use crate::byte_buffer::ByteBuffer;
 use crate::object::ZObj;
 use crate::read_pin::ReadPin;
 use crate::resource::Resource;
@@ -21,7 +22,7 @@ pub struct ZStr(StringHandle);
 #[derive(Clone)]
 pub struct StringHandle {
     // None exists only while a consumed handle transfers its Vec out.
-    bytes: Option<Rc<Vec<u8>>>,
+    bytes: Option<Rc<ByteBuffer>>,
     // Field order matters: last-owner release follows Rc/payload destruction.
     allocation: crate::heap_allocation::StringAllocation,
 }
@@ -35,6 +36,9 @@ const _: () = {
 
 impl StringHandle {
     pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self::from_buffer(bytes.into())
+    }
+    fn from_buffer(bytes: ByteBuffer) -> Self {
         let mut allocation = crate::heap_allocation::StringAllocation::new();
         let _physical = allocation.physical_scope();
         let bytes = Rc::new(bytes);
@@ -44,20 +48,20 @@ impl StringHandle {
             allocation,
         }
     }
-    fn copy_from(source: &Vec<u8>) -> Self {
+    fn copy_from(source: &ByteBuffer) -> Self {
         let mut allocation = crate::heap_allocation::StringAllocation::new();
         let _physical = allocation.physical_scope();
         // Like Rc::make_mut, allocate the header before cloning its payload.
         // new_cyclic provides safe in-place initialization; its Weak is unused
         // and never escapes, so the completed handle has no weak observers.
-        let bytes = Rc::new_cyclic(|_| Vec::clone(source));
+        let bytes = Rc::new_cyclic(|_| source.clone());
         allocation.disarm();
         Self {
             bytes: Some(bytes),
             allocation,
         }
     }
-    fn buffer(&self) -> &Rc<Vec<u8>> {
+    fn buffer(&self) -> &Rc<ByteBuffer> {
         self.bytes.as_ref().expect("live string handle")
     }
     pub fn identity(&self) -> usize {
@@ -72,14 +76,14 @@ impl StringHandle {
     pub fn as_bytes(&self) -> &[u8] {
         self.buffer()
     }
-    fn make_mut(&mut self) -> &mut Vec<u8> {
+    fn make_mut(&mut self) -> &mut ByteBuffer {
         if self.rc_count() > 1 {
             *self = Self::copy_from(self.buffer());
         }
         // Opaque handles expose neither raw Rc owners nor Weak observers.
         Rc::get_mut(self.bytes.as_mut().unwrap()).expect("exclusive string buffer")
     }
-    fn into_vec(mut self) -> Vec<u8> {
+    fn into_buffer(mut self) -> ByteBuffer {
         let bytes = self.bytes.take().unwrap();
         let exclusive = Rc::strong_count(&bytes) == 1;
         let bytes = Rc::try_unwrap(bytes).unwrap_or_else(|rc| (*rc).clone());
@@ -128,6 +132,13 @@ impl ZStr {
     fn with_flags(bytes: Vec<u8>, valid_utf8: bool, interned: bool) -> Self {
         Self::from_template(StringHandle::new(bytes), valid_utf8, interned)
     }
+    pub fn from_buffer(bytes: ByteBuffer) -> Self {
+        let valid = bytes.is_empty();
+        Self::from_template(StringHandle::from_buffer(bytes), valid, false)
+    }
+    pub fn from_valid_utf8_buffer(bytes: ByteBuffer) -> Self {
+        Self::from_template(StringHandle::from_buffer(bytes), true, false)
+    }
     pub fn new(v: Vec<u8>) -> ZStr {
         let valid = v.is_empty();
         Self::with_flags(v, valid, false)
@@ -137,7 +148,7 @@ impl ZStr {
         Self::with_flags(v, true, false)
     }
     pub fn from_slice(b: &[u8]) -> ZStr {
-        Self::with_flags(b.to_vec(), b.is_empty(), false)
+        Self::from_buffer(ByteBuffer::from_slice(b))
     }
     pub fn empty() -> ZStr {
         thread_local!(static EMPTY: ZStr = ZStr::with_flags(Vec::new(), true, false));
@@ -162,7 +173,7 @@ impl ZStr {
     }
     /// Mutable access separates shared bytes and clears both per-view flags.
     #[inline]
-    pub fn make_mut(&mut self) -> &mut Vec<u8> {
+    pub fn make_mut(&mut self) -> &mut ByteBuffer {
         self.0.allocation.set_metadata(0);
         self.0.make_mut()
     }
@@ -175,8 +186,8 @@ impl ZStr {
             self.0.allocation.set_metadata(u8::from(valid));
         }
     }
-    pub fn into_vec(self) -> Vec<u8> {
-        self.0.into_vec()
+    pub fn into_buffer(self) -> ByteBuffer {
+        self.0.into_buffer()
     }
     pub fn ptr_eq(a: &ZStr, b: &ZStr) -> bool {
         StringHandle::ptr_eq(&a.0, &b.0)
@@ -629,7 +640,7 @@ mod string_storage_tests {
         assert!(original.is_valid_utf8());
         assert!(!copy.is_valid_utf8());
         drop(handle);
-        assert_eq!(original.into_vec().capacity(), 64);
+        assert_eq!(original.into_buffer().capacity(), 64);
     }
 
     #[test]
@@ -642,7 +653,7 @@ mod string_storage_tests {
         let string = ZStr::new(bytes);
         assert_eq!(crate::mem::usage_now() - payload, 36);
         let pointer = string.as_bytes().as_ptr();
-        let bytes = string.into_vec();
+        let bytes = string.into_buffer();
         assert_eq!(bytes.as_ptr(), pointer);
         assert_eq!(bytes.capacity(), 64);
         assert_eq!(crate::mem::usage_now(), payload);
@@ -657,7 +668,7 @@ mod string_storage_tests {
         let string = ZStr::new(bytes);
         let handle = string.rc();
         let pointer = string.as_bytes().as_ptr();
-        let bytes = string.into_vec();
+        let bytes = string.into_buffer();
         assert_ne!(bytes.as_ptr(), pointer);
         assert_eq!(bytes.capacity(), 3);
         assert_eq!(handle.as_bytes(), b"abc");

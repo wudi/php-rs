@@ -898,6 +898,147 @@ Saved checkpoint-20 executable SHA-256 values: macOS
 `82d1745932f14cab703a5286266b88af3c45fe3c8c66f5a95bbb910db0952e15`, Linux
 `13db1e6caaffaba01cad0d950020cba085e22d067893d3fcd220a384d26cc82d`.
 
+Checkpoint 21 introduces `byte_buffer::ByteBuffer` with a private Vec and an
+eight-byte provenance descriptor. The module forbids unsafe code. Allocation
+size is capacity, and pointer values are opaque tail identities only. Exact
+copies, individual Vec growth operations and final release feed the production
+model explicitly; a scope marks their physical allocations owner-accounted.
+An unwind guard records any completed capacity change. Slice mutation cannot
+change the Vec allocation, and no API exports a mutable Vec or drops its ticket
+while exporting the allocation.
+
+The initial reservation wrapper exposed a concrete panic-provenance bug: a
+capacity-overflow panic could consume the next-allocation marker, missing 48
+bytes of panic usage/peak in a shadow regression. Operations within spare
+capacity now execute directly; impossible capacities reach Vec's own panic
+before setting a marker. Existing-buffer reallocations retain their original
+tag without setting a new-allocation marker. The regression checks empty and
+nonempty buffers while the panic payload is still alive, as well as after drop.
+
+Copies from slices and shared string COW now allocate owned byte buffers.
+`ZStr::into_buffer` moves the original buffer with its descriptor, preserving
+capacity and provenance through temporary concatenation and sodium's native
+byte mutations. Shared transfer copies exact length. Existing arbitrary Vec
+inputs remain explicitly legacy: no header inspection, retrospective charge or
+unsafe adoption is added. Their producers still need migration before allocator
+interception can be removed. Empty Vecs acquire provenance on their first actual
+growth; compiler-excluded buffers remain excluded on later reallocations. An old
+owned buffer cannot debit a new request, even after transfer and further growth.
+
+The eight-byte descriptor increases the physical Rc allocation from 40 to 48
+bytes, while the PHP header compatibility request stays 40. ZStr, StringHandle
+and Zval remain 16 bytes. In shadow builds only, the allocator tag retains the
+original 40-byte header request alongside kind/owned bits. The observer still
+gets header lifetime and kind from physical alloc/free events independently of
+owner release. Payload sizes remain independently observed actual capacities.
+Normal builds have no request-projection bits or observer scope state. Measure
+the added physical metadata rather than claiming layout preservation for the
+Rc allocation itself.
+
+Checkpoint 21 final macOS validation: all 1074 local differential cases, 855
+workspace Rust tests (two ignored), 173 engine tests with shadow accounting and
+17 optimized native ABI tests passed. All 125 warm-cache cross-request responses
+matched. Default workspace release and reduced-provider builds have zero warnings.
+New tests cover capacity-preserving moves, exact-length clones, failed reservation
+and its live panic payload, raw/excluded provenance, large-tail and huge growth,
+and old-request growth/transfer/drop. The new PHP growth probe matched the
+reference's complete 846 output bytes and exit status across empty, small, large
+and greater-than-2-MiB strings.
+
+Final PHPT comparison used the same harness, four jobs and 60-second timeout for
+checkpoint 20 and checkpoint 21. WeakRefs stayed 35/0/0/0, SPL 795/5/2/1,
+standard strings 692/9/55/0 and sodium 28/3/0/0 (pass/fail/skip/stale). Zend
+changed from 5271/32/130/3 to 5268/35/130/3. The three changed verdicts are
+`attributes/deprecated/{class_constants,constants}/value_unknown_at_compile_time_001.phpt`
+and `attributes/deprecated/message_004.phpt`; each prints an independently chosen
+`random_int(1, 2)` suffix. Their source was checked directly. There were no
+deterministic verdict changes.
+
+Two interleaved pairs, best of five runs, measured elapsed nanoseconds per
+iteration with `hrtime`. These include scheduling and binary code-generation
+effects; they are not isolated CPU-cycle measurements or causal attribution.
+
+| Benchmark | Checkpoint 20 | Checkpoint 21 |
+| --- | ---: | ---: |
+| Empty loop | 16.18–16.31 | 16.15–16.17 |
+| Function call | 148.34–149.31 | 148.22–148.97 |
+| Array access | 53.58–53.89 | 54.28–55.29 |
+| Array write | 74.68–76.32 | 74.24–76.42 |
+| Reference array write | 119.03–119.85 | 119.17–120.36 |
+| Property access | 53.67–55.74 | 55.28–55.92 |
+| Property write | 72.29–72.32 | 72.50–72.73 |
+| Property dimension write | 185.29–186.22 | 185.68–187.27 |
+| Dynamic property write | 99.09–100.49 | 98.17–99.86 |
+| Static property write | 128.11–129.91 | 129.53–129.66 |
+| Object cycle GC | 2882.40–2889.80 | 2868.50–2877.00 |
+| Array cycle GC | 1541.60–1543.55 | 1537.15–1545.55 |
+| Native declared reference | 190.26–193.41 | 192.41–192.51 |
+| WeakMap access | 136.76–138.56 | 140.31–141.50 |
+| WeakMap reference write | 157.11–157.84 | 156.92–157.24 |
+| Reference creation/release | 77.57–78.77 | 78.66–79.91 |
+| String concatenation | 127.87–128.03 | 129.51–130.23 |
+| String creation/release | 269.42–271.82 | 267.26–270.64 |
+| Shared string clone/release | 29.50–29.56 | 29.49–32.91 |
+| String COW | 167.10–167.42 | 181.70–185.70 |
+| Fiber resume/suspend round trip | 575.45–579.85 | 574.97–575.92 |
+
+String COW costs approximately 9–11% more and concatenation 1–2% more than
+checkpoint 20. WeakMap access is also approximately 2–3% slower. Shared-copy
+samples vary from parity to approximately 12% slower; retain both pairs rather
+than claiming no change. Empty loops, calls and Fiber switches are approximately
+flat. All final samples used saved executable paths and verified the canonical
+candidate hash afterwards.
+
+Three macOS samples of 100,000 strings plus 100,000 shared copies reported
+identical PHP usage at all three snapshots: 11100452/15311436/489852 bytes.
+Baseline peak RSS was 55951360–56016896 bytes; candidate RSS was
+56016896–56115200 bytes. These overlapping samples do not establish zero metadata
+cost or a general RSS bound.
+
+Linux final validation (Rust 1.100.0, versus macOS Rust 1.97.1) passed all 173
+optimized engine tests with shadow accounting, 125 warm-cache responses and 32
+focused WeakMap/memory/SPL/string cases against the pinned reference, including
+OOM output and exit status. Default release and optimized tests have zero warnings.
+One baseline/candidate pair, best of seven, measured elapsed ns/iteration:
+
+| Benchmark | Checkpoint 20 | Checkpoint 21 |
+| --- | ---: | ---: |
+| Empty loop | 16.61 | 17.51 |
+| Object cycle GC | 2709.04 | 2714.31 |
+| WeakMap access | 139.24 | 141.23 |
+| WeakMap reference write | 153.80 | 161.97 |
+| Reference creation/release | 64.60 | 65.27 |
+| String concatenation | 108.90 | 110.96 |
+| String creation/release | 248.31 | 248.29 |
+| Shared string clone/release | 31.05 | 32.82 |
+| String COW | 144.89 | 162.72 |
+| Fiber resume/suspend round trip | 575.01 | 571.28 |
+
+Linux COW costs approximately 12% more; concatenation 2% more. Empty loops,
+WeakMap reference writes and shared copies cost approximately 5–6% more in this
+sample, unlike the flat macOS empty-loop result. Fiber switches remain flat.
+Do not infer a portable slowdown bound from one Linux pair.
+
+Three Linux memory samples reported identical PHP snapshots within that platform:
+11087996/15286692/489684 bytes. Baseline peak RSS was 68964352–68993024 bytes;
+candidate RSS was 70139904–70201344 bytes, approximately 1.1–1.2 MiB higher.
+Each sample used a fresh Python helper with one PHP child; RSS is that child's
+`getrusage(RUSAGE_CHILDREN).ru_maxrss`, converted from Linux KiB to bytes.
+This is a measured workload cost, not a general per-string RSS formula.
+
+Saved checkpoint-21 executable SHA-256 values: macOS
+`5726467c0a13e7603a923a72b1662e00079079856ef1fc1ea06bdcef8fcda487`, Linux
+`28746998b62089ba36955bcb3510651e85663b2cddbf044c82d9cb489424844d`.
+
+Next migrate the exact-capacity concat producers in `vm/ops.rs`, the checked
+`str_repeat` producer and compiler-template owned copies. Reuse the standard
+library's bulk-copy operations; do not turn repetition into one append per
+repetition. Template bound strings must continue sharing their validated current
+request handles. Later string transforms need capacity/growth audits rather than
+mechanical replacement: copying then appending is not equivalent to reserving
+the final exact length. Third-party Vec results also remain a producer-boundary
+problem; copying solely to hide legacy provenance would change peak usage.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

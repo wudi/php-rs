@@ -112,13 +112,19 @@ pub fn note_free(n: usize) {
     heap_shadow::run(|model| model.note_free_kind(n, false, 0));
     with_model(|model| model.note_free_kind(n, false, 0));
 }
-fn note_alloc_kind(n: usize, raw: bool, ptr: usize) {
+pub(crate) fn note_alloc_kind(n: usize, raw: bool, ptr: usize) {
     with_model(|model| model.note_alloc_kind(n, raw, ptr));
 }
-fn note_free_kind(n: usize, raw: bool, ptr: usize) {
+pub(crate) fn note_free_kind(n: usize, raw: bool, ptr: usize) {
     with_model(|model| model.note_free_kind(n, raw, ptr));
 }
-fn note_reallocation(old: usize, old_size: usize, new: usize, new_size: usize, raw: bool) {
+pub(crate) fn note_reallocation(
+    old: usize,
+    old_size: usize,
+    new: usize,
+    new_size: usize,
+    raw: bool,
+) {
     with_model(|model| model.note_reallocation(old, old_size, new, new_size, raw));
 }
 /// Check a PHP preflight request Rust does not itself allocate. Record the
@@ -186,15 +192,34 @@ pub(crate) fn next_is_raw() -> bool {
     RAW_NEXT.with(Cell::get)
 }
 
-pub(crate) struct OwnedAllocationScope(bool);
+pub(crate) struct OwnedAllocationScope {
+    previous: bool,
+    #[cfg(feature = "heap-accounting-shadow")]
+    observed_request: usize,
+}
 
 pub(crate) fn owned_allocation_scope(owned: bool) -> OwnedAllocationScope {
-    OwnedAllocationScope(OWNED_NEXT.with(|next| next.replace(owned)))
+    OwnedAllocationScope {
+        previous: OWNED_NEXT.with(|next| next.replace(owned)),
+        #[cfg(feature = "heap-accounting-shadow")]
+        observed_request: OBSERVED_REQUEST.with(|next| next.replace(0)),
+    }
+}
+
+// Layout-only Rust metadata must not change the legacy shadow's PHP request.
+// The physical allocation still supplies its kind and lifetime independently.
+pub(crate) fn owned_string_header_scope(owned: bool) -> OwnedAllocationScope {
+    let scope = owned_allocation_scope(owned);
+    #[cfg(feature = "heap-accounting-shadow")]
+    OBSERVED_REQUEST.with(|next| next.set(crate::heap_allocation::STRING_HEADER_REQUEST));
+    scope
 }
 
 impl Drop for OwnedAllocationScope {
     fn drop(&mut self) {
-        OWNED_NEXT.with(|next| next.set(self.0));
+        OWNED_NEXT.with(|next| next.set(self.previous));
+        #[cfg(feature = "heap-accounting-shadow")]
+        OBSERVED_REQUEST.with(|next| next.set(self.observed_request));
     }
 }
 
@@ -203,11 +228,14 @@ fn allocation_tag() -> usize {
         return TAG_NONE;
     }
     let kind = if take_raw() { TAG_RAW } else { TAG_STRING };
-    if OWNED_NEXT.with(|next| next.replace(false)) {
+    let tag = if OWNED_NEXT.with(|next| next.replace(false)) {
         kind | TAG_OWNED
     } else {
         kind
-    }
+    };
+    #[cfg(feature = "heap-accounting-shadow")]
+    let tag = tag | (OBSERVED_REQUEST.with(|next| next.replace(0)) << 3);
+    tag
 }
 
 /// The first soft trip, with the file/line and limit captured when it
@@ -328,6 +356,8 @@ thread_local! {
     static UNTRACKED_MEASURE: Cell<Option<isize>> = const { Cell::new(None) };
     static RAW_NEXT: Cell<bool> = const { Cell::new(false) };
     static OWNED_NEXT: Cell<bool> = const { Cell::new(false) };
+    #[cfg(feature = "heap-accounting-shadow")]
+    static OBSERVED_REQUEST: Cell<usize> = const { Cell::new(0) };
     static INFALLIBLE: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -363,6 +393,14 @@ const TAG_STRING: usize = 1;
 const TAG_RAW: usize = 2;
 /// Its PHP lifetime belongs to an explicit owner, not this Rust allocation.
 const TAG_OWNED: usize = 4;
+
+#[cfg(feature = "heap-accounting-shadow")]
+fn observed_request(tag: usize, physical: usize) -> usize {
+    match tag >> 3 {
+        0 => physical,
+        request => request,
+    }
+}
 
 /// Stop charging this thread's allocations (and their frees) to the heap.
 ///
@@ -442,7 +480,11 @@ unsafe impl GlobalAlloc for Counting {
         #[cfg(feature = "heap-accounting-shadow")]
         if tag != TAG_NONE {
             heap_shadow::run(|model| {
-                model.note_alloc_kind(l.size(), tag & !TAG_OWNED == TAG_RAW, p as usize + h)
+                model.note_alloc_kind(
+                    observed_request(tag, l.size()),
+                    tag & 3 == TAG_RAW,
+                    p as usize + h,
+                )
             });
         }
         unsafe { p.add(h) }
@@ -465,7 +507,11 @@ unsafe impl GlobalAlloc for Counting {
         #[cfg(feature = "heap-accounting-shadow")]
         if tag != TAG_NONE {
             heap_shadow::run(|model| {
-                model.note_alloc_kind(l.size(), tag & !TAG_OWNED == TAG_RAW, p as usize + h)
+                model.note_alloc_kind(
+                    observed_request(tag, l.size()),
+                    tag & 3 == TAG_RAW,
+                    p as usize + h,
+                )
             });
         }
         unsafe { p.add(h) }
@@ -485,7 +531,11 @@ unsafe impl GlobalAlloc for Counting {
         #[cfg(feature = "heap-accounting-shadow")]
         if tag != TAG_NONE {
             heap_shadow::run(|model| {
-                model.note_free_kind(l.size(), tag & !TAG_OWNED == TAG_RAW, p as usize)
+                model.note_free_kind(
+                    observed_request(tag, l.size()),
+                    tag & 3 == TAG_RAW,
+                    p as usize,
+                )
             });
         }
     }
@@ -516,10 +566,10 @@ unsafe impl GlobalAlloc for Counting {
             heap_shadow::run(|model| {
                 model.note_reallocation(
                     p as usize,
-                    l.size(),
+                    observed_request(tag, l.size()),
                     q as usize + h,
-                    new_size,
-                    tag & !TAG_OWNED == TAG_RAW,
+                    observed_request(tag, new_size),
+                    tag & 3 == TAG_RAW,
                 )
             });
         }

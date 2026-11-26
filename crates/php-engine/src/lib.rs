@@ -9,6 +9,7 @@ pub mod array;
 mod array_storage;
 pub mod builtins;
 pub mod bundle;
+pub mod byte_buffer;
 pub mod class;
 pub mod compile;
 mod compiled_cache;

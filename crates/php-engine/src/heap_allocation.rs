@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // Transitional compatibility amount: the former 64-byte Reference plus its
 // 16-byte Rc header. This is the existing model's request, not sizeof(zend_reference).
 const REFERENCE_REQUEST: usize = 80;
-// The existing Rc<Vec<u8>> allocation: Vec (24) plus its Rc header (16).
-const STRING_HEADER_REQUEST: usize = 40;
+// Preserve the original Rc<Vec<u8>> request; buffer provenance is Rust metadata.
+pub(crate) const STRING_HEADER_REQUEST: usize = 40;
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
@@ -111,6 +111,53 @@ fn epoch() -> u64 {
 
 pub(crate) fn reset_request() {
     EPOCH.with(|epoch| epoch.set(next_epoch()));
+}
+
+/// Buffer provenance travels with the Vec, including across string transfers.
+/// Zero denotes a pre-existing Vec still observed by Counting. Excluded buffers
+/// retain that provenance when grown outside a compiler pause.
+pub(crate) struct BufferAllocation {
+    state: u64,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl BufferAllocation {
+    pub(crate) const fn legacy() -> Self {
+        Self {
+            state: 0,
+            _thread: PhantomData,
+        }
+    }
+    pub(crate) fn new() -> Self {
+        let state = if crate::mem::accounting_paused() {
+            1
+        } else {
+            (epoch() << 8) | if crate::mem::next_is_raw() { 3 } else { 2 }
+        };
+        Self {
+            state,
+            _thread: PhantomData,
+        }
+    }
+    pub(crate) fn physical_scope(&self) -> crate::mem::OwnedAllocationScope {
+        crate::mem::owned_allocation_scope(self.state > 1)
+    }
+    fn active(&self) -> bool {
+        self.state > 1 && self.state >> 8 == epoch()
+    }
+    pub(crate) fn changed(&self, old: usize, old_size: usize, new: usize, new_size: usize) {
+        if !self.active() || old_size == new_size {
+            return;
+        }
+        let raw = self.state & 255 == 3;
+        if old_size == 0 {
+            crate::mem::note_alloc_kind(new_size, raw, new);
+        } else if new_size == 0 {
+            crate::mem::note_free_kind(old_size, raw, old);
+        } else {
+            crate::mem::note_reallocation(old, old_size, new, new_size, raw);
+        }
+    }
 }
 
 impl Drop for Allocation {
@@ -229,7 +276,7 @@ impl StringAllocation {
         self.epoch != [0; 7]
     }
     pub(crate) fn physical_scope(&self) -> crate::mem::OwnedAllocationScope {
-        crate::mem::owned_allocation_scope(self.is_tracked())
+        crate::mem::owned_string_header_scope(self.is_tracked())
     }
     pub(crate) fn arm(&mut self) {
         if self.is_tracked() {
