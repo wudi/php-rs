@@ -74,7 +74,7 @@ use super::{
     cache::{self, Cache, CachePaths},
     constraint::Constraint,
     download, git_source, lockfile, metadata, path_repository, platform_install, preference,
-    repository,
+    progress, repository,
     scripts::Scripts,
     transaction, update, version,
 };
@@ -89,6 +89,9 @@ pub(super) struct Options {
     pub(super) no_scripts: bool,
     pub(super) no_plugins: bool,
     pub(super) no_interaction: bool,
+    pub(super) no_progress: bool,
+    pub(super) no_ansi: bool,
+    pub(super) quiet: bool,
     no_autoloader: bool,
     autoload: autoload::Options,
     pub(super) no_cache: bool,
@@ -195,7 +198,7 @@ impl Package {
 
 pub(super) fn help() {
     println!(
-        "Usage: php-rs composer install [--working-dir DIR] [--no-dev] [--no-autoloader] [--dry-run] [--audit] [--audit-format FORMAT]"
+        "Usage: php-rs composer install [--working-dir DIR] [--no-dev] [--no-autoloader] [--no-progress] [--dry-run] [--audit] [--audit-format FORMAT]"
     );
 }
 
@@ -213,6 +216,7 @@ pub(super) fn run_in_project(
     mut options: Options,
     no_blocking: bool,
 ) -> Result<ExitCode> {
+    let _progress_scope = progress::enter(options.progress_settings());
     let manifest_path = options.project_manifest(root);
     let source = fs::read(&manifest_path)?;
     let mut manifest = json_from_bytes(&manifest_path, &source)?;
@@ -260,6 +264,15 @@ pub(super) fn run_in_project(
 }
 
 impl Options {
+    pub(super) fn progress_settings(&self) -> progress::Settings {
+        progress::Settings {
+            no_progress: self.no_progress,
+            no_ansi: self.no_ansi,
+            quiet: self.quiet,
+            verbose: self.verbose,
+        }
+    }
+
     pub(super) fn project_manifest(&self, root: &Path) -> PathBuf {
         self.manifest_path
             .clone()
@@ -353,6 +366,7 @@ pub(super) fn install_locked(
     post_event: &str,
     committed: Option<&Cell<bool>>,
 ) -> Result<ExitCode> {
+    let _progress_scope = progress::enter(options.progress_settings());
     let project_manifest = options.project_manifest(root);
     options.autoload.manifest_path = Some(project_manifest.clone());
     let resolved_root =
@@ -651,20 +665,20 @@ pub(super) fn install_locked(
     {
         report_abandoned(lock, &options);
         let violations = if !options.no_autoloader && !scripts.has_listener("pre-autoload-dump")? {
-            report_autoload(&options);
-            Some(
-                autoload::write(
-                    root,
-                    &vendor,
-                    &vendor_dir,
-                    manifest,
-                    &packages,
-                    !options.no_dev,
-                    &options.platform_filter,
-                    &options.autoload,
-                )?
-                .psr_violations,
-            )
+            let spinner = start_autoload_progress(&options);
+            let violations = autoload::write(
+                root,
+                &vendor,
+                &vendor_dir,
+                manifest,
+                &packages,
+                !options.no_dev,
+                &options.platform_filter,
+                &options.autoload,
+            )?
+            .psr_violations;
+            finish_autoload_progress(spinner, &options);
+            Some(violations)
         } else {
             None
         };
@@ -870,8 +884,8 @@ pub(super) fn install_locked(
         && !scripts.has_listener("pre-autoload-dump")?;
     report_abandoned(lock, &options);
     let write_autoload = |location| -> Result<bool> {
-        report_autoload(&options);
-        Ok(autoload::write_to(
+        let spinner = start_autoload_progress(&options);
+        let violations = autoload::write_to(
             root,
             location,
             &staging,
@@ -882,7 +896,9 @@ pub(super) fn install_locked(
             &options.platform_filter,
             &options.autoload,
         )?
-        .psr_violations)
+        .psr_violations;
+        finish_autoload_progress(spinner, &options);
+        Ok(violations)
     };
     let mut finish_package_operations = || {
         for (op, data) in &custom_ops {
@@ -960,13 +976,17 @@ fn finish_install(
         let violations = if let Some(violations) = violations {
             violations
         } else {
-            report_autoload(options);
+            if !progress::is_active() {
+                report_autoload(options);
+            }
             let status =
                 scripts.dispatch_autoload("pre-autoload-dump", options.autoload.optimize)?;
             if status != ExitCode::SUCCESS {
                 return Ok(status);
             }
-            autoload::write(
+            let spinner = (options.reinstall.is_none() && progress::is_active())
+                .then(|| progress::Spinner::start(autoload_label(options, false)));
+            let violations = autoload::write(
                 root,
                 vendor,
                 vendor_dir,
@@ -976,7 +996,9 @@ fn finish_install(
                 &options.platform_filter,
                 &options.autoload,
             )?
-            .psr_violations
+            .psr_violations;
+            finish_autoload_progress(spinner, options);
+            violations
         };
         let status = scripts.dispatch_autoload("post-autoload-dump", options.autoload.optimize)?;
         if status != ExitCode::SUCCESS {
@@ -1003,13 +1025,36 @@ fn finish_install(
     )
 }
 
+fn autoload_label(options: &Options, past_tense: bool) -> &'static str {
+    match (options.autoload.optimize, past_tense) {
+        (true, false) => "Generating optimized autoload files",
+        (false, false) => "Generating autoload files",
+        (true, true) => "Generated optimized autoload files",
+        (false, true) => "Generated autoload files",
+    }
+}
+
+fn start_autoload_progress(options: &Options) -> Option<progress::Spinner> {
+    if options.reinstall.is_some() {
+        return None;
+    }
+    if progress::is_active() {
+        Some(progress::Spinner::start(autoload_label(options, false)))
+    } else {
+        report_autoload(options);
+        None
+    }
+}
+
+fn finish_autoload_progress(spinner: Option<progress::Spinner>, options: &Options) {
+    if let Some(spinner) = spinner {
+        spinner.finish_with(autoload_label(options, true));
+    }
+}
+
 fn report_autoload(options: &Options) {
     if options.reinstall.is_none() {
-        if options.autoload.optimize {
-            eprintln!("Generating optimized autoload files");
-        } else {
-            eprintln!("Generating autoload files");
-        }
+        eprintln!("{}", autoload_label(options, false));
     }
 }
 
@@ -1136,7 +1181,10 @@ pub(super) fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<
                 prefer_install = Some(preference::Mode::parse(&arg["--prefer-install=".len()..])?);
             }
             Some("--no-interaction" | "-n") => options.no_interaction = true,
-            Some("--no-progress" | "--no-ansi") => {}
+            Some("--no-progress") => options.no_progress = true,
+            Some("--no-ansi") => options.no_ansi = true,
+            Some("--ansi") => options.no_ansi = false,
+            Some("--quiet" | "-q") => options.quiet = true,
             Some("--working-dir" | "-d") => {
                 options.directory = args.next().ok_or("missing working directory")?.into();
             }
@@ -1400,13 +1448,19 @@ pub(super) fn locked_packages(
     Ok(packages)
 }
 
-pub(super) fn report_tree_restore(package: &Package) {
-    eprintln!(
+pub(super) fn report_tree_restore(package: &Package, progress: Option<&progress::PackageProgress>) {
+    let line = format!(
         "  - Installing {} ({}): Restoring cached archive",
         package.name, package.version
     );
+    if let Some(progress) = progress {
+        progress.println(line);
+    } else {
+        eprintln!("{line}");
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn extract_package(
     package: &Package,
     archive: &Path,
@@ -1415,16 +1469,22 @@ pub(super) fn extract_package(
     trees: Option<&super::tree_cache::TreeCache>,
     slots: &download::ExtractionSlots,
     report: bool,
+    progress: Option<&progress::PackageProgress>,
 ) -> Result<()> {
     let dist_type = package.dist_type();
     if dist_type == "file" {
         let _slot = slots.acquire();
         fs::create_dir_all(destination)?;
         if report {
-            eprintln!(
+            let line = format!(
                 "  - Installing {} ({}): Extracting archive",
                 package.name, package.version
             );
+            if let Some(progress) = progress {
+                progress.println(line);
+            } else {
+                eprintln!("{line}");
+            }
         }
         let filename = dist_url_basename(&package.url);
         let target = destination.join(filename);
@@ -1452,7 +1512,7 @@ pub(super) fn extract_package(
         && cache.restore(key, destination, work)
     {
         if report {
-            report_tree_restore(package);
+            report_tree_restore(package, progress);
         }
         return Ok(());
     }
@@ -1461,10 +1521,15 @@ pub(super) fn extract_package(
     let _slot = slots.acquire();
     fs::create_dir_all(destination.parent().expect("package has a vendor"))?;
     if report {
-        eprintln!(
+        let line = format!(
             "  - Installing {} ({}): Extracting archive",
             package.name, package.version
         );
+        if let Some(progress) = progress {
+            progress.println(line);
+        } else {
+            eprintln!("{line}");
+        }
     }
     let extracted = tempfile::tempdir_in(work)?;
     let payload = extracted.path().join("contents");
@@ -1628,7 +1693,7 @@ fn install_early_wave(
     for package in local {
         path_repository::install(root, vendor, Some(&staging), package)?;
     }
-    download::install_with_hooks(
+    download::install_with_hooks_labeled(
         &remote,
         work.path(),
         root,
@@ -1638,6 +1703,7 @@ fn install_early_wave(
         cache.as_ref(),
         git_cache.as_ref(),
         Some(scripts),
+        Some(("Installing plugins", "Installed plugins")),
     )?;
     binary::install(
         root,

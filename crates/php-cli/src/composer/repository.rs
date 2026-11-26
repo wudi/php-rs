@@ -875,6 +875,7 @@ fn load_reachable(
         .collect();
     // Each dependency level is batched before loading the next level. A
     // package may be reached through multiple version ranges and is fetched once.
+    let meta_progress = super::progress::MetadataProgress::start();
     while !pending.is_empty() {
         let mut required = BTreeMap::<String, Vec<Constraint>>::new();
         for (name, range) in pending.drain(..) {
@@ -908,9 +909,17 @@ fn load_reachable(
                     }
                 }
                 let (names, requests): (Vec<_>, Vec<_>) = jobs.into_iter().unzip();
-                for ((name, dev), response) in names
-                    .into_iter()
-                    .zip(client.includes(&requests, lazy.cache.as_deref())?)
+                let named_requests: Vec<(&str, &Index)> = names
+                    .iter()
+                    .zip(&requests)
+                    .map(|((name, _), req)| (name.as_str(), req))
+                    .collect();
+                for ((name, dev), response) in
+                    names.into_iter().zip(client.includes_with_progress(
+                        &named_requests,
+                        lazy.cache.as_deref(),
+                        &meta_progress,
+                    )?)
                 {
                     if lazy.advisories && !dev {
                         if let Some(entries) = response["security-advisories"].as_array() {
@@ -1004,6 +1013,7 @@ fn load_reachable(
             }
         }
     }
+    meta_progress.finish();
     for (repository_id, repo) in repositories.iter().enumerate() {
         let Some(api) = &repo.advisory_api else {
             continue;
@@ -2076,6 +2086,19 @@ impl Client {
 
     fn includes(&self, indexes: &[Index], cache: Option<&Path>) -> Result<Vec<Value>> {
         self.parallel(indexes, |request, index| self.index(request, index, cache))
+    }
+
+    fn includes_with_progress(
+        &self,
+        indexes: &[(&str, &Index)],
+        cache: Option<&Path>,
+        progress: &super::progress::MetadataProgress,
+    ) -> Result<Vec<Value>> {
+        self.parallel(indexes, |request, (name, index)| {
+            let value = self.index(request, index, cache)?;
+            progress.record_package(name);
+            Ok(value)
+        })
     }
 
     fn parallel<T: Sync, R: Send>(

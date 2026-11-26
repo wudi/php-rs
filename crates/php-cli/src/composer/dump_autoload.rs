@@ -21,6 +21,10 @@ struct Options {
     no_dev: bool,
     no_scripts: bool,
     no_plugins: bool,
+    no_progress: bool,
+    no_ansi: bool,
+    quiet: bool,
+    verbose: bool,
     autoload: autoload::Options,
     platform: Filter,
 }
@@ -29,6 +33,12 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     let Some(mut options) = parse_options(args)? else {
         return Ok(ExitCode::SUCCESS);
     };
+    let _progress_scope = super::progress::enter(super::progress::Settings {
+        no_progress: options.no_progress,
+        no_ansi: options.no_ansi,
+        quiet: options.quiet,
+        verbose: options.verbose,
+    });
     let root = options.directory.canonicalize()?;
     let manifest_file = super::manifest_path(&root);
     let source = fs::read(&manifest_file)?;
@@ -125,6 +135,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     if status != ExitCode::SUCCESS {
         return Ok(status);
     }
+    let spinner = super::progress::Spinner::start(format!("Generating {description}"));
     let report = autoload::write(
         &root,
         &vendor,
@@ -135,6 +146,7 @@ pub(super) fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         &options.platform,
         &options.autoload,
     )?;
+    spinner.clear();
     drop(lock);
     if !options.autoload.dry_run {
         let status = scripts.dispatch_autoload("post-autoload-dump", options.autoload.optimize)?;
@@ -272,7 +284,12 @@ fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<Option<Opti
             Some(arg) if arg.starts_with("--working-dir=") => {
                 options.directory = arg["--working-dir=".len()..].into();
             }
-            Some("--no-interaction" | "-n" | "--no-ansi" | "--no-progress" | "--no-cache") => {}
+            Some("--no-interaction" | "-n" | "--no-cache") => {}
+            Some("--no-progress") => options.no_progress = true,
+            Some("--no-ansi") => options.no_ansi = true,
+            Some("--ansi") => options.no_ansi = false,
+            Some("--quiet" | "-q") => options.quiet = true,
+            Some("-v" | "-vv" | "-vvv" | "--verbose") => options.verbose = true,
             _ => {
                 return Err(format!(
                     "unsupported dump-autoload option: {}",

@@ -43,6 +43,7 @@ def main():
         verify_interactive_plugin_auth(root, official, native, env)
         verify_diagnose_and_cache_gc(root, official, native, env)
         verify_real_world_framework_regressions(root, official, native, php_rs_bin, env)
+        verify_indicatif_progress_bar(root, native, env)
         print("ALL FULL PARITY CHECKS PASSED!")
 
 
@@ -1473,6 +1474,205 @@ class Plugin implements PluginInterface, EventSubscriberInterface
         srv.shutdown()
 
     print("11. Real-world framework regressions (break(2), rc/dev-X/branch constraints, Filesystem/Bound/Cache/JsonManipulator, v2 obj) matched")
+
+
+def verify_indicatif_progress_bar(root, native, env):
+    import fcntl
+    import pty
+    import re
+    import select
+    import struct
+    import termios
+
+    base = root / "indicatif-progress"
+    base.mkdir()
+
+    def make_zip_bytes(pkg_name, size_kb=64):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as zf:
+            zf.writestr(f"{pkg_name}/composer.json", json.dumps({"name": pkg_name, "version": "1.0.0"}))
+            zf.writestr(f"{pkg_name}/src/Blob.php", "<?php\n// " + ("A" * (size_kb * 1024)))
+        return buf.getvalue()
+
+    zips = {f"prog/pkg-{i}": make_zip_bytes(f"prog/pkg-{i}", 64) for i in range(4)}
+
+    class ThrottledRepo(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/packages.json":
+                body = json.dumps({"metadata-url": "/p2/%package%.json"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path.startswith("/p2/") and self.path.endswith(".json"):
+                pkg = self.path[4:-5]
+                if pkg not in zips:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                time.sleep(0.03)
+                body = json.dumps(
+                    {
+                        "packages": {
+                            pkg: [
+                                {
+                                    "name": pkg,
+                                    "version": "1.0.0",
+                                    "dist": {
+                                        "type": "zip",
+                                        "url": f"http://127.0.0.1:{self.server.server_address[1]}/dist/{pkg}.zip",
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path.startswith("/dist/") and self.path.endswith(".zip"):
+                pkg = self.path[6:-4]
+                data = zips[pkg]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                for off in range(0, len(data), 16384):
+                    self.wfile.write(data[off : off + 16384])
+                    self.wfile.flush()
+                    time.sleep(0.03)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    def run_pty(cmd, cwd, extra_env=None, timeout=30):
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        run_env = {k: v for k, v in env.items() if k not in ("COMPOSER_DISABLE_NETWORK", "NO_COLOR", "COMPOSER_NO_PROGRESS", "PHP_RS_COMPOSER_PROGRESS")}
+        run_env["TERM"] = "xterm-256color"
+        if extra_env:
+            run_env.update(extra_env)
+        proc = subprocess.Popen(cmd, cwd=cwd, env=run_env, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+        os.close(slave)
+        chunks = []
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                r, _, _ = select.select([master], [], [], 0.1)
+                if r:
+                    try:
+                        data = os.read(master, 8192)
+                        if not data:
+                            break
+                        chunks.append(data)
+                    except OSError:
+                        break
+                elif proc.poll() is not None:
+                    while True:
+                        r2, _, _ = select.select([master], [], [], 0.05)
+                        if not r2:
+                            break
+                        try:
+                            data = os.read(master, 8192)
+                            if not data:
+                                break
+                            chunks.append(data)
+                        except OSError:
+                            break
+                    break
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    raise TimeoutError(f"PTY command timed out: {cmd}")
+        finally:
+            os.close(master)
+        return proc.wait(), b"".join(chunks).decode("utf-8", "replace")
+
+    ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+    color_re = re.compile(r"\x1b\[[0-9;]*m")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ThrottledRepo)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        proj = base / "proj"
+        proj.mkdir()
+        (proj / "composer.json").write_text(
+            json.dumps(
+                {
+                    "name": "fixture/progress-app",
+                    "require": {f"prog/pkg-{i}": "^1.0" for i in range(4)},
+                    "config": {"secure-http": False},
+                    "repositories": [
+                        {"packagist.org": False},
+                        {"type": "composer", "url": f"http://127.0.0.1:{port}"},
+                    ],
+                }
+            )
+        )
+        cache_env = {"COMPOSER_CACHE_DIR": str(proj / "cache")}
+
+        # 1. Cold PTY update: metadata spinner, solver spinner, main bar + child download bars, autoload spinner
+        rc, out = run_pty([*native, "update", "--no-audit", "--no-interaction"], proj, cache_env)
+        assert rc == 0, out
+        plain = ansi_re.sub("", out)
+        assert "Resolved metadata for 4 packages" in plain, plain
+        assert "Resolved 4 dependencies" in plain, plain
+        assert "Installing" in plain and "━" in plain and "↓" in plain, plain
+        assert "Installed 4 packages" in plain and "downloaded" in plain, plain
+        assert "Generated autoload files" in plain, plain
+        assert "Extracting archive" not in plain, plain
+
+        # 2. Warm cached PTY install
+        shutil.rmtree(proj / "vendor")
+        rc, out = run_pty([*native, "install", "--no-interaction"], proj, cache_env)
+        assert rc == 0, out
+        assert "Installed 4 packages (all cached)" in ansi_re.sub("", out), out
+
+        # 3. PTY with --no-progress -> classic plain lines
+        shutil.rmtree(proj / "vendor")
+        rc, out = run_pty([*native, "install", "--no-progress", "--no-interaction"], proj, cache_env)
+        assert rc == 0, out
+        assert "━" not in out and "✓" not in out, out
+        assert "Restoring cached archive" in out or "Extracting archive" in out, out
+
+        # 4. PTY with --no-ansi -> zero ANSI escape codes
+        shutil.rmtree(proj / "vendor")
+        rc, out = run_pty([*native, "install", "--no-ansi", "--no-interaction"], proj, cache_env)
+        assert rc == 0, out
+        assert "\x1b[" not in out, repr(out)
+
+        # 5. PTY with NO_COLOR=1 -> progress bars active, zero SGR color escapes
+        shutil.rmtree(proj / "vendor")
+        rc, out = run_pty([*native, "install", "--no-interaction"], proj, {**cache_env, "NO_COLOR": "1"})
+        assert rc == 0, out
+        assert not color_re.search(out), repr(out)
+        assert "Installed 4 packages (all cached)" in ansi_re.sub("", out), out
+
+        # 6. PTY with -v -> both progress bar summary and per-package lines
+        shutil.rmtree(proj / "vendor")
+        rc, out = run_pty([*native, "install", "-v", "--no-interaction"], proj, cache_env)
+        assert rc == 0, out
+        plain_v = ansi_re.sub("", out)
+        assert "Installed 4 packages (all cached)" in plain_v, plain_v
+        assert "prog/pkg-0" in plain_v, plain_v
+
+        # 7. Non-TTY pipe -> zero progress bar / zero ANSI escapes
+        shutil.rmtree(proj / "vendor")
+        pipe_env = {k: v for k, v in env.items() if k != "COMPOSER_DISABLE_NETWORK"}
+        pipe_env.update(cache_env)
+        res = run_cmd([*native, "install", "--no-interaction"], proj, pipe_env)
+        assert "\x1b[" not in res.stderr and "━" not in res.stderr and "✓" not in res.stderr, res.stderr
+        assert "Restoring cached archive" in res.stderr or "Extracting archive" in res.stderr, res.stderr
+    finally:
+        srv.shutdown()
+
+    print("12. Modern indicatif progress bars (PTY cold/cached/NO_COLOR/verbose, --no-progress, --no-ansi, pipe) verified")
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ use super::{
     cache::Cache,
     git_source,
     install::{Package, archive_dist, extract_package},
+    progress::{ActiveTransfer, PackageProgress},
     script_callbacks::PreFileDownloadOutcome,
     scripts::Scripts,
     tree_cache::TreeCache,
@@ -102,8 +103,16 @@ pub(super) fn pump_download_events(
     rx: mpsc::Receiver<DownloadEventReq>,
     scripts: &mut Scripts<'_>,
 ) {
+    pump_download_events_with_progress(rx, scripts, None);
+}
+
+fn pump_download_events_with_progress(
+    rx: mpsc::Receiver<DownloadEventReq>,
+    scripts: &mut Scripts<'_>,
+    progress: Option<&PackageProgress>,
+) {
     while let Ok(req) = rx.recv() {
-        match req {
+        let handle = || match req {
             DownloadEventReq::Pre {
                 url,
                 kind,
@@ -135,6 +144,11 @@ pub(super) fn pump_download_events(
                     .map_err(|e| e.to_string());
                 let _ = reply.send(res);
             }
+        };
+        if let Some(progress) = progress {
+            progress.suspend(handle);
+        } else {
+            handle();
         }
     }
 }
@@ -345,7 +359,8 @@ pub(super) fn install(
     cache: Option<&Cache>,
     git_cache: Option<&git_source::Cache>,
 ) -> Result<Vec<String>> {
-    install_packages(
+    let progress = make_progress(packages, vendor, true, None);
+    let result = install_packages(
         packages,
         work,
         None,
@@ -356,9 +371,13 @@ pub(super) fn install(
         git_cache,
         true,
         None,
-    )
+        Some(&progress),
+    )?;
+    progress.finish();
+    Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn install_with_hooks(
     packages: &[&Package],
     work: &Path,
@@ -370,16 +389,37 @@ pub(super) fn install_with_hooks(
     git_cache: Option<&git_source::Cache>,
     scripts: Option<&mut Scripts<'_>>,
 ) -> Result<Vec<String>> {
-    let has_hooks = match scripts {
-        Some(ref s) => {
-            // Checked via mutable borrow below.
-            let _ = s;
-            true
-        }
-        None => false,
-    };
+    install_with_hooks_labeled(
+        packages,
+        work,
+        root,
+        vendor,
+        secure_http,
+        auth,
+        cache,
+        git_cache,
+        scripts,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn install_with_hooks_labeled(
+    packages: &[&Package],
+    work: &Path,
+    root: &Path,
+    vendor: Option<&Path>,
+    secure_http: bool,
+    auth: &Auth,
+    cache: Option<&Cache>,
+    git_cache: Option<&git_source::Cache>,
+    scripts: Option<&mut Scripts<'_>>,
+    label: Option<(&'static str, &'static str)>,
+) -> Result<Vec<String>> {
+    let progress = make_progress(packages, vendor, true, label);
+    let has_hooks = scripts.is_some();
     if !has_hooks {
-        return install_packages(
+        let result = install_packages(
             packages,
             work,
             Some(root),
@@ -390,11 +430,14 @@ pub(super) fn install_with_hooks(
             git_cache,
             true,
             None,
-        );
+            Some(&progress),
+        )?;
+        progress.finish();
+        return Ok(result);
     }
     let scripts = scripts.unwrap();
     if !scripts.has_download_listeners()? {
-        return install_packages(
+        let result = install_packages(
             packages,
             work,
             Some(root),
@@ -405,11 +448,15 @@ pub(super) fn install_with_hooks(
             git_cache,
             true,
             None,
-        );
+            Some(&progress),
+        )?;
+        progress.finish();
+        return Ok(result);
     }
     let (tx, rx) = mpsc::channel();
     let client = DownloadHookClient { tx };
-    thread::scope(|scope| {
+    let progress_ref = &progress;
+    let result = thread::scope(|scope| -> Result<Vec<String>> {
         let runner = thread::Builder::new().spawn_scoped(scope, move || {
             let result = install_packages(
                 packages,
@@ -422,17 +469,37 @@ pub(super) fn install_with_hooks(
                 git_cache,
                 true,
                 Some(&client),
+                Some(progress_ref),
             )
             .map_err(|e| e.to_string());
             drop(client);
             result
         })?;
-        pump_download_events(rx, scripts);
+        pump_download_events_with_progress(rx, scripts, Some(progress_ref));
         runner
             .join()
             .map_err(|_| "package download coordinator panicked")?
             .map_err(Into::into)
-    })
+    })?;
+    progress.finish();
+    Ok(result)
+}
+
+fn make_progress(
+    packages: &[&Package],
+    vendor: Option<&Path>,
+    report: bool,
+    label: Option<(&'static str, &'static str)>,
+) -> PackageProgress {
+    let (action, action_past) = label.unwrap_or(if vendor.is_some() {
+        ("Installing", "Installed")
+    } else {
+        ("Downloading", "Downloaded")
+    });
+    let single_label =
+        (packages.len() == 1).then(|| format!("{} ({})", packages[0].name, packages[0].version));
+    let count = if report { packages.len() } else { 0 };
+    PackageProgress::start(action, action_past, count, single_label)
 }
 
 pub(super) fn prepare_comparison(
@@ -454,6 +521,7 @@ pub(super) fn prepare_comparison(
         None,
         false,
         None,
+        None,
     )?;
     Ok(())
 }
@@ -470,10 +538,12 @@ fn install_packages(
     git_cache: Option<&git_source::Cache>,
     report: bool,
     hook: Option<&DownloadHookClient>,
+    progress: Option<&PackageProgress>,
 ) -> Result<Vec<String>> {
     if packages.is_empty() {
         return Ok(Vec::new());
     }
+    let show_item_lines = report && progress.is_none_or(PackageProgress::show_item_lines);
     let limit = env::var("COMPOSER_MAX_PARALLEL_HTTP")
         .ok()
         .and_then(|value| value.trim().parse::<i32>().ok())
@@ -512,6 +582,8 @@ fn install_packages(
                             delayed.transfer
                         } else {
                             if let Some(source) = &package.git {
+                                let _git_transfer = progress
+                                    .map(|p| p.begin_transfer(&package.name, &package.version));
                                 match source.prepare(
                                     transport.secure_http,
                                     transport.offline,
@@ -531,9 +603,14 @@ fn install_packages(
                                                     format!("{}: {error}", package.name)
                                                 })?;
                                         }
+                                        drop(_git_transfer);
+                                        if let Some(progress) = progress {
+                                            progress.complete_git(&package.name);
+                                        }
                                         continue;
                                     }
                                     Err(error) => {
+                                        drop(_git_transfer);
                                         let failure = format!(
                                             "Failed to download {} from source: {error}",
                                             package.name
@@ -541,8 +618,13 @@ fn install_packages(
                                         if !package.metadata.get("dist").is_some_and(archive_dist) {
                                             return Err(failure.into());
                                         }
-                                        eprintln!("    {failure}");
-                                        eprintln!("    Now trying to download from dist");
+                                        if let Some(progress) = progress {
+                                            progress.println(format!("    {failure}"));
+                                            progress.println("    Now trying to download from dist");
+                                        } else {
+                                            eprintln!("    {failure}");
+                                            eprintln!("    Now trying to download from dist");
+                                        }
                                         dist_fallbacks.push(package.name.clone());
                                     }
                                 }
@@ -575,8 +657,11 @@ fn install_packages(
                                     (cache, &trees, destination.as_deref())
                                     && cache.restore_tree(package, cache_key, trees, dest, work)
                                 {
-                                    if report {
-                                        super::install::report_tree_restore(package);
+                                    if show_item_lines {
+                                        super::install::report_tree_restore(package, progress);
+                                    }
+                                    if let Some(progress) = progress {
+                                        progress.complete_cached(&package.name);
                                     }
                                     continue 'jobs;
                                 }
@@ -601,11 +686,15 @@ fn install_packages(
                                             dest,
                                             trees.as_ref(),
                                             &slots,
-                                            report,
+                                            show_item_lines,
+                                            progress,
                                         )
                                     });
                                     std::fs::remove_file(&archive)?;
                                     if extracted.is_ok() {
+                                        if let Some(progress) = progress {
+                                            progress.complete_cached(&package.name);
+                                        }
                                         continue 'jobs;
                                     }
                                     if transport.offline
@@ -615,37 +704,57 @@ fn install_packages(
                                     }
                                 }
                                 transfer.checked_cache = true;
-                                if vendor.is_none() {
-                                    eprintln!(
+                                if vendor.is_none() && show_item_lines {
+                                    let line = format!(
                                         "  - Downloading {} ({})",
                                         package.name, package.version
                                     );
+                                    if let Some(progress) = progress {
+                                        progress.println(line);
+                                    } else {
+                                        eprintln!("{line}");
+                                    }
                                 }
                             }
                             let request = match &mut request {
                                 Some(request) => request,
                                 slot @ None => slot.insert(http_request()?),
                             };
+                            let mut active_transfer = progress
+                                .map(|p| p.begin_transfer(&package.name, &package.version));
                             let (cache_key, final_url) = match fetch(
-                                request, &archive, package, &transport, &queue, transfer,
+                                request,
+                                &archive,
+                                package,
+                                &transport,
+                                &queue,
+                                transfer,
+                                active_transfer.as_mut(),
                             )
                             .map_err(|error| format!("{}: {error}", package.name))?
                             {
                                 Fetch::Complete(cache_key, final_url) => (cache_key, final_url),
                                 Fetch::Delayed(delayed) => {
+                                    drop(active_transfer);
                                     job.delayed = Some(delayed);
                                     continue 'jobs;
                                 }
                                 Fetch::Failed(mut failed, error) => {
+                                    drop(active_transfer);
                                     if !failed.advance() {
                                         return Err(format!("{}: {error}", package.name).into());
                                     }
                                     let _ = std::fs::remove_file(&archive);
                                     if report {
-                                        eprintln!(
+                                        let line = format!(
                                             "    Failed downloading {}, trying the next URL ({error})",
                                             package.name
                                         );
+                                        if let Some(progress) = progress {
+                                            progress.println(line);
+                                        } else {
+                                            eprintln!("{line}");
+                                        }
                                     }
                                     transfer = failed;
                                     continue;
@@ -662,6 +771,9 @@ fn install_packages(
                                 )?;
                             }
                             if let Some(dest) = destination.as_deref() {
+                                if let Some(active) = active_transfer.as_mut() {
+                                    active.set_extracting();
+                                }
                                 extract_package(
                                     package,
                                     &archive,
@@ -669,12 +781,17 @@ fn install_packages(
                                     dest,
                                     trees.as_ref(),
                                     &slots,
-                                    report,
+                                    show_item_lines,
+                                    progress,
                                 )?;
                             }
+                            drop(active_transfer);
                             if !cache.is_some_and(|cache| cache.store(package, &cache_key, &archive))
                             {
                                 let _ = std::fs::remove_file(archive);
+                            }
+                            if let Some(progress) = progress {
+                                progress.complete_downloaded(&package.name);
                             }
                             break;
                         }
@@ -871,8 +988,12 @@ fn fetch(
     transport: &Transport<'_>,
     queue: &Queue,
     mut transfer: Transfer,
+    mut active_progress: Option<&mut ActiveTransfer<'_>>,
 ) -> Result<Fetch> {
     loop {
+        if let Some(active) = active_progress.as_deref_mut() {
+            active.reset_attempt();
+        }
         let url = transfer.url();
         if !(url.starts_with("https://")
             || (!transport.secure_http && url.starts_with("http://"))
@@ -925,16 +1046,27 @@ fn fetch(
             request.http_headers(headers)?;
         }
         request.url(url)?;
+        let header_content_length = std::cell::Cell::new(None);
+        let mut active_ref = active_progress.as_deref_mut();
+        let mut applied_length = false;
         let result = {
             let mut transfer = request.transfer();
             transfer.header_function(|line| {
                 if line.starts_with(b"HTTP/") {
                     retry_after = None;
+                    header_content_length.set(None);
                 } else if line
                     .get(..12)
                     .is_some_and(|name| name.eq_ignore_ascii_case(b"retry-after:"))
                 {
                     retry_after = parse_retry_after(&line[12..]);
+                } else if line
+                    .get(..15)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(b"content-length:"))
+                    && let Ok(text) = std::str::from_utf8(&line[15..])
+                    && let Ok(len) = text.trim().parse::<u64>()
+                {
+                    header_content_length.set(Some(len));
                 }
                 true
             })?;
@@ -945,6 +1077,15 @@ fn fetch(
                 }
                 if let Some(digest) = &mut digest {
                     digest.update(data);
+                }
+                if let Some(active) = active_ref.as_deref_mut() {
+                    if !applied_length {
+                        applied_length = true;
+                        if let Some(len) = header_content_length.get() {
+                            active.set_total_bytes(len);
+                        }
+                    }
+                    active.add_written_bytes(data.len() as u64);
                 }
                 Ok(data.len())
             })?;

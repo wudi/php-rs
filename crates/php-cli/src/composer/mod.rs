@@ -33,6 +33,7 @@ mod platform;
 mod platform_install;
 mod plugin;
 mod preference;
+mod progress;
 mod refresh;
 mod reinstall;
 mod remove;

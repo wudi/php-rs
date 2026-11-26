@@ -85,6 +85,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
     let Some(mut options) = install::parse_options(install_args.into_iter())? else {
         return Ok(ExitCode::SUCCESS);
     };
+    let _progress_scope = super::progress::enter(options.progress_settings());
     options.audit.for_update(no_audit)?;
     let cwd = options.directory.canonicalize()?;
     let mut root = cwd.clone();

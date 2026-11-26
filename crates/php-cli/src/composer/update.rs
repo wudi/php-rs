@@ -22,7 +22,7 @@ use super::{
     install::{self, json_from_bytes, read_json, valid_package_name},
     lockfile::{self, is_platform},
     platform_install::{Filter, Platform},
-    refresh, repository, require, version,
+    progress, refresh, repository, require, version,
 };
 
 #[derive(Default)]
@@ -309,6 +309,7 @@ pub(super) fn select_project(
     install_options: &install::Options,
     no_blocking: bool,
 ) -> Result<Value> {
+    let _progress_scope = progress::enter(install_options.progress_settings());
     let constraint = Constraint::parse(requirement)
         .ok_or_else(|| format!("invalid project constraint {name} {requirement}"))?;
     let policy = Policy::new(manifest, no_blocking);
@@ -476,6 +477,7 @@ pub(super) fn recommend(
     options: &MutationOptions,
     edit: &mut require::Edit,
 ) -> Result<()> {
+    let _progress_scope = progress::enter(install_options.progress_settings());
     let minimum = manifest["minimum-stability"].as_str().unwrap_or("stable");
     let stability = stability_name(minimum).ok_or("invalid minimum-stability")?;
     let flags = stability_flags(manifest, stability)?;
@@ -559,6 +561,7 @@ fn resolve(
     plugin_source: Option<&[u8]>,
     committed: Option<&Cell<bool>>,
 ) -> Result<ExitCode> {
+    let _progress_scope = progress::enter(install_options.progress_settings());
     let resolved_root =
         super::root_package::enrich(root, manifest, install_options.root_version.as_deref());
     let manifest = resolved_root.as_ref();
@@ -792,7 +795,12 @@ fn resolve(
         platform,
         &install_options.platform_filter,
     );
-    eprintln!("Updating dependencies");
+    let solve_spinner = if progress::is_active() {
+        Some(progress::Spinner::start("Resolving dependencies"))
+    } else {
+        eprintln!("Updating dependencies");
+        None
+    };
     let result = solver
         .root
         .conflicts
@@ -815,6 +823,9 @@ fn resolve(
             },
         );
     if let Err(failure) = result {
+        if let Some(spinner) = solve_spinner {
+            spinner.clear();
+        }
         report_solve_failure(
             &failure,
             &solver,
@@ -823,6 +834,15 @@ fn resolve(
             &skipped_stability,
         );
         return Ok(ExitCode::from(2));
+    }
+    if let Some(spinner) = solve_spinner {
+        let count = state.selected.len();
+        let noun = if count == 1 {
+            "dependency"
+        } else {
+            "dependencies"
+        };
+        spinner.finish_with(format!("Resolved {count} {noun}"));
     }
     let production = solver.production(&state);
     let mut packages = Vec::new();
