@@ -256,6 +256,75 @@ impl Constraint {
             })
     }
 
+    pub(super) fn bounds(&self) -> (Option<(String, bool)>, Option<(String, bool)>) {
+        let mut lower: Option<Bound> = None;
+        let mut upper: Option<Bound> = None;
+        let mut any_non_empty = false;
+        let mut unbounded_low = false;
+        let mut unbounded_high = false;
+        for interval in &self.0 {
+            if interval.empty {
+                continue;
+            }
+            any_non_empty = true;
+            if let Some(branch) = &interval.branch {
+                let b = Bound {
+                    version: branch.clone(),
+                    inclusive: true,
+                };
+                if lower
+                    .as_ref()
+                    .is_none_or(|prev| compare(&b.version, &prev.version) == Ordering::Less)
+                {
+                    lower = Some(b.clone());
+                }
+                if upper
+                    .as_ref()
+                    .is_none_or(|prev| compare(&b.version, &prev.version) == Ordering::Greater)
+                {
+                    upper = Some(b);
+                }
+                continue;
+            }
+            match &interval.lower {
+                Some(b) => {
+                    if lower.as_ref().is_none_or(|prev| {
+                        let cmp = compare(&b.version, &prev.version);
+                        cmp == Ordering::Less || (cmp == Ordering::Equal && b.inclusive)
+                    }) {
+                        lower = Some(b.clone());
+                    }
+                }
+                None => unbounded_low = true,
+            }
+            match &interval.upper {
+                Some(b) => {
+                    if upper.as_ref().is_none_or(|prev| {
+                        let cmp = compare(&b.version, &prev.version);
+                        cmp == Ordering::Greater || (cmp == Ordering::Equal && b.inclusive)
+                    }) {
+                        upper = Some(b.clone());
+                    }
+                }
+                None => unbounded_high = true,
+            }
+        }
+        if !any_non_empty {
+            return (None, None);
+        }
+        let low = if unbounded_low {
+            None
+        } else {
+            lower.map(|b| (b.version, b.inclusive))
+        };
+        let high = if unbounded_high {
+            None
+        } else {
+            upper.map(|b| (b.version, b.inclusive))
+        };
+        (low, high)
+    }
+
     pub(super) fn lower_version(&self) -> Option<&str> {
         self.0
             .iter()
@@ -355,14 +424,18 @@ fn apply_term(interval: &mut Interval, operator: &str, text: &str) -> Option<()>
     if text.is_empty() || matches!(text, "*" | "x" | "X") {
         return Some(());
     }
+    let is_dev_branch = text
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("dev-"));
     let wildcard = text.trim_end_matches(['*', 'x', 'X', '.']);
-    if wildcard != text {
+    if !is_dev_branch && wildcard != text {
         let parts = numeric_prefix(wildcard)?;
         let lower = next_version(&parts, parts.len())?;
         interval.apply(">=", lower);
         interval.apply("<", next_version(&parts, parts.len() - 1)?);
     } else if matches!(operator, "^" | "~") {
-        let parts = numeric_prefix(text.split(['-', '+']).next()?)?;
+        let base = leading_numeric_part(text.split(['-', '+']).next()?)?;
+        let parts = numeric_prefix(base)?;
         let index = if operator == "^" {
             parts
                 .iter()
@@ -391,6 +464,16 @@ fn lower_version(text: &str) -> Option<String> {
         normalized.push_str("-dev");
     }
     Some(normalized)
+}
+
+fn leading_numeric_part(text: &str) -> Option<&str> {
+    let trimmed = text.strip_prefix(['v', 'V']).unwrap_or(text);
+    let end = trimmed
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'.')
+        .count();
+    let num = trimmed[..end].trim_end_matches('.');
+    (!num.is_empty()).then_some(num)
 }
 
 fn numeric_prefix(text: &str) -> Option<Vec<u64>> {

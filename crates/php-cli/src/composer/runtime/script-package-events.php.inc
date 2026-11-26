@@ -4,8 +4,9 @@ namespace Composer\DependencyResolver\Operation {
 
     interface OperationInterface
     {
-        public function getOperationType(): string;
-        public function show($lock): string;
+        public function getOperationType();
+        public function show(bool $lock);
+        public function __toString();
     }
 
     class InstallOperation implements OperationInterface
@@ -97,15 +98,52 @@ namespace Composer\DependencyResolver {
 
     class Transaction
     {
+        protected array $resultPackageMap = [];
+        private array $operations = [];
+
         public function __construct(
             private array $presentPackages,
             private array $resultPackages,
-            private array $operations = [],
-        ) {}
+            ?array $operations = null,
+        ) {
+            foreach ($resultPackages as $pkg) {
+                if (is_array($pkg) && isset($pkg['package'])) {
+                    $this->resultPackageMap[$pkg['package']->getName()] = $pkg;
+                } elseif ($pkg instanceof \Composer\Package\PackageInterface) {
+                    $this->resultPackageMap[$pkg->getName()] = ['package' => $pkg, 'alias' => null];
+                }
+            }
+            if ($operations !== null) {
+                $this->operations = $operations;
+            } else {
+                $presentByName = [];
+                foreach ($presentPackages as $p) {
+                    if ($p instanceof \Composer\Package\PackageInterface) {
+                        $presentByName[$p->getName()] = $p;
+                    }
+                }
+                foreach ($this->resultPackageMap as $name => $entry) {
+                    $target = $entry['package'];
+                    if (!isset($presentByName[$name])) {
+                        $this->operations[] = new Operation\InstallOperation($target);
+                    } elseif ($presentByName[$name]->getVersion() !== $target->getVersion()) {
+                        $this->operations[] = new Operation\UpdateOperation($presentByName[$name], $target);
+                    }
+                }
+                foreach ($presentByName as $name => $present) {
+                    if (!isset($this->resultPackageMap[$name])) {
+                        $this->operations[] = new Operation\UninstallOperation($present);
+                    }
+                }
+            }
+        }
 
         public function getOperations(): array { return $this->operations; }
         public function getPresentPackages(): array { return $this->presentPackages; }
-        public function getResultPackages(): array { return $this->resultPackages; }
+        public function getResultPackages(): array
+        {
+            return array_values(array_map(static fn($e) => $e['package'], $this->resultPackageMap));
+        }
     }
 }
 
@@ -239,6 +277,34 @@ namespace PhpRs\Composer {
                         new CompleteAliasPackage($package, $entry['alias_normalized'], $entry['alias'])
                     ),
                 };
+            }
+            $composer = ScriptCallbacks::composer();
+            $dispatcher = $composer->getEventDispatcher();
+            if ($dispatcher->hasListeners(\Composer\Installer\InstallerEvents::PRE_OPERATIONS_EXEC)) {
+                $present = self::$repository->getPackages();
+                $resultMap = [];
+                foreach ($present as $p) {
+                    $resultMap[$p->getName()] = ['package' => $p, 'alias' => null];
+                }
+                foreach (self::$operations as $op) {
+                    if ($op instanceof InstallOperation) {
+                        $resultMap[$op->getPackage()->getName()] = ['package' => $op->getPackage(), 'alias' => null];
+                    } elseif ($op instanceof UpdateOperation) {
+                        $resultMap[$op->getTargetPackage()->getName()] = ['package' => $op->getTargetPackage(), 'alias' => null];
+                    } elseif ($op instanceof UninstallOperation) {
+                        unset($resultMap[$op->getPackage()->getName()]);
+                    }
+                }
+                $tx = new \Composer\DependencyResolver\Transaction($present, array_values($resultMap), self::$operations);
+                $event = new \Composer\Installer\InstallerEvent(
+                    \Composer\Installer\InstallerEvents::PRE_OPERATIONS_EXEC,
+                    $composer,
+                    ScriptCallbacks::io(),
+                    true,
+                    true,
+                    $tx,
+                );
+                $dispatcher->dispatch(\Composer\Installer\InstallerEvents::PRE_OPERATIONS_EXEC, $event);
             }
         }
 

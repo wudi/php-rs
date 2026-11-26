@@ -1074,7 +1074,6 @@ fn load_reachable(
 }
 
 fn expand_versions(data: &Value, format: Option<&str>, locked: Option<&str>) -> Result<Vec<Value>> {
-    let versions = data.as_array().ok_or("invalid v2 Composer version list")?;
     let matches = |package: &serde_json::Map<String, Value>, locked: &str| {
         let normalized = package.get("version_normalized").and_then(Value::as_str);
         normalized == Some(locked)
@@ -1087,6 +1086,15 @@ fn expand_versions(data: &Value, format: Option<&str>, locked: Option<&str>) -> 
                     == Some(locked))
     };
     if format.is_none() {
+        let owned: Vec<Value>;
+        let versions: &[Value] = match data {
+            Value::Array(list) => list.as_slice(),
+            Value::Object(map) => {
+                owned = map.values().cloned().collect();
+                owned.as_slice()
+            }
+            _ => return Err("invalid v2 Composer version list".into()),
+        };
         return Ok(if let Some(locked) = locked {
             versions
                 .iter()
@@ -1100,9 +1108,10 @@ fn expand_versions(data: &Value, format: Option<&str>, locked: Option<&str>) -> 
                 .into_iter()
                 .collect()
         } else {
-            versions.clone()
+            versions.to_vec()
         });
     }
+    let versions = data.as_array().ok_or("invalid v2 Composer version list")?;
     if format != Some("composer/2.0") {
         return Err("unsupported Composer metadata minification format".into());
     }
@@ -2383,7 +2392,22 @@ impl Client {
                     }
                     true
                 })?;
-                transfer.perform()?;
+                if let Err(err) = transfer.perform() {
+                    if retries < 2
+                        && (err.is_ssl_connect_error()
+                            || err.is_recv_error()
+                            || err.is_send_error()
+                            || err.is_operation_timedout()
+                            || err.is_couldnt_connect()
+                            || err.is_got_nothing())
+                    {
+                        drop(transfer);
+                        retries += 1;
+                        thread::sleep(Duration::from_millis(150 * retries));
+                        continue;
+                    }
+                    return Err(err.into());
+                }
             }
             match request.response_code()? {
                 0 | 200..=299 => return Ok(Response::Data(body, timestamp)),

@@ -247,6 +247,33 @@ impl Context {
                     }),
                 )
             }
+            "bounds" => {
+                let text = data["constraint"].as_str().unwrap_or_default();
+                let mut map = indexmap::IndexMap::new();
+                if let Some(c) = Constraint::parse(text) {
+                    let (low, high) = c.bounds();
+                    if let Some((ver, inc)) = low {
+                        let mut b = indexmap::IndexMap::new();
+                        b.insert("version".into(), Json::Text(ver));
+                        b.insert("inclusive".into(), Json::Bool(inc));
+                        map.insert("lower".into(), Json::Object(b));
+                    } else {
+                        map.insert("lower".into(), Json::Null);
+                    }
+                    if let Some((ver, inc)) = high {
+                        let mut b = indexmap::IndexMap::new();
+                        b.insert("version".into(), Json::Text(ver));
+                        b.insert("inclusive".into(), Json::Bool(inc));
+                        map.insert("upper".into(), Json::Object(b));
+                    } else {
+                        map.insert("upper".into(), Json::Null);
+                    }
+                } else {
+                    map.insert("lower".into(), Json::Null);
+                    map.insert("upper".into(), Json::Null);
+                }
+                Ok(Json::Object(map))
+            }
             _ => Err(format!("unknown Composer constraint operation {operation}").into()),
         }
     }

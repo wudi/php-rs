@@ -42,6 +42,7 @@ def main():
         verify_cli_commands_and_completion(root, official, native, env)
         verify_interactive_plugin_auth(root, official, native, env)
         verify_diagnose_and_cache_gc(root, official, native, env)
+        verify_real_world_framework_regressions(root, official, native, php_rs_bin, env)
         print("ALL FULL PARITY CHECKS PASSED!")
 
 
@@ -759,12 +760,31 @@ class Plugin implements PluginInterface, Capable, EventSubscriberInterface
         $norm = $fs->normalizePath('a/b/../c');
         $resp = $composer->getLoop()->getHttpDownloader()->get('http://127.0.0.1:{port}/probe');
         $json = $resp->decodeJson();
+        $phpFinder = new \\Symfony\\Component\\Process\\PhpExecutableFinder();
+        $phpBin = $phpFinder->find(false);
+        $proc = new \\Symfony\\Component\\Process\\Process([$phpBin, '-r', 'echo \"proc-ok\";']);
+        $proc->mustRun();
+        $sfFs = new \\Symfony\\Component\\Filesystem\\Filesystem();
+        $sfPath = \\Symfony\\Component\\Filesystem\\Path::canonicalize('foo/bar/../baz');
+        $finder = \\Symfony\\Component\\Finder\\Finder::create()->files()->in(getcwd())->depth('== 0')->name('composer.json');
+        $pe = new \\Composer\\Util\\ProcessExecutor();
+        $peOut = '';
+        $peCode = $pe->execute(\\Composer\\Util\\ProcessExecutor::escape($phpBin) . ' -r ' . \\Composer\\Util\\ProcessExecutor::escape('echo "pe-ok";'), $peOut);
+        $jf = new \\Composer\\Json\\JsonFile('composer.json');
         echo json_encode([
             'matches' => $matches,
             'sat' => $sat,
             'norm' => $norm,
             'http' => $json['hello'] ?? null,
             'local_count' => count($composer->getRepositoryManager()->getLocalRepository()->getPackages()),
+            'php_found' => is_string($phpBin) && $phpBin !== '',
+            'proc_out' => trim($proc->getOutput()),
+            'sf_fs' => $sfFs->exists('composer.json'),
+            'sf_path' => $sfPath,
+            'finder_count' => $finder->count(),
+            'pe_ok' => $peCode === 0 && trim($peOut) === 'pe-ok',
+            'json_name' => $jf->read()['name'] ?? null,
+            'preg_ok' => \\Composer\\Pcre\\Preg::isMatch('/^fixture\\//', $jf->read()['name'] ?? ''),
         ]), "\\n";
     }}
 }}
@@ -837,6 +857,14 @@ class ScriptCmd extends Command
                 "norm": "a/c",
                 "http": "http-downloader",
                 "local_count": 1,
+                "php_found": True,
+                "proc_out": "proc-ok",
+                "sf_fs": True,
+                "sf_path": "foo/baz",
+                "finder_count": 1,
+                "pe_ok": True,
+                "json_name": "fixture/api-app",
+                "preg_ok": True,
             }, (label, data)
 
             # Plugin CommandProvider command listed & executable (full name + abbreviated)
@@ -1227,6 +1255,224 @@ class Plugin implements PluginInterface {
     assert not stale_tar.exists(), "clear-cache --gc should evict expired non-ZIP cache entry"
 
     print("10. Diagnose (active plugins, OpenSSL, proxy, GitHub OAuth) & non-ZIP cache GC matched")
+
+
+def verify_real_world_framework_regressions(root, official, native, php_rs_bin, env):
+    base = root / "framework-regressions"
+    base.mkdir()
+
+    # 1. Parenthesized break(2)/continue(2) (required by phpcs in CakePHP)
+    out = run_cmd(
+        [php_rs_bin, "-r", "while (true) { switch ('s') { case 's': break(2); } } echo 'break2-ok';"],
+        base,
+        env,
+    ).stdout
+    assert out == "break2-ok", out
+
+    # 2. Complex constraints from Mezzio/CakePHP: ^3.0.0rc5, dev-2.0.X@dev, 3.next-dev as 3.5.0
+    #    plus Composer\Util\Filesystem::findShortestPath, Bound/Intervals, RootPackage::setStabilityFlags,
+    #    EventDispatcher::dispatchScript, RepositoryManager::findPackage, Cache, JsonManipulator
+    plugin_zip = base / "fw-reg-plugin.zip"
+    make_zip(
+        plugin_zip,
+        {
+            "pkg/src/Plugin.php": r"""<?php
+namespace FwReg;
+use Composer\Cache;
+use Composer\Composer;
+use Composer\EventDispatcher\EventSubscriberInterface;
+use Composer\IO\IOInterface;
+use Composer\Json\JsonManipulator;
+use Composer\Plugin\PluginInterface;
+use Composer\Repository\InstalledRepository;
+use Composer\Repository\RepositoryFactory;
+use Composer\Repository\RootPackageRepository;
+use Composer\Script\Event;
+use Composer\Script\ScriptEvents;
+use Composer\Semver\Intervals;
+use Composer\Semver\VersionParser;
+use Composer\Util\Filesystem;
+
+class Plugin implements PluginInterface, EventSubscriberInterface
+{
+    public function activate(Composer $composer, IOInterface $io): void {}
+    public function deactivate(Composer $composer, IOInterface $io): void {}
+    public function uninstall(Composer $composer, IOInterface $io): void {}
+
+    public static function getSubscribedEvents(): array
+    {
+        return [
+            ScriptEvents::POST_INSTALL_CMD => 'onPost',
+            ScriptEvents::POST_UPDATE_CMD => 'onPost',
+            'custom-sub-event' => 'onCustom',
+        ];
+    }
+
+    public function onCustom(): void
+    {
+        file_put_contents('sub-event.txt', 'dispatched');
+    }
+
+    public function onPost(Event $event): void
+    {
+        $composer = $event->getComposer();
+        $fs = new Filesystem();
+        $rel = $fs->findShortestPath('/a/b/c/d', '/a/b/x/y', true);
+        $vp = new VersionParser();
+        $c = $vp->parseConstraints('^2.0');
+        $low = $c->getLowerBound();
+        $high = $c->getUpperBound();
+        $compacted = Intervals::compactConstraint($c);
+        $composer->getPackage()->setStabilityFlags(['foo/bar' => 20]);
+        $found = $composer->getRepositoryManager()->findPackage('fw/reg-plugin', '*');
+        $composer->getEventDispatcher()->dispatchScript('custom-sub-event');
+        $cache = new Cache($event->getIO(), getcwd() . '/tmp-cache');
+        $cache->write('k', 'v');
+        $manip = new JsonManipulator('{"name":"x/y"}');
+        $manip->addMainKey('license', 'MIT');
+        $rootRepo = $composer->getPackage()->getRepository() ?? new RootPackageRepository(clone $composer->getPackage());
+        $instRepo = new InstalledRepository([$rootRepo, $composer->getRepositoryManager()->getLocalRepository()]);
+        $providers = $instRepo->findPackagesWithReplacersAndProviders('fw/reg-plugin');
+        $hasDefaultReposFactory = method_exists(RepositoryFactory::class, 'defaultReposWithDefaultManager');
+        file_put_contents('fw-reg.json', json_encode([
+            'rel' => $rel,
+            'low_zero' => $low->isZero(),
+            'low_ver' => $low->getVersion(),
+            'high_inf' => $high->isPositiveInfinity(),
+            'high_ver' => $high->getVersion(),
+            'compact_ok' => $compacted->getLowerBound()->getVersion() === $low->getVersion(),
+            'found' => $found !== null ? $found->getName() : null,
+            'cache' => $cache->read('k'),
+            'manip_mit' => json_decode($manip->getContents(), true)['license'] ?? null,
+            'inst_providers' => array_map(static fn ($p) => $p->getName(), $providers),
+            'has_repo_factory' => $hasDefaultReposFactory,
+        ]));
+    }
+}
+"""
+        },
+    )
+
+    manifest = {
+        "name": "fixture/fw-reg",
+        "require": {
+            "fw/reg-plugin": "^1.0.0rc1 || dev-2.0.X@dev",
+            "fw/branch-edge": "dev-3.next as 3.5.0",
+        },
+        "config": {"allow-plugins": {"fw/reg-plugin": True}},
+        "repositories": [
+            {"packagist.org": False},
+            {
+                "type": "package",
+                "package": [
+                    {
+                        "name": "fw/reg-plugin",
+                        "version": "1.0.0",
+                        "type": "composer-plugin",
+                        "require": {"composer-plugin-api": "^2.0"},
+                        "autoload": {"psr-4": {"FwReg\\": "src/"}},
+                        "extra": {"class": "FwReg\\Plugin"},
+                        "dist": {"type": "zip", "url": plugin_zip.as_uri()},
+                    },
+                    {
+                        "name": "fw/branch-edge",
+                        "version": "dev-3.next",
+                        "type": "metapackage",
+                    },
+                    {
+                        "name": "fw/legacy-pkg",
+                        "version": "1.0.0",
+                        "type": "metapackage",
+                        "require": {"fw/branch-edge": "3.next-dev as 3.5.0"},
+                    },
+                ],
+            },
+        ],
+    }
+
+    flags = ["--no-scripts", "--no-interaction", "--no-ansi"]
+    for label, cmd in (("official", official), ("native", native)):
+        proj = base / label
+        proj.mkdir()
+        (proj / "composer.json").write_text(json.dumps(manifest))
+        run_cmd([*cmd, "update", "--no-audit", *flags], proj, dict(env, COMPOSER_CACHE_DIR=str(proj / "cache")))
+        res = json.loads((proj / "fw-reg.json").read_text())
+        assert res == {
+            "rel": "../../x/y",
+            "low_zero": False,
+            "low_ver": "2.0.0.0-dev",
+            "high_inf": False,
+            "high_ver": "3.0.0.0-dev",
+            "compact_ok": True,
+            "found": "fw/reg-plugin",
+            "cache": "v",
+            "manip_mit": "MIT",
+            "inst_providers": ["fw/reg-plugin"],
+            "has_repo_factory": True,
+        }, (label, res)
+        assert (proj / "sub-event.txt").read_text() == "dispatched", label
+
+    # 3. Object-keyed unminified Composer v2 metadata (wp-packages.org / WPackagist)
+    class V2ObjHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/packages.json":
+                body = json.dumps({"metadata-url": "/p2/%package%.json"}).encode()
+            elif self.path == "/p2/wp-theme/sample.json":
+                body = json.dumps(
+                    {
+                        "packages": {
+                            "wp-theme/sample": {
+                                "1.0": {
+                                    "name": "wp-theme/sample",
+                                    "version": "1.0",
+                                    "type": "metapackage",
+                                }
+                            }
+                        }
+                    }
+                ).encode()
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), V2ObjHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        net_env = {k: v for k, v in env.items() if k != "COMPOSER_DISABLE_NETWORK"}
+        v2_manifest = {
+            "name": "fixture/v2-obj",
+            "require": {"wp-theme/sample": "^1.0"},
+            "config": {"secure-http": False},
+            "repositories": [
+                {"packagist.org": False},
+                {"type": "composer", "url": f"http://127.0.0.1:{port}"},
+            ],
+        }
+        for label, cmd in (("official", official), ("native", native)):
+            proj = base / f"v2-{label}"
+            proj.mkdir()
+            (proj / "composer.json").write_text(json.dumps(v2_manifest))
+            run_cmd(
+                [*cmd, "update", "--no-audit", "--no-plugins", *flags],
+                proj,
+                dict(net_env, COMPOSER_CACHE_DIR=str(proj / "cache")),
+            )
+            lock = json.loads((proj / "composer.lock").read_text())
+            assert [p["name"] for p in lock["packages"]] == ["wp-theme/sample"], (label, lock)
+    finally:
+        srv.shutdown()
+
+    print("11. Real-world framework regressions (break(2), rc/dev-X/branch constraints, Filesystem/Bound/Cache/JsonManipulator, v2 obj) matched")
 
 
 if __name__ == "__main__":

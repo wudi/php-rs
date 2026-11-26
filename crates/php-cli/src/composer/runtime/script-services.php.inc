@@ -1,9 +1,65 @@
 namespace Composer\Semver\Constraint {
+    class Bound
+    {
+        private static ?self $zero = null;
+        private static ?self $positiveInfinity = null;
+
+        public function __construct(private ?string $version, private bool $inclusive) {}
+
+        public static function zero(): self
+        {
+            return self::$zero ??= new self('0.0.0.0-dev', true);
+        }
+
+        public static function positiveInfinity(): self
+        {
+            return self::$positiveInfinity ??= new self(null, false);
+        }
+
+        public function getVersion(): ?string { return $this->version; }
+        public function isInclusive(): bool { return $this->inclusive; }
+        public function isZero(): bool { return $this->version === '0.0.0.0-dev' && $this->inclusive; }
+        public function isPositiveInfinity(): bool { return $this->version === null && !$this->inclusive; }
+
+        public function compareTo(self $other, string $operator): bool
+        {
+            if ($this->isPositiveInfinity()) {
+                return $other->isPositiveInfinity() ? str_contains($operator, '=') : str_starts_with($operator, '>');
+            }
+            if ($other->isPositiveInfinity()) {
+                return str_starts_with($operator, '<');
+            }
+            $cmp = version_compare((string) $this->version, (string) $other->version);
+            if ($cmp === 0) {
+                $cmp = ((int) $this->inclusive) <=> ((int) $other->inclusive);
+            }
+            return match ($operator) {
+                '<' => $cmp < 0,
+                '<=' => $cmp <= 0,
+                '>' => $cmp > 0,
+                '>=' => $cmp >= 0,
+                '==', '=' => $cmp === 0,
+                '!=', '<>' => $cmp !== 0,
+                default => false,
+            };
+        }
+
+        public function __toString(): string
+        {
+            if ($this->isPositiveInfinity()) {
+                return 'positive infinity';
+            }
+            return ($this->inclusive ? '[' : '(') . $this->version . ($this->inclusive ? ']' : ')');
+        }
+    }
+
     interface ConstraintInterface
     {
         public function matches(ConstraintInterface $provider): bool;
         public function setPrettyString(?string $prettyString): void;
         public function getPrettyString(): string;
+        public function getLowerBound(): Bound;
+        public function getUpperBound(): Bound;
         public function __toString(): string;
     }
 
@@ -30,6 +86,24 @@ namespace Composer\Semver\Constraint {
         public function getPrettyString(): string
         {
             return $this->prettyString ?? $this->__toString();
+        }
+
+        public function getLowerBound(): Bound
+        {
+            return match ($this->operator) {
+                '==', '>=' => new Bound($this->version, true),
+                '>' => new Bound($this->version, false),
+                default => Bound::zero(),
+            };
+        }
+
+        public function getUpperBound(): Bound
+        {
+            return match ($this->operator) {
+                '==', '<=' => new Bound($this->version, true),
+                '<' => new Bound($this->version, false),
+                default => Bound::positiveInfinity(),
+            };
         }
 
         public function matches(ConstraintInterface $provider): bool
@@ -63,6 +137,8 @@ namespace Composer\Semver\Constraint {
         public function matches(ConstraintInterface $provider): bool { return !($provider instanceof MatchNoneConstraint); }
         public function setPrettyString(?string $prettyString): void { $this->prettyString = $prettyString; }
         public function getPrettyString(): string { return $this->prettyString ?? '*'; }
+        public function getLowerBound(): Bound { return Bound::zero(); }
+        public function getUpperBound(): Bound { return Bound::positiveInfinity(); }
         public function __toString(): string { return '*'; }
     }
 
@@ -72,6 +148,8 @@ namespace Composer\Semver\Constraint {
         public function matches(ConstraintInterface $provider): bool { return false; }
         public function setPrettyString(?string $prettyString): void { $this->prettyString = $prettyString; }
         public function getPrettyString(): string { return $this->prettyString ?? '[]'; }
+        public function getLowerBound(): Bound { return Bound::zero(); }
+        public function getUpperBound(): Bound { return Bound::zero(); }
         public function __toString(): string { return '[]'; }
     }
 
@@ -92,6 +170,40 @@ namespace Composer\Semver\Constraint {
         public function isDisjunctive(): bool { return !$this->conjunctive; }
         public function setPrettyString(?string $prettyString): void { $this->prettyString = $prettyString; }
         public function getPrettyString(): string { return $this->prettyString ?? $this->__toString(); }
+
+        public function getLowerBound(): Bound
+        {
+            if ($this->constraints === []) {
+                return Bound::zero();
+            }
+            $result = null;
+            foreach ($this->constraints as $c) {
+                $b = $c->getLowerBound();
+                if ($result === null) {
+                    $result = $b;
+                } elseif ($this->conjunctive ? $b->compareTo($result, '>') : $b->compareTo($result, '<')) {
+                    $result = $b;
+                }
+            }
+            return $result ?? Bound::zero();
+        }
+
+        public function getUpperBound(): Bound
+        {
+            if ($this->constraints === []) {
+                return Bound::positiveInfinity();
+            }
+            $result = null;
+            foreach ($this->constraints as $c) {
+                $b = $c->getUpperBound();
+                if ($result === null) {
+                    $result = $b;
+                } elseif ($this->conjunctive ? $b->compareTo($result, '<') : $b->compareTo($result, '>')) {
+                    $result = $b;
+                }
+            }
+            return $result ?? Bound::positiveInfinity();
+        }
 
         public function matches(ConstraintInterface $provider): bool
         {
@@ -123,7 +235,28 @@ namespace Composer\Semver\Constraint {
 
     final class RawConstraint implements ConstraintInterface
     {
+        private ?array $cachedBounds = null;
+
         public function __construct(private string $expression, private ?string $pretty = null) {}
+
+        private function bounds(): array
+        {
+            return $this->cachedBounds ??= (array) \phprs_composer_query('constraint', 'bounds', json_encode([
+                'constraint' => $this->expression,
+            ]));
+        }
+
+        public function getLowerBound(): Bound
+        {
+            $b = $this->bounds()['lower'] ?? null;
+            return is_array($b) ? new Bound($b['version'], (bool) $b['inclusive']) : Bound::zero();
+        }
+
+        public function getUpperBound(): Bound
+        {
+            $b = $this->bounds()['upper'] ?? null;
+            return is_array($b) ? new Bound($b['version'], (bool) $b['inclusive']) : Bound::positiveInfinity();
+        }
 
         public function matches(ConstraintInterface $provider): bool
         {
@@ -156,6 +289,19 @@ namespace Composer\Semver {
     use Composer\Semver\Constraint\ConstraintInterface;
     use Composer\Semver\Constraint\MatchAllConstraint;
     use Composer\Semver\Constraint\RawConstraint;
+
+    class Intervals
+    {
+        public static function compactConstraint(ConstraintInterface $constraint): ConstraintInterface
+        {
+            return $constraint;
+        }
+
+        public static function haveIntersections(ConstraintInterface $a, ConstraintInterface $b): bool
+        {
+            return $a->matches($b);
+        }
+    }
 
     class VersionParser
     {
@@ -319,11 +465,38 @@ namespace Composer\Util {
             return new Response(['url' => $url, 'copyTo' => $to, 'options' => $merged], (int) $res['status'], $res['headers'], $res['body']);
         }
 
+        public function add(string $url, array $options = [])
+        {
+            try {
+                $response = $this->get($url, $options);
+                return new \PhpRs\Composer\SyncPromise(true, $response);
+            } catch (\Throwable $e) {
+                return new \PhpRs\Composer\SyncPromise(false, $e);
+            }
+        }
+
+        public function addCopy(string $url, string $to, array $options = [])
+        {
+            try {
+                $response = $this->copy($url, $to, $options);
+                return new \PhpRs\Composer\SyncPromise(true, $response);
+            } catch (\Throwable $e) {
+                return new \PhpRs\Composer\SyncPromise(false, $e);
+            }
+        }
+
         public function wait(?int $index = null): void {}
     }
 
     class Filesystem
     {
+        private ?ProcessExecutor $processExecutor;
+
+        public function __construct(?ProcessExecutor $executor = null)
+        {
+            $this->processExecutor = $executor;
+        }
+
         public function ensureDirectoryExists(string $directory): void
         {
             if (!is_dir($directory) && !@mkdir($directory, 0777, true) && !is_dir($directory)) {
@@ -431,24 +604,180 @@ namespace Composer\Util {
         public function normalizePath(string $path): string
         {
             $path = str_replace('\\', '/', $path);
-            $prefix = str_starts_with($path, '/') ? '/' : '';
+            $prefix = '';
+            $absolute = '';
+            if (str_starts_with($path, '//') && strlen($path) > 2) {
+                $absolute = '//';
+                $path = substr($path, 2);
+            }
+            if (str_contains($path, ':') && preg_match('{^([0-9a-z]{2,}+:(?://(?:[a-z]:)?)?|[a-z]:)}i', $path, $m)) {
+                $prefix = $m[1];
+                $path = substr($path, strlen($prefix));
+            }
+            if (str_starts_with($path, '/')) {
+                $absolute = '/';
+                $path = substr($path, 1);
+            }
             $parts = [];
-            foreach (explode('/', $path) as $part) {
-                if ($part === '' || $part === '.') {
-                    continue;
-                }
-                if ($part === '..' && !empty($parts) && end($parts) !== '..') {
+            $up = false;
+            foreach (explode('/', $path) as $chunk) {
+                if ($chunk === '..' && ($absolute !== '' || $up)) {
                     array_pop($parts);
-                } else {
-                    $parts[] = $part;
+                    $up = !($parts === [] || end($parts) === '..');
+                } elseif ($chunk !== '.' && $chunk !== '') {
+                    $parts[] = $chunk;
+                    $up = $chunk !== '..';
                 }
             }
-            return $prefix . implode('/', $parts);
+            return $prefix . $absolute . implode('/', $parts);
+        }
+
+        public function findShortestPath(string $from, string $to, bool $directories = false, bool $preferRelative = false): string
+        {
+            if (!$this->isAbsolutePath($from) || !$this->isAbsolutePath($to)) {
+                throw new \InvalidArgumentException(sprintf('$from (%s) and $to (%s) must be absolute paths.', $from, $to));
+            }
+            $from = $this->normalizePath($from);
+            $to = $this->normalizePath($to);
+            if ($directories) {
+                $from = rtrim($from, '/') . '/dummy_file';
+            }
+            if (dirname($from) === dirname($to)) {
+                return './' . basename($to);
+            }
+            $commonPath = $to;
+            while (strpos($from . '/', $commonPath . '/') !== 0 && $commonPath !== '/' && !preg_match('{^[A-Z]:/?$}i', $commonPath)) {
+                $commonPath = strtr(dirname($commonPath), '\\', '/');
+            }
+            if (strpos($from, $commonPath) !== 0) {
+                return $to;
+            }
+            $commonPath = rtrim($commonPath, '/') . '/';
+            $sourcePathDepth = substr_count((string) substr($from, strlen($commonPath)), '/');
+            $commonPathCode = str_repeat('../', $sourcePathDepth);
+            if (!$preferRelative && $commonPath === '/' && $sourcePathDepth > 1) {
+                return $to;
+            }
+            $result = $commonPathCode . substr($to, strlen($commonPath));
+            return $result === '' ? './' : $result;
+        }
+
+        public function findShortestPathCode(string $from, string $to, bool $directories = false, bool $staticCode = false, bool $preferRelative = false): string
+        {
+            if (!$this->isAbsolutePath($from) || !$this->isAbsolutePath($to)) {
+                throw new \InvalidArgumentException(sprintf('$from (%s) and $to (%s) must be absolute paths.', $from, $to));
+            }
+            $from = $this->normalizePath($from);
+            $to = $this->normalizePath($to);
+            if ($from === $to) {
+                return $directories ? '__DIR__' : '__FILE__';
+            }
+            $commonPath = $to;
+            while (strpos($from . '/', $commonPath . '/') !== 0 && $commonPath !== '/' && !preg_match('{^[A-Z]:/?$}i', $commonPath) && $commonPath !== '.') {
+                $commonPath = strtr(dirname($commonPath), '\\', '/');
+            }
+            if (strpos($from, $commonPath) !== 0 || $commonPath === '.') {
+                return var_export($to, true);
+            }
+            $commonPath = rtrim($commonPath, '/') . '/';
+            if (str_starts_with($to, $from . '/')) {
+                return '__DIR__ . ' . var_export((string) substr($to, strlen($from)), true);
+            }
+            $sourcePathDepth = substr_count((string) substr($from, strlen($commonPath)), '/') + (int) $directories;
+            if (!$preferRelative && $commonPath === '/' && $sourcePathDepth > 1) {
+                return var_export($to, true);
+            }
+            $commonPathCode = $staticCode
+                ? "__DIR__ . '" . str_repeat('/..', $sourcePathDepth) . "'"
+                : str_repeat('dirname(', $sourcePathDepth) . '__DIR__' . str_repeat(')', $sourcePathDepth);
+            $relTarget = (string) substr($to, strlen($commonPath));
+            return $commonPathCode . ($relTarget !== '' ? '.' . var_export('/' . $relTarget, true) : '');
+        }
+
+        public function rmdir(string $path): bool
+        {
+            return @rmdir($path);
+        }
+
+        public function copyThenRemove(string $source, string $target): void
+        {
+            $this->copy($source, $target);
+            $this->remove($source);
+        }
+
+        public function size(string $path): int
+        {
+            if (!file_exists($path)) {
+                throw new \RuntimeException("$path does not exist.");
+            }
+            if (!is_dir($path)) {
+                return (int) filesize($path);
+            }
+            $total = 0;
+            $it = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($path, \FilesystemIterator::SKIP_DOTS));
+            foreach ($it as $file) {
+                if ($file->isFile()) {
+                    $total += $file->getSize();
+                }
+            }
+            return $total;
+        }
+
+        public function relativeSymlink(string $target, string $link): bool
+        {
+            $this->ensureDirectoryExists(dirname($link));
+            $rel = $this->findShortestPath($link, $target, false, true);
+            return @symlink($rel, $link);
+        }
+
+        public function isSymlinkedDirectory(string $directory): bool
+        {
+            return is_dir($directory) && is_link(rtrim($directory, '/\\'));
+        }
+
+        public function filePutContentsIfModified(string $path, string $content)
+        {
+            $current = @file_get_contents($path);
+            if ($current === $content) {
+                return 0;
+            }
+            return self::safeFilePutContents($path, $content);
+        }
+
+        public static function safeFilePutContents(string $path, string $content)
+        {
+            $dir = dirname($path);
+            if (!is_dir($dir)) {
+                @mkdir($dir, 0777, true);
+            }
+            return file_put_contents($path, $content);
+        }
+
+        public function safeCopy(string $source, string $target): void
+        {
+            $this->ensureDirectoryExists(dirname($target));
+            copy($source, $target);
+        }
+
+        public static function isLocalPath(string $path): bool
+        {
+            return (bool) preg_match('{^(file://|/|/?[a-z]:[\\\\/]|\.\.[\\\\/]|[a-z0-9_.-]+[\\\\/])}i', $path);
+        }
+
+        public static function getPlatformPath(string $path): string
+        {
+            return DIRECTORY_SEPARATOR === '\\' ? str_replace('/', '\\', $path) : $path;
         }
 
         public static function isReadable(string $path): bool { return is_readable($path); }
-        public static function trimTrailingSlash(string $path): string { return rtrim($path, '/\\'); }
+        public static function trimTrailingSlash(string $path): string
+        {
+            $trimmed = rtrim($path, '/\\');
+            return $trimmed === '' ? $path : $trimmed;
+        }
         public function isJunction(string $junction): bool { return false; }
+        public function junction(string $target, string $junction): void { $this->relativeSymlink($target, $junction); }
+        public function removeJunction(string $junction): bool { return $this->remove($junction); }
     }
 
     class Platform
@@ -462,19 +791,68 @@ namespace Composer\Util {
 
     class ProcessExecutor
     {
+        private static int $timeout = 300;
+        private string $errorOutput = '';
+        private $io;
+
+        public function __construct($io = null)
+        {
+            $this->io = $io;
+        }
+
+        public static function getTimeout(): int { return self::$timeout; }
+        public static function setTimeout(int $timeout): void { self::$timeout = $timeout; }
+
+        public static function escape(?string $argument): string
+        {
+            if ($argument === null || $argument === '') {
+                return '""';
+            }
+            return escapeshellarg($argument);
+        }
+
         public function execute($command, &$output = null, ?string $cwd = null): int
         {
-            $cmd = is_array($command) ? implode(' ', array_map('escapeshellarg', $command)) : (string) $command;
+            $cmd = is_array($command) ? implode(' ', array_map([self::class, 'escape'], $command)) : (string) $command;
             $descriptors = [1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
             $proc = proc_open($cmd, $descriptors, $pipes, $cwd);
             if (!is_resource($proc)) {
+                $this->errorOutput = 'Failed to start process';
                 return 1;
             }
-            $out = stream_get_contents($pipes[1]);
+            $out = (string) stream_get_contents($pipes[1]);
+            $err = (string) stream_get_contents($pipes[2]);
             fclose($pipes[1]);
             fclose($pipes[2]);
-            $output = $out;
+            $this->errorOutput = $err;
+            if (is_callable($output)) {
+                if ($out !== '') {
+                    $output('out', $out);
+                }
+                if ($err !== '') {
+                    $output('err', $err);
+                }
+            } elseif (func_num_args() >= 2) {
+                $output = $out;
+            }
             return proc_close($proc);
+        }
+
+        public function executeTty($command, ?string $cwd = null): int
+        {
+            $out = '';
+            return $this->execute($command, $out, $cwd);
+        }
+
+        public function getErrorOutput(): string
+        {
+            return $this->errorOutput;
+        }
+
+        public function splitLines(?string $output): array
+        {
+            $output = trim((string) $output);
+            return $output === '' ? [] : (preg_split('{\r?\n}', $output) ?: []);
         }
     }
 
@@ -483,7 +861,7 @@ namespace Composer\Util {
         public function __construct(private HttpDownloader $httpDownloader) {}
         public function getHttpDownloader(): HttpDownloader { return $this->httpDownloader; }
         public function getProcessExecutor(): ProcessExecutor { return new ProcessExecutor(); }
-        public function wait(array $promises): void {}
+        public function wait(array $promises, ?\Closure $progress = null): void {}
     }
 }
 
@@ -613,6 +991,11 @@ namespace Composer {
         {
             return $this->loop ??= new \Composer\Util\Loop(new \Composer\Util\HttpDownloader());
         }
+
+        public function getAutoloadGenerator(): \Composer\Autoload\AutoloadGenerator
+        {
+            return new \Composer\Autoload\AutoloadGenerator();
+        }
     }
 
     class Composer extends PartialComposer {}
@@ -719,6 +1102,8 @@ namespace Composer\Package {
         public function isDev(): bool;
         public function getUniqueName(): string;
         public function getPrettyString(): string;
+        public function getRepository(): ?\Composer\Repository\RepositoryInterface;
+        public function setRepository(\Composer\Repository\RepositoryInterface $repository): void;
         public function __toString(): string;
     }
 
@@ -763,6 +1148,7 @@ namespace Composer\Package {
     {
         protected array $data = [];
         protected ?string $installationSource = null;
+        protected ?\Composer\Repository\RepositoryInterface $repository = null;
 
         public function __construct(
             protected string $prettyName,
@@ -868,6 +1254,8 @@ namespace Composer\Package {
         public function isDev(): bool { return str_ends_with($this->version, '-dev') || str_starts_with($this->version, 'dev-'); }
         public function getUniqueName(): string { return $this->getName() . '-' . $this->version; }
         public function getPrettyString(): string { return $this->prettyName . ' ' . $this->prettyVersion; }
+        public function getRepository(): ?\Composer\Repository\RepositoryInterface { return $this->repository; }
+        public function setRepository(\Composer\Repository\RepositoryInterface $repository): void { $this->repository = $repository; }
         public function __toString(): string { return $this->getUniqueName(); }
 
         public function getRequires(): array { return $this->links('require', 'requires'); }
@@ -927,13 +1315,24 @@ namespace Composer\Package {
 
     class RootPackage extends CompletePackage implements RootPackageInterface
     {
+        private array $aliases = [];
+        private array $stabilityFlags = [];
+        private array $references = [];
+
         public function getConfig(): array { return $this->data['config'] ?? []; }
+        public function setConfig(array $config): void { $this->data['config'] = $config; }
         public function getMinimumStability(): string { return $this->data['minimum-stability'] ?? 'stable'; }
+        public function setMinimumStability(string $minimumStability): void { $this->data['minimum-stability'] = $minimumStability; }
         public function getPreferStable(): bool { return (bool) ($this->data['prefer-stable'] ?? false); }
+        public function setPreferStable(bool $preferStable): void { $this->data['prefer-stable'] = $preferStable; }
         public function getRepositories(): array { return $this->data['repositories'] ?? []; }
-        public function getAliases(): array { return []; }
-        public function getStabilityFlags(): array { return []; }
-        public function getReferences(): array { return []; }
+        public function setRepositories(array $repositories): void { $this->data['repositories'] = $repositories; }
+        public function getAliases(): array { return $this->aliases; }
+        public function setAliases(array $aliases): void { $this->aliases = $aliases; }
+        public function getStabilityFlags(): array { return $this->stabilityFlags; }
+        public function setStabilityFlags(array $stabilityFlags): void { $this->stabilityFlags = $stabilityFlags; }
+        public function getReferences(): array { return $this->references; }
+        public function setReferences(array $references): void { $this->references = $references; }
     }
 
     class Link
@@ -987,11 +1386,45 @@ namespace Composer\Package {
 
     class Locker
     {
+        private $lockFile;
+
+        public function __construct($io = null, $lockFile = null, $installationManager = null, ?string $composerFileContents = null, $process = null)
+        {
+            $this->lockFile = $lockFile;
+        }
+
+        public static function getContentHash(string $composerFileContents): string
+        {
+            $content = json_decode($composerFileContents, true);
+            if (!is_array($content)) {
+                return md5($composerFileContents);
+            }
+            $relevantKeys = [
+                'name', 'version', 'require', 'require-dev', 'conflict', 'replace',
+                'provide', 'minimum-stability', 'prefer-stable', 'repositories', 'extra',
+            ];
+            $relevantContent = [];
+            foreach (array_intersect($relevantKeys, array_keys($content)) as $key) {
+                $relevantContent[$key] = $content[$key];
+            }
+            if (isset($content['config']['platform'])) {
+                $relevantContent['config']['platform'] = $content['config']['platform'];
+            }
+            if (isset($content['config']['policy'])) {
+                $relevantContent['config']['policy'] = $content['config']['policy'];
+            }
+            ksort($relevantContent);
+            return md5(json_encode($relevantContent));
+        }
+
         public function isLocked(): bool { return \phprs_composer_query('lock', 'locked'); }
         public function isFresh(): bool { return \phprs_composer_query('lock', 'fresh'); }
 
         public function getLockData(): array
         {
+            if ($this->lockFile !== null && method_exists($this->lockFile, 'exists') && $this->lockFile->exists()) {
+                return $this->lockFile->read();
+            }
             $data = \phprs_composer_query('lock', 'data');
             if ($data === null) {
                 throw new \LogicException('No lockfile found. Unable to read locked packages');
@@ -1193,6 +1626,28 @@ namespace Composer\Repository {
         public function addRepository(RepositoryInterface $repository): void { $this->repositories[] = $repository; }
         public function prependRepository(RepositoryInterface $repository): void { array_unshift($this->repositories, $repository); }
         public function getRepositories(): array { return $this->repositories; }
+
+        public function findPackage(string $name, $constraint): ?PackageInterface
+        {
+            foreach ($this->repositories as $repo) {
+                if ($pkg = $repo->findPackage($name, $constraint)) {
+                    return $pkg;
+                }
+            }
+            return $this->getLocalRepository()->findPackage($name, $constraint);
+        }
+
+        public function findPackages(string $name, $constraint = null): array
+        {
+            $found = [];
+            foreach ($this->repositories as $repo) {
+                $found = array_merge($found, $repo->findPackages($name, $constraint));
+            }
+            if ($found === []) {
+                $found = $this->getLocalRepository()->findPackages($name, $constraint);
+            }
+            return $found;
+        }
 
         public function setLocalRepository(InstalledRepositoryInterface $repository): void
         {

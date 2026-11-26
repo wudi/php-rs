@@ -64,7 +64,7 @@ namespace PhpRs\Composer {
 
         public static function stripTags(string $text): string
         {
-            return (string) preg_replace('#</?(?:info|comment|question|error|warning|fg=[^>]+|bg=[^>]+|options=[^>]+)>#', '', $text);
+            return (string) preg_replace('#</?(?:info|comment|question|error|warning|fg=[^>]+|bg=[^>]+|options=[^>]+)?>#', '', $text);
         }
 
         public function isInteractive(): bool { return $this->interactive; }
@@ -206,7 +206,9 @@ namespace PhpRs\Composer {
         {
             try {
                 if ($operation === 'activate') {
-                    ScriptPlugins::activate($json, $quiet);
+                    (new \Composer\Installer())->invoke(static function () use ($json, $quiet): void {
+                        ScriptPlugins::activate($json, $quiet);
+                    });
                 } else {
                     foreach (json_decode($json, true, 512, JSON_THROW_ON_ERROR) as [$name, $uninstall]) {
                         ScriptPlugins::remove($name, $uninstall, $quiet);
@@ -237,7 +239,7 @@ namespace PhpRs\Composer {
                 $loader->addPsr4($prefix, $paths);
             }
             $loader->addClassMap($map['classes']);
-            $loader->register();
+            $loader->register(true);
             self::$loader = $loader;
         }
 

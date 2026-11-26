@@ -54,7 +54,11 @@ impl Session {
         manifest: &Value,
         quiet: bool,
     ) -> Result<Self> {
-        let mut vm = Box::new(php_cli::build_vm(&[]));
+        let mem_limit = std::env::var("COMPOSER_MEMORY_LIMIT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "1536M".to_owned());
+        let mut vm = Box::new(php_cli::build_vm(&[("memory_limit".into(), mem_limit)]));
         vm.cwd = php_engine::zval::ZStr::from(root.as_os_str().as_encoded_bytes());
         script_services::register(&mut vm);
         if !vm.repl_start() {
@@ -93,6 +97,10 @@ impl Session {
         vm.repl_eval_named(
             include_bytes!("runtime/script-package-events.php.inc"),
             b"Composer package events",
+        );
+        vm.repl_eval_named(
+            include_bytes!("runtime/script-vendor.php.inc"),
+            b"Composer vendor bundle",
         );
         if vm.exception.is_some() || vm.bailout {
             vm.uncaught_exception();

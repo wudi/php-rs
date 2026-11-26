@@ -1099,23 +1099,30 @@ impl<'e> Compiler<'e> {
         let kw = if is_break { "break" } else { "continue" };
         let depth: i64 = match n {
             None => 1,
-            Some(e) => match e.kind {
-                ExprKind::Int(i) => {
-                    if i < 1 {
+            Some(mut e) => {
+                while let ExprKind::Parenthesized(inner) = &e.kind {
+                    e = inner;
+                }
+                match e.kind {
+                    ExprKind::Int(i) => {
+                        if i < 1 {
+                            return err(
+                                format!("'{kw}' operator accepts only positive integers"),
+                                line,
+                            );
+                        }
+                        i
+                    }
+                    _ => {
                         return err(
-                            format!("'{kw}' operator accepts only positive integers"),
+                            format!(
+                                "'{kw}' operator with non-integer operand is no longer supported"
+                            ),
                             line,
                         );
                     }
-                    i
                 }
-                _ => {
-                    return err(
-                        format!("'{kw}' operator with non-integer operand is no longer supported"),
-                        line,
-                    );
-                }
-            },
+            }
         };
         let nloops = self.cur().loops.len() as i64;
         if nloops == 0 {

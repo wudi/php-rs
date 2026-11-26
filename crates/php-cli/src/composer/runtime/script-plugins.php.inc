@@ -764,6 +764,18 @@ namespace Composer\EventDispatcher {
             return $return;
         }
 
+        public function dispatchScript(string $eventName, bool $devMode = false, array $additionalArgs = [], array $flags = []): int
+        {
+            $event = new \Composer\Script\Event(
+                $eventName,
+                $additionalArgs,
+                $flags,
+                $devMode,
+                \PhpRs\Composer\ScriptCallbacks::io(),
+            );
+            return $this->dispatch($eventName, $event);
+        }
+
         public function splitListeners(string $name): array
         {
             $priorities = $this->listeners[$name] ?? [];

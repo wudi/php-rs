@@ -469,10 +469,34 @@ pub(super) fn install_locked(
     // (or is being updated to a new version), install and activate it (plus its
     // dependencies) in an earlier wave so its pre/post-file-download and custom
     // installer hooks run for all remaining packages.
+    let is_depended_on = |plugin_name: &str| -> bool {
+        let mut names = vec![plugin_name.to_ascii_lowercase()];
+        if let Some(pkg) = packages.iter().find(|p| p.name == plugin_name)
+            && let Some(replaces) = pkg.metadata.get("replace").and_then(Value::as_object)
+        {
+            for k in replaces.keys() {
+                names.push(k.to_ascii_lowercase());
+            }
+        }
+        packages.iter().any(|other| {
+            other.name != plugin_name
+                && other
+                    .metadata
+                    .get("require")
+                    .and_then(Value::as_object)
+                    .is_some_and(|req| {
+                        req.keys()
+                            .any(|k| names.iter().any(|n| n.eq_ignore_ascii_case(k)))
+                    })
+        })
+    };
     let early_plugins: HashSet<String> = incoming_plugins
         .iter()
         .filter(|plugin| {
-            if !(plugin.modifies_downloads || plugin.modifies_install_path) {
+            if !(plugin.modifies_downloads
+                || plugin.modifies_install_path
+                || is_depended_on(&plugin.name))
+            {
                 return false;
             }
             if !scripts.active_plugin_names().contains(&plugin.name) {

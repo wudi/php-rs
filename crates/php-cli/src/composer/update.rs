@@ -623,6 +623,49 @@ fn resolve(
     if status != ExitCode::SUCCESS {
         return Ok(status);
     }
+    // A pre-update-cmd script (e.g. MezzioInstaller\OptionalPackages::install) may
+    // rewrite composer.json on disk; reload the manifest so the solver uses the
+    // updated requirements and scripts.
+    let updated_manifest = if !install_options.dry_run
+        && let Ok(disk_source) = fs::read(&project_manifest)
+        && disk_source != source
+    {
+        let parsed = json_from_bytes(&project_manifest, &disk_source)?;
+        let enriched =
+            super::root_package::enrich(root, &parsed, install_options.root_version.as_deref())
+                .into_owned();
+        Some((disk_source, enriched))
+    } else {
+        None
+    };
+    let (source, manifest) = match &updated_manifest {
+        Some((new_source, new_manifest)) => (new_source.as_slice(), new_manifest),
+        None => (source, manifest),
+    };
+    let (root_package, root_dev, temporary) = if updated_manifest.is_some() {
+        let root_version = manifest["version"].as_str().ok_or("invalid root version")?;
+        let rp = Candidate::load(
+            manifest,
+            manifest["name"].as_str().unwrap_or("__root__"),
+            root_version,
+        )?;
+        let rd = links(&manifest["require-dev"], &rp.version)?;
+        let reqs: Vec<_> = rp.requires.iter().chain(&rd).collect();
+        let Some(temp) = temporary_constraints(&options.temporary, &reqs)? else {
+            return Ok(ExitCode::FAILURE);
+        };
+        // Rebuild scripts against the updated manifest while keeping active plugins.
+        scripts = install::scripts(root, manifest, &install_options)?;
+        scripts.activate_installed_plugins_interactive(
+            source,
+            install_options.no_plugins,
+            interactive,
+        )?;
+        (rp, rd, temp)
+    } else {
+        (root_package, root_dev, temporary)
+    };
+    let requirements: Vec<_> = root_package.requires.iter().chain(&root_dev).collect();
     let previous = if options.patch_only {
         patch_lock
     } else {
@@ -742,13 +785,13 @@ fn resolve(
         true,
     )?;
     let mut state = State::default();
-    let solver = Solver {
-        pool: &pool,
-        root: &root_package,
-        root_dev: &root_dev,
+    let solver = Solver::new(
+        &pool,
+        &root_package,
+        &root_dev,
         platform,
-        filter: &install_options.platform_filter,
-    };
+        &install_options.platform_filter,
+    );
     eprintln!("Updating dependencies");
     let result = solver
         .root
@@ -767,6 +810,7 @@ fn resolve(
                     requester: "Root composer.json".into(),
                     link,
                     conflict_with: Some(format!("{} {}", link.name, link.text)),
+                    conflict_set: HashSet::new(),
                 })
             },
         );
@@ -1372,6 +1416,7 @@ struct State<'a> {
 
 struct Solver<'a> {
     pool: &'a Pool<'a>,
+    providers: HashMap<&'a str, Vec<&'a Candidate<'a>>>,
     root: &'a Candidate<'a>,
     root_dev: &'a [Link],
     platform: Platform,
@@ -1382,6 +1427,7 @@ struct SolveFailure<'a> {
     requester: String,
     link: &'a Link,
     conflict_with: Option<String>,
+    conflict_set: HashSet<&'a str>,
 }
 
 fn report_solve_failure(
@@ -1490,6 +1536,55 @@ fn report_solve_failure(
 }
 
 impl<'a> Solver<'a> {
+    fn new(
+        pool: &'a Pool<'a>,
+        root: &'a Candidate<'a>,
+        root_dev: &'a [Link],
+        platform: Platform,
+        filter: &'a Filter,
+    ) -> Self {
+        let mut providers: HashMap<&'a str, Vec<&'a Candidate<'a>>> = HashMap::new();
+        for versions in pool.values() {
+            for candidate in versions {
+                // Pre-filter candidates that fail static platform/root checks so the solver
+                // never wastes branches selecting an intrinsically uninstallable version.
+                let platform_ok = candidate.requires.iter().all(|req| {
+                    !is_platform(&req.name)
+                        || platform.failure(&req.name, &req.text, filter).is_none()
+                });
+                if !platform_ok
+                    || candidate.conflicts(root)
+                    || candidate.conflicts.iter().any(|link| {
+                        !filter.ignores(&link.name)
+                            && platform.matches_version(&link.name, &link.constraint)
+                    })
+                {
+                    continue;
+                }
+                providers
+                    .entry(candidate.name.as_str())
+                    .or_default()
+                    .push(candidate);
+                for link in candidate.provides.iter().chain(&candidate.replaces) {
+                    if link.name != candidate.name && !is_platform(&link.name) {
+                        let list = providers.entry(link.name.as_str()).or_default();
+                        if !list.iter().any(|c| std::ptr::eq(*c, candidate)) {
+                            list.push(candidate);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            pool,
+            providers,
+            root,
+            root_dev,
+            platform,
+            filter,
+        }
+    }
+
     fn satisfied(&self, state: &State<'a>, link: &Link) -> bool {
         (is_platform(&link.name)
             && self
@@ -1513,71 +1608,115 @@ impl<'a> Solver<'a> {
             .requires
             .iter()
             .chain(self.root_dev)
-            .map(|link| ("Root composer.json".to_owned(), link));
+            .map(|link| (None, "Root composer.json".to_owned(), link));
         let pkg_links = state.selected.values().flat_map(|candidate| {
             let pretty = candidate.data["version"]
                 .as_str()
                 .unwrap_or(&candidate.version);
             let label = format!("{} {}", candidate.name, pretty);
+            let owner = Some(candidate.name.as_str());
             candidate
                 .requires
                 .iter()
-                .map(move |link| (label.clone(), link))
+                .map(move |link| (owner, label.clone(), link))
         });
-        let mut missing: Option<SolveFailure<'a>> = None;
-        let mut next: Option<(String, &'a Link, Vec<&'a Candidate<'a>>)> = None;
-        for (requester, link) in root_links
+
+        let mut next: Option<(
+            Option<&'a str>,
+            String,
+            &'a Link,
+            Vec<&'a Candidate<'a>>,
+            HashSet<&'a str>,
+        )> = None;
+
+        for (owner, requester, link) in root_links
             .chain(pkg_links)
-            .filter(|(_, link)| !self.satisfied(state, link))
+            .filter(|(_, _, link)| !self.satisfied(state, link))
         {
-            let choices: Vec<_> = self
-                .pool
-                .get(&link.name)
-                .into_iter()
-                .flatten()
-                .filter(|candidate| {
-                    !state.selected.contains_key(candidate.name.as_str())
-                        && candidate.provides(link)
-                        && !candidate.conflicts(self.root)
-                        && !candidate.conflicts.iter().any(|link| {
-                            !self.filter.ignores(&link.name)
-                                && self.platform.matches_version(&link.name, &link.constraint)
-                        })
-                        && !state
-                            .selected
-                            .values()
-                            .any(|other| candidate.conflicts(other))
-                })
-                .collect();
+            let mut choices = Vec::new();
+            let mut blockers: HashSet<&'a str> = HashSet::new();
+            if let Some(pkg) = owner {
+                blockers.insert(pkg);
+            }
+            if let Some(selected) = state.selected.get(link.name.as_str()) {
+                blockers.insert(selected.name.as_str());
+            }
+            if !is_platform(&link.name)
+                && let Some(candidates) = self.providers.get(link.name.as_str())
+            {
+                for &candidate in candidates {
+                    if !candidate.provides(link) {
+                        continue;
+                    }
+                    if state.selected.contains_key(candidate.name.as_str()) {
+                        blockers.insert(candidate.name.as_str());
+                        continue;
+                    }
+                    if let Some(conflict) = state
+                        .selected
+                        .values()
+                        .find(|other| candidate.conflicts(other))
+                    {
+                        blockers.insert(conflict.name.as_str());
+                        continue;
+                    }
+                    choices.push(candidate);
+                }
+            }
+            // Fail-first: if any unsatisfied requirement has zero viable providers,
+            // no further assignment in this subtree can ever satisfy it.
             if choices.is_empty() {
-                missing.get_or_insert_with(|| SolveFailure {
+                return Err(SolveFailure {
                     requester,
                     link,
                     conflict_with: None,
+                    conflict_set: blockers,
                 });
-            } else if next
+            }
+            if next
                 .as_ref()
-                .is_none_or(|(_, _, previous)| choices.len() < previous.len())
+                .is_none_or(|(_, _, _, previous, _)| choices.len() < previous.len())
             {
-                next = Some((requester, link, choices));
+                let is_unit = choices.len() == 1;
+                next = Some((owner, requester, link, choices, blockers));
+                if is_unit {
+                    // Continue scanning only to catch immediate dead ends (choices.is_empty()).
+                }
             }
         }
-        let Some((requester, link, choices)) = next else {
-            return missing.map_or(Ok(()), Err);
+
+        let Some((_owner, requester, link, choices, blockers)) = next else {
+            return Ok(());
         };
-        let mut failure = SolveFailure {
+
+        let mut combined_conflicts = blockers;
+        let mut last_failure: Option<SolveFailure<'a>> = None;
+        for candidate in choices {
+            let name = candidate.name.as_str();
+            state.selected.insert(name, candidate);
+            match self.solve(state) {
+                Ok(()) => return Ok(()),
+                Err(mut err) => {
+                    state.selected.remove(name);
+                    // Conflict-directed backjumping: if the failure did not depend on
+                    // `name` at all, no other version of `name` can resolve it.
+                    if !err.conflict_set.contains(name) {
+                        return Err(err);
+                    }
+                    err.conflict_set.remove(name);
+                    combined_conflicts.extend(err.conflict_set.iter().copied());
+                    last_failure = Some(err);
+                }
+            }
+        }
+
+        let mut failure = last_failure.unwrap_or(SolveFailure {
             requester,
             link,
             conflict_with: None,
-        };
-        for candidate in choices {
-            state.selected.insert(&candidate.name, candidate);
-            match self.solve(state) {
-                Ok(()) => return Ok(()),
-                Err(err) => failure = err,
-            }
-            state.selected.remove(candidate.name.as_str());
-        }
+            conflict_set: HashSet::new(),
+        });
+        failure.conflict_set = combined_conflicts;
         Err(failure)
     }
 

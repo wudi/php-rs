@@ -60,8 +60,7 @@ pub(super) fn normalize(input: &str) -> Option<String> {
             .map(|c| if c.is_ascii_digit() { c } else { '.' })
             .collect();
         (base, captures, 2)
-    } else {
-        let captures = BRANCH.captures(version)?;
+    } else if let Some(captures) = BRANCH.captures(version) {
         let mut branch = captures[1].to_owned();
         for part in 2..=4 {
             let component = captures.get(part).map_or("x", |part| part.as_str());
@@ -74,6 +73,13 @@ pub(super) fn normalize(input: &str) -> Option<String> {
         }
         branch.push_str("-dev");
         return Some(branch);
+    } else if version.len() > 4
+        && version[version.len() - 4..].eq_ignore_ascii_case("-dev")
+        && !version[..version.len() - 4].is_empty()
+    {
+        return Some(format!("dev-{}", &version[..version.len() - 4]));
+    } else {
+        return None;
     };
     if let Some(stability) = captures.get(offset) {
         if stability.as_str() == "stable" {
