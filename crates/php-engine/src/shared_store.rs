@@ -24,6 +24,8 @@
 //! `vm.shared_store = None`, keeping `get_loaded_extensions()` and
 //! `get_defined_functions()` 100% byte-identical to reference PHP.
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -226,7 +228,7 @@ fn from_zval_inner(
             from_zval_inner(&inner, visited, depth)
         }
         Zval::Arr(rc) => {
-            let ptr = Rc::as_ptr(rc);
+            let ptr = crate::array::ArrayHandle::as_ptr(rc);
             if visited.contains(&ptr) {
                 return Err("circular array references cannot be stored in shared memory");
             }
@@ -248,7 +250,7 @@ fn convert_array(
     let mut is_list = true;
     let mut expected_idx: i64 = 0;
     for (k, _) in arr.iter() {
-        match k {
+        match &*k {
             Key::Int(i) if *i == expected_idx => {
                 expected_idx = expected_idx.wrapping_add(1);
             }
@@ -261,17 +263,17 @@ fn convert_array(
     if is_list {
         let mut vals = Vec::with_capacity(arr.len());
         for (_, v) in arr.iter() {
-            vals.push(from_zval_inner(v, visited, depth)?);
+            vals.push(from_zval_inner(&v, visited, depth)?);
         }
         Ok(SharedVal::List(Arc::from(vals)))
     } else {
         let mut entries = Vec::with_capacity(arr.len());
         for (k, v) in arr.iter() {
-            let sk = match k {
+            let sk = match &*k {
                 Key::Int(i) => SharedKey::Int(*i),
                 Key::Str(s) => SharedKey::Str(Arc::from(s.as_bytes())),
             };
-            entries.push((sk, from_zval_inner(v, visited, depth)?));
+            entries.push((sk, from_zval_inner(&v, visited, depth)?));
         }
         Ok(SharedVal::Map(Arc::from(entries)))
     }
@@ -938,8 +940,13 @@ fn require_store(vm: &mut Vm) -> Option<Arc<SharedStore>> {
     }
 }
 
-fn parse_ttl_arg(vm: &mut Vm, args: &[Zval], idx: usize, argno: usize) -> Option<u64> {
-    let raw = match args.get(idx) {
+fn parse_ttl_arg(
+    vm: &mut Vm,
+    args: &crate::args::Arguments,
+    idx: usize,
+    argno: usize,
+) -> Option<u64> {
+    let raw = match args.get(idx).as_deref() {
         Some(Zval::Long(n)) => *n,
         Some(v) => match v.deref() {
             Zval::Long(n) => n,
@@ -955,15 +962,15 @@ fn parse_ttl_arg(vm: &mut Vm, args: &[Zval], idx: usize, argno: usize) -> Option
     Some(raw as u64)
 }
 
-fn key_bytes(vm: &mut Vm, args: &[Zval], idx: usize) -> Vec<u8> {
-    match args.get(idx) {
+fn key_bytes(vm: &mut Vm, args: &crate::args::Arguments, idx: usize) -> Vec<u8> {
+    match args.get(idx).as_deref() {
         Some(Zval::Str(s)) => s.as_bytes().to_vec(),
         Some(v) => vm.zval_to_bytes_silent(&v.deref()),
         None => Vec::new(),
     }
 }
 
-fn fn_shared_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_shared_set(vm: &mut Vm, args: &mut crate::args::Arguments) -> Zval {
     let Some(store) = require_store(vm) else {
         return Zval::Bool(false);
     };
@@ -971,7 +978,7 @@ fn fn_shared_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let key = key_bytes(vm, args, 0);
-    let val = match SharedVal::from_zval(&args[1]) {
+    let val = match SharedVal::from_zval(&crate::builtins::arg(args, 1)) {
         Ok(v) => v,
         Err(msg) => {
             vm.arg_value_error(2, msg);
@@ -981,7 +988,7 @@ fn fn_shared_set(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(store.set(&key, val, ttl_ms))
 }
 
-fn fn_shared_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_shared_add(vm: &mut Vm, args: &mut crate::args::Arguments) -> Zval {
     let Some(store) = require_store(vm) else {
         return Zval::Bool(false);
     };
@@ -989,7 +996,7 @@ fn fn_shared_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let key = key_bytes(vm, args, 0);
-    let val = match SharedVal::from_zval(&args[1]) {
+    let val = match SharedVal::from_zval(&crate::builtins::arg(args, 1)) {
         Ok(v) => v,
         Err(msg) => {
             vm.arg_value_error(2, msg);
@@ -999,7 +1006,7 @@ fn fn_shared_add(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(store.add(&key, val, ttl_ms))
 }
 
-fn fn_shared_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_shared_get(vm: &mut Vm, args: &mut crate::args::Arguments) -> Zval {
     let Some(store) = require_store(vm) else {
         return Zval::Null;
     };
@@ -1015,7 +1022,7 @@ fn fn_shared_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             }
             zv
         }
-        None => match args.get(1) {
+        None => match args.get(1).as_deref() {
             Some(v) => {
                 let d = v.deref();
                 if d.is_undef() { Zval::Null } else { d }
@@ -1025,7 +1032,7 @@ fn fn_shared_get(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn fn_shared_has(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_shared_has(vm: &mut Vm, args: &mut crate::args::Arguments) -> Zval {
     let Some(store) = require_store(vm) else {
         return Zval::Bool(false);
     };
@@ -1033,7 +1040,7 @@ fn fn_shared_has(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(store.has(&key))
 }
 
-fn fn_shared_delete(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_shared_delete(vm: &mut Vm, args: &mut crate::args::Arguments) -> Zval {
     let Some(store) = require_store(vm) else {
         return Zval::Bool(false);
     };
@@ -1041,12 +1048,12 @@ fn fn_shared_delete(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(store.delete(&key))
 }
 
-fn fn_shared_inc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_shared_inc(vm: &mut Vm, args: &mut crate::args::Arguments) -> Zval {
     let Some(store) = require_store(vm) else {
         return Zval::Bool(false);
     };
     let key = key_bytes(vm, args, 0);
-    let delta = match args.get(1) {
+    let delta = match args.get(1).as_deref() {
         Some(Zval::Long(n)) => *n,
         Some(v) => match v.deref() {
             Zval::Long(n) => n,
@@ -1064,7 +1071,7 @@ fn fn_shared_inc(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn fn_shared_cas(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_shared_cas(vm: &mut Vm, args: &mut crate::args::Arguments) -> Zval {
     let Some(store) = require_store(vm) else {
         return Zval::Bool(false);
     };
@@ -1072,14 +1079,14 @@ fn fn_shared_cas(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     };
     let key = key_bytes(vm, args, 0);
-    let expected = match SharedVal::from_zval(&args[1]) {
+    let expected = match SharedVal::from_zval(&crate::builtins::arg(args, 1)) {
         Ok(v) => v,
         Err(msg) => {
             vm.arg_value_error(2, msg);
             return Zval::Bool(false);
         }
     };
-    let new_val = match SharedVal::from_zval(&args[2]) {
+    let new_val = match SharedVal::from_zval(&crate::builtins::arg(args, 2)) {
         Ok(v) => v,
         Err(msg) => {
             {
@@ -1098,7 +1105,7 @@ fn fn_shared_cas(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(ok)
 }
 
-fn fn_shared_keys(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_shared_keys(vm: &mut Vm, args: &mut crate::args::Arguments) -> Zval {
     let Some(store) = require_store(vm) else {
         return Zval::new_arr();
     };
@@ -1119,14 +1126,14 @@ fn fn_shared_keys(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(ZArray::from_list(vals))
 }
 
-fn fn_shared_clear(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn fn_shared_clear(vm: &mut Vm, _args: &mut crate::args::Arguments) -> Zval {
     let Some(store) = require_store(vm) else {
         return Zval::Long(0);
     };
     Zval::Long(store.clear() as i64)
 }
 
-fn fn_shared_stats(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn fn_shared_stats(vm: &mut Vm, _args: &mut crate::args::Arguments) -> Zval {
     let Some(store) = require_store(vm) else {
         return Zval::new_arr();
     };
