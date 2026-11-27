@@ -3318,6 +3318,238 @@ other callback collections and input/string/object/frame producers, startup
 calibration, raw-next/Counting removal, safe Fiber ownership and final narrow
 ABI compiler enforcement remain required for overall completion.
 
+#### Call and frame buffer checkpoint 46: plan
+
+Migrate Call.args and Frame.slots together: the simple user-call path transfers
+one allocation directly between them. Retain the original 24-byte inline field,
+88-byte Call and 304-byte Frame layouts on the current 64-bit targets. Use an
+optional boxed OwnedVec descriptor plus an explicit layout reserve; the empty
+case allocates no descriptor. Only the descriptor is excluded Rust metadata.
+Original Zval buffers remain charged and retain exact capacity, kind and epoch.
+Do not pause existing parent vectors or infer ownership from a tracked Vec.
+
+Fresh Frame/include/eval slots use exact-count Undef initialization. Clone makes
+a fresh exact-sized payload copy, not a shared buffer; all Zval clones only
+retain existing handles. Grow/resize operations account each real allocation.
+Call-to-frame transfer preserves pointer/capacity and descriptor ownership;
+builtin arguments move the same payload owner into Arguments before projection.
+Consuming iteration retains the payload charge until physical release. Keep
+include/eval's first Frame allocation and subsequent attached-slot replacement
+in their original order. GC, generator/backtrace snapshots and reverse frame
+cleanup must keep their established payload/drop semantics.
+
+Magic trampolines must retain the source owner during packed-array construction
+and create a fresh two-value argument buffer in the old allocation/evaluation
+order. Check that order against an independently observed std vec macro; do not
+evaluate an allocating array payload before the original buffer allocation.
+Keep the existing public Vec-facing APIs as deliberate legacy boundaries where
+still required, rather than retrospectively charging their buffers.
+
+First prove scalar buffer traces against real std Vec for exact initialization,
+growth, clone, move, partial iteration, raw/paused/retired requests and payload
+cleanup reentry/panic. Assert all three layouts and integrated transfer pointers.
+Prototype release performance early: the extra descriptor allocation and lookup
+indirection are measured costs, not presumed free. The first unpooled release
+prototype measured calls 137.06 to 165.13 ns (+20.5%) and the multi-local transfer
+218.20 to 246.70 ns (+13.1%), versus empty loop +3.2%. Retain those measurements.
+Test a bounded cache of at most 32 empty descriptors per thread: return a box
+only after its original payload values, buffer and lease have been released
+(or transferred to the next owner). Cached boxes contain no PHP values, buffer
+capacity or live allocation ticket. Frame construction, payload allocation and
+payload release still occur for every call. Verify cold/warm/cross-request use,
+cache saturation, native cleanup reentry, unwinding and TLS teardown, then
+remeasure before accepting this representation.
+Then run full differential/HTTP/native ABI/shadow/reduced-provider gates, relevant
+PHPT, same-path CPU pairs and complete callback-memory/finite-limit comparisons
+on macOS and Linux. Remaining parent/control buffers, other producers, startup
+calibration, raw-next/Counting, Fiber and the final ABI audit still gate completion.
+
+The implementation preserves all three layouts and moves the same descriptor
+through ordinary call preparation and user-frame installation. Builtins recover
+the original OwnedVec before Arguments projects values into stable slots. Clone
+allocates a fresh exact-sized copy of the values, and partial/exhausted consuming
+iterators retain the original buffer charge until physical release. Include/eval
+still allocate the initial frame slots before replacing them with attached slots.
+The existing owned packed-array constructor handles magic-call source buffers;
+the replacement pair is allocated before its allocating array-header expression.
+
+The first cached-descriptor prototype still measured calls 144.17 to 167.50 ns
+(+16.2%). Excluding only first TLS initialization, fallback Box allocation and
+cache-vector growth from accounting left calls at 142.60 to 165.92 ns (+16.4%).
+These observations did not justify attributing all of the cost to allocation.
+Five-second samples of both executables over 100-million-call runs, at the same
+canonical path, showed outlined push/reserve/resize wrappers and empty-buffer
+Drop calls. Tiny wrapper inlining and an outlined nonempty cleanup helper let
+empty cleanup fold away; a dedicated resize_undef restores the old specialized
+resize_with closure rather than dispatching a general Zval clone. The subsequent
+early pair measured calls 143.98 to 161.45 ns (+12.1%), multi-local transfer
+216.00 to 241.50 (+11.8%), empty loop 15.43 to 15.68, array access 53.02 to
+54.30 and writes 72.75 to 78.27. Profiles and all prototype binaries/logs remain
+archived; samples do not assign a causal percentage to individual changes.
+
+The 292 shadow-enabled engine tests include complete real-std-Vec growth/clone/
+resize/drop traces at every allocation/projection, exact Undef initialization,
+and vec-macro allocation-before-evaluation observations. Current/retired/excluded
+epochs, raw markers, exact pointer/capacity transfer, retained PHP references,
+partial iteration, metadata cache saturation/borrow failure and native cleanup
+reentry/panic are covered. Thread-local cleanup tests initialize the payload and
+cache in both orders, then create a new nonempty buffer after both are destroyed.
+The const non-Drop initialization flag remains available and the destroyed-cache
+path allocates/frees an independent descriptor. Both accounting lanes agree.
+
+The first native-cleanup comparison differed by 24 bytes after its first payload
+drop. Source inspection confirmed object Store.free grows on first release and
+reset_store clears its length while retaining capacity; only the first pipeline
+paid that unrelated allocation. The test now releases a dummy object under the
+setup metadata pause before measurement. It does not exclude payload operations
+in production. The initial cold-free-list log remains archived alongside the
+successful independent comparison.
+
+Validation completed on the final inline/specialized implementation:
+
+- macOS workspace: 965 passed, 2 ignored; shadow-enabled engine: 292 passed
+  on each platform. Reduced-provider all-target checks and formatting passed.
+- All 1,111 local differential cases pass. The 31 macOS focused cases match
+  pinned PHP exactly, including merged diagnostics and exit status. Linux has
+  150 exact reference matches and the one unchanged strcmp baseline discrepancy
+  among 151 focused cases. The three new permanent cases cover transferred
+  slots, magic-call preparation and include/eval variable attachment.
+- Both platforms pass all 236 warm-server HTTP responses and 18 optimized
+  native ABI tests (Linux also enables shadow accounting). The compiled native
+  argument callback fixture and capture-only local mail checks pass; no mail
+  was delivered. All eight compilation logs are warning-free.
+- Each platform compares 114 complete finite-limit outputs against checkpoint
+  45: 91 successful exits, 22 ordinary memory fatals and one hard-limit exit.
+  The original 18 frame probes at 128/3073/16385 locals all succeed; six added
+  recursive pressure cases at 16385 locals force five ordinary fatals and one
+  hard-limit exit across direct, magic and eval-attached frames at two limits.
+- The first additional probe used 131073 locals and overflowed the parser stack
+  in both Linux binaries; differing process IDs made that aborted output
+  unsuitable for exact comparison. A padding prototype instead exhausted the
+  limit inside str_repeat before the target call (and hard-failed during eval).
+  Neither prototype proves frame allocation behavior. The final recursive probe
+  retains multiple parseable frames to create pressure; its complete output and
+  status agree on both platforms. Product code did not change for these probes.
+  Failed prototype scripts/logs and the original stopped pipeline remain
+  archived; a serial resume completes the corrected probes and remaining gates.
+
+The seven PHPT suites contain 9,136 cases per binary. Only array_rand,
+non-rep-float-as-int-extra1 and str_shuffle change verdict, each fail to pass.
+Three repetitions per binary show random element/permutation/exponent differences
+on both implementations; no deterministic new difference was found. These are
+not three compatibility fixes. The language suite is unchanged at 281 passes,
+zero failures and 13 skips. Both canonical candidate executables were restored
+and hash-verified after performance and memory comparisons.
+
+PHPT results (pass/fail/skip/stale):
+
+| Suite | Cases | Checkpoint 45 | Checkpoint 46 |
+|---|---|---|---|
+| array | 852 | 826/17/9/0 | 827/16/9/0 |
+| spl | 803 | 795/5/2/1 | 795/5/2/1 |
+| zend | 5436 | 5271/32/130/3 | 5272/31/130/3 |
+| strings | 756 | 692/9/55/0 | 693/8/55/0 |
+| reflection | 544 | 533/3/8/0 | 533/3/8/0 |
+| mbstring | 451 | 424/17/10/0 | 424/17/10/0 |
+| lang | 294 | 281/0/13/0 | 281/0/13/0 |
+
+Both platforms use two sequential CPU pairs at the same canonical executable
+path, best of five ns/iteration. Each cell gives the first and second pair.
+macOS atomically replaces the executable; Linux copies into the container
+canonical path. Both candidates are restored and hash-verified afterwards.
+
+| Benchmark | macOS 45 | macOS 46 | Linux 45 | Linux 46 |
+|---|---|---|---|---|
+| empty_loop | 16.51 / 16.29 | 17.12 / 17.18 | 17.67 / 17.66 | 17.86 / 18.28 |
+| func_call | 148.33 / 147.98 | 166.97 / 169.16 | 152.67 / 151.39 | 168.47 / 169.08 |
+| array_access | 54.14 / 54.11 | 56.16 / 55.19 | 57.42 / 57.29 | 58.60 / 59.07 |
+| array_write | 75.47 / 75.55 | 78.75 / 79.35 | 81.94 / 80.42 | 84.90 / 86.94 |
+| reference_array_write | 123.96 / 123.65 | 124.11 / 122.23 | 119.46 / 118.65 | 119.06 / 118.63 |
+| prop_access | 56.77 / 53.59 | 54.97 / 57.01 | 56.82 / 57.21 | 55.45 / 59.42 |
+| prop_write | 72.73 / 72.21 | 73.50 / 73.18 | 78.82 / 78.17 | 77.90 / 78.50 |
+| prop_dimension_write | 191.05 / 189.65 | 191.11 / 192.23 | 191.09 / 190.54 | 193.06 / 191.38 |
+| dynamic_prop_write | 101.63 / 101.81 | 102.40 / 102.65 | 100.53 / 100.20 | 100.55 / 100.63 |
+| gc_cycles | 2913.00 / 2928.90 | 2901.65 / 2912.50 | 2851.16 / 2826.88 | 2890.50 / 2864.29 |
+| array_gc_cycles | 1636.45 / 1609.40 | 1618.15 / 1615.65 | 1656.59 / 1660.42 | 1722.87 / 1654.80 |
+| fiber_switch | 608.60 / 608.37 | 627.48 / 628.43 | 635.56 / 637.14 | 657.27 / 650.54 |
+| string_bitwise | 419.68 / 420.25 | 427.73 / 419.44 | 371.87 / 366.19 | 386.37 / 372.76 |
+| integer_string | 86.91 / 86.64 | 88.16 / 90.36 | 79.93 / 77.44 | 80.38 / 80.63 |
+| array_hash_access | 56.12 / 54.28 | 56.50 / 53.92 | 57.18 / 57.22 | 62.53 / 61.53 |
+| array_hash_cow | 7463.50 / 7481.30 | 7874.90 / 7909.50 | 8033.45 / 8043.93 | 7972.55 / 8195.42 |
+| array_hash_create | 310.38 / 316.34 | 323.74 / 318.24 | 312.51 / 314.05 | 309.29 / 312.88 |
+| array_bucket_cow | 5997.90 / 6092.00 | 6335.50 / 6369.30 | 5821.57 / 5723.17 | 5648.31 / 5681.60 |
+| array_cursor_splice | 49204.00 / 49213.40 | 49584.60 / 49589.20 | 29100.63 / 28974.30 | 28624.41 / 28761.89 |
+| array_values_snapshot | 7614.30 / 7544.60 | 7918.10 / 7876.30 | 7789.14 / 7854.35 | 7890.01 / 7852.81 |
+| json_snapshot | 5965.80 / 5917.50 | 6238.00 / 6148.50 | 4927.95 / 4932.79 | 4912.06 / 4875.69 |
+| array_splice_replacement | 8183.50 / 8156.00 | 8344.50 / 8359.00 | 7228.05 / 7350.24 | 7239.98 / 7276.24 |
+| array_local_snapshots | 31996.00 / 32310.50 | 32242.50 / 32321.00 | 29151.81 / 29071.98 | 29114.63 / 28993.17 |
+| array_shuffle_snapshot | 2329.00 / 2344.50 | 2405.50 / 2411.00 | 2264.47 / 2252.22 | 2265.24 / 2306.08 |
+| bounded_trace_snapshot | 8944.00 / 8926.00 | 9320.00 / 9226.00 | 9006.14 / 9011.52 | 8553.85 / 8671.68 |
+| array_nested_map | 22040.00 / 22318.00 | 22376.00 / 22236.00 | 22449.19 / 22443.48 | 22108.31 / 22241.27 |
+| array_sort_snapshots | 44593.00 / 44729.00 | 45933.00 / 45834.00 | 43940.36 / 44140.67 | 42999.70 / 43510.12 |
+| array_set_snapshots | 343478.00 / 346376.00 | 339484.00 / 338966.00 | 273069.66 / 271646.62 | 268328.60 / 268009.68 |
+| array_multisort_snapshots | 17315.00 / 17327.00 | 17803.00 / 17714.00 | 17850.24 / 17707.66 | 17458.87 / 17549.95 |
+| argument_snapshot_format | 8102.00 / 7804.00 | 8158.00 / 8040.50 | 7291.65 / 7248.01 | 7100.73 / 7219.53 |
+| argument_variadic_copy | 2393.30 / 2400.80 | 2593.70 / 2624.40 | 2221.17 / 2231.02 | 2302.71 / 2313.44 |
+| argument_reflection_calls | 10110.00 / 10248.67 | 11026.00 / 11026.33 | 9922.51 / 9899.25 | 10207.86 / 10180.33 |
+| frame_slot_transfer | 236.60 / 242.10 | 269.40 / 260.50 | 222.99 / 230.45 | 252.39 / 252.33 |
+
+Peak process RSS ranges across three runs per binary (bytes):
+
+| Probe | macOS 45 | macOS 46 | Linux 45 | Linux 46 |
+|---|---|---|---|---|
+| array | 42483712–43368448 | 42745856–42762240 | 51474432–51482624 | 51703808–51765248 |
+| deep | 49561600–49938432 | 49872896–49971200 | 58597376–58617856 | 58675200–58814464 |
+| hash_deep | 57819136–57982976 | 57917440–58064896 | 67399680–67424256 | 67604480–67620864 |
+| cursor | 82214912–82509824 | 82411520–82542592 | 76828672–76865536 | 77029376–77049856 |
+| snapshot | 26411008–26476544 | 26509312–26558464 | 42147840–42164224 | 42319872–42356736 |
+| callback | 25968640–26230784 | 26165248–26329088 | 42106880–42110976 | 42639360–42668032 |
+| nested | 29753344–30097408 | 30179328–30212096 | 41467904–41480192 | 41934848–42033152 |
+| argument | 31817728–31916032 | 31981568–32063488 | 44769280–44851200 | 45314048–45322240 |
+| callback_argument | 32243712–32669696 | 32587776–32686080 | 47689728–47702016 | 48230400–48242688 |
+| frame | 25247744–25493504 | 25477120–25559040 | 40759296–40767488 | 41013248–41029632 |
+
+All 120 complete PHP-memory outputs match checkpoint 45 (10 probes × 3 runs ×
+2 binaries × 2 platforms); all samples are checked, not only their first run.
+The ninth probe runs inside the compiled native fixture with 0/1/17/129/8193
+extra arguments. Its callback invokes ReflectionFunction::invoke and both
+ReflectionMethod positional interfaces, then clears the source array and
+collects cycles. Usage and peak readings are captured before, during and after
+these calls, plus result/release deltas. Each section resets its peak. The
+existing eight probes retain their previously corrected variadic reindexing.
+Excluded metadata and overlapping RSS samples do not establish process-memory
+bounds or zero ownership overhead.
+
+The tenth probe varies 0/1/3/17/129 local slots in generated functions and
+checks both direct calls and include/eval attachment. It records callee/include
+usage, peaks, result and final-release deltas after per-section peak reset.
+
+Saved/tested release SHA-256: macOS `d4e074c3c306c4092e9bd7bd04bb6fc54eb49da05c50f3a2a06836137b7b2a88`; Linux `8be9e30151a3224ba9c4de218407470be7ce5dae0b04d3e9978c2b2fb2648cea`.
+
+
+The full paired measurements confirm a material cost: ordinary calls are
+12.6/14.3% slower on macOS and 10.4/11.7% slower on Linux. The new multi-local
+transfer benchmark is 13.9/7.6% slower on macOS and 13.2/9.5% slower on Linux.
+macOS variadic copies are 8.4/9.3% slower and combined Reflection calls
+9.1/7.6% slower; Linux equivalents are 3.7/3.7% and 2.9/2.8% slower. Fiber
+switching is 3.1/3.3% slower on macOS and 3.4/2.1% slower on Linux. Linux hash
+access also regresses 9.4/7.5%, while several bulk operations improve. Empty
+loops vary by +1.1% to +5.5% across the four pairs. Keep all controls and
+samples; the ownership change does not establish performance neutrality or
+explain every movement. The bounded empty-descriptor cache and specialization
+reduce the initial prototype cost, but do not remove it. Physical RSS generally
+increases, particularly Linux callback/argument probes; excluded ownership
+metadata remains real process memory.
+
+The implementation and permanent cases are complete for this checkpoint. Logs,
+prototypes, repeated comparisons, native fixtures and binaries remain under
+`target/safe-kernel/stage46-*`. The isolated test container is removed after
+hash verification, retaining only the Cargo/target cache volumes. This is still
+preparation for global allocator removal: parent control containers, other
+input/string/object/frame producers, startup calibration, raw-next/Counting,
+owned Fiber state and the final narrow C/OS ABI audit/compiler enforcement
+remain required. No first-party unsafe is hidden in a dependency by this change.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

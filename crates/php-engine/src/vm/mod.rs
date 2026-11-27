@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::args::Arguments;
-use crate::array::{FastHashMap, FastIndexMap, ZArray};
+use crate::array::ZArray;
 use crate::class::ClassEntry;
 use crate::func::{Func, FuncBody};
 use crate::object::ZObj;
@@ -92,7 +92,7 @@ pub struct Call {
     pub this: Option<ZObj>,
     pub called_scope: Option<Rc<ClassEntry>>,
     pub closure: Option<ZObj>,
-    pub args: Vec<Zval>,
+    pub args: crate::value_buffer::ValueBuffer,
     /// named args not matching a parameter (collected by variadics)
     pub named: Option<BoxArray>,
     pub has_named: bool,
@@ -109,17 +109,12 @@ pub struct Call {
 
 impl Call {
     pub fn new(func: Rc<Func>) -> Call {
-        Self::with_args(func, Vec::new())
-    }
-
-    #[inline]
-    pub fn with_args(func: Rc<Func>, args: Vec<Zval>) -> Call {
         Call {
             func,
             this: None,
             called_scope: None,
             closure: None,
-            args,
+            args: crate::value_buffer::ValueBuffer::new(),
             named: None,
             has_named: false,
             magic_name: None,
@@ -181,7 +176,7 @@ pub struct Frame {
     pub func: Rc<Func>,
     pub oa: Option<Rc<OpArray>>,
     pub ip: u32,
-    pub slots: Vec<Zval>,
+    pub slots: crate::value_buffer::ValueBuffer,
     pub this: Option<ZObj>,
     /// class scope for visibility checks (`EG(fake_scope)`/func scope)
     pub scope: Option<Rc<ClassEntry>>,
@@ -222,36 +217,17 @@ pub struct Frame {
 impl Frame {
     pub fn new(func: Rc<Func>, oa: Option<Rc<OpArray>>) -> Frame {
         let n = oa.as_ref().map(|o| o.num_slots as usize).unwrap_or(0);
-        Self::with_slots(func, oa, vec![Zval::Undef; n])
+        Self::with_slots(func, oa, crate::value_buffer::ValueBuffer::undef(n))
     }
 
     /// Construct a frame around already initialized, exclusively owned slots.
-    pub(crate) fn with_slots(func: Rc<Func>, oa: Option<Rc<OpArray>>, slots: Vec<Zval>) -> Frame {
-        Self::with_buffers(func, oa, slots, Vec::new())
-    }
-
-    /// Construct a frame around pre-allocated slot and pending-call buffers.
-    #[inline]
-    pub(crate) fn with_buffers(
+    pub(crate) fn with_slots(
         func: Rc<Func>,
         oa: Option<Rc<OpArray>>,
-        slots: Vec<Zval>,
-        calls: Vec<Call>,
-    ) -> Frame {
-        let scope = func.scope.map(crate::class::class_by_id);
-        Self::with_buffers_and_scope(func, oa, scope, slots, calls)
-    }
-
-    /// Construct a frame around pre-allocated buffers and an already-resolved class scope.
-    #[inline(always)]
-    pub(crate) fn with_buffers_and_scope(
-        func: Rc<Func>,
-        oa: Option<Rc<OpArray>>,
-        scope: Option<Rc<ClassEntry>>,
-        slots: Vec<Zval>,
-        calls: Vec<Call>,
+        slots: crate::value_buffer::ValueBuffer,
     ) -> Frame {
         debug_assert_eq!(slots.len(), oa.as_ref().map_or(0, |o| o.num_slots as usize));
+        let scope = func.scope.map(crate::class::class_by_id);
         Frame {
             func,
             oa,
@@ -260,7 +236,7 @@ impl Frame {
             this: None,
             scope,
             called_scope: None,
-            calls,
+            calls: Vec::new(),
             silence: Vec::new(),
             args: Arguments::new(),
             num_args: 0,
@@ -316,7 +292,7 @@ pub struct Constant {
 /// original registration positions stay recorded in `order`.
 #[derive(Default)]
 pub struct BuiltinConstants {
-    pub map: FastHashMap<ZStr, Constant>,
+    pub map: HashMap<ZStr, Constant>,
     pub order: Vec<ZStr>,
     pub has_stdio: bool,
 }
@@ -390,10 +366,10 @@ pub struct Vm {
     pub(crate) request_identity: u64,
     pub(crate) abandoning: bool,
     pub frames: Vec<Frame>,
-    pub functions: FastHashMap<ZStr, Rc<Func>>,
+    pub functions: HashMap<ZStr, Rc<Func>>,
     /// user functions in declaration order (get_defined_functions)
     pub user_function_order: Vec<ZStr>,
-    pub classes: FastHashMap<ZStr, Rc<ClassEntry>>,
+    pub classes: HashMap<ZStr, Rc<ClassEntry>>,
     /// classes mid-link (name -> reserved id): only their parent and interfaces
     /// are known, but `instanceof` checks still need to find them
     pub linking: HashMap<ZStr, crate::class::ClassId>,
@@ -416,7 +392,7 @@ pub struct Vm {
     /// Shared immutable builtin constants (pure scalars/strings, O(1) Rc clone per request).
     pub builtin_constants: Rc<BuiltinConstants>,
     /// Per-request mutable/user constants (plus `STDIN`/`STDOUT`/`STDERR` resources).
-    pub constants: FastHashMap<ZStr, Constant>,
+    pub constants: HashMap<ZStr, Constant>,
     pub constant_order: Vec<ZStr>,
     /// evaluating a builtin class's constant AST: constant fetches are silent
     pub const_eval_silent: bool,
@@ -517,11 +493,11 @@ pub struct Vm {
     pub exception_param_max_len: i64,
     pub included: HashSet<ZStr>,
     pub included_order: Vec<ZStr>,
-    pub ini: FastHashMap<ZStr, ZStr>,
+    pub ini: HashMap<ZStr, ZStr>,
     /// the startup configuration hash (`PG(configuration_hash)`): what
     /// `-d` and the ini file defined, which `get_cfg_var` reads. Runtime
     /// `ini_set` does not touch it.
-    pub cfg: FastHashMap<ZStr, Zval>,
+    pub cfg: HashMap<ZStr, Zval>,
     pub ini_loaded_file: Option<ZStr>,
     /// Original SAPI User-Agent, before userland $_SERVER copy-on-write.
     pub request_user_agent: Option<ZStr>,
@@ -563,8 +539,6 @@ pub struct Vm {
     pub task_queue: Option<std::sync::Arc<crate::task_queue::TaskQueue>>,
     /// Active background task `(id, payload)` when this VM is running inside a task worker.
     pub current_task: Option<(u64, crate::shared_store::SharedVal)>,
-    /// Whether `phprs_pdo_pool_*` persistent PDO pool telemetry/management builtins are enabled.
-    pub pdo_pool_enabled: bool,
     /// Per-`FileId` state for `symbol_index`: 0 = unloaded, 1 = loading,
     /// 2 = loaded, 3 = failed.
     pub(crate) index_file_state: Vec<u8>,
@@ -591,7 +565,7 @@ pub struct Vm {
     /// (`zend_assign_to_property_reference`'s prop_info)
     pub ref_prop: Option<Rc<crate::class::PropInfo>>,
     /// lowercase builtin function name -> handler (shared Rc, COW on `disable_functions`)
-    pub builtin_fns: Rc<FastHashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>>,
+    pub builtin_fns: Rc<HashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>>,
     pub cwd: ZStr,
     /// `PG(open_basedir)` as the checks see it: the expanded form
     /// `OnUpdateBaseDir` stored, or None when the ini entry is authoritative
@@ -607,7 +581,7 @@ pub struct Vm {
     /// `BG(page_*)`: the main script's stat, computed once by php_statpage
     pub page_stat: Option<crate::builtins::fs::PageStat>,
     /// `BG(realpath_cache)`: resolved entries keyed by the requested path.
-    pub(crate) realpath_cache: FastIndexMap<Vec<u8>, crate::builtins::fs::RealpathCacheEntry>,
+    pub(crate) realpath_cache: indexmap::IndexMap<Vec<u8>, crate::builtins::fs::RealpathCacheEntry>,
     /// cached closures for first-class callables of builtin functions
     pub rand: crate::builtins::random::RandState,
     pub ext: crate::builtins::ExtState,
@@ -652,17 +626,6 @@ pub struct Vm {
     /// Lazily-created Cranelift JIT runtime (None until a hot loop/function triggers).
     #[cfg(feature = "jit")]
     pub(crate) jit_runtime: Option<Box<crate::jit::JitRuntime>>,
-    /// Per-request count of Tier-11 Hybrid JIT entries (flushed on VM drop without
-    /// forcing a `JitRuntime` allocation when reusing pre-attached `PROCESS_JIT` code).
-    #[cfg(feature = "jit")]
-    pub(crate) jit_hybrid_execs: u64,
-    /// Bounded free-lists of reusable per-frame slot/argument and pending-call
-    /// buffers to eliminate per-call `malloc`/`realloc`/`free` churn.
-    pub(crate) zval_buf_pool: Vec<Vec<Zval>>,
-    pub(crate) call_vec_pool: Vec<Vec<Call>>,
-    /// Cached raw pointer to this thread's `mem::COUNTERS[VM_PENDING_I]` cell
-    /// so hot VM / Hybrid JIT helpers check dtors+overflow with zero TLS lookups.
-    pub(crate) pending_cell: *const std::cell::Cell<usize>,
 }
 
 pub(crate) struct Env<'a> {
@@ -680,7 +643,6 @@ impl crate::compile::CompileEnv for Env<'_> {
             || (self.vm.shared_store.is_some() && crate::shared_store::is_shared_fn(lcname))
             || (self.vm.http_pool.is_some() && crate::http_pool::is_http_pool_fn(lcname))
             || (self.vm.task_queue.is_some() && crate::task_queue::is_task_fn(lcname))
-            || (self.vm.pdo_pool_enabled && crate::pdo_pool::is_pdo_pool_fn(lcname))
     }
     fn function_is_builtin(&self, lcname: &[u8]) -> bool {
         // Dedicated opcodes implement bundled PHP semantics, not arbitrary
@@ -704,7 +666,6 @@ impl crate::compile::CompileEnv for Env<'_> {
                     || (self.vm.shared_store.is_some() && crate::shared_store::is_shared_fn(lcname))
                     || (self.vm.http_pool.is_some() && crate::http_pool::is_http_pool_fn(lcname))
                     || (self.vm.task_queue.is_some() && crate::task_queue::is_task_fn(lcname))
-                    || (self.vm.pdo_pool_enabled && crate::pdo_pool::is_pdo_pool_fn(lcname))
             }
         }
     }
@@ -801,15 +762,6 @@ impl Drop for Vm {
         self.timer.shutdown();
         crate::builtins::fiber::abandon_suspended(self);
         self.extension_states.close();
-        #[cfg(feature = "jit")]
-        if self.jit_hybrid_execs > 0 {
-            if let Some(rt) = self.jit_runtime.as_deref_mut() {
-                rt.stats.hybrid_entries += self.jit_hybrid_execs;
-            } else {
-                crate::jit::record_hybrid_execs(self.jit_hybrid_execs);
-            }
-            self.jit_hybrid_execs = 0;
-        }
     }
 }
 
@@ -850,9 +802,9 @@ impl Vm {
             request_identity,
             abandoning: false,
             frames: Vec::new(),
-            functions: FastHashMap::default(),
+            functions: HashMap::new(),
             user_function_order: Vec::new(),
-            classes: FastHashMap::default(),
+            classes: HashMap::new(),
             linking: HashMap::new(),
             delayed_autoloads: Vec::new(),
             delayed_obligations: HashMap::new(),
@@ -860,7 +812,7 @@ impl Vm {
             unlinked_uses: std::collections::HashSet::new(),
             class_order: Vec::new(),
             builtin_constants: Rc::new(BuiltinConstants::default()),
-            constants: FastHashMap::default(),
+            constants: HashMap::new(),
             constant_order: Vec::new(),
             const_eval_silent: false,
             deprecating: Vec::new(),
@@ -908,8 +860,8 @@ impl Vm {
             exception_param_max_len: 15,
             included: HashSet::new(),
             included_order: Vec::new(),
-            ini: FastHashMap::default(),
-            cfg: FastHashMap::default(),
+            ini: HashMap::new(),
+            cfg: HashMap::new(),
             ini_loaded_file: None,
             request_user_agent: None,
             ini_scanned_files: None,
@@ -932,7 +884,6 @@ impl Vm {
             http_pool: None,
             task_queue: None,
             current_task: None,
-            pdo_pool_enabled: false,
             index_file_state: Vec::new(),
             index_eager_done: false,
             nested_ret: Zval::Null,
@@ -944,7 +895,7 @@ impl Vm {
             last_fatal_trace: None,
             error_throw: None,
             ref_prop: None,
-            builtin_fns: Rc::new(FastHashMap::default()),
+            builtin_fns: Rc::new(HashMap::new()),
             cwd: ZStr::empty(),
             open_basedir_expanded: None,
             argv: Vec::new(),
@@ -955,7 +906,7 @@ impl Vm {
             stack_limit: 0,
             assertions: 1,
             page_stat: None,
-            realpath_cache: FastIndexMap::default(),
+            realpath_cache: indexmap::IndexMap::new(),
             rand: Default::default(),
             ext: Default::default(),
             extensions,
@@ -981,11 +932,6 @@ impl Vm {
             jit_vm_id: crate::jit::next_vm_id(),
             #[cfg(feature = "jit")]
             jit_runtime: None,
-            #[cfg(feature = "jit")]
-            jit_hybrid_execs: 0,
-            zval_buf_pool: (0..32).map(|_| Vec::with_capacity(16)).collect(),
-            call_vec_pool: (0..16).map(|_| Vec::with_capacity(4)).collect(),
-            pending_cell: crate::mem::vm_pending_cell_ptr(),
         };
         // zend_reset_lc_ctype_locale(): process-global, so once per process,
         // not once per Vm. macOS's setlocale mutates shared libc state and
@@ -1057,10 +1003,6 @@ impl Vm {
         self.current_task = Some((id, payload));
     }
 
-    pub fn set_pdo_pool_enabled(&mut self, enabled: bool) {
-        self.pdo_pool_enabled = enabled;
-    }
-
     /// Get this VM's state for a loaded module. The returned handle can be
     /// cloned before callback reentry; shutdown invalidates all retained values.
     pub fn extension_state(
@@ -1085,65 +1027,6 @@ impl Vm {
     }
 
     // ---- lookup -------------------------------------------------------------------------
-
-    /// Allocate a `Call` reusing a pooled argument buffer when available.
-    #[inline]
-    pub(crate) fn new_call(&mut self, func: Rc<Func>) -> Call {
-        let args = self.zval_buf_pool.pop().unwrap_or_default();
-        Call::with_args(func, args)
-    }
-
-    /// Take an empty slot buffer resized to `count` `Zval::Undef` entries.
-    #[inline]
-    pub(crate) fn take_slots(&mut self, count: usize) -> Vec<Zval> {
-        let mut slots = self.zval_buf_pool.pop().unwrap_or_default();
-        slots.resize_with(count, || Zval::Undef);
-        slots
-    }
-
-    /// Take a pooled pending-call buffer for a new user frame.
-    #[inline]
-    pub(crate) fn take_call_vec(&mut self) -> Vec<Call> {
-        self.call_vec_pool.pop().unwrap_or_default()
-    }
-
-    /// Return a cleared `Vec<Zval>` buffer to the unified pool if small enough.
-    #[inline]
-    pub(crate) fn recycle_args(&mut self, mut args: Vec<Zval>) {
-        args.clear();
-        if self.zval_buf_pool.len() < 32 && args.capacity() > 0 && args.capacity() <= 64 {
-            self.zval_buf_pool.push(args);
-        }
-    }
-
-    /// Drop a non-generator frame while preserving its exact field drop order
-    /// (`slots` before `this`) and recycling small heap buffers back to `Vm`.
-    #[inline]
-    pub(crate) fn recycle_frame(&mut self, mut f: Frame) {
-        f.slots.clear();
-        let slots = std::mem::take(&mut f.slots);
-        let calls = if f.calls.is_empty() && f.calls.capacity() > 0 {
-            std::mem::take(&mut f.calls)
-        } else {
-            Vec::new()
-        };
-        let extra_args = if f.args.is_empty() && f.args.capacity() > 0 {
-            std::mem::take(&mut f.args)
-        } else {
-            Vec::new()
-        };
-        drop(f);
-        if self.zval_buf_pool.len() < 32 && slots.capacity() > 0 && slots.capacity() <= 64 {
-            self.zval_buf_pool.push(slots);
-        }
-        if self.call_vec_pool.len() < 16 && calls.capacity() > 0 && calls.capacity() <= 8 {
-            self.call_vec_pool.push(calls);
-        }
-        if self.zval_buf_pool.len() < 32 && extra_args.capacity() > 0 && extra_args.capacity() <= 64
-        {
-            self.zval_buf_pool.push(extra_args);
-        }
-    }
 
     /// Find a function by name (case-insensitive), materializing builtins.
     pub fn find_function(&mut self, name: &[u8]) -> Option<Rc<Func>> {
@@ -1183,13 +1066,6 @@ impl Vm {
         }
         if self.task_queue.is_some()
             && let Some(f) = crate::task_queue::make_task_func(key)
-        {
-            let _persistent = crate::mem::pause();
-            self.functions.insert(ZStr::new(key.to_vec()), f.clone());
-            return Some(f);
-        }
-        if self.pdo_pool_enabled
-            && let Some(f) = crate::pdo_pool::make_pdo_pool_func(key)
         {
             let _persistent = crate::mem::pause();
             self.functions.insert(ZStr::new(key.to_vec()), f.clone());
@@ -3346,6 +3222,20 @@ pub(crate) fn strip_shebang(src: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             std::borrow::Cow::Owned(v)
         }
         None => std::borrow::Cow::Owned(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod buffer_layout_tests {
+    #[test]
+    fn legacy_call_and_frame_buffer_layouts() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<super::Call>(), 88);
+            assert_eq!(size_of::<super::Frame>(), 304);
+            assert_eq!(align_of::<super::Call>(), 8);
+            assert_eq!(align_of::<super::Frame>(), 8);
+        }
     }
 }
 

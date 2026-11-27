@@ -109,12 +109,15 @@ impl<T> OwnedVec<T> {
         };
         operation(&mut update.owner.values)
     }
+    #[inline]
     pub(crate) fn reserve_exact(&mut self, additional: usize) {
         self.mutate(additional, |values| values.reserve_exact(additional));
     }
+    #[inline]
     pub(crate) fn reserve(&mut self, additional: usize) {
         self.mutate(additional, |values| values.reserve(additional));
     }
+    #[inline]
     pub(crate) fn push(&mut self, value: T) {
         self.mutate(1, |values| values.push(value));
     }
@@ -172,6 +175,36 @@ impl<T> OwnedVec<T> {
 }
 
 impl OwnedVec<crate::zval::Zval> {
+    // Zval clones retain existing handles; they do not allocate PHP payloads
+    // or call user code inside the buffer's physical allocation marker.
+    pub(crate) fn copy_values(&self) -> Self {
+        let allocation = BufferAllocation::new();
+        let values = {
+            let _physical = allocation.physical_scope();
+            self.values.clone()
+        };
+        allocation.changed(
+            0,
+            0,
+            values.as_ptr() as usize,
+            values.capacity() * size_of::<crate::zval::Zval>(),
+        );
+        Self { values, allocation }
+    }
+
+    pub(crate) fn resize_values(&mut self, len: usize, value: crate::zval::Zval) {
+        self.mutate(len.saturating_sub(self.len()), |values| {
+            values.resize(len, value)
+        });
+    }
+
+    #[inline]
+    pub(crate) fn resize_undef(&mut self, len: usize) {
+        self.mutate(len.saturating_sub(self.len()), |values| {
+            values.resize_with(len, || crate::zval::Zval::Undef)
+        });
+    }
+
     /// Transitional argument inputs predate explicit ownership. Keep their
     /// provenance unknown and their physical Counting tag unchanged; never
     /// synthesize a charge or treat an existing buffer as a fresh allocation.

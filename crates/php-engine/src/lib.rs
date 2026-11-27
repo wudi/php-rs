@@ -40,6 +40,7 @@ pub mod symbol_index;
 pub mod task_queue;
 pub mod timer;
 pub mod types;
+pub mod value_buffer;
 pub mod vm;
 pub mod zval;
 

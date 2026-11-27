@@ -56,24 +56,19 @@ fn pass_func() -> Rc<Func> {
 
 // Only accept types that can be resolved without coercion, class lookup, or
 // consulting the current scope. References use the full verification path.
-#[inline]
-pub(crate) fn accepts_plain_value(ty: &crate::types::TypeDecl, value: &Zval) -> bool {
+fn accepts_plain_value(ty: &crate::types::TypeDecl, value: &Zval) -> bool {
     match value {
         Zval::Obj(object) => {
-            ty.mask & (crate::types::mask::OBJECT | crate::types::mask::MIXED) != 0
+            ty.mask & crate::types::mask::OBJECT != 0
                 || matches!(ty.classes.as_slice(),
                     [crate::types::TypeClass::Name(name)]
                         if object.ce().lcname.eq_ignore_ascii_case(name)
                             && !name.eq_ignore_ascii_case(b"self")
                             && !name.eq_ignore_ascii_case(b"parent"))
         }
-        Zval::Null
-        | Zval::Bool(_)
-        | Zval::Long(_)
-        | Zval::Double(_)
-        | Zval::Str(_)
-        | Zval::Arr(_) => ty.accepts_scalar(value.ty()),
-        Zval::Resource(_) => ty.mask & crate::types::mask::MIXED != 0,
+        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_) => {
+            ty.accepts_scalar(value.ty())
+        }
         _ => false,
     }
 }
@@ -170,8 +165,7 @@ impl Vm {
             .as_ref()
             .and_then(|oa| oa.cached_function(opi))
         {
-            let call = self.new_call(f);
-            self.frames[fi].calls.push(call);
+            self.frames[fi].calls.push(Call::new(f));
             return;
         }
         let Zval::Str(name) = self.lit(fi, i) else {
@@ -188,10 +182,10 @@ impl Vm {
         match f {
             Some(f) => {
                 if let Some(oa) = self.frames[fi].oa.as_ref() {
-                    oa.set_op_cache(opi, crate::opcode::OpCache::Func(f.clone()));
+                    *oa.fn_cache[opi].borrow_mut() = Some(f.clone());
+                    oa.fn_cache_dirty.set(true);
                 }
-                let call = self.new_call(f);
-                self.frames[fi].calls.push(call)
+                self.frames[fi].calls.push(Call::new(f))
             }
             None => {
                 let mut m = b"Call to undefined function ".to_vec();
@@ -447,7 +441,7 @@ impl Vm {
                 let wants_this = !f.is_static() || crate::builtins::ffi::wants_this(&f);
                 #[cfg(feature = "ext-libxml")]
                 let wants_this = wants_this || crate::builtins::xmlreader::wants_this(&f);
-                let mut c = self.new_call(f);
+                let mut c = Call::new(f);
                 if wants_this {
                     c.this = Some(o.clone());
                 }
@@ -455,7 +449,7 @@ impl Vm {
                 Some(c)
             }
             MethodLookup::Magic(f) => {
-                let mut c = self.new_call(f);
+                let mut c = Call::new(f);
                 c.this = Some(o.clone());
                 c.called_scope = Some(ce);
                 c.magic_name = Some(Self::trampoline_name(name));
@@ -466,7 +460,7 @@ impl Vm {
                 if let Some(f) =
                     crate::builtins::classes::get_method_hook(self, o, &ZStr::from_slice(name))
                 {
-                    let mut c = self.new_call(f);
+                    let mut c = Call::new(f);
                     c.this = Some(o.clone());
                     c.called_scope = Some(ce);
                     return Some(c);
@@ -474,7 +468,7 @@ impl Vm {
                 if let Some((inner, f, magic)) =
                     crate::builtins::spl_iterators::forward(self, o, name)
                 {
-                    let mut c = self.new_call(f);
+                    let mut c = Call::new(f);
                     if magic {
                         c.magic_name = Some(Self::trampoline_name(name));
                     }
@@ -593,7 +587,7 @@ impl Vm {
                 return None;
             }
         }
-        let mut c = self.new_call(f.clone());
+        let mut c = Call::new(f.clone());
         if f.is_static() {
             c.called_scope = Some(ce.clone());
         } else {
@@ -625,7 +619,7 @@ impl Vm {
         if let Some(t) = this {
             if t.ce().magic.call.is_some() && t.ce().instance_of(ce) {
                 let callf = t.ce().magic.call.clone().unwrap();
-                let mut c = self.new_call(callf);
+                let mut c = Call::new(callf);
                 c.this = Some(t.clone());
                 c.called_scope = Some(t.ce().clone());
                 c.magic_name = Some(Self::trampoline_name(name));
@@ -646,7 +640,7 @@ impl Vm {
                     return None;
                 }
             }
-            let mut c = self.new_call(cs);
+            let mut c = Call::new(cs);
             c.called_scope = Some(ce.clone());
             c.magic_name = Some(Self::trampoline_name(name));
             return Some(c);
@@ -655,46 +649,6 @@ impl Vm {
     }
 
     pub(crate) fn op_init_method_call(&mut self, fi: usize, op: &Op) {
-        let opi = self.frames[fi].ip as usize - 1;
-        // Monomorphic inline cache fast path for literal method names (`$this->m()` / `$o->m()`).
-        if matches!(op.op2, Operand::Const(_)) {
-            let cached_hit = {
-                let frame = &self.frames[fi];
-                let obj_ref: Option<&ZObj> = match op.op1 {
-                    Operand::Unused => frame.this.as_ref(),
-                    Operand::Cv(ci) => match &frame.slots[ci as usize] {
-                        Zval::Obj(o) => Some(o),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let (Some(o), Some(oa)) = (obj_ref, frame.oa.as_ref()) {
-                    let scope_id = frame.scope.as_ref().map(|s| s.id);
-                    match &*oa.op_cache[opi].borrow() {
-                        crate::opcode::OpCache::Method {
-                            ce_id,
-                            scope_id: cached_scope,
-                            func,
-                            wants_this,
-                        } if o.ce().id == *ce_id && *cached_scope == scope_id => Some((
-                            func.clone(),
-                            if *wants_this { Some(o.clone()) } else { None },
-                            o.ce().clone(),
-                        )),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some((func, this, ce)) = cached_hit {
-                let mut c = self.new_call(func);
-                c.this = this;
-                c.called_scope = Some(ce);
-                self.frames[fi].calls.push(c);
-                return;
-            }
-        }
         let obj = match op.op1 {
             Operand::Unused => match self.this_or_error(fi) {
                 Some(t) => Zval::Obj(t),
@@ -728,22 +682,6 @@ impl Vm {
             }
         };
         if let Some(c) = self.method_call_for(fi, &o, &name) {
-            if matches!(op.op2, Operand::Const(_))
-                && c.magic_name.is_none()
-                && !o.ce().has_internal_handlers
-                && let Some(oa) = self.frames[fi].oa.as_ref()
-            {
-                let scope_id = self.frames[fi].scope.as_ref().map(|s| s.id);
-                oa.set_op_cache(
-                    opi,
-                    crate::opcode::OpCache::Method {
-                        ce_id: o.ce().id,
-                        scope_id,
-                        func: c.func.clone(),
-                        wants_this: c.this.is_some(),
-                    },
-                );
-            }
             self.frames[fi].calls.push(c);
         }
         // ZEND_INIT_METHOD_CALL hands a TMP/VAR receiver's reference to the call
@@ -764,74 +702,6 @@ impl Vm {
             return self.init_parent_hook_call(fi, op);
         }
         let kind = op.ext & 0xff;
-        let opi = self.frames[fi].ip as usize - 1;
-        // Monomorphic inline cache for literal static method calls (`Foo::m()`, `self::m()`, `parent::m()`, `static::m()`).
-        if matches!(op.op1, Operand::Const(_) | Operand::Unused)
-            && matches!(op.op2, Operand::Const(_))
-        {
-            let hit = {
-                let frame = &self.frames[fi];
-                let expected_ce_id = match op.op1 {
-                    Operand::Const(_) => None,
-                    Operand::Unused => match kind {
-                        fetch_class::SELF => frame.scope.as_ref().map(|s| s.id),
-                        fetch_class::PARENT => frame
-                            .scope
-                            .as_ref()
-                            .and_then(|s| s.parent.as_ref())
-                            .map(|p| p.id),
-                        _ => frame.called_scope.as_ref().map(|s| s.id),
-                    },
-                    _ => None,
-                };
-                let scope_id = frame.scope.as_ref().map(|s| s.id);
-                if let Some(oa) = frame.oa.as_ref() {
-                    match &*oa.op_cache[opi].borrow() {
-                        crate::opcode::OpCache::StaticMethod {
-                            ce_id,
-                            scope_id: cached_scope,
-                            ce,
-                            func,
-                        } if *cached_scope == scope_id
-                            && expected_ce_id.is_none_or(|id| id == *ce_id) =>
-                        {
-                            Some((ce.clone(), func.clone()))
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some((ce, func)) = hit {
-                if func.is_static() {
-                    let mut c = self.new_call(func);
-                    if matches!(op.op1, Operand::Unused) && kind != fetch_class::STATIC {
-                        if let Some(cs) = self.frames[fi].called_scope.clone() {
-                            if cs.instance_of(&ce) {
-                                c.called_scope = Some(cs);
-                            } else {
-                                c.called_scope = Some(ce);
-                            }
-                        } else {
-                            c.called_scope = Some(ce);
-                        }
-                    } else {
-                        c.called_scope = Some(ce);
-                    }
-                    self.frames[fi].calls.push(c);
-                    return;
-                } else if let Some(t) = self.frames[fi].this.clone()
-                    && t.ce().instance_of(&ce)
-                {
-                    let mut c = self.new_call(func);
-                    c.called_scope = Some(t.ce().clone());
-                    c.this = Some(t);
-                    self.frames[fi].calls.push(c);
-                    return;
-                }
-            }
-        }
         let Some(ce) = self.resolve_class_operand(fi, op.op1, kind) else {
             return;
         };
@@ -854,7 +724,7 @@ impl Vm {
                     self.plain_error("Cannot call constructor");
                 }
                 Some(ctor) => {
-                    let mut c = self.new_call(ctor);
+                    let mut c = Call::new(ctor);
                     // `ZEND_INIT_STATIC_METHOD_CALL`'s constructor branch
                     // keeps `EX(This)` when it is an instance of the class
                     // (`parent::__construct()` from a child ctor)
@@ -895,23 +765,6 @@ impl Vm {
         let Some(mut c) = looked_up else {
             return;
         };
-        if matches!(op.op1, Operand::Const(_) | Operand::Unused)
-            && matches!(op.op2, Operand::Const(_))
-            && c.magic_name.is_none()
-            && !ce.is_trait()
-            && let Some(oa) = self.frames[fi].oa.as_ref()
-        {
-            let scope_id = self.frames[fi].scope.as_ref().map(|s| s.id);
-            oa.set_op_cache(
-                opi,
-                crate::opcode::OpCache::StaticMethod {
-                    ce_id: ce.id,
-                    scope_id,
-                    ce: ce.clone(),
-                    func: c.func.clone(),
-                },
-            );
-        }
         // parent::/self::/static:: forward the late static binding scope
         if c.func.is_static() && matches!(op.op1, Operand::Unused) && kind != fetch_class::STATIC {
             if let Some(cs) = self.frames[fi].called_scope.clone() {
@@ -972,30 +825,8 @@ impl Vm {
 
     pub(crate) fn op_new(&mut self, fi: usize, op: &Op, ip: usize) {
         let kind = op.ext & 0xff;
-        let cached_ce = if matches!(op.op1, Operand::Const(_)) {
-            self.frames[fi]
-                .oa
-                .as_ref()
-                .and_then(|oa| match &*oa.op_cache[ip].borrow() {
-                    crate::opcode::OpCache::Class(ce) => Some(ce.clone()),
-                    _ => None,
-                })
-        } else {
-            None
-        };
-        let ce = match cached_ce {
-            Some(ce) => ce,
-            None => {
-                let Some(ce) = self.resolve_class_operand(fi, op.op1, kind) else {
-                    return;
-                };
-                if matches!(op.op1, Operand::Const(_))
-                    && let Some(oa) = self.frames[fi].oa.as_ref()
-                {
-                    oa.set_op_cache(ip, crate::opcode::OpCache::Class(ce.clone()));
-                }
-                ce
-            }
+        let Some(ce) = self.resolve_class_operand(fi, op.op1, kind) else {
+            return;
         };
         let Some(o) = self.instantiate(&ce) else {
             return;
@@ -1017,8 +848,7 @@ impl Vm {
                 if next_is_call {
                     self.frames[fi].ip = op.jmp;
                 } else {
-                    let call = self.new_call(pass_func());
-                    self.frames[fi].calls.push(call);
+                    self.frames[fi].calls.push(Call::new(pass_func()));
                 }
             }
             Some(ctor) => {
@@ -1049,7 +879,7 @@ impl Vm {
                         return;
                     }
                 }
-                let mut c = self.new_call(ctor);
+                let mut c = Call::new(ctor);
                 c.this = Some(o);
                 c.called_scope = Some(ce);
                 c.is_ctor = true;
@@ -1067,12 +897,11 @@ impl Vm {
     }
 
     /// Common positional, by-value sends need neither name resolution nor a
-    /// retained callee handle: cloning an initialized CV/literal or moving a
-    /// non-Ref temporary cannot reenter PHP. References, undefined CVs and path
-    /// operands use `op_send`.
+    /// retained callee handle: cloning an initialized CV/literal cannot reenter
+    /// PHP. References, undefined CVs and temporary/path operands use op_send.
     #[inline(always)]
     pub(crate) fn try_send_value(&mut self, fi: usize, op: &Op) -> bool {
-        if op.op2 != Operand::Unused || self.exception.is_some() {
+        if op.op2 != Operand::Unused || op.ext & SEND_FROM_CALL != 0 || self.exception.is_some() {
             return false;
         }
         let frame = &mut self.frames[fi];
@@ -1084,26 +913,11 @@ impl Vm {
             return false;
         }
         let value = match op.op1 {
-            Operand::Cv(i) => match unsafe { frame.slots.get_unchecked(i as usize) } {
+            Operand::Cv(i) => match &frame.slots[i as usize] {
                 Zval::Undef | Zval::Ref(_) => return false,
                 v => v.clone(),
             },
-            Operand::Tmp(i) => {
-                let slot = unsafe { frame.slots.get_unchecked_mut(i as usize) };
-                if matches!(slot, Zval::Undef | Zval::Ref(_)) {
-                    return false;
-                }
-                std::mem::replace(slot, Zval::Undef)
-            }
-            Operand::Const(i) => unsafe {
-                frame
-                    .oa
-                    .as_ref()
-                    .unwrap_unchecked()
-                    .literals
-                    .get_unchecked(i as usize)
-                    .clone()
-            },
+            Operand::Const(i) => frame.oa.as_ref().unwrap().literals[i as usize].clone(),
             _ => return false,
         };
         call.args.push(value);
@@ -1664,13 +1478,15 @@ impl Vm {
         if let Some(name) = call.magic_name.take() {
             // __call / __callStatic trampoline: the argument list keeps each
             // argument's reference (`ZVAL_COPY_VALUE` of the caller's args)
-            let mut arr = ZArray::from_list(std::mem::take(&mut call.args));
+            let mut arr = ZArray::from_owned_list(std::mem::take(&mut call.args).into_values());
             if let Some(named) = call.named.take() {
                 for (k, v) in named.iter() {
                     arr.set(k.clone(), v.clone());
                 }
             }
-            call.args = vec![Zval::Str(name), Zval::arr(arr)];
+            call.args = crate::value_buffer::ValueBuffer::with_capacity(2);
+            call.args.push(Zval::Str(name));
+            call.args.push(Zval::arr(arr));
         }
         let func = call.func.clone();
         if func.flags & (acc::DEPRECATED | acc::NODISCARD) != 0 {
@@ -1718,96 +1534,46 @@ impl Vm {
                     self.plain_error(format!("Cannot call abstract method {disp}()"));
                     return None;
                 }
-                if !matches!(oa.fast_body, crate::opcode::FastBody::None)
-                    && let Some(outcome) =
-                        self.try_fast_user_call(fi, ret, unused, nested, &func, oa, &mut call, true)
-                {
-                    return outcome;
-                }
                 let oa = oa.clone();
                 #[cfg(feature = "jit")]
                 if self.jit_enabled {
-                    if oa.jit_flags.get() & crate::opcode::JIT_NO_TIER1 == 0
-                        && let Some(outcome) =
-                            self.try_jit_function(fi, ret, unused, nested, &func, &oa, &mut call)
-                    {
-                        return outcome;
-                    }
-                    if matches!(oa.fast_body, crate::opcode::FastBody::PropGet { .. })
-                        && let Some(outcome) = self.try_fast_user_call(
-                            fi, ret, unused, nested, &func, &oa, &mut call, false,
-                        )
+                    if let Some(outcome) =
+                        self.try_jit_function(fi, ret, unused, nested, &func, &oa, &mut call)
                     {
                         return outcome;
                     }
                 }
                 let nparams = func.num_params();
                 let n = call.args.len();
-                let count = oa.num_slots as usize;
-                let this = call.this.take();
-                let called_scope = call.called_scope.take();
-                // Fast class-scope resolution: when `$this` or `called_scope` matches
-                // `func.scope` (~85% of OOP calls), reuse its `Rc<ClassEntry>` directly
-                // instead of paying a TLS `class_by_id` lookup + `RefCell::borrow()`.
-                let scope = match func.scope {
-                    None => None,
-                    Some(sid) => {
-                        if let Some(ref o) = this
-                            && o.ce().id == sid
-                        {
-                            Some(o.ce().clone())
-                        } else if let Some(ref cs) = called_scope
-                            && cs.id == sid
-                        {
-                            Some(cs.clone())
-                        } else {
-                            Some(crate::class::class_by_id(sid))
-                        }
-                    }
-                };
+                // Positional/named parameter slots already have the compiler's
+                // CV order. Move their exclusively owned buffer into the frame
+                // instead of allocating a second vector and moving each zval.
+                // Extra arguments and auto-global binding keep the general path.
                 let mut f = if n <= nparams && oa.auto_globals.is_empty() {
-                    let slots = if call.args.capacity() >= count {
-                        let mut s = std::mem::take(&mut call.args);
-                        s.resize_with(count, || Zval::Undef);
-                        s
-                    } else {
-                        let mut s = self.zval_buf_pool.pop().unwrap_or_default();
-                        if s.capacity() < count {
-                            s.reserve(count - s.capacity());
-                        }
-                        s.extend(call.args.drain(..));
-                        s.resize_with(count, || Zval::Undef);
-                        self.recycle_args(std::mem::take(&mut call.args));
-                        s
-                    };
-                    debug_assert_eq!(slots.len(), count);
-                    let calls_buf = self.take_call_vec();
-                    Frame::with_buffers_and_scope(func, Some(oa), scope, slots, calls_buf)
+                    let mut slots = std::mem::take(&mut call.args);
+                    let count = oa.num_slots as usize;
+                    slots.reserve_exact(count.saturating_sub(slots.len()));
+                    slots.resize_undef(count);
+                    Frame::with_slots(func.clone(), Some(oa.clone()), slots)
                 } else {
-                    let slots = self.take_slots(count);
-                    let calls_buf = self.take_call_vec();
-                    let mut f =
-                        Frame::with_buffers_and_scope(func, Some(oa), scope, slots, calls_buf);
-                    if let Some(ref frame_oa) = f.oa {
-                        for &i in &frame_oa.auto_globals {
-                            let r = self.var_ref(0, frame_oa.vars[i as usize].as_bytes());
-                            f.slots[i as usize] = Zval::Ref(r);
-                        }
+                    let mut f = Frame::new(func.clone(), Some(oa.clone()));
+                    for &i in &oa.auto_globals {
+                        let r = self.var_ref(0, oa.vars[i as usize].as_bytes());
+                        f.slots[i as usize] = Zval::Ref(r);
                     }
-                    let mut args = call.args.drain(..);
+                    let mut args = std::mem::take(&mut call.args).into_iter();
                     for i in 0..n.min(nparams) {
                         f.slots[i] = args.next().unwrap();
                     }
                     for v in args {
                         f.args.push(v);
                     }
-                    self.recycle_args(std::mem::take(&mut call.args));
                     f
                 };
                 f.num_args = n as u32;
                 f.named_extra = call.named.take();
-                f.this = this;
-                f.called_scope = called_scope.or_else(|| f.scope.clone());
+                f.this = call.this.take();
+                f.called_scope = call.called_scope.take().or_else(|| f.scope.clone());
                 if let Some(c) = call.closure.take() {
                     self.setup_closure_frame(&mut f, c);
                 }
@@ -1849,154 +1615,6 @@ impl Vm {
             }
             FuncBody::Builtin(_) | FuncBody::Native(_) => {
                 let h = func.builtin_handler().unwrap();
-                // Frameless fast path for pure, infallible-on-valid-ZPP builtins
-                // (ZEND_FRAMELESS_ICALL style): skip internal Frame construction,
-                // push, pop, and drop completely unless an exceptional post-condition
-                // (OOM / timeout / async signal / dtor) fires.
-                if func.flags & acc::FRAMELESS != 0
-                    && call.named.is_none()
-                    && !call.is_ctor
-                    && call.this.is_none()
-                    && !call.dynamic
-                    && !self.exc_handler_call
-                    && !self.error_handler_call
-                    && self.sandbox.is_none()
-                    && self.delayed_oom.is_none()
-                {
-                    let nparams = func.num_params();
-                    let variadic = func.is_variadic();
-                    let required = func.required as usize;
-                    let n = call.args.len();
-                    let extra_safe = match func.name.as_bytes() {
-                        b"trim" | b"ltrim" | b"rtrim" => {
-                            n == 1
-                                || matches!(
-                                    call.args.get(1),
-                                    Some(Zval::Str(s))
-                                        if !s.as_bytes().windows(2).any(|w| w == b"..")
-                                )
-                        }
-                        b"str_replace" | b"str_ireplace" => {
-                            n == 3
-                                && matches!(call.args[0], Zval::Str(_))
-                                && matches!(call.args[1], Zval::Str(_))
-                                && matches!(call.args[2], Zval::Str(_))
-                        }
-                        _ => true,
-                    };
-                    if extra_safe && n >= required && (variadic || n <= nparams) {
-                        let args_ok = (0..n).all(|i| {
-                            let arg = &call.args[i];
-                            if arg.is_undef() {
-                                return false;
-                            }
-                            let p = if i < nparams {
-                                &func.params[i]
-                            } else {
-                                func.params.last().unwrap()
-                            };
-                            match &p.ty {
-                                None => true,
-                                Some(t) => !p.by_ref && accepts_plain_value(t, arg),
-                            }
-                        });
-                        let defaults_ok = args_ok
-                            && (n..nparams).all(|i| {
-                                matches!(
-                                    func.params[i].default,
-                                    Some(crate::constexpr::CExpr::Lit(_))
-                                )
-                            });
-                        if defaults_ok {
-                            for i in n..nparams {
-                                if let Some(crate::constexpr::CExpr::Lit(v)) =
-                                    &func.params[i].default
-                                {
-                                    call.args.push(v.clone());
-                                }
-                            }
-                            let mut call_args = std::mem::take(&mut call.args);
-                            let r = h(self, &mut call_args[..]);
-                            // Cold exceptional checks: materialize internal frame lazily
-                            // so OOM / timeout / signal / dtor traces remain byte-identical.
-                            let need_frame = unsafe { (*self.pending_cell).get() } != 0
-                                || self.delayed_oom.is_some()
-                                || (self.timer.armed() && self.timer.expired())
-                                || crate::builtins::pcntl::interrupt_pending();
-                            if need_frame {
-                                let mut f = Frame::with_buffers_and_scope(
-                                    func,
-                                    None,
-                                    None,
-                                    Vec::new(),
-                                    Vec::new(),
-                                );
-                                f.flags |= fflags::INTERNAL;
-                                if unused {
-                                    f.flags |= fflags::RESULT_UNUSED;
-                                }
-                                f.num_args = n as u32;
-                                f.args = call_args;
-                                f.call_line = self.frames.get(fi).map(|x| x.line()).unwrap_or(0);
-                                let idx = self.frames.len();
-                                self.frames.push(f);
-                                if self.delayed_oom.is_some() {
-                                    self.handle_delayed_oom();
-                                    return None;
-                                }
-                                if crate::mem::overflow_pending() {
-                                    self.memory_overflow();
-                                    self.report_oom_now();
-                                    return None;
-                                }
-                                if self.timer.armed() && self.timer.expired() {
-                                    self.execution_timeout();
-                                    return None;
-                                }
-                                if crate::builtins::pcntl::interrupt_pending() {
-                                    crate::builtins::pcntl::dispatch_interrupt(self);
-                                    if self.exception.is_some() || self.exiting || self.bailout {
-                                        self.frames.truncate(idx);
-                                        return None;
-                                    }
-                                }
-                                if crate::object::dtors_pending() {
-                                    self.run_dtors_safe();
-                                }
-                                if self.frames.len() <= idx {
-                                    return None;
-                                }
-                                call_args = std::mem::take(&mut self.frames[idx].args);
-                                self.frames.truncate(idx);
-                            }
-                            let r = if unused && !nested {
-                                drop(r);
-                                Zval::Undef
-                            } else {
-                                r
-                            };
-                            if call_args
-                                .iter()
-                                .any(|v| matches!(v, Zval::Arr(_) | Zval::Obj(_) | Zval::Ref(_)))
-                            {
-                                crate::vm::gc::suppress_roots(|| call_args.clear());
-                            } else {
-                                call_args.clear();
-                            }
-                            self.recycle_args(call_args);
-                            if self.exception.is_some() || self.exiting || self.bailout {
-                                return None;
-                            }
-                            if nested {
-                                return Some(r);
-                            }
-                            if !unused {
-                                self.set(fi, ret, r);
-                            }
-                            return None;
-                        }
-                    }
-                }
                 // strictness is the immediate caller's `declare(strict_types)`.
                 // An internal caller (`call_user_func`) has none, so the inner
                 // call is weak even when user code above it is strict.
@@ -2006,7 +1624,7 @@ impl Vm {
                     .and_then(|f| f.oa.as_ref())
                     .is_some_and(|o| o.strict_types);
                 let args = std::mem::take(&mut call.args);
-                let mut f = Frame::with_buffers(func.clone(), None, Vec::new(), Vec::new());
+                let mut f = Frame::new(func.clone(), None);
                 f.flags |= fflags::INTERNAL;
                 if call.dynamic {
                     f.flags |= fflags::DYNAMIC;
@@ -2045,80 +1663,25 @@ impl Vm {
                 // ZPP runs inside the internal frame, so argument errors show it in traces.
                 // Coerce in place: a trace only reads the args after ZPP fails,
                 // and that path has already replaced them with the coerced ones.
-                // Fast ZPP path for standard bundled builtins: skip per-name
-                // override/deprecation scans when arity & types already match.
-                let fast_ok =
-                    if func.flags & acc::FAST_ZPP != 0 && self.frames[idx].named_extra.is_none() {
-                        let nparams = func.num_params();
-                        let variadic = func.is_variadic();
-                        let required = func.required as usize;
-                        let n = self.frames[idx].args.len();
-                        if n >= required && (variadic || n <= nparams) {
-                            let args_ok = (0..n).all(|i| {
-                                let arg = &self.frames[idx].args[i];
-                                if arg.is_undef() {
-                                    return false;
-                                }
-                                let p = if i < nparams {
-                                    &func.params[i]
-                                } else {
-                                    func.params.last().unwrap()
-                                };
-                                match &p.ty {
-                                    None => true,
-                                    Some(t) => !p.by_ref && accepts_plain_value(t, arg),
-                                }
-                            });
-                            let defaults_ok = args_ok
-                                && (n..nparams).all(|i| {
-                                    matches!(
-                                        func.params[i].default,
-                                        Some(crate::constexpr::CExpr::Lit(_))
-                                    )
-                                });
-                            if defaults_ok {
-                                for i in n..nparams {
-                                    if let Some(crate::constexpr::CExpr::Lit(v)) =
-                                        &func.params[i].default
-                                    {
-                                        self.frames[idx].args.push(v.clone());
-                                    }
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                if !fast_ok {
-                    // leave `named_extra` on the frame: an argument error's trace
-                    // is built inside ZPP and must still see those names
-                    let named = self.frames[idx].named_extra.clone();
-                    // a deprecation php-src raises above its ZPP (IntlCalendar::set
-                    // past 2 args) must come before the arity/type errors
-                    if self.bundled_function_semantics(&func) {
-                        crate::builtins::pre_zpp_deprecation(
-                            self,
-                            &func,
-                            self.frames[idx].args.len(),
-                        );
+                // leave `named_extra` on the frame: an argument error's trace
+                // is built inside ZPP and must still see those names
+                let named = self.frames[idx].named_extra.clone();
+                // a deprecation php-src raises above its ZPP (IntlCalendar::set
+                // past 2 args) must come before the arity/type errors
+                if self.bundled_function_semantics(&func) {
+                    crate::builtins::pre_zpp_deprecation(self, &func, self.frames[idx].args.len());
+                }
+                if self.exception.is_some() || self.bailout {
+                    if let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this.clone()) {
+                        self.release_failed_ctor(&o, fi);
                     }
-                    if self.exception.is_some() || self.bailout {
-                        if let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this.clone()) {
-                            self.release_failed_ctor(&o, fi);
-                        }
-                        self.frames.pop();
-                        return None;
-                    }
-                    let ok = self.prepare_builtin_args(&func, idx, named.as_deref(), strict);
-                    if !ok {
-                        self.frames.pop();
-                        return None;
-                    }
+                    self.frames.pop();
+                    return None;
+                }
+                let ok = self.prepare_builtin_args(&func, idx, named.as_deref(), strict);
+                if !ok {
+                    self.frames.pop();
+                    return None;
                 }
                 if self.sandbox.is_some() {
                     let scope_name = func
@@ -2145,7 +1708,7 @@ impl Vm {
                 }
                 // Zend's bailout aborts inside the builtin, so its frame is
                 // still there for the fatal error's trace
-                if unsafe { (*self.pending_cell).get() } & crate::mem::PENDING_OVERFLOW != 0 {
+                if crate::mem::overflow_pending() {
                     self.memory_overflow();
                     self.report_oom_now();
                     return None;
@@ -2180,7 +1743,7 @@ impl Vm {
                 // a by-ref argument) runs before the frame is popped, so its
                 // trace caller is `[internal function]` and the builtin stays
                 // on the stack (gh17442).
-                if unsafe { (*self.pending_cell).get() } & crate::mem::PENDING_DTORS != 0 {
+                if crate::object::dtors_pending() {
                     self.run_dtors_safe();
                 }
                 if self.frames.len() <= idx {
@@ -2209,16 +1772,8 @@ impl Vm {
                 };
                 // `zend_vm_stack_free_args` runs before `OBJ_RELEASE(call->This)`
                 // (zend_vm_def.h:4145-4152), and Frame drops `this` before `args`
-                let mut call_args = std::mem::take(&mut self.frames[idx].args);
-                if call_args
-                    .iter()
-                    .any(|v| matches!(v, Zval::Arr(_) | Zval::Obj(_) | Zval::Ref(_)))
-                {
-                    crate::vm::gc::suppress_roots(|| call_args.clear());
-                } else {
-                    call_args.clear();
-                }
-                self.recycle_args(call_args);
+                let call_args = std::mem::take(&mut self.frames[idx].args);
+                crate::vm::gc::suppress_roots(|| drop(call_args));
                 self.frames.truncate(idx);
                 if let Some(o) = ctor {
                     self.assign_promoted_params(&o, &func, &ctor_args);
@@ -2243,638 +1798,6 @@ impl Vm {
                 None
             }
         }
-    }
-
-    /// Zero-frame fast execution for pre-classified tiny pure user functions and
-    /// methods (`OpArray::fast_body`): getters, constant returners, setters,
-    /// fluent setters, property predicates, array-property accessors, and pure
-    /// DTO constructors.
-    ///
-    /// Executes directly inside `do_call` with zero `Frame` allocation/push/pop
-    /// and without exiting the caller's `run_ops` or Tier-11 Hybrid JIT loop.
-    /// Any exceptional or slow condition (wrong arity, type coercion/mismatch,
-    /// `OpCache` cold miss, lazy/magic/ref property) returns `None` without side
-    /// effects so the full `Frame` path runs byte-identically.
-    #[allow(clippy::too_many_arguments)]
-    fn try_fast_user_call(
-        &mut self,
-        fi: usize,
-        ret: Operand,
-        unused: bool,
-        nested: bool,
-        func: &Rc<Func>,
-        oa: &crate::opcode::OpArray,
-        call: &mut Call,
-        pre_jit: bool,
-    ) -> Option<Option<Zval>> {
-        use crate::opcode::{FastBody, FastParam, FastSrc, OpCache};
-        if call.closure.is_some()
-            || call.named.is_some()
-            || call.has_named
-            || self.exc_handler_call
-            || self.error_handler_call
-            || self.delayed_oom.is_some()
-            || (self.timer.armed() && self.timer.expired())
-            || crate::builtins::pcntl::interrupt_pending()
-            || func.flags
-                & (acc::ABSTRACT
-                    | acc::DEPRECATED
-                    | acc::NODISCARD
-                    | acc::CLOSURE
-                    | acc::RETURN_REFERENCE
-                    | acc::VARIADIC
-                    | acc::HAS_HOOKS)
-                != 0
-        {
-            return None;
-        }
-        // Preserve Tier-2 scalar int/float property-getter JIT specialization
-        // (e.g. `Counter::get(): int` tested in `jit_shared_cache`).
-        #[cfg(feature = "jit")]
-        if pre_jit
-            && self.jit_enabled
-            && matches!(oa.fast_body, FastBody::PropGet { .. })
-            && let Some(rt) = func.ret_type.as_ref()
-            && rt.classes.is_empty()
-            && (rt.mask == crate::types::mask::LONG || rt.mask == crate::types::mask::DOUBLE)
-        {
-            return None;
-        }
-        #[cfg(not(feature = "jit"))]
-        let _ = pre_jit;
-
-        let ret_type_ok = |val: &Zval, is_this: bool| -> bool {
-            let Some(t) = func.ret_type.as_ref() else {
-                return true;
-            };
-            if t.is_void() {
-                return val.is_null();
-            }
-            if accepts_plain_value(t, val) {
-                return true;
-            }
-            is_this
-                && (t.mask & crate::types::mask::STATIC != 0
-                    || t.classes.iter().any(|c| {
-                        matches!(
-                            c,
-                            crate::types::TypeClass::Name(n) if n.eq_ignore_ascii_case(b"self")
-                        )
-                    }))
-        };
-
-        let validate_params = |params: &[FastParam], args: &[Zval]| -> bool {
-            let n = args.len();
-            if n < func.required as usize || n > params.len() || params.len() != func.params.len() {
-                return false;
-            }
-            for (i, &fp) in params.iter().enumerate() {
-                if func.params[i].by_ref {
-                    return false;
-                }
-                if i < n {
-                    let a = &args[i];
-                    if a.is_undef() || a.is_ref() {
-                        return false;
-                    }
-                    if let Some(t) = &func.params[i].ty
-                        && !accepts_plain_value(t, a)
-                    {
-                        return false;
-                    }
-                } else {
-                    let FastParam::Lit(def_lit) = fp else {
-                        return false;
-                    };
-                    let dv = &oa.literals[def_lit as usize];
-                    if let Some(t) = &func.params[i].ty
-                        && !accepts_plain_value(t, dv)
-                    {
-                        return false;
-                    }
-                }
-            }
-            true
-        };
-
-        #[inline(always)]
-        fn resolve_src_ref<'a>(
-            oa: &'a crate::opcode::OpArray,
-            src: FastSrc,
-            params: &[FastParam],
-            args: &'a [Zval],
-        ) -> &'a Zval {
-            match src {
-                FastSrc::Param(pi) => {
-                    let idx = pi as usize;
-                    if idx < args.len() {
-                        &args[idx]
-                    } else {
-                        let FastParam::Lit(def_lit) = params[idx] else {
-                            unreachable!()
-                        };
-                        &oa.literals[def_lit as usize]
-                    }
-                }
-                FastSrc::Lit(li) => &oa.literals[li as usize],
-            }
-        }
-
-        let read_cached_prop = |o: &ZObj, prop_op: usize| -> Option<Zval> {
-            if o.flags() & (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST)
-                != 0
-            {
-                return None;
-            }
-            match &*oa.op_cache[prop_op].borrow() {
-                OpCache::Prop {
-                    ce_id,
-                    scope_id,
-                    slot,
-                    ..
-                } if o.ce().id == *ce_id && *scope_id == func.scope => {
-                    let props = o.props.borrow();
-                    let v = &props[*slot];
-                    (!v.is_undef()).then(|| v.deref())
-                }
-                _ => None,
-            }
-        };
-
-        let val: Zval = match &oa.fast_body {
-            FastBody::None => return None,
-            FastBody::ConstRet { lit } => {
-                if !validate_params(&[], &call.args) {
-                    return None;
-                }
-                if call.is_ctor {
-                    if let Some(li) = *lit
-                        && !oa.literals[li as usize].is_null()
-                    {
-                        return None;
-                    }
-                    Zval::Null
-                } else {
-                    let v = match *lit {
-                        Some(li) => oa.literals[li as usize].clone(),
-                        None => Zval::Null,
-                    };
-                    if !ret_type_ok(&v, false) {
-                        return None;
-                    }
-                    v
-                }
-            }
-            FastBody::ThisRet => {
-                if call.is_ctor || !validate_params(&[], &call.args) {
-                    return None;
-                }
-                let o = call.this.as_ref()?;
-                let v = Zval::Obj(o.clone());
-                if !ret_type_ok(&v, true) {
-                    return None;
-                }
-                v
-            }
-            FastBody::ParamRet { param } => {
-                if call.is_ctor || !validate_params(&[*param], &call.args) {
-                    return None;
-                }
-                let vref = resolve_src_ref(oa, FastSrc::Param(0), &[*param], &call.args);
-                if unused
-                    && !nested
-                    && matches!(vref, Zval::Obj(_) | Zval::Arr(_) | Zval::Resource(_))
-                {
-                    return None;
-                }
-                if !ret_type_ok(vref, false) {
-                    return None;
-                }
-                if !call.args.is_empty() {
-                    call.args.pop().unwrap()
-                } else {
-                    vref.clone()
-                }
-            }
-            FastBody::PropGet { prop_op } => {
-                if call.is_ctor || !validate_params(&[], &call.args) {
-                    return None;
-                }
-                let o = call.this.as_ref()?;
-                let v = read_cached_prop(o, *prop_op)?;
-                if !ret_type_ok(&v, false) {
-                    return None;
-                }
-                v
-            }
-            FastBody::PropNot { prop_op } => {
-                if call.is_ctor || !validate_params(&[], &call.args) {
-                    return None;
-                }
-                let o = call.this.as_ref()?;
-                let pv = read_cached_prop(o, *prop_op)?;
-                let v = Zval::Bool(!super::ops::truthy(&pv));
-                if !ret_type_ok(&v, false) {
-                    return None;
-                }
-                v
-            }
-            FastBody::PropCmpConst {
-                prop_op,
-                lit,
-                invert,
-            } => {
-                if call.is_ctor || !validate_params(&[], &call.args) {
-                    return None;
-                }
-                let o = call.this.as_ref()?;
-                let pv = read_cached_prop(o, *prop_op)?;
-                let cv = &oa.literals[*lit as usize];
-                let same = match (&pv, cv) {
-                    (Zval::Null, Zval::Null) => true,
-                    (Zval::Bool(a), Zval::Bool(b)) => a == b,
-                    (Zval::Long(a), Zval::Long(b)) => a == b,
-                    (Zval::Double(a), Zval::Double(b)) => a == b,
-                    (Zval::Str(a), Zval::Str(b)) => a == b,
-                    (Zval::Obj(a), Zval::Obj(b)) => ZObj::ptr_eq(a, b),
-                    (Zval::Arr(_), Zval::Arr(_)) | (Zval::Resource(_), Zval::Resource(_)) => {
-                        return None;
-                    }
-                    _ => false,
-                };
-                let v = Zval::Bool(if *invert { !same } else { same });
-                if !ret_type_ok(&v, false) {
-                    return None;
-                }
-                v
-            }
-            FastBody::PropIsSet { prop_op, is_empty } => {
-                if call.is_ctor || !validate_params(&[], &call.args) {
-                    return None;
-                }
-                let o = call.this.as_ref()?;
-                let pv = read_cached_prop(o, *prop_op)?;
-                let r = if *is_empty {
-                    !super::ops::truthy(&pv)
-                } else {
-                    !pv.is_null()
-                };
-                let v = Zval::Bool(r);
-                if !ret_type_ok(&v, false) {
-                    return None;
-                }
-                v
-            }
-            FastBody::PropDimGet {
-                prop_op,
-                key,
-                is_mode,
-                params,
-            } => {
-                if call.is_ctor || !validate_params(params, &call.args) {
-                    return None;
-                }
-                let o = call.this.as_ref()?;
-                if o.flags()
-                    & (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST)
-                    != 0
-                {
-                    return None;
-                }
-                let slot = match &*oa.op_cache[*prop_op].borrow() {
-                    OpCache::Prop {
-                        ce_id,
-                        scope_id,
-                        slot,
-                        ..
-                    } if o.ce().id == *ce_id && *scope_id == func.scope => *slot,
-                    _ => return None,
-                };
-                let key_ref = resolve_src_ref(oa, *key, params, &call.args);
-                let val = {
-                    let props = o.props.borrow();
-                    let Zval::Arr(a) = &props[slot] else {
-                        return None;
-                    };
-                    let hit = match key_ref {
-                        Zval::Long(idx) => a.get_int(*idx),
-                        Zval::Str(name) => match crate::array::numeric_key(name) {
-                            Some(idx) => a.get_int(idx),
-                            None => a.get_str(name),
-                        },
-                        _ => return None,
-                    };
-                    match hit {
-                        Some(v) => v.deref(),
-                        None if *is_mode => Zval::Null,
-                        None => return None,
-                    }
-                };
-                if !ret_type_ok(&val, false) {
-                    return None;
-                }
-                val
-            }
-            FastBody::PropDimCoalesce {
-                prop_op,
-                key,
-                default,
-                params,
-            } => {
-                if call.is_ctor || !validate_params(params, &call.args) {
-                    return None;
-                }
-                let o = call.this.as_ref()?;
-                if o.flags()
-                    & (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST)
-                    != 0
-                {
-                    return None;
-                }
-                let slot = match &*oa.op_cache[*prop_op].borrow() {
-                    OpCache::Prop {
-                        ce_id,
-                        scope_id,
-                        slot,
-                        ..
-                    } if o.ce().id == *ce_id && *scope_id == func.scope => *slot,
-                    _ => return None,
-                };
-                let key_ref = resolve_src_ref(oa, *key, params, &call.args);
-                let found = {
-                    let props = o.props.borrow();
-                    let Zval::Arr(a) = &props[slot] else {
-                        return None;
-                    };
-                    let hit = match key_ref {
-                        Zval::Long(idx) => a.get_int(*idx),
-                        Zval::Str(name) => match crate::array::numeric_key(name) {
-                            Some(idx) => a.get_int(idx),
-                            None => a.get_str(name),
-                        },
-                        _ => return None,
-                    };
-                    hit.map(Zval::deref).filter(|v| !v.is_null())
-                };
-                let val = match found {
-                    Some(v) => v,
-                    None => resolve_src_ref(oa, *default, params, &call.args).clone(),
-                };
-                if !ret_type_ok(&val, false) {
-                    return None;
-                }
-                val
-            }
-            FastBody::PropDimIsSet {
-                prop_op,
-                key,
-                is_empty,
-                params,
-            } => {
-                if call.is_ctor || !validate_params(params, &call.args) {
-                    return None;
-                }
-                let o = call.this.as_ref()?;
-                if o.flags()
-                    & (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST)
-                    != 0
-                {
-                    return None;
-                }
-                let slot = match &*oa.op_cache[*prop_op].borrow() {
-                    OpCache::Prop {
-                        ce_id,
-                        scope_id,
-                        slot,
-                        ..
-                    } if o.ce().id == *ce_id && *scope_id == func.scope => *slot,
-                    _ => return None,
-                };
-                let key_ref = resolve_src_ref(oa, *key, params, &call.args);
-                let r = {
-                    let props = o.props.borrow();
-                    let Zval::Arr(a) = &props[slot] else {
-                        return None;
-                    };
-                    let hit = match key_ref {
-                        Zval::Long(idx) => a.get_int(*idx),
-                        Zval::Str(name) => match crate::array::numeric_key(name) {
-                            Some(idx) => a.get_int(idx),
-                            None => a.get_str(name),
-                        },
-                        _ => return None,
-                    };
-                    match hit {
-                        Some(Zval::Ref(rf)) => {
-                            let v = rf.get();
-                            if *is_empty {
-                                !super::ops::truthy(&v)
-                            } else {
-                                !v.is_null()
-                            }
-                        }
-                        Some(v) => {
-                            if *is_empty {
-                                !super::ops::truthy(v)
-                            } else {
-                                !v.is_null()
-                            }
-                        }
-                        None => *is_empty,
-                    }
-                };
-                let val = Zval::Bool(r);
-                if !ret_type_ok(&val, false) {
-                    return None;
-                }
-                val
-            }
-            FastBody::PropAssigns {
-                params,
-                assigns,
-                ret_this,
-            } => {
-                if (call.is_ctor && *ret_this) || !validate_params(params, &call.args) {
-                    return None;
-                }
-                let o = call.this.as_ref()?;
-                if o.flags()
-                    & (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST)
-                    != 0
-                {
-                    return None;
-                }
-                if !call.is_ctor {
-                    if *ret_this {
-                        if let Some(t) = func.ret_type.as_ref() {
-                            let ok = t.mask
-                                & (crate::types::mask::OBJECT
-                                    | crate::types::mask::MIXED
-                                    | crate::types::mask::STATIC)
-                                != 0
-                                || t.classes.iter().any(|c| {
-                                    matches!(
-                                        c,
-                                        crate::types::TypeClass::Name(n)
-                                            if n.eq_ignore_ascii_case(b"self")
-                                                || o.ce().lcname.eq_ignore_ascii_case(n)
-                                    )
-                                });
-                            if !ok {
-                                return None;
-                            }
-                        }
-                    } else if let Some(t) = func.ret_type.as_ref()
-                        && !t.is_void()
-                        && !accepts_plain_value(t, &Zval::Null)
-                    {
-                        return None;
-                    }
-                }
-                // Validate every target property slot & type BEFORE any mutation.
-                let mut resolved = smallvec::SmallVec::<[(usize, bool); 6]>::new();
-                {
-                    let props = o.props.borrow();
-                    let sf = o.slot_flags.borrow();
-                    for &(prop_op, src) in assigns.iter() {
-                        let vref = resolve_src_ref(oa, src, params, &call.args);
-                        match &*oa.op_cache[prop_op].borrow() {
-                            OpCache::Prop {
-                                ce_id,
-                                scope_id,
-                                slot,
-                                info,
-                                write_ok,
-                            } if o.ce().id == *ce_id && *scope_id == func.scope => {
-                                let slot = *slot;
-                                let is_ro = info.is_readonly();
-                                let allowed = *write_ok
-                                    || (call.is_ctor
-                                        && is_ro
-                                        && func.scope == Some(info.ce)
-                                        && props[slot].is_undef()
-                                        && sf[slot] & crate::object::SLOT_RO_INIT == 0
-                                        && !resolved.iter().any(|&(s, _)| s == slot));
-                                if !allowed {
-                                    return None;
-                                }
-                                if let Some(t) = &info.ty
-                                    && !accepts_plain_value(t, vref)
-                                {
-                                    return None;
-                                }
-                                let cur = &props[slot];
-                                if matches!(cur, Zval::Ref(_)) {
-                                    return None;
-                                }
-                                // If overwriting `cur` could release the last reference to an object/array/resource
-                                // and invoke `__destruct()`, keep the callee frame on the stack for exact traces.
-                                let may_dtor = match cur {
-                                    Zval::Obj(old_o) => old_o.refcount() <= 1,
-                                    Zval::Arr(a) => !a.is_empty() && Rc::strong_count(a) <= 1,
-                                    Zval::Resource(_) => true,
-                                    _ => false,
-                                };
-                                if may_dtor {
-                                    return None;
-                                }
-                                if cur.is_undef()
-                                    && o.ce().magic.set.is_some()
-                                    && sf[slot] & crate::object::SLOT_UNSET != 0
-                                {
-                                    return None;
-                                }
-                                resolved.push((slot, is_ro));
-                            }
-                            _ => return None,
-                        }
-                    }
-                }
-                // Count parameter uses so single-use params move zero-clone!
-                let mut param_uses = [0u8; 6];
-                for &(_, src) in assigns.iter() {
-                    if let FastSrc::Param(pi) = src {
-                        param_uses[pi as usize] += 1;
-                    }
-                }
-                // If any passed argument is unused by `assigns` and could run a dtor on drop,
-                // keep the normal callee frame on the stack for exact backtraces.
-                for (i, a) in call.args.iter().enumerate() {
-                    if param_uses[i] == 0
-                        && matches!(a, Zval::Obj(_) | Zval::Arr(_) | Zval::Resource(_))
-                    {
-                        return None;
-                    }
-                }
-                let mut old_vals = smallvec::SmallVec::<[Zval; 6]>::new();
-                {
-                    let mut props = o.props.borrow_mut();
-                    let mut sf = o.slot_flags.borrow_mut();
-                    let clear = crate::object::SLOT_UNSET | crate::object::SLOT_REINIT;
-                    for (&(_, src), &(slot, is_ro)) in assigns.iter().zip(resolved.iter()) {
-                        let val = match src {
-                            FastSrc::Param(pi) => {
-                                let idx = pi as usize;
-                                if idx < call.args.len() {
-                                    if param_uses[idx] == 1 {
-                                        std::mem::replace(&mut call.args[idx], Zval::Undef)
-                                    } else {
-                                        call.args[idx].clone()
-                                    }
-                                } else {
-                                    let FastParam::Lit(def_lit) = params[idx] else {
-                                        unreachable!()
-                                    };
-                                    oa.literals[def_lit as usize].clone()
-                                }
-                            }
-                            FastSrc::Lit(li) => oa.literals[li as usize].clone(),
-                        };
-                        if is_ro {
-                            sf[slot] |= crate::object::SLOT_RO_INIT;
-                        }
-                        if sf[slot] & clear != 0 {
-                            sf[slot] &= !clear;
-                        }
-                        old_vals.push(std::mem::replace(&mut props[slot], val));
-                    }
-                }
-                drop(old_vals);
-                if *ret_this {
-                    Zval::Obj(call.this.take().unwrap())
-                } else {
-                    Zval::Null
-                }
-            }
-        };
-
-        // Drop unused return value before releasing `$this` and arguments.
-        let val = if unused && !nested {
-            drop(val);
-            Zval::Undef
-        } else {
-            val
-        };
-        call.this = None;
-        let mut args = std::mem::take(&mut call.args);
-        args.clear();
-        self.recycle_args(args);
-        if unsafe { (*self.pending_cell).get() } & crate::mem::PENDING_DTORS != 0 {
-            self.run_dtors_safe();
-        }
-        if self.exception.is_some() || self.exiting || self.bailout {
-            return Some(None);
-        }
-        if nested {
-            return Some(Some(val));
-        }
-        if call.is_ctor {
-            return Some(None);
-        }
-        if !unused {
-            self.set(fi, ret, val);
-        }
-        Some(None)
     }
 
     /// `zend_verify_constructor`'s promoted-parameter assignments for an
@@ -3353,12 +2276,12 @@ impl Vm {
 
     pub(crate) fn op_recv(&mut self, fi: usize, op: &Op) {
         let Operand::Const(li) = op.op1 else { return };
-        let frame = &self.frames[fi];
-        let argno = match &frame.oa.as_ref().unwrap().literals[li as usize] {
-            Zval::Long(l) => *l as usize,
+        let argno = match self.lit(fi, li) {
+            Zval::Long(l) => l as usize,
             _ => return,
         };
         let i = argno - 1;
+        let frame = &self.frames[fi];
         let num_args = frame.num_args as usize;
         if op.code != Opcode::RecvVariadic && i < num_args {
             let value = &frame.slots[i];
@@ -3577,14 +2500,12 @@ impl Vm {
             // frame (zend_vm_def.h:4524), so a destructor it triggers still
             // sees this call on the backtrace.
             drop(v);
-            if unsafe { (*self.pending_cell).get() } & crate::mem::PENDING_DTORS != 0 {
+            if crate::object::dtors_pending() {
                 self.run_dtors_safe();
             }
-            if let Some(f) = self.frames.pop() {
-                self.recycle_frame(f);
-            }
+            self.frames.pop();
             // popping the frame frees its locals, which may queue destructors
-            if unsafe { (*self.pending_cell).get() } & crate::mem::PENDING_DTORS != 0 {
+            if crate::object::dtors_pending() {
                 self.run_dtors_safe();
             }
             return;
@@ -3594,7 +2515,7 @@ impl Vm {
             self.generator_returned(f, v);
             return;
         }
-        self.recycle_frame(f);
+        drop(f);
         if flags & fflags::NESTED != 0 {
             self.nested_ret = v;
         } else if flags & fflags::CTOR == 0 {
@@ -3605,7 +2526,7 @@ impl Vm {
                 }
             }
         }
-        if unsafe { (*self.pending_cell).get() } & crate::mem::PENDING_DTORS != 0 {
+        if crate::object::dtors_pending() {
             self.run_dtors_safe();
         }
     }

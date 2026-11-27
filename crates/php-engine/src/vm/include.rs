@@ -1734,8 +1734,8 @@ impl Vm {
     /// points the symbol table entry at that slot (INDIRECT); a shared
     /// reference cell is the equivalent, but the cell must keep UNDEF so that
     /// reading an undefined variable still warns.
-    fn attach_slots(&mut self, caller: usize, oa: &OpArray) -> Vec<Zval> {
-        let mut slots = vec![Zval::Undef; oa.num_slots as usize];
+    fn attach_slots(&mut self, caller: usize, oa: &OpArray) -> crate::value_buffer::ValueBuffer {
+        let mut slots = crate::value_buffer::ValueBuffer::undef(oa.num_slots as usize);
         for (i, name) in oa.vars.iter().enumerate() {
             if name.as_bytes() == b"this" {
                 continue;
