@@ -26,6 +26,10 @@ flowchart LR
 
 ### Lifecycle & Reliability Guarantees
 - **Delayed Scheduling (`delay_ms`)**: Uses a `BinaryHeap<Reverse<(Instant, u64)>>` min-heap with exact `Condvar::wait_timeout` wakeups (zero busy polling).
+- **Built-In Recurring Interval & 5-Field Cron Scheduler (`phprs_task_schedule`)**: Shares the exact same `Condvar` + min-heap wakeup loop (zero extra scheduler thread, zero external `crontab` daemon!):
+  - Supports millisecond intervals (`int >= 10`), `@every 500ms|5s|2m|1h`, `@minutely`/`@hourly`/`@daily`/`@weekly`, and full 5-field UTC cron expressions (`min hour dom mon dow`, supporting `*`, `*/N`, `A-B`, `A-B/N`, comma lists, and Sunday `0`/`7`).
+  - **Preload-Safe Idempotent Upsert**: Registering a named schedule inside `--preload` across multiple HTTP/task workers deduplicates cleanly to **one** active schedule without firing duplicate ticks; editing the schedule and sending `SIGHUP` updates it seamlessly.
+  - **Non-Overlapping Guard (`overlap => false` by default)**: If the prior run of a schedule is still `pending` or `running`, the tick is skipped and recorded in `phprs_task_schedule_skipped_overlap_total` instead of piling up backlog.
 - **Automatic Retries (`max_retries`, `retry_delay_ms`)**: Uncaught PHP exceptions or script failures automatically re-enqueue the job up to `max_retries` times (0–10) after `retry_delay_ms`.
 - **Cooperative Cancellation (`phprs_task_cancel`)**: Pending and delayed tasks can be cancelled in O(1) before a worker starts executing them.
 - **Zero-Downtime Hot Reload (`SIGHUP`)**: Task workers share `reload_generation()` with HTTP workers, automatically refreshing their thread-local Super Preload snapshots and `.phprs-idx` symbol index on the next job after `SIGHUP`.
@@ -44,7 +48,10 @@ flowchart LR
 | `phprs_task_cancel` | `(int $task_id): bool` | Cancels a pending/delayed task before execution begins. |
 | `phprs_task_payload` | `(): mixed` | Inside a running task, returns the hydrated task payload (`null` outside a task). |
 | `phprs_task_id` | `(): ?int` | Inside a running task, returns the integer task ID (`null` outside a task). |
-| `phprs_task_stats` | `(): array` | Live counts: `workers`, `pending`, `delayed`, `running`, `dispatched`, `completed`, `failed`, `retried`, `cancelled`, `retained`. |
+| `phprs_task_stats` | `(): array` | Live counts: `workers`, `pending`, `delayed`, `running`, `dispatched`, `completed`, `failed`, `retried`, `cancelled`, `retained`, `schedules`, `schedule_triggers`, `schedule_skipped_overlap`. |
+| `phprs_task_schedule` | `(string $name, string $target, int\|string $spec, mixed $payload = null, array $options = []): bool` | Registers or updates a named recurring interval/cron schedule (`true` if newly created, `false` if updated or already identical). Supports `immediate`, `overlap` (default `false`), `max_runs`, plus all dispatch options. |
+| `phprs_task_unschedule` | `(string $name): bool` | Removes a named recurring schedule so no further ticks fire. |
+| `phprs_task_schedules` | `(): array` | Lists active schedules (`name`, `target`, `spec`, `runs`, `skipped_overlap`, `last_task_id`, `next_in_ms`, `overlap`, `max_runs`). |
 
 ### `$options` Keys for `phprs_task_dispatch()`
 - `delay_ms` (`int >= 0`, default `0`): defer execution by `delay_ms` milliseconds.
@@ -75,8 +82,9 @@ When `--metrics` is enabled on `php-rs serve`, the Zero-VM Prometheus endpoint e
 - `phprs_task_workers` (gauge)
 - `phprs_task_pending` / `phprs_task_delayed` / `phprs_task_running` (gauges)
 - `phprs_task_dispatched_total` / `phprs_task_completed_total` / `phprs_task_failed_total` / `phprs_task_retried_total` / `phprs_task_cancelled_total` (counters)
+- `phprs_task_schedules` (gauge) / `phprs_task_schedule_triggers_total` (counter) / `phprs_task_schedule_skipped_overlap_total` (counter)
 
-And `--health` JSON includes `"task_queue":{"workers":...,"pending":...,"delayed":...,"running":...,"completed":...,"failed":...}`.
+And `--health` JSON includes `"task_queue":{"workers":...,"pending":...,"delayed":...,"running":...,"completed":...,"failed":...,"schedules":...}`.
 
 ---
 

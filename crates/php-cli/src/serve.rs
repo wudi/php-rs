@@ -1463,8 +1463,14 @@ fn try_fast_path(
                 Some(tq) => {
                     let st = tq.stats();
                     format!(
-                        ",\"task_queue\":{{\"workers\":{},\"pending\":{},\"delayed\":{},\"running\":{},\"completed\":{},\"failed\":{}}}",
-                        st.workers, st.pending, st.delayed, st.running, st.completed, st.failed
+                        ",\"task_queue\":{{\"workers\":{},\"pending\":{},\"delayed\":{},\"running\":{},\"completed\":{},\"failed\":{},\"schedules\":{}}}",
+                        st.workers,
+                        st.pending,
+                        st.delayed,
+                        st.running,
+                        st.completed,
+                        st.failed,
+                        st.schedules
                     )
                 }
                 None => String::new(),
@@ -1730,7 +1736,16 @@ fn format_prometheus_metrics(shared: &SharedState, active_conns: u64) -> String 
              phprs_task_retried_total {}\n\
              # HELP phprs_task_cancelled_total Total pending/delayed background tasks cancelled.\n\
              # TYPE phprs_task_cancelled_total counter\n\
-             phprs_task_cancelled_total {}",
+             phprs_task_cancelled_total {}\n\
+             # HELP phprs_task_schedules Current active recurring task schedules.\n\
+             # TYPE phprs_task_schedules gauge\n\
+             phprs_task_schedules {}\n\
+             # HELP phprs_task_schedule_triggers_total Total recurring schedule task triggers.\n\
+             # TYPE phprs_task_schedule_triggers_total counter\n\
+             phprs_task_schedule_triggers_total {}\n\
+             # HELP phprs_task_schedule_skipped_overlap_total Recurring schedule ticks skipped due to overlap=false.\n\
+             # TYPE phprs_task_schedule_skipped_overlap_total counter\n\
+             phprs_task_schedule_skipped_overlap_total {}",
             st.workers,
             st.pending,
             st.delayed,
@@ -1739,7 +1754,10 @@ fn format_prometheus_metrics(shared: &SharedState, active_conns: u64) -> String 
             st.completed,
             st.failed,
             st.retried,
-            st.cancelled
+            st.cancelled,
+            st.schedules,
+            st.schedule_triggers,
+            st.schedule_skipped_overlap
         );
     }
 

@@ -445,3 +445,131 @@ class JobRunner {
     assert!(status.success(), "serve exited with {status}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn recurring_interval_cron_overlap_and_preload_idempotent_schedules() {
+    let dir = temp_dir("sched");
+
+    // 1. Preload registers a named schedule idempotently across 2 HTTP + 2 task workers!
+    let preload = write_file(
+        &dir,
+        "preload.php",
+        r#"<?php
+class CronJobs {
+    public static function tick(array $p): int {
+        return phprs_shared_inc($p['key'], 1);
+    }
+    public static function slowTick(array $p): int {
+        usleep(70000); // 70ms job on a 25ms interval triggers overlap=false skipping!
+        return phprs_shared_inc($p['key'], 1);
+    }
+}
+
+// Registered in preload across all workers: MUST deduplicate to 1 schedule!
+phprs_task_schedule('boot_hb', 'CronJobs::tick', '@every 25ms', ['key' => 'hb_ticks'], [
+    'immediate' => true,
+    'max_runs' => 4,
+]);
+"#,
+    );
+    write_file(
+        &dir,
+        "manage.php",
+        r#"<?php
+$act = $_GET['act'] ?? 'list';
+if ($act === 'add_slow') {
+    $created = phprs_task_schedule('slow_guard', 'CronJobs::slowTick', 25, ['key' => 'slow_ticks'], [
+        'immediate' => true,
+        'overlap' => false,
+    ]);
+    // Register a valid 5-field cron schedule too
+    $cron_ok = phprs_task_schedule('nightly_cleanup', 'CronJobs::tick', '*/5 * * * *', ['key' => 'cron_ticks']);
+    echo json_encode(['slow_created' => $created, 'cron_created' => $cron_ok]);
+} elseif ($act === 'unsched') {
+    echo json_encode([
+        'removed' => phprs_task_unschedule($_GET['name']),
+        'removed_again' => phprs_task_unschedule($_GET['name']),
+    ]);
+} else {
+    echo json_encode([
+        'hb_ticks' => phprs_shared_get('hb_ticks') ?? 0,
+        'slow_ticks' => phprs_shared_get('slow_ticks') ?? 0,
+        'schedules' => phprs_task_schedules(),
+        'stats' => phprs_task_stats(),
+    ]);
+}
+"#,
+    );
+
+    let (mut child, addr) = spawn_serve(&[
+        "--listen",
+        "127.0.0.1:0",
+        "--docroot",
+        dir.to_str().unwrap(),
+        "--preload",
+        preload.to_str().unwrap(),
+        "--workers",
+        "2",
+        "--task-workers",
+        "2",
+        "--health",
+        "/__health",
+        "--metrics",
+        "/metrics",
+    ]);
+
+    // Wait for finite `boot_hb` (max_runs=4, every 25ms) to finish all 4 runs and auto-unschedule!
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (st, b) = http_get(&addr, "/manage.php?act=list");
+        assert_eq!(st, 200);
+        if b.contains("\"hb_ticks\":4") && b.contains("\"schedules\":[]") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "boot_hb did not reach 4 runs: {b}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Add slow overlapping schedule + 5-field cron schedule
+    let (st, b) = http_get(&addr, "/manage.php?act=add_slow");
+    assert_eq!(st, 200);
+    assert!(b.contains("\"slow_created\":true"), "body={b}");
+    assert!(b.contains("\"cron_created\":true"), "body={b}");
+
+    // Wait until slow_guard has run >= 2 times AND skipped >= 1 overlapping tick!
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, m) = http_get(&addr, "/metrics");
+        let skipped = parse_metric(&m, "phprs_task_schedule_skipped_overlap_total");
+        let triggers = parse_metric(&m, "phprs_task_schedule_triggers_total");
+        let active = parse_metric(&m, "phprs_task_schedules");
+        if skipped >= 1 && triggers >= 6 && active == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "overlap guard / schedule metrics did not advance:\n{m}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Verify /__health exposes schedules count and unschedule removes cleanly
+    let (_, health) = http_get(&addr, "/__health");
+    assert!(health.contains("\"schedules\":2"), "health={health}");
+
+    let (ust, ub) = http_get(&addr, "/manage.php?act=unsched&name=slow_guard");
+    assert_eq!(ust, 200);
+    assert!(ub.contains("\"removed\":true"), "ub={ub}");
+    assert!(ub.contains("\"removed_again\":false"), "ub={ub}");
+
+    let (_, m_after) = http_get(&addr, "/metrics");
+    assert_eq!(parse_metric(&m_after, "phprs_task_schedules"), 1);
+
+    let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let status = child.wait().expect("wait serve");
+    assert!(status.success(), "serve exited with {status}");
+    let _ = fs::remove_dir_all(&dir);
+}
