@@ -143,6 +143,7 @@ impl std::hash::Hasher for FastHasher {
 }
 
 pub type FastIndexMap<K, V> = indexmap::IndexMap<K, V, FastBuildHasher>;
+pub type FastHashMap<K, V> = std::collections::HashMap<K, V, FastBuildHasher>;
 
 #[inline]
 fn hash_key(k: &Key) -> u64 {

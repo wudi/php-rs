@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::array::ZArray;
+use crate::array::{FastHashMap, FastIndexMap, ZArray};
 use crate::class::ClassEntry;
 use crate::func::{Func, FuncBody};
 use crate::object::ZObj;
@@ -234,8 +234,20 @@ impl Frame {
         slots: Vec<Zval>,
         calls: Vec<Call>,
     ) -> Frame {
-        debug_assert_eq!(slots.len(), oa.as_ref().map_or(0, |o| o.num_slots as usize));
         let scope = func.scope.map(crate::class::class_by_id);
+        Self::with_buffers_and_scope(func, oa, scope, slots, calls)
+    }
+
+    /// Construct a frame around pre-allocated buffers and an already-resolved class scope.
+    #[inline(always)]
+    pub(crate) fn with_buffers_and_scope(
+        func: Rc<Func>,
+        oa: Option<Rc<OpArray>>,
+        scope: Option<Rc<ClassEntry>>,
+        slots: Vec<Zval>,
+        calls: Vec<Call>,
+    ) -> Frame {
+        debug_assert_eq!(slots.len(), oa.as_ref().map_or(0, |o| o.num_slots as usize));
         Frame {
             func,
             oa,
@@ -300,7 +312,7 @@ pub struct Constant {
 /// original registration positions stay recorded in `order`.
 #[derive(Default)]
 pub struct BuiltinConstants {
-    pub map: HashMap<ZStr, Constant>,
+    pub map: FastHashMap<ZStr, Constant>,
     pub order: Vec<ZStr>,
     pub has_stdio: bool,
 }
@@ -363,10 +375,10 @@ pub struct Vm {
     pub(crate) request_identity: u64,
     pub(crate) abandoning: bool,
     pub frames: Vec<Frame>,
-    pub functions: HashMap<ZStr, Rc<Func>>,
+    pub functions: FastHashMap<ZStr, Rc<Func>>,
     /// user functions in declaration order (get_defined_functions)
     pub user_function_order: Vec<ZStr>,
-    pub classes: HashMap<ZStr, Rc<ClassEntry>>,
+    pub classes: FastHashMap<ZStr, Rc<ClassEntry>>,
     /// classes mid-link (name -> reserved id): only their parent and interfaces
     /// are known, but `instanceof` checks still need to find them
     pub linking: HashMap<ZStr, crate::class::ClassId>,
@@ -389,7 +401,7 @@ pub struct Vm {
     /// Shared immutable builtin constants (pure scalars/strings, O(1) Rc clone per request).
     pub builtin_constants: Rc<BuiltinConstants>,
     /// Per-request mutable/user constants (plus `STDIN`/`STDOUT`/`STDERR` resources).
-    pub constants: HashMap<ZStr, Constant>,
+    pub constants: FastHashMap<ZStr, Constant>,
     pub constant_order: Vec<ZStr>,
     /// evaluating a builtin class's constant AST: constant fetches are silent
     pub const_eval_silent: bool,
@@ -490,11 +502,11 @@ pub struct Vm {
     pub exception_param_max_len: i64,
     pub included: HashSet<ZStr>,
     pub included_order: Vec<ZStr>,
-    pub ini: HashMap<ZStr, ZStr>,
+    pub ini: FastHashMap<ZStr, ZStr>,
     /// the startup configuration hash (`PG(configuration_hash)`): what
     /// `-d` and the ini file defined, which `get_cfg_var` reads. Runtime
     /// `ini_set` does not touch it.
-    pub cfg: HashMap<ZStr, Zval>,
+    pub cfg: FastHashMap<ZStr, Zval>,
     pub ini_loaded_file: Option<ZStr>,
     /// Original SAPI User-Agent, before userland $_SERVER copy-on-write.
     pub request_user_agent: Option<ZStr>,
@@ -564,7 +576,7 @@ pub struct Vm {
     /// (`zend_assign_to_property_reference`'s prop_info)
     pub ref_prop: Option<Rc<crate::class::PropInfo>>,
     /// lowercase builtin function name -> handler (shared Rc, COW on `disable_functions`)
-    pub builtin_fns: Rc<HashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>>,
+    pub builtin_fns: Rc<FastHashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>>,
     pub cwd: ZStr,
     /// `PG(open_basedir)` as the checks see it: the expanded form
     /// `OnUpdateBaseDir` stored, or None when the ini entry is authoritative
@@ -580,7 +592,7 @@ pub struct Vm {
     /// `BG(page_*)`: the main script's stat, computed once by php_statpage
     pub page_stat: Option<crate::builtins::fs::PageStat>,
     /// `BG(realpath_cache)`: resolved entries keyed by the requested path.
-    pub(crate) realpath_cache: indexmap::IndexMap<Vec<u8>, crate::builtins::fs::RealpathCacheEntry>,
+    pub(crate) realpath_cache: FastIndexMap<Vec<u8>, crate::builtins::fs::RealpathCacheEntry>,
     /// cached closures for first-class callables of builtin functions
     pub rand: crate::builtins::random::RandState,
     pub ext: crate::builtins::ExtState,
@@ -807,9 +819,9 @@ impl Vm {
             request_identity,
             abandoning: false,
             frames: Vec::new(),
-            functions: HashMap::new(),
+            functions: FastHashMap::default(),
             user_function_order: Vec::new(),
-            classes: HashMap::new(),
+            classes: FastHashMap::default(),
             linking: HashMap::new(),
             delayed_autoloads: Vec::new(),
             delayed_obligations: HashMap::new(),
@@ -817,7 +829,7 @@ impl Vm {
             unlinked_uses: std::collections::HashSet::new(),
             class_order: Vec::new(),
             builtin_constants: Rc::new(BuiltinConstants::default()),
-            constants: HashMap::new(),
+            constants: FastHashMap::default(),
             constant_order: Vec::new(),
             const_eval_silent: false,
             deprecating: Vec::new(),
@@ -865,8 +877,8 @@ impl Vm {
             exception_param_max_len: 15,
             included: HashSet::new(),
             included_order: Vec::new(),
-            ini: HashMap::new(),
-            cfg: HashMap::new(),
+            ini: FastHashMap::default(),
+            cfg: FastHashMap::default(),
             ini_loaded_file: None,
             request_user_agent: None,
             ini_scanned_files: None,
@@ -901,7 +913,7 @@ impl Vm {
             last_fatal_trace: None,
             error_throw: None,
             ref_prop: None,
-            builtin_fns: Rc::new(HashMap::new()),
+            builtin_fns: Rc::new(FastHashMap::default()),
             cwd: ZStr::empty(),
             open_basedir_expanded: None,
             argv: Vec::new(),
@@ -912,7 +924,7 @@ impl Vm {
             stack_limit: 0,
             assertions: 1,
             page_stat: None,
-            realpath_cache: indexmap::IndexMap::new(),
+            realpath_cache: FastIndexMap::default(),
             rand: Default::default(),
             ext: Default::default(),
             extensions,

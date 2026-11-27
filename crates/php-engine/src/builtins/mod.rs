@@ -861,14 +861,81 @@ pub fn has_special_zpp(func: &crate::func::Func, scope_lc: Option<&[u8]>) -> boo
     }
 }
 
+/// Pure, non-frame-inspecting, infallible-on-valid-ZPP-args bundled builtins
+/// eligible for frameless execution in `Vm::do_call`.
+pub fn is_frameless_builtin(lcname: &[u8]) -> bool {
+    matches!(
+        lcname,
+        b"strlen"
+            | b"strtolower"
+            | b"strtoupper"
+            | b"ucfirst"
+            | b"lcfirst"
+            | b"substr"
+            | b"str_starts_with"
+            | b"str_ends_with"
+            | b"str_contains"
+            | b"strspn"
+            | b"strcspn"
+            | b"str_replace"
+            | b"str_ireplace"
+            | b"trim"
+            | b"ltrim"
+            | b"rtrim"
+            | b"ord"
+            | b"chr"
+            | b"strcmp"
+            | b"strcasecmp"
+            | b"bin2hex"
+            | b"addslashes"
+            | b"stripslashes"
+            | b"nl2br"
+            | b"rawurlencode"
+            | b"urlencode"
+            | b"urldecode"
+            | b"rawurldecode"
+            | b"md5"
+            | b"sha1"
+            | b"crc32"
+            | b"base64_encode"
+            | b"array_key_exists"
+            | b"key_exists"
+            | b"array_values"
+            | b"array_reverse"
+            | b"array_is_list"
+            | b"array_key_first"
+            | b"array_key_last"
+            | b"array_slice"
+            | b"array_merge"
+            | b"is_array"
+            | b"is_string"
+            | b"is_int"
+            | b"is_integer"
+            | b"is_long"
+            | b"is_float"
+            | b"is_double"
+            | b"is_bool"
+            | b"is_null"
+            | b"is_numeric"
+            | b"is_scalar"
+            | b"is_object"
+            | b"gettype"
+            | b"get_debug_type"
+            | b"abs"
+            | b"floor"
+            | b"ceil"
+            | b"sqrt"
+    )
+}
+
 /// Helper: argument `i` or Null if absent.
-#[inline]
+#[inline(always)]
 pub fn arg(args: &[Zval], i: usize) -> Zval {
     args.get(i).map(|v| v.deref()).unwrap_or(Zval::Null)
 }
 
 /// Helper: is argument `i` passed (and not a skipped optional)?
-#[inline]
+#[inline(always)]
 pub fn has_arg(args: &[Zval], i: usize) -> bool {
     args.get(i).is_some_and(|v| !v.is_undef())
 }

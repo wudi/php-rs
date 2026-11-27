@@ -1286,7 +1286,10 @@ impl ExtensionRegistry {
             .collect();
         vm.ext.wrappers = wrappers.clone();
 
-        let mut fns_map = std::collections::HashMap::with_capacity(self.functions.len() + 8);
+        let mut fns_map = crate::array::FastHashMap::with_capacity_and_hasher(
+            self.functions.len() + 8,
+            Default::default(),
+        );
         for function in &self.functions {
             let name = if function.name.bytes().any(|byte| byte.is_ascii_uppercase()) {
                 std::borrow::Cow::Owned(function.name.to_ascii_lowercase().into_bytes())
@@ -1505,7 +1508,7 @@ impl ExtensionRegistry {
 
 struct StartupTemplateInner {
     builtin_fns: std::rc::Rc<
-        std::collections::HashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>,
+        crate::array::FastHashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>,
     >,
     builtin_constants: std::rc::Rc<crate::vm::BuiltinConstants>,
     wrappers: Vec<crate::zval::ZStr>,

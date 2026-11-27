@@ -130,19 +130,6 @@ impl Vm {
     }
 
     #[inline(always)]
-    fn borrowed_string(&self, fi: usize, operand: Operand) -> Option<&ZStr> {
-        let value = match operand {
-            Operand::Cv(_) => self.slot(fi, operand),
-            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
-            _ => return None,
-        };
-        match value {
-            Zval::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    #[inline(always)]
     pub(crate) fn set(&mut self, fi: usize, o: Operand, v: Zval) {
         match o {
             Operand::Tmp(i) | Operand::Cv(i) => self.frames[fi].slots[i as usize] = v,
@@ -749,17 +736,48 @@ impl Vm {
                         return;
                     }
                 }
-                // A strict comparison needs only the bytes of plain CVs and
-                // literals. Temporary operands still use rd() to consume them.
-                if matches!(op.code, IsIdentical | IsNotIdentical)
-                    && let (Some(x), Some(y)) = (
-                        self.borrowed_string(fi, op.op1),
-                        self.borrowed_string(fi, op.op2),
-                    )
-                {
-                    let same = x == y;
-                    self.set(fi, op.result, Zval::Bool(same == (op.code == IsIdentical)));
-                    return;
+                // Zero-clone strict comparison fast path for plain scalars, null,
+                // strings, and objects (avoids cloning CVs/consts and calling `binary_op`).
+                if matches!(op.code, IsIdentical | IsNotIdentical) {
+                    let frame = &self.frames[fi];
+                    let lits = &frame.oa.as_ref().unwrap().literals;
+                    let borrow_op = |o: Operand| -> Option<&Zval> {
+                        match o {
+                            Operand::Const(i) => lits.get(i as usize),
+                            Operand::Cv(i) | Operand::Tmp(i) => {
+                                let v = unsafe { frame.slots.get_unchecked(i as usize) };
+                                if matches!(v, Zval::Undef | Zval::Ref(_)) {
+                                    None
+                                } else {
+                                    Some(v)
+                                }
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let (Some(a), Some(b)) = (borrow_op(op.op1), borrow_op(op.op2)) {
+                        let fast_same = match (a, b) {
+                            (Zval::Null, Zval::Null) => Some(true),
+                            (Zval::Bool(x), Zval::Bool(y)) => Some(x == y),
+                            (Zval::Long(x), Zval::Long(y)) => Some(x == y),
+                            (Zval::Double(x), Zval::Double(y)) => Some(x == y),
+                            (Zval::Str(x), Zval::Str(y)) => Some(x == y),
+                            (Zval::Obj(x), Zval::Obj(y)) => Some(crate::object::ZObj::ptr_eq(x, y)),
+                            (Zval::Arr(_), Zval::Arr(_))
+                            | (Zval::Resource(_), Zval::Resource(_)) => None,
+                            _ => Some(false),
+                        };
+                        if let Some(same) = fast_same {
+                            if let Operand::Tmp(t) = op.op1 {
+                                self.frames[fi].slots[t as usize] = Zval::Undef;
+                            }
+                            if let Operand::Tmp(t) = op.op2 {
+                                self.frames[fi].slots[t as usize] = Zval::Undef;
+                            }
+                            self.set(fi, op.result, Zval::Bool(same == (op.code == IsIdentical)));
+                            return;
+                        }
+                    }
                 }
                 let a = self.rd(fi, op.op1);
                 let b = self.rd(fi, op.op2);
@@ -818,8 +836,24 @@ impl Vm {
                 self.set(fi, op.result, Zval::Bool(r));
             }
             Bool => {
-                let a = self.rd(fi, op.op1);
-                let r = self.is_true(&a);
+                let fast = match op.op1 {
+                    Operand::Tmp(i) | Operand::Cv(i) => {
+                        match unsafe { self.frames[fi].slots.get_unchecked(i as usize) } {
+                            Zval::Bool(b) => Some(*b),
+                            Zval::Null => Some(false),
+                            Zval::Long(n) => Some(*n != 0),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let r = match fast {
+                    Some(b) => b,
+                    None => {
+                        let a = self.rd(fi, op.op1);
+                        self.is_true(&a)
+                    }
+                };
                 self.set(fi, op.result, Zval::Bool(r));
             }
             Cast => {
@@ -973,13 +1007,13 @@ impl Vm {
             Jmp => self.frames[fi].ip = op.jmp,
             JmpZ | JmpNz => {
                 let nz = op.code == JmpNz;
-                // `JMPNZ` on a TMP is the loop back-edge; a bool/long needs no
-                // `is_true` (NaN warning) call and no Zval clone.
+                // Fast truthiness check on TMP/CV bool/int/null avoids `rd` clone & `is_true`.
                 let taken = match op.op1 {
-                    Operand::Tmp(i) => {
+                    Operand::Tmp(i) | Operand::Cv(i) => {
                         match unsafe { self.frames[fi].slots.get_unchecked(i as usize) } {
                             Zval::Bool(b) => Some(*b == nz),
                             Zval::Long(l) => Some((*l != 0) == nz),
+                            Zval::Null => Some(!nz),
                             _ => None,
                         }
                     }
@@ -997,8 +1031,24 @@ impl Vm {
                 }
             }
             JmpZEx | JmpNzEx => {
-                let a = self.rd(fi, op.op1);
-                let t = self.is_true(&a);
+                let fast = match op.op1 {
+                    Operand::Tmp(i) | Operand::Cv(i) => {
+                        match unsafe { self.frames[fi].slots.get_unchecked(i as usize) } {
+                            Zval::Bool(b) => Some(*b),
+                            Zval::Long(l) => Some(*l != 0),
+                            Zval::Null => Some(false),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let t = match fast {
+                    Some(t) => t,
+                    None => {
+                        let a = self.rd(fi, op.op1);
+                        self.is_true(&a)
+                    }
+                };
                 self.set(fi, op.result, Zval::Bool(t));
                 if t == (op.code == JmpNzEx) {
                     self.frames[fi].ip = op.jmp;

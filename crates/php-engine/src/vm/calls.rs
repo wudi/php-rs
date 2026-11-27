@@ -1707,8 +1707,29 @@ impl Vm {
                 let nparams = func.num_params();
                 let n = call.args.len();
                 let count = oa.num_slots as usize;
+                let this = call.this.take();
+                let called_scope = call.called_scope.take();
+                // Fast class-scope resolution: when `$this` or `called_scope` matches
+                // `func.scope` (~85% of OOP calls), reuse its `Rc<ClassEntry>` directly
+                // instead of paying a TLS `class_by_id` lookup + `RefCell::borrow()`.
+                let scope = match func.scope {
+                    None => None,
+                    Some(sid) => {
+                        if let Some(ref o) = this
+                            && o.ce().id == sid
+                        {
+                            Some(o.ce().clone())
+                        } else if let Some(ref cs) = called_scope
+                            && cs.id == sid
+                        {
+                            Some(cs.clone())
+                        } else {
+                            Some(crate::class::class_by_id(sid))
+                        }
+                    }
+                };
                 let mut f = if n <= nparams && oa.auto_globals.is_empty() {
-                    let mut slots = if call.args.capacity() >= count {
+                    let slots = if call.args.capacity() >= count {
                         let mut s = std::mem::take(&mut call.args);
                         s.resize_with(count, || Zval::Undef);
                         s
@@ -1724,16 +1745,17 @@ impl Vm {
                     };
                     debug_assert_eq!(slots.len(), count);
                     let calls_buf = self.take_call_vec();
-                    let _ = &mut slots;
-                    Frame::with_buffers(func.clone(), Some(oa.clone()), slots, calls_buf)
+                    Frame::with_buffers_and_scope(func, Some(oa), scope, slots, calls_buf)
                 } else {
                     let slots = self.take_slots(count);
                     let calls_buf = self.take_call_vec();
                     let mut f =
-                        Frame::with_buffers(func.clone(), Some(oa.clone()), slots, calls_buf);
-                    for &i in &oa.auto_globals {
-                        let r = self.var_ref(0, oa.vars[i as usize].as_bytes());
-                        f.slots[i as usize] = Zval::Ref(r);
+                        Frame::with_buffers_and_scope(func, Some(oa), scope, slots, calls_buf);
+                    if let Some(ref frame_oa) = f.oa {
+                        for &i in &frame_oa.auto_globals {
+                            let r = self.var_ref(0, frame_oa.vars[i as usize].as_bytes());
+                            f.slots[i as usize] = Zval::Ref(r);
+                        }
                     }
                     let mut args = call.args.drain(..);
                     for i in 0..n.min(nparams) {
@@ -1747,8 +1769,8 @@ impl Vm {
                 };
                 f.num_args = n as u32;
                 f.named_extra = call.named.take();
-                f.this = call.this.take();
-                f.called_scope = call.called_scope.take().or_else(|| f.scope.clone());
+                f.this = this;
+                f.called_scope = called_scope.or_else(|| f.scope.clone());
                 if let Some(c) = call.closure.take() {
                     self.setup_closure_frame(&mut f, c);
                 }
@@ -1790,6 +1812,155 @@ impl Vm {
             }
             FuncBody::Builtin(_) | FuncBody::Native(_) => {
                 let h = func.builtin_handler().unwrap();
+                // Frameless fast path for pure, infallible-on-valid-ZPP builtins
+                // (ZEND_FRAMELESS_ICALL style): skip internal Frame construction,
+                // push, pop, and drop completely unless an exceptional post-condition
+                // (OOM / timeout / async signal / dtor) fires.
+                if func.flags & acc::FRAMELESS != 0
+                    && call.named.is_none()
+                    && !call.is_ctor
+                    && call.this.is_none()
+                    && !call.dynamic
+                    && !self.exc_handler_call
+                    && !self.error_handler_call
+                    && self.sandbox.is_none()
+                    && self.delayed_oom.is_none()
+                {
+                    let nparams = func.num_params();
+                    let variadic = func.is_variadic();
+                    let required = func.required as usize;
+                    let n = call.args.len();
+                    let extra_safe = match func.name.as_bytes() {
+                        b"trim" | b"ltrim" | b"rtrim" => {
+                            n == 1
+                                || matches!(
+                                    call.args.get(1),
+                                    Some(Zval::Str(s))
+                                        if !s.as_bytes().windows(2).any(|w| w == b"..")
+                                )
+                        }
+                        b"str_replace" | b"str_ireplace" => {
+                            n == 3
+                                && matches!(call.args[0], Zval::Str(_))
+                                && matches!(call.args[1], Zval::Str(_))
+                                && matches!(call.args[2], Zval::Str(_))
+                        }
+                        _ => true,
+                    };
+                    if extra_safe && n >= required && (variadic || n <= nparams) {
+                        let args_ok = (0..n).all(|i| {
+                            let arg = &call.args[i];
+                            if arg.is_undef() {
+                                return false;
+                            }
+                            let p = if i < nparams {
+                                &func.params[i]
+                            } else {
+                                func.params.last().unwrap()
+                            };
+                            match &p.ty {
+                                None => true,
+                                Some(t) => !p.by_ref && accepts_plain_value(t, arg),
+                            }
+                        });
+                        let defaults_ok = args_ok
+                            && (n..nparams).all(|i| {
+                                matches!(
+                                    func.params[i].default,
+                                    Some(crate::constexpr::CExpr::Lit(_))
+                                )
+                            });
+                        if defaults_ok {
+                            for i in n..nparams {
+                                if let Some(crate::constexpr::CExpr::Lit(v)) =
+                                    &func.params[i].default
+                                {
+                                    call.args.push(v.clone());
+                                }
+                            }
+                            let mut call_args = std::mem::take(&mut call.args);
+                            let r = h(self, &mut call_args[..]);
+                            // Cold exceptional checks: materialize internal frame lazily
+                            // so OOM / timeout / signal / dtor traces remain byte-identical.
+                            let need_frame = self.delayed_oom.is_some()
+                                || crate::mem::overflow_pending()
+                                || (self.timer.armed() && self.timer.expired())
+                                || crate::builtins::pcntl::interrupt_pending()
+                                || crate::object::dtors_pending();
+                            if need_frame {
+                                let mut f = Frame::with_buffers_and_scope(
+                                    func,
+                                    None,
+                                    None,
+                                    Vec::new(),
+                                    Vec::new(),
+                                );
+                                f.flags |= fflags::INTERNAL;
+                                if unused {
+                                    f.flags |= fflags::RESULT_UNUSED;
+                                }
+                                f.num_args = n as u32;
+                                f.args = call_args;
+                                f.call_line = self.frames.get(fi).map(|x| x.line()).unwrap_or(0);
+                                let idx = self.frames.len();
+                                self.frames.push(f);
+                                if self.delayed_oom.is_some() {
+                                    self.handle_delayed_oom();
+                                    return None;
+                                }
+                                if crate::mem::overflow_pending() {
+                                    self.memory_overflow();
+                                    self.report_oom_now();
+                                    return None;
+                                }
+                                if self.timer.armed() && self.timer.expired() {
+                                    self.execution_timeout();
+                                    return None;
+                                }
+                                if crate::builtins::pcntl::interrupt_pending() {
+                                    crate::builtins::pcntl::dispatch_interrupt(self);
+                                    if self.exception.is_some() || self.exiting || self.bailout {
+                                        self.frames.truncate(idx);
+                                        return None;
+                                    }
+                                }
+                                if crate::object::dtors_pending() {
+                                    self.run_dtors_safe();
+                                }
+                                if self.frames.len() <= idx {
+                                    return None;
+                                }
+                                call_args = std::mem::take(&mut self.frames[idx].args);
+                                self.frames.truncate(idx);
+                            }
+                            let r = if unused && !nested {
+                                drop(r);
+                                Zval::Undef
+                            } else {
+                                r
+                            };
+                            if call_args
+                                .iter()
+                                .any(|v| matches!(v, Zval::Arr(_) | Zval::Obj(_) | Zval::Ref(_)))
+                            {
+                                crate::vm::gc::suppress_roots(|| call_args.clear());
+                            } else {
+                                call_args.clear();
+                            }
+                            self.recycle_args(call_args);
+                            if self.exception.is_some() || self.exiting || self.bailout {
+                                return None;
+                            }
+                            if nested {
+                                return Some(r);
+                            }
+                            if !unused {
+                                self.set(fi, ret, r);
+                            }
+                            return None;
+                        }
+                    }
+                }
                 // strictness is the immediate caller's `declare(strict_types)`.
                 // An internal caller (`call_user_func`) has none, so the inner
                 // call is weak even when user code above it is strict.
@@ -2506,12 +2677,12 @@ impl Vm {
 
     pub(crate) fn op_recv(&mut self, fi: usize, op: &Op) {
         let Operand::Const(li) = op.op1 else { return };
-        let argno = match self.lit(fi, li) {
-            Zval::Long(l) => l as usize,
+        let frame = &self.frames[fi];
+        let argno = match &frame.oa.as_ref().unwrap().literals[li as usize] {
+            Zval::Long(l) => *l as usize,
             _ => return,
         };
         let i = argno - 1;
-        let frame = &self.frames[fi];
         let num_args = frame.num_args as usize;
         if op.code != Opcode::RecvVariadic && i < num_args {
             let value = &frame.slots[i];

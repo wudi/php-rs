@@ -59,6 +59,9 @@ pub mod acc {
     /// bundled builtin with standard ZPP (no per-name overrides, deprecations,
     /// path NUL checks, arity overrides, or UNKNOWN defaults).
     pub const FAST_ZPP: u32 = 1 << 30;
+    /// pure, infallible-on-valid-ZPP-args bundled builtin eligible for frameless
+    /// execution in `Vm::do_call` (no internal `Frame` push/pop).
+    pub const FRAMELESS: u32 = 1 << 31;
 }
 
 /// A declared attribute (`#[Name(args)]`), arguments as constant exprs.

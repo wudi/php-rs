@@ -207,6 +207,9 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<F
                                 && !super::has_special_zpp(&f, None)
                             {
                                 f.flags |= acc::FAST_ZPP;
+                                if super::is_frameless_builtin(lcname) {
+                                    f.flags |= acc::FRAMELESS;
+                                }
                             }
                             return Rc::new(f);
                         }
