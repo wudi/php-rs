@@ -4,10 +4,10 @@
 
 - **Multi-Worker Concurrency**: Non-blocking `poll(2)` I/O multiplexer decoupled from `W` dedicated PHP worker threads. Hundreds of idle Keep-Alive connections consume **zero** PHP workers.
 - **HTTP/1.1 Keep-Alive & Pipelining**: Exact `Content-Length` and chunked `Transfer-Encoding` framing, `TCP_NODELAY`, per-second cached `Date:` headers, configurable `--keep-alive-timeout` / `--keep-alive-max`, and clean HTTP/1.0 fallback.
-- **Full-Stack Native Acceleration**: Seamlessly composes **Native Binary Symbol Index (`--index`)** + **Super Preload (`--preload`)** + **Cranelift Tier-1/2/3 JIT** + **Capability Sandbox (`--policy`)**.
-- **Eager Worker Warm-Up**: Every worker thread captures its thread-local `PreloadSnapshot` behind a startup barrier *before* the server accepts its first TCP connection — eliminating cold-start latency on request #1.
-- **Zero-VM Fast Paths**: Built-in `--health <path>` JSON metrics endpoint (~21,800 req/s) and static asset serving directly on the I/O thread (when no PHP router script is configured).
-- **Graceful Shutdown**: Async-signal-safe `SIGINT`/`SIGTERM` wakeup pipe drains in-flight requests and flushes pending socket buffers before exiting cleanly.
+- **Full-Stack Native Acceleration**: Seamlessly composes **Native Binary Symbol Index (`--index`)** + **Super Preload (`--preload`)** + **Cranelift Tier-1–4 JIT** + **Cross-Worker Shared Store (`phprs_shared_*`)** + **Capability Sandbox (`--policy`)**.
+- **Eager Worker Warm-Up & Zero-Downtime `SIGHUP` Hot Reload**: Every worker thread captures its thread-local `PreloadSnapshot` behind a startup barrier before accepting traffic. Sending `SIGHUP` atomically reloads `.phprs-idx`, invalidates engine AST/bytecode/JIT caches, and rolls each worker to the new `PreloadSnapshot` on its next request with **zero dropped connections** and **fail-safe rollback** if a newly edited preload script fails to compile.
+- **Zero-VM Fast Paths & Observability**: Built-in `--health <path>` JSON metrics (~21,600 req/s), Prometheus text exposition `--metrics <path>` (**~38,200 req/s** with lock-free request latency histogram, status counters, preload/JIT/shared-store telemetry), and static asset serving directly on the I/O thread.
+- **Graceful Shutdown Drain**: Async-signal-safe `SIGINT`/`SIGTERM` wakeup pipe stops accepting new traffic and drains in-flight PHP requests + pending socket writes up to `--shutdown-timeout` before exiting cleanly.
 
 ---
 
@@ -70,6 +70,8 @@ php-rs serve \
   --preload preload.php \
   --policy sandbox.json \
   --health /__health \
+  --metrics /metrics \
+  --shutdown-timeout 10 \
   --quiet
 ```
 
@@ -81,15 +83,19 @@ php-rs serve \
 | `-t, --docroot <dir>` | Current directory | Document root directory |
 | `-w, --workers <N>` | CPU count (`2..=16`) | Number of PHP worker threads |
 | `--router <file.php>` / `<router.php>` | None | Optional front-controller script (`return false;` falls back to static asset) |
-| `--index <file.phprs-idx>` | `PHPRS_SYMBOL_INDEX` | Native binary symbol index (`.phprs-idx` v2 AOT) |
-| `--preload <file.php>` | `PHPRS_PRELOAD` | Super Preload script (eagerly warmed on every worker before accepting traffic) |
+| `--index <file.phprs-idx>` | `PHPRS_SYMBOL_INDEX` | Native binary symbol index (`.phprs-idx` v2 AOT; atomically reloaded on `SIGHUP`) |
+| `--preload <file.php>` | `PHPRS_PRELOAD` | Super Preload script (eagerly warmed on every worker; refreshed on `SIGHUP` with fail-safe rollback) |
 | `--preload-stats` | `PHPRS_PRELOAD_STATS` | Print Super Preload capture & hydration summary to stderr |
 | `--policy <file.json>` | `PHPRS_SANDBOX_POLICY` | Package-level capability sandbox policy |
+| `--shared-store-mb <MB>` | `64` | Cross-worker shared memory store (`phprs_shared_*`) memory budget in MiB |
+| `--no-shared-store` | Enabled | Disable cross-worker shared memory store |
 | `--keep-alive-timeout <secs>` | `15` | Idle Keep-Alive connection eviction timeout |
 | `--keep-alive-max <N>` | `1000` | Maximum requests served per Keep-Alive TCP connection |
 | `--max-body <bytes>` | `16777216` (16 MiB) | Maximum HTTP request body size (returns `413` if exceeded) |
 | `--max-requests <N>` | Unlimited | Gracefully drain and exit after serving `N` requests |
-| `--health <path>` | Disabled | Zero-VM JSON metrics endpoint (e.g. `/__health`) |
+| `--shutdown-timeout <secs>` | `10` | Maximum graceful drain time on `SIGINT`/`SIGTERM` before exit |
+| `--health <path>` | Disabled | Zero-VM JSON health/metrics endpoint (e.g. `/__health`) |
+| `--metrics <path>` | Disabled | Zero-VM Prometheus text exposition endpoint (e.g. `/metrics`) |
 | `-q, --quiet` | Off | Suppress per-request access logs for peak throughput |
 
 Top-level `php-rs` flags (`-d key=value`, `-n`, `-c`, `--no-jit`, `--jit-stats`) also apply when passed before `serve`:
@@ -98,13 +104,34 @@ Top-level `php-rs` flags (`-d key=value`, `-n`, `-c`, `--no-jit`, `--jit-stats`)
 php-rs -d memory_limit=256M -d date.timezone=UTC serve -w 4 -t public/
 ```
 
-### Health / Metrics Endpoint
+### Zero-Downtime Hot Reload (`SIGHUP`)
+
+After deploying updated PHP files (and optionally rebuilding `app.phprs-idx`), send `SIGHUP` to the running `php-rs serve` PID:
+
+```bash
+kill -HUP <pid>
+```
+
+1. If `--index` is configured, `php-rs` opens and validates the new `.phprs-idx` first. If invalid, the previous index stays live and `phprs_reload_errors_total` increments.
+2. Process-wide AST and compiled bytecode caches are invalidated, and `reload_generation` increments atomically.
+3. Open HTTP/1.1 Keep-Alive sockets and in-flight requests continue uninterrupted. On each worker's next request, stale thread-local Cranelift JIT entries are cleared and `--preload` is re-captured.
+4. **Fail-safe rollback**: if an updated `--preload` script contains a syntax or runtime error, the worker logs the failure and keeps serving from its last valid `PreloadSnapshot` until the next `SIGHUP`.
+5. `SharedStore` (`phprs_shared_*`) entries persist across reloads.
+
+### Health & Prometheus Metrics Endpoints
 
 When `--health /__health` is enabled, `GET /__health` responds directly from the I/O thread without constructing a PHP `Vm`:
 
 ```json
-{"status":"ok","workers":4,"requests":800,"active_connections":8,"keep_alive_reuses":792,"uptime_ms":355}
+{"status":"ok","workers":4,"requests":800,"active_connections":8,"keep_alive_reuses":792,"reload_generation":1,"reloads":1,"uptime_ms":355,"shared_store":{"entries":2,"bytes":480,"hits":800,"misses":0}}
 ```
+
+When `--metrics /metrics` is enabled, `GET /metrics` returns standard Prometheus exposition (`text/plain; version=0.0.4; charset=utf-8`) directly on the I/O thread, including:
+
+- Server & connection metrics: `phprs_up`, `phprs_uptime_seconds`, `phprs_workers`, `phprs_requests_total`, `phprs_responses_by_status_total{code="2xx|3xx|4xx|5xx"}`, `phprs_active_connections`, `phprs_keep_alive_reuses_total`
+- Reload telemetry: `phprs_reloads_total`, `phprs_reload_errors_total`, `phprs_reload_generation`
+- Lock-free latency histogram: `phprs_request_duration_seconds_{bucket,sum,count}` (`0.5ms` .. `1s` + `+Inf`)
+- Runtime acceleration metrics: `phprs_preload_hydrations_total`, `phprs_preload_hydrate_duration_seconds_total`, `phprs_jit_{compilations,cache_hits,executions,deopts}_total`, `phprs_shared_store_{entries,bytes,max_bytes,hits_total,misses_total,sets_total,evictions_total}`
 
 ---
 
@@ -120,6 +147,12 @@ When `--health /__health` is enabled, `GET /__health` responds directly from the
 | **`php-rs serve` (4w, Keep-Alive + `.phprs-idx` + Super Preload + JIT)** | **3,423.1 req/s** | **2.30 ms** | **2.51 ms** | **2.73 ms** | **233.7 ms** |
 | `php-rs serve` (4w, Keep-Alive, bare `/ping.php`) | 4,042.7 req/s | 1.93 ms | 2.12 ms | 2.34 ms | 197.9 ms |
 | `php-rs serve` (4w, Keep-Alive, zero-VM `/__health`) | **21,682.8 req/s** | **0.31 ms** | **0.75 ms** | **0.98 ms** | **36.9 ms** |
+| `php-rs serve` (4w, Keep-Alive, zero-VM Prometheus `/metrics`, 4,000 reqs) | **38,221.5 req/s** | **0.17 ms** | **0.37 ms** | — | **104.7 ms** |
+
+**Zero-Downtime `SIGHUP` Reload Under Live Load** (4 concurrent Keep-Alive clients continuously requesting `/index.php` while deploying new `preload` code via `SIGHUP`):
+- **976** `v1` responses → `SIGHUP` → **1,365** `v2` responses
+- **0 errors / 0 dropped TCP connections**
+- First `v2` response served in **2.15 ms** after `SIGHUP`
 
 ### Key Takeaways
 
@@ -136,3 +169,5 @@ When `--health /__health` is enabled, `GET /__health` responds directly from the
 - Shared HTTP / SAPI helpers: [`crates/php-cli/src/server.rs`](../crates/php-cli/src/server.rs)
 - CLI subcommand wiring: [`crates/php-cli/src/main.rs`](../crates/php-cli/src/main.rs), [`crates/php-cli/src/lib.rs`](../crates/php-cli/src/lib.rs)
 - Concurrency, Keep-Alive, chunked body, router, health & preload isolation tests: [`crates/php-cli/tests/serve.rs`](../crates/php-cli/tests/serve.rs)
+- `SIGHUP` hot reload, fail-safe rollback, Prometheus `/metrics`, and `SIGTERM` drain tests: [`crates/php-cli/tests/serve_reload_metrics.rs`](../crates/php-cli/tests/serve_reload_metrics.rs)
+- Cross-worker shared memory store (`phprs_shared_*`): [`docs/shared-store.md`](shared-store.md)

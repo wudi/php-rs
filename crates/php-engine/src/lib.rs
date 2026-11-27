@@ -34,6 +34,15 @@ pub mod zval;
 
 pub use vm::{ServerRequest, Vm};
 
+/// Invalidate process-wide AST and compiled bytecode caches.
+///
+/// Called on hot reload (`SIGHUP`) so newly deployed PHP files and preload
+/// scripts are parsed and compiled cleanly without restarting the process.
+pub fn clear_code_caches() {
+    source_cache::clear();
+    compiled_cache::clear();
+}
+
 /// Scope a request on a reusable thread. Declare this before the request's Vm
 /// so Rust drops the executor before dismantling its remaining reference cycles.
 /// Cleanup happens even on an early return or unwind, and before an idle worker

@@ -64,6 +64,37 @@ pub const STATUS_DEOPT: u32 = 1;
 pub const STATUS_FALLBACK_ENTRY: u32 = 2;
 
 static NEXT_VM_ID: AtomicU64 = AtomicU64::new(1);
+static GLOBAL_JIT_COMPILES: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_JIT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_JIT_EXECS: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_JIT_DEOPTS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide aggregate JIT metrics (updated once per VM teardown with zero
+/// hot-loop overhead; exposed via `php-rs serve --metrics`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlobalJitStats {
+    pub compilations: u64,
+    pub cache_hits: u64,
+    pub executions: u64,
+    pub deopts: u64,
+}
+
+pub fn global_stats() -> GlobalJitStats {
+    GlobalJitStats {
+        compilations: GLOBAL_JIT_COMPILES.load(Ordering::Relaxed),
+        cache_hits: GLOBAL_JIT_CACHE_HITS.load(Ordering::Relaxed),
+        executions: GLOBAL_JIT_EXECS.load(Ordering::Relaxed),
+        deopts: GLOBAL_JIT_DEOPTS.load(Ordering::Relaxed),
+    }
+}
+
+/// Clear this worker thread's persistent Cranelift JIT cache (used on hot reload).
+pub fn clear_thread_jit_cache() {
+    let _pause = crate::mem::pause();
+    WORKER_JIT.with(|cell| {
+        cell.borrow_mut().take();
+    });
+}
 
 /// Unboxed scalar type tracked by the JIT.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -597,6 +628,20 @@ impl Drop for JitRuntime {
                 self.stats.deopts,
                 self.stats.fallbacks,
             );
+        }
+        let compiles = self.stats.funcs_compiled + self.stats.loops_compiled;
+        let execs = self.stats.func_entries + self.stats.loop_osr_entries;
+        if compiles > 0 {
+            GLOBAL_JIT_COMPILES.fetch_add(compiles, Ordering::Relaxed);
+        }
+        if self.stats.cache_hits > 0 {
+            GLOBAL_JIT_CACHE_HITS.fetch_add(self.stats.cache_hits, Ordering::Relaxed);
+        }
+        if execs > 0 {
+            GLOBAL_JIT_EXECS.fetch_add(execs, Ordering::Relaxed);
+        }
+        if self.stats.deopts > 0 {
+            GLOBAL_JIT_DEOPTS.fetch_add(self.stats.deopts, Ordering::Relaxed);
         }
         self.fb_ctx.take();
         self.ctx.take();

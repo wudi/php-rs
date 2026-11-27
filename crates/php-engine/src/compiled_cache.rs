@@ -404,6 +404,14 @@ const MAX_BYTES: usize = 128 * 1024 * 1024;
 const MAX_ENTRIES: usize = 2048;
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
 
+/// Drop all memoized compiled file templates (used on hot reload).
+pub(crate) fn clear() {
+    let _arena = crate::mem::pause();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.entries.clear();
+    cache.bytes = 0;
+}
+
 fn lookup(filename: &[u8], src: &[u8], short_tags: bool) -> Option<Arc<Entry>> {
     let _arena = crate::mem::pause();
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());

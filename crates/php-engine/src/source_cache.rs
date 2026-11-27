@@ -95,6 +95,16 @@ pub(crate) fn parse(src: &[u8], short_tags: bool) -> Result<Arc<Program>, ParseE
         .parse(src, short_tags)
 }
 
+/// Drop all cached syntax trees (used on hot reload so newly deployed scripts
+/// start from a clean slate).
+pub(crate) fn clear() {
+    let _arena = crate::mem::pause();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.modes[0].clear();
+    cache.modes[1].clear();
+    cache.bytes = 0;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

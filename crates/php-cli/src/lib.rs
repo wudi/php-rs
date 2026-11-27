@@ -15,9 +15,15 @@ pub mod worker;
 static INI_FILES: std::sync::OnceLock<(Option<std::path::PathBuf>, Vec<std::path::PathBuf>)> =
     std::sync::OnceLock::new();
 
-// Process-wide native binary symbol index (`.phprs-idx`), shared across all VMs/workers.
-static SYMBOL_INDEX: std::sync::OnceLock<std::sync::Arc<php_engine::symbol_index::SymbolIndex>> =
-    std::sync::OnceLock::new();
+// Process-wide native binary symbol index (`.phprs-idx`), shared across all VMs/workers
+// and atomically swappable on zero-downtime `SIGHUP` hot reload.
+static SYMBOL_INDEX_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static SYMBOL_INDEX: std::sync::RwLock<
+    Option<std::sync::Arc<php_engine::symbol_index::SymbolIndex>>,
+> = std::sync::RwLock::new(None);
+
+// Monotonic hot-reload generation counter bumped on `SIGHUP` / `reload_runtime()`.
+static RELOAD_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // Process-wide package capability sandbox policy, shared across all VMs/workers.
 static SANDBOX_POLICY: std::sync::OnceLock<std::sync::Arc<php_engine::sandbox::SandboxPolicy>> =
@@ -39,7 +45,7 @@ static PRELOAD_HYDRATE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 thread_local! {
     static THREAD_PRELOAD: std::cell::RefCell<
-        Option<(&'static str, std::rc::Rc<php_engine::preload::PreloadSnapshot>)>,
+        Option<(u64, &'static str, std::rc::Rc<php_engine::preload::PreloadSnapshot>)>,
     > = const { std::cell::RefCell::new(None) };
 }
 
@@ -85,7 +91,32 @@ pub fn clear_thread_preload() {
     });
 }
 
-/// Ensure this thread has a captured `PreloadSnapshot` for `sapi`.
+/// Current process-wide hot-reload generation (starts at 0, bumped on `SIGHUP`).
+pub fn reload_generation() -> u64 {
+    RELOAD_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Atomically reload runtime artifacts (`.phprs-idx` symbol index, engine AST /
+/// bytecode caches, and worker-local Super Preload snapshots on next request)
+/// without dropping in-flight connections or requests.
+///
+/// Fail-safe: if a configured `.phprs-idx` file cannot be opened or validated,
+/// the previous symbol index stays live and an error is returned without
+/// bumping the generation.
+pub fn reload_runtime() -> Result<u64, String> {
+    if let Some(path) = SYMBOL_INDEX_PATH.get() {
+        let fresh = php_engine::symbol_index::SymbolIndex::open(path)
+            .map_err(|e| format!("failed to reload symbol index '{}': {e}", path.display()))?;
+        let mut guard = SYMBOL_INDEX.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(fresh);
+    }
+    php_engine::clear_code_caches();
+    let next = RELOAD_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    Ok(next)
+}
+
+/// Ensure this thread has a captured `PreloadSnapshot` for `sapi` matching the
+/// current hot-reload generation.
 ///
 /// MUST be called BEFORE constructing the request's `Vm` so the bootstrap `Vm`
 /// runs on an empty thread-local class arena (`CLASSES`), then resets thread
@@ -93,17 +124,35 @@ pub fn clear_thread_preload() {
 pub(crate) fn prepare_preload(
     sapi: &'static str,
 ) -> Result<Option<std::rc::Rc<php_engine::preload::PreloadSnapshot>>, String> {
+    let cur_gen = reload_generation();
     let Some(path) = PRELOAD_SCRIPT.get() else {
+        // Still clear stale thread-local JIT code when a hot reload happened
+        // without a preload script configured.
+        thread_local! {
+            static LAST_NO_PRELOAD_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        LAST_NO_PRELOAD_GEN.with(|cell| {
+            if cell.get() != cur_gen {
+                #[cfg(feature = "jit")]
+                php_engine::jit::clear_thread_jit_cache();
+                cell.set(cur_gen);
+            }
+        });
         return Ok(None);
     };
-    let cached = THREAD_PRELOAD.with(|cell| {
+    let prev = THREAD_PRELOAD.with(|cell| {
         cell.borrow()
             .as_ref()
-            .filter(|(cached_sapi, _)| *cached_sapi == sapi)
-            .map(|(_, snap)| snap.clone())
+            .filter(|(_, cached_sapi, _)| *cached_sapi == sapi)
+            .map(|(generation, _, snap)| (*generation, snap.clone()))
     });
-    if let Some(snap) = cached {
-        return Ok(Some(snap));
+    if let Some((generation, snap)) = &prev {
+        if *generation == cur_gen {
+            return Ok(Some(snap.clone()));
+        }
+        // Generation bumped via SIGHUP: release stale worker JIT code before re-capturing.
+        #[cfg(feature = "jit")]
+        php_engine::jit::clear_thread_jit_cache();
     }
 
     let path_str = path.to_string_lossy().into_owned();
@@ -124,11 +173,25 @@ pub(crate) fn prepare_preload(
     php_engine::reset_thread_state();
     php_engine::mem::reset_request();
 
-    let snap = capture_res?;
+    let snap = match capture_res {
+        Ok(snap) => snap,
+        Err(err) => {
+            if let Some((_, old_snap)) = prev {
+                eprintln!(
+                    "[php-rs preload] reload gen={cur_gen} failed ({err}); keeping previous snapshot"
+                );
+                THREAD_PRELOAD.with(|cell| {
+                    *cell.borrow_mut() = Some((cur_gen, sapi, old_snap.clone()));
+                });
+                return Ok(Some(old_snap));
+            }
+            return Err(err);
+        }
+    };
     if preload_stats_enabled() {
         let st = snap.stats();
         eprintln!(
-            "[php-rs preload] captured {} classes (+{} builtin, {} aliases), {} funcs, {} consts, {} files in {:.2}ms ({})",
+            "[php-rs preload] captured (gen={cur_gen}) {} classes (+{} builtin, {} aliases), {} funcs, {} consts, {} files in {:.2}ms ({})",
             st.classes,
             st.builtin_classes,
             st.class_aliases,
@@ -141,7 +204,7 @@ pub(crate) fn prepare_preload(
     }
     let rc = std::rc::Rc::new(snap);
     THREAD_PRELOAD.with(|cell| {
-        *cell.borrow_mut() = Some((sapi, rc.clone()));
+        *cell.borrow_mut() = Some((cur_gen, sapi, rc.clone()));
     });
     Ok(Some(rc))
 }
@@ -273,14 +336,18 @@ pub fn configure_symbol_index(explicit: Option<&str>) -> Result<(), String> {
             _ => return Ok(()),
         },
     };
-    let index = php_engine::symbol_index::SymbolIndex::open(std::path::Path::new(&path))
+    let pb = std::path::PathBuf::from(&path);
+    let index = php_engine::symbol_index::SymbolIndex::open(&pb)
         .map_err(|e| format!("failed to load symbol index '{path}': {e}"))?;
-    let _ = SYMBOL_INDEX.set(index);
+    let _ = SYMBOL_INDEX_PATH.set(pb);
+    let mut guard = SYMBOL_INDEX.write().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(index);
     Ok(())
 }
 
 pub(crate) fn load_symbol_index(vm: &mut php_engine::Vm) {
-    if let Some(index) = SYMBOL_INDEX.get() {
+    let guard = SYMBOL_INDEX.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(index) = guard.as_ref() {
         vm.set_symbol_index(index.clone());
     }
 }

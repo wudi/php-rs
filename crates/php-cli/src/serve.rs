@@ -31,9 +31,11 @@ use crate::server::{
 const DEFAULT_KEEP_ALIVE_TIMEOUT_SECS: u64 = 15;
 const DEFAULT_KEEP_ALIVE_MAX: u32 = 1000;
 const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
 const READ_CHUNK_SIZE: usize = 16 * 1024;
 
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+static SIGNAL_RELOAD: AtomicBool = AtomicBool::new(false);
 static SIGNAL_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn handle_signal(_: libc::c_int) {
@@ -41,6 +43,17 @@ extern "C" fn handle_signal(_: libc::c_int) {
     let fd = SIGNAL_WAKE_FD.load(Ordering::Relaxed);
     if fd >= 0 {
         let byte: u8 = b's';
+        unsafe {
+            let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+        }
+    }
+}
+
+extern "C" fn handle_sighup(_: libc::c_int) {
+    SIGNAL_RELOAD.store(true, Ordering::SeqCst);
+    let fd = SIGNAL_WAKE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte: u8 = b'r';
         unsafe {
             let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
         }
@@ -58,7 +71,9 @@ pub struct ServeConfig {
     pub keep_alive_max: u32,
     pub max_body: usize,
     pub max_requests: Option<u64>,
+    pub shutdown_timeout: Duration,
     pub health_path: Option<String>,
+    pub metrics_path: Option<String>,
     pub shared_store: bool,
     pub shared_store_mb: usize,
     pub quiet: bool,
@@ -79,7 +94,9 @@ impl Default for ServeConfig {
             keep_alive_max: DEFAULT_KEEP_ALIVE_MAX,
             max_body: DEFAULT_MAX_BODY_BYTES,
             max_requests: None,
+            shutdown_timeout: Duration::from_secs(DEFAULT_SHUTDOWN_TIMEOUT_SECS),
             health_path: None,
+            metrics_path: None,
             shared_store: true,
             shared_store_mb: 64,
             quiet: false,
@@ -121,7 +138,9 @@ fn print_usage() {
                --keep-alive-max <N>       Max requests per Keep-Alive connection (default: 1000)\n  \
                --max-body <bytes>         Max HTTP request body bytes (default: 16777216)\n  \
                --max-requests <N>         Gracefully exit after serving N requests\n  \
+               --shutdown-timeout <s>     Graceful drain timeout on SIGINT/SIGTERM (default: 10)\n  \
                --health <path>            Zero-VM JSON health/metrics endpoint (e.g. /__health)\n  \
+               --metrics <path>           Zero-VM Prometheus text metrics endpoint (e.g. /metrics)\n  \
                --shared-store-mb <MB>     Cross-worker shared memory store limit in MiB (default: 64)\n  \
                --no-shared-store          Disable cross-worker shared memory store (phprs_shared_*)\n  \
            -q, --quiet                    Disable per-request access logs\n  \
@@ -224,8 +243,20 @@ fn run_cli(args: &[String], ini: Vec<(String, String)>) -> ExitCode {
                 cfg.max_requests = Some(n);
                 Ok(())
             }
+            "--shutdown-timeout" => {
+                let raw = next_val(&mut i, a)?;
+                let s: u64 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --shutdown-timeout value: '{raw}'"))?;
+                cfg.shutdown_timeout = Duration::from_secs(s);
+                Ok(())
+            }
             "--health" => {
                 cfg.health_path = Some(next_val(&mut i, a)?);
+                Ok(())
+            }
+            "--metrics" => {
+                cfg.metrics_path = Some(next_val(&mut i, a)?);
                 Ok(())
             }
             "--shared-store-mb" => {
@@ -630,6 +661,44 @@ fn parse_request_framed(buf: &[u8], max_body: usize) -> FrameParse {
     )
 }
 
+/// Prometheus request duration histogram upper bounds in microseconds (0.5ms..1s).
+const LATENCY_BOUNDS_US: [u64; 10] = [
+    500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 500_000, 1_000_000,
+];
+const LATENCY_BOUND_LABELS: [&str; 10] = [
+    "0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1", "0.5", "1",
+];
+
+struct LatencyHistogram {
+    buckets: [AtomicU64; 11],
+    count: AtomicU64,
+    sum_us: AtomicU64,
+}
+
+impl LatencyHistogram {
+    fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            count: AtomicU64::new(0),
+            sum_us: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn observe(&self, elapsed_us: u64) {
+        let mut idx = LATENCY_BOUNDS_US.len();
+        for (i, &bound) in LATENCY_BOUNDS_US.iter().enumerate() {
+            if elapsed_us <= bound {
+                idx = i;
+                break;
+            }
+        }
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
+    }
+}
+
 struct SharedState {
     host: String,
     port: u16,
@@ -638,13 +707,42 @@ struct SharedState {
     ini: Vec<(String, String)>,
     keep_alive_timeout_secs: u64,
     health_path: Option<Vec<u8>>,
+    metrics_path: Option<Vec<u8>>,
     shared_store: Option<Arc<php_engine::shared_store::SharedStore>>,
     quiet: bool,
     started_at: Instant,
     workers: usize,
     requests_served: AtomicU64,
+    status_2xx: AtomicU64,
+    status_3xx: AtomicU64,
+    status_4xx: AtomicU64,
+    status_5xx: AtomicU64,
     keep_alive_reuses: AtomicU64,
     active_connections: AtomicU64,
+    reloads_total: AtomicU64,
+    reload_errors_total: AtomicU64,
+    latency: LatencyHistogram,
+}
+
+impl SharedState {
+    #[inline]
+    fn record_status(&self, status: i64) {
+        match status {
+            200..=299 => {
+                self.status_2xx.fetch_add(1, Ordering::Relaxed);
+            }
+            300..=399 => {
+                self.status_3xx.fetch_add(1, Ordering::Relaxed);
+            }
+            400..=499 => {
+                self.status_4xx.fetch_add(1, Ordering::Relaxed);
+            }
+            500..=599 => {
+                self.status_5xx.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
 }
 
 struct WorkItem {
@@ -725,6 +823,7 @@ pub struct AppServer {
     cfg: ServeConfig,
     shared: Arc<SharedState>,
     stop: Arc<AtomicBool>,
+    reload: Arc<AtomicBool>,
     wake: Arc<WakePipe>,
 }
 
@@ -770,13 +869,21 @@ impl AppServer {
             ini: cfg.ini.clone(),
             keep_alive_timeout_secs: cfg.keep_alive_timeout.as_secs(),
             health_path: cfg.health_path.as_ref().map(|s| s.as_bytes().to_vec()),
+            metrics_path: cfg.metrics_path.as_ref().map(|s| s.as_bytes().to_vec()),
             shared_store,
             quiet: cfg.quiet,
             started_at: Instant::now(),
             workers: cfg.workers,
             requests_served: AtomicU64::new(0),
+            status_2xx: AtomicU64::new(0),
+            status_3xx: AtomicU64::new(0),
+            status_4xx: AtomicU64::new(0),
+            status_5xx: AtomicU64::new(0),
             keep_alive_reuses: AtomicU64::new(0),
             active_connections: AtomicU64::new(0),
+            reloads_total: AtomicU64::new(0),
+            reload_errors_total: AtomicU64::new(0),
+            latency: LatencyHistogram::new(),
         });
         let wake = Arc::new(WakePipe::new()?);
         Ok(Self {
@@ -785,6 +892,7 @@ impl AppServer {
             cfg,
             shared,
             stop: Arc::new(AtomicBool::new(false)),
+            reload: Arc::new(AtomicBool::new(false)),
             wake,
         })
     }
@@ -800,6 +908,15 @@ impl AppServer {
             stop.store(true, Ordering::SeqCst);
             wake.wake();
         })
+    }
+
+    pub fn reload_handle(&self) -> impl Fn() + Send + Sync + 'static {
+        let reload = self.reload.clone();
+        let wake = self.wake.clone();
+        move || {
+            reload.store(true, Ordering::SeqCst);
+            wake.wake();
+        }
     }
 
     pub fn startup_banner(&self) -> String {
@@ -818,9 +935,11 @@ impl AppServer {
         )
     }
 
-    /// Install `SIGINT`/`SIGTERM` handlers and run until signalled or `--max-requests`.
+    /// Install `SIGINT`/`SIGTERM` (graceful drain) and `SIGHUP` (zero-downtime
+    /// hot reload) handlers and run until signalled or `--max-requests`.
     pub fn run_with_signals(self) -> Result<(), String> {
         SIGNAL_STOP.store(false, Ordering::SeqCst);
+        SIGNAL_RELOAD.store(false, Ordering::SeqCst);
         SIGNAL_WAKE_FD.store(self.wake.write_fd, Ordering::Relaxed);
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
@@ -829,6 +948,13 @@ impl AppServer {
             libc::sigemptyset(&mut sa.sa_mask);
             libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
             libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+
+            let mut hup: libc::sigaction = std::mem::zeroed();
+            hup.sa_sigaction = handle_sighup as *const () as libc::sighandler_t;
+            hup.sa_flags = 0;
+            libc::sigemptyset(&mut hup.sa_mask);
+            libc::sigaction(libc::SIGHUP, &hup, std::ptr::null_mut());
+
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         }
         let res = self.run(true);
@@ -876,25 +1002,53 @@ impl AppServer {
         let mut next_conn_id: u64 = 1;
         let mut dispatched_total: u64 = 0;
         let mut draining = false;
+        let mut drain_started: Option<Instant> = None;
 
         loop {
+            let reload_requested = self.reload.swap(false, Ordering::SeqCst)
+                || (honor_signals && SIGNAL_RELOAD.swap(false, Ordering::SeqCst));
+            if reload_requested && !draining {
+                match crate::reload_runtime() {
+                    Ok(generation) => {
+                        self.shared.reloads_total.fetch_add(1, Ordering::Relaxed);
+                        eprintln!(
+                            "[php-rs serve] zero-downtime hot reload complete (generation={generation})"
+                        );
+                    }
+                    Err(err) => {
+                        self.shared
+                            .reload_errors_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        eprintln!(
+                            "[php-rs serve] hot reload failed (keeping generation={}): {err}",
+                            crate::reload_generation()
+                        );
+                    }
+                }
+            }
+
             if !draining
                 && (self.stop.load(Ordering::Relaxed)
                     || (honor_signals && SIGNAL_STOP.load(Ordering::Relaxed)))
             {
                 draining = true;
+                drain_started = Some(Instant::now());
             }
             if let Some(limit) = self.cfg.max_requests {
-                if dispatched_total >= limit {
+                if dispatched_total >= limit && !draining {
                     draining = true;
+                    drain_started = Some(Instant::now());
                 }
             }
-            if draining
-                && conns
+            if draining {
+                let all_done = conns
                     .iter()
-                    .all(|c| !c.in_flight && c.write_off >= c.write_buf.len())
-            {
-                break;
+                    .all(|c| !c.in_flight && c.write_off >= c.write_buf.len());
+                let timed_out =
+                    drain_started.is_some_and(|t| t.elapsed() >= self.cfg.shutdown_timeout);
+                if all_done || timed_out {
+                    break;
+                }
             }
 
             let mut fds: Vec<libc::pollfd> = Vec::with_capacity(conns.len() + 2);
@@ -943,6 +1097,8 @@ impl AppServer {
                 let res = results.lock().unwrap().pop_front();
                 let Some(r) = res else { break };
                 self.shared.requests_served.fetch_add(1, Ordering::Relaxed);
+                self.shared.record_status(r.status);
+                self.shared.latency.observe(r.elapsed_us);
                 if !self.shared.quiet {
                     let _ = writeln!(
                         std::io::stderr(),
@@ -1221,11 +1377,13 @@ fn try_fast_path(
                 None => String::new(),
             };
             let body = format!(
-                "{{\"status\":\"ok\",\"workers\":{},\"requests\":{},\"active_connections\":{},\"keep_alive_reuses\":{},\"uptime_ms\":{}{}}}",
+                "{{\"status\":\"ok\",\"workers\":{},\"requests\":{},\"active_connections\":{},\"keep_alive_reuses\":{},\"reload_generation\":{},\"reloads\":{},\"uptime_ms\":{}{}}}",
                 shared.workers,
                 shared.requests_served.load(Ordering::Relaxed),
                 active_conns,
                 shared.keep_alive_reuses.load(Ordering::Relaxed),
+                crate::reload_generation(),
+                shared.reloads_total.load(Ordering::Relaxed),
                 shared.started_at.elapsed().as_millis(),
                 shared_json
             );
@@ -1233,6 +1391,23 @@ fn try_fast_path(
                 req.protocol,
                 200,
                 "application/json",
+                body.as_bytes(),
+                req.method == "HEAD",
+                keep_alive,
+                shared.keep_alive_timeout_secs,
+                remaining,
+            ));
+        }
+    }
+    if let Some(metrics) = &shared.metrics_path {
+        if matches!(req.method.as_str(), "GET" | "HEAD")
+            && req.vpath.as_deref() == Some(metrics.as_slice())
+        {
+            let body = format_prometheus_metrics(shared, active_conns);
+            return Some(format_raw_response(
+                req.protocol,
+                200,
+                "text/plain; version=0.0.4; charset=utf-8",
                 body.as_bytes(),
                 req.method == "HEAD",
                 keep_alive,
@@ -1261,6 +1436,149 @@ fn try_fast_path(
         }
     }
     None
+}
+
+fn format_prometheus_metrics(shared: &SharedState, active_conns: u64) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(2048);
+    let uptime_s = shared.started_at.elapsed().as_secs_f64();
+    let reqs = shared.requests_served.load(Ordering::Relaxed);
+    let ka = shared.keep_alive_reuses.load(Ordering::Relaxed);
+    let reloads = shared.reloads_total.load(Ordering::Relaxed);
+    let reload_errs = shared.reload_errors_total.load(Ordering::Relaxed);
+    let generation = crate::reload_generation();
+    let (hydrate_cnt, hydrate_us) = crate::preload_hydrate_summary();
+
+    let _ = writeln!(
+        out,
+        "# HELP phprs_up Whether the php-rs serve instance is up.\n\
+         # TYPE phprs_up gauge\n\
+         phprs_up 1\n\
+         # HELP phprs_uptime_seconds Server uptime in seconds.\n\
+         # TYPE phprs_uptime_seconds gauge\n\
+         phprs_uptime_seconds {uptime_s:.6}\n\
+         # HELP phprs_workers Number of active PHP worker threads.\n\
+         # TYPE phprs_workers gauge\n\
+         phprs_workers {}\n\
+         # HELP phprs_requests_total Total HTTP requests served.\n\
+         # TYPE phprs_requests_total counter\n\
+         phprs_requests_total {reqs}\n\
+         # HELP phprs_responses_by_status_total Completed PHP worker responses grouped by HTTP status class.\n\
+         # TYPE phprs_responses_by_status_total counter\n\
+         phprs_responses_by_status_total{{code=\"2xx\"}} {}\n\
+         phprs_responses_by_status_total{{code=\"3xx\"}} {}\n\
+         phprs_responses_by_status_total{{code=\"4xx\"}} {}\n\
+         phprs_responses_by_status_total{{code=\"5xx\"}} {}\n\
+         # HELP phprs_active_connections Current open TCP connections.\n\
+         # TYPE phprs_active_connections gauge\n\
+         phprs_active_connections {active_conns}\n\
+         # HELP phprs_keep_alive_reuses_total HTTP/1.1 Keep-Alive connection reuses.\n\
+         # TYPE phprs_keep_alive_reuses_total counter\n\
+         phprs_keep_alive_reuses_total {ka}\n\
+         # HELP phprs_reloads_total Successful zero-downtime SIGHUP reloads.\n\
+         # TYPE phprs_reloads_total counter\n\
+         phprs_reloads_total {reloads}\n\
+         # HELP phprs_reload_errors_total Failed reload attempts (previous generation retained).\n\
+         # TYPE phprs_reload_errors_total counter\n\
+         phprs_reload_errors_total {reload_errs}\n\
+         # HELP phprs_reload_generation Current active runtime reload generation.\n\
+         # TYPE phprs_reload_generation gauge\n\
+         phprs_reload_generation {generation}",
+        shared.workers,
+        shared.status_2xx.load(Ordering::Relaxed),
+        shared.status_3xx.load(Ordering::Relaxed),
+        shared.status_4xx.load(Ordering::Relaxed),
+        shared.status_5xx.load(Ordering::Relaxed),
+    );
+
+    // Request duration histogram
+    let _ = writeln!(
+        out,
+        "# HELP phprs_request_duration_seconds PHP worker request execution duration in seconds.\n\
+         # TYPE phprs_request_duration_seconds histogram"
+    );
+    let mut cum = 0u64;
+    for (i, label) in LATENCY_BOUND_LABELS.iter().enumerate() {
+        cum += shared.latency.buckets[i].load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "phprs_request_duration_seconds_bucket{{le=\"{label}\"}} {cum}"
+        );
+    }
+    let total_count = shared.latency.count.load(Ordering::Relaxed);
+    let total_sum_s = shared.latency.sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+    let _ = writeln!(
+        out,
+        "phprs_request_duration_seconds_bucket{{le=\"+Inf\"}} {total_count}\n\
+         phprs_request_duration_seconds_sum {total_sum_s:.6}\n\
+         phprs_request_duration_seconds_count {total_count}"
+    );
+
+    // Super Preload telemetry
+    let _ = writeln!(
+        out,
+        "# HELP phprs_preload_hydrations_total Total Super Preload snapshot hydrations.\n\
+         # TYPE phprs_preload_hydrations_total counter\n\
+         phprs_preload_hydrations_total {hydrate_cnt}\n\
+         # HELP phprs_preload_hydrate_duration_seconds_total Cumulative Super Preload hydration time in seconds.\n\
+         # TYPE phprs_preload_hydrate_duration_seconds_total counter\n\
+         phprs_preload_hydrate_duration_seconds_total {:.6}",
+        hydrate_us as f64 / 1_000_000.0
+    );
+
+    // Cranelift JIT aggregate telemetry
+    #[cfg(feature = "jit")]
+    {
+        let jit = php_engine::jit::global_stats();
+        let _ = writeln!(
+            out,
+            "# HELP phprs_jit_compilations_total Total Cranelift JIT function and loop compilations.\n\
+             # TYPE phprs_jit_compilations_total counter\n\
+             phprs_jit_compilations_total {}\n\
+             # HELP phprs_jit_cache_hits_total Thread-persistent worker JIT cache hits.\n\
+             # TYPE phprs_jit_cache_hits_total counter\n\
+             phprs_jit_cache_hits_total {}\n\
+             # HELP phprs_jit_executions_total Total native JIT function and OSR loop executions.\n\
+             # TYPE phprs_jit_executions_total counter\n\
+             phprs_jit_executions_total {}\n\
+             # HELP phprs_jit_deopts_total Total JIT deoptimizations back to interpreter.\n\
+             # TYPE phprs_jit_deopts_total counter\n\
+             phprs_jit_deopts_total {}",
+            jit.compilations, jit.cache_hits, jit.executions, jit.deopts
+        );
+    }
+
+    // SharedStore metrics (when enabled)
+    if let Some(store) = &shared.shared_store {
+        let st = store.stats();
+        let _ = writeln!(
+            out,
+            "# HELP phprs_shared_store_entries Current live entries in the cross-worker shared store.\n\
+             # TYPE phprs_shared_store_entries gauge\n\
+             phprs_shared_store_entries {}\n\
+             # HELP phprs_shared_store_bytes Current tracked bytes in the cross-worker shared store.\n\
+             # TYPE phprs_shared_store_bytes gauge\n\
+             phprs_shared_store_bytes {}\n\
+             # HELP phprs_shared_store_max_bytes Configured byte capacity of the cross-worker shared store.\n\
+             # TYPE phprs_shared_store_max_bytes gauge\n\
+             phprs_shared_store_max_bytes {}\n\
+             # HELP phprs_shared_store_hits_total Shared store read hits.\n\
+             # TYPE phprs_shared_store_hits_total counter\n\
+             phprs_shared_store_hits_total {}\n\
+             # HELP phprs_shared_store_misses_total Shared store read misses.\n\
+             # TYPE phprs_shared_store_misses_total counter\n\
+             phprs_shared_store_misses_total {}\n\
+             # HELP phprs_shared_store_sets_total Shared store write/inc/cas mutations.\n\
+             # TYPE phprs_shared_store_sets_total counter\n\
+             phprs_shared_store_sets_total {}\n\
+             # HELP phprs_shared_store_evictions_total Shared store expired entry evictions.\n\
+             # TYPE phprs_shared_store_evictions_total counter\n\
+             phprs_shared_store_evictions_total {}",
+            st.entries, st.bytes, st.max_bytes, st.hits, st.misses, st.sets, st.evictions
+        );
+    }
+
+    out
 }
 
 fn worker_main(
