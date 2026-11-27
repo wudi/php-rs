@@ -16,6 +16,7 @@
 //! deoptimization stub and resumes the exact interpreter opcode.
 
 pub mod analyze;
+mod compiler_service;
 pub mod helpers;
 pub mod lower;
 pub mod runtime;
@@ -774,33 +775,11 @@ struct PersistentKey {
     sig_hash: u64,
 }
 
-struct SendCompilerState {
-    module: JITModule,
-    ctx: Context,
-    fb_ctx: FunctionBuilderContext,
-    next_id: u64,
-}
-
-// SAFETY: `SendCompilerState` is always accessed exclusively through a `Mutex`
-// during compilation, and finalized Cranelift machine-code pages are read-only
-// and executable across all threads.
-unsafe impl Send for SendCompilerState {}
-
-impl Drop for SendCompilerState {
-    fn drop(&mut self) {
-        let _pause = crate::mem::pause();
-    }
-}
-
-/// RAII owner handle embedded inside shared `CompiledFunc` / `CompiledLoop`
-/// entries so the backing `JITModule` cannot be unmapped while any worker thread
-/// still holds or executes a function pointer from it.
+/// Pins the thread-confined backend while any shared entry can execute.
+/// The current default provider retains mappings even after backend Drop;
+/// executable reclamation remains a separate, explicit backend contract.
 #[derive(Clone)]
-pub(crate) struct SharedCodeOwner(#[allow(dead_code)] Arc<Mutex<SendCompilerState>>);
-
-// SAFETY: `SharedCodeOwner` only holds an `Arc<Mutex<SendCompilerState>>` for
-// lifetime pinning of finalized read+execute JIT memory pages.
-unsafe impl Sync for SharedCodeOwner {}
+pub(crate) struct SharedCodeOwner(#[allow(dead_code)] Arc<compiler_service::CompilerService>);
 
 /// VM-independent compiled function code artifact stored in `PROCESS_JIT`.
 /// Bound cheaply to any request's VM-local `ClassId`s via `bind_shared_func`.
@@ -809,6 +788,7 @@ struct SharedFuncCode {
     entry_fn: FuncEntryFn,
     is_recursive: bool,
     deopt_valid_masks: Vec<(u32, u64)>,
+    uses_string_owners: bool,
     code_owner: SharedCodeOwner,
 }
 
@@ -818,6 +798,7 @@ struct SharedFuncCode {
 struct SharedLoopCode {
     entry_fn: LoopEntryFn,
     exit_valid_masks: Vec<(u32, u64)>,
+    uses_string_owners: bool,
     code_owner: SharedCodeOwner,
 }
 
@@ -838,6 +819,7 @@ fn bind_shared_func(shared: SharedFuncCode, plan: &analyze::FuncPlan) -> Arc<Com
         inlined_literals: plan.inlined_literals_array(),
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
+        uses_string_owners: shared.uses_string_owners,
         entry_fn: shared.entry_fn,
         _code_owner: Some(shared.code_owner),
     })
@@ -861,13 +843,15 @@ fn bind_shared_loop(shared: SharedLoopCode, plan: &analyze::LoopPlan) -> Arc<Com
         inlined_literals: plan.inlined_literals_array(),
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
+        uses_string_owners: shared.uses_string_owners,
         entry_fn: shared.entry_fn,
         _code_owner: Some(shared.code_owner),
     })
 }
 
 struct ProcessJitGen {
-    compiler: Arc<Mutex<SendCompilerState>>,
+    compiler: Arc<compiler_service::CompilerService>,
+    compile_gate: Mutex<()>,
     funcs: RwLock<HashMap<PersistentKey, SharedFuncCode>>,
     loops: RwLock<HashMap<PersistentKey, SharedLoopCode>>,
 }
@@ -1073,14 +1057,9 @@ fn get_or_init_process_jit() -> Option<Arc<ProcessJitGen>> {
     if let Some(g) = guard.as_ref() {
         return Some(g.clone());
     }
-    let (module, ctx) = build_jit_module()?;
     let generation = Arc::new(ProcessJitGen {
-        compiler: Arc::new(Mutex::new(SendCompilerState {
-            module,
-            ctx,
-            fb_ctx: FunctionBuilderContext::new(),
-            next_id: 0,
-        })),
+        compiler: Arc::new(compiler_service::CompilerService::new()?),
+        compile_gate: Mutex::new(()),
         funcs: RwLock::new(HashMap::new()),
         loops: RwLock::new(HashMap::new()),
     });
@@ -1106,14 +1085,27 @@ fn persistent_lookup_loop(key: PersistentKey) -> Option<SharedLoopCode> {
     map.get(&key).cloned()
 }
 
+fn record_shared_entry(generation: &Arc<ProcessJitGen>) {
+    // An old generation may finish compilation after reload. Only the current
+    // generation contributes to the current-cache gauge, under the same lock
+    // that orders clearing it. No map lock spans this lookup.
+    let current = PROCESS_JIT.read().unwrap_or_else(|e| e.into_inner());
+    if current
+        .as_ref()
+        .is_some_and(|active| Arc::ptr_eq(active, generation))
+    {
+        GLOBAL_JIT_SHARED_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn persistent_compile_func(
     key: PersistentKey,
     oa: &OpArray,
     plan: &analyze::FuncPlan,
 ) -> Option<(SharedFuncCode, bool)> {
     let generation = get_or_init_process_jit()?;
-    let mut comp = generation
-        .compiler
+    let _compile = generation
+        .compile_gate
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     // Double-checked lookup: another worker may have compiled this key while we waited.
@@ -1139,24 +1131,16 @@ fn persistent_compile_func(
     if total >= MAX_PERSISTENT_CACHE_ENTRIES {
         return None;
     }
-    let id = comp.next_id;
-    comp.next_id += 1;
-    let SendCompilerState {
-        module,
-        ctx,
-        fb_ctx,
-        ..
-    } = &mut *comp;
-    let compiled = lower::compile_function(module, ctx, fb_ctx, oa, plan, id)?;
+    let compiled = generation.compiler.function(oa, plan)?;
     let shared = SharedFuncCode {
         entry_fn: compiled.entry_fn,
         is_recursive: compiled.is_recursive,
         deopt_valid_masks: compiled.deopt_valid_masks,
+        uses_string_owners: compiled.uses_string_owners,
         code_owner: SharedCodeOwner(generation.compiler.clone()),
     };
-    let mut map = generation.funcs.write().unwrap_or_else(|e| e.into_inner());
-    map.insert(key, shared.clone());
-    GLOBAL_JIT_SHARED_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    generation.funcs.write().unwrap_or_else(|e| e.into_inner()).insert(key, shared.clone());
+    record_shared_entry(&generation);
     Some((shared, false))
 }
 
@@ -1166,8 +1150,8 @@ fn persistent_compile_loop(
     plan: &analyze::LoopPlan,
 ) -> Option<(SharedLoopCode, bool)> {
     let generation = get_or_init_process_jit()?;
-    let mut comp = generation
-        .compiler
+    let _compile = generation
+        .compile_gate
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = generation
@@ -1192,23 +1176,15 @@ fn persistent_compile_loop(
     if total >= MAX_PERSISTENT_CACHE_ENTRIES {
         return None;
     }
-    let id = comp.next_id;
-    comp.next_id += 1;
-    let SendCompilerState {
-        module,
-        ctx,
-        fb_ctx,
-        ..
-    } = &mut *comp;
-    let compiled = lower::compile_loop(module, ctx, fb_ctx, oa, plan, id)?;
+    let compiled = generation.compiler.region(oa, plan)?;
     let shared = SharedLoopCode {
         entry_fn: compiled.entry_fn,
         exit_valid_masks: compiled.exit_valid_masks,
+        uses_string_owners: compiled.uses_string_owners,
         code_owner: SharedCodeOwner(generation.compiler.clone()),
     };
-    let mut map = generation.loops.write().unwrap_or_else(|e| e.into_inner());
-    map.insert(key, shared.clone());
-    GLOBAL_JIT_SHARED_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    generation.loops.write().unwrap_or_else(|e| e.into_inner()).insert(key, shared.clone());
+    record_shared_entry(&generation);
     Some((shared, false))
 }
 

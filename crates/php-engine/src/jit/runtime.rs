@@ -934,7 +934,7 @@ var_dump($sum);
     }
 
     #[test]
-    fn clearing_worker_lookup_keeps_existing_native_entrypoints_callable() {
+    fn retained_code_survives_compiler_unwind_and_process_cache_clear() {
         struct Fixture(std::path::PathBuf);
         impl Drop for Fixture {
             fn drop(&mut self) {
@@ -989,7 +989,12 @@ for ($i = 0; $i < 40; $i++) { reload_code_owner($i); }
         };
         let before = vm.jit_runtime.as_ref().unwrap().stats.func_entries;
         assert!(before > 0);
-        crate::jit::clear_thread_jit_cache();
+        let owner = compiled
+            ._code_owner
+            .as_ref()
+            .expect("shared code must pin its compiler");
+        assert!(owner.0.fail_for_test());
+        crate::jit::clear_process_jit_cache();
         assert_eq!(
             vm.run_main_in_request(fixture.0.join("reuse.php").to_str().unwrap()),
             0
@@ -1000,7 +1005,7 @@ for ($i = 0; $i < 40; $i++) { reload_code_owner($i); }
         let FuncJitState::Compiled(current) = &jit.func else {
             panic!("expected cached entrypoint")
         };
-        assert!(std::rc::Rc::ptr_eq(&compiled, current));
+        assert!(std::sync::Arc::ptr_eq(&compiled, current));
         drop(jit);
         vm.shutdown();
     }

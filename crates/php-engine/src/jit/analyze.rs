@@ -2,6 +2,8 @@
 //! method-inlining, and cross-function scalar-inlining analyzer for
 //! Cranelift Tier-1 / Tier-2 / Tier-3 JIT.
 
+#![forbid(unsafe_code)]
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -230,26 +232,27 @@ pub struct BuiltinIntrinsicSite {
 
 /// Analyzed acyclic external user function call (scalar, string, assoc-array, or
 /// builtin-intrinsic helper) inlined into a loop or function.
-pub struct InlinedFuncSite {
+#[derive(Clone)]
+pub struct InlinedFuncSite<C = Rc<OpArray>> {
     pub init_ip: usize,
     pub do_fcall_ip: usize,
     pub arg_ops: Vec<(usize, Operand, ValTy)>,
-    pub callee_oa: Rc<OpArray>,
+    pub callee_oa: C,
     pub callee_fp: u64,
     /// Slot index into `JitCtx::inlined_literals` if the callee reads string/assoc literals.
     pub lit_slot: Option<u8>,
-    pub plan: Box<FuncPlan>,
+    pub plan: Box<FuncPlan<C>>,
 }
 
 /// Analyzed monomorphic straight-line method call inlined inside a hot loop.
 #[derive(Clone)]
-pub struct InlinedMethodSite {
+pub struct InlinedMethodSite<C = Rc<OpArray>> {
     pub init_ip: usize,
     pub do_fcall_ip: usize,
     pub obj_op: Operand,
     pub class_id: u32,
     pub class_slot: u8,
-    pub m_oa: Rc<OpArray>,
+    pub m_oa: C,
     pub m_oa_fp: u64,
     pub arg_ops: Vec<(usize, Operand, ScalarTy)>,
     pub local_slots: Vec<(u32, ScalarTy)>,
@@ -260,7 +263,8 @@ pub struct InlinedMethodSite {
 }
 
 /// Verified compilation plan for a loop region `[header_ip..=backedge_ip]`.
-pub struct LoopPlan {
+#[derive(Clone)]
+pub struct LoopPlan<C = Rc<OpArray>> {
     pub header_ip: usize,
     pub backedge_ip: usize,
     pub reachable: Vec<usize>,
@@ -284,10 +288,10 @@ pub struct LoopPlan {
     pub exits: Vec<(u32, u64)>,
     pub prop_accesses: HashMap<usize, PropAccess>,
     pub assoc_accesses: HashMap<usize, AssocAccess>,
-    pub inlined_methods: Vec<InlinedMethodSite>,
-    pub inlined_funcs: Vec<InlinedFuncSite>,
+    pub inlined_methods: Vec<InlinedMethodSite<C>>,
+    pub inlined_funcs: Vec<InlinedFuncSite<C>>,
     /// Pinned inlined callee `OpArray` handles indexed by `InlinedFuncSite::lit_slot`.
-    pub inlined_oas: Vec<Rc<OpArray>>,
+    pub inlined_oas: Vec<C>,
     pub builtin_intrinsics: Vec<BuiltinIntrinsicSite>,
     pub this_class_id: Option<u32>,
     pub this_class_slot: Option<u8>,
@@ -296,7 +300,7 @@ pub struct LoopPlan {
     pub uses_ns_builtins: bool,
 }
 
-impl LoopPlan {
+impl<C> LoopPlan<C> {
     pub fn class_ids_array(&self) -> [u32; MAX_JIT_CLASSES] {
         let mut arr = [0u32; MAX_JIT_CLASSES];
         for (dst, &src) in arr.iter_mut().zip(self.class_ids.iter()) {
@@ -305,17 +309,11 @@ impl LoopPlan {
         arr
     }
 
-    pub fn inlined_literals_array(&self) -> [*const Zval; MAX_JIT_INLINED_LITS] {
-        let mut arr = [std::ptr::null(); MAX_JIT_INLINED_LITS];
-        for (dst, oa) in arr.iter_mut().zip(self.inlined_oas.iter()) {
-            *dst = oa.literals.as_ptr();
-        }
-        arr
-    }
 }
 
 /// Verified compilation plan for a whole PHP user function or instance method.
-pub struct FuncPlan {
+#[derive(Clone)]
+pub struct FuncPlan<C = Rc<OpArray>> {
     pub param_tys: Vec<ValTy>,
     pub ret_ty: Option<ValTy>,
     pub ret_widen_float: bool,
@@ -336,8 +334,8 @@ pub struct FuncPlan {
     pub prop_accesses: HashMap<usize, PropAccess>,
     pub assoc_accesses: HashMap<usize, AssocAccess>,
     pub self_calls: Vec<SelfCallSite>,
-    pub inlined_funcs: Vec<InlinedFuncSite>,
-    pub inlined_oas: Vec<Rc<OpArray>>,
+    pub inlined_funcs: Vec<InlinedFuncSite<C>>,
+    pub inlined_oas: Vec<C>,
     pub builtin_intrinsics: Vec<BuiltinIntrinsicSite>,
     pub this_class_id: Option<u32>,
     pub this_class_slot: Option<u8>,
@@ -346,7 +344,7 @@ pub struct FuncPlan {
     pub uses_ns_builtins: bool,
 }
 
-impl FuncPlan {
+impl<C> FuncPlan<C> {
     pub fn class_ids_array(&self) -> [u32; MAX_JIT_CLASSES] {
         let mut arr = [0u32; MAX_JIT_CLASSES];
         for (dst, &src) in arr.iter_mut().zip(self.class_ids.iter()) {
@@ -355,13 +353,6 @@ impl FuncPlan {
         arr
     }
 
-    pub fn inlined_literals_array(&self) -> [*const Zval; MAX_JIT_INLINED_LITS] {
-        let mut arr = [std::ptr::null(); MAX_JIT_INLINED_LITS];
-        for (dst, oa) in arr.iter_mut().zip(self.inlined_oas.iter()) {
-            *dst = oa.literals.as_ptr();
-        }
-        arr
-    }
 }
 
 fn intern_class_id(class_ids: &mut Vec<u32>, cid: u32) -> Option<u8> {
@@ -537,6 +528,106 @@ fn collect_str_buf_slots(
         .map(|(idx, &php_slot)| (php_slot, idx))
         .collect();
     Some((slots, index, total_str_bufs))
+}
+
+impl<C> InlinedFuncSite<C> {
+    pub(super) fn try_map_code<D, E>(self, code: &mut impl FnMut(C) -> Result<D, E>) -> Result<InlinedFuncSite<D>, E> {
+        Ok(InlinedFuncSite {
+            init_ip: self.init_ip,
+            do_fcall_ip: self.do_fcall_ip,
+            arg_ops: self.arg_ops,
+            callee_oa: code(self.callee_oa)?,
+            callee_fp: self.callee_fp,
+            lit_slot: self.lit_slot,
+            plan: Box::new((*self.plan).try_map_code(code)?),
+        })
+    }
+}
+
+impl<C> InlinedMethodSite<C> {
+    pub(super) fn try_map_code<D, E>(self, code: &mut impl FnMut(C) -> Result<D, E>) -> Result<InlinedMethodSite<D>, E> {
+        Ok(InlinedMethodSite {
+            init_ip: self.init_ip,
+            do_fcall_ip: self.do_fcall_ip,
+            obj_op: self.obj_op,
+            class_id: self.class_id,
+            class_slot: self.class_slot,
+            m_oa: code(self.m_oa)?,
+            m_oa_fp: self.m_oa_fp,
+            arg_ops: self.arg_ops,
+            local_slots: self.local_slots,
+            local_slot_index: self.local_slot_index,
+            prop_accesses: self.prop_accesses,
+            ret_ty: self.ret_ty,
+            ret_widen_float: self.ret_widen_float,
+        })
+    }
+}
+
+impl<C> LoopPlan<C> {
+    pub(super) fn try_map_code<D, E>(self, code: &mut impl FnMut(C) -> Result<D, E>) -> Result<LoopPlan<D>, E> {
+        Ok(LoopPlan {
+            header_ip: self.header_ip,
+            backedge_ip: self.backedge_ip,
+            reachable: self.reachable,
+            slots: self.slots,
+            slot_index: self.slot_index,
+            str_buf_slots: self.str_buf_slots,
+            str_buf_index: self.str_buf_index,
+            total_str_bufs: self.total_str_bufs,
+            live_in_mask: self.live_in_mask,
+            written_mask: self.written_mask,
+            arr_write_mask: self.arr_write_mask,
+            dense_arr_mask: self.dense_arr_mask,
+            fe_iters: self.fe_iters,
+            fe_iter_index: self.fe_iter_index,
+            def_before: self.def_before,
+            exits: self.exits,
+            prop_accesses: self.prop_accesses,
+            assoc_accesses: self.assoc_accesses,
+            inlined_methods: self.inlined_methods.into_iter().map(|site| site.try_map_code(code)).collect::<Result<_, E>>()?,
+            inlined_funcs: self.inlined_funcs.into_iter().map(|site| site.try_map_code(code)).collect::<Result<_, E>>()?,
+            inlined_oas: self.inlined_oas.into_iter().map(&mut *code).collect::<Result<_, E>>()?,
+            builtin_intrinsics: self.builtin_intrinsics,
+            this_class_id: self.this_class_id,
+            this_class_slot: self.this_class_slot,
+            class_ids: self.class_ids,
+            uses_objects: self.uses_objects,
+            uses_ns_builtins: self.uses_ns_builtins,
+        })
+    }
+}
+
+impl<C> FuncPlan<C> {
+    pub(super) fn try_map_code<D, E>(self, code: &mut impl FnMut(C) -> Result<D, E>) -> Result<FuncPlan<D>, E> {
+        Ok(FuncPlan {
+            param_tys: self.param_tys,
+            ret_ty: self.ret_ty,
+            ret_widen_float: self.ret_widen_float,
+            reachable: self.reachable,
+            slots: self.slots,
+            slot_index: self.slot_index,
+            str_buf_slots: self.str_buf_slots,
+            str_buf_index: self.str_buf_index,
+            total_str_bufs: self.total_str_bufs,
+            arr_write_mask: self.arr_write_mask,
+            dense_arr_mask: self.dense_arr_mask,
+            fe_iters: self.fe_iters,
+            fe_iter_index: self.fe_iter_index,
+            def_before: self.def_before,
+            prop_accesses: self.prop_accesses,
+            assoc_accesses: self.assoc_accesses,
+            self_calls: self.self_calls,
+            inlined_funcs: self.inlined_funcs.into_iter().map(|site| site.try_map_code(code)).collect::<Result<_, E>>()?,
+            inlined_oas: self.inlined_oas.into_iter().map(&mut *code).collect::<Result<_, E>>()?,
+            builtin_intrinsics: self.builtin_intrinsics,
+            this_class_id: self.this_class_id,
+            this_class_slot: self.this_class_slot,
+            class_ids: self.class_ids,
+            uses_objects: self.uses_objects,
+            uses_ns_builtins: self.uses_ns_builtins,
+        })
+    }
 }
 
 fn resolve_assoc_access(

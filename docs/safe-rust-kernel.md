@@ -4629,6 +4629,42 @@ Master advances again to `60c4233a`'s Tier-6 process cache before these revised
 full gates complete. The earlier `stage52-final-*` failure logs are retained;
 they are not a completed validation of the subsequent integrated source.
 
+#### Thread-confined shared JIT compiler
+
+Replaying Tier-6 preserves owned argument cleanup, this materialization and the
+checked string-word path. The upstream process cache adds unsafe Send for its
+JITModule/Context wrapper and unsafe Sync for its owner. A Mutex serializes
+access but does not make an arbitrary non-Send backend safe to move or destroy
+on another thread. Both handwritten trait implementations are removed.
+
+A dedicated compiler thread now constructs, uses and drops each generation's
+backend. Requests send immutable native-lowering snapshots and receive plain
+compiled metadata. Snapshot strings carry bytes and flags, never PHP handles;
+Null remains distinct from Undef. Opaque literals and aggregate transfer payloads
+above 16 MiB use the existing local compilation/interpreter path. Every inlined
+callee/method body is converted recursively through a typed plan mapping;
+missing fields require an explicit constructor update. Reconstructed minimal
+OpArrays exist only inside the compiler and are never executed as PHP. Runtime
+literal indices still resolve against the executing request's full OpArray.
+Both analysis and compiler-service modules forbid unsafe code.
+
+Each shared compiled entry holds an Arc service lease. Its final owner closes
+the queue and joins the compiler after backend cleanup. Double-checked compile
+serialization remains separate from backend ownership. Cache retirement drops
+the old generation outside the global lookup lock. An old generation finishing
+compilation cannot increment the new generation's entry gauge. A compiler
+unwind disables further compilation while retaining the backend for its already
+published entries until their owners disappear. The retained-entry regression
+forces that unwind, clears the process cache, requires the same compiled Arc,
+and executes it natively again in the same request.
+
+All 329 shadow tests and an all-target engine check pass on this Tier-6 source.
+Cranelift's actual default provider still retains mappings on Drop; no native
+code reclamation claim is made, and existing Rust/native object/array/context
+pointer contracts remain unfinished. Before full gates complete, master advances
+to `1345157d`'s class-indirected shared object kernels; those changes require
+another integration. Earlier macOS hashes do not certify this new source.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin
