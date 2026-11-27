@@ -78,21 +78,34 @@ impl ByteBuffer {
         self.bytes.capacity()
     }
 
+    #[inline]
     fn mutate<R>(
         &mut self,
         additional: usize,
         raw: bool,
         operation: impl FnOnce(&mut Vec<u8>) -> R,
     ) -> R {
-        // No allocation is possible with spare capacity. An impossible request
-        // must reach Vec's own panic before arming the next-allocation marker:
-        // otherwise panic machinery could consume it instead of a byte buffer.
-        if additional <= self.bytes.capacity() - self.bytes.len()
-            || self
-                .bytes
-                .len()
-                .checked_add(additional)
-                .is_none_or(|required| required > isize::MAX as usize)
+        if additional <= self.bytes.capacity() - self.bytes.len() {
+            return operation(&mut self.bytes);
+        }
+        self.grow(additional, raw, operation)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow<R>(
+        &mut self,
+        additional: usize,
+        raw: bool,
+        operation: impl FnOnce(&mut Vec<u8>) -> R,
+    ) -> R {
+        // An impossible request must reach Vec's own panic before arming the
+        // next-allocation marker, so panic machinery cannot consume it.
+        if self
+            .bytes
+            .len()
+            .checked_add(additional)
+            .is_none_or(|required| required > isize::MAX as usize)
         {
             return operation(&mut self.bytes);
         }
@@ -141,6 +154,7 @@ impl ByteBuffer {
     pub fn reserve(&mut self, additional: usize) {
         self.mutate(additional, false, |bytes| bytes.reserve(additional));
     }
+    #[inline]
     pub fn extend_from_slice(&mut self, suffix: &[u8]) {
         self.mutate(suffix.len(), false, |bytes| bytes.extend_from_slice(suffix));
     }
@@ -152,11 +166,15 @@ impl ByteBuffer {
     pub fn clear(&mut self) {
         self.bytes.clear();
     }
+    pub fn truncate(&mut self, len: usize) {
+        self.bytes.truncate(len);
+    }
     /// Duplicate the current bytes with std's overlap-safe bulk operation.
     pub fn append_self(&mut self) {
         let len = self.len();
         self.mutate(len, false, |bytes| bytes.extend_from_within(..len));
     }
+    #[inline]
     pub fn push(&mut self, value: u8) {
         self.mutate(1, false, |bytes| bytes.push(value));
     }

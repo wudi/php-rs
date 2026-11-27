@@ -3,9 +3,11 @@
 use crate::args::Arguments as CallArgs;
 use crate::array::{ArrayHandle, BoxArray};
 use std::borrow::Cow;
+use std::ops::Deref;
 
 use super::{arg, has_arg};
 use crate::array::{ArraySnapshot, Key, ZArray};
+use crate::byte_buffer::ByteBuffer;
 use crate::func::BuiltinFn;
 use crate::object::ZObj;
 use crate::vm::Vm;
@@ -81,15 +83,54 @@ struct Encoder {
     error_code: i64,
 }
 
+// The public Rust helper returns Vec bytes. The PHP built-in moves a charged
+// ByteBuffer directly into the result string.
+trait JsonOutput: Deref<Target = [u8]> {
+    fn push(&mut self, byte: u8);
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+    fn reserve(&mut self, additional: usize);
+    fn truncate(&mut self, len: usize);
+}
+
+impl JsonOutput for Vec<u8> {
+    fn push(&mut self, byte: u8) {
+        Vec::push(self, byte);
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Vec::extend_from_slice(self, bytes);
+    }
+    fn reserve(&mut self, additional: usize) {
+        Vec::reserve(self, additional);
+    }
+    fn truncate(&mut self, len: usize) {
+        Vec::truncate(self, len);
+    }
+}
+
+impl JsonOutput for ByteBuffer {
+    fn push(&mut self, byte: u8) {
+        ByteBuffer::push(self, byte);
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        ByteBuffer::extend_from_slice(self, bytes);
+    }
+    fn reserve(&mut self, additional: usize) {
+        ByteBuffer::reserve(self, additional);
+    }
+    fn truncate(&mut self, len: usize) {
+        ByteBuffer::truncate(self, len);
+    }
+}
+
 const DIGITS: &[u8; 16] = b"0123456789abcdef";
 
-fn pretty_char(buf: &mut Vec<u8>, options: i64, c: u8) {
+fn pretty_char(buf: &mut impl JsonOutput, options: i64, c: u8) {
     if options & PRETTY_PRINT != 0 {
         buf.push(c);
     }
 }
 
-fn pretty_indent(buf: &mut Vec<u8>, options: i64, enc: &Encoder) {
+fn pretty_indent(buf: &mut impl JsonOutput, options: i64, enc: &Encoder) {
     if options & PRETTY_PRINT != 0 {
         for _ in 0..enc.depth.max(0) {
             buf.extend_from_slice(b"    ");
@@ -97,7 +138,7 @@ fn pretty_indent(buf: &mut Vec<u8>, options: i64, enc: &Encoder) {
     }
 }
 
-fn encode_double(vm: &Vm, buf: &mut Vec<u8>, d: f64, options: i64) {
+fn encode_double(vm: &Vm, buf: &mut impl JsonOutput, d: f64, options: i64) {
     let mut s = fmt::gcvt(d, vm.serialize_precision, 'e');
     if options & PRESERVE_ZERO_FRACTION != 0 && !s.contains('.') {
         s.push_str(".0");
@@ -174,7 +215,7 @@ fn next_utf8_char(s: &[u8]) -> (u32, usize, bool) {
     (0, 1, false)
 }
 
-fn push_u(buf: &mut Vec<u8>, us: u32) {
+fn push_u(buf: &mut impl JsonOutput, us: u32) {
     buf.extend_from_slice(b"\\u");
     buf.push(DIGITS[((us >> 12) & 0xf) as usize]);
     buf.push(DIGITS[((us >> 8) & 0xf) as usize]);
@@ -183,7 +224,13 @@ fn push_u(buf: &mut Vec<u8>, us: u32) {
 }
 
 /// `php_json_escape_string`. Returns false on failure.
-fn escape_string(vm: &Vm, buf: &mut Vec<u8>, s: &[u8], options: i64, enc: &mut Encoder) -> bool {
+fn escape_string(
+    vm: &Vm,
+    buf: &mut impl JsonOutput,
+    s: &[u8],
+    options: i64,
+    enc: &mut Encoder,
+) -> bool {
     if s.is_empty() {
         buf.extend_from_slice(b"\"\"");
         return true;
@@ -298,7 +345,7 @@ fn escape_string(vm: &Vm, buf: &mut Vec<u8>, s: &[u8], options: i64, enc: &mut E
     true
 }
 
-fn encode_key(vm: &Vm, buf: &mut Vec<u8>, key: &[u8], options: i64, enc: &mut Encoder) {
+fn encode_key(vm: &Vm, buf: &mut impl JsonOutput, key: &[u8], options: i64, enc: &mut Encoder) {
     if !escape_string(vm, buf, key, options & !NUMERIC_CHECK, enc)
         && options & PARTIAL_OUTPUT_ON_ERROR != 0
     {
@@ -385,7 +432,7 @@ fn object_entries(vm: &mut Vm, o: &ZObj) -> Option<ArraySnapshot<(Key, Zval)>> {
 /// `php_json_encode_array`
 fn encode_array(
     vm: &mut Vm,
-    buf: &mut Vec<u8>,
+    buf: &mut impl JsonOutput,
     val: &Zval,
     options: i64,
     enc: &mut Encoder,
@@ -494,7 +541,7 @@ fn encode_array(
 
 fn encode_serializable_object(
     vm: &mut Vm,
-    buf: &mut Vec<u8>,
+    buf: &mut impl JsonOutput,
     o: &ZObj,
     options: i64,
     enc: &mut Encoder,
@@ -543,7 +590,7 @@ fn encode_serializable_object(
 /// `php_json_encode_zval`
 fn encode_zval(
     vm: &mut Vm,
-    buf: &mut Vec<u8>,
+    buf: &mut impl JsonOutput,
     val: &Zval,
     options: i64,
     enc: &mut Encoder,
@@ -624,7 +671,7 @@ fn json_encode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         max_depth: depth as i32,
         error_code: 0,
     };
-    let mut buf = Vec::new();
+    let mut buf = ByteBuffer::new();
     encode_zval(vm, &mut buf, &val, options, &mut enc);
     if options & THROW_ON_ERROR == 0 || options & PARTIAL_OUTPUT_ON_ERROR != 0 {
         vm.ext.json_last_error = enc.error_code;
@@ -637,7 +684,7 @@ fn json_encode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         return Zval::Null;
     }
-    Zval::Str(ZStr::new(buf))
+    Zval::Str(ZStr::from_buffer(buf))
 }
 
 // ---- scanner (json_scanner.re) ------------------------------------------------------------------

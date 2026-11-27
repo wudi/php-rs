@@ -5356,6 +5356,31 @@ differential cases and 284 HTTP comparisons.
 Linux matches the same four optimized comparisons in both modes, including
 its page-aligned OOM diagnostic, and reproduces the same three memory deltas.
 
+Checkpoint 75 gives the PHP `json_encode` output an owned byte buffer and
+transfers its allocation to the returned string. The encoder preserves its
+growth, truncation, error paths and callback control flow. Its public Rust
+helper still returns `Vec<u8>` through the same encoding logic.
+
+In the temporary no-allocator-hook comparison before tuning, the encoder
+recovers 36864 bytes of live usage. Apart from the 476-byte startup difference, the JSON
+encoding phase leaves a 32-byte live difference in this sample. The later
+serialization peak difference falls from 320252 to 283388 bytes. All ten
+finite memory comparisons still match the pinned reference. The temporary
+build is archived, and normal allocator registration is restored.
+
+The final buffer path keeps in-capacity writes inline and handles growth in
+a cold routine. With JIT disabled, seven alternating trials of 1000 JSON
+encodes of 4096 integers have median times of 129.442 → 132.252 ms (+2.2%).
+The first owned implementation without this tuning measured 129.986 →
+144.719 ms. The normal heap trace matches the preceding build byte for byte.
+All five focused cases match PHP in both modes, including invalid UTF-8,
+partial results and a suspended `JsonSerializable` callback. The 97 pinned
+JSON PHPT verdicts match the preceding build exactly (91/6/0/0).
+macOS passes 350 heap-shadow tests, formatting, 1140 CLI differential cases
+and 284 HTTP comparisons.
+Linux passes the same five focused comparisons, exact heap trace and 284
+HTTP comparisons with the optimized build.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
