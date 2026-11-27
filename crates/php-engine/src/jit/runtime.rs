@@ -226,7 +226,10 @@ impl Vm {
                             let Zval::Str(s) = val else {
                                 return false;
                             };
-                            buf[idx] = s.as_vec_ptr() as usize as i64;
+                            let Some(summary) = super::string_summary::encode(s.as_bytes()) else {
+                                return false;
+                            };
+                            buf[idx] = summary;
                         }
                         ValTy::FeIter(_) => {}
                     }
@@ -539,7 +542,7 @@ impl Vm {
                     let Zval::Str(s) = a else {
                         return None;
                     };
-                    buf[i] = s.as_vec_ptr() as usize as i64;
+                    buf[i] = super::string_summary::encode(s.as_bytes())?;
                 }
                 ValTy::Obj(expected_cid) => {
                     let Zval::Obj(o) = a else {
@@ -816,5 +819,61 @@ mod tests {
         assert!(enabled.func_entries > 0, "{enabled:?}");
         assert!(enabled.deopts > 0, "{enabled:?}");
         assert!(enabled.fallbacks > 0, "{enabled:?}");
+    }
+
+    #[test]
+    fn native_string_summaries_cover_binary_osr_and_deopt_without_owner_views() {
+        fn run_strings(enabled: bool) -> (Vec<u8>, JitStats) {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(
+                vm.run_stdin_source(include_bytes!(
+                    "../../../../tests/cases/jit/owned_string_inspection.php"
+                )),
+                0
+            );
+            if enabled {
+                for name in [
+                    b"owned_string_byte".as_slice(),
+                    b"owned_string_length".as_slice(),
+                ] {
+                    let function = vm.functions.get(name).unwrap();
+                    let FuncBody::User(ops) = &function.body else {
+                        panic!("expected a user function")
+                    };
+                    let jit = ops.jit.borrow();
+                    let FuncJitState::Compiled(compiled) = &jit.func else {
+                        panic!("string inspection must enter whole-function JIT: {name:?}");
+                    };
+                    assert_eq!(compiled.param_tys[0], ValTy::Str);
+                }
+            }
+            let stats = vm
+                .jit_runtime
+                .as_ref()
+                .map_or_else(JitStats::default, |runtime| runtime.stats.clone());
+            let output = vm.take_output();
+            #[cfg(feature = "heap-accounting-shadow")]
+            assert_eq!(
+                crate::mem::accounting_comparison().0,
+                crate::mem::accounting_comparison().1
+            );
+            drop(vm);
+            #[cfg(feature = "heap-accounting-shadow")]
+            assert_eq!(
+                crate::mem::accounting_comparison().0,
+                crate::mem::accounting_comparison().1
+            );
+            (output, stats)
+        }
+        let (interpreted, disabled) = run_strings(false);
+        let (native, enabled) = run_strings(true);
+        assert_eq!(disabled.func_entries + disabled.loop_osr_entries, 0);
+        assert_eq!(native, interpreted);
+        assert!(enabled.func_entries > 0, "{enabled:?}");
+        assert!(enabled.loop_osr_entries > 0, "{enabled:?}");
+        assert!(enabled.deopts > 0, "{enabled:?}");
     }
 }

@@ -4348,6 +4348,65 @@ These results and failure investigations use `target/safe-kernel/stage50-*`.
 They precede the subsequent Tier-4 rebase and do not certify that newer source.
 No full PHPT, finite-limit matrix or isolated performance claim is made.
 
+#### Tier-4 string inspection without container pointers
+
+The subsequent rebase onto `11e262ce` adds native builtin intrinsics and a
+`ValTy::Str` path. Its original `ZStr::as_vec_ptr()` interface assumed the old
+`Rc<Vec<u8>>` representation. During the string-owner replay, the conflict was
+resolved using the opaque `StringHandle` shape; the new inspection behavior is
+reapplied through copied metadata instead of restoring internal Vec access.
+
+A small `jit::string_summary` module forbids unsafe code and copies length and
+unsigned first byte into one 64-bit word. Entry rejects lengths above
+`u64::MAX >> 8` instead of truncating them. The native representation is I64
+even when the target pointer width differs: `strlen` uses a logical right shift,
+and `ord` guards length equal to one before extracting the low byte. Guard
+failure resumes the original call so the interpreter emits PHP's exact
+deprecation. Both entry paths complete this validation before any array COW.
+The two new unsafe Vec-pointer helpers and their native symbol imports are
+removed; neither a string owner nor its payload pointer crosses this path.
+
+Tests cover all 256 first-byte values, empty/multibyte and large inputs,
+caller-side string COW, native functions, OSR and warning deopt. The Rust test
+requires compiled Str parameters, actual function/OSR entries and deopts, and
+compares native/interpreted output and owner accounting before/after VM drop.
+Allocation-free boundary tests exercise the signed `-1` bit pattern and reject
+unrepresentable lengths. These changes do not remove the existing array,
+object, iterator, context or native function-call boundaries elsewhere in JIT;
+those remain part of the original unfinished unsafe-removal objective.
+
+The Tier-4 integration passes 316 shadow tests on both systems, 996 macOS
+workspace tests (two ignored), reduced-provider checks, six frame-owner tests,
+minimal runtime/JIT checks, optimized preload (four) and serve (two) tests on
+both systems. The macOS differential run passes 1125 cases with zero failures
+or skips; both systems match 260 cached responses and eleven JIT fixtures in
+native/interpreter/reference modes. The new string fixture records 493 native
+function entries, one OSR entry and two deopts on macOS, with identical output.
+All 107 focused Linux cases pass in both modes.
+
+Expanded pipe coverage exposed another fixture race: the reference itself
+reports both EOF values for `proc_open('true')` (99 false / one true in 100
+repetitions). `nonblock_pipe_read.php` now keeps a `cat` child, including its
+stdout pipe, alive until the parent closes stdin. `meta_data.php` drains its
+`popen` reader after observing metadata and before closing it. No engine EOF
+semantics or compared output is normalized. The 1125-case rerun passes before
+the final `cat` command refinement; the final fixtures then pass targeted Linux
+coverage and twenty strict repetitions for each reference, previous binary,
+native candidate and interpreter candidate on each platform (320 checks).
+Docker's outer repetition command also forwards pipe stdin with `exec -i`;
+the initial missing-forwarding failure remains archived.
+
+The final post-check exits successfully: thirteen compiler/test logs contain
+zero warnings/errors, saved/canonical/container hashes agree, manual owner and
+preload checks match, and math-domain probes match 339 bytes in both modes on
+both systems with actual native entries. Logs and binaries use
+`target/safe-kernel/stage50-tier4-*`; failed first attempts remain separate.
+Final SHA-256: macOS
+`35a52cad6c03dc602b7e4cea3b3e17da42bc2bc06aebaa1034ecb215857f0147`,
+runtime `75fa59443409918262af45814eabf7ec9e7e1b07b124317ed037668e96dd7169`,
+Linux `5a766ba61752a1231ebed1d8c02d03082d1cbdc3750e6845f0872849f38f9c80`.
+No full PHPT, finite-limit matrix or isolated performance comparison is claimed.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

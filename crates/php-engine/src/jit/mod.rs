@@ -20,6 +20,7 @@ pub mod helpers;
 pub mod hybrid;
 pub mod lower;
 pub mod runtime;
+mod string_summary;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -197,7 +198,7 @@ pub enum ValTy {
     Obj(u32),
     /// Dense packed `foreach` iterator backed by `JitCtx::iters[iter_id]`.
     FeIter(ScalarTy),
-    /// Pinned `*const Vec<u8>` for a read-only `ZStr` (`strlen`, `ord`, `===`, `str_*`, assoc reads).
+    /// Copied length and first byte for read-only string inspection; no owner pointer.
     Str,
 }
 

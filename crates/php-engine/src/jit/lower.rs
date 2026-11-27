@@ -58,7 +58,8 @@ fn cl_scalar_type(ty: ScalarTy) -> Type {
 fn cl_val_type(ty: ValTy, ptr_ty: Type) -> Type {
     match ty {
         ValTy::Scalar(s) => cl_scalar_type(s),
-        ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_) | ValTy::Str => ptr_ty,
+        ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_) => ptr_ty,
+        ValTy::Str => types::I64,
         ValTy::FeIter(_) => types::I64,
     }
 }
@@ -90,8 +91,6 @@ struct HelperRefs {
     obj_set_float: FuncRef,
     obj_set_bool: FuncRef,
     obj_add_int: FuncRef,
-    str_len: FuncRef,
-    str_ord: FuncRef,
     fmod: FuncRef,
     sin: FuncRef,
     cos: FuncRef,
@@ -220,8 +219,6 @@ impl HelperRefs {
                 &[ptr_ty, types::I32, types::I32, types::I64],
                 types::I32,
             )?,
-            str_len: decl("phprs_jit_str_len", &[ptr_ty], types::I64)?,
-            str_ord: decl("phprs_jit_str_ord", &[ptr_ty, ptr_ty], types::I64)?,
             fmod: decl("phprs_jit_fmod", &[types::F64, types::F64], types::F64)?,
             sin: decl("phprs_jit_sin", &[types::F64], types::F64)?,
             cos: decl("phprs_jit_cos", &[types::F64], types::F64)?,
@@ -984,10 +981,12 @@ fn create_ip_blocks(b: &mut FunctionBuilder<'_>, reachable: &[usize]) -> HashMap
 
 fn zero_val(b: &mut FunctionBuilder<'_>, ty: ValTy, ptr_ty: Type) -> Value {
     match ty {
-        ValTy::Scalar(ScalarTy::Int) | ValTy::FeIter(_) => b.ins().iconst(types::I64, 0),
+        ValTy::Scalar(ScalarTy::Int) | ValTy::FeIter(_) | ValTy::Str => {
+            b.ins().iconst(types::I64, 0)
+        }
         ValTy::Scalar(ScalarTy::Float) => b.ins().f64const(0.0),
         ValTy::Scalar(ScalarTy::Bool) => b.ins().iconst(types::I8, 0),
-        ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_) | ValTy::Str => {
+        ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_) => {
             b.ins().iconst(ptr_ty, 0)
         }
     }
@@ -1003,10 +1002,10 @@ fn zero_cl_val(b: &mut FunctionBuilder<'_>, ty: Type) -> Value {
 
 fn decode_val(b: &mut FunctionBuilder<'_>, raw: Value, ty: ValTy, ptr_ty: Type) -> Value {
     match ty {
-        ValTy::Scalar(ScalarTy::Int) | ValTy::FeIter(_) => raw,
+        ValTy::Scalar(ScalarTy::Int) | ValTy::FeIter(_) | ValTy::Str => raw,
         ValTy::Scalar(ScalarTy::Float) => b.ins().bitcast(types::F64, MemFlagsData::new(), raw),
         ValTy::Scalar(ScalarTy::Bool) => b.ins().ireduce(types::I8, raw),
-        ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_) | ValTy::Str => {
+        ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_) => {
             if ptr_ty == types::I64 {
                 raw
             } else {
@@ -2301,18 +2300,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         return None;
                     }
                 } else {
-                    let (str_ptr, _) = self.read_builtin_arg(deopt_ip, arg0)?;
+                    let (summary, _) = self.read_builtin_arg(deopt_ip, arg0)?;
+                    let len = self
+                        .b
+                        .ins()
+                        .ushr_imm_s(summary, super::string_summary::LENGTH_SHIFT);
                     if site.kind == Strlen {
-                        let call = self.b.ins().call(self.helpers.str_len, &[str_ptr]);
-                        self.b.inst_results(call)[0]
+                        len
                     } else {
-                        let call = self
-                            .b
-                            .ins()
-                            .call(self.helpers.str_ord, &[str_ptr, self.ctx_ptr]);
-                        let res = self.b.inst_results(call)[0];
-                        self.check_ctx_status(deopt_ip);
-                        res
+                        // PHP 8.5 deprecates lengths other than one. Resume at
+                        // the call so the interpreter emits the exact warning.
+                        let wrong_len = self.b.ins().icmp_imm_s(IntCC::NotEqual, len, 1);
+                        self.guard_zero(deopt_ip, wrong_len);
+                        self.b.ins().band_imm_u(summary, 255)
                     }
                 }
             }
