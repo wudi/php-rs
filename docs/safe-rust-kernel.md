@@ -4750,6 +4750,15 @@ pass; a further native five-parameter deopt/accounting test also passes. The 16
 JIT fixtures match the reference in both modes, with native Tier-7 execution and
 deopt observed. New full gates must certify this integrated source.
 
+The integrated Tier-7 macOS gate passes: 331 shadow tests, 1023 workspace tests
+(2 ignored), 1132 local differential cases, 275 cross-request responses, 16 JIT
+fixtures in both modes, reduced/frame checks and all seven release CLI groups.
+The saved CLI SHA-256 is
+53665a019ee3bdd824f1e987309d585657ecd270a8e3ac5e3483f78190ddeac8.
+Before fresh Linux/performance gates, master advances again to 50c99d5f's recurring
+scheduler. These stage55-final macOS artifacts certify 4dfbc18c-based code only;
+they are not Linux or performance results for the next integrated source.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin
