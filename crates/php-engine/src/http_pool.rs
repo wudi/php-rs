@@ -21,6 +21,8 @@
 //!   `crate::mem::pause()`; returned PHP response arrays are built outside
 //!   `mem::pause()` so request heap accounting remains symmetric.
 
+#![forbid(unsafe_code)]
+
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::rc::Rc;
@@ -1064,7 +1066,7 @@ fn parse_request_spec(
             for (k, v) in harr.iter() {
                 let val_bytes = vm.zval_to_bytes_silent(&v.deref());
                 let val_str = String::from_utf8_lossy(&val_bytes).into_owned();
-                match k {
+                match &*k {
                     Key::Str(ks) => {
                         headers.push((ks.to_string_lossy(), val_str));
                     }
@@ -1092,11 +1094,11 @@ fn parse_request_spec(
     })
 }
 
-fn fn_http_request(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_http_request(vm: &mut Vm, args: &mut crate::args::Arguments) -> Zval {
     let Some(pool) = require_pool(vm) else {
         return Zval::new_arr();
     };
-    let url_bytes = vm.zval_to_bytes_silent(&args[0].deref());
+    let url_bytes = vm.zval_to_bytes_silent(&crate::builtins::arg(args, 0));
     let url = String::from_utf8_lossy(&url_bytes).into_owned();
     let opts_arr = match args.get(1).map(|v| v.deref()) {
         Some(Zval::Arr(rc)) => Some(rc),
@@ -1127,11 +1129,11 @@ fn fn_http_request(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     zv
 }
 
-fn fn_http_multi(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_http_multi(vm: &mut Vm, args: &mut crate::args::Arguments) -> Zval {
     let Some(pool) = require_pool(vm) else {
         return Zval::new_arr();
     };
-    let Zval::Arr(reqs_arr) = args[0].deref() else {
+    let Zval::Arr(reqs_arr) = crate::builtins::arg(args, 0) else {
         vm.arg_type_error(1, "must be of type array");
         return Zval::new_arr();
     };
@@ -1190,7 +1192,7 @@ fn fn_http_multi(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         if !crate::sandbox::check_net(vm, spec.host.as_bytes()) {
             return Zval::new_arr();
         }
-        keys.push(k.clone());
+        keys.push((*k).clone());
         specs.push(spec);
     }
 
@@ -1206,7 +1208,7 @@ fn fn_http_multi(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(out)
 }
 
-fn fn_http_pool_stats(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn fn_http_pool_stats(vm: &mut Vm, _args: &mut crate::args::Arguments) -> Zval {
     let Some(pool) = require_pool(vm) else {
         return Zval::new_arr();
     };
@@ -1222,7 +1224,7 @@ fn fn_http_pool_stats(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     Zval::arr(a)
 }
 
-fn fn_http_pool_clear(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn fn_http_pool_clear(vm: &mut Vm, _args: &mut crate::args::Arguments) -> Zval {
     let Some(pool) = require_pool(vm) else {
         return Zval::Long(0);
     };

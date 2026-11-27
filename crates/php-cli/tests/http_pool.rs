@@ -25,17 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn php_rs_bin() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root");
-    let release = workspace_root.join("target/release/php-rs");
-    if release.is_file() {
-        release
-    } else {
-        PathBuf::from(env!("CARGO_BIN_EXE_php-rs"))
-    }
+    PathBuf::from(env!("CARGO_BIN_EXE_php-rs"))
 }
 
 fn temp_dir(label: &str) -> PathBuf {
