@@ -2,7 +2,7 @@
 //! one generic node so later stages get exhaustive matching.
 
 mod expr;
-mod retained;
+pub mod retained;
 mod stmt;
 
 pub use expr::*;

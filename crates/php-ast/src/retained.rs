@@ -10,40 +10,42 @@ use std::mem::{align_of, size_of};
 /// Include the cache budget's per-allocation overhead. This preserves the
 /// existing admission units while deriving charges from the live owners.
 pub fn retained_program_bytes(program: &Program) -> usize {
+    retained_bytes(program)
+}
+
+/// Count heap storage retained by an owned tree, excluding its inline root.
+pub fn retained_bytes<T: Measure + ?Sized>(value: &T) -> usize {
     let mut heap = Footprint {
         bytes: 0,
         pending: Vec::new(),
     };
-    program.measure(&mut heap);
+    value.measure(&mut heap);
     while let Some(node) = heap.pending.pop() {
-        match node {
-            Pending::Expr(kind) => kind.measure(&mut heap),
-            Pending::Stmt(kind) => kind.measure(&mut heap),
-            Pending::Type(ty) => measure_type(ty, &mut heap),
-            Pending::Param(param) => measure_param(param, &mut heap),
-        }
+        node.measure(&mut heap);
     }
     heap.bytes
 }
 
-struct Footprint<'tree> {
+/// State of the iterative walk. Box and Vec edges enqueue children so deep
+/// syntax or constant-expression trees cannot consume the Rust call stack.
+pub struct Footprint<'tree> {
     bytes: usize,
-    // The kinds carry recursive children. Defer these edges so even a long
-    // left-associative expression cannot use the Rust call stack.
-    pending: Vec<Pending<'tree>>,
+    pending: Vec<&'tree dyn Measure>,
 }
 
-trait Measure {
-    const HAS_CHILDREN: bool = true;
-
+/// Visit the live owned allocations below this value.
+pub trait Measure {
     fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>);
-}
 
-enum Pending<'tree> {
-    Expr(&'tree ExprKind),
-    Stmt(&'tree StmtKind),
-    Type(&'tree Type),
-    Param(&'tree Param),
+    /// Queue each child in allocated slice storage. Leaf types can skip this
+    /// loop because their parent already charges the storage itself.
+    fn measure_elements<'tree>(elements: &'tree [Self], heap: &mut Footprint<'tree>)
+    where
+        Self: Sized,
+    {
+        heap.pending
+            .extend(elements.iter().map(|value| value as &dyn Measure));
+    }
 }
 
 impl Footprint<'_> {
@@ -56,27 +58,34 @@ impl Footprint<'_> {
     }
 }
 
-impl Measure for u8 {
-    const HAS_CHILDREN: bool = false;
-
-    fn measure<'tree>(&'tree self, _: &mut Footprint<'tree>) {}
+macro_rules! inline_storage {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl Measure for $ty {
+            fn measure<'tree>(&'tree self, _: &mut Footprint<'tree>) {}
+            fn measure_elements<'tree>(_: &'tree [Self], _: &mut Footprint<'tree>) {}
+        })+
+    };
 }
+
+inline_storage!(bool, u8, u32, usize);
 
 impl<T: Measure> Measure for Vec<T> {
     fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
         heap.buffer::<T>(self.capacity());
-        if T::HAS_CHILDREN {
-            for value in self {
-                value.measure(heap);
-            }
-        }
+        T::measure_elements(self, heap);
+    }
+}
+
+impl Measure for String {
+    fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
+        heap.buffer::<u8>(self.capacity());
     }
 }
 
 impl<T: Measure> Measure for Box<T> {
     fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
         heap.buffer::<T>(1);
-        self.as_ref().measure(heap);
+        heap.pending.push(self.as_ref());
     }
 }
 
@@ -85,6 +94,30 @@ impl<T: Measure> Measure for Option<T> {
         if let Some(value) = self {
             value.measure(heap);
         }
+    }
+}
+
+impl<A: Measure, B: Measure> Measure for (A, B) {
+    fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
+        self.0.measure(heap);
+        self.1.measure(heap);
+    }
+}
+
+impl<A: Measure, B: Measure, C: Measure> Measure for (A, B, C) {
+    fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
+        self.0.measure(heap);
+        self.1.measure(heap);
+        self.2.measure(heap);
+    }
+}
+
+impl<A: Measure, B: Measure, C: Measure, D: Measure> Measure for (A, B, C, D) {
+    fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
+        self.0.measure(heap);
+        self.1.measure(heap);
+        self.2.measure(heap);
+        self.3.measure(heap);
     }
 }
 
@@ -107,7 +140,7 @@ impl Measure for Expr {
             line: _,
             span: _,
         } = self;
-        heap.pending.push(Pending::Expr(kind));
+        kind.measure(heap);
     }
 }
 
@@ -236,50 +269,20 @@ measure_fields!(Name { text; kind, span });
 
 impl Measure for Type {
     fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
-        heap.pending.push(Pending::Type(self));
-    }
-}
-
-fn measure_type<'tree>(ty: &'tree Type, heap: &mut Footprint<'tree>) {
-    match ty {
-        Type::Named(first) => first.measure(heap),
-        Type::Nullable(first) => first.measure(heap),
-        Type::Union(first) | Type::Intersection(first) => first.measure(heap),
+        match self {
+            Self::Named(name) => name.measure(heap),
+            Self::Nullable(ty) => ty.measure(heap),
+            Self::Union(types) | Self::Intersection(types) => types.measure(heap),
+        }
     }
 }
 
 measure_fields!(Attribute { name, args; fcc, line, span });
 
-impl Measure for Param {
-    fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
-        // A promoted parameter can contain a property hook with parameters
-        // of its own, even when the compiler later rejects the declaration.
-        heap.pending.push(Pending::Param(self));
-    }
-}
-
-fn measure_param<'tree>(parameter: &'tree Param, heap: &mut Footprint<'tree>) {
-    let Param {
-        attrs,
-        modifiers: _,
-        ty,
-        by_ref: _,
-        variadic: _,
-        name,
-        default,
-        hooks,
-        doc,
-        line: _,
-        name_span: _,
-        span: _,
-    } = parameter;
-    attrs.measure(heap);
-    ty.measure(heap);
-    name.measure(heap);
-    default.measure(heap);
-    hooks.measure(heap);
-    doc.measure(heap);
-}
+measure_fields!(Param {
+    attrs, ty, name, default, hooks, doc;
+    modifiers, by_ref, variadic, line, name_span, span
+});
 
 impl Measure for HookBody {
     fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
@@ -303,7 +306,7 @@ impl Measure for Stmt {
             line: _,
             span: _,
         } = self;
-        heap.pending.push(Pending::Stmt(kind));
+        kind.measure(heap);
     }
 }
 

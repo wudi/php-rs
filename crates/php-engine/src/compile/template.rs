@@ -4,6 +4,8 @@
 //! IDs preserve sharing within the declaration DAG; instantiation builds fresh
 //! request-owned storage and lets the normal linker establish class scopes.
 
+mod retained;
+
 use crate::array::ArrayHandle;
 use std::collections::HashMap;
 use std::rc::Rc;

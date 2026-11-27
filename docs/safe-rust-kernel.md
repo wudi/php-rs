@@ -5226,6 +5226,31 @@ cold pass and 1.355 → 1.341 ms on the warm pass.
 Linux passes the optimized deep-AST test, 346 heap-shadow tests, the same
 35 focused comparisons in both CLI modes, and 284 HTTP comparisons.
 
+Checkpoint 70 extends the iterative retained-storage walk to compiler
+templates and their cache entries. It charges the retained source, bindings,
+dependency records and template-owned buffers by capacity. Inline values and
+template IDs add no separate allocation charge. The runtime cache keeps its
+existing filename and entry metadata charge. Index construction freezes
+templates without walking their budget because it never uses that measurement.
+
+The test allocator observed 9019 bytes on the first freeze of the test
+template. A repeated freeze and a separate release measurement both yielded
+8827 bytes, exactly matching the owned walk. The 192-byte first-use
+allocation outlived the entry. Both production cache paths now calculate
+retained storage without allocator traffic observation. The observation
+helper and its thread-local meter compile only for tests. The allocator hook
+still accounts unmigrated request-visible allocations.
+
+macOS passes 1041 workspace tests (two ignored), 347 heap-shadow tests,
+1140 CLI differential cases, 284 HTTP comparisons and 35 focused cases in
+both default and interpreter-only modes. The reduced all-target check passes.
+The single-file bundle test passes after rebuilding the minimal runtime.
+Seven alternating loopback trials with 50 distinct closure-heavy scripts and
+JIT disabled give median per-request batch times of 2.425 → 2.440 ms on
+the cold pass and 1.342 → 1.369 ms on the warm pass.
+Linux passes the same 284 HTTP comparisons and 35 focused cases in both
+modes, the optimized deep-AST test and 347 optimized heap-shadow tests.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

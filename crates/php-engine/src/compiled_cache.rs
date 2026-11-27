@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use php_ast::retained::{Footprint, Measure, retained_bytes};
 use serde::{Deserialize, Serialize};
 
 use crate::compile::{CResult, CompileEnv, CompiledFile, template::Template};
@@ -387,6 +388,64 @@ struct Entry {
     globals: Vec<Vec<u8>>,
 }
 
+impl Measure for Scalar {
+    fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
+        match self {
+            Self::Str(bytes) => bytes.measure(heap),
+            Self::Undef | Self::Null | Self::Bool(_) | Self::Long(_) | Self::Double(_) => {}
+        }
+    }
+}
+
+impl Measure for Read {
+    fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
+        match self {
+            Self::Class(name, _) | Self::Function(name, _) | Self::BuiltinFunction(name, _) => {
+                name.measure(heap);
+            }
+            Self::FunctionLocation(name, value) => {
+                name.measure(heap);
+                value.measure(heap);
+            }
+            Self::Constant(name, value) => {
+                name.measure(heap);
+                value.measure(heap);
+            }
+            Self::Stub(_) | Self::Multibyte(_) => {}
+        }
+    }
+}
+
+impl Measure for StringBinding {
+    fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
+        let Self {
+            name,
+            utf8: _,
+            interned: _,
+            alias: _,
+        } = self;
+        name.measure(heap);
+    }
+}
+
+impl Measure for Entry {
+    fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
+        let Self {
+            bindings,
+            source,
+            short_tags: _,
+            template,
+            reads,
+            globals,
+        } = self;
+        bindings.measure(heap);
+        source.measure(heap);
+        template.measure(heap);
+        reads.measure(heap);
+        globals.measure(heap);
+    }
+}
+
 struct Cached {
     entry: Arc<Entry>,
     bytes: usize,
@@ -476,49 +535,48 @@ fn freeze_entry(
     file: &CompiledFile,
     src: &[u8],
     short_tags: bool,
-) -> (Option<Entry>, usize) {
-    crate::mem::measure_untracked(|| {
-        let strings = recorder.strings.borrow();
-        let buffers: Vec<_> = strings.iter().map(|(_, s)| s.clone()).collect();
-        let template = Template::freeze(file, &buffers)?;
-        let mut aliases = HashMap::new();
-        let bindings = strings
-            .iter()
-            .enumerate()
-            .map(|(i, (name, s))| {
-                let ptr = s.buffer_identity();
-                StringBinding {
-                    name: name.clone(),
-                    utf8: s.is_valid_utf8(),
-                    interned: s.is_interned(),
-                    alias: *aliases.entry(ptr).or_insert(i),
-                }
-            })
-            .collect();
-        let mut seen = HashSet::new();
-        let reads = recorder
-            .reads
-            .borrow()
-            .iter()
-            .filter(|r| seen.insert((*r).clone()))
-            .cloned()
-            .collect();
-        let mut seen = HashSet::new();
-        let globals = recorder
-            .globals
-            .borrow()
-            .iter()
-            .filter(|g| seen.insert((*g).clone()))
-            .cloned()
-            .collect();
-        Some(Entry {
-            bindings,
-            source: src.to_vec(),
-            short_tags,
-            template,
-            reads,
-            globals,
+) -> Option<Entry> {
+    let _arena = crate::mem::pause();
+    let strings = recorder.strings.borrow();
+    let buffers: Vec<_> = strings.iter().map(|(_, s)| s.clone()).collect();
+    let template = Template::freeze(file, &buffers)?;
+    let mut aliases = HashMap::new();
+    let bindings = strings
+        .iter()
+        .enumerate()
+        .map(|(i, (name, s))| {
+            let ptr = s.buffer_identity();
+            StringBinding {
+                name: name.clone(),
+                utf8: s.is_valid_utf8(),
+                interned: s.is_interned(),
+                alias: *aliases.entry(ptr).or_insert(i),
+            }
         })
+        .collect();
+    let mut seen = HashSet::new();
+    let reads = recorder
+        .reads
+        .borrow()
+        .iter()
+        .filter(|r| seen.insert((*r).clone()))
+        .cloned()
+        .collect();
+    let mut seen = HashSet::new();
+    let globals = recorder
+        .globals
+        .borrow()
+        .iter()
+        .filter(|g| seen.insert((*g).clone()))
+        .cloned()
+        .collect();
+    Some(Entry {
+        bindings,
+        source: src.to_vec(),
+        short_tags,
+        template,
+        reads,
+        globals,
     })
 }
 
@@ -548,7 +606,7 @@ pub(crate) fn compile_for_index(
             let exec_mode = classify_exec_mode(&file.main);
             // Index-cached entries are keyed by FileId (plus optional mtime check),
             // so we do not retain a duplicate copy of the raw PHP source bytes.
-            let (entry, _) = freeze_entry(&recorder, &file, &[], short_tags);
+            let entry = freeze_entry(&recorder, &file, &[], short_tags);
             entry.map(|entry| Arc::new(CompiledEntry { entry, exec_mode }))
         } else {
             None
@@ -577,8 +635,11 @@ pub(crate) fn compile(
     let result = crate::compile::compile(&recorder, prog, filename, src, false, short_tags);
     if let Ok((file, warnings)) = &result {
         if warnings.is_empty() && recorder.supported.get() && rtd == crate::compile::rtd_key() {
-            let (entry, bytes) = freeze_entry(&recorder, file, src, short_tags);
-            if let Some(entry) = entry {
+            if let Some(entry) = freeze_entry(&recorder, file, src, short_tags) {
+                let bytes = {
+                    let _arena = crate::mem::pause();
+                    retained_bytes(&entry)
+                };
                 store(filename, Arc::new(entry), bytes);
             }
         }
@@ -723,6 +784,46 @@ mod tests {
             trace(b"cache-source-metadata-b.php", &large)
         );
     }
+    #[test]
+    fn retained_template_charge_matches_the_allocation_observer() {
+        let env = Env::default();
+        let source = br"<?php
+            class CachedValue {
+                public const int NUMBER = 10;
+                public function words(string $start = 'prefix'): array {
+                    static $seed = [1, 2];
+                    return [$start, $seed, CACHE_VALUE];
+                }
+            }
+            $invoke = static fn(int $n): int => $n + CACHE_VALUE;
+            echo $invoke(3);";
+        let program = php_parser::parse_with(source, false).unwrap();
+        let recorder = Recorder {
+            strings: RefCell::new(Vec::new()),
+            env: &env,
+            reads: RefCell::new(Vec::new()),
+            globals: RefCell::new(Vec::new()),
+            supported: Cell::new(true),
+        };
+        let (file, warnings) = crate::compile::compile(
+            &recorder,
+            &program,
+            b"compiled-retention.php",
+            source,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(warnings.is_empty() && recorder.supported.get());
+        // A cold freeze may initialize thread-local host metadata that
+        // outlives the entry. Compare the reusable tree after that first use.
+        drop(freeze_entry(&recorder, &file, source, false).unwrap());
+        let (entry, observed) = crate::mem::measure_untracked(|| {
+            freeze_entry(&recorder, &file, source, false).unwrap()
+        });
+        assert_eq!(retained_bytes(&entry), observed);
+    }
+
     #[test]
     fn anonymous_classes_and_compile_warnings_decline_caching() {
         let env = Env::default();

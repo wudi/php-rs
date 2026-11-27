@@ -385,8 +385,10 @@ impl crate::vm::Vm<'_> {
 thread_local! {
     /// Depth of the `pause` guards on this thread.
     static PAUSED: Cell<u32> = const { Cell::new(0) };
-    /// The next allocation is a raw `emalloc` block.
+    /// Test oracle for retained host allocations.
+    #[cfg(test)]
     static UNTRACKED_MEASURE: Cell<Option<isize>> = const { Cell::new(None) };
+    /// The next allocation is a raw `emalloc` block.
     #[cfg(test)]
     static RAW_NEXT: Cell<bool> = const { Cell::new(false) };
     static OWNED_NEXT: Cell<Option<bool>> = const { Cell::new(None) };
@@ -463,8 +465,8 @@ fn paused() -> bool {
 
 /// Measure a newly built, self-contained allocation tree outside the PHP
 /// heap. The closure must not free allocations owned before it was called.
-/// Temporary parser allocations cancel out, leaving the retained AST size.
-/// This is used only on a source-cache miss, never during VM execution.
+/// Temporary allocations cancel out, leaving the retained storage charge.
+#[cfg(test)]
 pub(crate) fn measure_untracked<T>(build: impl FnOnce() -> T) -> (T, usize) {
     struct Restore(Option<isize>);
     impl Drop for Restore {
@@ -479,6 +481,7 @@ pub(crate) fn measure_untracked<T>(build: impl FnOnce() -> T) -> (T, usize) {
     (result, bytes)
 }
 
+#[cfg(test)]
 #[inline]
 fn measure_untracked_delta(delta: isize) {
     UNTRACKED_MEASURE.with(|m| {
@@ -508,9 +511,11 @@ unsafe impl GlobalAlloc for Counting {
         }
         let tag = allocation_tag();
         unsafe { (p as *mut usize).write(tag) };
+        #[cfg(test)]
         if tag == TAG_NONE {
             measure_untracked_delta(layout.size() as isize);
-        } else if tag & TAG_OWNED == 0 {
+        }
+        if tag != TAG_NONE && tag & TAG_OWNED == 0 {
             note_alloc_kind(l.size(), tag == TAG_RAW, p as usize + h);
         }
         #[cfg(feature = "heap-accounting-shadow")]
@@ -535,9 +540,11 @@ unsafe impl GlobalAlloc for Counting {
         }
         let tag = allocation_tag();
         unsafe { (p as *mut usize).write(tag) };
+        #[cfg(test)]
         if tag == TAG_NONE {
             measure_untracked_delta(layout.size() as isize);
-        } else if tag & TAG_OWNED == 0 {
+        }
+        if tag != TAG_NONE && tag & TAG_OWNED == 0 {
             note_alloc_kind(l.size(), tag == TAG_RAW, p as usize + h);
         }
         #[cfg(feature = "heap-accounting-shadow")]
@@ -559,9 +566,11 @@ unsafe impl GlobalAlloc for Counting {
         let tag = unsafe { (base as *const usize).read() };
         let layout = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
         unsafe { System.dealloc(base, layout) };
+        #[cfg(test)]
         if tag == TAG_NONE {
             measure_untracked_delta(-(layout.size() as isize));
-        } else if tag & TAG_OWNED == 0 {
+        }
+        if tag != TAG_NONE && tag & TAG_OWNED == 0 {
             note_free_kind(l.size(), tag == TAG_RAW, p as usize);
         }
         #[cfg(feature = "heap-accounting-shadow")]
@@ -609,6 +618,7 @@ unsafe impl GlobalAlloc for Counting {
                 )
             });
         }
+        #[cfg(test)]
         if tag == TAG_NONE {
             measure_untracked_delta(layout.size() as isize - old.size() as isize);
         }
