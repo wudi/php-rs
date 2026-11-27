@@ -271,3 +271,12 @@ Workload per request: `$body->integrate(5000, 0.001)` (4× `$this->prop` float l
 - *(Completed in Phase 17)* Cross-request & cross-worker `PROCESS_JIT` code sharing for OOP kernels via `JitCtx::class_ids` indirection.
 - *(Completed in Phase 16)* Standalone method JIT (`$this->prop` + typed object params) and process-wide `PROCESS_JIT` code sharing.
 - *(Completed in Phase 12)* Cross-worker immutable shared KV store (`phprs_shared_*`): see [`docs/shared-store.md`](shared-store.md).
+
+Shared lowering snapshots retain literal indices but omit opaque PHP values only
+when the lowered operation set cannot read them; a required opaque literal or a
+transfer over 16 MiB falls back to local compilation. Intrinsic selection excludes
+custom host functions, and shared keys include the intrinsic lowering descriptor.
+After `pcntl_fork()`, the child avoids inherited process-cache locks and compiler
+channels, using its local compiler for new kernels. Existing native entries remain
+usable. Inherited service handles are retained without joining vanished parent
+threads; this does not make arbitrary multithreaded host code fork-safe.

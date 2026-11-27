@@ -25,7 +25,7 @@ mod string_summary;
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use cranelift_codegen::Context;
@@ -109,6 +109,9 @@ pub fn global_stats() -> GlobalJitStats {
 /// or `Arc<CompiledLoop>` retains its own `SharedCodeOwner` guard, keeping the
 /// old `JITModule`'s executable memory mapped until all in-flight calls finish.
 pub fn clear_process_jit_cache() {
+    if !process_jit_is_local() {
+        return;
+    }
     let _pause = crate::mem::pause();
     // Retire backend/cache metadata outside the global lookup lock. The
     // default SystemMemoryProvider retains mappings on Drop; reclamation must
@@ -532,6 +535,18 @@ impl OpArrayJit {
     }
 }
 
+fn hash_operand(o: Operand, h: &mut Xxh3) {
+    let (tag, idx) = match o {
+        Operand::Unused => (0u8, 0u32),
+        Operand::Const(i) => (1, i),
+        Operand::Cv(i) => (2, i),
+        Operand::Tmp(i) => (3, i),
+        Operand::Path => (4, 0),
+    };
+    h.update(&[tag]);
+    h.update(&idx.to_le_bytes());
+}
+
 /// Stable content fingerprint of an `OpArray` for cross-request worker JIT caching.
 pub fn compute_op_array_fingerprint(oa: &OpArray) -> u64 {
     let mut h = Xxh3::new();
@@ -540,17 +555,7 @@ pub fn compute_op_array_fingerprint(oa: &OpArray) -> u64 {
     h.update(&oa.num_slots.to_le_bytes());
     h.update(&[oa.strict_types as u8]);
     h.update(&(oa.ops.len() as u32).to_le_bytes());
-    let hash_operand = |o: Operand, h: &mut Xxh3| {
-        let (tag, idx) = match o {
-            Operand::Unused => (0u8, 0u32),
-            Operand::Const(i) => (1, i),
-            Operand::Cv(i) => (2, i),
-            Operand::Tmp(i) => (3, i),
-            Operand::Path => (4, 0),
-        };
-        h.update(&[tag]);
-        h.update(&idx.to_le_bytes());
-    };
+
     for op in &oa.ops {
         h.update(&[op.code as u8]);
         hash_operand(op.op1, &mut h);
@@ -856,6 +861,18 @@ struct ProcessJitGen {
     loops: RwLock<HashMap<PersistentKey, SharedLoopCode>>,
 }
 
+// A fork child must not touch inherited locks or a queue whose compiler thread
+// no longer exists. It can still execute inherited code and compile locally.
+static PROCESS_JIT_PID: AtomicU32 = AtomicU32::new(0);
+
+fn process_jit_is_local() -> bool {
+    let pid = std::process::id();
+    match PROCESS_JIT_PID.compare_exchange(0, pid, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => true,
+        Err(owner) => owner == pid,
+    }
+}
+
 static PROCESS_JIT: RwLock<Option<Arc<ProcessJitGen>>> = RwLock::new(None);
 
 fn hash_scalar_ty(s: ScalarTy, h: &mut Xxh3) {
@@ -944,7 +961,47 @@ fn hash_inlined_funcs(funcs: &[analyze::InlinedFuncSite], class_ids: &[u32], h: 
         for &s in &site.plan.str_buf_slots {
             h.update(&s.to_le_bytes());
         }
+        hash_builtin_intrinsics(&site.plan.builtin_intrinsics, class_ids, h);
         hash_assoc_accesses(&site.plan.assoc_accesses, class_ids, h);
+    }
+}
+
+fn hash_builtin_intrinsics(
+    sites: &[analyze::BuiltinIntrinsicSite],
+    class_ids: &[u32],
+    h: &mut Xxh3,
+) {
+    // Hash the lowering contract explicitly rather than relying on intrinsic
+    // classification remaining derivable from source and slot types forever.
+    h.update(&(sites.len() as u32).to_le_bytes());
+    for site in sites {
+        h.update(&(site.init_ip as u32).to_le_bytes());
+        h.update(&(site.do_fcall_ip as u32).to_le_bytes());
+        h.update(&[site.kind as u8, site.is_ns as u8]);
+        hash_scalar_ty(site.ret_ty, h);
+        h.update(&(site.arg_ops.len() as u32).to_le_bytes());
+        for &(ip, arg, ty) in &site.arg_ops {
+            h.update(&(ip as u32).to_le_bytes());
+            match arg {
+                analyze::BuiltinArg::Direct(operand) => {
+                    h.update(&[0]);
+                    hash_operand(operand, h);
+                }
+                analyze::BuiltinArg::Dim {
+                    begin_ip,
+                    dim_ip,
+                    arr_slot,
+                    key_op,
+                } => {
+                    h.update(&[1]);
+                    h.update(&(begin_ip as u32).to_le_bytes());
+                    h.update(&(dim_ip as u32).to_le_bytes());
+                    h.update(&arr_slot.to_le_bytes());
+                    hash_operand(key_op, h);
+                }
+            }
+            hash_val_ty(ty, class_ids, h);
+        }
     }
 }
 
@@ -982,6 +1039,7 @@ fn make_func_cache_key(oa_fp: u64, plan: &analyze::FuncPlan) -> PersistentKey {
         hash_val_ty(ty, &plan.class_ids, &mut h);
     }
     hash_inlined_funcs(&plan.inlined_funcs, &plan.class_ids, &mut h);
+    hash_builtin_intrinsics(&plan.builtin_intrinsics, &plan.class_ids, &mut h);
     hash_assoc_accesses(&plan.assoc_accesses, &plan.class_ids, &mut h);
     hash_prop_accesses(&plan.prop_accesses, &mut h);
     PersistentKey {
@@ -1012,6 +1070,7 @@ fn make_loop_cache_key(oa_fp: u64, plan: &analyze::LoopPlan) -> PersistentKey {
         hash_val_ty(ty, &plan.class_ids, &mut h);
     }
     hash_inlined_funcs(&plan.inlined_funcs, &plan.class_ids, &mut h);
+    hash_builtin_intrinsics(&plan.builtin_intrinsics, &plan.class_ids, &mut h);
     hash_assoc_accesses(&plan.assoc_accesses, &plan.class_ids, &mut h);
     hash_prop_accesses(&plan.prop_accesses, &mut h);
     hash_inlined_methods(&plan.inlined_methods, &mut h);
@@ -1047,6 +1106,9 @@ fn hash_val_ty(t: ValTy, class_ids: &[u32], h: &mut Xxh3) {
 }
 
 fn get_or_init_process_jit() -> Option<Arc<ProcessJitGen>> {
+    if !process_jit_is_local() {
+        return None;
+    }
     {
         let guard = PROCESS_JIT.read().unwrap_or_else(|e| e.into_inner());
         if let Some(g) = guard.as_ref() {
@@ -1068,6 +1130,9 @@ fn get_or_init_process_jit() -> Option<Arc<ProcessJitGen>> {
 }
 
 fn persistent_lookup_func(key: PersistentKey) -> Option<SharedFuncCode> {
+    if !process_jit_is_local() {
+        return None;
+    }
     let generation = {
         let guard = PROCESS_JIT.read().unwrap_or_else(|e| e.into_inner());
         guard.as_ref()?.clone()
@@ -1077,6 +1142,9 @@ fn persistent_lookup_func(key: PersistentKey) -> Option<SharedFuncCode> {
 }
 
 fn persistent_lookup_loop(key: PersistentKey) -> Option<SharedLoopCode> {
+    if !process_jit_is_local() {
+        return None;
+    }
     let generation = {
         let guard = PROCESS_JIT.read().unwrap_or_else(|e| e.into_inner());
         guard.as_ref()?.clone()
@@ -1086,6 +1154,9 @@ fn persistent_lookup_loop(key: PersistentKey) -> Option<SharedLoopCode> {
 }
 
 fn record_shared_entry(generation: &Arc<ProcessJitGen>) {
+    if !process_jit_is_local() {
+        return;
+    }
     // An old generation may finish compilation after reload. Only the current
     // generation contributes to the current-cache gauge, under the same lock
     // that orders clearing it. No map lock spans this lookup.

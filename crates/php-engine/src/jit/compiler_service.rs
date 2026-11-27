@@ -16,7 +16,7 @@ use cranelift_jit::JITModule;
 
 use super::analyze::{FuncPlan, LoopPlan};
 use super::{CompiledFunc, CompiledLoop, build_jit_module, lower};
-use crate::opcode::{Op, OpArray};
+use crate::opcode::{Op, OpArray, Opcode, Operand};
 use crate::zval::{StringHandle, ZStr, Zval};
 
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -27,6 +27,9 @@ pub(super) struct CodeSnapshot {
 }
 
 enum Literal {
+    // An opaque value outside the lowered operation set. Its index stays
+    // present, but the PHP value itself never leaves the request thread.
+    Unused,
     Undef,
     Null,
     Long(i64),
@@ -36,9 +39,9 @@ enum Literal {
 }
 
 impl CodeSnapshot {
-    fn new(oa: &OpArray, remaining: &mut usize) -> Option<Self> {
-        // Bound the transfer payload before copying it. Opaque PHP literals or
-        // oversized input use the existing local compiler/interpreter path.
+    fn new(oa: &OpArray, reachable: Option<&[usize]>, remaining: &mut usize) -> Option<Self> {
+        // Bound the transfer payload before copying it. Opaque literals are
+        // allowed only when the lowering operation set cannot reference them.
         let bytes = oa
             .ops
             .len()
@@ -49,18 +52,40 @@ impl CodeSnapshot {
             .iter()
             .try_fold(bytes, |bytes, value| match value {
                 Zval::Str(s) => bytes.checked_add(s.len()),
-                Zval::Undef | Zval::Null | Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) => {
-                    Some(bytes)
-                }
-                _ => None,
+                _ => Some(bytes),
             })?;
+        if bytes > *remaining {
+            return None;
+        }
+        let mut required = std::collections::HashSet::new();
+        let mut visit = |op: &Op| {
+            for operand in [op.op1, op.op2, op.result] {
+                if let Operand::Const(index) = operand {
+                    required.insert(index as usize);
+                }
+            }
+        };
+        if let Some(reachable) = reachable {
+            for &ip in reachable {
+                visit(oa.ops.get(ip)?);
+                if let Some(data) = oa.ops.get(ip + 1).filter(|op| op.code == Opcode::OpData) {
+                    visit(data);
+                }
+            }
+        } else {
+            // Inlined bodies are small; conservatively retain all their reads.
+            for op in &oa.ops {
+                visit(op);
+            }
+        }
         *remaining = remaining.checked_sub(bytes)?;
         Some(Self {
             ops: oa.ops.clone(),
             literals: oa
                 .literals
                 .iter()
-                .map(|value| {
+                .enumerate()
+                .map(|(index, value)| {
                     Some(match value {
                         Zval::Undef => Literal::Undef,
                         Zval::Null => Literal::Null,
@@ -72,6 +97,7 @@ impl CodeSnapshot {
                             s.is_valid_utf8(),
                             s.is_interned(),
                         ),
+                        _ if !required.contains(&index) => Literal::Unused,
                         _ => return None,
                     })
                 })
@@ -86,7 +112,7 @@ impl CodeSnapshot {
                 .literals
                 .into_iter()
                 .map(|value| match value {
-                    Literal::Undef => Zval::Undef,
+                    Literal::Unused | Literal::Undef => Zval::Undef,
                     Literal::Null => Zval::Null,
                     Literal::Long(n) => Zval::Long(n),
                     Literal::Double(n) => Zval::Double(n),
@@ -189,6 +215,7 @@ impl CompilerState {
 /// Its last owner closes the queue, then joins the thread after backend cleanup.
 /// The backend is constructed, used and dropped on that same thread.
 pub(super) struct CompilerService {
+    process_id: u32,
     sender: Option<Sender<Job>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -241,6 +268,7 @@ impl CompilerService {
             return None;
         }
         Some(Self {
+            process_id: std::process::id(),
             sender: Some(sender),
             worker: Some(worker),
         })
@@ -256,11 +284,16 @@ impl CompilerService {
     }
 
     pub(super) fn function(&self, oa: &OpArray, plan: &FuncPlan) -> Option<CompiledFunc> {
+        if self.process_id != std::process::id() {
+            return None;
+        }
         let mut remaining = MAX_SNAPSHOT_BYTES;
-        let code = CodeSnapshot::new(oa, &mut remaining)?;
+        let code = CodeSnapshot::new(oa, Some(&plan.reachable), &mut remaining)?;
         let plan = plan
             .clone()
-            .try_map_code(&mut |oa: Rc<OpArray>| CodeSnapshot::new(&oa, &mut remaining).ok_or(()))
+            .try_map_code(&mut |oa: Rc<OpArray>| {
+                CodeSnapshot::new(&oa, None, &mut remaining).ok_or(())
+            })
             .ok()?;
         let (reply, result) = mpsc::channel();
         self.sender
@@ -271,11 +304,16 @@ impl CompilerService {
     }
 
     pub(super) fn region(&self, oa: &OpArray, plan: &LoopPlan) -> Option<CompiledLoop> {
+        if self.process_id != std::process::id() {
+            return None;
+        }
         let mut remaining = MAX_SNAPSHOT_BYTES;
-        let code = CodeSnapshot::new(oa, &mut remaining)?;
+        let code = CodeSnapshot::new(oa, Some(&plan.reachable), &mut remaining)?;
         let plan = plan
             .clone()
-            .try_map_code(&mut |oa: Rc<OpArray>| CodeSnapshot::new(&oa, &mut remaining).ok_or(()))
+            .try_map_code(&mut |oa: Rc<OpArray>| {
+                CodeSnapshot::new(&oa, None, &mut remaining).ok_or(())
+            })
             .ok()?;
         let (reply, result) = mpsc::channel();
         self.sender
@@ -288,6 +326,14 @@ impl CompilerService {
 
 impl Drop for CompilerService {
     fn drop(&mut self) {
+        if self.process_id != std::process::id() {
+            // The parent worker vanished at fork, leaving channel/thread state
+            // that cannot be closed or joined in this process. Retain only that
+            // inherited Rust metadata; no PHP request values enter the queue.
+            std::mem::forget(self.sender.take());
+            std::mem::forget(self.worker.take());
+            return;
+        }
         // No backend reply contains a service owner. Thus this final drop can
         // never run on the compiler thread and joining cannot join itself.
         drop(self.sender.take());

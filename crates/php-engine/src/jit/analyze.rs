@@ -754,9 +754,12 @@ fn resolve_builtin_name(
     builtin_fns: &FastHashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<(Vec<u8>, bool)> {
     let is_non_builtin_override = |lc: &ZStr| {
-        functions
-            .get(lc)
-            .is_some_and(|f| !matches!(f.body, FuncBody::Builtin(_)))
+        functions.get(lc).is_some_and(|f| match &f.body {
+            FuncBody::Builtin(handler) => builtin_fns
+                .get(lc.as_bytes())
+                .is_none_or(|expected| !std::ptr::fn_addr_eq(*handler, *expected)),
+            _ => true,
+        })
     };
     let Operand::Const(c) = op.op2 else {
         return None;

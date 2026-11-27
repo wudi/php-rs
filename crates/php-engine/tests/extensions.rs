@@ -537,6 +537,29 @@ fn native_payload_gc_policy_and_request_finalization_are_distinct() {
     assert_eq!(FINALIZED.load(Ordering::SeqCst), 2);
 }
 
+#[cfg(feature = "jit")]
+#[test]
+fn hot_custom_builtin_names_keep_the_host_handler_semantics() {
+    fn custom_abs(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
+        Zval::Long(42)
+    }
+    static FUNCTIONS: &[FunctionTable] = &[&[("abs", custom_abs)]];
+    let mut definitions = ExtensionRegistry::select_builtins(&["Reflection"])
+        .unwrap()
+        .definitions()
+        .to_vec();
+    definitions.push(ExtensionDefinition::new("custom-abs").with_tables(FUNCTIONS));
+    let registry = Arc::new(ExtensionRegistry::new(definitions).unwrap());
+    for enabled in [false, true] {
+        let _request = RequestGuard::begin();
+        let mut vm = Vm::with_extensions("cli", registry.clone()).unwrap();
+        vm.jit_enabled = enabled;
+        vm.capture_output();
+        assert_eq!(vm.run_direct("function host_abs($x) { return abs($x); } $sum = 0; for ($i = 0; $i < 80; $i++) { $sum += host_abs(-7); } echo $sum;"), 0);
+        assert_eq!(vm.take_output(), b"3360", "JIT enabled: {enabled}");
+    }
+}
+
 #[test]
 fn custom_function_names_do_not_inherit_inactive_builtin_signatures() {
     fn custom_json(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {

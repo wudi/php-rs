@@ -22,6 +22,30 @@ use super::{
 const MAX_NATIVE_REC_DEPTH: i32 = 512;
 
 impl Vm {
+    fn jit_builtin_targets(
+        &self,
+    ) -> Rc<std::collections::HashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>>
+    {
+        // Intrinsics implement bundled PHP behavior, never an arbitrary host
+        // function registered under the same name. The usual builtin-only
+        // registry shares its map without rebuilding it.
+        if self
+            .extension_registry()
+            .definitions()
+            .iter()
+            .all(|module| module.is_builtin())
+        {
+            return self.builtin_fns.clone();
+        }
+        Rc::new(
+            self.builtin_fns
+                .iter()
+                .filter(|(name, _)| !self.extension_registry().is_custom_function(name))
+                .map(|(name, handler)| (name.clone(), *handler))
+                .collect(),
+        )
+    }
+
     pub(crate) fn ensure_jit_runtime(&mut self) -> Option<&mut JitRuntime> {
         if self.jit_runtime.is_none() {
             let _pause = crate::mem::pause();
@@ -90,6 +114,7 @@ impl Vm {
                 .ini
                 .get(b"disable_functions".as_slice())
                 .is_none_or(|v| v.is_empty());
+            let builtin_targets = self.jit_builtin_targets();
             let plan = super::analyze::analyze_loop(
                 oa,
                 header_ip,
@@ -99,7 +124,7 @@ impl Vm {
                 self.frames[fi].this.as_ref(),
                 frame_scope,
                 &self.functions,
-                &self.builtin_fns,
+                &builtin_targets,
             );
             let res = plan.and_then(|p| {
                 self.ensure_jit_runtime()
@@ -470,6 +495,7 @@ impl Vm {
                 .ini
                 .get(b"disable_functions".as_slice())
                 .is_none_or(|v| v.is_empty());
+            let builtin_targets = self.jit_builtin_targets();
             let plan = super::analyze::analyze_function(
                 oa,
                 func,
@@ -478,7 +504,7 @@ impl Vm {
                 &call.args,
                 allow_self_call,
                 &self.functions,
-                &self.builtin_fns,
+                &builtin_targets,
             );
             let res = plan.and_then(|p| {
                 self.ensure_jit_runtime()
