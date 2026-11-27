@@ -15,7 +15,7 @@ pub const MAXPATHLEN: usize = libc::PATH_MAX as usize;
 thread_local! {
     /// The interpreter, set while a libxml call that may reach an I/O callback
     /// runs (`xml.rs` does the same per parse).
-    static CB_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+    pub(super) static CB_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 /// Restores the previous pointer on drop, so a nested entry point works.

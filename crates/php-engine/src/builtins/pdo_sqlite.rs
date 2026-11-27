@@ -51,7 +51,7 @@ pub mod txn {
 thread_local! {
     /// The VM C callbacks (UDF, aggregate, collation, authorizer) report to;
     /// set around every call that can run user code and restored on the way out.
-    static CB_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+    pub(super) static CB_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 struct VmGuard {

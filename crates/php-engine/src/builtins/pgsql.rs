@@ -548,7 +548,7 @@ fn lob_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Result<(*mut PGconn, c_int
 // ---- notices -------------------------------------------------------------------
 
 thread_local! {
-    static CB_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+    pub(super) static CB_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 /// The notice processor runs inside a libpq call, so every entry point that

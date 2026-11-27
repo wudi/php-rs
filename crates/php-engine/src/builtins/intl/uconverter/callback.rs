@@ -19,11 +19,10 @@ thread_local! {
     static ACTIVE: Cell<*const Context> = const { Cell::new(ptr::null()) };
 }
 
-struct Restore(*const Context);
-impl Drop for Restore {
-    fn drop(&mut self) {
-        ACTIVE.set(self.0);
-    }
+use crate::builtins::native_callback_context::Restore;
+
+pub(in crate::builtins) fn park_callback() -> impl Drop {
+    Restore::replace(&ACTIVE, ptr::null())
 }
 
 pub(super) fn scoped<R>(vm: &mut Vm, object: &ZObj, run: impl FnOnce() -> R) -> R {
@@ -31,12 +30,12 @@ pub(super) fn scoped<R>(vm: &mut Vm, object: &ZObj, run: impl FnOnce() -> R) -> 
         vm,
         object: object.clone(),
     };
-    let _restore = Restore(ACTIVE.replace(&context));
+    let _restore = Restore::replace(&ACTIVE, &context as *const Context);
     run()
 }
 
 pub(super) fn silent<R>(run: impl FnOnce() -> R) -> R {
-    let _restore = Restore(ACTIVE.replace(ptr::null()));
+    let _restore = park_callback();
     run()
 }
 

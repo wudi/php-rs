@@ -181,7 +181,7 @@ thread_local! {
     /// The VM libxslt's error callback reports to; set around every call into
     /// libxslt and restored on the way out (ext/xsl installs the handler for
     /// the whole request, but php-rs scopes it to the calls that can report).
-    static ACTIVE_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+    pub(super) static ACTIVE_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
     static ERROR_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 

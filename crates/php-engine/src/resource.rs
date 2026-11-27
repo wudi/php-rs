@@ -1807,7 +1807,13 @@ impl Drop for Resource {
         // closes through its own Rust Drop (the fd, the socket)
         let needs = match &*self.kind.get_mut() {
             ResourceKind::Stream(s) => {
-                matches!(s.data, StreamData::User(_) | StreamData::UserDir(_))
+                #[cfg(not(feature = "ext-zip"))]
+                let zip_callback = false;
+                #[cfg(feature = "ext-zip")]
+                let zip_callback =
+                    matches!(&s.data, StreamData::Zip(zip) if zip.needs_vm_to_close());
+                zip_callback
+                    || matches!(s.data, StreamData::User(_) | StreamData::UserDir(_))
                     || s.read_filters.iter().chain(&s.write_filters).any(|f| {
                         matches!(f.borrow().kind, crate::builtins::filters::Kind::User { .. })
                     })

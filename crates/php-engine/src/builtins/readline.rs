@@ -67,7 +67,7 @@ struct State {
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
     /// the VM a completion/callback re-enters from inside libedit
-    static CUR_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+    pub(super) static CUR_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -98,10 +98,9 @@ fn read_line(vm: *mut Vm, prompt: Option<&[u8]>) -> Option<Vec<u8>> {
     // SAFETY: libedit only reads the prompt for the duration of the call
     let ptr = p.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
     // the completion callback may re-enter the VM from inside libedit
-    CUR_VM.with(|c| c.set(vm));
+    let _callback = super::native_callback_context::Restore::replace(&CUR_VM, vm);
     // SAFETY: libedit returns a malloc'd C string or NULL
     let raw = unsafe { readline(ptr) };
-    CUR_VM.with(|c| c.set(std::ptr::null_mut()));
     if raw.is_null() {
         return None;
     }
@@ -751,10 +750,9 @@ extern "C" fn callback_handler(line: *mut c_char) {
 fn readline_callback_read_char(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     if with(|s| s.callback.is_some()) {
         // the handler above re-enters the VM from inside libedit
-        CUR_VM.with(|c| c.set(vm as *mut Vm));
+        let _callback = super::native_callback_context::Restore::replace(&CUR_VM, vm);
         // SAFETY: libedit dispatches one ready line to `callback_handler`
         unsafe { rl_callback_read_char() };
-        CUR_VM.with(|c| c.set(std::ptr::null_mut()));
     }
     Zval::Null
 }

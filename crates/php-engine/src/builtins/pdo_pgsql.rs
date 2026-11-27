@@ -938,7 +938,7 @@ unsafe extern "C" fn notice_cb(arg: *mut c_void, message: *const c_char) {
 // ---- VM access for libpq callbacks -------------------------------------------
 
 thread_local! {
-    static CB_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+    pub(super) static CB_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 struct VmGuard {

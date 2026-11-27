@@ -25,7 +25,7 @@ pub mod paths;
 pub mod typecheck;
 
 use crate::array::{ArrayHandle, ArraySnapshot, BoxArray};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -376,7 +376,11 @@ pub type FrameStack = crate::owned_vec::OwnedVec<Frame>;
 /// The active execution wrapper for a PHP request.
 pub struct Vm {
     state: Option<Box<VmState>>,
+    fiber_recovery: Option<Rc<RequestRecovery>>,
+    pub(crate) fiber_yielder: *const crate::builtins::fiber::FiberYielder,
 }
+
+pub(crate) type RequestRecovery = Cell<Option<Box<VmState>>>;
 
 /// Request-owned data. Its address does not depend on the execution wrapper.
 pub struct VmState {
@@ -667,6 +671,51 @@ impl Vm {
     pub(crate) fn active_state(&self) -> Option<&VmState> {
         self.state.as_deref()
     }
+
+    pub(crate) fn for_fiber(state: Box<VmState>, recovery: Rc<RequestRecovery>) -> Self {
+        Self {
+            state: Some(state),
+            fiber_recovery: Some(recovery),
+            fiber_yielder: std::ptr::null(),
+        }
+    }
+
+    pub(crate) fn take_state(&mut self) -> Box<VmState> {
+        self.state.take().expect("request is on this stack")
+    }
+
+    pub(crate) fn restore_state(&mut self, state: Box<VmState>) {
+        assert!(self.state.is_none());
+        self.state = Some(state);
+    }
+
+    pub(crate) fn resume_with_state<T>(
+        &mut self,
+        recovery: &RequestRecovery,
+        resume: impl FnOnce(Box<VmState>) -> (Box<VmState>, T),
+    ) -> T {
+        struct Restore<'a> {
+            state: &'a mut Option<Box<VmState>>,
+            recovery: &'a RequestRecovery,
+        }
+
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if self.state.is_none() {
+                    *self.state = self.recovery.take();
+                }
+            }
+        }
+
+        let state = self.take_state();
+        let restore = Restore {
+            state: &mut self.state,
+            recovery,
+        };
+        let (state, result) = resume(state);
+        *restore.state = Some(state);
+        result
+    }
 }
 
 pub(crate) struct Env<'a> {
@@ -787,6 +836,16 @@ impl crate::compile::CompileEnv for StubEnv {
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        if let Some(recovery) = &self.fiber_recovery {
+            // On normal return or suspension the packet already owns the state.
+            // Unwinding an active stack returns it through the recovery slot.
+            if let Some(state) = self.state.take() {
+                debug_assert!(std::thread::panicking());
+                debug_assert!(recovery.take().is_none());
+                recovery.set(Some(state));
+            }
+            return;
+        }
         let Some(state) = self.active_state() else {
             return;
         };
@@ -985,6 +1044,8 @@ impl Vm {
             let _metadata = crate::mem::pause();
             Vm {
                 state: Some(Box::new(state)),
+                fiber_recovery: None,
+                fiber_yielder: std::ptr::null(),
             }
         };
         // zend_reset_lc_ctype_locale(): process-global, so once per process,
@@ -3293,6 +3354,8 @@ mod request_state_tests {
         let identity = first.request_identity;
         let mut next = Vm {
             state: first.state.take(),
+            fiber_recovery: None,
+            fiber_yielder: std::ptr::null(),
         };
         assert!(first.active_state().is_none());
         drop(first);
@@ -3301,6 +3364,40 @@ mod request_state_tests {
         assert_eq!(next.precision, 17);
         assert_eq!(next.run_direct("echo 'request survived';"), 0);
         assert_eq!(next.take_output(), b"request survived");
+    }
+
+    #[test]
+    fn a_panicking_fiber_restores_the_active_request() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let _request = crate::RequestGuard::begin();
+        let mut resumer = Vm::new();
+        let identity = resumer.request_identity;
+        let recovery = Rc::new(RequestRecovery::default());
+        let child_recovery = recovery.clone();
+        let mut child = corosensei::Coroutine::new(move |_, state: Box<VmState>| {
+            let mut child = Vm::for_fiber(state, child_recovery);
+            child.precision = 17;
+            panic!("test panic on the fiber stack");
+        });
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            resumer.resume_with_state::<()>(&recovery, |state| match child.resume(state) {
+                corosensei::CoroutineResult::<(), ()>::Yield(())
+                | corosensei::CoroutineResult::Return(()) => panic!("expected the child to unwind"),
+            })
+        }));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"test panic on the fiber stack")
+        );
+        assert!(child.done());
+        assert!(recovery.take().is_none());
+        assert_eq!(resumer.request_identity, identity);
+        assert_eq!(resumer.precision, 17);
+        resumer.capture_output();
+        assert_eq!(resumer.run_direct("echo 'request survived';"), 0);
+        assert_eq!(resumer.take_output(), b"request survived");
     }
 }
 

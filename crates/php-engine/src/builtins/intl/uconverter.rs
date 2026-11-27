@@ -1,6 +1,7 @@
 //! PHP UConverter APIs over ICU, including subclass callbacks.
 
 mod callback;
+pub(in crate::builtins) use callback::park_callback;
 
 use super::icu::{self, U_ZERO_ERROR};
 use super::{U_AMBIGUOUS_ALIAS_WARNING, U_INVALID_STATE_ERROR};

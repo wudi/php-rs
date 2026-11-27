@@ -395,18 +395,30 @@ impl Archive {
     fn za(&self) -> *mut zip_t {
         self.za
     }
+
+    fn release(&mut self, mut vm: Option<&mut Vm>) {
+        if !self.za.is_null() {
+            self.closing = true;
+            if let Some(vm) = vm.as_deref_mut() {
+                self.cb.vm = vm;
+            }
+            // php_zip_archive_release: a failing close discards the archive
+            if unsafe { zip_close(self.za) } != 0 {
+                if let Some(vm) = vm {
+                    let msg = to_str(unsafe { zip_strerror(self.za) });
+                    vm.warn(format!("Cannot destroy the zip context: {msg}"));
+                }
+                unsafe { zip_discard(self.za) };
+            }
+            self.za = std::ptr::null_mut();
+            self.cb.vm = std::ptr::null_mut();
+        }
+    }
 }
 
 impl Drop for Archive {
     fn drop(&mut self) {
-        if !self.za.is_null() {
-            self.closing = true;
-            // php_zip_archive_release: a failing close discards the archive
-            if unsafe { zip_close(self.za) } != 0 {
-                unsafe { zip_discard(self.za) };
-            }
-            self.za = std::ptr::null_mut();
-        }
+        self.release(None);
     }
 }
 
@@ -2563,9 +2575,6 @@ fn z_register_progress_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         };
         if r == 0 {
             a.cb.progress = Some(f);
-            // the callback must survive to the archive's release at object
-            // drop (php_zip.c:1090 closes there too), so the vm pointer stays
-            a.cb.vm = vm as *mut Vm;
         }
         r
     };
@@ -2589,7 +2598,6 @@ fn z_register_cancel_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         };
         if r == 0 {
             a.cb.cancel = Some(f);
-            a.cb.vm = vm as *mut Vm;
         }
         r
     };
@@ -2715,6 +2723,27 @@ impl Drop for ZipStream {
 }
 
 impl ZipStream {
+    pub(crate) fn needs_vm_to_close(&self) -> bool {
+        self.archive.as_ref().is_some_and(|archive| {
+            archive.try_borrow().map_or(true, |archive| {
+                archive.cb.progress.is_some() || archive.cb.cancel.is_some()
+            })
+        })
+    }
+
+    pub(crate) fn close(&mut self, vm: &mut Vm) {
+        let Some(archive) = self.archive.take() else {
+            return;
+        };
+        if !self.zf.is_null() {
+            unsafe { zip_fclose(self.zf) };
+            self.zf = std::ptr::null_mut();
+        }
+        if let Ok(archive) = Rc::try_unwrap(archive) {
+            archive.into_inner().release(Some(vm));
+        }
+    }
+
     /// `php_zip_ops_read`: a short read or a 0 sets eof; an error warns and
     /// fails hard.
     pub fn read(&mut self, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {

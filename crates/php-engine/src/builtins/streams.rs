@@ -2257,6 +2257,8 @@ pub(crate) fn close_stream(
             StreamData::User(us) => us.close(vm),
             // userspace.c:691: a dir stream closes with dir_closedir
             StreamData::UserDir(us) => us.closedir(vm),
+            #[cfg(feature = "ext-zip")]
+            StreamData::Zip(zip) => zip.close(vm),
             // php_bz2iop_close frees the inner stream the handle was opened
             // on (bz2.c:117); the Drop on BzHandle does the bookkeeping
             #[cfg(feature = "ext-bz2")]

@@ -66,6 +66,7 @@ pub mod mbregex;
 pub mod mbstring;
 #[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
 pub mod mysqli;
+mod native_callback_context;
 pub mod netfuncs;
 #[cfg(feature = "ext-openssl")]
 pub mod openssl;

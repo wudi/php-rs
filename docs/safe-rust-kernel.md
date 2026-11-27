@@ -5158,6 +5158,33 @@ existing failure and stale expectation. The full and libxml-only compile
 checks pass without warnings. The Linux release also passes the diagnostics
 and DOM/XSL fixtures in both modes and all 284 HTTP comparisons.
 
+Checkpoint 67 transfers the boxed request state in the production coroutine
+packet. Each native stack owns a separate VM wrapper. The resumer recovers
+the state from its child on unwind, restores its frame and execution state,
+and then propagates the panic. Regular fibers and GC destructor fibers use
+the same suspend path. A child wrapper transfers its state before returning
+and skips request teardown. The remaining raw yielder is stored only in the
+current stack's wrapper, outside the request packet.
+
+Ambient C callback routes are cleared on departure and restored when their
+native stack resumes. A child installs its own XML I/O route. ZIP callback
+registration stores the callables, and archive release binds the VM for the
+current operation. A stream that holds the final archive reference uses
+the resource close path to run release callbacks with the active VM.
+
+On macOS, 345 heap-shadow tests, 18 engine native-extension tests, eight
+CLI native-extension tests and 1140 CLI differential cases pass. The 120
+pinned Fiber PHPT cases give the same verdicts as checkpoint 66, with 116
+passes and the same four failures. All 284 HTTP responses match. The Fiber
+heap probe preserves usage, peak and real usage across suspension. In nine
+alternating interpreter-only trials, median Fiber switch time increased
+from 738.24 to 791.42 ns (+7.2%). Four call, generator and foreach controls
+changed by at most 1.3%.
+The Linux optimized release passes the Fiber, XMLReader, ZIP and XSL
+diagnostic probes in both modes, 18 engine and eight CLI native-extension
+tests, and 284 HTTP response comparisons. All 24 pinned ZIP callback and
+stream PHPT cases pass before and after the change on macOS.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

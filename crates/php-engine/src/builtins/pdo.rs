@@ -852,7 +852,7 @@ pub fn raise_impl_error(db: &Rc<Db>, st: Option<&Stmt>, sqlstate: &[u8], supp: O
 thread_local! {
     /// the live VM, set around every PDO entry point so deeply nested error
     /// helpers can report (drivers call them from `&self` methods)
-    static DB_ERR: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+    pub(super) static DB_ERR: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 struct ErrGuard {
