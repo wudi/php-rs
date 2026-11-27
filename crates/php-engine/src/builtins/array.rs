@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::args::Arguments as CallArgs;
+use crate::args::{ArgumentValues, Arguments as CallArgs};
 use crate::array::ArrayHandle;
 use std::rc::Rc;
 
@@ -660,7 +660,7 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             let Some(value) = entry.query(|_, value| value.deref()) else {
                 continue;
             };
-            let r = vm.invoke_call(c, vec![value]);
+            let r = vm.invoke_call_values(c, ArgumentValues::from([value]));
             let Some(r) = r else { return Zval::Null };
             out.set(key.clone(), r);
         }
@@ -684,16 +684,13 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     };
     for i in 0..n {
-        let row: Vec<Zval> = lists
-            .iter()
-            .map(|l| l.get(i).cloned().unwrap_or(Zval::Null))
-            .collect();
+        let row = lists.copy_padded_column(i);
         match &call {
             None => {
-                out.push(Zval::arr(ZArray::from_list(row)));
+                out.push(Zval::arr(ZArray::from_owned_list(row)));
             }
             Some(c) => {
-                let Some(r) = vm.invoke_call(clone_call(c), row) else {
+                let Some(r) = vm.invoke_call_values(clone_call(c), row) else {
                     return Zval::Null;
                 };
                 out.push(r);
@@ -745,13 +742,13 @@ fn array_filter(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             continue;
         };
         let Some(cargs) = entry.query(|_, value| match mode {
-            2 => vec![key_zval(&key)],
-            1 => vec![value.deref(), key_zval(&key)],
-            _ => vec![value.deref()],
+            2 => ArgumentValues::from([key_zval(&key)]),
+            1 => ArgumentValues::from([value.deref(), key_zval(&key)]),
+            _ => ArgumentValues::from([value.deref()]),
         }) else {
             continue;
         };
-        let Some(r) = vm.invoke_call(clone_call(&call), cargs) else {
+        let Some(r) = vm.invoke_call_values(clone_call(&call), cargs) else {
             return Zval::Null;
         };
         if truthy(&r) {
@@ -781,7 +778,7 @@ fn array_reduce(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let Some(value) = entry.query(|_, value| value.deref()) else {
             continue;
         };
-        let Some(r) = vm.invoke_call(c, vec![acc, value]) else {
+        let Some(r) = vm.invoke_call_values(c, ArgumentValues::from([acc, value])) else {
             return Zval::Null;
         };
         acc = r;
@@ -942,11 +939,11 @@ fn walk(
                 continue;
             }
         }
-        let mut cargs = vec![Zval::Ref(er), k.to_zval()];
+        let mut cargs = ArgumentValues::from([Zval::Ref(er), k.to_zval()]);
         if let Some(e) = extra {
             cargs.push(e.clone());
         }
-        if vm.invoke_call(clone_call(call), cargs).is_none() && vm.exception.is_some() {
+        if vm.invoke_call_values(clone_call(call), cargs).is_none() && vm.exception.is_some() {
             break;
         }
         // a non-array/object is an error (array.c:1621)
@@ -1497,10 +1494,11 @@ fn find_impl(vm: &mut Vm, args: &CallArgs, want: u8) -> Zval {
     };
     for entry in a.entry_cursors() {
         let Some(k) = entry.key_read() else { continue };
-        let Some(cargs) = entry.query(|_, v| vec![v.deref(), key_zval(&k)]) else {
+        let Some(cargs) = entry.query(|_, v| ArgumentValues::from([v.deref(), key_zval(&k)]))
+        else {
             continue;
         };
-        let Some(r) = vm.invoke_call(clone_call(&call), cargs) else {
+        let Some(r) = vm.invoke_call_values(clone_call(&call), cargs) else {
             return Zval::Null;
         };
         let t = truthy(&r);
@@ -1996,7 +1994,7 @@ fn do_sort(
                     SortBy::Key => (x.0.to_zval(), y.0.to_zval()),
                 };
                 let (x, y) = pair(a, b);
-                match vm.invoke_call(clone_call(call), vec![x, y]) {
+                match vm.invoke_call_values(clone_call(call), ArgumentValues::from([x, y])) {
                     Some(Zval::Bool(false)) => {
                         // array.c:849: retry with swapped operands, negate
                         if !deprecation_thrown {
@@ -2008,7 +2006,8 @@ fn do_sort(
                             ));
                         }
                         let (y, x) = pair(a, b);
-                        match vm.invoke_call(clone_call(call), vec![x, y]) {
+                        match vm.invoke_call_values(clone_call(call), ArgumentValues::from([x, y]))
+                        {
                             Some(r) => -(vm.to_long_cast(&r).signum() as i32),
                             None => 0,
                         }
@@ -2206,14 +2205,17 @@ fn cmp_key_string(_vm: &mut Vm, x: &Key, y: &Key) -> i32 {
 fn cmp_user(vm: &mut Vm, call: &crate::vm::Call, x: Zval, y: Zval) -> i32 {
     // php_array_user_compare_unstable / _user_key_compare_unstable. The
     // "bool returned" deprecation is emitted by the callback path itself.
-    let r = vm.invoke_call(clone_call(call), vec![x.clone(), y.clone()]);
+    let r = vm.invoke_call_values(
+        clone_call(call),
+        ArgumentValues::from([x.clone(), y.clone()]),
+    );
     if vm.exception.is_some() {
         return 0;
     }
     let r = r.unwrap_or(Zval::Null);
     match &r {
         Zval::Bool(false) => {
-            let r2 = vm.invoke_call(clone_call(call), vec![y, x]);
+            let r2 = vm.invoke_call_values(clone_call(call), ArgumentValues::from([y, x]));
             if vm.exception.is_some() {
                 return 0;
             }

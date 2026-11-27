@@ -5251,6 +5251,33 @@ the cold pass and 1.342 → 1.369 ms on the warm pass.
 Linux passes the same 284 HTTP comparisons and 35 focused cases in both
 modes, the optimized deep-AST test and 347 optimized heap-shadow tests.
 
+Checkpoint 71 gives temporary array callback arguments their own request
+allocation leases. `array_map`, `array_filter`, `array_reduce`, `array_walk`,
+the array search callbacks and user comparators pass these buffers to the
+existing positional call preparation. Fixed argument arrays allocate once at
+their original capacity. Multi-array map keeps exact column capacity and
+pads shorter input arrays with `Null` as before. The no-callback map path
+consumes the same owned column into the output array. A shadow test matches
+the old allocation charge through partial consumption and final release.
+
+The 720-byte callback fixture matches PHP in both JIT modes, including
+by-reference walk and two Fiber suspensions. Five warmed memory traces
+match the previous build's peak and retained deltas. In seven alternating
+trials of 3000 operations with JIT disabled, median time changes from
+39.446 to 41.504 ms for dual-array map and from 152.525 to 159.463 ms for
+user sort. These samples measure 5.2% and 4.5% increases. The request
+allocator hook still serves other allocations.
+
+macOS passes 1042 workspace tests (two ignored), 348 heap-shadow tests and
+the reduced all-target and formatting checks. It matches all 1140 CLI
+differential cases and 284 HTTP comparisons.
+The 851-case pinned array PHPT run recorded 827/15/9/0 on the previous
+build and 826/16/9/0 on this one. The only verdict change was
+`array_rand_basic1.phpt`, which prints unseeded random keys. Both builds
+mismatched only the generated integers on individual reruns.
+Linux passes the callback and five memory comparisons against its own
+baseline, all 284 HTTP comparisons and 348 optimized heap-shadow tests.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

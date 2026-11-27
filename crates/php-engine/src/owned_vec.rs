@@ -302,6 +302,24 @@ impl<T> Drop for OwnedVec<T> {
         drop(lease);
     }
 }
+
+impl<T, const N: usize> From<[T; N]> for OwnedVec<T> {
+    fn from(values: [T; N]) -> Self {
+        let allocation = BufferAllocation::new();
+        let values = {
+            let _physical = allocation.physical_scope();
+            Vec::from(values)
+        };
+        allocation.changed(
+            0,
+            0,
+            values.as_ptr() as usize,
+            values.capacity() * size_of::<T>(),
+        );
+        Self { values, allocation }
+    }
+}
+
 impl<T> Default for OwnedVec<T> {
     fn default() -> Self {
         Self::new()
@@ -462,6 +480,27 @@ impl<T> OwnedRows<T> {
     }
 }
 
+impl OwnedRows<crate::zval::Zval> {
+    pub(crate) fn copy_padded_column(&self, column: usize) -> OwnedVec<crate::zval::Zval> {
+        let allocation = BufferAllocation::new();
+        let values: Vec<_> = {
+            // Slice/map preallocates the buffer before projection. Copying
+            // existing Zval handles and inserting Null do not allocate.
+            let _physical = allocation.physical_scope();
+            self.iter()
+                .map(|row| row.get(column).cloned().unwrap_or(crate::zval::Zval::Null))
+                .collect()
+        };
+        allocation.changed(
+            0,
+            0,
+            values.as_ptr() as usize,
+            values.capacity() * size_of::<crate::zval::Zval>(),
+        );
+        OwnedVec { values, allocation }
+    }
+}
+
 impl<T> std::ops::Index<usize> for OwnedRows<T> {
     type Output = [T];
     fn index(&self, index: usize) -> &[T] {
@@ -561,6 +600,38 @@ mod tests {
         {
             let (owned, observed) = crate::mem::accounting_comparison();
             assert_eq!(owned, observed);
+        }
+    }
+
+    #[test]
+    fn fixed_argument_array_matches_vec_charge_through_consumption() {
+        use crate::{mem, zval::Zval};
+
+        for raw in [false, true] {
+            mem::reset_request();
+            mem::calibrate();
+            let baseline = mem::usage_now();
+            if raw {
+                mem::raw_next();
+            }
+            let legacy = vec![Zval::Long(1), Zval::Long(2)];
+            let capacity = legacy.capacity();
+            let usage = mem::usage_now();
+            drop(legacy);
+            assert_eq!(mem::usage_now(), baseline);
+            if raw {
+                mem::raw_next();
+            }
+            let values = OwnedVec::from([Zval::Long(1), Zval::Long(2)]);
+            assert_eq!(values.capacity(), capacity);
+            assert_eq!(mem::usage_now(), usage);
+            let mut values = values.into_iter();
+            assert!(matches!(values.next(), Some(Zval::Long(1))));
+            assert_eq!(mem::usage_now(), usage);
+            equal_when_observed();
+            drop(values);
+            assert_eq!(mem::usage_now(), baseline);
+            equal_when_observed();
         }
     }
 
