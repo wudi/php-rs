@@ -509,7 +509,11 @@ impl Vm {
                 }
             }
             // abandon calls being set up in this frame
-            self.frames[fi].calls.clear();
+            // Zend follows EX(call)->prev_execute_data: release the innermost
+            // unfinished call first, including its already evaluated args.
+            while let Some(call) = self.frames[fi].calls.pop() {
+                drop(call);
+            }
             self.free_live_new(fi, &oa, throw_op as u32);
             // `zend_cleanup_live_vars` release of a NEW result whose TMPVAR
             // range still covers the throwing op (the object lives past its

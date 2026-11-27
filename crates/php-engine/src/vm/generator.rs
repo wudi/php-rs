@@ -700,6 +700,12 @@ impl Vm {
             }
             cur = i.checked_sub(1);
         }
+        // A generator without an enclosing finally still owns unfinished
+        // calls. Retire their arguments in Zend's inner-to-outer stack order
+        // before releasing the rest of the parked frame.
+        while let Some(call) = frame.calls.pop() {
+            drop(call);
+        }
         drop(frame);
         self.gen_close(o);
     }
@@ -789,7 +795,9 @@ impl Vm {
         }
         // cleanup_unfinished_calls: args already pushed for a call the
         // generator never made (`var_dump(new Dtor, yield)`)
-        frame.calls.clear();
+        while let Some(call) = frame.calls.pop() {
+            drop(call);
+        }
     }
 
     fn report_shutdown_exception(&mut self) {

@@ -1,5 +1,6 @@
 //! The executor (`zend_execute.c` / `zend_vm_def.h`).
 
+pub mod call_buffer;
 pub mod calls;
 pub mod classes;
 pub mod closure;
@@ -187,7 +188,7 @@ pub struct Frame {
     pub scope: Option<Rc<ClassEntry>>,
     /// late static binding class
     pub called_scope: Option<Rc<ClassEntry>>,
-    pub calls: Vec<Call>,
+    pub calls: call_buffer::CallBuffer<Call>,
     /// builtins: all args; user functions: args beyond the declared params
     pub args: Arguments,
     pub num_args: u32,
@@ -241,7 +242,7 @@ impl Frame {
             this: None,
             scope,
             called_scope: None,
-            calls: Vec::new(),
+            calls: call_buffer::CallBuffer::pooled(),
             silence: Vec::new(),
             args: Arguments::new(),
             num_args: 0,
