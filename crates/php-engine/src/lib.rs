@@ -20,6 +20,7 @@ pub mod mem;
 pub mod net;
 pub mod object;
 pub mod opcode;
+pub mod preload;
 pub mod ps_title;
 pub mod resource;
 pub mod sandbox;

@@ -989,6 +989,7 @@ impl Thaw<'_> {
             halt_offset: o.halt_offset,
             auto_globals: o.auto_globals.clone(),
             fn_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
+            fn_cache_dirty: std::cell::Cell::new(false),
             tmp_def: o.tmp_def.iter().copied().collect(),
             new_live: o
                 .new_live

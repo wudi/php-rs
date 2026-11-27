@@ -64,6 +64,10 @@ fn main() -> ExitCode {
         eprintln!("PHP Fatal error: {error}");
         return ExitCode::from(1);
     }
+    if let Err(error) = php_cli::configure_preload(cli.preload.as_deref(), cli.preload_stats) {
+        eprintln!("PHP Fatal error: {error}");
+        return ExitCode::from(1);
+    }
     php_cli::configure_jit(cli.no_jit, cli.jit_stats);
     let startup_ini: Vec<_> = seq
         .iter()
@@ -350,6 +354,16 @@ fn run_pool(n: usize, files: &[String], ini: &[(String, String)]) -> ExitCode {
         }
     }
     let _ = stdout.flush();
+    if php_cli::preload_stats_enabled() {
+        let (count, total_us) = php_cli::preload_hydrate_summary();
+        if count > 0 {
+            eprintln!(
+                "[php-rs preload] summary: {count} hydrations, avg {:.1}us/req, total {:.2}ms",
+                total_us as f64 / count as f64,
+                total_us as f64 / 1000.0
+            );
+        }
+    }
     ExitCode::from(status as u8)
 }
 

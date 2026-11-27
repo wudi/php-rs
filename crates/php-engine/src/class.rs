@@ -366,6 +366,28 @@ pub fn class_by_id(id: ClassId) -> Rc<ClassEntry> {
     CLASSES.with(|c| c.borrow()[id as usize].clone())
 }
 
+/// Number of entries currently registered in this thread's class arena.
+pub fn class_count() -> usize {
+    CLASSES.with(|c| c.borrow().len())
+}
+
+/// Snapshot of all class entries registered since `base` (in exact `ClassId` order).
+pub fn classes_since(base: usize) -> Vec<Rc<ClassEntry>> {
+    CLASSES.with(|c| {
+        let c = c.borrow();
+        if base >= c.len() {
+            Vec::new()
+        } else {
+            c[base..].to_vec()
+        }
+    })
+}
+
+/// Reserve capacity in this thread's class arena before bulk hydration.
+pub fn reserve_classes_capacity(additional: usize) {
+    CLASSES.with(|c| c.borrow_mut().reserve(additional));
+}
+
 /// Drop every registered class. A worker thread reusing this thread for the
 /// next request must not let stale ids resolve (the previous Vm is gone).
 pub fn reset_classes() {

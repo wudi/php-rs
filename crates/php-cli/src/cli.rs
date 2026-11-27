@@ -163,6 +163,14 @@ pub struct Cli {
     #[arg(long = "index", value_name = "file")]
     pub index: Option<String>,
 
+    /// Super Preload script: execute once per worker and hydrate pre-linked snapshot per request
+    #[arg(long = "preload", value_name = "file")]
+    pub preload: Option<String>,
+
+    /// Print Super Preload capture and hydration statistics to stderr
+    #[arg(long = "preload-stats", action = ArgAction::SetTrue)]
+    pub preload_stats: bool,
+
     /// Package-level capability sandbox policy JSON
     #[arg(long = "policy", value_name = "file")]
     pub policy: Option<String>,

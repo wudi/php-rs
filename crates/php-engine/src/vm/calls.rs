@@ -179,6 +179,7 @@ impl Vm {
             Some(f) => {
                 if let Some(oa) = self.frames[fi].oa.as_ref() {
                     *oa.fn_cache[opi].borrow_mut() = Some(f.clone());
+                    oa.fn_cache_dirty.set(true);
                 }
                 self.frames[fi].calls.push(Call::new(f))
             }

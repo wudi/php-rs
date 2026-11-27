@@ -163,6 +163,7 @@ pub fn build_vm(job: &Job) -> php_engine::Vm {
 }
 
 pub(crate) fn build_vm_for(job: &Job, sapi: &'static str) -> php_engine::Vm {
+    let preload = crate::prepare_preload(sapi);
     let mut vm = php_engine::Vm::with_extensions(sapi, crate::native::registry())
         .expect("validated startup extension registry");
     crate::load_ini(&mut vm);
@@ -188,6 +189,7 @@ pub(crate) fn build_vm_for(job: &Job, sapi: &'static str) -> php_engine::Vm {
     php_engine::builtins::errfuncs::startup_ini_finish(&mut vm);
     vm.capture_output();
     php_engine::Vm::capture_stderr();
+    crate::apply_preload(&mut vm, preload);
     vm
 }
 

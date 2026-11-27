@@ -382,6 +382,9 @@ pub struct OpArray {
     pub auto_globals: Vec<u32>,
     /// `ZEND_INIT_FCALL` runtime cache, per op index
     pub fn_cache: Vec<std::cell::RefCell<Option<Rc<crate::func::Func>>>>,
+    /// Set whenever any slot in `fn_cache` becomes populated so shared preloaded
+    /// `OpArray`s can clear stale request-scoped `Rc<Func>` entries in O(1) when untouched.
+    pub fn_cache_dirty: std::cell::Cell<bool>,
     /// The op that last writes each TMP slot. Zend's `live_range` is derived
     /// from the last write the same way.
     pub tmp_def: std::collections::HashMap<u32, usize>,
@@ -409,6 +412,18 @@ impl OpArray {
     #[inline]
     pub fn cached_function(&self, i: usize) -> Option<Rc<crate::func::Func>> {
         self.fn_cache[i].borrow().clone()
+    }
+
+    /// Clear any cached `INIT_FCALL` targets if this `OpArray` was executed since
+    /// the last request boundary. Used by Super Preload hydration so shared
+    /// `Rc<OpArray>`s never leak a previous request's `Rc<Func>` (or its statics).
+    #[inline]
+    pub fn clear_fn_cache_if_dirty(&self) {
+        if self.fn_cache_dirty.replace(false) {
+            for slot in &self.fn_cache {
+                *slot.borrow_mut() = None;
+            }
+        }
     }
 
     pub fn var_index(&self, name: &[u8]) -> Option<u32> {

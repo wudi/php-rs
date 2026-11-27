@@ -26,6 +26,154 @@ static SANDBOX_POLICY: std::sync::OnceLock<std::sync::Arc<php_engine::sandbox::S
 static JIT_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static JIT_STATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// Process-wide Super Preload script path and diagnostic stats.
+static PRELOAD_SCRIPT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static PRELOAD_STATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PRELOAD_HYDRATE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRELOAD_HYDRATE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static THREAD_PRELOAD: std::cell::RefCell<
+        Option<(&'static str, std::rc::Rc<php_engine::preload::PreloadSnapshot>)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+pub fn configure_preload(explicit: Option<&str>, stats: bool) -> Result<(), String> {
+    if stats
+        || std::env::var("PHPRS_PRELOAD_STATS")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        PRELOAD_STATS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let path = match explicit {
+        Some(p) if !p.is_empty() => p.to_string(),
+        _ => match std::env::var("PHPRS_PRELOAD") {
+            Ok(p) if !p.is_empty() => p,
+            _ => return Ok(()),
+        },
+    };
+    let canonical = std::fs::canonicalize(&path)
+        .map_err(|e| format!("failed to open preload script '{path}': {e}"))?;
+    if !canonical.is_file() {
+        return Err(format!("preload script '{path}' is not a regular file"));
+    }
+    let _ = PRELOAD_SCRIPT.set(canonical);
+    Ok(())
+}
+
+pub fn preload_stats_enabled() -> bool {
+    PRELOAD_STATS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn preload_hydrate_summary() -> (u64, u64) {
+    (
+        PRELOAD_HYDRATE_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+        PRELOAD_HYDRATE_US.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Clear this thread's cached preload snapshot (primarily for test harnesses).
+pub fn clear_thread_preload() {
+    THREAD_PRELOAD.with(|cell| {
+        cell.borrow_mut().take();
+    });
+}
+
+/// Ensure this thread has a captured `PreloadSnapshot` for `sapi`.
+///
+/// MUST be called BEFORE constructing the request's `Vm` so the bootstrap `Vm`
+/// runs on an empty thread-local class arena (`CLASSES`), then resets thread
+/// state cleanly before the request's `Vm` starts.
+pub(crate) fn prepare_preload(
+    sapi: &'static str,
+) -> Result<Option<std::rc::Rc<php_engine::preload::PreloadSnapshot>>, String> {
+    let Some(path) = PRELOAD_SCRIPT.get() else {
+        return Ok(None);
+    };
+    let cached = THREAD_PRELOAD.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|(cached_sapi, _)| *cached_sapi == sapi)
+            .map(|(_, snap)| snap.clone())
+    });
+    if let Some(snap) = cached {
+        return Ok(Some(snap));
+    }
+
+    let path_str = path.to_string_lossy().into_owned();
+    let capture_res = {
+        let mut boot = php_engine::Vm::with_extensions(sapi, native::registry())
+            .expect("validated startup extension registry");
+        load_ini(&mut boot);
+        load_symbol_index(&mut boot);
+        load_sandbox(&mut boot);
+        apply_jit_config(&mut boot);
+        php_engine::builtins::errfuncs::startup_ini_finish(&mut boot);
+        boot.capture_output();
+        php_engine::Vm::capture_stderr();
+        boot.capture_preload_from_file(&path_str)
+    };
+    // Drop the bootstrap VM's arena/object state before the request VM starts.
+    php_engine::reset_thread_state();
+    php_engine::mem::reset_request();
+
+    let snap = capture_res?;
+    if preload_stats_enabled() {
+        let st = snap.stats();
+        eprintln!(
+            "[php-rs preload] captured {} classes (+{} builtin, {} aliases), {} funcs, {} consts, {} files in {:.2}ms ({})",
+            st.classes,
+            st.builtin_classes,
+            st.class_aliases,
+            st.functions,
+            st.constants,
+            st.included_files,
+            st.capture_us as f64 / 1000.0,
+            st.script_path
+        );
+    }
+    let rc = std::rc::Rc::new(snap);
+    THREAD_PRELOAD.with(|cell| {
+        *cell.borrow_mut() = Some((sapi, rc.clone()));
+    });
+    Ok(Some(rc))
+}
+
+/// Apply the result of `prepare_preload` to a freshly built request `Vm`.
+pub(crate) fn apply_preload(
+    vm: &mut php_engine::Vm,
+    prepared: Result<Option<std::rc::Rc<php_engine::preload::PreloadSnapshot>>, String>,
+) {
+    match prepared {
+        Ok(Some(snap)) => match vm.hydrate_preload_snapshot(&snap) {
+            Ok(us) => {
+                let n =
+                    PRELOAD_HYDRATE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                PRELOAD_HYDRATE_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+                if preload_stats_enabled() && n == 1 {
+                    let st = snap.stats();
+                    eprintln!(
+                        "[php-rs preload] hydrated {} classes, {} funcs, {} consts in {}us",
+                        st.classes, st.functions, st.constants, us
+                    );
+                }
+            }
+            Err(err) => {
+                vm.stderr_write(format!("PHP Fatal error: {err}\n").as_bytes());
+                vm.bailout = true;
+                vm.exit_status = 255;
+            }
+        },
+        Ok(None) => {}
+        Err(err) => {
+            vm.stderr_write(format!("PHP Fatal error: {err}\n").as_bytes());
+            vm.bailout = true;
+            vm.exit_status = 255;
+        }
+    }
+}
+
 pub fn configure_jit(no_jit: bool, jit_stats: bool) {
     if no_jit {
         JIT_DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -161,6 +309,7 @@ pub(crate) fn load_ini(vm: &mut php_engine::Vm) {
 
 /// The VM every execution path starts from.
 pub fn build_vm(ini: &[(String, String)]) -> php_engine::Vm {
+    let preload = prepare_preload("cli");
     let mut vm = php_engine::Vm::with_extensions("cli", native::registry())
         .expect("validated startup extension registry");
     load_ini(&mut vm);
@@ -192,5 +341,6 @@ pub fn build_vm(ini: &[(String, String)]) -> php_engine::Vm {
         php_engine::builtins::errfuncs::startup_ini(&mut vm, k, v);
     }
     php_engine::builtins::errfuncs::startup_ini_finish(&mut vm);
+    apply_preload(&mut vm, preload);
     vm
 }
