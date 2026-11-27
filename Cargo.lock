@@ -1994,7 +1994,6 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
  "itoa",
- "jsonschema",
  "libc",
  "libsqlite3-sys",
  "libz-sys",
@@ -2068,6 +2067,13 @@ dependencies = [
  "php-ast",
  "php-lexer",
  "smallvec",
+]
+
+[[package]]
+name = "php-runtime"
+version = "0.1.0"
+dependencies = [
+ "php-engine",
 ]
 
 [[package]]

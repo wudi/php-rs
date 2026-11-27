@@ -18,11 +18,15 @@ const ARGON2_TIME_COST: i64 = 4;
 const ARGON2_THREADS: i64 = 1;
 
 /// `Argon2_i` / `Argon2_id`
+#[cfg(feature = "password-argon2")]
 const ARGON2_I: u32 = 1;
+#[cfg(feature = "password-argon2")]
 const ARGON2_ID: u32 = 2;
 /// `ARGON2_VERSION_NUMBER`
+#[cfg(feature = "password-argon2")]
 const ARGON2_VERSION: u32 = 0x13;
 
+#[cfg(feature = "password-argon2")]
 #[link(name = "argon2")]
 unsafe extern "C" {
     #[link_name = "argon2_hash"]
@@ -215,6 +219,7 @@ fn bcrypt_verify(password: &[u8], hash: &[u8]) -> bool {
     ret.iter().zip(hash).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+#[cfg(feature = "password-argon2")]
 fn argon2_kind(a: Algo) -> u32 {
     if a == Algo::Argon2i {
         ARGON2_I
@@ -223,6 +228,7 @@ fn argon2_kind(a: Algo) -> u32 {
     }
 }
 
+#[cfg(feature = "password-argon2")]
 fn argon2_hash(
     vm: &mut Vm,
     password: &[u8],
@@ -289,6 +295,18 @@ fn argon2_hash(
     Some(encoded[..len].iter().map(|&c| c as u8).collect())
 }
 
+#[cfg(not(feature = "password-argon2"))]
+fn argon2_hash(
+    vm: &mut Vm,
+    _password: &[u8],
+    _opts: Option<&crate::array::ZArray>,
+    _algo: Algo,
+) -> Option<Vec<u8>> {
+    vm.value_error("Argon2 password hashing is not enabled in this runtime");
+    None
+}
+
+#[cfg(feature = "password-argon2")]
 fn argon2_verify(password: &[u8], hash: &[u8], algo: Algo) -> bool {
     let Ok(c_hash) = std::ffi::CString::new(hash) else {
         return false;
@@ -301,6 +319,11 @@ fn argon2_verify(password: &[u8], hash: &[u8], algo: Algo) -> bool {
             argon2_kind(algo),
         ) == 0
     }
+}
+
+#[cfg(not(feature = "password-argon2"))]
+fn argon2_verify(_password: &[u8], _hash: &[u8], _algo: Algo) -> bool {
+    false
 }
 
 /// `extract_argon2_parameters`: v=..$m=..,t=..,p=..

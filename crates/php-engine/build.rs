@@ -47,6 +47,42 @@ fn body_closed(l: &str) -> bool {
 
 /// Extension a stub file belongs to (`ext_reflection_php_reflection.stub.php`
 /// → `Reflection`), the module name Zend records on every declaration.
+/// Skip generating `.rodata` stub strings for optional extensions that are not
+/// enabled in the current Cargo feature set (keeps `php-rs-runtime` slim).
+fn stub_enabled(module: &str) -> bool {
+    let feature = match module {
+        "bz2" => "CARGO_FEATURE_EXT_BZ2",
+        "curl" => "CARGO_FEATURE_EXT_CURL",
+        "dom" => "CARGO_FEATURE_EXT_DOM",
+        "gd" => "CARGO_FEATURE_EXT_GD",
+        "gettext" => "CARGO_FEATURE_EXT_GETTEXT",
+        "intl" => "CARGO_FEATURE_EXT_INTL",
+        "ldap" => "CARGO_FEATURE_EXT_LDAP",
+        "libxml" => "CARGO_FEATURE_EXT_LIBXML",
+        "mbstring" => "CARGO_FEATURE_EXT_MBSTRING",
+        "mysqli" => "CARGO_FEATURE_EXT_MYSQLI",
+        "openssl" => "CARGO_FEATURE_EXT_OPENSSL",
+        "pdo_dblib" => "CARGO_FEATURE_EXT_PDO_DBLIB",
+        "pdo_mysql" => "CARGO_FEATURE_EXT_PDO_MYSQL",
+        "pdo_pgsql" => "CARGO_FEATURE_EXT_PDO_PGSQL",
+        "pdo_sqlite" => "CARGO_FEATURE_EXT_PDO_SQLITE",
+        "pgsql" => "CARGO_FEATURE_EXT_PGSQL",
+        "readline" => "CARGO_FEATURE_EXT_READLINE",
+        "SimpleXML" => "CARGO_FEATURE_EXT_SIMPLEXML",
+        "soap" => "CARGO_FEATURE_EXT_SOAP",
+        "sodium" => "CARGO_FEATURE_EXT_SODIUM",
+        "sqlite3" => "CARGO_FEATURE_EXT_SQLITE3",
+        "xml" => "CARGO_FEATURE_EXT_XML",
+        "xmlreader" => "CARGO_FEATURE_EXT_XMLREADER",
+        "xmlwriter" => "CARGO_FEATURE_EXT_XMLWRITER",
+        "xsl" => "CARGO_FEATURE_EXT_XSL",
+        "zip" => "CARGO_FEATURE_EXT_ZIP",
+        "zlib" => "CARGO_FEATURE_EXT_ZLIB",
+        _ => return true,
+    };
+    std::env::var_os(feature).is_some()
+}
+
 fn module_of(path: &Path) -> String {
     let base = path
         .file_name()
@@ -491,8 +527,11 @@ fn main() {
     files.sort();
     for path in files {
         println!("cargo:rerun-if-changed={}", path.display());
-        let src = fs::read_to_string(&path).unwrap();
         let module = module_of(&path);
+        if !stub_enabled(&module) {
+            continue;
+        }
+        let src = fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = src.lines().collect();
         let mut ns = String::new();
         let mut i = 0;
@@ -738,18 +777,20 @@ fn main() {
     // libcurl. The reference PHP uses Homebrew's, so prefer it when present.
     // shortcut: only the Homebrew prefix is checked; set CURL_LIB_DIR for any
     // other install, otherwise the system libcurl is used.
-    let curl_lib = std::env::var("CURL_LIB_DIR")
-        .ok()
-        .filter(|p| Path::new(p).join("libcurl.dylib").exists())
-        .or_else(|| {
-            let brew = "/opt/homebrew/opt/curl/lib";
-            Path::new(brew)
-                .join("libcurl.dylib")
-                .exists()
-                .then(|| brew.to_string())
-        });
-    if let Some(dir) = curl_lib {
-        println!("cargo:rustc-link-search=native={dir}");
+    if std::env::var_os("CARGO_FEATURE_EXT_CURL").is_some() {
+        let curl_lib = std::env::var("CURL_LIB_DIR")
+            .ok()
+            .filter(|p| Path::new(p).join("libcurl.dylib").exists())
+            .or_else(|| {
+                let brew = "/opt/homebrew/opt/curl/lib";
+                Path::new(brew)
+                    .join("libcurl.dylib")
+                    .exists()
+                    .then(|| brew.to_string())
+            });
+        if let Some(dir) = curl_lib {
+            println!("cargo:rustc-link-search=native={dir}");
+        }
     }
 
     if std::env::var_os("CARGO_FEATURE_EXT_ZIP").is_some() {
@@ -857,8 +898,10 @@ fn main() {
 
     // libargon2 backs password_hash()'s Argon2i/Argon2id, the same dylib the
     // reference PHP links (`otool -L /opt/homebrew/bin/php | grep argon2`).
-    println!("cargo:rustc-link-search=native=/opt/homebrew/opt/argon2/lib");
-    println!("cargo:rustc-link-lib=argon2");
+    if std::env::var_os("CARGO_FEATURE_PASSWORD_ARGON2").is_some() {
+        println!("cargo:rustc-link-search=native=/opt/homebrew/opt/argon2/lib");
+        println!("cargo:rustc-link-lib=argon2");
+    }
 
     if std::env::var_os("CARGO_FEATURE_EXT_GD").is_some() {
         println!("cargo:rustc-link-search=native=/opt/homebrew/opt/gd/lib");

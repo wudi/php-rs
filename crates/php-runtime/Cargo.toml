@@ -1,0 +1,25 @@
+[package]
+name = "php-runtime"
+description = "Minimal self-contained runtime stub for php-rs .prx single-file executables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "php-rs-runtime"
+path = "src/main.rs"
+
+[features]
+default = []
+# Optional preset adding common web/database extensions while still excluding
+# Composer, CLI clap parser, FPM, HTTP server, and heavy extensions (gd/intl/ldap/mysql/pgsql).
+web = [
+    "php-engine/ext-openssl",
+    "php-engine/ext-zlib",
+    "php-engine/ext-mbstring",
+    "php-engine/ext-pdo-sqlite",
+    "php-engine/ext-curl",
+]
+
+[dependencies]
+php-engine = { path = "../php-engine", default-features = false }

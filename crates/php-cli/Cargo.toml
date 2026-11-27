@@ -50,7 +50,9 @@ default = [
     "ext-pdo-sqlite",
     "ext-mysqli",
     "ext-pdo-mysql",
+    "password-argon2",
 ]
+password-argon2 = ["php-engine/password-argon2"]
 ext-openssl = ["php-engine/ext-openssl"]
 ftp-tls = ["php-engine/ftp-tls"]
 ext-zlib = ["php-engine/ext-zlib"]

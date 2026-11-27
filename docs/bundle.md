@@ -59,11 +59,17 @@
 - 普通 `php-rs` 启动时仅 `seek(EOF - 32)` 读 32 字节检查 `PRXFOOT1` 魔数，未命中立即返回 `None`（微秒级开销，零行为变化）。
 - 打包后的独立程序 `./myapp` 命中 `PRXFOOT1` 后直接接管执行，**跳过 `php-rs` 自己的 `clap` 参数解析**，将用户传入的 `--help`、`-v`、`-f` 等所有参数原样交给 PHP 的 `$argv`。
 
-#### (4) 运行期扩展白名单与编译期体积说明
+#### (4) 运行期扩展白名单与极简 `php-rs-runtime` 底座瘦身
 - `--ext Core,standard,json,pcre` 在构建期与运行期均通过 `ExtensionRegistry::select_builtins` 校验与裁剪：
   - 构建期 `PrecompileContext::from_extensions(target_registry)` 按同一扩展集离线预编译，保证专用 opcode（如 `TypeCheck`/`Strlen`/`Count`）与运行期完全一致；
   - 运行期只注册白名单及其必需传递依赖的扩展（未启用的扩展如 `gd`/`curl`/`pdo_mysql` 不可见、`extension_loaded()` 返回 `false`，降低请求启动开销与攻击面）。
-- **关于单文件二进制体积**：当前默认 `php-rs` 产物约为 `46.4 MiB`（全量 28 个扩展 + 内置 Composer + FPM/HTTP Server + 链接的外部 dylib），追加 3,050 个文件的 `.prx` 载荷（仅 `1.22 MiB`）后总大小约 `47.6 MiB`。若需要 **<10 MiB** 的极简独立可执行文件，可通过 `--runtime <path>` 指定基于 `php-engine` 细粒度 `ext-*` Cargo features 编译的轻量运行时二进制（无需重新修改打包格式）。
+- **极简独立底座 `crates/php-runtime`（`php-rs-runtime`）**：
+  - 默认 `php-rs` 产物为 `~47 MiB` 并动态链接 `28 个 dylib`（其中 17 个为 Homebrew 第三方库），因为它包含了全量 28 个扩展、内置 Composer、`clap`、FPM 与内置 HTTP Server。
+  - 独立底座 [crates/php-runtime](file:///Users/eagle/workspace/php-rs/crates/php-runtime/Cargo.toml) 以 `php-engine = { default-features = false }` + 专用 `[profile.runtime]`（`opt-level = "z"` + fat LTO + `strip = "symbols"` + `panic = "abort"`）构建，同时在 [crates/php-engine/build.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/build.rs) 中按 `CARGO_FEATURE_EXT_*` 裁剪掉未启用扩展的 `.rodata` stub 文本，并将 `libargon2` 改为可选 `password-argon2` feature：
+    - 底座体积从 **47 MiB → 18 MiB（-62%）**；
+    - 动态库依赖从 **28 个（17 个 Homebrew 库）→ 仅 4 个（3 个系统库 + 1 个 `libpcre2-8`）**；
+    - 省去 `dyld` 加载 24 个无关动态库后，单文件冷启动直接再降 **~10 ms**！
+  - 可选 `web` feature 预设（`cargo build --profile runtime -p php-runtime --features web`）可按需开启 `openssl`/`zlib`/`mbstring`/`pdo-sqlite`/`curl`。
 
 #### (5) macOS arm64 代码签名处理
 在 macOS Apple Silicon 上，向拷贝的 Mach-O 二进制尾部追加字节会破坏原有 ad-hoc 签名并导致内核 `SIGKILL`。`php-rs build --bundle` 在 macOS 上写完 Trailer 后会自动执行 `codesign --force --sign - <output>`，生成的可执行文件立即可直接运行。
@@ -75,14 +81,22 @@
 ### 1. 构建单文件原生可执行程序
 
 ```bash
-# 打包 Composer 项目 + 静态配置目录 + 最小扩展白名单 + 固化 INI
+# (可选，一次构建即可复用) 构建 18 MiB / 4 dylib 的极简底座
+cargo build --profile runtime -p php-runtime
+
+# 使用极简底座打包（--minimal 自动定位 target/runtime/php-rs-runtime 或 $PHPRS_RUNTIME_BIN）
 php-rs build --bundle public/cli.php \
+  --minimal \
   --composer --no-dev \
   --root . \
   --asset config \
-  --ext Core,standard,json,pcre,mbstring \
+  --ext Core,standard,json,pcre \
+  --policy sandbox.json \
   -d memory_limit=256M \
   -o dist/myapp
+
+# 若应用需要全量 28 个扩展（如 gd/intl/mysqli/curl），去掉 --minimal 即可复用全量 php-rs 底座
+php-rs build --bundle public/cli.php --composer --root . -o dist/myapp-full
 
 # 将 dist/myapp 拷贝到任意空目录（无需 PHP 环境、无需源码、无需 vendor/），直接执行！
 ./dist/myapp --help -v --port=8080
@@ -125,7 +139,8 @@ php-rs bundle info dist/app.prx
 | `-d, --ini <key=val>` | 固化默认 INI 配置进 Manifest（可重复） |
 | `--eager <file>` | 显式标记启动期急切执行的纯副作用脚本（可重复） |
 | `-j, --jobs <N>` | 并行 AOT 预编译线程数 |
-| `--runtime <path>` | 指定用作底座的自定义 `php-rs` 可执行文件（默认复用当前 `current_exe()`） |
+| `--runtime <path>` | 指定用作底座的自定义 `php-rs` / `php-rs-runtime` 可执行文件（默认复用当前 `current_exe()`） |
+| `--minimal` | 自动定位极简 `php-rs-runtime` 底座（搜索 `$PHPRS_RUNTIME_BIN`、同目录或 `target/{runtime,release,debug}/php-rs-runtime`） |
 | `-q, --quiet` | 静默输出 |
 
 ---
@@ -134,21 +149,22 @@ php-rs bundle info dist/app.prx
 
 测试语料与 [docs/symbol-index.md](file:///Users/eagle/workspace/php-rs/docs/symbol-index.md) 完全一致：3,000 个 PSR-4 类 + 50 个 `autoload.files` helper（300 函数 + 100 常量），单次执行激活 60 个类文件 + 5 个函数 + 3 个常量。打包完成后**彻底删除 `src/`、`helpers/` 和入口 `.php` 源码**再执行压测，所有模式输出校验和完全一致（`106508`）：
 
-| 模式 | 打包耗时 | 产物体积 | 冷启动中位数 | 实际加载文件数 | PHP 峰值内存 |
-|---|---:|---:|---:|---:|---:|
-| Composer `-o -a` (`ref php 8.5.14 -n`) | — | 3,050 个 `.php` + `vendor/` | 45.44 ms | 115 | 2,438 KiB |
-| Composer `-o -a` (`php-rs -n`) | 69.0 ms | 3,050 个 `.php` + `vendor/` | 39.65 ms | 115 | 4,141 KiB |
-| `.phprs-idx` v2 `--precompile` | 89.8 ms | `1.43 MiB` `.idx` + 入口 | 25.42 ms | 66 | 625 KiB |
-| **Standalone `.prx`（`--ext`，零源码）** | **91.2 ms** | **`1.22 MiB` `.prx`** | **27.09 ms** | **66** | **618 KiB** |
-| **Single-File Binary `./myapp`（`--ext`，零源码）** | **101.7 ms** | **`47.60 MiB`（载荷 `1.22 MiB`）** | **26.86 ms** | **66** | **618 KiB** |
+| 模式 | 打包耗时 | 产物体积 | 动态库数 | 冷启动中位数 | 实际加载文件数 | PHP 峰值内存 |
+|---|---:|---:|---:|---:|---:|---:|
+| Composer `-o -a` (`ref php 8.5.14 -n`) | — | 3,050 `.php` + `vendor/` | — | 46.64 ms | 115 | 2,439 KiB |
+| Composer `-o -a` (`php-rs -n`) | 75.3 ms | 3,050 `.php` + `vendor/` | 28 | 42.64 ms | 115 | 4,141 KiB |
+| `.phprs-idx` v2 `--precompile` | 94.7 ms | `1.43 MiB` `.idx` + 入口 | 28 | 26.80 ms | 66 | 625 KiB |
+| Standalone `.prx`（`--ext`，零源码） | 97.7 ms | `1.22 MiB` `.prx` | 28 | 29.24 ms | 66 | 618 KiB |
+| Single-File Binary 全量底座（零源码） | 105.5 ms | `47.76 MiB`（载荷 `1.22 MiB`） | 28 | 28.67 ms | 66 | 618 KiB |
+| **Single-File Binary `--minimal`（零源码）** | **103.1 ms** | **`19.29 MiB`（载荷 `1.22 MiB`）** | **4** | **18.02 ms** | **66** | **618 KiB** |
 
-- **打包速度**：3,050 个 PHP 文件完成扫描 + 多线程 AOT 预编译 + 序列化 + 4 KiB 对齐追加 + macOS `codesign` 总耗时仅 **~80~102 ms**。
-- **冷启动表现**：删光全部源码后，单文件原生可执行程序冷启动比官方 `php 8.5.14 -n` + Composer `-o -a` 快 **1.69×**，PHP 峰值堆内存下降 **85%**（`4,141 KiB → 618 KiB`）。
+- **体积与依赖瘦身**：使用 `--minimal` 底座后，单文件体积从 `47.76 MiB` 降到 **`19.29 MiB`（-60%）**，外部动态库从 28 个（17 个 Homebrew 库）骤降至 **4 个**（仅 `libSystem`/`libresolv`/`libiconv`/`libpcre2-8`）。
+- **冷启动表现**：删光全部源码后，`--minimal` 单文件原生可执行程序冷启动仅 **18.02 ms**，比官方 `php 8.5.14 -n` + Composer `-o -a` 快 **2.59×**，比 `php-rs` + Composer `-o -a` 快 **2.37×**，PHP 峰值堆内存下降 **85%**（`4,141 KiB → 618 KiB`）。
 
 ---
 
 ## 四、已知边界与演进规划
 
 1. **只读虚拟文件系统**：`prx://` 是只读内存视图，写入文件（日志、缓存、SQLite 数据库）应使用系统真实路径（如 `/tmp`、`sys_get_temp_dir()` 或相对当前工作目录路径）。
-2. **动态库与运行时瘦身**：当前默认使用全功能 `php-rs` 作为单文件底座；后续拆出不含 Composer/FPM/Server 且按 `ext-*` feature 裁剪 `stubs_gen.rs` 的极简 `php-rs-runtime` 底座后，单文件体积可进一步压至 `<10 MiB`。
-3. **跨平台构建**：配合 `--runtime <target-os-php-rs>`，可在 macOS/Linux 上交叉产出目标平台的单文件可执行程序（需保证目标运行时与构建器 `PHPRS_INDEX_ABI_HASH` 一致，否则运行期会自动回退到包内源码编译）。
+2. **进一步压缩底座体积（18 MiB → <10 MiB 级）**：目前 `php-rs-runtime` 仍静态链接完整的 `php-parser`（`lrpar` LR(1) 状态表）和 `php-engine` 编译器（用于兜底 `eval()` / 动态 `include` / 未预编译文件）。若后续提供“纯 AOT 无编译器”模式（禁用 `eval`/动态源码编译，仅保留 VM 执行器），底座体积还可进一步腰斩。
+3. **跨平台构建**：配合 `--runtime <target-os-php-rs-runtime>`，可在 macOS/Linux 上交叉产出目标平台的单文件可执行程序（需保证目标运行时与构建器 `PHPRS_INDEX_ABI_HASH` 一致，否则运行期会自动回退到包内源码编译）。

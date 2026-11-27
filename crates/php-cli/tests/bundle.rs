@@ -182,3 +182,64 @@ echo 'argv=', implode(' ', array_slice($argv, 1)), "\n";
     );
     assert!(info_out.contains("Assets:        2"), "info:\n{info_out}");
 }
+
+#[test]
+fn minimal_runtime_stub_executes_single_file_binary_when_built() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let runtime_bin = workspace_root.join("target/runtime/php-rs-runtime");
+    if !runtime_bin.is_file() {
+        return;
+    }
+
+    let src_dir = tempfile::tempdir().unwrap();
+    let root = src_dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/Greeter.php"),
+        "<?php\nnamespace Mini;\nclass Greeter { public static function hi(string $w): string { return 'mini:' . strtoupper($w); } }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("entry.php"),
+        "<?php\necho \\Mini\\Greeter::hi($argv[1] ?? 'world'), '|ext_gd=', (extension_loaded('gd') ? '1' : '0'), \"\\n\";\n",
+    )
+    .unwrap();
+
+    let deploy = tempfile::tempdir().unwrap();
+    let out_bin = deploy.path().join("mini_app");
+    let build = Command::new(php_rs_bin())
+        .args([
+            "build",
+            "--bundle",
+            root.join("entry.php").to_str().unwrap(),
+            "--minimal",
+            "--scan",
+            root.join("src").to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "--ext",
+            "Core,standard,json,pcre",
+            "-o",
+            out_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build --minimal failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    drop(src_dir);
+
+    let run = Command::new(&out_bin).arg("rust").output().unwrap();
+    assert!(
+        run.status.success(),
+        "minimal binary failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "mini:RUST|ext_gd=0\n");
+}

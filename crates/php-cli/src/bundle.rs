@@ -223,6 +223,7 @@ fn print_usage() {
            --eager <file>             Mark a side-effect file to run eagerly at startup (repeatable)\n    \
            -j, --jobs <N>             Parallel worker threads for AOT precompilation\n    \
            --runtime <path>           Custom php-rs executable to append payload to\n    \
+           --minimal                  Auto-locate slim `php-rs-runtime` stub for compact binaries\n    \
            -q, --quiet                Suppress summary output\n  \
          php-rs run <app.prx> [args...]\n  \
          php-rs bundle info <file.prx | bundled-executable>"
@@ -252,6 +253,7 @@ fn run_build(args: &[String]) -> ExitCode {
     let mut ini_defaults: Vec<(String, String)> = Vec::new();
     let mut policy_path: Option<PathBuf> = None;
     let mut runtime_override: Option<PathBuf> = None;
+    let mut use_minimal_runtime = false;
     let mut excludes: Vec<String> = vec![".git".to_string(), "node_modules".to_string()];
     let mut use_composer = false;
     let mut include_dev = true;
@@ -375,6 +377,7 @@ fn run_build(args: &[String]) -> ExitCode {
                 };
                 runtime_override = Some(PathBuf::from(v));
             }
+            "--minimal" => use_minimal_runtime = true,
             "--composer" => use_composer = true,
             "--no-dev" => include_dev = false,
             "-q" | "--quiet" => quiet = true,
@@ -701,6 +704,17 @@ fn run_build(args: &[String]) -> ExitCode {
 
     let runtime_exe = match runtime_override {
         Some(p) => p,
+        None if use_minimal_runtime => match locate_minimal_runtime() {
+            Some(p) => p,
+            None => {
+                eprintln!(
+                    "Unable to locate `php-rs-runtime`. Build it first with:\n  \
+                     cargo build --profile runtime -p php-runtime\n\
+                     or pass --runtime /path/to/php-rs-runtime"
+                );
+                return ExitCode::from(1);
+            }
+        },
         None => match std::env::current_exe() {
             Ok(p) => p,
             Err(e) => {
@@ -759,6 +773,31 @@ fn run_build(args: &[String]) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+fn locate_minimal_runtime() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("PHPRS_RUNTIME_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let bin_dir = exe.parent()?;
+    // 1. Sibling binary next to `php-rs` (e.g. installed `/usr/local/bin/php-rs-runtime`)
+    let sibling = bin_dir.join("php-rs-runtime");
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    // 2. Workspace target profiles (`target/runtime/php-rs-runtime`, `target/release/...`, `target/debug/...`)
+    let target_dir = bin_dir.parent()?;
+    for profile in ["runtime", "release", "debug"] {
+        let candidate = target_dir.join(profile).join("php-rs-runtime");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn collect_all_files(dir: &Path, excludes: &[String], out: &mut Vec<PathBuf>) {

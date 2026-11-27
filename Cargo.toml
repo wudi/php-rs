@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/php-lexer", "crates/php-ast", "crates/php-parser", "crates/php-cli", "crates/php-engine", "crates/php-ls"]
+members = ["crates/php-lexer", "crates/php-ast", "crates/php-parser", "crates/php-cli", "crates/php-engine", "crates/php-ls", "crates/php-runtime"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,3 +21,12 @@ codegen-units = 1
 # Retain the historical benchmark profile name with the production settings.
 [profile.dist]
 inherits = "release"
+
+# Size-optimized standalone runtime stub profile for `php-rs-runtime`.
+[profile.runtime]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+strip = "symbols"
+panic = "abort"
+codegen-units = 1
