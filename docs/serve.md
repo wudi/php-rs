@@ -171,3 +171,4 @@ When `--metrics /metrics` is enabled, `GET /metrics` returns standard Prometheus
 - Concurrency, Keep-Alive, chunked body, router, health & preload isolation tests: [`crates/php-cli/tests/serve.rs`](../crates/php-cli/tests/serve.rs)
 - `SIGHUP` hot reload, fail-safe rollback, Prometheus `/metrics`, and `SIGTERM` drain tests: [`crates/php-cli/tests/serve_reload_metrics.rs`](../crates/php-cli/tests/serve_reload_metrics.rs)
 - Cross-worker shared memory store (`phprs_shared_*`): [`docs/shared-store.md`](shared-store.md)
+- Structured-concurrency async HTTP client pool (`phprs_http_*`): [`docs/http-pool.md`](http-pool.md)

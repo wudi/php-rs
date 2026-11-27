@@ -514,6 +514,8 @@ pub struct Vm {
     pub sandbox: Option<std::sync::Arc<crate::sandbox::SandboxPolicy>>,
     /// Optional process-shared cross-worker native memory store (`phprs_shared_*`).
     pub shared_store: Option<std::sync::Arc<crate::shared_store::SharedStore>>,
+    /// Optional process-shared Tokio async HTTP/1.1 Keep-Alive client pool (`phprs_http_*`).
+    pub http_pool: Option<std::sync::Arc<crate::http_pool::HttpPool>>,
     /// Per-`FileId` state for `symbol_index`: 0 = unloaded, 1 = loading,
     /// 2 = loaded, 3 = failed.
     pub(crate) index_file_state: Vec<u8>,
@@ -616,6 +618,7 @@ impl crate::compile::CompileEnv for Env<'_> {
         self.vm.functions.contains_key(lcname)
             || self.vm.builtin_fns.contains_key(lcname)
             || (self.vm.shared_store.is_some() && crate::shared_store::is_shared_fn(lcname))
+            || (self.vm.http_pool.is_some() && crate::http_pool::is_http_pool_fn(lcname))
     }
     fn function_is_builtin(&self, lcname: &[u8]) -> bool {
         // Dedicated opcodes implement bundled PHP semantics, not arbitrary
@@ -637,6 +640,7 @@ impl crate::compile::CompileEnv for Env<'_> {
             None => {
                 self.vm.builtin_fns.contains_key(lcname)
                     || (self.vm.shared_store.is_some() && crate::shared_store::is_shared_fn(lcname))
+                    || (self.vm.http_pool.is_some() && crate::http_pool::is_http_pool_fn(lcname))
             }
         }
     }
@@ -852,6 +856,7 @@ impl Vm {
             prx_bundle: None,
             sandbox: None,
             shared_store: None,
+            http_pool: None,
             index_file_state: Vec::new(),
             index_eager_done: false,
             nested_ret: Zval::Null,
@@ -959,6 +964,10 @@ impl Vm {
         self.shared_store = Some(store);
     }
 
+    pub fn set_http_pool(&mut self, pool: std::sync::Arc<crate::http_pool::HttpPool>) {
+        self.http_pool = Some(pool);
+    }
+
     /// Get this VM's state for a loaded module. The returned handle can be
     /// cloned before callback reentry; shutdown invalidates all retained values.
     pub fn extension_state(
@@ -1008,6 +1017,13 @@ impl Vm {
         }
         if self.shared_store.is_some()
             && let Some(f) = crate::shared_store::make_shared_func(key)
+        {
+            let _persistent = crate::mem::pause();
+            self.functions.insert(ZStr::new(key.to_vec()), f.clone());
+            return Some(f);
+        }
+        if self.http_pool.is_some()
+            && let Some(f) = crate::http_pool::make_http_pool_func(key)
         {
             let _persistent = crate::mem::pause();
             self.functions.insert(ZStr::new(key.to_vec()), f.clone());

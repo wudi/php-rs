@@ -14,6 +14,7 @@ pub mod constexpr;
 pub mod extension;
 pub mod func;
 mod glob;
+pub mod http_pool;
 #[cfg(feature = "jit")]
 pub mod jit;
 pub mod mem;

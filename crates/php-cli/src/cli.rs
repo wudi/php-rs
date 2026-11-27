@@ -183,6 +183,10 @@ pub struct Cli {
     #[arg(long = "shared-store-mb", value_name = "MB")]
     pub shared_store_mb: Option<usize>,
 
+    /// Enable process-shared Tokio async HTTP/1.1 Keep-Alive client pool (phprs_http_*)
+    #[arg(long = "http-pool", action = ArgAction::SetTrue)]
+    pub http_pool: bool,
+
     /// Disable the built-in Cranelift Tier-1 native JIT compiler
     #[arg(long = "no-jit", action = ArgAction::SetTrue)]
     pub no_jit: bool,

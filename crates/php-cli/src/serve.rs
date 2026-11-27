@@ -76,6 +76,7 @@ pub struct ServeConfig {
     pub metrics_path: Option<String>,
     pub shared_store: bool,
     pub shared_store_mb: usize,
+    pub http_pool: bool,
     pub quiet: bool,
     pub ini: Vec<(String, String)>,
 }
@@ -99,6 +100,7 @@ impl Default for ServeConfig {
             metrics_path: None,
             shared_store: true,
             shared_store_mb: 64,
+            http_pool: true,
             quiet: false,
             ini: Vec::new(),
         }
@@ -143,6 +145,7 @@ fn print_usage() {
                --metrics <path>           Zero-VM Prometheus text metrics endpoint (e.g. /metrics)\n  \
                --shared-store-mb <MB>     Cross-worker shared memory store limit in MiB (default: 64)\n  \
                --no-shared-store          Disable cross-worker shared memory store (phprs_shared_*)\n  \
+               --no-http-pool             Disable async Tokio HTTP client pool (phprs_http_*)\n  \
            -q, --quiet                    Disable per-request access logs\n  \
            -h, --help                     Show this help message"
     );
@@ -275,6 +278,10 @@ fn run_cli(args: &[String], ini: Vec<(String, String)>) -> ExitCode {
                 cfg.shared_store = false;
                 Ok(())
             }
+            "--no-http-pool" => {
+                cfg.http_pool = false;
+                Ok(())
+            }
             "-q" | "--quiet" => {
                 cfg.quiet = true;
                 Ok(())
@@ -313,6 +320,9 @@ fn run_cli(args: &[String], ini: Vec<(String, String)>) -> ExitCode {
             eprintln!("PHP Fatal error: {err}");
             return ExitCode::from(1);
         }
+    }
+    if cfg.http_pool {
+        crate::configure_http_pool(true);
     }
 
     if !cfg.docroot.is_dir() {
@@ -709,6 +719,7 @@ struct SharedState {
     health_path: Option<Vec<u8>>,
     metrics_path: Option<Vec<u8>>,
     shared_store: Option<Arc<php_engine::shared_store::SharedStore>>,
+    http_pool: Option<Arc<php_engine::http_pool::HttpPool>>,
     quiet: bool,
     started_at: Instant,
     workers: usize,
@@ -861,6 +872,13 @@ impl AppServer {
         } else {
             None
         };
+        let http_pool = if cfg.http_pool {
+            Some(crate::http_pool().unwrap_or_else(|| {
+                Arc::new(php_engine::http_pool::HttpPool::with_default_config())
+            }))
+        } else {
+            None
+        };
         let shared = Arc::new(SharedState {
             host,
             port: local_addr.port(),
@@ -871,6 +889,7 @@ impl AppServer {
             health_path: cfg.health_path.as_ref().map(|s| s.as_bytes().to_vec()),
             metrics_path: cfg.metrics_path.as_ref().map(|s| s.as_bytes().to_vec()),
             shared_store,
+            http_pool,
             quiet: cfg.quiet,
             started_at: Instant::now(),
             workers: cfg.workers,
@@ -1578,6 +1597,30 @@ fn format_prometheus_metrics(shared: &SharedState, active_conns: u64) -> String 
         );
     }
 
+    // Async Tokio HTTP client pool metrics (when enabled)
+    if let Some(pool) = &shared.http_pool {
+        let st = pool.stats();
+        let _ = writeln!(
+            out,
+            "# HELP phprs_http_pool_requests_total Total outbound HTTP requests via phprs_http_*.\n\
+             # TYPE phprs_http_pool_requests_total counter\n\
+             phprs_http_pool_requests_total {}\n\
+             # HELP phprs_http_pool_reused_total Outbound HTTP requests reusing a pooled Keep-Alive connection.\n\
+             # TYPE phprs_http_pool_reused_total counter\n\
+             phprs_http_pool_reused_total {}\n\
+             # HELP phprs_http_pool_new_connections_total New outbound TCP/TLS connections dialed.\n\
+             # TYPE phprs_http_pool_new_connections_total counter\n\
+             phprs_http_pool_new_connections_total {}\n\
+             # HELP phprs_http_pool_errors_total Outbound HTTP transport errors and timeouts.\n\
+             # TYPE phprs_http_pool_errors_total counter\n\
+             phprs_http_pool_errors_total {}\n\
+             # HELP phprs_http_pool_idle_connections Current idle Keep-Alive connections in the pool.\n\
+             # TYPE phprs_http_pool_idle_connections gauge\n\
+             phprs_http_pool_idle_connections {}",
+            st.requests, st.reused, st.new_conns, st.errors, st.idle_conns
+        );
+    }
+
     out
 }
 
@@ -1724,6 +1767,9 @@ fn build_request_vm(
     let mut vm = build_vm(shared.ini.clone(), "cli-server");
     if let Some(store) = &shared.shared_store {
         vm.set_shared_store(store.clone());
+    }
+    if let Some(pool) = &shared.http_pool {
+        vm.set_http_pool(pool.clone());
     }
     if vm.ini_on(b"expose_php") {
         vm.headers.push(

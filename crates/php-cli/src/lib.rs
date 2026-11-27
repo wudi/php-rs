@@ -33,6 +33,10 @@ static SANDBOX_POLICY: std::sync::OnceLock<std::sync::Arc<php_engine::sandbox::S
 static SHARED_STORE: std::sync::OnceLock<std::sync::Arc<php_engine::shared_store::SharedStore>> =
     std::sync::OnceLock::new();
 
+// Process-wide Tokio async HTTP/1.1 Keep-Alive client pool (`phprs_http_*`).
+static HTTP_POOL: std::sync::OnceLock<std::sync::Arc<php_engine::http_pool::HttpPool>> =
+    std::sync::OnceLock::new();
+
 // Process-wide JIT override from CLI (`--no-jit`, `--jit-stats`).
 static JIT_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static JIT_STATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -163,6 +167,7 @@ pub(crate) fn prepare_preload(
         load_symbol_index(&mut boot);
         load_sandbox(&mut boot);
         load_shared_store(&mut boot);
+        load_http_pool(&mut boot);
         apply_jit_config(&mut boot);
         php_engine::builtins::errfuncs::startup_ini_finish(&mut boot);
         boot.capture_output();
@@ -328,6 +333,28 @@ pub(crate) fn load_shared_store(vm: &mut php_engine::Vm) {
     }
 }
 
+pub fn configure_http_pool(enabled: bool) {
+    let env_enabled = std::env::var("PHPRS_HTTP_POOL")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !enabled && !env_enabled {
+        return;
+    }
+    let _ = HTTP_POOL.set(std::sync::Arc::new(
+        php_engine::http_pool::HttpPool::with_default_config(),
+    ));
+}
+
+pub fn http_pool() -> Option<std::sync::Arc<php_engine::http_pool::HttpPool>> {
+    HTTP_POOL.get().cloned()
+}
+
+pub(crate) fn load_http_pool(vm: &mut php_engine::Vm) {
+    if let Some(pool) = HTTP_POOL.get() {
+        vm.set_http_pool(pool.clone());
+    }
+}
+
 pub fn configure_symbol_index(explicit: Option<&str>) -> Result<(), String> {
     let path = match explicit {
         Some(p) if !p.is_empty() => p.to_string(),
@@ -430,6 +457,7 @@ pub fn build_vm(ini: &[(String, String)]) -> php_engine::Vm {
     load_symbol_index(&mut vm);
     load_sandbox(&mut vm);
     load_shared_store(&mut vm);
+    load_http_pool(&mut vm);
     apply_jit_config(&mut vm);
     // Zend applies ini values in registration order, not in `-d` order:
     // max_memory_limit is registered just before memory_limit and caps it,
