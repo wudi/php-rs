@@ -470,6 +470,13 @@ impl ZArray {
         }
     }
 
+    /// True when the array is packed with no tombstone holes (`data[0..len]` maps keys `0..len`).
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn is_dense_packed(&self) -> bool {
+        self.index.is_none() && (self.n_live as usize) == self.data.len()
+    }
+
     /// Infer the scalar element type of a non-empty packed array from its first live slot.
     #[cfg(feature = "jit")]
     pub(crate) fn jit_packed_sample_scalar(&self) -> Option<crate::jit::ScalarTy> {

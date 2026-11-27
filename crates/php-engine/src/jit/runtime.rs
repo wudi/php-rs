@@ -1,4 +1,4 @@
-//! VM runtime trampolines for Tier-1 / Tier-2 JIT function calls and loop OSR.
+//! VM runtime trampolines for Tier-1 / Tier-2 / Tier-3 JIT function calls and loop OSR.
 
 use std::rc::Rc;
 
@@ -6,11 +6,12 @@ use smallvec::SmallVec;
 
 use crate::func::{Func, acc};
 use crate::opcode::{OpArray, Operand};
+use crate::vm::iter::FeIter;
 use crate::vm::{Call, Frame, Vm, fflags};
 use crate::zval::Zval;
 
 use super::{
-    CompiledFunc, CompiledLoop, FUNC_JIT_THRESHOLD, FuncJitState, JitCtx, JitRuntime,
+    CompiledFunc, CompiledLoop, FUNC_JIT_THRESHOLD, FuncJitState, JitCtx, JitIterBuf, JitRuntime,
     LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS, STATUS_DEOPT,
     STATUS_FALLBACK_ENTRY, STATUS_OK, ValTy,
 };
@@ -33,7 +34,6 @@ impl Vm {
     }
 
     /// Attempt Loop-Region OSR on a taken backward jump (`backedge_ip -> header_ip`).
-    /// Returns `true` if native JIT code ran (updating `frames[fi].ip` and slots).
     pub(crate) fn try_jit_loop(
         &mut self,
         fi: usize,
@@ -90,7 +90,9 @@ impl Vm {
                 header_ip,
                 backedge_ip,
                 &self.frames[fi].slots,
+                &self.frames[fi].iters,
                 frame_scope,
+                &self.functions,
             );
             let res = plan.and_then(|p| {
                 self.ensure_jit_runtime()
@@ -120,13 +122,41 @@ impl Vm {
             return false;
         };
 
-        // 3. Entry guard: unbox live-in scalars, pin packed arrays (COW-separating written ones
-        // once before entering JIT), and verify live objects match expected ClassIds.
+        // 3. Entry guard: verify scalars, packed arrays, objects, and live foreach iterators.
         let mut buf = [0i64; MAX_JIT_SLOTS];
+        let mut ctx = JitCtx::new(
+            crate::builtins::pcntl::interrupt_flag_ptr(),
+            self.timer.expired_flag_ptr(),
+            0,
+        );
         {
-            let slots = &mut self.frames[fi].slots;
-            // Pre-verify all entry invariants before any COW separation!
+            let frame = &mut self.frames[fi];
+            // Check live foreach iterators first (before any COW separation).
+            for (iid, fi_meta) in cl.fe_iters.iter().enumerate() {
+                if fi_meta.arr_php_slot.is_none() {
+                    let Some((_, FeIter::Arr { arr, pos })) = frame
+                        .iters
+                        .iter()
+                        .find(|(s, _)| *s == fi_meta.iter_tmp_slot)
+                    else {
+                        return false;
+                    };
+                    if !arr.is_dense_packed() {
+                        return false;
+                    }
+                    ctx.iters[iid] = JitIterBuf {
+                        arr: Rc::as_ptr(arr),
+                        pos: *pos as i64,
+                        len: arr.len() as i64,
+                    };
+                }
+            }
+
+            let slots = &mut frame.slots;
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
+                if matches!(ty, ValTy::FeIter(_)) {
+                    continue;
+                }
                 let Some(val) = slots.get(php_slot as usize) else {
                     return false;
                 };
@@ -145,6 +175,9 @@ impl Vm {
                             if !rc.is_packed() {
                                 return false;
                             }
+                            if (cl.dense_arr_mask & (1u64 << idx)) != 0 && !rc.is_dense_packed() {
+                                return false;
+                            }
                         }
                         ValTy::Obj(expected_cid) => {
                             let Zval::Obj(o) = val else {
@@ -155,12 +188,12 @@ impl Vm {
                             }
                             buf[idx] = (&**o as *const crate::object::ZObject) as usize as i64;
                         }
+                        ValTy::FeIter(_) => {}
                     }
                 } else if (cl.written_mask & (1u64 << idx)) != 0 && val.is_ref() {
                     return false;
                 }
             }
-            // Now populate array pointers (calling `Rc::make_mut` once for mutated arrays).
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
                 if (cl.live_in_mask & (1u64 << idx)) != 0 && matches!(ty, ValTy::PackedArr(_)) {
                     let Zval::Arr(rc) = &mut slots[php_slot as usize] else {
@@ -177,13 +210,8 @@ impl Vm {
         }
 
         // 4. Execute native loop code.
-        let mut ctx = JitCtx::new(
-            crate::builtins::pcntl::interrupt_flag_ptr(),
-            self.timer.expired_flag_ptr(),
-            0,
-        );
-        // SAFETY: `buf` has space for `MAX_JIT_SLOTS` i64s; all pinned `ZArray`/`ZObject`
-        // slots remain live and immovable in `self.frames[fi].slots` across the call.
+        // SAFETY: `buf` has space for `MAX_JIT_SLOTS` i64s; all pinned `ZArray`/`ZObject`/
+        // `FeIter::Arr` handles remain live and immovable in `self.frames[fi]` across the call.
         let target_ip = unsafe { (cl.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
 
         if let Some(rt) = self.jit_runtime.as_deref_mut() {
@@ -193,7 +221,7 @@ impl Vm {
             }
         }
 
-        // 5. Write back modified / valid scalar slots and advance IP.
+        // 5. Write back modified / valid scalar slots and sync foreach iterator positions.
         let valid_mask = cl.valid_mask_for_ip(target_ip);
         let write_mask = if ctx.status == STATUS_OK {
             valid_mask & cl.written_mask
@@ -201,12 +229,41 @@ impl Vm {
             valid_mask
         };
         {
-            let slots = &mut self.frames[fi].slots;
+            let frame = &mut self.frames[fi];
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
                 if (write_mask & (1u64 << idx)) != 0
                     && let ValTy::Scalar(s) = ty
                 {
-                    slots[php_slot as usize] = s.decode_zval(buf[idx]);
+                    frame.slots[php_slot as usize] = s.decode_zval(buf[idx]);
+                }
+            }
+            for (iid, fi_meta) in cl.fe_iters.iter().enumerate() {
+                let ib = ctx.iters[iid];
+                if fi_meta.arr_php_slot.is_none() {
+                    if let Some((_, FeIter::Arr { pos, .. })) = frame
+                        .iters
+                        .iter_mut()
+                        .find(|(s, _)| *s == fi_meta.iter_tmp_slot)
+                    {
+                        *pos = ib.pos.max(0) as usize;
+                    }
+                } else if !ib.arr.is_null()
+                    && let Some(arr_slot) = fi_meta.arr_php_slot
+                    && let Some(Zval::Arr(rc)) = frame.slots.get(arr_slot as usize)
+                {
+                    let new_it = FeIter::Arr {
+                        arr: rc.clone(),
+                        pos: ib.pos.max(0) as usize,
+                    };
+                    if let Some((_, slot_it)) = frame
+                        .iters
+                        .iter_mut()
+                        .find(|(s, _)| *s == fi_meta.iter_tmp_slot)
+                    {
+                        *slot_it = new_it;
+                    } else {
+                        frame.iters.push((fi_meta.iter_tmp_slot, new_it));
+                    }
                 }
             }
         }
@@ -224,9 +281,7 @@ impl Vm {
         true
     }
 
-    /// Attempt whole-function Tier-1 / Tier-2 JIT execution for a user function call.
-    /// Returns `Some(ret_opt)` if handled (matching `do_call`'s return value),
-    /// or `None` to fall back cleanly to the interpreter.
+    /// Attempt whole-function Tier-1 / Tier-2 / Tier-3 JIT execution for a user function call.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_jit_function(
         &mut self,
@@ -262,11 +317,10 @@ impl Vm {
             return None;
         }
 
-        // Whole-function JIT accepts Scalar and PackedArr arguments.
         let mut arg_tys = SmallVec::<[ValTy; 8]>::new();
         for a in &call.args {
             let vt = ValTy::from_zval(a)?;
-            if matches!(vt, ValTy::Obj(_)) {
+            if matches!(vt, ValTy::Obj(_) | ValTy::FeIter(_)) {
                 return None;
             }
             arg_tys.push(vt);
@@ -308,7 +362,13 @@ impl Vm {
                     .functions
                     .get(&func.name.to_ascii_lowercase())
                     .is_some_and(|f| Rc::ptr_eq(f, func));
-            let plan = super::analyze::analyze_function(oa, func, &arg_tys, allow_self_call);
+            let plan = super::analyze::analyze_function(
+                oa,
+                func,
+                &arg_tys,
+                allow_self_call,
+                &self.functions,
+            );
             let res = plan.and_then(|p| {
                 self.ensure_jit_runtime()
                     .and_then(|rt| rt.compile_or_get_function(oa, oa_fp, &p))
@@ -342,9 +402,9 @@ impl Vm {
             }
         }
 
-        // 3. Unbox arguments / pin packed arrays (COW-separating any mutated array param).
+        // 3. Pre-verify all entry invariants before any COW separation.
         let mut buf = [0i64; MAX_JIT_SLOTS];
-        for (i, (a, &ty)) in call.args.iter_mut().zip(cf.param_tys.iter()).enumerate() {
+        for (i, (a, &ty)) in call.args.iter().zip(cf.param_tys.iter()).enumerate() {
             match ty {
                 ValTy::Scalar(s) => {
                     buf[i] = s.encode_zval(a)?;
@@ -356,14 +416,24 @@ impl Vm {
                     if !rc.is_packed() {
                         return None;
                     }
-                    let ptr = if (cf.arr_write_mask & (1u64 << i)) != 0 {
-                        Rc::make_mut(rc) as *mut crate::array::ZArray as usize
-                    } else {
-                        Rc::as_ptr(rc) as usize
-                    };
-                    buf[i] = ptr as i64;
+                    if (cf.dense_arr_mask & (1u64 << i)) != 0 && !rc.is_dense_packed() {
+                        return None;
+                    }
                 }
-                ValTy::Obj(_) => return None,
+                ValTy::Obj(_) | ValTy::FeIter(_) => return None,
+            }
+        }
+        for (i, (a, &ty)) in call.args.iter_mut().zip(cf.param_tys.iter()).enumerate() {
+            if matches!(ty, ValTy::PackedArr(_)) {
+                let Zval::Arr(rc) = a else {
+                    return None;
+                };
+                let ptr = if (cf.arr_write_mask & (1u64 << i)) != 0 {
+                    Rc::make_mut(rc) as *mut crate::array::ZArray as usize
+                } else {
+                    Rc::as_ptr(rc) as usize
+                };
+                buf[i] = ptr as i64;
             }
         }
 
@@ -414,8 +484,6 @@ impl Vm {
             }
             STATUS_FALLBACK_ENTRY => None,
             STATUS_DEOPT => {
-                // Move incoming args (including any live packed arrays) into the frame first,
-                // then overwrite valid scalar slots from `buf`.
                 let mut slots = std::mem::take(&mut call.args);
                 slots.resize_with(oa.num_slots as usize, || Zval::Undef);
                 let valid_mask = cf.valid_mask_for_ip(ctx.resume_ip);
@@ -427,6 +495,22 @@ impl Vm {
                     }
                 }
                 let mut f = Frame::with_slots(func.clone(), Some(oa.clone()), slots);
+                // Reconstruct any active `foreach` iterators on the materialized frame.
+                for (iid, fi_meta) in cf.fe_iters.iter().enumerate() {
+                    let ib = ctx.iters[iid];
+                    if !ib.arr.is_null()
+                        && let Some(arr_slot) = fi_meta.arr_php_slot
+                        && let Some(Zval::Arr(rc)) = f.slots.get(arr_slot as usize)
+                    {
+                        f.iters.push((
+                            fi_meta.iter_tmp_slot,
+                            FeIter::Arr {
+                                arr: rc.clone(),
+                                pos: ib.pos.max(0) as usize,
+                            },
+                        ));
+                    }
+                }
                 f.ip = ctx.resume_ip;
                 f.num_args = cf.param_tys.len() as u32;
                 f.ret_op = ret;

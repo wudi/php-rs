@@ -1,4 +1,6 @@
-//! Cranelift SSA code generation for Tier-1 / Tier-2 JIT functions and OSR loops.
+//! Cranelift SSA code generation for Tier-1 / Tier-2 / Tier-3 JIT functions
+//! and OSR loops (scalars, packed arrays, packed foreach, typed objects,
+//! method inlining, and cross-function scalar CFG inlining).
 
 use std::collections::{HashMap, HashSet};
 
@@ -16,10 +18,12 @@ use crate::opcode::{Op, OpArray, Opcode, Operand};
 use crate::vm::paths::opcode_from_ext;
 use crate::zval::Zval;
 
-use super::analyze::{FuncPlan, InlinedMethodSite, LoopPlan, PropAccess, SelfCallSite, successors};
+use super::analyze::{
+    FuncPlan, InlinedFuncSite, InlinedMethodSite, LoopPlan, PropAccess, SelfCallSite, successors,
+};
 use super::{
-    CompiledFunc, CompiledLoop, FuncEntryFn, JIT_POLL_INTERVAL, JitCtx, LoopEntryFn, STATUS_DEOPT,
-    STATUS_FALLBACK_ENTRY, STATUS_OK, ScalarTy, ValTy,
+    CompiledFeIter, CompiledFunc, CompiledLoop, FuncEntryFn, JIT_POLL_INTERVAL, JitCtx, JitIterBuf,
+    LoopEntryFn, STATUS_DEOPT, STATUS_FALLBACK_ENTRY, STATUS_OK, ScalarTy, ValTy,
 };
 
 const OFF_PCNTL_PTR: i32 = std::mem::offset_of!(JitCtx, pcntl_interrupt) as i32;
@@ -28,6 +32,11 @@ const OFF_REC_LIMIT: i32 = std::mem::offset_of!(JitCtx, recursion_limit) as i32;
 const OFF_POLL_CD: i32 = std::mem::offset_of!(JitCtx, poll_countdown) as i32;
 const OFF_STATUS: i32 = std::mem::offset_of!(JitCtx, status) as i32;
 const OFF_RESUME_IP: i32 = std::mem::offset_of!(JitCtx, resume_ip) as i32;
+const OFF_ITERS_BASE: i32 = std::mem::offset_of!(JitCtx, iters) as i32;
+const ITER_STRIDE: i32 = std::mem::size_of::<JitIterBuf>() as i32;
+const ITER_OFF_ARR: i32 = std::mem::offset_of!(JitIterBuf, arr) as i32;
+const ITER_OFF_POS: i32 = std::mem::offset_of!(JitIterBuf, pos) as i32;
+const ITER_OFF_LEN: i32 = std::mem::offset_of!(JitIterBuf, len) as i32;
 
 #[inline]
 fn cl_scalar_type(ty: ScalarTy) -> Type {
@@ -43,10 +52,20 @@ fn cl_val_type(ty: ValTy, ptr_ty: Type) -> Type {
     match ty {
         ValTy::Scalar(s) => cl_scalar_type(s),
         ValTy::PackedArr(_) | ValTy::Obj(_) => ptr_ty,
+        ValTy::FeIter(_) => types::I64,
     }
 }
 
-/// Imported Cranelift `FuncRef`s for Tier-2 C-ABI array & object helpers.
+/// SSA register triplet for one active packed `foreach` iterator.
+#[derive(Clone, Copy)]
+struct IterVars {
+    arr: Variable,
+    pos: Variable,
+    len: Variable,
+    elem_ty: ScalarTy,
+}
+
+/// Imported Cranelift `FuncRef`s for Tier-2 / Tier-3 C-ABI helpers.
 #[derive(Clone, Copy)]
 struct HelperRefs {
     arr_len: FuncRef,
@@ -151,6 +170,72 @@ impl HelperRefs {
     }
 }
 
+fn init_iter_vars(
+    b: &mut FunctionBuilder<'_>,
+    fe_iters: &[CompiledFeIter],
+    ctx_ptr: Value,
+    ptr_ty: Type,
+) -> Vec<IterVars> {
+    let mut out = Vec::with_capacity(fe_iters.len());
+    for (iid, fi) in fe_iters.iter().enumerate() {
+        let arr = b.declare_var(ptr_ty);
+        let pos = b.declare_var(types::I64);
+        let len = b.declare_var(types::I64);
+        if fi.arr_php_slot.is_none() {
+            let base = OFF_ITERS_BASE + (iid as i32) * ITER_STRIDE;
+            let a = b.ins().load(
+                ptr_ty,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                base + ITER_OFF_ARR,
+            );
+            let p = b.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                base + ITER_OFF_POS,
+            );
+            let l = b.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                base + ITER_OFF_LEN,
+            );
+            b.def_var(arr, a);
+            b.def_var(pos, p);
+            b.def_var(len, l);
+        } else {
+            let z_ptr = b.ins().iconst(ptr_ty, 0);
+            let z_i64 = b.ins().iconst(types::I64, 0);
+            b.def_var(arr, z_ptr);
+            b.def_var(pos, z_i64);
+            b.def_var(len, z_i64);
+        }
+        out.push(IterVars {
+            arr,
+            pos,
+            len,
+            elem_ty: fi.elem_ty,
+        });
+    }
+    out
+}
+
+fn spill_iter_vars(b: &mut FunctionBuilder<'_>, iter_vars: &[IterVars], ctx_ptr: Value) {
+    for (iid, iv) in iter_vars.iter().enumerate() {
+        let base = OFF_ITERS_BASE + (iid as i32) * ITER_STRIDE;
+        let a = b.use_var(iv.arr);
+        let p = b.use_var(iv.pos);
+        let l = b.use_var(iv.len);
+        b.ins()
+            .store(MemFlagsData::trusted(), a, ctx_ptr, base + ITER_OFF_ARR);
+        b.ins()
+            .store(MemFlagsData::trusted(), p, ctx_ptr, base + ITER_OFF_POS);
+        b.ins()
+            .store(MemFlagsData::trusted(), l, ctx_ptr, base + ITER_OFF_LEN);
+    }
+}
+
 /// Compile a verified OSR loop region into native machine code.
 pub fn compile_loop(
     module: &mut JITModule,
@@ -188,7 +273,7 @@ pub fn compile_loop(
 
         let vars = declare_slot_vars(&mut b, &plan.slots, ptr_ty);
         for (idx, &(_php_slot, ty)) in plan.slots.iter().enumerate() {
-            if (plan.live_in_mask & (1u64 << idx)) != 0 {
+            if (plan.live_in_mask & (1u64 << idx)) != 0 && !matches!(ty, ValTy::FeIter(_)) {
                 let raw = b.ins().load(
                     types::I64,
                     MemFlagsData::trusted(),
@@ -202,6 +287,7 @@ pub fn compile_loop(
                 b.def_var(vars[idx], z);
             }
         }
+        let iter_vars = init_iter_vars(&mut b, &plan.fe_iters, ctx_ptr, ptr_ty);
 
         let countdown = b.declare_var(types::I64);
         let init_cd = b.ins().iconst(types::I64, JIT_POLL_INTERVAL);
@@ -224,6 +310,8 @@ pub fn compile_loop(
             slots: &plan.slots,
             slot_index: &plan.slot_index,
             vars: &vars,
+            iter_vars: &iter_vars,
+            fe_iter_index: &plan.fe_iter_index,
             ip_blocks: &ip_blocks,
             exit_blocks: &exit_blocks,
             ctx_ptr,
@@ -232,6 +320,7 @@ pub fn compile_loop(
             self_calls: &[],
             prop_accesses: &plan.prop_accesses,
             inlined_methods: &plan.inlined_methods,
+            inlined_funcs: &plan.inlined_funcs,
             ret_ty: None,
             ret_widen_float: false,
             is_recursive: false,
@@ -240,7 +329,7 @@ pub fn compile_loop(
 
         lowerer.lower_blocks(&plan.reachable)?;
 
-        // Normal exits: spill written scalar slots and return target_ip with STATUS_OK.
+        // Normal exits: spill written scalar slots + iterators and return target_ip with STATUS_OK.
         for &(exit_ip, valid_mask) in &plan.exits {
             let blk = exit_blocks[&exit_ip];
             b.switch_to_block(blk);
@@ -251,6 +340,7 @@ pub fn compile_loop(
                 &vars,
                 valid_mask & plan.written_mask,
             );
+            spill_iter_vars(&mut b, &iter_vars, ctx_ptr);
             let ok = b.ins().iconst(types::I32, STATUS_OK as i64);
             b.ins()
                 .store(MemFlagsData::trusted(), ok, ctx_ptr, OFF_STATUS);
@@ -260,7 +350,7 @@ pub fn compile_loop(
             b.ins().return_(&[tip]);
         }
 
-        // Cold deopt blocks: spill all valid scalar slots and return resume_ip with STATUS_DEOPT.
+        // Cold deopt blocks: spill all valid scalar slots + iterators and return resume_ip.
         for &(deopt_ip, blk) in &deopt_blocks {
             let mask = plan
                 .def_before
@@ -272,6 +362,7 @@ pub fn compile_loop(
             }
             b.switch_to_block(blk);
             spill_scalar_slots(&mut b, slots_ptr, &plan.slots, &vars, mask);
+            spill_iter_vars(&mut b, &iter_vars, ctx_ptr);
             let st = b.ins().iconst(types::I32, STATUS_DEOPT as i64);
             b.ins()
                 .store(MemFlagsData::trusted(), st, ctx_ptr, OFF_STATUS);
@@ -298,13 +389,15 @@ pub fn compile_loop(
         live_in_mask: plan.live_in_mask,
         written_mask: plan.written_mask,
         arr_write_mask: plan.arr_write_mask,
+        dense_arr_mask: plan.dense_arr_mask,
+        fe_iters: plan.fe_iters.clone(),
         exit_valid_masks: deopt_valid_masks,
         uses_objects: plan.uses_objects,
         entry_fn,
     })
 }
 
-/// Compile a verified scalar/array user function into native machine code.
+/// Compile a verified scalar/array/foreach user function into native machine code.
 pub fn compile_function(
     module: &mut JITModule,
     ctx: &mut Context,
@@ -370,6 +463,7 @@ fn compile_leaf_function(
                 b.def_var(vars[idx], z);
             }
         }
+        let iter_vars = init_iter_vars(&mut b, &plan.fe_iters, ctx_ptr, ptr_ty);
 
         let countdown = b.declare_var(types::I64);
         let init_cd = b.ins().iconst(types::I64, JIT_POLL_INTERVAL);
@@ -389,6 +483,8 @@ fn compile_leaf_function(
             slots: &plan.slots,
             slot_index: &plan.slot_index,
             vars: &vars,
+            iter_vars: &iter_vars,
+            fe_iter_index: &plan.fe_iter_index,
             ip_blocks: &ip_blocks,
             exit_blocks: &empty_exits,
             ctx_ptr,
@@ -397,6 +493,7 @@ fn compile_leaf_function(
             self_calls: &[],
             prop_accesses: &empty_props,
             inlined_methods: &[],
+            inlined_funcs: &plan.inlined_funcs,
             ret_ty: plan.ret_ty,
             ret_widen_float: plan.ret_widen_float,
             is_recursive: false,
@@ -412,6 +509,7 @@ fn compile_leaf_function(
             }
             b.switch_to_block(blk);
             spill_scalar_slots(&mut b, slots_ptr, &plan.slots, &vars, mask);
+            spill_iter_vars(&mut b, &iter_vars, ctx_ptr);
             let st = b.ins().iconst(types::I32, STATUS_DEOPT as i64);
             b.ins()
                 .store(MemFlagsData::trusted(), st, ctx_ptr, OFF_STATUS);
@@ -438,6 +536,8 @@ fn compile_leaf_function(
         is_recursive: false,
         slots: plan.slots.clone(),
         arr_write_mask: plan.arr_write_mask,
+        dense_arr_mask: plan.dense_arr_mask,
+        fe_iters: plan.fe_iters.clone(),
         deopt_valid_masks,
         uses_objects: plan.uses_objects,
         entry_fn,
@@ -535,6 +635,7 @@ fn compile_recursive_function(
         let ip_blocks = create_ip_blocks(&mut b, &plan.reachable);
         let empty_exits = HashMap::new();
         let empty_props = HashMap::new();
+        let empty_fe_idx = HashMap::new();
         b.ins().jump(ip_blocks[&0], &[]);
 
         let mut deopt_blocks: Vec<(u32, Block)> = Vec::new();
@@ -546,6 +647,8 @@ fn compile_recursive_function(
             slots: &plan.slots,
             slot_index: &plan.slot_index,
             vars: &vars,
+            iter_vars: &[],
+            fe_iter_index: &empty_fe_idx,
             ip_blocks: &ip_blocks,
             exit_blocks: &empty_exits,
             ctx_ptr,
@@ -554,6 +657,7 @@ fn compile_recursive_function(
             self_calls: &plan.self_calls,
             prop_accesses: &empty_props,
             inlined_methods: &[],
+            inlined_funcs: &[],
             ret_ty: plan.ret_ty,
             ret_widen_float: plan.ret_widen_float,
             is_recursive: true,
@@ -634,6 +738,8 @@ fn compile_recursive_function(
         is_recursive: true,
         slots: plan.slots.clone(),
         arr_write_mask: 0,
+        dense_arr_mask: 0,
+        fe_iters: Vec::new(),
         deopt_valid_masks: Vec::new(),
         uses_objects: false,
         entry_fn,
@@ -661,7 +767,7 @@ fn create_ip_blocks(b: &mut FunctionBuilder<'_>, reachable: &[usize]) -> HashMap
 
 fn zero_val(b: &mut FunctionBuilder<'_>, ty: ValTy, ptr_ty: Type) -> Value {
     match ty {
-        ValTy::Scalar(ScalarTy::Int) => b.ins().iconst(types::I64, 0),
+        ValTy::Scalar(ScalarTy::Int) | ValTy::FeIter(_) => b.ins().iconst(types::I64, 0),
         ValTy::Scalar(ScalarTy::Float) => b.ins().f64const(0.0),
         ValTy::Scalar(ScalarTy::Bool) => b.ins().iconst(types::I8, 0),
         ValTy::PackedArr(_) | ValTy::Obj(_) => b.ins().iconst(ptr_ty, 0),
@@ -678,7 +784,7 @@ fn zero_cl_val(b: &mut FunctionBuilder<'_>, ty: Type) -> Value {
 
 fn decode_val(b: &mut FunctionBuilder<'_>, raw: Value, ty: ValTy, ptr_ty: Type) -> Value {
     match ty {
-        ValTy::Scalar(ScalarTy::Int) => raw,
+        ValTy::Scalar(ScalarTy::Int) | ValTy::FeIter(_) => raw,
         ValTy::Scalar(ScalarTy::Float) => b.ins().bitcast(types::F64, MemFlagsData::new(), raw),
         ValTy::Scalar(ScalarTy::Bool) => b.ins().ireduce(types::I8, raw),
         ValTy::PackedArr(_) | ValTy::Obj(_) => {
@@ -738,6 +844,8 @@ struct Lowerer<'a, 'b> {
     slots: &'a [(u32, ValTy)],
     slot_index: &'a HashMap<u32, usize>,
     vars: &'a [Variable],
+    iter_vars: &'a [IterVars],
+    fe_iter_index: &'a HashMap<u32, usize>,
     ip_blocks: &'a HashMap<usize, Block>,
     exit_blocks: &'a HashMap<u32, Block>,
     ctx_ptr: Value,
@@ -746,6 +854,7 @@ struct Lowerer<'a, 'b> {
     self_calls: &'a [SelfCallSite],
     prop_accesses: &'a HashMap<usize, PropAccess>,
     inlined_methods: &'a [InlinedMethodSite],
+    inlined_funcs: &'a [InlinedFuncSite],
     ret_ty: Option<ScalarTy>,
     ret_widen_float: bool,
     is_recursive: bool,
@@ -1190,9 +1299,257 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.switch_to_block(ok);
     }
 
+    /// Inline an acyclic pure-scalar external helper function (full CFG with
+    /// branches & multiple `Return`s!) right at `do_fcall_ip`.
+    /// Any deopt inside the helper jumps to `site.init_ip` (0 side effects).
+    fn lower_inlined_func(&mut self, site: &InlinedFuncSite, call_result: Operand) -> Option<()> {
+        let c_oa = &site.callee_oa;
+        let c_plan = &site.plan;
+        let deopt_ip = site.init_ip;
+
+        // Declare fresh SSA variables for the callee's slots.
+        let c_vars: Vec<Variable> = c_plan
+            .slots
+            .iter()
+            .map(|&(_, ty)| self.b.declare_var(cl_val_type(ty, self.ptr_ty)))
+            .collect();
+        for (idx, &(php_slot, ty)) in c_plan.slots.iter().enumerate() {
+            if (php_slot as usize) < site.arg_ops.len() {
+                let (_, arg_op, _) = site.arg_ops[php_slot as usize];
+                let (v, _) = self.read_scalar(arg_op)?;
+                self.b.def_var(c_vars[idx], v);
+            } else {
+                let z = zero_val(self.b, ty, self.ptr_ty);
+                self.b.def_var(c_vars[idx], z);
+            }
+        }
+
+        // Create Cranelift blocks for each reachable IP in callee + one join block.
+        let c_blocks = create_ip_blocks(self.b, &c_plan.reachable);
+        let join_blk = self.b.create_block();
+        if let Some(rty) = c_plan.ret_ty {
+            self.b.append_block_param(join_blk, cl_scalar_type(rty));
+        }
+
+        self.b.ins().jump(c_blocks[&0], &[]);
+
+        let read_c = |this: &mut Self, o: Operand| -> Option<(Value, ScalarTy)> {
+            match o {
+                Operand::Const(c) => match c_oa.literals.get(c as usize)? {
+                    Zval::Long(n) => Some((this.b.ins().iconst(types::I64, *n), ScalarTy::Int)),
+                    Zval::Double(d) => Some((this.b.ins().f64const(*d), ScalarTy::Float)),
+                    Zval::Bool(v) => {
+                        Some((this.b.ins().iconst(types::I8, *v as i64), ScalarTy::Bool))
+                    }
+                    _ => None,
+                },
+                Operand::Cv(i) | Operand::Tmp(i) => {
+                    let idx = *c_plan.slot_index.get(&i)?;
+                    let ty = c_plan.slots[idx].1.as_scalar()?;
+                    Some((this.b.use_var(c_vars[idx]), ty))
+                }
+                _ => None,
+            }
+        };
+        let write_c = |this: &mut Self, o: Operand, val: Value| -> Option<()> {
+            match o {
+                Operand::Cv(i) | Operand::Tmp(i) => {
+                    let idx = *c_plan.slot_index.get(&i)?;
+                    this.b.def_var(c_vars[idx], val);
+                    Some(())
+                }
+                Operand::Unused => Some(()),
+                _ => None,
+            }
+        };
+
+        use Opcode::*;
+        for &cip in &c_plan.reachable {
+            self.b.switch_to_block(c_blocks[&cip]);
+            let cop = &c_oa.ops[cip];
+            let terminated = match cop.code {
+                Nop | Free | OpData | Recv | RecvInit => false,
+                Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr | BwXor | IsIdentical
+                | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller | IsSmallerOrEqual
+                | Spaceship => {
+                    let (a, aty) = read_c(self, cop.op1)?;
+                    let (b, bty) = read_c(self, cop.op2)?;
+                    let (r, _) = self.lower_binary(deopt_ip, cop.code, a, aty, b, bty)?;
+                    write_c(self, cop.result, r)?;
+                    false
+                }
+                BwNot => {
+                    let (a, _) = read_c(self, cop.op1)?;
+                    let r = self.b.ins().bnot(a);
+                    write_c(self, cop.result, r)?;
+                    false
+                }
+                Bool => {
+                    let (a, aty) = read_c(self, cop.op1)?;
+                    let r = self.to_bool(deopt_ip, a, aty);
+                    write_c(self, cop.result, r)?;
+                    false
+                }
+                BoolNot => {
+                    let (a, aty) = read_c(self, cop.op1)?;
+                    let t = self.to_bool(deopt_ip, a, aty);
+                    let one = self.b.ins().iconst(types::I8, 1);
+                    let r = self.b.ins().bxor(t, one);
+                    write_c(self, cop.result, r)?;
+                    false
+                }
+                Cast => {
+                    let (a, aty) = read_c(self, cop.op1)?;
+                    let r = match cop.ext {
+                        CAST_LONG => match aty {
+                            ScalarTy::Int => a,
+                            ScalarTy::Bool => self.b.ins().uextend(types::I64, a),
+                            ScalarTy::Float => return None,
+                        },
+                        CAST_DOUBLE => self.as_f64(a, aty),
+                        CAST_BOOL => self.to_bool(deopt_ip, a, aty),
+                        _ => return None,
+                    };
+                    write_c(self, cop.result, r)?;
+                    false
+                }
+                QmAssign | CopyTmp => {
+                    let (a, _) = read_c(self, cop.op1)?;
+                    write_c(self, cop.result, a)?;
+                    false
+                }
+                VerifyReturnType => {
+                    if !cop.op1.is_unused() {
+                        let (a, aty) = read_c(self, cop.op1)?;
+                        let dst_is_float = match cop.result {
+                            Operand::Cv(i) | Operand::Tmp(i) => {
+                                c_plan.slot_index.get(&i).is_some_and(|&idx| {
+                                    c_plan.slots[idx].1 == ValTy::Scalar(ScalarTy::Float)
+                                })
+                            }
+                            _ => false,
+                        };
+                        let r = if (c_plan.ret_widen_float || dst_is_float) && aty == ScalarTy::Int
+                        {
+                            self.b.ins().fcvt_from_sint(types::F64, a)
+                        } else {
+                            a
+                        };
+                        write_c(self, cop.result, r)?;
+                    }
+                    false
+                }
+                Assign => {
+                    let (v, _) = read_c(self, cop.op2)?;
+                    write_c(self, cop.op1, v)?;
+                    write_c(self, cop.result, v)?;
+                    false
+                }
+                AssignOp => {
+                    let (a, aty) = read_c(self, cop.op1)?;
+                    let (b, bty) = read_c(self, cop.op2)?;
+                    let (r, _) =
+                        self.lower_binary(deopt_ip, opcode_from_ext(cop.ext), a, aty, b, bty)?;
+                    write_c(self, cop.op1, r)?;
+                    write_c(self, cop.result, r)?;
+                    false
+                }
+                PreInc | PreDec | PostInc | PostDec => {
+                    let (a, aty) = read_c(self, cop.op1)?;
+                    let inc = matches!(cop.code, PreInc | PostInc);
+                    let next = match aty {
+                        ScalarTy::Int => {
+                            let one = self.b.ins().iconst(types::I64, 1);
+                            let (r, of) = if inc {
+                                self.b.ins().sadd_overflow(a, one)
+                            } else {
+                                self.b.ins().ssub_overflow(a, one)
+                            };
+                            self.guard_zero(deopt_ip, of);
+                            r
+                        }
+                        ScalarTy::Float => {
+                            let one = self.b.ins().f64const(1.0);
+                            if inc {
+                                self.b.ins().fadd(a, one)
+                            } else {
+                                self.b.ins().fsub(a, one)
+                            }
+                        }
+                        ScalarTy::Bool => return None,
+                    };
+                    write_c(self, cop.op1, next)?;
+                    let res = if matches!(cop.code, PreInc | PreDec) {
+                        next
+                    } else {
+                        a
+                    };
+                    write_c(self, cop.result, res)?;
+                    false
+                }
+                Jmp => {
+                    let dest = *c_blocks.get(&(cop.jmp as usize))?;
+                    self.b.ins().jump(dest, &[]);
+                    true
+                }
+                JmpZ | JmpNz => {
+                    let (a, aty) = read_c(self, cop.op1)?;
+                    let truthy = self.to_bool(deopt_ip, a, aty);
+                    let (then_ip, else_ip) = if cop.code == JmpNz {
+                        (cop.jmp as usize, cip + 1)
+                    } else {
+                        (cip + 1, cop.jmp as usize)
+                    };
+                    let t_blk = *c_blocks.get(&then_ip)?;
+                    let e_blk = *c_blocks.get(&else_ip)?;
+                    self.b.ins().brif(truthy, t_blk, &[], e_blk, &[]);
+                    true
+                }
+                JmpZEx | JmpNzEx => {
+                    let (a, aty) = read_c(self, cop.op1)?;
+                    let truthy = self.to_bool(deopt_ip, a, aty);
+                    write_c(self, cop.result, truthy)?;
+                    let (then_ip, else_ip) = if cop.code == JmpNzEx {
+                        (cop.jmp as usize, cip + 1)
+                    } else {
+                        (cip + 1, cop.jmp as usize)
+                    };
+                    let t_blk = *c_blocks.get(&then_ip)?;
+                    let e_blk = *c_blocks.get(&else_ip)?;
+                    self.b.ins().brif(truthy, t_blk, &[], e_blk, &[]);
+                    true
+                }
+                Return => {
+                    if let Some(rty) = c_plan.ret_ty {
+                        let (v, vty) = read_c(self, cop.op1)?;
+                        let v = if rty == ScalarTy::Float && vty == ScalarTy::Int {
+                            self.b.ins().fcvt_from_sint(types::F64, v)
+                        } else {
+                            v
+                        };
+                        self.b.ins().jump(join_blk, &[v.into()]);
+                    } else {
+                        self.b.ins().jump(join_blk, &[]);
+                    }
+                    true
+                }
+                _ => return None,
+            };
+            if !terminated {
+                let next_blk = *c_blocks.get(&(cip + 1))?;
+                self.b.ins().jump(next_blk, &[]);
+            }
+        }
+
+        self.b.switch_to_block(join_blk);
+        if c_plan.ret_ty.is_some() {
+            let rv = self.b.block_params(join_blk)[0];
+            self.write_operand(call_result, rv)?;
+        }
+        Some(())
+    }
+
     /// Inline a verified straight-line method body right at `do_fcall_ip`.
-    /// Any guard failure inside the method deopts to `site.init_ip` BEFORE
-    /// mutating the receiver object.
     fn lower_inlined_method(
         &mut self,
         site: &InlinedMethodSite,
@@ -1201,7 +1558,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let (obj_ptr, _) = self.read_val(site.obj_op)?;
         let deopt_ip = site.init_ip;
 
-        // Allocate fresh Cranelift SSA variables for the method's local slots.
         let m_vars: Vec<Variable> = site
             .local_slots
             .iter()
@@ -1443,10 +1799,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             .iter()
             .map(|sc| (sc.do_fcall_ip, sc))
             .collect();
-        let inlined_by_do: HashMap<usize, &InlinedMethodSite> = self
+        let inlined_m_by_do: HashMap<usize, &InlinedMethodSite> = self
             .inlined_methods
             .iter()
             .map(|m| (m.do_fcall_ip, m))
+            .collect();
+        let inlined_f_by_do: HashMap<usize, &InlinedFuncSite> = self
+            .inlined_funcs
+            .iter()
+            .map(|f| (f.do_fcall_ip, f))
             .collect();
         let skip_ips: HashSet<usize> = self
             .self_calls
@@ -1456,6 +1817,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             })
             .chain(self.inlined_methods.iter().flat_map(|m| {
                 std::iter::once(m.init_ip).chain(m.arg_ops.iter().map(|&(sip, _, _)| sip))
+            }))
+            .chain(self.inlined_funcs.iter().flat_map(|f| {
+                std::iter::once(f.init_ip).chain(f.arg_ops.iter().map(|&(sip, _, _)| sip))
             }))
             .collect();
 
@@ -1483,8 +1847,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.jump_to(ip, ip + 1)?;
                 continue;
             }
-            if let Some(site) = inlined_by_do.get(&ip) {
+            if let Some(site) = inlined_m_by_do.get(&ip) {
                 self.lower_inlined_method(site, op.result)?;
+                self.jump_to(ip, ip + 1)?;
+                continue;
+            }
+            if let Some(site) = inlined_f_by_do.get(&ip) {
+                self.lower_inlined_func(site, op.result)?;
                 self.jump_to(ip, ip + 1)?;
                 continue;
             }
@@ -1504,6 +1873,58 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         use Opcode::*;
         match op.code {
             Nop | Free | OpData | Recv | RecvInit => Some(false),
+            FeResetR => {
+                let Operand::Tmp(iter_slot) = op.result else {
+                    return None;
+                };
+                let iid = *self.fe_iter_index.get(&iter_slot)?;
+                let iv = self.iter_vars[iid];
+                let (arr_ptr, _) = self.read_val(op.op1)?;
+                let call = self.b.ins().call(self.helpers.arr_len, &[arr_ptr]);
+                let len = self.b.inst_results(call)[0];
+                let zero = self.b.ins().iconst(types::I64, 0);
+                self.b.def_var(iv.arr, arr_ptr);
+                self.b.def_var(iv.pos, zero);
+                self.b.def_var(iv.len, len);
+                let empty = self.b.ins().icmp_imm_s(IntCC::Equal, len, 0);
+                self.branch_on(ip, empty, op.jmp as usize, ip + 1)?;
+                Some(true)
+            }
+            FeFetchR => {
+                let Operand::Tmp(iter_slot) = op.op1 else {
+                    return None;
+                };
+                let iid = *self.fe_iter_index.get(&iter_slot)?;
+                let iv = self.iter_vars[iid];
+                let pos = self.b.use_var(iv.pos);
+                let len = self.b.use_var(iv.len);
+                let done = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, pos, len);
+                let body_blk = self.b.create_block();
+                let exit_blk = self.target_block(op.jmp as usize)?;
+                self.b.ins().brif(done, exit_blk, &[], body_blk, &[]);
+
+                self.b.switch_to_block(body_blk);
+                let arr_ptr = self.b.use_var(iv.arr);
+                // Deopt inside emit_arr_get preserves `iv.pos == pos` (un-incremented).
+                let val = self.emit_arr_get(ip, arr_ptr, pos, iv.elem_ty);
+                self.write_operand(op.op2, val)?;
+                if !op.result.is_unused() {
+                    self.write_operand(op.result, pos)?;
+                }
+                let next_pos = self.b.ins().iadd_imm_s(pos, 1);
+                self.b.def_var(iv.pos, next_pos);
+                self.jump_to(ip, ip + 1)?;
+                Some(true)
+            }
+            FeFree => {
+                if let Operand::Tmp(iter_slot) = op.op1
+                    && let Some(&iid) = self.fe_iter_index.get(&iter_slot)
+                {
+                    let null_ptr = self.b.ins().iconst(self.ptr_ty, 0);
+                    self.b.def_var(self.iter_vars[iid].arr, null_ptr);
+                }
+                Some(false)
+            }
             Count => {
                 let (arr_ptr, _) = self.read_val(op.op1)?;
                 let call = self.b.ins().call(self.helpers.arr_len, &[arr_ptr]);

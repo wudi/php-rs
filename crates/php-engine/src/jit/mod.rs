@@ -35,6 +35,9 @@ use xxhash_rust::xxh3::Xxh3;
 use crate::opcode::{OpArray, Operand};
 use crate::zval::Zval;
 
+/// Maximum number of active `foreach` iterators tracked in a single JIT unit.
+pub const MAX_JIT_ITERS: usize = 4;
+
 /// Maximum number of active slots tracked in a single JIT compilation unit.
 pub const MAX_JIT_SLOTS: usize = 64;
 
@@ -101,7 +104,7 @@ impl ScalarTy {
     }
 }
 
-/// Extended Tier-2 value type for a JIT-tracked PHP slot.
+/// Extended Tier-2 / Tier-3 value type for a JIT-tracked PHP slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum ValTy {
     Scalar(ScalarTy),
@@ -109,6 +112,8 @@ pub enum ValTy {
     PackedArr(ScalarTy),
     /// Pinned `*const ZObject` for an object with expected `ClassId`.
     Obj(u32),
+    /// Dense packed `foreach` iterator backed by `JitCtx::iters[iter_id]`.
+    FeIter(ScalarTy),
 }
 
 impl ValTy {
@@ -139,6 +144,28 @@ impl ValTy {
     }
 }
 
+/// Live dense-packed `foreach` iterator state shared between VM and JIT code.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JitIterBuf {
+    /// Pinned `*const ZArray` (null when this iterator slot is inactive).
+    pub arr: *const crate::array::ZArray,
+    /// Current dense element index (`0..=len`).
+    pub pos: i64,
+    /// Cached array length (`arr.len()`).
+    pub len: i64,
+}
+
+impl Default for JitIterBuf {
+    fn default() -> Self {
+        Self {
+            arr: std::ptr::null(),
+            pos: 0,
+            len: 0,
+        }
+    }
+}
+
 /// Shared execution context passed by pointer from the VM into JIT code.
 #[repr(C)]
 pub struct JitCtx {
@@ -154,6 +181,8 @@ pub struct JitCtx {
     pub status: u32,
     /// Target opcode IP for OSR exit or deopt resumption.
     pub resume_ip: u32,
+    /// Active packed `foreach` iterator states (`0..MAX_JIT_ITERS`).
+    pub iters: [JitIterBuf; MAX_JIT_ITERS],
 }
 
 impl JitCtx {
@@ -170,6 +199,7 @@ impl JitCtx {
             poll_countdown: JIT_POLL_INTERVAL as i32,
             status: STATUS_OK,
             resume_ip: 0,
+            iters: [JitIterBuf::default(); MAX_JIT_ITERS],
         }
     }
 }
@@ -181,6 +211,18 @@ pub type LoopEntryFn = unsafe extern "C" fn(*mut i64, *mut JitCtx) -> u32;
 /// Native entry signature for compiled functions:
 /// `(slots_buf, ctx) -> raw_return_bits`.
 pub type FuncEntryFn = unsafe extern "C" fn(*mut i64, *mut JitCtx) -> i64;
+
+/// Metadata for one packed `foreach` iterator tracked in `JitCtx::iters[iter_id]`.
+#[derive(Clone, Copy, Debug)]
+pub struct CompiledFeIter {
+    /// PHP TMP slot index of the iterator (`FeResetR.result` / `FeFetchR.op1`).
+    pub iter_tmp_slot: u32,
+    /// If created inside the JIT unit via `FeResetR $arr`, the PHP slot holding `$arr`;
+    /// `None` when the iterator was already live in `frame.iters` on OSR loop entry.
+    pub arr_php_slot: Option<u32>,
+    /// Expected scalar element type of the dense packed array.
+    pub elem_ty: ScalarTy,
+}
 
 /// A compiled OSR loop region.
 #[derive(Clone)]
@@ -196,6 +238,10 @@ pub struct CompiledLoop {
     /// Bitmask of `PackedArr` entries mutated via `AssignDim`/`AssignDimOp`
     /// (separated via `Rc::make_mut` once before entering JIT).
     pub arr_write_mask: u64,
+    /// Bitmask of `PackedArr` entries that must be dense packed (no holes).
+    pub dense_arr_mask: u64,
+    /// Packed `foreach` iterators bound to `JitCtx::iters[0..fe_iters.len()]`.
+    pub fe_iters: Vec<CompiledFeIter>,
     /// Per-target-ip bitmask of scalar slots valid to write back on exit/deopt.
     pub exit_valid_masks: Vec<(u32, u64)>,
     pub uses_objects: bool,
@@ -224,6 +270,10 @@ pub struct CompiledFunc {
     pub slots: Vec<(u32, ValTy)>,
     /// Bitmask of `PackedArr` slots mutated in-place inside the function.
     pub arr_write_mask: u64,
+    /// Bitmask of `PackedArr` parameter slots that must be dense packed (no holes).
+    pub dense_arr_mask: u64,
+    /// Packed `foreach` iterators bound to `JitCtx::iters[0..fe_iters.len()]`.
+    pub fe_iters: Vec<CompiledFeIter>,
     /// Per-deopt-ip bitmask of scalar slots valid to write back into a materialized frame.
     pub deopt_valid_masks: Vec<(u32, u64)>,
     pub uses_objects: bool,
@@ -470,7 +520,7 @@ impl JitRuntime {
     ) -> Option<Rc<CompiledFunc>> {
         let _pause = crate::mem::pause();
         if !plan.uses_objects {
-            let key = make_func_cache_key(oa_fp, &plan.param_tys);
+            let key = make_func_cache_key(oa_fp, &plan.param_tys, &plan.inlined_funcs);
             if let Some(hit) = persistent_lookup_func(key) {
                 self.stats.cache_hits += 1;
                 return Some(hit);
@@ -504,6 +554,7 @@ impl JitRuntime {
                 plan.backedge_ip,
                 &plan.slots,
                 plan.live_in_mask,
+                &plan.inlined_funcs,
             );
             if let Some(hit) = persistent_lookup_loop(key) {
                 self.stats.cache_hits += 1;
@@ -570,10 +621,17 @@ thread_local! {
     static WORKER_JIT: RefCell<Option<PersistentCache>> = const { RefCell::new(None) };
 }
 
-fn make_func_cache_key(oa_fp: u64, param_tys: &[ValTy]) -> PersistentKey {
+fn make_func_cache_key(
+    oa_fp: u64,
+    param_tys: &[ValTy],
+    inlined_funcs: &[analyze::InlinedFuncSite],
+) -> PersistentKey {
     let mut h = Xxh3::new();
     for &t in param_tys {
         hash_val_ty(t, &mut h);
+    }
+    for site in inlined_funcs {
+        h.update(&site.callee_fp.to_le_bytes());
     }
     PersistentKey {
         oa_fp,
@@ -588,6 +646,7 @@ fn make_loop_cache_key(
     backedge_ip: usize,
     slots: &[(u32, ValTy)],
     live_in_mask: u64,
+    inlined_funcs: &[analyze::InlinedFuncSite],
 ) -> PersistentKey {
     let mut h = Xxh3::new();
     for (idx, &(php_slot, ty)) in slots.iter().enumerate() {
@@ -595,6 +654,9 @@ fn make_loop_cache_key(
             h.update(&php_slot.to_le_bytes());
             hash_val_ty(ty, &mut h);
         }
+    }
+    for site in inlined_funcs {
+        h.update(&site.callee_fp.to_le_bytes());
     }
     let entry_tag = (1u64 << 63) | ((header_ip as u64) << 31) | (backedge_ip as u64);
     PersistentKey {
@@ -616,6 +678,9 @@ fn hash_val_ty(t: ValTy, h: &mut Xxh3) {
             h.update(&[7]);
             h.update(&cid.to_le_bytes());
         }
+        ValTy::FeIter(ScalarTy::Int) => h.update(&[8]),
+        ValTy::FeIter(ScalarTy::Float) => h.update(&[9]),
+        ValTy::FeIter(ScalarTy::Bool) => h.update(&[10]),
     }
 }
 
