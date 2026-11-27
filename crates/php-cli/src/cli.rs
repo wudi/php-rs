@@ -187,6 +187,14 @@ pub struct Cli {
     #[arg(long = "http-pool", action = ArgAction::SetTrue)]
     pub http_pool: bool,
 
+    /// Enable in-process asynchronous background PHP task queue (phprs_task_*)
+    #[arg(long = "tasks", action = ArgAction::SetTrue)]
+    pub tasks: bool,
+
+    /// Background PHP task worker threads (implies --tasks, default: 2)
+    #[arg(long = "task-workers", value_name = "N")]
+    pub task_workers: Option<usize>,
+
     /// Disable the built-in Cranelift Tier-1 native JIT compiler
     #[arg(long = "no-jit", action = ArgAction::SetTrue)]
     pub no_jit: bool,

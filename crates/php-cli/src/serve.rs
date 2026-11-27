@@ -77,6 +77,7 @@ pub struct ServeConfig {
     pub shared_store: bool,
     pub shared_store_mb: usize,
     pub http_pool: bool,
+    pub task_workers: usize,
     pub quiet: bool,
     pub ini: Vec<(String, String)>,
 }
@@ -101,6 +102,7 @@ impl Default for ServeConfig {
             shared_store: true,
             shared_store_mb: 64,
             http_pool: true,
+            task_workers: 2,
             quiet: false,
             ini: Vec::new(),
         }
@@ -146,6 +148,8 @@ fn print_usage() {
                --shared-store-mb <MB>     Cross-worker shared memory store limit in MiB (default: 64)\n  \
                --no-shared-store          Disable cross-worker shared memory store (phprs_shared_*)\n  \
                --no-http-pool             Disable async Tokio HTTP client pool (phprs_http_*)\n  \
+               --task-workers <N>         Background PHP task worker threads (default: 2, 0 disables)\n  \
+               --no-tasks                 Disable background PHP task queue (phprs_task_*)\n  \
            -q, --quiet                    Disable per-request access logs\n  \
            -h, --help                     Show this help message"
     );
@@ -282,6 +286,18 @@ fn run_cli(args: &[String], ini: Vec<(String, String)>) -> ExitCode {
                 cfg.http_pool = false;
                 Ok(())
             }
+            "--task-workers" => {
+                let raw = next_val(&mut i, a)?;
+                let n: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --task-workers value: '{raw}'"))?;
+                cfg.task_workers = n;
+                Ok(())
+            }
+            "--no-tasks" => {
+                cfg.task_workers = 0;
+                Ok(())
+            }
             "-q" | "--quiet" => {
                 cfg.quiet = true;
                 Ok(())
@@ -323,6 +339,12 @@ fn run_cli(args: &[String], ini: Vec<(String, String)>) -> ExitCode {
     }
     if cfg.http_pool {
         crate::configure_http_pool(true);
+    }
+    if cfg.task_workers > 0 {
+        if let Err(err) = crate::configure_task_queue(true, Some(cfg.task_workers)) {
+            eprintln!("PHP Fatal error: {err}");
+            return ExitCode::from(1);
+        }
     }
 
     if !cfg.docroot.is_dir() {
@@ -720,6 +742,7 @@ struct SharedState {
     metrics_path: Option<Vec<u8>>,
     shared_store: Option<Arc<php_engine::shared_store::SharedStore>>,
     http_pool: Option<Arc<php_engine::http_pool::HttpPool>>,
+    task_queue: Option<Arc<php_engine::task_queue::TaskQueue>>,
     quiet: bool,
     started_at: Instant,
     workers: usize,
@@ -879,6 +902,18 @@ impl AppServer {
         } else {
             None
         };
+        let task_queue = if cfg.task_workers > 0 {
+            Some(crate::task_queue().unwrap_or_else(|| {
+                Arc::new(php_engine::task_queue::TaskQueue::new(
+                    php_engine::task_queue::TaskQueueConfig {
+                        workers: cfg.task_workers,
+                        ..Default::default()
+                    },
+                ))
+            }))
+        } else {
+            None
+        };
         let shared = Arc::new(SharedState {
             host,
             port: local_addr.port(),
@@ -890,6 +925,7 @@ impl AppServer {
             metrics_path: cfg.metrics_path.as_ref().map(|s| s.as_bytes().to_vec()),
             shared_store,
             http_pool,
+            task_queue,
             quiet: cfg.quiet,
             started_at: Instant::now(),
             workers: cfg.workers,
@@ -1014,6 +1050,31 @@ impl AppServer {
             }
             return Err(err);
         }
+
+        // Start dedicated background PHP task workers (when enabled).
+        let mut task_pool = if let Some(tq) = self.shared.task_queue.clone() {
+            let docroot_path =
+                PathBuf::from(String::from_utf8_lossy(&self.shared.docroot).into_owned());
+            match crate::tasks::TaskWorkerPool::start(
+                tq,
+                self.cfg.task_workers,
+                self.shared.ini.clone(),
+                Some(docroot_path),
+                self.shared.shared_store.clone(),
+                self.shared.http_pool.clone(),
+            ) {
+                Ok(pool) => Some(pool),
+                Err(err) => {
+                    queue.close();
+                    for t in threads {
+                        let _ = t.join();
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
 
         let listen_fd = self.listener.as_raw_fd();
         let wake_fd = self.wake.read_fd;
@@ -1353,10 +1414,13 @@ impl AppServer {
                 .store(conns.len() as u64, Ordering::Relaxed);
         }
 
-        // Clean shutdown: wake all worker threads and join them.
+        // Clean shutdown: drain HTTP workers first, then drain background task workers.
         queue.close();
         for t in threads {
             let _ = t.join();
+        }
+        if let Some(mut pool) = task_pool.take() {
+            pool.shutdown();
         }
         Ok(())
     }
@@ -1395,8 +1459,18 @@ fn try_fast_path(
                 }
                 None => String::new(),
             };
+            let task_json = match &shared.task_queue {
+                Some(tq) => {
+                    let st = tq.stats();
+                    format!(
+                        ",\"task_queue\":{{\"workers\":{},\"pending\":{},\"delayed\":{},\"running\":{},\"completed\":{},\"failed\":{}}}",
+                        st.workers, st.pending, st.delayed, st.running, st.completed, st.failed
+                    )
+                }
+                None => String::new(),
+            };
             let body = format!(
-                "{{\"status\":\"ok\",\"workers\":{},\"requests\":{},\"active_connections\":{},\"keep_alive_reuses\":{},\"reload_generation\":{},\"reloads\":{},\"uptime_ms\":{}{}}}",
+                "{{\"status\":\"ok\",\"workers\":{},\"requests\":{},\"active_connections\":{},\"keep_alive_reuses\":{},\"reload_generation\":{},\"reloads\":{},\"uptime_ms\":{}{}{}}}",
                 shared.workers,
                 shared.requests_served.load(Ordering::Relaxed),
                 active_conns,
@@ -1404,7 +1478,8 @@ fn try_fast_path(
                 crate::reload_generation(),
                 shared.reloads_total.load(Ordering::Relaxed),
                 shared.started_at.elapsed().as_millis(),
-                shared_json
+                shared_json,
+                task_json
             );
             return Some(format_raw_response(
                 req.protocol,
@@ -1624,6 +1699,50 @@ fn format_prometheus_metrics(shared: &SharedState, active_conns: u64) -> String 
         );
     }
 
+    // Background PHP task queue metrics (when enabled)
+    if let Some(tq) = &shared.task_queue {
+        let st = tq.stats();
+        let _ = writeln!(
+            out,
+            "# HELP phprs_task_workers Configured background PHP task worker threads.\n\
+             # TYPE phprs_task_workers gauge\n\
+             phprs_task_workers {}\n\
+             # HELP phprs_task_pending Currently queued ready background tasks.\n\
+             # TYPE phprs_task_pending gauge\n\
+             phprs_task_pending {}\n\
+             # HELP phprs_task_delayed Currently scheduled delayed/retrying background tasks.\n\
+             # TYPE phprs_task_delayed gauge\n\
+             phprs_task_delayed {}\n\
+             # HELP phprs_task_running Currently executing background tasks.\n\
+             # TYPE phprs_task_running gauge\n\
+             phprs_task_running {}\n\
+             # HELP phprs_task_dispatched_total Total background tasks dispatched.\n\
+             # TYPE phprs_task_dispatched_total counter\n\
+             phprs_task_dispatched_total {}\n\
+             # HELP phprs_task_completed_total Total background tasks completed successfully.\n\
+             # TYPE phprs_task_completed_total counter\n\
+             phprs_task_completed_total {}\n\
+             # HELP phprs_task_failed_total Total background tasks permanently failed.\n\
+             # TYPE phprs_task_failed_total counter\n\
+             phprs_task_failed_total {}\n\
+             # HELP phprs_task_retried_total Total background task retry attempts scheduled.\n\
+             # TYPE phprs_task_retried_total counter\n\
+             phprs_task_retried_total {}\n\
+             # HELP phprs_task_cancelled_total Total pending/delayed background tasks cancelled.\n\
+             # TYPE phprs_task_cancelled_total counter\n\
+             phprs_task_cancelled_total {}",
+            st.workers,
+            st.pending,
+            st.delayed,
+            st.running,
+            st.dispatched,
+            st.completed,
+            st.failed,
+            st.retried,
+            st.cancelled
+        );
+    }
+
     out
 }
 
@@ -1773,6 +1892,9 @@ fn build_request_vm(
     }
     if let Some(pool) = &shared.http_pool {
         vm.set_http_pool(pool.clone());
+    }
+    if let Some(tq) = &shared.task_queue {
+        vm.set_task_queue(tq.clone());
     }
     if vm.ini_on(b"expose_php") {
         vm.headers.push(

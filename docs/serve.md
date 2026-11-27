@@ -172,3 +172,4 @@ When `--metrics /metrics` is enabled, `GET /metrics` returns standard Prometheus
 - `SIGHUP` hot reload, fail-safe rollback, Prometheus `/metrics`, and `SIGTERM` drain tests: [`crates/php-cli/tests/serve_reload_metrics.rs`](../crates/php-cli/tests/serve_reload_metrics.rs)
 - Cross-worker shared memory store (`phprs_shared_*`): [`docs/shared-store.md`](shared-store.md)
 - Structured-concurrency async HTTP client pool (`phprs_http_*`): [`docs/http-pool.md`](http-pool.md)
+- In-process asynchronous background PHP task queue (`phprs_task_*`): [`docs/task-queue.md`](task-queue.md)

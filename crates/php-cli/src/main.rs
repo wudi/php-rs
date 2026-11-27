@@ -73,6 +73,13 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     php_cli::configure_http_pool(cli.http_pool);
+    let task_queue_cfg = match php_cli::configure_task_queue(cli.tasks, cli.task_workers) {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            eprintln!("PHP Fatal error: {error}");
+            return ExitCode::from(1);
+        }
+    };
     php_cli::configure_jit(cli.no_jit, cli.jit_stats);
     let startup_ini: Vec<_> = seq
         .iter()
@@ -92,6 +99,24 @@ fn main() -> ExitCode {
             eprintln!("PHP Fatal error: Unable to initialize extensions: {error}");
             return ExitCode::from(254);
         }
+    };
+    let _task_pool = if let Some((queue, n_workers)) = task_queue_cfg {
+        match php_cli::tasks::TaskWorkerPool::start(
+            queue,
+            n_workers,
+            startup_ini.clone(),
+            std::env::current_dir().ok(),
+            php_cli::shared_store(),
+            php_cli::http_pool(),
+        ) {
+            Ok(pool) => Some(pool),
+            Err(error) => {
+                eprintln!("PHP Fatal error: {error}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
     };
 
     // Tear down PHP cycles after the execution VM has dropped, while module

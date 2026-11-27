@@ -9,6 +9,7 @@ pub mod mime_types;
 pub mod native;
 pub mod serve;
 pub mod server;
+pub mod tasks;
 pub mod worker;
 
 // Selected once by the CLI, shared read-only by worker VMs.
@@ -35,6 +36,10 @@ static SHARED_STORE: std::sync::OnceLock<std::sync::Arc<php_engine::shared_store
 
 // Process-wide Tokio async HTTP/1.1 Keep-Alive client pool (`phprs_http_*`).
 static HTTP_POOL: std::sync::OnceLock<std::sync::Arc<php_engine::http_pool::HttpPool>> =
+    std::sync::OnceLock::new();
+
+// Process-wide asynchronous background PHP task queue (`phprs_task_*`).
+static TASK_QUEUE: std::sync::OnceLock<std::sync::Arc<php_engine::task_queue::TaskQueue>> =
     std::sync::OnceLock::new();
 
 // Process-wide JIT override from CLI (`--no-jit`, `--jit-stats`).
@@ -155,6 +160,7 @@ pub(crate) fn prepare_preload(
         load_sandbox(&mut boot);
         load_shared_store(&mut boot);
         load_http_pool(&mut boot);
+        load_task_queue(&mut boot);
         apply_jit_config(&mut boot);
         php_engine::builtins::errfuncs::startup_ini_finish(&mut boot);
         boot.capture_output();
@@ -342,6 +348,49 @@ pub(crate) fn load_http_pool(vm: &mut php_engine::Vm) {
     }
 }
 
+pub fn configure_task_queue(
+    enabled: bool,
+    workers: Option<usize>,
+) -> Result<Option<(std::sync::Arc<php_engine::task_queue::TaskQueue>, usize)>, String> {
+    let env_enabled = std::env::var("PHPRS_TASKS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let env_workers = match std::env::var("PHPRS_TASK_WORKERS") {
+        Ok(raw) if !raw.is_empty() => {
+            let n: usize = raw
+                .parse()
+                .map_err(|_| format!("invalid PHPRS_TASK_WORKERS value: '{raw}'"))?;
+            Some(n)
+        }
+        _ => None,
+    };
+    let effective_workers = workers.or(env_workers);
+    if !enabled && !env_enabled && effective_workers.is_none() {
+        return Ok(None);
+    }
+    let n = effective_workers.unwrap_or(2);
+    if n == 0 {
+        return Ok(None);
+    }
+    let cfg = php_engine::task_queue::TaskQueueConfig {
+        workers: n,
+        ..Default::default()
+    };
+    let queue = std::sync::Arc::new(php_engine::task_queue::TaskQueue::new(cfg));
+    let _ = TASK_QUEUE.set(queue.clone());
+    Ok(Some((TASK_QUEUE.get().cloned().unwrap_or(queue), n)))
+}
+
+pub fn task_queue() -> Option<std::sync::Arc<php_engine::task_queue::TaskQueue>> {
+    TASK_QUEUE.get().cloned()
+}
+
+pub(crate) fn load_task_queue(vm: &mut php_engine::Vm) {
+    if let Some(queue) = TASK_QUEUE.get() {
+        vm.set_task_queue(queue.clone());
+    }
+}
+
 pub fn configure_symbol_index(explicit: Option<&str>) -> Result<(), String> {
     let path = match explicit {
         Some(p) if !p.is_empty() => p.to_string(),
@@ -445,6 +494,7 @@ pub fn build_vm(ini: &[(String, String)]) -> php_engine::Vm {
     load_sandbox(&mut vm);
     load_shared_store(&mut vm);
     load_http_pool(&mut vm);
+    load_task_queue(&mut vm);
     apply_jit_config(&mut vm);
     // Zend applies ini values in registration order, not in `-d` order:
     // max_memory_limit is registered just before memory_limit and caps it,

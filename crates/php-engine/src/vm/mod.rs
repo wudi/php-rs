@@ -516,6 +516,10 @@ pub struct Vm {
     pub shared_store: Option<std::sync::Arc<crate::shared_store::SharedStore>>,
     /// Optional process-shared Tokio async HTTP/1.1 Keep-Alive client pool (`phprs_http_*`).
     pub http_pool: Option<std::sync::Arc<crate::http_pool::HttpPool>>,
+    /// Optional process-shared asynchronous background task queue (`phprs_task_*`).
+    pub task_queue: Option<std::sync::Arc<crate::task_queue::TaskQueue>>,
+    /// Active background task `(id, payload)` when this VM is running inside a task worker.
+    pub current_task: Option<(u64, crate::shared_store::SharedVal)>,
     /// Per-`FileId` state for `symbol_index`: 0 = unloaded, 1 = loading,
     /// 2 = loaded, 3 = failed.
     pub(crate) index_file_state: Vec<u8>,
@@ -619,6 +623,7 @@ impl crate::compile::CompileEnv for Env<'_> {
             || self.vm.builtin_fns.contains_key(lcname)
             || (self.vm.shared_store.is_some() && crate::shared_store::is_shared_fn(lcname))
             || (self.vm.http_pool.is_some() && crate::http_pool::is_http_pool_fn(lcname))
+            || (self.vm.task_queue.is_some() && crate::task_queue::is_task_fn(lcname))
     }
     fn function_is_builtin(&self, lcname: &[u8]) -> bool {
         // Dedicated opcodes implement bundled PHP semantics, not arbitrary
@@ -641,6 +646,7 @@ impl crate::compile::CompileEnv for Env<'_> {
                 self.vm.builtin_fns.contains_key(lcname)
                     || (self.vm.shared_store.is_some() && crate::shared_store::is_shared_fn(lcname))
                     || (self.vm.http_pool.is_some() && crate::http_pool::is_http_pool_fn(lcname))
+                    || (self.vm.task_queue.is_some() && crate::task_queue::is_task_fn(lcname))
             }
         }
     }
@@ -857,6 +863,8 @@ impl Vm {
             sandbox: None,
             shared_store: None,
             http_pool: None,
+            task_queue: None,
+            current_task: None,
             index_file_state: Vec::new(),
             index_eager_done: false,
             nested_ret: Zval::Null,
@@ -968,6 +976,14 @@ impl Vm {
         self.http_pool = Some(pool);
     }
 
+    pub fn set_task_queue(&mut self, queue: std::sync::Arc<crate::task_queue::TaskQueue>) {
+        self.task_queue = Some(queue);
+    }
+
+    pub fn set_current_task(&mut self, id: u64, payload: crate::shared_store::SharedVal) {
+        self.current_task = Some((id, payload));
+    }
+
     /// Get this VM's state for a loaded module. The returned handle can be
     /// cloned before callback reentry; shutdown invalidates all retained values.
     pub fn extension_state(
@@ -1024,6 +1040,13 @@ impl Vm {
         }
         if self.http_pool.is_some()
             && let Some(f) = crate::http_pool::make_http_pool_func(key)
+        {
+            let _persistent = crate::mem::pause();
+            self.functions.insert(ZStr::new(key.to_vec()), f.clone());
+            return Some(f);
+        }
+        if self.task_queue.is_some()
+            && let Some(f) = crate::task_queue::make_task_func(key)
         {
             let _persistent = crate::mem::pause();
             self.functions.insert(ZStr::new(key.to_vec()), f.clone());
@@ -1806,6 +1829,11 @@ impl Vm {
     pub fn run_main_in_request(&mut self, path: &str) -> i32 {
         self.run_script_in_request(path, false);
         self.exit_status
+    }
+
+    /// Execute a PHP script file for a background task and capture its `return` value.
+    pub fn run_task_script(&mut self, path: &str) -> Option<Zval> {
+        self.run_script_in_request(path, true)
     }
 
     /// Initialize one request before compiling or executing PHP. A temporary
