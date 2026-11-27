@@ -466,7 +466,7 @@ pub(crate) fn lookup_cached(
 fn freeze_entry(
     recorder: &Recorder<'_>,
     file: &CompiledFile,
-    src: Vec<u8>,
+    src: &[u8],
     short_tags: bool,
 ) -> (Option<Entry>, usize) {
     crate::mem::measure_untracked(|| {
@@ -505,7 +505,7 @@ fn freeze_entry(
             .collect();
         Some(Entry {
             bindings,
-            source: src,
+            source: src.to_vec(),
             short_tags,
             template,
             reads,
@@ -540,7 +540,7 @@ pub(crate) fn compile_for_index(
             let exec_mode = classify_exec_mode(&file.main);
             // Index-cached entries are keyed by FileId (plus optional mtime check),
             // so we do not retain a duplicate copy of the raw PHP source bytes.
-            let (entry, _) = freeze_entry(&recorder, &file, Vec::new(), short_tags);
+            let (entry, _) = freeze_entry(&recorder, &file, &[], short_tags);
             entry.map(|entry| Arc::new(CompiledEntry { entry, exec_mode }))
         } else {
             None
@@ -569,7 +569,7 @@ pub(crate) fn compile(
     let result = crate::compile::compile(&recorder, prog, filename, src, false, short_tags);
     if let Ok((file, warnings)) = &result {
         if warnings.is_empty() && recorder.supported.get() && rtd == crate::compile::rtd_key() {
-            let (entry, bytes) = freeze_entry(&recorder, file, src.to_vec(), short_tags);
+            let (entry, bytes) = freeze_entry(&recorder, file, src, short_tags);
             if let Some(entry) = entry {
                 store(filename, Arc::new(entry), bytes);
             }
@@ -680,6 +680,40 @@ mod tests {
         assert!(lookup(name, src, false).is_none());
         run(&env, name, src, false).unwrap();
         assert!(!Arc::ptr_eq(&entry, &lookup(name, src, false).unwrap()));
+    }
+
+    #[cfg(feature = "heap-accounting-shadow")]
+    #[test]
+    fn retained_cache_source_bytes_do_not_change_request_accounting() {
+        let env = Env::default();
+        let small = b"<?php echo 1;";
+        let (ast, large) = {
+            let _metadata = crate::mem::pause();
+            // Initialize unrelated compiler/cache machinery before measuring.
+            drop(run(&env, b"cache-source-metadata-warm.php", small, false).unwrap());
+            let ast = php_parser::parse_with(small, false).unwrap();
+            let mut large = small.to_vec();
+            large.resize(128 * 1024, b' ');
+            (ast, large)
+        };
+        let trace = |name: &[u8], source: &[u8]| {
+            crate::mem::reset_request();
+            crate::mem::calibrate();
+            let (file, warnings) = compile(&env, &ast, name, source, false).unwrap();
+            assert!(warnings.is_empty());
+            let (live, observed) = crate::mem::accounting_comparison();
+            assert_eq!(live, observed);
+            drop(file);
+            let (released, observed) = crate::mem::accounting_comparison();
+            assert_eq!(released, observed);
+            (live, released)
+        };
+        // Identical AST and equal-length filenames produce the same PHP code.
+        // Retaining an additional source snapshot is solely cache metadata.
+        assert_eq!(
+            trace(b"cache-source-metadata-a.php", small),
+            trace(b"cache-source-metadata-b.php", &large)
+        );
     }
     #[test]
     fn anonymous_classes_and_compile_warnings_decline_caching() {

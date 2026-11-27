@@ -6,6 +6,81 @@ fn php_rs_bin() -> &'static str {
 }
 
 #[test]
+fn indexed_isolated_frames_share_auto_globals_without_caller_locals() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sources = root.join("src");
+    fs::create_dir(&sources).unwrap();
+    fs::write(
+        sources.join("library.php"),
+        r#"<?php
+namespace Indexed;
+$_GET['shared'] .= ':indexed';
+$local = 'library';
+$only_in_library = true;
+if (!function_exists(__NAMESPACE__ . '\\read_shared')) {
+    function read_shared() { return $_GET['shared']; }
+}
+"#,
+    )
+    .unwrap();
+    let entry = root.join("entry.php");
+    fs::write(
+        &entry,
+        r#"<?php
+$_GET = ['shared' => 'before'];
+$local = 'caller';
+echo \Indexed\read_shared(), '|', $_GET['shared'], '|', $local, '|',
+    isset($GLOBALS['only_in_library']) ? 'leak' : 'isolated', "\n";
+"#,
+    )
+    .unwrap();
+    let index = root.join("isolated.idx");
+    let build = Command::new(php_rs_bin())
+        .args([
+            "index",
+            "build",
+            sources.to_str().unwrap(),
+            "--precompile",
+            "--root",
+            root.to_str().unwrap(),
+            "-o",
+            index.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    fs::remove_dir_all(sources).unwrap();
+    let run = Command::new(php_rs_bin())
+        .args([
+            "-n",
+            "--index",
+            index.to_str().unwrap(),
+            entry.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        run.stdout,
+        b"before:indexed|before:indexed|caller|isolated\n"
+    );
+    assert!(
+        run.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
 fn builtin_symbol_index_loads_classes_functions_constants_and_eager_files() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
