@@ -244,11 +244,12 @@ pub struct LoopPlan {
     pub inlined_methods: Vec<InlinedMethodSite>,
     pub inlined_funcs: Vec<InlinedFuncSite>,
     pub builtin_intrinsics: Vec<BuiltinIntrinsicSite>,
+    pub this_class_id: Option<u32>,
     pub uses_objects: bool,
     pub uses_ns_builtins: bool,
 }
 
-/// Verified compilation plan for a whole PHP user function.
+/// Verified compilation plan for a whole PHP user function or instance method.
 pub struct FuncPlan {
     pub param_tys: Vec<ValTy>,
     pub ret_ty: Option<ScalarTy>,
@@ -261,10 +262,12 @@ pub struct FuncPlan {
     pub fe_iters: Vec<CompiledFeIter>,
     pub fe_iter_index: HashMap<u32, usize>,
     pub def_before: Vec<u64>,
+    pub prop_accesses: HashMap<usize, PropAccess>,
     pub assoc_accesses: HashMap<usize, AssocAccess>,
     pub self_calls: Vec<SelfCallSite>,
     pub inlined_funcs: Vec<InlinedFuncSite>,
     pub builtin_intrinsics: Vec<BuiltinIntrinsicSite>,
+    pub this_class_id: Option<u32>,
     pub uses_objects: bool,
     pub uses_ns_builtins: bool,
 }
@@ -427,13 +430,15 @@ fn oa_has_backedge(oa: &OpArray) -> bool {
 
 /// Analyze whether a natural loop `[header_ip..=backedge_ip]` is eligible for
 /// Cranelift OSR compilation given the live `frame_slots`, `frame_iters`,
-/// `frame_scope`, and VM `functions` table.
+/// `frame_this`, `frame_scope`, and VM `functions` table.
+#[allow(clippy::too_many_arguments)]
 pub fn analyze_loop(
     oa: &OpArray,
     header_ip: usize,
     backedge_ip: usize,
     frame_slots: &[Zval],
     frame_iters: &[(u32, FeIter)],
+    frame_this: Option<&ZObj>,
     frame_scope: Option<ClassId>,
     functions: &HashMap<ZStr, Rc<Func>>,
     builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
@@ -517,6 +522,7 @@ pub fn analyze_loop(
     let mut fe_iters: Vec<CompiledFeIter> = Vec::new();
     let mut fe_iter_index: HashMap<u32, usize> = HashMap::new();
     let mut fe_reset_slots = HashSet::<u32>::new();
+    let mut uses_this = false;
 
     for &ip in &reachable {
         let op = &oa.ops[ip];
@@ -647,17 +653,24 @@ pub fn analyze_loop(
             | Opcode::PostIncObj
             | Opcode::PreDecObj
             | Opcode::PostDecObj => {
-                let Operand::Cv(obj_slot) = op.op1 else {
-                    return None;
-                };
                 let Operand::Const(name_c) = op.op2 else {
                     return None;
                 };
                 let Some(Zval::Str(prop_name)) = oa.literals.get(name_c as usize) else {
                     return None;
                 };
-                let Some(Zval::Obj(obj)) = frame_slots.get(obj_slot as usize) else {
-                    return None;
+                let obj = match op.op1 {
+                    Operand::Unused => {
+                        uses_this = true;
+                        frame_this?
+                    }
+                    Operand::Cv(obj_slot) => {
+                        let Some(Zval::Obj(obj)) = frame_slots.get(obj_slot as usize) else {
+                            return None;
+                        };
+                        obj
+                    }
+                    _ => return None,
                 };
                 let is_write = op.code != Opcode::FetchObjR;
                 let access = resolve_prop_access(obj, prop_name.as_bytes(), frame_scope, is_write)?;
@@ -854,16 +867,23 @@ pub fn analyze_loop(
         inlined_methods,
         inlined_funcs,
         builtin_intrinsics,
+        this_class_id: if uses_this {
+            frame_this.map(|o| o.ce().id)
+        } else {
+            None
+        },
         uses_objects,
         uses_ns_builtins,
     })
 }
 
-/// Analyze whether a PHP user function is eligible for whole-function Cranelift
-/// JIT compilation.
+/// Analyze whether a PHP user function or instance method is eligible for
+/// whole-function Cranelift JIT compilation.
+#[allow(clippy::too_many_arguments)]
 pub fn analyze_function(
     oa: &OpArray,
     func: &Func,
+    this_obj: Option<&ZObj>,
     arg_tys: &[ValTy],
     arg_vals: &[Zval],
     allow_self_call: bool,
@@ -873,6 +893,7 @@ pub fn analyze_function(
     analyze_function_impl(
         oa,
         func,
+        this_obj,
         arg_tys,
         Some(arg_vals),
         allow_self_call,
@@ -886,6 +907,7 @@ pub fn analyze_function(
 fn analyze_function_impl(
     oa: &OpArray,
     func: &Func,
+    this_obj: Option<&ZObj>,
     arg_tys: &[ValTy],
     arg_vals: Option<&[Zval]>,
     allow_self_call: bool,
@@ -920,15 +942,24 @@ fn analyze_function_impl(
     if func.params.len() != arg_tys.len() || arg_tys.len() > 8 {
         return None;
     }
-    for (p, &aty) in func.params.iter().zip(arg_tys.iter()) {
-        if p.by_ref
-            || p.variadic
-            || p.promoted != 0
-            || matches!(aty, ValTy::Obj(_) | ValTy::FeIter(_))
-        {
+    for (i, (p, &aty)) in func.params.iter().zip(arg_tys.iter()).enumerate() {
+        if p.by_ref || p.variadic || p.promoted != 0 || matches!(aty, ValTy::FeIter(_)) {
             return None;
         }
-        if let Some(ty) = &p.ty
+        if let ValTy::Obj(cid) = aty {
+            let vals = arg_vals?;
+            let Some(Zval::Obj(obj)) = vals.get(i) else {
+                return None;
+            };
+            if obj.ce().id != cid {
+                return None;
+            }
+            if let Some(ty) = &p.ty
+                && !param_type_accepts_obj(ty, obj, func.scope)
+            {
+                return None;
+            }
+        } else if let Some(ty) = &p.ty
             && !param_type_accepts_exact(ty, aty)
         {
             return None;
@@ -948,12 +979,16 @@ fn analyze_function_impl(
     };
 
     let all_scalar_args = arg_tys.iter().all(|t| t.is_scalar());
-    let self_lcname =
-        if allow_self_call && all_scalar_args && func.scope.is_none() && !func.name.is_empty() {
-            Some(func.name.to_ascii_lowercase())
-        } else {
-            None
-        };
+    let self_lcname = if allow_self_call
+        && this_obj.is_none()
+        && all_scalar_args
+        && func.scope.is_none()
+        && !func.name.is_empty()
+    {
+        Some(func.name.to_ascii_lowercase())
+    } else {
+        None
+    };
 
     // 1. Discover reachable ops from ip=0.
     let mut visited = vec![false; oa.ops.len()];
@@ -1012,11 +1047,12 @@ fn analyze_function_impl(
         }
     }
 
-    // 3. Collect all touched slots and packed foreach iterators.
+    // 3. Collect all touched slots, direct object property accesses, and packed foreach iterators.
     let mut all_slots_set = HashSet::<u32>::new();
     let mut write_slots = HashSet::<u32>::new();
     let mut arr_write_slots = HashSet::<u32>::new();
     let mut dense_arr_slots = HashSet::<u32>::new();
+    let mut prop_accesses = HashMap::<usize, PropAccess>::new();
     let mut assoc_accesses = HashMap::<usize, AssocAccess>::new();
     let mut fe_iters: Vec<CompiledFeIter> = Vec::new();
     let mut fe_iter_index: HashMap<u32, usize> = HashMap::new();
@@ -1133,6 +1169,34 @@ fn analyze_function_impl(
                     return None;
                 }
             }
+            Opcode::FetchObjR
+            | Opcode::AssignObj
+            | Opcode::AssignObjOp
+            | Opcode::PreIncObj
+            | Opcode::PostIncObj
+            | Opcode::PreDecObj
+            | Opcode::PostDecObj => {
+                let Operand::Const(name_c) = op.op2 else {
+                    return None;
+                };
+                let Some(Zval::Str(prop_name)) = oa.literals.get(name_c as usize) else {
+                    return None;
+                };
+                let obj = match op.op1 {
+                    Operand::Unused => this_obj?,
+                    Operand::Cv(obj_slot) => {
+                        let vals = arg_vals?;
+                        let Some(Zval::Obj(obj)) = vals.get(obj_slot as usize) else {
+                            return None;
+                        };
+                        obj
+                    }
+                    _ => return None,
+                };
+                let is_write = op.code != Opcode::FetchObjR;
+                let access = resolve_prop_access(obj, prop_name.as_bytes(), func.scope, is_write)?;
+                prop_accesses.insert(ip, access);
+            }
             _ => {}
         }
     }
@@ -1178,7 +1242,6 @@ fn analyze_function_impl(
         slot_states.insert(i as u32, SlotState::Known(ty));
     }
 
-    let empty_props = HashMap::new();
     let empty_inlined_do = HashMap::new();
     let mut resolved_funcs: HashMap<usize, InlinedFuncSite> = HashMap::new();
     let mut resolved_builtins: HashMap<usize, BuiltinIntrinsicSite> = HashMap::new();
@@ -1186,7 +1249,7 @@ fn analyze_function_impl(
         self_do_fcalls: Some(&self_do_fcalls),
         self_ret_ty: expected_self_ret,
         declared_ret_mask: declared_ret_info,
-        prop_accesses: &empty_props,
+        prop_accesses: &prop_accesses,
         assoc_accesses: &assoc_accesses,
         inlined_methods: &[],
         inlined_do_fcalls: &empty_inlined_do,
@@ -1302,6 +1365,10 @@ fn analyze_function_impl(
         *m &= writeback_mask;
     }
 
+    let uses_objects = this_obj.is_some()
+        || !prop_accesses.is_empty()
+        || arg_tys.iter().any(|t| matches!(t, ValTy::Obj(_)));
+
     Some(FuncPlan {
         param_tys: arg_tys.to_vec(),
         ret_ty,
@@ -1314,11 +1381,13 @@ fn analyze_function_impl(
         fe_iters,
         fe_iter_index,
         def_before,
+        prop_accesses,
         assoc_accesses,
         self_calls: typed_self_calls,
         inlined_funcs,
         builtin_intrinsics,
-        uses_objects: false,
+        this_class_id: this_obj.map(|o| o.ce().id),
+        uses_objects,
         uses_ns_builtins,
     })
 }
@@ -2185,6 +2254,23 @@ fn finalize_inlined_method(
     })
 }
 
+fn param_type_accepts_obj(ty: &crate::types::TypeDecl, obj: &ZObj, scope: Option<ClassId>) -> bool {
+    if ty.mask & (mask::MIXED | mask::OBJECT) != 0 {
+        return true;
+    }
+    let ce = obj.ce();
+    ty.classes.iter().any(|tc| match tc {
+        crate::types::TypeClass::Name(n) => {
+            if n.as_bytes().eq_ignore_ascii_case(b"self") {
+                scope == Some(ce.id)
+            } else {
+                ce.name.as_bytes().eq_ignore_ascii_case(n.as_bytes())
+            }
+        }
+        crate::types::TypeClass::Inter(_) => false,
+    })
+}
+
 fn param_type_accepts_exact(ty: &crate::types::TypeDecl, aty: ValTy) -> bool {
     if !ty.classes.is_empty() {
         return false;
@@ -2322,15 +2408,13 @@ fn is_scalar_or_arr_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
     }
 }
 
-fn is_loop_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
-    if is_scalar_or_arr_op_supported(oa, ip, op) {
-        return true;
-    }
+fn is_obj_prop_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
     use Opcode::*;
+    let valid_recv = matches!(op.op1, Operand::Cv(_) | Operand::Unused);
     match op.code {
-        FetchObjR => matches!(op.op1, Operand::Cv(_)) && matches!(op.op2, Operand::Const(_)),
+        FetchObjR => valid_recv && matches!(op.op2, Operand::Const(_)),
         AssignObj => {
-            matches!(op.op1, Operand::Cv(_))
+            valid_recv
                 && matches!(op.op2, Operand::Const(_))
                 && op.result.is_unused()
                 && op.ext == 0
@@ -2338,7 +2422,7 @@ fn is_loop_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
                 && oa.ops[ip + 1].code == Opcode::OpData
         }
         AssignObjOp => {
-            matches!(op.op1, Operand::Cv(_))
+            valid_recv
                 && matches!(op.op2, Operand::Const(_))
                 && op.result.is_unused()
                 && ip + 1 < oa.ops.len()
@@ -2349,8 +2433,18 @@ fn is_loop_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
                 )
         }
         PreIncObj | PostIncObj | PreDecObj | PostDecObj => {
-            matches!(op.op1, Operand::Cv(_)) && matches!(op.op2, Operand::Const(_))
+            valid_recv && matches!(op.op2, Operand::Const(_))
         }
+        _ => false,
+    }
+}
+
+fn is_loop_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
+    if is_scalar_or_arr_op_supported(oa, ip, op) || is_obj_prop_op_supported(oa, ip, op) {
+        return true;
+    }
+    use Opcode::*;
+    match op.code {
         InitMethodCall => matches!(op.op1, Operand::Cv(_)) && matches!(op.op2, Operand::Const(_)),
         InitFcallByName | InitNsFcallByName => matches!(op.op2, Operand::Const(_)),
         SendVal | SendVar | SendVarEx | DoFcall => true,
@@ -2359,7 +2453,7 @@ fn is_loop_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
 }
 
 fn is_func_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
-    if is_scalar_or_arr_op_supported(oa, ip, op) {
+    if is_scalar_or_arr_op_supported(oa, ip, op) || is_obj_prop_op_supported(oa, ip, op) {
         return true;
     }
     matches!(
@@ -2636,6 +2730,7 @@ fn infer_types_fixed_point(
                         let plan = analyze_function_impl(
                             &pf.callee_oa,
                             &pf.callee,
+                            None,
                             &arg_val_tys,
                             None,
                             false,

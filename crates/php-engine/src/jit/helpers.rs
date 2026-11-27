@@ -175,7 +175,7 @@ pub extern "C" fn phprs_jit_log(x: f64) -> f64 {
 }
 
 /// Resolve a compile-time `Zval::Str` literal from `ctx.literals[lit_idx]` to its
-/// pinned `*const Vec<u8>` buffer (safe across thread-persistent `WORKER_JIT` caches).
+/// pinned `*const Vec<u8>` buffer (safe across process-wide `PROCESS_JIT` caches).
 pub unsafe extern "C" fn phprs_jit_lit_str_ptr(lit_idx: u32, ctx: *const JitCtx) -> *const Vec<u8> {
     // SAFETY: `ctx.literals` points to the active `OpArray::literals` slice and
     // the analyzer verified `literals[lit_idx]` is `Zval::Str`.

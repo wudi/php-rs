@@ -1,6 +1,7 @@
 //! VM runtime trampolines for Tier-1 / Tier-2 / Tier-3 JIT function calls and loop OSR.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use smallvec::SmallVec;
 
@@ -45,7 +46,7 @@ impl Vm {
         let back32 = backedge_ip as u32;
 
         // 1. Lookup or increment hit count in per-OpArray loop cache.
-        let mut compiled: Option<Rc<CompiledLoop>> = None;
+        let mut compiled: Option<Arc<CompiledLoop>> = None;
         let mut should_compile = false;
         let mut oa_fp = 0u64;
         {
@@ -95,6 +96,7 @@ impl Vm {
                 backedge_ip,
                 &self.frames[fi].slots,
                 &self.frames[fi].iters,
+                self.frames[fi].this.as_ref(),
                 frame_scope,
                 &self.functions,
                 &self.builtin_fns,
@@ -127,12 +129,22 @@ impl Vm {
             return false;
         };
 
-        // 3. Entry guard: verify scalars, packed arrays, objects, and live foreach iterators.
+        // 3. Entry guard: verify `$this`, scalars, packed arrays, objects, and live foreach iterators.
+        if let Some(expected_cid) = cl.this_class_id
+            && self.frames[fi].this.as_ref().map(|o| o.ce().id) != Some(expected_cid)
+        {
+            return false;
+        }
+        let this_ptr = self.frames[fi]
+            .this
+            .as_ref()
+            .map_or(std::ptr::null(), |o| &**o as *const crate::object::ZObject);
         let mut buf = [0i64; MAX_JIT_SLOTS];
         let mut ctx = JitCtx::new(
             crate::builtins::pcntl::interrupt_flag_ptr(),
             self.timer.expired_flag_ptr(),
             oa.literals.as_ptr(),
+            this_ptr,
             0,
         );
         {
@@ -329,7 +341,6 @@ impl Vm {
         call: &mut Call,
     ) -> Option<Option<Zval>> {
         if call.is_ctor
-            || call.this.is_some()
             || call.closure.is_some()
             || call.named.is_some()
             || call.has_named
@@ -355,14 +366,14 @@ impl Vm {
         let mut arg_tys = SmallVec::<[ValTy; 8]>::new();
         for a in &call.args {
             let vt = ValTy::from_zval(a)?;
-            if matches!(vt, ValTy::Obj(_) | ValTy::FeIter(_)) {
+            if matches!(vt, ValTy::FeIter(_)) {
                 return None;
             }
             arg_tys.push(vt);
         }
 
         // 1. Lookup or profile in per-OpArray cache.
-        let mut compiled: Option<Rc<CompiledFunc>> = None;
+        let mut compiled: Option<Arc<CompiledFunc>> = None;
         let mut should_compile = false;
         let mut oa_fp = 0u64;
         {
@@ -391,7 +402,8 @@ impl Vm {
         // 2. Analyze BEFORE touching Cranelift, with PHP heap accounting paused.
         if should_compile {
             let _pause = crate::mem::pause();
-            let allow_self_call = func.scope.is_none()
+            let allow_self_call = call.this.is_none()
+                && func.scope.is_none()
                 && !func.name.is_empty()
                 && self
                     .functions
@@ -404,6 +416,7 @@ impl Vm {
             let plan = super::analyze::analyze_function(
                 oa,
                 func,
+                call.this.as_ref(),
                 &arg_tys,
                 &call.args,
                 allow_self_call,
@@ -429,6 +442,9 @@ impl Vm {
         }
 
         let cf = compiled?;
+        if cf.this_class_id != call.this.as_ref().map(|o| o.ce().id) {
+            return None;
+        }
         if cf.param_tys.as_slice() != arg_tys.as_slice() {
             return None;
         }
@@ -472,7 +488,16 @@ impl Vm {
                     };
                     buf[i] = s.as_vec_ptr() as usize as i64;
                 }
-                ValTy::Obj(_) | ValTy::FeIter(_) => return None,
+                ValTy::Obj(expected_cid) => {
+                    let Zval::Obj(o) = a else {
+                        return None;
+                    };
+                    if o.ce().id != expected_cid {
+                        return None;
+                    }
+                    buf[i] = (&**o as *const crate::object::ZObject) as usize as i64;
+                }
+                ValTy::FeIter(_) => return None,
             }
         }
         for (i, (a, &ty)) in call.args.iter_mut().zip(cf.param_tys.iter()).enumerate() {
@@ -490,14 +515,19 @@ impl Vm {
         }
 
         // 4. Execute native function.
+        let this_ptr = call
+            .this
+            .as_ref()
+            .map_or(std::ptr::null(), |o| &**o as *const crate::object::ZObject);
         let mut ctx = JitCtx::new(
             crate::builtins::pcntl::interrupt_flag_ptr(),
             self.timer.expired_flag_ptr(),
             oa.literals.as_ptr(),
+            this_ptr,
             MAX_NATIVE_REC_DEPTH,
         );
-        // SAFETY: `buf` holds `MAX_JIT_SLOTS` i64s; `call.args` keeps any pinned `Rc<ZArray>`
-        // alive and immovable across the native call.
+        // SAFETY: `buf` holds `MAX_JIT_SLOTS` i64s; `call.args` and `call.this` keep any pinned
+        // `Rc<ZArray>`, `ZStr`, and `ZObject` handles alive and immovable across the native call.
         let raw_ret = unsafe { (cf.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
 
         if let Some(rt) = self.jit_runtime.as_deref_mut() {
@@ -512,6 +542,7 @@ impl Vm {
         match ctx.status {
             STATUS_OK => {
                 call.args.clear();
+                call.this = None;
                 if self.timer.armed() && self.timer.expired() {
                     self.execution_timeout();
                     return Some(None);
@@ -580,6 +611,7 @@ impl Vm {
                 }
                 f.ip = ctx.resume_ip;
                 f.num_args = cf.param_tys.len() as u32;
+                f.this = call.this.take();
                 f.ret_op = ret;
                 f.call_line = self.frames.get(fi).map(|x| x.line()).unwrap_or(0);
                 f.called_scope = call.called_scope.take().or_else(|| f.scope.clone());

@@ -30,6 +30,7 @@ use super::{
 
 const OFF_PCNTL_PTR: i32 = std::mem::offset_of!(JitCtx, pcntl_interrupt) as i32;
 const OFF_TIMER_PTR: i32 = std::mem::offset_of!(JitCtx, timer_expired) as i32;
+const OFF_THIS_PTR: i32 = std::mem::offset_of!(JitCtx, this_ptr) as i32;
 const OFF_REC_LIMIT: i32 = std::mem::offset_of!(JitCtx, recursion_limit) as i32;
 const OFF_POLL_CD: i32 = std::mem::offset_of!(JitCtx, poll_countdown) as i32;
 const OFF_STATUS: i32 = std::mem::offset_of!(JitCtx, status) as i32;
@@ -472,8 +473,10 @@ pub fn compile_loop(
         dense_arr_mask: plan.dense_arr_mask,
         fe_iters: plan.fe_iters.clone(),
         exit_valid_masks: deopt_valid_masks,
+        this_class_id: plan.this_class_id,
         uses_objects: plan.uses_objects,
         entry_fn,
+        _code_owner: None,
     })
 }
 
@@ -551,7 +554,6 @@ fn compile_leaf_function(
 
         let ip_blocks = create_ip_blocks(&mut b, &plan.reachable);
         let empty_exits = HashMap::new();
-        let empty_props = HashMap::new();
         b.ins().jump(ip_blocks[&0], &[]);
 
         let mut deopt_blocks: Vec<(u32, Block)> = Vec::new();
@@ -571,7 +573,7 @@ fn compile_leaf_function(
             countdown: Some(countdown),
             self_ref: None,
             self_calls: &[],
-            prop_accesses: &empty_props,
+            prop_accesses: &plan.prop_accesses,
             assoc_accesses: &plan.assoc_accesses,
             inlined_methods: &[],
             inlined_funcs: &plan.inlined_funcs,
@@ -621,8 +623,10 @@ fn compile_leaf_function(
         dense_arr_mask: plan.dense_arr_mask,
         fe_iters: plan.fe_iters.clone(),
         deopt_valid_masks,
+        this_class_id: plan.this_class_id,
         uses_objects: plan.uses_objects,
         entry_fn,
+        _code_owner: None,
     })
 }
 
@@ -825,8 +829,10 @@ fn compile_recursive_function(
         dense_arr_mask: 0,
         fe_iters: Vec::new(),
         deopt_valid_masks: Vec::new(),
+        this_class_id: None,
         uses_objects: false,
         entry_fn,
+        _code_owner: None,
     })
 }
 
@@ -1017,6 +1023,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     fn read_scalar(&mut self, o: Operand) -> Option<(Value, ScalarTy)> {
         let (v, ty) = self.read_val(o)?;
         Some((v, ty.as_scalar()?))
+    }
+
+    fn read_obj_ptr(&mut self, o: Operand) -> Option<Value> {
+        if o.is_unused() {
+            Some(self.b.ins().load(
+                self.ptr_ty,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                OFF_THIS_PTR,
+            ))
+        } else {
+            Some(self.read_val(o)?.0)
+        }
     }
 
     fn to_bool_val(&mut self, deopt_ip: usize, val: Value, ty: ValTy) -> Option<Value> {
@@ -2456,21 +2475,21 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             FetchObjR => {
                 let acc = *self.prop_accesses.get(&ip)?;
-                let (obj_ptr, _) = self.read_val(op.op1)?;
+                let obj_ptr = self.read_obj_ptr(op.op1)?;
                 let v = self.emit_obj_get(ip, obj_ptr, acc);
                 self.write_operand(op.result, v)?;
                 Some(false)
             }
             AssignObj => {
                 let acc = *self.prop_accesses.get(&ip)?;
-                let (obj_ptr, _) = self.read_val(op.op1)?;
+                let obj_ptr = self.read_obj_ptr(op.op1)?;
                 let (v, _) = self.read_scalar(self.oa.ops[ip + 1].op1)?;
                 self.emit_obj_set(ip, obj_ptr, acc, v);
                 Some(false)
             }
             AssignObjOp => {
                 let acc = *self.prop_accesses.get(&ip)?;
-                let (obj_ptr, _) = self.read_val(op.op1)?;
+                let obj_ptr = self.read_obj_ptr(op.op1)?;
                 let (rhs, rhs_ty) = self.read_scalar(self.oa.ops[ip + 1].op1)?;
                 let bin = opcode_from_ext(op.ext);
                 if bin == Add && acc.ty == ScalarTy::Int && rhs_ty == ScalarTy::Int {
@@ -2484,7 +2503,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             PreIncObj | PostIncObj | PreDecObj | PostDecObj => {
                 let acc = *self.prop_accesses.get(&ip)?;
-                let (obj_ptr, _) = self.read_val(op.op1)?;
+                let obj_ptr = self.read_obj_ptr(op.op1)?;
                 let inc = matches!(op.code, PreIncObj | PostIncObj);
                 if op.result.is_unused() && acc.ty == ScalarTy::Int {
                     let delta = self.b.ins().iconst(types::I64, if inc { 1 } else { -1 });

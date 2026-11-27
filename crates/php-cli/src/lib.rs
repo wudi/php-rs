@@ -115,6 +115,8 @@ pub fn reload_runtime() -> Result<u64, String> {
         *guard = Some(fresh);
     }
     php_engine::clear_code_caches();
+    #[cfg(feature = "jit")]
+    php_engine::jit::clear_process_jit_cache();
     let next = RELOAD_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     Ok(next)
 }
@@ -130,18 +132,6 @@ pub(crate) fn prepare_preload(
 ) -> Result<Option<std::rc::Rc<php_engine::preload::PreloadSnapshot>>, String> {
     let cur_gen = reload_generation();
     let Some(path) = PRELOAD_SCRIPT.get() else {
-        // Still clear stale thread-local JIT code when a hot reload happened
-        // without a preload script configured.
-        thread_local! {
-            static LAST_NO_PRELOAD_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-        }
-        LAST_NO_PRELOAD_GEN.with(|cell| {
-            if cell.get() != cur_gen {
-                #[cfg(feature = "jit")]
-                php_engine::jit::clear_thread_jit_cache();
-                cell.set(cur_gen);
-            }
-        });
         return Ok(None);
     };
     let prev = THREAD_PRELOAD.with(|cell| {
@@ -154,9 +144,6 @@ pub(crate) fn prepare_preload(
         if *generation == cur_gen {
             return Ok(Some(snap.clone()));
         }
-        // Generation bumped via SIGHUP: release stale worker JIT code before re-capturing.
-        #[cfg(feature = "jit")]
-        php_engine::jit::clear_thread_jit_cache();
     }
 
     let path_str = path.to_string_lossy().into_owned();

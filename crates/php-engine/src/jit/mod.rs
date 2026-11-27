@@ -20,10 +20,9 @@ pub mod helpers;
 pub mod lower;
 pub mod runtime;
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use cranelift_codegen::Context;
 use cranelift_codegen::settings::{self, Configurable};
@@ -68,6 +67,7 @@ static GLOBAL_JIT_COMPILES: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_JIT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_JIT_EXECS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_JIT_DEOPTS: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_JIT_SHARED_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 
 /// Process-wide aggregate JIT metrics (updated once per VM teardown with zero
 /// hot-loop overhead; exposed via `php-rs serve --metrics`).
@@ -77,6 +77,7 @@ pub struct GlobalJitStats {
     pub cache_hits: u64,
     pub executions: u64,
     pub deopts: u64,
+    pub shared_cache_entries: usize,
 }
 
 pub fn global_stats() -> GlobalJitStats {
@@ -85,15 +86,20 @@ pub fn global_stats() -> GlobalJitStats {
         cache_hits: GLOBAL_JIT_CACHE_HITS.load(Ordering::Relaxed),
         executions: GLOBAL_JIT_EXECS.load(Ordering::Relaxed),
         deopts: GLOBAL_JIT_DEOPTS.load(Ordering::Relaxed),
+        shared_cache_entries: GLOBAL_JIT_SHARED_ENTRIES.load(Ordering::Relaxed),
     }
 }
 
-/// Clear this worker thread's persistent Cranelift JIT cache (used on hot reload).
-pub fn clear_thread_jit_cache() {
+/// Swap out the process-wide shared JIT code cache (used on `SIGHUP` hot reload).
+///
+/// Any worker thread currently executing a previously compiled `Arc<CompiledFunc>`
+/// or `Arc<CompiledLoop>` retains its own `SharedCodeOwner` guard, keeping the
+/// old `JITModule`'s executable memory mapped until all in-flight calls finish.
+pub fn clear_process_jit_cache() {
     let _pause = crate::mem::pause();
-    WORKER_JIT.with(|cell| {
-        cell.borrow_mut().take();
-    });
+    let mut guard = PROCESS_JIT.write().unwrap_or_else(|e| e.into_inner());
+    guard.take();
+    GLOBAL_JIT_SHARED_ENTRIES.store(0, Ordering::Relaxed);
 }
 
 /// Unboxed scalar type tracked by the JIT.
@@ -220,8 +226,10 @@ pub struct JitCtx {
     pub pcntl_interrupt: *const AtomicBool,
     /// Pointer to `timer` expired atomic bool (or static `false` if unarmed).
     pub timer_expired: *const AtomicBool,
-    /// Pointer to the active `OpArray::literals` slice for WORKER_JIT-safe literal access.
+    /// Pointer to the active `OpArray::literals` slice for PROCESS_JIT-safe literal access.
     pub literals: *const Zval,
+    /// Pointer to the active instance `$this` (`*const ZObject`) for standalone method JIT (null for free functions/loops).
+    pub this_ptr: *const crate::object::ZObject,
     /// Remaining recursive call depth before falling back to the interpreter.
     pub recursion_limit: i32,
     /// Poll countdown shared across recursive calls.
@@ -240,12 +248,14 @@ impl JitCtx {
         pcntl_interrupt: *const AtomicBool,
         timer_expired: *const AtomicBool,
         literals: *const Zval,
+        this_ptr: *const crate::object::ZObject,
         recursion_limit: i32,
     ) -> Self {
         Self {
             pcntl_interrupt,
             timer_expired,
             literals,
+            this_ptr,
             recursion_limit,
             poll_countdown: JIT_POLL_INTERVAL as i32,
             status: STATUS_OK,
@@ -295,8 +305,12 @@ pub struct CompiledLoop {
     pub fe_iters: Vec<CompiledFeIter>,
     /// Per-target-ip bitmask of scalar slots valid to write back on exit/deopt.
     pub exit_valid_masks: Vec<(u32, u64)>,
+    /// Expected `$this` `ClassId` if the loop accesses `$this->prop`.
+    pub this_class_id: Option<u32>,
     pub uses_objects: bool,
     pub entry_fn: LoopEntryFn,
+    /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
+    pub(crate) _code_owner: Option<SharedCodeOwner>,
 }
 
 impl CompiledLoop {
@@ -327,8 +341,12 @@ pub struct CompiledFunc {
     pub fe_iters: Vec<CompiledFeIter>,
     /// Per-deopt-ip bitmask of scalar slots valid to write back into a materialized frame.
     pub deopt_valid_masks: Vec<(u32, u64)>,
+    /// Expected `$this` `ClassId` for compiled instance methods (`None` for free functions).
+    pub this_class_id: Option<u32>,
     pub uses_objects: bool,
     pub entry_fn: FuncEntryFn,
+    /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
+    pub(crate) _code_owner: Option<SharedCodeOwner>,
 }
 
 impl CompiledFunc {
@@ -348,7 +366,7 @@ impl CompiledFunc {
 pub enum FuncJitState {
     #[default]
     Unprofiled,
-    Compiled(Rc<CompiledFunc>),
+    Compiled(Arc<CompiledFunc>),
     Unsupported,
 }
 
@@ -362,7 +380,7 @@ pub struct LoopCacheEntry {
 
 pub enum LoopJitState {
     Profiling,
-    Compiled(Rc<CompiledLoop>),
+    Compiled(Arc<CompiledLoop>),
     Unsupported,
 }
 
@@ -560,16 +578,17 @@ impl JitRuntime {
         ))
     }
 
-    /// Compile a function plan: pure scalar/array plans go into the
-    /// thread-persistent worker cache so future requests on this thread reuse
-    /// them with 0 compile time; object-specialized plans stay request-local.
+    /// Compile a function plan: pure scalar/array/string plans go into the
+    /// process-wide `PROCESS_JIT` cache so every worker thread reuses the exact
+    /// same compiled machine code with 0 duplicate compilations; object-specialized
+    /// plans stay request-local.
     pub fn compile_or_get_function(
         &mut self,
         oa: &OpArray,
         oa_fp: u64,
         plan: &analyze::FuncPlan,
         allow_persistent: bool,
-    ) -> Option<Rc<CompiledFunc>> {
+    ) -> Option<Arc<CompiledFunc>> {
         let _pause = crate::mem::pause();
         if allow_persistent && !plan.uses_objects && !plan.uses_ns_builtins {
             let key = make_func_cache_key(
@@ -582,28 +601,32 @@ impl JitRuntime {
                 self.stats.cache_hits += 1;
                 return Some(hit);
             }
-            if let Some(compiled) = persistent_compile_func(key, oa, plan) {
-                self.stats.funcs_compiled += 1;
+            if let Some((compiled, was_hit)) = persistent_compile_func(key, oa, plan) {
+                if was_hit {
+                    self.stats.cache_hits += 1;
+                } else {
+                    self.stats.funcs_compiled += 1;
+                }
                 return Some(compiled);
             }
         }
         let id = self.next_id;
         self.next_id += 1;
         let (module, ctx, fb_ctx) = self.ensure_local_module()?;
-        let compiled = Rc::new(lower::compile_function(module, ctx, fb_ctx, oa, plan, id)?);
+        let compiled = Arc::new(lower::compile_function(module, ctx, fb_ctx, oa, plan, id)?);
         self.stats.funcs_compiled += 1;
         Some(compiled)
     }
 
-    /// Compile a loop plan: pure scalar/array loops go into the
-    /// thread-persistent worker cache; object-specialized loops stay request-local.
+    /// Compile a loop plan: pure scalar/array/string loops go into the
+    /// process-wide `PROCESS_JIT` cache; object-specialized loops stay request-local.
     pub fn compile_or_get_loop(
         &mut self,
         oa: &OpArray,
         oa_fp: u64,
         plan: &analyze::LoopPlan,
         allow_persistent: bool,
-    ) -> Option<Rc<CompiledLoop>> {
+    ) -> Option<Arc<CompiledLoop>> {
         let _pause = crate::mem::pause();
         if allow_persistent && !plan.uses_objects && !plan.uses_ns_builtins {
             let key = make_loop_cache_key(
@@ -619,15 +642,19 @@ impl JitRuntime {
                 self.stats.cache_hits += 1;
                 return Some(hit);
             }
-            if let Some(compiled) = persistent_compile_loop(key, oa, plan) {
-                self.stats.loops_compiled += 1;
+            if let Some((compiled, was_hit)) = persistent_compile_loop(key, oa, plan) {
+                if was_hit {
+                    self.stats.cache_hits += 1;
+                } else {
+                    self.stats.loops_compiled += 1;
+                }
                 return Some(compiled);
             }
         }
         let id = self.next_id;
         self.next_id += 1;
         let (module, ctx, fb_ctx) = self.ensure_local_module()?;
-        let compiled = Rc::new(lower::compile_loop(module, ctx, fb_ctx, oa, plan, id)?);
+        let compiled = Arc::new(lower::compile_loop(module, ctx, fb_ctx, oa, plan, id)?);
         self.stats.loops_compiled += 1;
         Some(compiled)
     }
@@ -672,7 +699,7 @@ impl Drop for JitRuntime {
     }
 }
 
-// ---- Thread-persistent worker JIT cache ---------------------------------------------------------
+// ---- Process-wide shared JIT code cache (`PROCESS_JIT`) ----------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PersistentKey {
@@ -681,18 +708,41 @@ struct PersistentKey {
     sig_hash: u64,
 }
 
-struct PersistentCache {
+struct SendCompilerState {
     module: JITModule,
     ctx: Context,
     fb_ctx: FunctionBuilderContext,
     next_id: u64,
-    funcs: HashMap<PersistentKey, Rc<CompiledFunc>>,
-    loops: HashMap<PersistentKey, Rc<CompiledLoop>>,
 }
 
-thread_local! {
-    static WORKER_JIT: RefCell<Option<PersistentCache>> = const { RefCell::new(None) };
+// SAFETY: `SendCompilerState` is always accessed exclusively through a `Mutex`
+// during compilation, and finalized Cranelift machine-code pages are read-only
+// and executable across all threads.
+unsafe impl Send for SendCompilerState {}
+
+impl Drop for SendCompilerState {
+    fn drop(&mut self) {
+        let _pause = crate::mem::pause();
+    }
 }
+
+/// RAII owner handle embedded inside shared `CompiledFunc` / `CompiledLoop`
+/// entries so the backing `JITModule` cannot be unmapped while any worker thread
+/// still holds or executes a function pointer from it.
+#[derive(Clone)]
+pub(crate) struct SharedCodeOwner(#[allow(dead_code)] Arc<Mutex<SendCompilerState>>);
+
+// SAFETY: `SharedCodeOwner` only holds an `Arc<Mutex<SendCompilerState>>` for
+// lifetime pinning of finalized read+execute JIT memory pages.
+unsafe impl Sync for SharedCodeOwner {}
+
+struct ProcessJitGen {
+    compiler: Arc<Mutex<SendCompilerState>>,
+    funcs: RwLock<HashMap<PersistentKey, Arc<CompiledFunc>>>,
+    loops: RwLock<HashMap<PersistentKey, Arc<CompiledLoop>>>,
+}
+
+static PROCESS_JIT: RwLock<Option<Arc<ProcessJitGen>>> = RwLock::new(None);
 
 fn hash_assoc_accesses(assoc: &HashMap<usize, analyze::AssocAccess>, h: &mut Xxh3) {
     if assoc.is_empty() {
@@ -777,79 +827,147 @@ fn hash_val_ty(t: ValTy, h: &mut Xxh3) {
     }
 }
 
-fn ensure_persistent(slot: &mut Option<PersistentCache>) -> Option<&mut PersistentCache> {
-    if slot.is_none() {
-        let (module, ctx) = build_jit_module()?;
-        *slot = Some(PersistentCache {
+fn get_or_init_process_jit() -> Option<Arc<ProcessJitGen>> {
+    {
+        let guard = PROCESS_JIT.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(g) = guard.as_ref() {
+            return Some(g.clone());
+        }
+    }
+    let mut guard = PROCESS_JIT.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(g) = guard.as_ref() {
+        return Some(g.clone());
+    }
+    let (module, ctx) = build_jit_module()?;
+    let generation = Arc::new(ProcessJitGen {
+        compiler: Arc::new(Mutex::new(SendCompilerState {
             module,
             ctx,
             fb_ctx: FunctionBuilderContext::new(),
             next_id: 0,
-            funcs: HashMap::new(),
-            loops: HashMap::new(),
-        });
-    }
-    slot.as_mut()
+        })),
+        funcs: RwLock::new(HashMap::new()),
+        loops: RwLock::new(HashMap::new()),
+    });
+    *guard = Some(generation.clone());
+    Some(generation)
 }
 
-fn persistent_lookup_func(key: PersistentKey) -> Option<Rc<CompiledFunc>> {
-    WORKER_JIT.with(|cell| cell.borrow().as_ref()?.funcs.get(&key).cloned())
+fn persistent_lookup_func(key: PersistentKey) -> Option<Arc<CompiledFunc>> {
+    let generation = {
+        let guard = PROCESS_JIT.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref()?.clone()
+    };
+    let map = generation.funcs.read().unwrap_or_else(|e| e.into_inner());
+    map.get(&key).cloned()
 }
 
-fn persistent_lookup_loop(key: PersistentKey) -> Option<Rc<CompiledLoop>> {
-    WORKER_JIT.with(|cell| cell.borrow().as_ref()?.loops.get(&key).cloned())
+fn persistent_lookup_loop(key: PersistentKey) -> Option<Arc<CompiledLoop>> {
+    let generation = {
+        let guard = PROCESS_JIT.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref()?.clone()
+    };
+    let map = generation.loops.read().unwrap_or_else(|e| e.into_inner());
+    map.get(&key).cloned()
 }
 
 fn persistent_compile_func(
     key: PersistentKey,
     oa: &OpArray,
     plan: &analyze::FuncPlan,
-) -> Option<Rc<CompiledFunc>> {
-    WORKER_JIT.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let cache = ensure_persistent(&mut guard)?;
-        if cache.funcs.len() + cache.loops.len() >= MAX_PERSISTENT_CACHE_ENTRIES {
-            return None;
-        }
-        let id = cache.next_id;
-        cache.next_id += 1;
-        let compiled = Rc::new(lower::compile_function(
-            &mut cache.module,
-            &mut cache.ctx,
-            &mut cache.fb_ctx,
-            oa,
-            plan,
-            id,
-        )?);
-        cache.funcs.insert(key, compiled.clone());
-        Some(compiled)
-    })
+) -> Option<(Arc<CompiledFunc>, bool)> {
+    let generation = get_or_init_process_jit()?;
+    let mut comp = generation
+        .compiler
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Double-checked lookup: another worker may have compiled this key while we waited.
+    if let Some(hit) = generation
+        .funcs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Some((hit, true));
+    }
+    let total = generation
+        .funcs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+        + generation
+            .loops
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+    if total >= MAX_PERSISTENT_CACHE_ENTRIES {
+        return None;
+    }
+    let id = comp.next_id;
+    comp.next_id += 1;
+    let SendCompilerState {
+        module,
+        ctx,
+        fb_ctx,
+        ..
+    } = &mut *comp;
+    let mut compiled = lower::compile_function(module, ctx, fb_ctx, oa, plan, id)?;
+    compiled._code_owner = Some(SharedCodeOwner(generation.compiler.clone()));
+    let arc = Arc::new(compiled);
+    let mut map = generation.funcs.write().unwrap_or_else(|e| e.into_inner());
+    map.insert(key, arc.clone());
+    GLOBAL_JIT_SHARED_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    Some((arc, false))
 }
 
 fn persistent_compile_loop(
     key: PersistentKey,
     oa: &OpArray,
     plan: &analyze::LoopPlan,
-) -> Option<Rc<CompiledLoop>> {
-    WORKER_JIT.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let cache = ensure_persistent(&mut guard)?;
-        if cache.funcs.len() + cache.loops.len() >= MAX_PERSISTENT_CACHE_ENTRIES {
-            return None;
-        }
-        let id = cache.next_id;
-        cache.next_id += 1;
-        let compiled = Rc::new(lower::compile_loop(
-            &mut cache.module,
-            &mut cache.ctx,
-            &mut cache.fb_ctx,
-            oa,
-            plan,
-            id,
-        )?);
-        cache.loops.insert(key, compiled.clone());
-        Some(compiled)
-    })
+) -> Option<(Arc<CompiledLoop>, bool)> {
+    let generation = get_or_init_process_jit()?;
+    let mut comp = generation
+        .compiler
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = generation
+        .loops
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Some((hit, true));
+    }
+    let total = generation
+        .funcs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+        + generation
+            .loops
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+    if total >= MAX_PERSISTENT_CACHE_ENTRIES {
+        return None;
+    }
+    let id = comp.next_id;
+    comp.next_id += 1;
+    let SendCompilerState {
+        module,
+        ctx,
+        fb_ctx,
+        ..
+    } = &mut *comp;
+    let mut compiled = lower::compile_loop(module, ctx, fb_ctx, oa, plan, id)?;
+    compiled._code_owner = Some(SharedCodeOwner(generation.compiler.clone()));
+    let arc = Arc::new(compiled);
+    let mut map = generation.loops.write().unwrap_or_else(|e| e.into_inner());
+    map.insert(key, arc.clone());
+    GLOBAL_JIT_SHARED_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    Some((arc, false))
 }
 
 /// Allocate a fresh monotonic VM identifier for JIT cache scoping.
