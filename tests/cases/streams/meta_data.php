@@ -79,6 +79,9 @@ show(STDERR, "STDERR");
 // (it would eat the differential runner's test list)
 $p = popen("printf abc", "r");
 show($p, "popen r");
+// Drain after observing metadata so closing the pipe cannot race the child
+// write and append an unrelated shell I/O error to the compared output.
+stream_get_contents($p);
 fclose($p);
 $p = popen("cat > /dev/null", "w");
 show($p, "popen w");
