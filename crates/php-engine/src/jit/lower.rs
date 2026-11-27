@@ -25,17 +25,20 @@ use super::analyze::{
 };
 use super::{
     CompiledFeIter, CompiledFunc, CompiledLoop, FuncEntryFn, JIT_POLL_INTERVAL, JitCtx, JitIterBuf,
-    LoopEntryFn, MAX_JIT_CLASSES, STATUS_DEOPT, STATUS_FALLBACK_ENTRY, STATUS_OK, ScalarTy, ValTy,
+    LoopEntryFn, MAX_JIT_CLASSES, MAX_JIT_INLINED_LITS, STATUS_DEOPT, STATUS_FALLBACK_ENTRY,
+    STATUS_OK, ScalarTy, ValTy,
 };
 
 const OFF_PCNTL_PTR: i32 = std::mem::offset_of!(JitCtx, pcntl_interrupt) as i32;
 const OFF_TIMER_PTR: i32 = std::mem::offset_of!(JitCtx, timer_expired) as i32;
+const OFF_LITERALS: i32 = std::mem::offset_of!(JitCtx, literals) as i32;
 const OFF_THIS_PTR: i32 = std::mem::offset_of!(JitCtx, this_ptr) as i32;
 const OFF_REC_LIMIT: i32 = std::mem::offset_of!(JitCtx, recursion_limit) as i32;
 const OFF_POLL_CD: i32 = std::mem::offset_of!(JitCtx, poll_countdown) as i32;
 const OFF_STATUS: i32 = std::mem::offset_of!(JitCtx, status) as i32;
 const OFF_RESUME_IP: i32 = std::mem::offset_of!(JitCtx, resume_ip) as i32;
 const OFF_CLASS_IDS: i32 = std::mem::offset_of!(JitCtx, class_ids) as i32;
+const OFF_INLINED_LITS: i32 = std::mem::offset_of!(JitCtx, inlined_literals) as i32;
 const OFF_ITERS_BASE: i32 = std::mem::offset_of!(JitCtx, iters) as i32;
 const ITER_STRIDE: i32 = std::mem::size_of::<JitIterBuf>() as i32;
 const ITER_OFF_ARR: i32 = std::mem::offset_of!(JitIterBuf, arr) as i32;
@@ -427,6 +430,8 @@ pub fn compile_loop(
             iter_vars: &iter_vars,
             fe_iter_index: &plan.fe_iter_index,
             str_buf_index: &plan.str_buf_index,
+            str_buf_offset: 0,
+            callee_str_buf_base: plan.str_buf_slots.len(),
             ip_blocks: &ip_blocks,
             exit_blocks: &exit_blocks,
             ctx_ptr,
@@ -441,6 +446,8 @@ pub fn compile_loop(
             ret_ty: None,
             ret_widen_float: false,
             is_recursive: false,
+            deopt_override: None,
+            return_join_block: None,
             deopt_blocks: &mut deopt_blocks,
         };
 
@@ -509,9 +516,12 @@ pub fn compile_loop(
         dense_arr_mask: plan.dense_arr_mask,
         fe_iters: plan.fe_iters.clone(),
         str_buf_slots: plan.str_buf_slots.clone(),
+        total_str_bufs: plan.total_str_bufs,
         exit_valid_masks: deopt_valid_masks,
         this_class_id: plan.this_class_id,
         class_ids: plan.class_ids_array(),
+        inlined_literals: plan.inlined_literals_array(),
+        _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         entry_fn,
         _code_owner: None,
@@ -606,6 +616,8 @@ fn compile_leaf_function(
             iter_vars: &iter_vars,
             fe_iter_index: &plan.fe_iter_index,
             str_buf_index: &plan.str_buf_index,
+            str_buf_offset: 0,
+            callee_str_buf_base: plan.str_buf_slots.len(),
             ip_blocks: &ip_blocks,
             exit_blocks: &empty_exits,
             ctx_ptr,
@@ -620,6 +632,8 @@ fn compile_leaf_function(
             ret_ty: plan.ret_ty,
             ret_widen_float: plan.ret_widen_float,
             is_recursive: false,
+            deopt_override: None,
+            return_join_block: None,
             deopt_blocks: &mut deopt_blocks,
         };
 
@@ -662,9 +676,12 @@ fn compile_leaf_function(
         dense_arr_mask: plan.dense_arr_mask,
         fe_iters: plan.fe_iters.clone(),
         str_buf_slots: plan.str_buf_slots.clone(),
+        total_str_bufs: plan.total_str_bufs,
         deopt_valid_masks,
         this_class_id: plan.this_class_id,
         class_ids: plan.class_ids_array(),
+        inlined_literals: plan.inlined_literals_array(),
+        _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         entry_fn,
         _code_owner: None,
@@ -779,6 +796,8 @@ fn compile_recursive_function(
             iter_vars: &[],
             fe_iter_index: &empty_fe_idx,
             str_buf_index: &empty_str_idx,
+            str_buf_offset: 0,
+            callee_str_buf_base: 0,
             ip_blocks: &ip_blocks,
             exit_blocks: &empty_exits,
             ctx_ptr,
@@ -793,6 +812,8 @@ fn compile_recursive_function(
             ret_ty: plan.ret_ty,
             ret_widen_float: plan.ret_widen_float,
             is_recursive: true,
+            deopt_override: None,
+            return_join_block: None,
             deopt_blocks: &mut deopt_blocks,
         };
 
@@ -873,9 +894,12 @@ fn compile_recursive_function(
         dense_arr_mask: 0,
         fe_iters: Vec::new(),
         str_buf_slots: Vec::new(),
+        total_str_bufs: 0,
         deopt_valid_masks: Vec::new(),
         this_class_id: None,
         class_ids: [0; MAX_JIT_CLASSES],
+        inlined_literals: [std::ptr::null(); MAX_JIT_INLINED_LITS],
+        _inlined_oas: Vec::new(),
         uses_objects: false,
         entry_fn,
         _code_owner: None,
@@ -998,6 +1022,8 @@ struct Lowerer<'a, 'b> {
     iter_vars: &'a [IterVars],
     fe_iter_index: &'a HashMap<u32, usize>,
     str_buf_index: &'a HashMap<u32, usize>,
+    str_buf_offset: usize,
+    callee_str_buf_base: usize,
     ip_blocks: &'a HashMap<usize, Block>,
     exit_blocks: &'a HashMap<u32, Block>,
     ctx_ptr: Value,
@@ -1012,12 +1038,14 @@ struct Lowerer<'a, 'b> {
     ret_ty: Option<ValTy>,
     ret_widen_float: bool,
     is_recursive: bool,
+    deopt_override: Option<usize>,
+    return_join_block: Option<Block>,
     deopt_blocks: &'a mut Vec<(u32, Block)>,
 }
 
 impl<'a, 'b> Lowerer<'a, 'b> {
     fn deopt_block(&mut self, ip: usize) -> Block {
-        let ip32 = ip as u32;
+        let ip32 = self.deopt_override.unwrap_or(ip) as u32;
         if let Some(&(_, blk)) = self.deopt_blocks.iter().find(|&&(i, _)| i == ip32) {
             return blk;
         }
@@ -1295,7 +1323,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     fn str_buf_id(&self, o: Operand) -> Option<usize> {
         match o {
-            Operand::Cv(i) | Operand::Tmp(i) => self.str_buf_index.get(&i).copied(),
+            Operand::Cv(i) | Operand::Tmp(i) => self
+                .str_buf_index
+                .get(&i)
+                .map(|&id| id + self.str_buf_offset),
             _ => None,
         }
     }
@@ -1625,253 +1656,123 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.switch_to_block(ok);
     }
 
-    /// Inline an acyclic pure-scalar external helper function (full CFG with
-    /// branches & multiple `Return`s!) right at `do_fcall_ip`.
+    /// Inline an acyclic helper function (full CFG with branches, multiple
+    /// `Return`s, Tier-4/5 builtin intrinsics, associative-array reads, and
+    /// Tier-7 string/rope builders) right at `do_fcall_ip`.
     /// Any deopt inside the helper jumps to `site.init_ip` (0 side effects).
     fn lower_inlined_func(&mut self, site: &InlinedFuncSite, call_result: Operand) -> Option<()> {
         let c_oa = &site.callee_oa;
         let c_plan = &site.plan;
         let deopt_ip = site.init_ip;
 
-        // Declare fresh SSA variables for the callee's slots.
-        let c_vars: Vec<Variable> = c_plan
-            .slots
-            .iter()
-            .map(|&(_, ty)| self.b.declare_var(cl_val_type(ty, self.ptr_ty)))
-            .collect();
+        // 1. Evaluate all caller arguments BEFORE swapping `ctx.literals`.
+        let mut arg_vals = Vec::with_capacity(site.arg_ops.len());
+        for &(_, arg_op, _) in &site.arg_ops {
+            let (v, ty) = self.read_val(arg_op)?;
+            arg_vals.push((v, ty));
+        }
+
+        // 2. Swap `ctx.literals` to the callee's literals slice if needed (`PROCESS_JIT`-safe).
+        let saved_lits = if let Some(lit_slot) = site.lit_slot {
+            let saved = self.b.ins().load(
+                self.ptr_ty,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                OFF_LITERALS,
+            );
+            let ptr_bytes = self.ptr_ty.bytes() as i32;
+            let callee_lits = self.b.ins().load(
+                self.ptr_ty,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                OFF_INLINED_LITS + (lit_slot as i32) * ptr_bytes,
+            );
+            self.b.ins().store(
+                MemFlagsData::trusted(),
+                callee_lits,
+                self.ctx_ptr,
+                OFF_LITERALS,
+            );
+            Some(saved)
+        } else {
+            None
+        };
+
+        // 3. Declare fresh SSA variables for the callee's slots and bind parameters
+        //    (cloning any mutable `ValTy::Str` param into its own callee `JitStrPool` slot).
+        let c_vars = declare_slot_vars(self.b, &c_plan.slots, self.ptr_ty);
+        let c_buf_base = self.callee_str_buf_base;
         for (idx, &(php_slot, ty)) in c_plan.slots.iter().enumerate() {
-            if (php_slot as usize) < site.arg_ops.len() {
-                let (_, arg_op, _) = site.arg_ops[php_slot as usize];
-                let (v, _) = self.read_scalar(arg_op)?;
-                self.b.def_var(c_vars[idx], v);
+            if (php_slot as usize) < arg_vals.len() {
+                let (v, vty) = arg_vals[php_slot as usize];
+                if ty == ValTy::Str
+                    && let Some(&c_bid) = c_plan.str_buf_index.get(&php_slot)
+                {
+                    let dst = self.emit_str_buf_ptr(c_buf_base + c_bid);
+                    self.emit_str_reset(deopt_ip, dst, v, vty)?;
+                    self.b.def_var(c_vars[idx], dst);
+                } else {
+                    self.b.def_var(c_vars[idx], v);
+                }
             } else {
                 let z = zero_val(self.b, ty, self.ptr_ty);
                 self.b.def_var(c_vars[idx], z);
             }
         }
 
-        // Create Cranelift blocks for each reachable IP in callee + one join block.
+        // 4. Lower the callee CFG via a child `Lowerer` targeting `join_blk`.
         let c_blocks = create_ip_blocks(self.b, &c_plan.reachable);
         let join_blk = self.b.create_block();
-        let c_ret_scalar = c_plan.ret_ty.and_then(ValTy::as_scalar);
-        if let Some(rty) = c_ret_scalar {
-            self.b.append_block_param(join_blk, cl_scalar_type(rty));
+        if let Some(rty) = c_plan.ret_ty {
+            self.b
+                .append_block_param(join_blk, cl_val_type(rty, self.ptr_ty));
         }
-
         self.b.ins().jump(c_blocks[&0], &[]);
 
-        let read_c = |this: &mut Self, o: Operand| -> Option<(Value, ScalarTy)> {
-            match o {
-                Operand::Const(c) => match c_oa.literals.get(c as usize)? {
-                    Zval::Long(n) => Some((this.b.ins().iconst(types::I64, *n), ScalarTy::Int)),
-                    Zval::Double(d) => Some((this.b.ins().f64const(*d), ScalarTy::Float)),
-                    Zval::Bool(v) => {
-                        Some((this.b.ins().iconst(types::I8, *v as i64), ScalarTy::Bool))
-                    }
-                    _ => None,
-                },
-                Operand::Cv(i) | Operand::Tmp(i) => {
-                    let idx = *c_plan.slot_index.get(&i)?;
-                    let ty = c_plan.slots[idx].1.as_scalar()?;
-                    Some((this.b.use_var(c_vars[idx]), ty))
-                }
-                _ => None,
-            }
+        let empty_exits = HashMap::new();
+        let mut child = Lowerer {
+            b: self.b,
+            oa: c_oa,
+            ptr_ty: self.ptr_ty,
+            helpers: self.helpers,
+            slots: &c_plan.slots,
+            slot_index: &c_plan.slot_index,
+            vars: &c_vars,
+            iter_vars: &[],
+            fe_iter_index: &c_plan.fe_iter_index,
+            str_buf_index: &c_plan.str_buf_index,
+            str_buf_offset: c_buf_base,
+            callee_str_buf_base: c_buf_base + c_plan.str_buf_slots.len(),
+            ip_blocks: &c_blocks,
+            exit_blocks: &empty_exits,
+            ctx_ptr: self.ctx_ptr,
+            countdown: None,
+            self_ref: None,
+            self_calls: &[],
+            prop_accesses: &c_plan.prop_accesses,
+            assoc_accesses: &c_plan.assoc_accesses,
+            inlined_methods: &[],
+            inlined_funcs: &[],
+            builtin_intrinsics: &c_plan.builtin_intrinsics,
+            ret_ty: c_plan.ret_ty,
+            ret_widen_float: c_plan.ret_widen_float,
+            is_recursive: false,
+            deopt_override: Some(deopt_ip),
+            return_join_block: Some(join_blk),
+            deopt_blocks: self.deopt_blocks,
         };
-        let write_c = |this: &mut Self, o: Operand, val: Value| -> Option<()> {
-            match o {
-                Operand::Cv(i) | Operand::Tmp(i) => {
-                    let idx = *c_plan.slot_index.get(&i)?;
-                    this.b.def_var(c_vars[idx], val);
-                    Some(())
-                }
-                Operand::Unused => Some(()),
-                _ => None,
-            }
-        };
+        child.lower_blocks(&c_plan.reachable)?;
 
-        use Opcode::*;
-        for &cip in &c_plan.reachable {
-            self.b.switch_to_block(c_blocks[&cip]);
-            let cop = &c_oa.ops[cip];
-            let terminated = match cop.code {
-                Nop | Free | OpData | Recv | RecvInit => false,
-                Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr | BwXor | IsIdentical
-                | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller | IsSmallerOrEqual
-                | Spaceship => {
-                    let (a, aty) = read_c(self, cop.op1)?;
-                    let (b, bty) = read_c(self, cop.op2)?;
-                    let (r, _) = self.lower_binary(deopt_ip, cop.code, a, aty, b, bty)?;
-                    write_c(self, cop.result, r)?;
-                    false
-                }
-                BwNot => {
-                    let (a, _) = read_c(self, cop.op1)?;
-                    let r = self.b.ins().bnot(a);
-                    write_c(self, cop.result, r)?;
-                    false
-                }
-                Bool => {
-                    let (a, aty) = read_c(self, cop.op1)?;
-                    let r = self.to_bool(deopt_ip, a, aty);
-                    write_c(self, cop.result, r)?;
-                    false
-                }
-                BoolNot => {
-                    let (a, aty) = read_c(self, cop.op1)?;
-                    let t = self.to_bool(deopt_ip, a, aty);
-                    let one = self.b.ins().iconst(types::I8, 1);
-                    let r = self.b.ins().bxor(t, one);
-                    write_c(self, cop.result, r)?;
-                    false
-                }
-                Cast => {
-                    let (a, aty) = read_c(self, cop.op1)?;
-                    let r = match cop.ext {
-                        CAST_LONG => match aty {
-                            ScalarTy::Int => a,
-                            ScalarTy::Bool => self.b.ins().uextend(types::I64, a),
-                            ScalarTy::Float => return None,
-                        },
-                        CAST_DOUBLE => self.as_f64(a, aty),
-                        CAST_BOOL => self.to_bool(deopt_ip, a, aty),
-                        _ => return None,
-                    };
-                    write_c(self, cop.result, r)?;
-                    false
-                }
-                QmAssign | CopyTmp => {
-                    let (a, _) = read_c(self, cop.op1)?;
-                    write_c(self, cop.result, a)?;
-                    false
-                }
-                VerifyReturnType => {
-                    if !cop.op1.is_unused() {
-                        let (a, aty) = read_c(self, cop.op1)?;
-                        let dst_is_float = match cop.result {
-                            Operand::Cv(i) | Operand::Tmp(i) => {
-                                c_plan.slot_index.get(&i).is_some_and(|&idx| {
-                                    c_plan.slots[idx].1 == ValTy::Scalar(ScalarTy::Float)
-                                })
-                            }
-                            _ => false,
-                        };
-                        let r = if (c_plan.ret_widen_float || dst_is_float) && aty == ScalarTy::Int
-                        {
-                            self.b.ins().fcvt_from_sint(types::F64, a)
-                        } else {
-                            a
-                        };
-                        write_c(self, cop.result, r)?;
-                    }
-                    false
-                }
-                Assign => {
-                    let (v, _) = read_c(self, cop.op2)?;
-                    write_c(self, cop.op1, v)?;
-                    write_c(self, cop.result, v)?;
-                    false
-                }
-                AssignOp => {
-                    let (a, aty) = read_c(self, cop.op1)?;
-                    let (b, bty) = read_c(self, cop.op2)?;
-                    let (r, _) =
-                        self.lower_binary(deopt_ip, opcode_from_ext(cop.ext), a, aty, b, bty)?;
-                    write_c(self, cop.op1, r)?;
-                    write_c(self, cop.result, r)?;
-                    false
-                }
-                PreInc | PreDec | PostInc | PostDec => {
-                    let (a, aty) = read_c(self, cop.op1)?;
-                    let inc = matches!(cop.code, PreInc | PostInc);
-                    let next = match aty {
-                        ScalarTy::Int => {
-                            let one = self.b.ins().iconst(types::I64, 1);
-                            let (r, of) = if inc {
-                                self.b.ins().sadd_overflow(a, one)
-                            } else {
-                                self.b.ins().ssub_overflow(a, one)
-                            };
-                            self.guard_zero(deopt_ip, of);
-                            r
-                        }
-                        ScalarTy::Float => {
-                            let one = self.b.ins().f64const(1.0);
-                            if inc {
-                                self.b.ins().fadd(a, one)
-                            } else {
-                                self.b.ins().fsub(a, one)
-                            }
-                        }
-                        ScalarTy::Bool => return None,
-                    };
-                    write_c(self, cop.op1, next)?;
-                    let res = if matches!(cop.code, PreInc | PreDec) {
-                        next
-                    } else {
-                        a
-                    };
-                    write_c(self, cop.result, res)?;
-                    false
-                }
-                Jmp => {
-                    let dest = *c_blocks.get(&(cop.jmp as usize))?;
-                    self.b.ins().jump(dest, &[]);
-                    true
-                }
-                JmpZ | JmpNz => {
-                    let (a, aty) = read_c(self, cop.op1)?;
-                    let truthy = self.to_bool(deopt_ip, a, aty);
-                    let (then_ip, else_ip) = if cop.code == JmpNz {
-                        (cop.jmp as usize, cip + 1)
-                    } else {
-                        (cip + 1, cop.jmp as usize)
-                    };
-                    let t_blk = *c_blocks.get(&then_ip)?;
-                    let e_blk = *c_blocks.get(&else_ip)?;
-                    self.b.ins().brif(truthy, t_blk, &[], e_blk, &[]);
-                    true
-                }
-                JmpZEx | JmpNzEx => {
-                    let (a, aty) = read_c(self, cop.op1)?;
-                    let truthy = self.to_bool(deopt_ip, a, aty);
-                    write_c(self, cop.result, truthy)?;
-                    let (then_ip, else_ip) = if cop.code == JmpNzEx {
-                        (cop.jmp as usize, cip + 1)
-                    } else {
-                        (cip + 1, cop.jmp as usize)
-                    };
-                    let t_blk = *c_blocks.get(&then_ip)?;
-                    let e_blk = *c_blocks.get(&else_ip)?;
-                    self.b.ins().brif(truthy, t_blk, &[], e_blk, &[]);
-                    true
-                }
-                Return => {
-                    if let Some(rty) = c_ret_scalar {
-                        let (v, vty) = read_c(self, cop.op1)?;
-                        let v = if rty == ScalarTy::Float && vty == ScalarTy::Int {
-                            self.b.ins().fcvt_from_sint(types::F64, v)
-                        } else {
-                            v
-                        };
-                        self.b.ins().jump(join_blk, &[v.into()]);
-                    } else {
-                        self.b.ins().jump(join_blk, &[]);
-                    }
-                    true
-                }
-                _ => return None,
-            };
-            if !terminated {
-                let next_blk = *c_blocks.get(&(cip + 1))?;
-                self.b.ins().jump(next_blk, &[]);
-            }
-        }
-
+        // 5. Restore caller's `ctx.literals` and write back return value (COW-safe for `ValTy::Str`).
         self.b.switch_to_block(join_blk);
-        if c_plan.ret_ty.is_some() {
+        if let Some(saved) = saved_lits {
+            self.b
+                .ins()
+                .store(MemFlagsData::trusted(), saved, self.ctx_ptr, OFF_LITERALS);
+        }
+        if let Some(rty) = c_plan.ret_ty {
             let rv = self.b.block_params(join_blk)[0];
-            self.write_operand(call_result, rv)?;
+            self.write_val_cow(deopt_ip, call_result, rv, rty)?;
         }
         Some(())
     }
@@ -2885,6 +2786,28 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 Some(true)
             }
             Return => {
+                if let Some(join_blk) = self.return_join_block {
+                    match self.ret_ty {
+                        Some(ValTy::Scalar(rty)) => {
+                            let (v, vty) = self.read_scalar(op.op1)?;
+                            let v = if rty == ScalarTy::Float && vty == ScalarTy::Int {
+                                self.b.ins().fcvt_from_sint(types::F64, v)
+                            } else {
+                                v
+                            };
+                            self.b.ins().jump(join_blk, &[v.into()]);
+                        }
+                        Some(ValTy::Str) => {
+                            let (v, _) = self.read_val(op.op1)?;
+                            self.b.ins().jump(join_blk, &[v.into()]);
+                        }
+                        Some(_) => return None,
+                        None => {
+                            self.b.ins().jump(join_blk, &[]);
+                        }
+                    }
+                    return Some(true);
+                }
                 if self.is_recursive {
                     let rec = self.b.ins().load(
                         types::I32,

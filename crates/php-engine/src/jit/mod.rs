@@ -21,6 +21,7 @@ pub mod lower;
 pub mod runtime;
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -41,7 +42,10 @@ pub const MAX_JIT_ITERS: usize = 4;
 pub const MAX_JIT_CLASSES: usize = 8;
 
 /// Maximum number of mutable string buffer slots owned by `JitStrPool` in a single JIT unit.
-pub const MAX_JIT_STR_BUFS: usize = 16;
+pub const MAX_JIT_STR_BUFS: usize = 24;
+
+/// Maximum number of distinct inlined helper `OpArray::literals` slices bound per JIT unit.
+pub const MAX_JIT_INLINED_LITS: usize = 8;
 
 /// Maximum number of active slots tracked in a single JIT compilation unit.
 pub const MAX_JIT_SLOTS: usize = 64;
@@ -276,6 +280,9 @@ pub struct JitCtx {
     /// VM-local `ClassId` table indexed by compile-time `PropAccess::class_slot`,
     /// keeping OOP machine code 100% `ClassId`-independent across requests and workers.
     pub class_ids: [u32; MAX_JIT_CLASSES],
+    /// `OpArray::literals` pointers for inlined helpers (`0..MAX_JIT_INLINED_LITS`),
+    /// keeping inlined string/assoc-key machine code 100% `PROCESS_JIT`-safe across workers.
+    pub inlined_literals: [*const Zval; MAX_JIT_INLINED_LITS],
     /// Active packed `foreach` iterator states (`0..MAX_JIT_ITERS`).
     pub iters: [JitIterBuf; MAX_JIT_ITERS],
 }
@@ -303,6 +310,7 @@ impl JitCtx {
             status: STATUS_OK,
             resume_ip: 0,
             class_ids: [0; MAX_JIT_CLASSES],
+            inlined_literals: [std::ptr::null(); MAX_JIT_INLINED_LITS],
             iters: [JitIterBuf::default(); MAX_JIT_ITERS],
         }
     }
@@ -348,12 +356,18 @@ pub struct CompiledLoop {
     pub fe_iters: Vec<CompiledFeIter>,
     /// Sorted PHP slot indices backed by exclusive `JitStrPool` buffers (`0..str_buf_slots.len()`).
     pub str_buf_slots: Vec<u32>,
+    /// Total `JitStrPool` buffers needed (caller `str_buf_slots` + max inlined callee scratch).
+    pub total_str_bufs: usize,
     /// Per-target-ip bitmask of scalar slots valid to write back on exit/deopt.
     pub exit_valid_masks: Vec<(u32, u64)>,
     /// Expected `$this` `ClassId` if the loop accesses `$this->prop`.
     pub this_class_id: Option<u32>,
     /// VM-local `ClassId` table copied into `JitCtx::class_ids` on loop entry.
     pub class_ids: [u32; MAX_JIT_CLASSES],
+    /// `OpArray::literals` table copied into `JitCtx::inlined_literals` on loop entry.
+    pub inlined_literals: [*const Zval; MAX_JIT_INLINED_LITS],
+    /// Pinned inlined callee `OpArray` handles keeping `inlined_literals` valid.
+    pub _inlined_oas: Vec<Rc<OpArray>>,
     pub uses_objects: bool,
     pub entry_fn: LoopEntryFn,
     /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
@@ -388,12 +402,18 @@ pub struct CompiledFunc {
     pub fe_iters: Vec<CompiledFeIter>,
     /// Sorted PHP slot indices backed by exclusive `JitStrPool` buffers (`0..str_buf_slots.len()`).
     pub str_buf_slots: Vec<u32>,
+    /// Total `JitStrPool` buffers needed (caller `str_buf_slots` + max inlined callee scratch).
+    pub total_str_bufs: usize,
     /// Per-deopt-ip bitmask of scalar slots valid to write back into a materialized frame.
     pub deopt_valid_masks: Vec<(u32, u64)>,
     /// Expected `$this` `ClassId` for compiled instance methods (`None` for free functions).
     pub this_class_id: Option<u32>,
     /// VM-local `ClassId` table copied into `JitCtx::class_ids` on function entry.
     pub class_ids: [u32; MAX_JIT_CLASSES],
+    /// `OpArray::literals` table copied into `JitCtx::inlined_literals` on function entry.
+    pub inlined_literals: [*const Zval; MAX_JIT_INLINED_LITS],
+    /// Pinned inlined callee `OpArray` handles keeping `inlined_literals` valid.
+    pub _inlined_oas: Vec<Rc<OpArray>>,
     pub uses_objects: bool,
     pub entry_fn: FuncEntryFn,
     /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
@@ -804,9 +824,12 @@ fn bind_shared_func(shared: SharedFuncCode, plan: &analyze::FuncPlan) -> Arc<Com
         dense_arr_mask: plan.dense_arr_mask,
         fe_iters: plan.fe_iters.clone(),
         str_buf_slots: plan.str_buf_slots.clone(),
+        total_str_bufs: plan.total_str_bufs,
         deopt_valid_masks: shared.deopt_valid_masks,
         this_class_id: plan.this_class_id,
         class_ids: plan.class_ids_array(),
+        inlined_literals: plan.inlined_literals_array(),
+        _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         entry_fn: shared.entry_fn,
         _code_owner: Some(shared.code_owner),
@@ -824,9 +847,12 @@ fn bind_shared_loop(shared: SharedLoopCode, plan: &analyze::LoopPlan) -> Arc<Com
         dense_arr_mask: plan.dense_arr_mask,
         fe_iters: plan.fe_iters.clone(),
         str_buf_slots: plan.str_buf_slots.clone(),
+        total_str_bufs: plan.total_str_bufs,
         exit_valid_masks: shared.exit_valid_masks,
         this_class_id: plan.this_class_id,
         class_ids: plan.class_ids_array(),
+        inlined_literals: plan.inlined_literals_array(),
+        _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         entry_fn: shared.entry_fn,
         _code_owner: Some(shared.code_owner),
@@ -901,6 +927,36 @@ fn hash_assoc_accesses(
     }
 }
 
+fn hash_inlined_funcs(funcs: &[analyze::InlinedFuncSite], class_ids: &[u32], h: &mut Xxh3) {
+    h.update(&(funcs.len() as u32).to_le_bytes());
+    for site in funcs {
+        h.update(&(site.init_ip as u32).to_le_bytes());
+        h.update(&(site.do_fcall_ip as u32).to_le_bytes());
+        h.update(&site.callee_fp.to_le_bytes());
+        match site.lit_slot {
+            None => h.update(&[0]),
+            Some(slot) => h.update(&[1, slot]),
+        }
+        h.update(&(site.arg_ops.len() as u32).to_le_bytes());
+        for &(_, _, ty) in &site.arg_ops {
+            hash_val_ty(ty, class_ids, h);
+        }
+        h.update(&[site.plan.ret_widen_float as u8]);
+        match site.plan.ret_ty {
+            None => h.update(&[0]),
+            Some(vt) => {
+                h.update(&[1]);
+                hash_val_ty(vt, class_ids, h);
+            }
+        }
+        h.update(&(site.plan.str_buf_slots.len() as u32).to_le_bytes());
+        for &s in &site.plan.str_buf_slots {
+            h.update(&s.to_le_bytes());
+        }
+        hash_assoc_accesses(&site.plan.assoc_accesses, class_ids, h);
+    }
+}
+
 fn make_func_cache_key(oa_fp: u64, plan: &analyze::FuncPlan) -> PersistentKey {
     let mut h = Xxh3::new();
     match plan.this_class_slot {
@@ -920,6 +976,7 @@ fn make_func_cache_key(oa_fp: u64, plan: &analyze::FuncPlan) -> PersistentKey {
     }
     h.update(&plan.arr_write_mask.to_le_bytes());
     h.update(&plan.dense_arr_mask.to_le_bytes());
+    h.update(&(plan.total_str_bufs as u32).to_le_bytes());
     h.update(&(plan.str_buf_slots.len() as u32).to_le_bytes());
     for &s in &plan.str_buf_slots {
         h.update(&s.to_le_bytes());
@@ -933,9 +990,7 @@ fn make_func_cache_key(oa_fp: u64, plan: &analyze::FuncPlan) -> PersistentKey {
         h.update(&php_slot.to_le_bytes());
         hash_val_ty(ty, &plan.class_ids, &mut h);
     }
-    for site in &plan.inlined_funcs {
-        h.update(&site.callee_fp.to_le_bytes());
-    }
+    hash_inlined_funcs(&plan.inlined_funcs, &plan.class_ids, &mut h);
     hash_assoc_accesses(&plan.assoc_accesses, &plan.class_ids, &mut h);
     hash_prop_accesses(&plan.prop_accesses, &mut h);
     PersistentKey {
@@ -955,6 +1010,7 @@ fn make_loop_cache_key(oa_fp: u64, plan: &analyze::LoopPlan) -> PersistentKey {
     h.update(&plan.written_mask.to_le_bytes());
     h.update(&plan.arr_write_mask.to_le_bytes());
     h.update(&plan.dense_arr_mask.to_le_bytes());
+    h.update(&(plan.total_str_bufs as u32).to_le_bytes());
     h.update(&(plan.str_buf_slots.len() as u32).to_le_bytes());
     for &s in &plan.str_buf_slots {
         h.update(&s.to_le_bytes());
@@ -964,9 +1020,7 @@ fn make_loop_cache_key(oa_fp: u64, plan: &analyze::LoopPlan) -> PersistentKey {
         h.update(&php_slot.to_le_bytes());
         hash_val_ty(ty, &plan.class_ids, &mut h);
     }
-    for site in &plan.inlined_funcs {
-        h.update(&site.callee_fp.to_le_bytes());
-    }
+    hash_inlined_funcs(&plan.inlined_funcs, &plan.class_ids, &mut h);
     hash_assoc_accesses(&plan.assoc_accesses, &plan.class_ids, &mut h);
     hash_prop_accesses(&plan.prop_accesses, &mut h);
     hash_inlined_methods(&plan.inlined_methods, &mut h);

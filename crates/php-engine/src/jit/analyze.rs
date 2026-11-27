@@ -17,15 +17,15 @@ use crate::vm::paths::opcode_from_ext;
 use crate::zval::{ZStr, Zval};
 
 use super::{
-    CompiledFeIter, MAX_JIT_CLASSES, MAX_JIT_ITERS, MAX_JIT_SLOTS, MAX_JIT_STR_BUFS, ScalarTy,
-    ValTy, compute_op_array_fingerprint,
+    CompiledFeIter, MAX_JIT_CLASSES, MAX_JIT_INLINED_LITS, MAX_JIT_ITERS, MAX_JIT_SLOTS,
+    MAX_JIT_STR_BUFS, ScalarTy, ValTy, compute_op_array_fingerprint,
 };
 
 const OBJ_UNSAFE_FLAGS: u32 =
     oflags::LAZY_UNINIT | oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::PROPS_FROZEN;
 
-/// Maximum opcode length of a loop-free pure scalar helper function eligible for inlining.
-const MAX_INLINE_FUNC_OPS: usize = 48;
+/// Maximum opcode length of a loop-free helper function eligible for inlining.
+const MAX_INLINE_FUNC_OPS: usize = 64;
 
 /// Abstract lattice state for one PHP CV/TMP slot during inference.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -199,13 +199,16 @@ pub struct BuiltinIntrinsicSite {
     pub is_ns: bool,
 }
 
-/// Analyzed pure-scalar external user function call inlined into a loop or function.
+/// Analyzed acyclic external user function call (scalar, string, assoc-array, or
+/// builtin-intrinsic helper) inlined into a loop or function.
 pub struct InlinedFuncSite {
     pub init_ip: usize,
     pub do_fcall_ip: usize,
-    pub arg_ops: Vec<(usize, Operand, ScalarTy)>,
+    pub arg_ops: Vec<(usize, Operand, ValTy)>,
     pub callee_oa: Rc<OpArray>,
     pub callee_fp: u64,
+    /// Slot index into `JitCtx::inlined_literals` if the callee reads string/assoc literals.
+    pub lit_slot: Option<u8>,
     pub plan: Box<FuncPlan>,
 }
 
@@ -246,12 +249,16 @@ pub struct LoopPlan {
     pub str_buf_slots: Vec<u32>,
     /// Map from PHP slot index -> `0..str_buf_slots.len()`.
     pub str_buf_index: HashMap<u32, usize>,
+    /// Total `JitStrPool` buffers required (caller `str_buf_slots` + max inlined callee scratch).
+    pub total_str_bufs: usize,
     pub def_before: Vec<u64>,
     pub exits: Vec<(u32, u64)>,
     pub prop_accesses: HashMap<usize, PropAccess>,
     pub assoc_accesses: HashMap<usize, AssocAccess>,
     pub inlined_methods: Vec<InlinedMethodSite>,
     pub inlined_funcs: Vec<InlinedFuncSite>,
+    /// Pinned inlined callee `OpArray` handles indexed by `InlinedFuncSite::lit_slot`.
+    pub inlined_oas: Vec<Rc<OpArray>>,
     pub builtin_intrinsics: Vec<BuiltinIntrinsicSite>,
     pub this_class_id: Option<u32>,
     pub this_class_slot: Option<u8>,
@@ -265,6 +272,14 @@ impl LoopPlan {
         let mut arr = [0u32; MAX_JIT_CLASSES];
         for (dst, &src) in arr.iter_mut().zip(self.class_ids.iter()) {
             *dst = src;
+        }
+        arr
+    }
+
+    pub fn inlined_literals_array(&self) -> [*const Zval; MAX_JIT_INLINED_LITS] {
+        let mut arr = [std::ptr::null(); MAX_JIT_INLINED_LITS];
+        for (dst, oa) in arr.iter_mut().zip(self.inlined_oas.iter()) {
+            *dst = oa.literals.as_ptr();
         }
         arr
     }
@@ -284,11 +299,13 @@ pub struct FuncPlan {
     pub fe_iter_index: HashMap<u32, usize>,
     pub str_buf_slots: Vec<u32>,
     pub str_buf_index: HashMap<u32, usize>,
+    pub total_str_bufs: usize,
     pub def_before: Vec<u64>,
     pub prop_accesses: HashMap<usize, PropAccess>,
     pub assoc_accesses: HashMap<usize, AssocAccess>,
     pub self_calls: Vec<SelfCallSite>,
     pub inlined_funcs: Vec<InlinedFuncSite>,
+    pub inlined_oas: Vec<Rc<OpArray>>,
     pub builtin_intrinsics: Vec<BuiltinIntrinsicSite>,
     pub this_class_id: Option<u32>,
     pub this_class_slot: Option<u8>,
@@ -302,6 +319,14 @@ impl FuncPlan {
         let mut arr = [0u32; MAX_JIT_CLASSES];
         for (dst, &src) in arr.iter_mut().zip(self.class_ids.iter()) {
             *dst = src;
+        }
+        arr
+    }
+
+    pub fn inlined_literals_array(&self) -> [*const Zval; MAX_JIT_INLINED_LITS] {
+        let mut arr = [std::ptr::null(); MAX_JIT_INLINED_LITS];
+        for (dst, oa) in arr.iter_mut().zip(self.inlined_oas.iter()) {
+            *dst = oa.literals.as_ptr();
         }
         arr
     }
@@ -319,13 +344,51 @@ fn intern_class_id(class_ids: &mut Vec<u32>, cid: u32) -> Option<u8> {
     Some(idx)
 }
 
+fn intern_inlined_oa(inlined_oas: &mut Vec<Rc<OpArray>>, oa: &Rc<OpArray>) -> Option<u8> {
+    if let Some(pos) = inlined_oas.iter().position(|e| Rc::ptr_eq(e, oa)) {
+        return Some(pos as u8);
+    }
+    if inlined_oas.len() >= MAX_JIT_INLINED_LITS {
+        return None;
+    }
+    let idx = inlined_oas.len() as u8;
+    inlined_oas.push(oa.clone());
+    Some(idx)
+}
+
+/// True if an inlined callee reads any string literal or associative-array key
+/// from `ctx.literals` at runtime.
+fn callee_needs_literals(oa: &OpArray, plan: &FuncPlan) -> bool {
+    if !plan.assoc_accesses.is_empty() {
+        return true;
+    }
+    let is_str_const = |o: Operand| -> bool {
+        matches!(o, Operand::Const(c) if matches!(oa.literals.get(c as usize), Some(Zval::Str(_))))
+    };
+    plan.reachable.iter().any(|&ip| {
+        let op = &oa.ops[ip];
+        if matches!(
+            op.code,
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName | Opcode::InitMethodCall
+        ) {
+            return false;
+        }
+        is_str_const(op.op1) || is_str_const(op.op2)
+    })
+}
+
 /// Identify all PHP CV/TMP slots that require an exclusive mutable `JitStrPool`
 /// buffer (for `AssignOp(Concat)`, `Concat`, `RopeInit`, `RopeAdd`, `(string)` casts,
-/// and any slot receiving a copy from a mutable buffer to guarantee PHP COW semantics).
+/// string-returning inlined helper results, and any slot receiving a copy from a
+/// mutable buffer to guarantee PHP COW semantics).
+///
+/// Also returns `total_str_bufs = caller_bufs + max_callee_bufs` verified against
+/// `MAX_JIT_STR_BUFS`.
 fn collect_str_buf_slots(
     oa: &OpArray,
     reachable: &[usize],
-) -> Option<(Vec<u32>, HashMap<u32, usize>)> {
+    inlined_funcs: &[InlinedFuncSite],
+) -> Option<(Vec<u32>, HashMap<u32, usize>, usize)> {
     let mut set = HashSet::<u32>::new();
     let slot_of = |o: Operand| -> Option<u32> {
         match o {
@@ -354,8 +417,25 @@ fn collect_str_buf_slots(
             _ => {}
         }
     }
+    // Every string-returning inlined helper copies its result into an owned caller
+    // buffer so subsequent calls to inlined helpers can safely reuse callee scratch.
+    for site in inlined_funcs {
+        if site.plan.ret_ty == Some(ValTy::Str)
+            && let Some(s) = slot_of(oa.ops[site.do_fcall_ip].result)
+        {
+            set.insert(s);
+        }
+    }
+    let max_callee_bufs = inlined_funcs
+        .iter()
+        .map(|s| s.plan.str_buf_slots.len())
+        .max()
+        .unwrap_or(0);
     if set.is_empty() {
-        return Some((Vec::new(), HashMap::new()));
+        if max_callee_bufs > MAX_JIT_STR_BUFS {
+            return None;
+        }
+        return Some((Vec::new(), HashMap::new(), max_callee_bufs));
     }
     // Fixed-point COW closure: copying out of a mutable string buffer must copy
     // into an independent buffer so subsequent `.=` mutations never alias!
@@ -380,7 +460,7 @@ fn collect_str_buf_slots(
                         }
                     }
                 }
-                Opcode::QmAssign | Opcode::CopyTmp => {
+                Opcode::QmAssign | Opcode::CopyTmp | Opcode::VerifyReturnType => {
                     if let Some(src) = slot_of(op.op1)
                         && set.contains(&src)
                         && let Some(dst) = slot_of(op.result)
@@ -398,7 +478,8 @@ fn collect_str_buf_slots(
     }
     let mut slots: Vec<u32> = set.into_iter().collect();
     slots.sort_unstable();
-    if slots.len() > MAX_JIT_STR_BUFS {
+    let total_str_bufs = slots.len() + max_callee_bufs;
+    if total_str_bufs > MAX_JIT_STR_BUFS {
         return None;
     }
     let index: HashMap<u32, usize> = slots
@@ -406,7 +487,7 @@ fn collect_str_buf_slots(
         .enumerate()
         .map(|(idx, &php_slot)| (php_slot, idx))
         .collect();
-    Some((slots, index))
+    Some((slots, index, total_str_bufs))
 }
 
 fn resolve_assoc_access(
@@ -886,6 +967,7 @@ pub fn analyze_loop(
         self_do_fcalls: None,
         self_ret_ty: None,
         declared_ret_mask: None,
+        sample_slots: Some(frame_slots),
         prop_accesses: &prop_accesses,
         assoc_accesses: &assoc_accesses,
         inlined_methods: &inlined_methods_raw,
@@ -1018,7 +1100,17 @@ pub fn analyze_loop(
         }
     }
 
-    let (str_buf_slots, str_buf_index) = collect_str_buf_slots(oa, &reachable)?;
+    let mut inlined_oas: Vec<Rc<OpArray>> = Vec::new();
+    for site in &mut inlined_funcs {
+        site.lit_slot = if callee_needs_literals(&site.callee_oa, &site.plan) {
+            Some(intern_inlined_oa(&mut inlined_oas, &site.callee_oa)?)
+        } else {
+            None
+        };
+    }
+
+    let (str_buf_slots, str_buf_index, total_str_bufs) =
+        collect_str_buf_slots(oa, &reachable, &inlined_funcs)?;
 
     Some(LoopPlan {
         header_ip,
@@ -1034,12 +1126,14 @@ pub fn analyze_loop(
         fe_iter_index,
         str_buf_slots,
         str_buf_index,
+        total_str_bufs,
         def_before,
         exits,
         prop_accesses,
         assoc_accesses,
         inlined_methods,
         inlined_funcs,
+        inlined_oas,
         builtin_intrinsics,
         this_class_id,
         this_class_slot,
@@ -1421,6 +1515,7 @@ fn analyze_function_impl(
         self_do_fcalls: Some(&self_do_fcalls),
         self_ret_ty: expected_self_ret,
         declared_ret_mask: declared_ret_info,
+        sample_slots: arg_vals,
         prop_accesses: &prop_accesses,
         assoc_accesses: &assoc_accesses,
         inlined_methods: &[],
@@ -1508,9 +1603,18 @@ fn analyze_function_impl(
         }
     }
     let ret_ty = ret_ty?;
-    let (str_buf_slots, str_buf_index) = collect_str_buf_slots(oa, &reachable)?;
+    let mut inlined_oas: Vec<Rc<OpArray>> = Vec::new();
+    for site in &mut inlined_funcs {
+        site.lit_slot = if callee_needs_literals(&site.callee_oa, &site.plan) {
+            Some(intern_inlined_oa(&mut inlined_oas, &site.callee_oa)?)
+        } else {
+            None
+        };
+    }
+    let (str_buf_slots, str_buf_index, total_str_bufs) =
+        collect_str_buf_slots(oa, &reachable, &inlined_funcs)?;
     if !typed_self_calls.is_empty()
-        && (ret_ty != expected_self_ret.map(ValTy::Scalar) || !str_buf_slots.is_empty())
+        && (ret_ty != expected_self_ret.map(ValTy::Scalar) || total_str_bufs != 0)
     {
         return None;
     }
@@ -1587,11 +1691,13 @@ fn analyze_function_impl(
         fe_iter_index,
         str_buf_slots,
         str_buf_index,
+        total_str_bufs,
         def_before,
         prop_accesses,
         assoc_accesses,
         self_calls: typed_self_calls,
         inlined_funcs,
+        inlined_oas,
         builtin_intrinsics,
         this_class_id,
         this_class_slot,
@@ -2375,6 +2481,7 @@ fn finalize_inlined_method(
         self_do_fcalls: None,
         self_ret_ty: None,
         declared_ret_mask,
+        sample_slots: None,
         prop_accesses: &prop_accesses,
         assoc_accesses: &empty_assoc,
         inlined_methods: &[],
@@ -2758,6 +2865,7 @@ struct InferCtx<'a> {
     self_do_fcalls: Option<&'a HashSet<usize>>,
     self_ret_ty: Option<ScalarTy>,
     declared_ret_mask: Option<u32>,
+    sample_slots: Option<&'a [Zval]>,
     prop_accesses: &'a HashMap<usize, PropAccess>,
     assoc_accesses: &'a HashMap<usize, AssocAccess>,
     inlined_methods: &'a [RawInlinedMethod],
@@ -2940,40 +3048,63 @@ fn infer_types_fixed_point(
                             }
                             continue;
                         }
-                        // Try resolving argument scalar types; wait for next iteration if not ready.
+                        // Resolve argument types (Scalar, Str, PackedArr, AssocArr); wait if not ready.
                         let mut arg_val_tys = Vec::with_capacity(pf.arg_ops.len());
                         let mut typed_args = Vec::with_capacity(pf.arg_ops.len());
+                        let mut sample_arg_vals = Vec::with_capacity(pf.arg_ops.len());
+                        let mut have_assoc_samples = true;
                         let mut ready = true;
                         for &(send_ip, operand) in &pf.arg_ops {
                             let Some(vt) = operand_ty(oa, operand, states) else {
                                 ready = false;
                                 break;
                             };
-                            let s = vt.as_scalar()?;
-                            arg_val_tys.push(ValTy::Scalar(s));
-                            typed_args.push((send_ip, operand, s));
+                            if matches!(vt, ValTy::Obj(_) | ValTy::FeIter(_)) {
+                                return None;
+                            }
+                            if have_assoc_samples {
+                                let sample = match operand {
+                                    Operand::Const(c) => oa.literals.get(c as usize).cloned(),
+                                    Operand::Cv(i) => {
+                                        ctx.sample_slots.and_then(|s| s.get(i as usize)).cloned()
+                                    }
+                                    _ => None,
+                                };
+                                match sample {
+                                    Some(v) => sample_arg_vals.push(v),
+                                    None if matches!(vt, ValTy::AssocArr) => {
+                                        have_assoc_samples = false;
+                                    }
+                                    None => sample_arg_vals.push(Zval::Undef),
+                                }
+                            }
+                            arg_val_tys.push(vt);
+                            typed_args.push((send_ip, operand, vt));
                         }
                         if !ready {
                             unresolved = true;
                             continue;
                         }
+                        let callee_samples =
+                            have_assoc_samples.then_some(sample_arg_vals.as_slice());
                         let plan = analyze_function_impl(
                             &pf.callee_oa,
                             &pf.callee,
                             None,
                             &arg_val_tys,
-                            None,
+                            callee_samples,
                             false,
                             false,
                             ctx.functions,
                             ctx.builtin_fns,
                         )?;
+                        // Require side-effect-free callee (no object/array mutations) so any
+                        // deopt inside the inlined helper cleanly resumes at `site.init_ip`.
                         if plan.uses_objects
                             || !plan.fe_iters.is_empty()
-                            || !plan.builtin_intrinsics.is_empty()
-                            || !plan.assoc_accesses.is_empty()
-                            || !plan.str_buf_slots.is_empty()
-                            || plan.ret_ty.is_some_and(|r| !r.is_scalar())
+                            || plan.arr_write_mask != 0
+                            || !plan.inlined_funcs.is_empty()
+                            || plan.ret_ty.is_some_and(|r| !r.is_writebackable())
                         {
                             return None;
                         }
@@ -2987,6 +3118,7 @@ fn infer_types_fixed_point(
                                 arg_ops: typed_args,
                                 callee_oa: pf.callee_oa.clone(),
                                 callee_fp,
+                                lit_slot: None,
                                 plan: Box::new(plan),
                             },
                         );

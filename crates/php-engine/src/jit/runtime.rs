@@ -140,8 +140,8 @@ impl Vm {
             .as_ref()
             .map_or(std::ptr::null(), |o| &**o as *const crate::object::ZObject);
         let mut buf = [0i64; MAX_JIT_SLOTS];
-        let mut str_pool = JitStrPool::new(cl.str_buf_slots.len());
-        let str_pool_ptr = if cl.str_buf_slots.is_empty() {
+        let mut str_pool = JitStrPool::new(cl.total_str_bufs);
+        let str_pool_ptr = if cl.total_str_bufs == 0 {
             std::ptr::null_mut()
         } else {
             &mut str_pool as *mut JitStrPool
@@ -156,6 +156,7 @@ impl Vm {
             0,
         );
         ctx.class_ids = cl.class_ids;
+        ctx.inlined_literals = cl.inlined_literals;
         let mut moved_str_slots: SmallVec<[(usize, usize, usize); 4]> = SmallVec::new();
         {
             let frame = &mut self.frames[fi];
@@ -565,7 +566,7 @@ impl Vm {
         }
 
         // 4. Execute native function.
-        let mut str_pool = JitStrPool::new(cf.str_buf_slots.len());
+        let mut str_pool = JitStrPool::new(cf.total_str_bufs);
         for (buf_id, &php_slot) in cf.str_buf_slots.iter().enumerate() {
             if (php_slot as usize) < cf.param_tys.len()
                 && let Zval::Str(s) = &call.args[php_slot as usize]
@@ -574,7 +575,7 @@ impl Vm {
                 buf[php_slot as usize] = str_pool.buf_ptr(buf_id) as usize as i64;
             }
         }
-        let str_pool_ptr = if cf.str_buf_slots.is_empty() {
+        let str_pool_ptr = if cf.total_str_bufs == 0 {
             std::ptr::null_mut()
         } else {
             &mut str_pool as *mut JitStrPool
@@ -593,6 +594,7 @@ impl Vm {
             MAX_NATIVE_REC_DEPTH,
         );
         ctx.class_ids = cf.class_ids;
+        ctx.inlined_literals = cf.inlined_literals;
         // SAFETY: `buf` holds `MAX_JIT_SLOTS` i64s; `call.args` and `call.this` keep any pinned
         // `Rc<ZArray>`, `ZStr`, and `ZObject` handles alive and immovable across the native call.
         let raw_ret = unsafe { (cf.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
