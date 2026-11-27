@@ -5329,6 +5329,33 @@ Linux matches the same 14 cases in both modes and 284 HTTP comparisons, and
 passes 350 optimized heap-shadow tests. The five memory traces also match its
 own previous build exactly.
 
+Checkpoint 74 gives `str_split` explicit owners for its temporary result list
+and copied byte slices. The list keeps the exact-size allocation before the
+first chunk, then transfers into the packed result. An experimental release
+without the custom allocator reproduced nine of ten focused memory cases
+before this change. The remaining case, `oom_report_includes_header.php`,
+reported 2097152 instead of 16793600 bytes with exit 255 on macOS. With the
+owned split buffers, all ten cases match the pinned PHP output and exit
+status even in that experimental build.
+
+The same experiment identifies other gaps. Request live usage at the start
+of a sample is lower by 476 bytes. The difference stays constant through
+string growth, array allocation and copy-on-write, then increases by 36896
+bytes after JSON encoding. By the serialization checkpoint the peak differs
+by 320252 bytes. The production allocator remains registered, and the
+temporary diagnostic change is reverted after each build.
+
+The normal macOS build matches six pinned `str_split` PHPT cases and four
+focused cases in both modes, including embedded NUL, invalid UTF-8,
+the partial final chunk and the OOM diagnostic. The 1024-chunk live, peak
+and released usage deltas are unchanged at 90216, 110592 and 0 bytes.
+In seven alternating trials of 1500 splits into 511 one-byte parts with JIT
+disabled, the median increases from 37.039 to 42.985 ms (16.1%).
+The macOS build passes 350 heap-shadow tests, formatting, all 1140 CLI
+differential cases and 284 HTTP comparisons.
+Linux matches the same four optimized comparisons in both modes, including
+its page-aligned OOM diagnostic, and reproduces the same three memory deltas.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

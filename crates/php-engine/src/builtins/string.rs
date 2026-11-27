@@ -947,7 +947,11 @@ fn str_split(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if st.is_empty() {
         return Zval::arr(ZArray::from_list(vec![]));
     }
-    Zval::arr(st.chunks(n as usize).map(|c| zs(c.to_vec())).collect())
+    let values = ArgumentValues::from_exact_iter(
+        st.chunks(n as usize)
+            .map(|chunk| Zval::Str(ZStr::from_slice(chunk))),
+    );
+    Zval::arr(ZArray::from_owned_list(values))
 }
 
 fn explode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
