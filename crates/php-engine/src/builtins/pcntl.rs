@@ -151,16 +151,16 @@ unsafe extern "C" fn signal_handler(
     }
 }
 
-/// Raw pointer to the async-signal interrupt flag for JIT back-edge polling.
+/// Check without consuming the signal. The interpreter delivers it after deopt.
 #[inline]
-pub fn interrupt_flag_ptr() -> *const AtomicBool {
-    &INTERRUPT as *const AtomicBool
+pub(crate) fn interrupt_requested() -> bool {
+    INTERRUPT.load(Ordering::Acquire)
 }
 
 /// Is there an asynchronous signal to deliver? Clears `EG(vm_interrupt)`.
 #[inline(always)]
 pub fn interrupt_pending() -> bool {
-    if !INTERRUPT.load(Ordering::Relaxed) {
+    if !interrupt_requested() {
         return false;
     }
     INTERRUPT.swap(false, Ordering::AcqRel)

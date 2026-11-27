@@ -60,6 +60,35 @@ pub struct ExecutionTimer {
     armed: bool,
 }
 
+#[cfg(feature = "jit")]
+thread_local! {
+    static JIT_TIMER: std::cell::RefCell<Option<Arc<Shared>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "jit")]
+pub(crate) struct JitPollScope {
+    previous: Option<Arc<Shared>>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "jit")]
+impl Drop for JitPollScope {
+    fn drop(&mut self) {
+        let retired = JIT_TIMER.with(|current| current.replace(self.previous.take()));
+        drop(retired);
+    }
+}
+
+#[cfg(feature = "jit")]
+pub(crate) fn jit_timeout_pending() -> bool {
+    JIT_TIMER.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .is_some_and(|timer| timer.timed_out.load(Ordering::Relaxed))
+    })
+}
+
 impl Default for ExecutionTimer {
     fn default() -> ExecutionTimer {
         ExecutionTimer::new()
@@ -190,16 +219,17 @@ impl ExecutionTimer {
         self.shared.timed_out.load(Ordering::Relaxed)
     }
 
-    /// Raw pointer to a flag that becomes `true` when the execution timer
-    /// expires. When no timer is armed, returns a pointer to a static `false`
-    /// so JIT back-edges can poll it unconditionally with zero overhead.
-    #[inline]
-    pub fn expired_flag_ptr(&self) -> *const AtomicBool {
-        static NEVER: AtomicBool = AtomicBool::new(false);
-        if self.armed {
-            &self.shared.timed_out as *const AtomicBool
-        } else {
-            &NEVER as *const AtomicBool
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_poll_scope(&self) -> JitPollScope {
+        let timer = self.armed.then(|| self.shared.clone());
+        let previous = {
+            // Registering the TLS destructor is runtime bookkeeping.
+            let _metadata = crate::mem::pause();
+            JIT_TIMER.with(|current| current.replace(timer))
+        };
+        JitPollScope {
+            previous,
+            _thread: std::marker::PhantomData,
         }
     }
 

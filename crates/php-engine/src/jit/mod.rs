@@ -20,13 +20,14 @@ mod array_owner;
 mod compiler_service;
 pub mod helpers;
 pub mod lower;
+mod object_owner;
 pub mod runtime;
 mod string_owner;
 mod string_summary;
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use cranelift_codegen::Context;
@@ -173,7 +174,7 @@ pub enum ValTy {
     PackedArr(ScalarTy),
     /// Checked execution-local owner word for literal-key associative access.
     AssocArr,
-    /// Pinned `*const ZObject` for an object with expected `ClassId`.
+    /// Checked execution-local object word with expected `ClassId`.
     Obj(u32),
     /// Dense packed `foreach` iterator backed by `JitCtx::iters[iter_id]`.
     FeIter(ScalarTy),
@@ -246,12 +247,8 @@ impl Default for JitIterBuf {
 /// Shared execution context passed by pointer from the VM into JIT code.
 #[repr(C)]
 pub struct JitCtx {
-    /// Pointer to `pcntl::INTERRUPT` atomic bool.
-    pub pcntl_interrupt: *const AtomicBool,
-    /// Pointer to `timer` expired atomic bool (or static `false` if unarmed).
-    pub timer_expired: *const AtomicBool,
-    /// Pointer to the active instance `$this` (`*const ZObject`) for standalone method JIT (null for free functions/loops).
-    pub this_ptr: *const crate::object::ZObject,
+    /// Checked word for the active instance `$this`, or zero when unused.
+    pub this_word: i64,
     /// Remaining recursive call depth before falling back to the interpreter.
     pub recursion_limit: i32,
     /// Poll countdown shared across recursive calls.
@@ -263,23 +260,15 @@ pub struct JitCtx {
     /// VM-local `ClassId` table indexed by compile-time `PropAccess::class_slot`,
     /// keeping OOP machine code 100% `ClassId`-independent across requests and workers.
     pub class_ids: [u32; MAX_JIT_CLASSES],
-    /// `OpArray::literals` pointers for inlined helpers (`0..MAX_JIT_INLINED_LITS`),
     /// Active packed `foreach` iterator states (`0..MAX_JIT_ITERS`).
     pub iters: [JitIterBuf; MAX_JIT_ITERS],
 }
 
 impl JitCtx {
     #[inline]
-    pub fn new(
-        pcntl_interrupt: *const AtomicBool,
-        timer_expired: *const AtomicBool,
-        this_ptr: *const crate::object::ZObject,
-        recursion_limit: i32,
-    ) -> Self {
+    pub fn new(this_word: i64, recursion_limit: i32) -> Self {
         Self {
-            pcntl_interrupt,
-            timer_expired,
-            this_ptr,
+            this_word,
             recursion_limit,
             poll_countdown: JIT_POLL_INTERVAL as i32,
             status: STATUS_OK,

@@ -4897,6 +4897,42 @@ interpreted and 28,835,840 to 29,016,064 native. These samples do not establish 
 general RSS bound. The final candidate is restored and SHA-256 verified after
 every timing run.
 
+#### Checked object inputs and atomic interrupt polls
+
+Checkpoint 59 replaces JIT object input and receiver addresses with checked
+execution-local words. The object scope retains read pins while native code is
+running and releases them before callbacks, fallback or deopt. Property helpers
+still check the request's class ID, object and property flags, bounds, types and
+overflow. A read failure returns through the JIT guard rather than writing to a
+raw context pointer from Rust. The alias test verifies that a receiver and a
+parameter can resolve the same property and that dropping the pins does not
+buffer a GC root. Both the object owner and the full helper module now forbid
+unsafe code.
+
+Native back-edge and recursion polls call a safe helper at the same countdown
+interval. The current execution keeps the active timer's shared state alive and
+reads its atomic expiry flag. The signal check observes the pending flag without
+clearing it, so delivery stays at the interpreter safepoint. JitCtx no longer
+stores pointers to objects or flags. The generated entry still takes a scalar
+slot buffer and a context by address, and converting and invoking its machine
+code pointer still require unsafe Rust.
+
+Both macOS and Linux pass 339 heap-shadow tests, the three optimized shared-JIT
+cache tests, 284 warm HTTP responses, and all 19 JIT fixtures against pinned PHP
+in both execution modes. macOS also passes 1033 workspace tests (two ignored),
+all 1135 CLI differential cases, and the reduced and minimal JIT checks.
+An actual SIGALRM and execution timeout produce byte-identical merged output
+and exit status in both modes on both systems. The native run records one
+function entry and one deopt in each probe. Both release builds are warning-free.
+
+In nine alternating macOS samples per version at the same executable path, the
+median nanoseconds per iteration rise from 1.156 to 1.402 for the empty loop,
+2.538 to 5.090 for property reads, 3.235 to 7.128 for property writes, and
+172.77 to 186.27 for standalone scalar calls. The probes verify JIT entry and
+zero deopts. These local measurements show a material native property cost.
+The benchmark does not isolate object lookup from changes to interrupt polling.
+The release binary is restored and its hash verified after measurement.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

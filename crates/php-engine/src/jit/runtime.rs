@@ -160,10 +160,15 @@ impl Vm {
         {
             return false;
         }
-        let this_ptr = self.frames[fi]
-            .this
-            .as_ref()
-            .map_or(std::ptr::null(), |o| &**o as *const crate::object::ZObject);
+        let mut objects = None;
+        let this_word = if cl.this_class_id.is_some() {
+            let receiver = self.frames[fi].this.as_ref().expect("guarded receiver");
+            objects
+                .get_or_insert_with(super::object_owner::Scope::enter)
+                .pin_this(receiver)
+        } else {
+            0
+        };
         let strings = if cl.uses_string_owners {
             let Some(scope) = super::string_owner::Scope::enter_with_inlines(
                 &oa.literals,
@@ -178,12 +183,7 @@ impl Vm {
             None
         };
         let mut buf = [0i64; MAX_JIT_SLOTS];
-        let mut ctx = JitCtx::new(
-            crate::builtins::pcntl::interrupt_flag_ptr(),
-            self.timer.expired_flag_ptr(),
-            this_ptr,
-            0,
-        );
+        let mut ctx = JitCtx::new(this_word, 0);
         ctx.class_ids = cl.class_ids;
         let arrays = cl
             .slots
@@ -254,7 +254,9 @@ impl Vm {
                             if o.ce().id != expected_cid {
                                 return false;
                             }
-                            buf[idx] = (&**o as *const crate::object::ZObject) as usize as i64;
+                            buf[idx] = objects
+                                .get_or_insert_with(super::object_owner::Scope::enter)
+                                .pin(idx, o);
                         }
                         ValTy::Str => {
                             let Zval::Str(s) = val else {
@@ -348,9 +350,12 @@ impl Vm {
         }
 
         // 4. Execute native loop code.
+        let poll = self.timer.jit_poll_scope();
         // SAFETY: `buf` has MAX_JIT_SLOTS entries and ctx lives across the call.
-        // Object addresses remain pinned by the frame; arrays use checked words.
+        // Object and array words resolve in their execution scopes.
         let target_ip = unsafe { (cl.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
+        drop(poll);
+        drop(objects);
 
         for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
             if cl.live_in_mask & (1u64 << idx) != 0
@@ -595,6 +600,7 @@ impl Vm {
         };
         // 3. Pre-verify all entry invariants before any COW separation.
         let mut buf = [0i64; MAX_JIT_SLOTS];
+        let mut objects = None;
         for (i, (a, &ty)) in call.args.iter().zip(cf.param_tys.iter()).enumerate() {
             match ty {
                 ValTy::Scalar(s) => {
@@ -631,7 +637,9 @@ impl Vm {
                     if o.ce().id != expected_cid {
                         return None;
                     }
-                    buf[i] = (&**o as *const crate::object::ZObject) as usize as i64;
+                    buf[i] = objects
+                        .get_or_insert_with(super::object_owner::Scope::enter)
+                        .pin(i, o);
                 }
                 ValTy::FeIter(_) => return None,
             }
@@ -678,20 +686,19 @@ impl Vm {
                 buf[index] = super::array_owner::seed(index, owner);
             }
         }
-        let this_ptr = call
-            .this
-            .as_ref()
-            .map_or(std::ptr::null(), |o| &**o as *const crate::object::ZObject);
-        let mut ctx = JitCtx::new(
-            crate::builtins::pcntl::interrupt_flag_ptr(),
-            self.timer.expired_flag_ptr(),
-            this_ptr,
-            MAX_NATIVE_REC_DEPTH,
-        );
+        let this_word = call.this.as_ref().map_or(0, |receiver| {
+            objects
+                .get_or_insert_with(super::object_owner::Scope::enter)
+                .pin_this(receiver)
+        });
+        let mut ctx = JitCtx::new(this_word, MAX_NATIVE_REC_DEPTH);
         ctx.class_ids = cf.class_ids;
-        // SAFETY: buf holds MAX_JIT_SLOTS entries, ctx remains live, and call
-        // retains object owners. Array/string words resolve in their safe scopes.
+        let poll = self.timer.jit_poll_scope();
+        // SAFETY: buf holds MAX_JIT_SLOTS entries and ctx remains live.
+        // Array, string and object words resolve in their execution scopes.
         let raw_ret = unsafe { (cf.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
+        drop(poll);
+        drop(objects);
 
         for (index, &ty) in cf.param_tys.iter().enumerate() {
             if matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr) {

@@ -3,21 +3,25 @@
 //!
 //! Every helper performs strict safety & semantic guards (packed flag, bounds,
 //! `ClassId`, lazy/frozen/unset flags, scalar type tag, signed overflow) and
-//! signals `STATUS_DEOPT` (or returns `1`) on any mismatch so the VM seamlessly
+//! reports a failed guard on any mismatch so the VM seamlessly
 //! falls back to the exact interpreter opcode.
+
+#![forbid(unsafe_code)]
 
 use cranelift_jit::JITBuilder;
 
 use crate::object::{ZObject, oflags};
 use crate::zval::Zval;
 
-use super::{JitCtx, STATUS_DEOPT};
-
 const OBJ_UNSAFE_FLAGS: u32 =
     oflags::LAZY_UNINIT | oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::PROPS_FROZEN;
 
 /// Register all Tier-2 JIT helper symbols on a `JITBuilder`.
 pub fn register_symbols(builder: &mut JITBuilder) {
+    builder.symbol(
+        "phprs_jit_interrupt_requested",
+        phprs_jit_interrupt_requested as *const u8,
+    );
     builder.symbol("phprs_jit_arr_len", phprs_jit_arr_len as *const u8);
     builder.symbol(
         "phprs_jit_array_failed",
@@ -42,6 +46,10 @@ pub fn register_symbols(builder: &mut JITBuilder) {
     builder.symbol(
         "phprs_jit_arr_set_bool",
         phprs_jit_arr_set_bool as *const u8,
+    );
+    builder.symbol(
+        "phprs_jit_object_failed",
+        phprs_jit_object_failed as *const u8,
     );
     builder.symbol("phprs_jit_obj_get_int", phprs_jit_obj_get_int as *const u8);
     builder.symbol(
@@ -169,6 +177,10 @@ fn is_plain_overwritable(v: &Zval) -> bool {
         v,
         Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
     )
+}
+
+pub extern "C" fn phprs_jit_interrupt_requested() -> u8 {
+    u8::from(crate::builtins::pcntl::interrupt_requested() || crate::timer::jit_timeout_pending())
 }
 
 /// Array metadata uses checked execution-local owners.
@@ -383,151 +395,94 @@ fn obj_slot_safe(obj: &ZObject, class_id: u32, slot: u32) -> bool {
     sflags.get(slot as usize).copied().unwrap_or(0) == 0
 }
 
-/// Read declared `ZObject` property slot expecting `Zval::Long`.
-pub unsafe extern "C" fn phprs_jit_obj_get_int(
-    obj: *const ZObject,
-    class_id: u32,
-    slot: u32,
-    ctx: *mut JitCtx,
-) -> i64 {
-    // SAFETY: `obj` points to a live `ZObject` pinned in a VM frame slot.
-    let o = unsafe { &*obj };
-    if obj_slot_safe(o, class_id, slot)
-        && let Ok(props) = o.props.try_borrow()
-        && let Some(Zval::Long(n)) = props.get(slot as usize)
-    {
-        return *n;
-    }
-    // SAFETY: `ctx` is a valid stack-allocated `JitCtx`.
-    unsafe {
-        (*ctx).status = STATUS_DEOPT;
-    }
-    0
+pub extern "C" fn phprs_jit_object_failed() -> u32 {
+    super::object_owner::failed() as u32
 }
 
-/// Read declared `ZObject` property slot expecting `Zval::Double`.
-pub unsafe extern "C" fn phprs_jit_obj_get_float(
-    obj: *const ZObject,
+fn obj_get<T: Default>(
+    word: i64,
     class_id: u32,
     slot: u32,
-    ctx: *mut JitCtx,
-) -> f64 {
-    // SAFETY: `obj` points to a live `ZObject` pinned in a VM frame slot.
-    let o = unsafe { &*obj };
-    if obj_slot_safe(o, class_id, slot)
-        && let Ok(props) = o.props.try_borrow()
-        && let Some(Zval::Double(d)) = props.get(slot as usize)
-    {
-        return *d;
+    read: impl FnOnce(&Zval) -> Option<T>,
+) -> T {
+    let result = super::object_owner::with(word, |object| {
+        if !obj_slot_safe(object, class_id, slot) {
+            return None;
+        }
+        let props = object.props.try_borrow().ok()?;
+        read(props.get(slot as usize)?)
+    });
+    if let Some(Some(value)) = result {
+        return value;
     }
-    // SAFETY: `ctx` is a valid stack-allocated `JitCtx`.
-    unsafe {
-        (*ctx).status = STATUS_DEOPT;
-    }
-    0.0
+    super::object_owner::fail();
+    T::default()
 }
 
-/// Read declared `ZObject` property slot expecting `Zval::Bool`.
-pub unsafe extern "C" fn phprs_jit_obj_get_bool(
-    obj: *const ZObject,
-    class_id: u32,
-    slot: u32,
-    ctx: *mut JitCtx,
-) -> u8 {
-    // SAFETY: `obj` points to a live `ZObject` pinned in a VM frame slot.
-    let o = unsafe { &*obj };
-    if obj_slot_safe(o, class_id, slot)
-        && let Ok(props) = o.props.try_borrow()
-        && let Some(Zval::Bool(b)) = props.get(slot as usize)
-    {
-        return *b as u8;
-    }
-    // SAFETY: `ctx` is a valid stack-allocated `JitCtx`.
-    unsafe {
-        (*ctx).status = STATUS_DEOPT;
-    }
-    0
+pub extern "C" fn phprs_jit_obj_get_int(word: i64, class_id: u32, slot: u32) -> i64 {
+    obj_get(word, class_id, slot, |value| match value {
+        Zval::Long(n) => Some(*n),
+        _ => None,
+    })
+}
+pub extern "C" fn phprs_jit_obj_get_float(word: i64, class_id: u32, slot: u32) -> f64 {
+    obj_get(word, class_id, slot, |value| match value {
+        Zval::Double(n) => Some(*n),
+        _ => None,
+    })
+}
+pub extern "C" fn phprs_jit_obj_get_bool(word: i64, class_id: u32, slot: u32) -> u8 {
+    obj_get(word, class_id, slot, |value| match value {
+        Zval::Bool(n) => Some(u8::from(*n)),
+        _ => None,
+    })
 }
 
-/// Write declared `ZObject` property slot with `Zval::Long(val)` (0 = ok, 1 = deopt).
-pub unsafe extern "C" fn phprs_jit_obj_set_int(
-    obj: *const ZObject,
+fn obj_update(
+    word: i64,
     class_id: u32,
     slot: u32,
-    val: i64,
+    update: impl FnOnce(&mut Zval) -> Option<()>,
 ) -> u32 {
-    // SAFETY: `obj` points to a live `ZObject` pinned in a VM frame slot.
-    let o = unsafe { &*obj };
-    if obj_slot_safe(o, class_id, slot)
-        && let Ok(mut props) = o.props.try_borrow_mut()
-        && let Some(cell) = props.get_mut(slot as usize)
-        && is_plain_overwritable(cell)
-    {
-        *cell = Zval::Long(val);
-        return 0;
-    }
-    1
+    let result = super::object_owner::with(word, |object| {
+        if !obj_slot_safe(object, class_id, slot) {
+            return None;
+        }
+        let mut props = object.props.try_borrow_mut().ok()?;
+        update(props.get_mut(slot as usize)?)
+    });
+    u32::from(result.flatten().is_none())
 }
 
-/// Write declared `ZObject` property slot with `Zval::Double(val)` (0 = ok, 1 = deopt).
-pub unsafe extern "C" fn phprs_jit_obj_set_float(
-    obj: *const ZObject,
-    class_id: u32,
-    slot: u32,
-    val: f64,
-) -> u32 {
-    // SAFETY: `obj` points to a live `ZObject` pinned in a VM frame slot.
-    let o = unsafe { &*obj };
-    if obj_slot_safe(o, class_id, slot)
-        && let Ok(mut props) = o.props.try_borrow_mut()
-        && let Some(cell) = props.get_mut(slot as usize)
-        && is_plain_overwritable(cell)
-    {
-        *cell = Zval::Double(val);
-        return 0;
-    }
-    1
+fn obj_set(word: i64, class_id: u32, slot: u32, value: Zval) -> u32 {
+    obj_update(word, class_id, slot, |cell| {
+        if !is_plain_overwritable(cell) {
+            return None;
+        }
+        *cell = value;
+        Some(())
+    })
 }
 
-/// Write declared `ZObject` property slot with `Zval::Bool(val)` (0 = ok, 1 = deopt).
-pub unsafe extern "C" fn phprs_jit_obj_set_bool(
-    obj: *const ZObject,
-    class_id: u32,
-    slot: u32,
-    val: u8,
-) -> u32 {
-    // SAFETY: `obj` points to a live `ZObject` pinned in a VM frame slot.
-    let o = unsafe { &*obj };
-    if obj_slot_safe(o, class_id, slot)
-        && let Ok(mut props) = o.props.try_borrow_mut()
-        && let Some(cell) = props.get_mut(slot as usize)
-        && is_plain_overwritable(cell)
-    {
-        *cell = Zval::Bool(val != 0);
-        return 0;
-    }
-    1
+pub extern "C" fn phprs_jit_obj_set_int(word: i64, class_id: u32, slot: u32, val: i64) -> u32 {
+    obj_set(word, class_id, slot, Zval::Long(val))
+}
+pub extern "C" fn phprs_jit_obj_set_float(word: i64, class_id: u32, slot: u32, val: f64) -> u32 {
+    obj_set(word, class_id, slot, Zval::Double(val))
+}
+pub extern "C" fn phprs_jit_obj_set_bool(word: i64, class_id: u32, slot: u32, val: u8) -> u32 {
+    obj_set(word, class_id, slot, Zval::Bool(val != 0))
 }
 
-/// Atomic-like checked `obj->prop += delta` on an `int` property (0 = ok, 1 = deopt).
-/// Never mutates on overflow or type mismatch, making deopt before the op 100% exact.
-pub unsafe extern "C" fn phprs_jit_obj_add_int(
-    obj: *const ZObject,
-    class_id: u32,
-    slot: u32,
-    delta: i64,
-) -> u32 {
-    // SAFETY: `obj` points to a live `ZObject` pinned in a VM frame slot.
-    let o = unsafe { &*obj };
-    if obj_slot_safe(o, class_id, slot)
-        && let Ok(mut props) = o.props.try_borrow_mut()
-        && let Some(Zval::Long(cur)) = props.get_mut(slot as usize)
-        && let Some(next) = cur.checked_add(delta)
-    {
-        *cur = next;
-        return 0;
-    }
-    1
+/// Check overflow and type before changing the property so deopt can replay it.
+pub extern "C" fn phprs_jit_obj_add_int(word: i64, class_id: u32, slot: u32, delta: i64) -> u32 {
+    obj_update(word, class_id, slot, |value| {
+        let Zval::Long(current) = value else {
+            return None;
+        };
+        *current = current.checked_add(delta)?;
+        Some(())
+    })
 }
 
 // ---- Checked execution-local mutable string words ----------------------------

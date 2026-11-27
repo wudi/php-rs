@@ -28,9 +28,7 @@ use super::{
     LoopEntryFn, MAX_JIT_CLASSES, STATUS_DEOPT, STATUS_FALLBACK_ENTRY, STATUS_OK, ScalarTy, ValTy,
 };
 
-const OFF_PCNTL_PTR: i32 = std::mem::offset_of!(JitCtx, pcntl_interrupt) as i32;
-const OFF_TIMER_PTR: i32 = std::mem::offset_of!(JitCtx, timer_expired) as i32;
-const OFF_THIS_PTR: i32 = std::mem::offset_of!(JitCtx, this_ptr) as i32;
+const OFF_THIS_WORD: i32 = std::mem::offset_of!(JitCtx, this_word) as i32;
 const OFF_REC_LIMIT: i32 = std::mem::offset_of!(JitCtx, recursion_limit) as i32;
 const OFF_POLL_CD: i32 = std::mem::offset_of!(JitCtx, poll_countdown) as i32;
 const OFF_STATUS: i32 = std::mem::offset_of!(JitCtx, status) as i32;
@@ -52,13 +50,10 @@ fn cl_scalar_type(ty: ScalarTy) -> Type {
 }
 
 #[inline]
-fn cl_val_type(ty: ValTy, ptr_ty: Type) -> Type {
+fn cl_val_type(ty: ValTy) -> Type {
     match ty {
         ValTy::Scalar(s) => cl_scalar_type(s),
-        ValTy::Obj(_) => ptr_ty,
-        ValTy::PackedArr(_) | ValTy::AssocArr => types::I64,
-        ValTy::Str => types::I64,
-        ValTy::FeIter(_) => types::I64,
+        _ => types::I64,
     }
 }
 
@@ -74,6 +69,7 @@ struct IterVars {
 /// Imported Cranelift `FuncRef`s for Tier-2 / Tier-3 C-ABI helpers.
 #[derive(Clone, Copy)]
 struct HelperRefs {
+    interrupt_requested: FuncRef,
     arr_len: FuncRef,
     array_failed: FuncRef,
     iter_reset: FuncRef,
@@ -84,6 +80,7 @@ struct HelperRefs {
     arr_set_int: FuncRef,
     arr_set_float: FuncRef,
     arr_set_bool: FuncRef,
+    object_failed: FuncRef,
     obj_get_int: FuncRef,
     obj_get_float: FuncRef,
     obj_get_bool: FuncRef,
@@ -128,7 +125,6 @@ struct HelperRefs {
 
 impl HelperRefs {
     fn declare(module: &mut JITModule, func: &mut Function) -> Option<Self> {
-        let ptr_ty = module.target_config().pointer_type();
         let cc = module.target_config().default_call_conv;
 
         let mut decl = |name: &str, params: &[Type], ret: Type| -> Option<FuncRef> {
@@ -142,6 +138,7 @@ impl HelperRefs {
         };
 
         Some(Self {
+            interrupt_requested: decl("phprs_jit_interrupt_requested", &[], types::I8)?,
             arr_len: decl("phprs_jit_arr_len", &[types::I64], types::I64)?,
             arr_get_int: decl(
                 "phprs_jit_arr_get_int",
@@ -180,39 +177,40 @@ impl HelperRefs {
                 types::I64,
             )?,
             iter_free: decl("phprs_jit_iter_free", &[types::I64], types::I32)?,
+            object_failed: decl("phprs_jit_object_failed", &[], types::I32)?,
             obj_get_int: decl(
                 "phprs_jit_obj_get_int",
-                &[ptr_ty, types::I32, types::I32, ptr_ty],
+                &[types::I64, types::I32, types::I32],
                 types::I64,
             )?,
             obj_get_float: decl(
                 "phprs_jit_obj_get_float",
-                &[ptr_ty, types::I32, types::I32, ptr_ty],
+                &[types::I64, types::I32, types::I32],
                 types::F64,
             )?,
             obj_get_bool: decl(
                 "phprs_jit_obj_get_bool",
-                &[ptr_ty, types::I32, types::I32, ptr_ty],
+                &[types::I64, types::I32, types::I32],
                 types::I8,
             )?,
             obj_set_int: decl(
                 "phprs_jit_obj_set_int",
-                &[ptr_ty, types::I32, types::I32, types::I64],
+                &[types::I64, types::I32, types::I32, types::I64],
                 types::I32,
             )?,
             obj_set_float: decl(
                 "phprs_jit_obj_set_float",
-                &[ptr_ty, types::I32, types::I32, types::F64],
+                &[types::I64, types::I32, types::I32, types::F64],
                 types::I32,
             )?,
             obj_set_bool: decl(
                 "phprs_jit_obj_set_bool",
-                &[ptr_ty, types::I32, types::I32, types::I8],
+                &[types::I64, types::I32, types::I32, types::I8],
                 types::I32,
             )?,
             obj_add_int: decl(
                 "phprs_jit_obj_add_int",
-                &[ptr_ty, types::I32, types::I32, types::I64],
+                &[types::I64, types::I32, types::I32, types::I64],
                 types::I32,
             )?,
             fmod: decl("phprs_jit_fmod", &[types::F64, types::F64], types::F64)?,
@@ -336,7 +334,6 @@ fn init_iter_vars(
     b: &mut FunctionBuilder<'_>,
     fe_iters: &[CompiledFeIter],
     ctx_ptr: Value,
-    _ptr_ty: Type,
 ) -> Vec<IterVars> {
     let mut out = Vec::with_capacity(fe_iters.len());
     for (iid, fi) in fe_iters.iter().enumerate() {
@@ -434,7 +431,7 @@ pub fn compile_loop(
         let slots_ptr = b.block_params(entry)[0];
         let ctx_ptr = b.block_params(entry)[1];
 
-        let vars = declare_slot_vars(&mut b, &plan.slots, ptr_ty);
+        let vars = declare_slot_vars(&mut b, &plan.slots);
         for (idx, &(_php_slot, ty)) in plan.slots.iter().enumerate() {
             if (plan.live_in_mask & (1u64 << idx)) != 0 && !matches!(ty, ValTy::FeIter(_)) {
                 let raw = b.ins().load(
@@ -443,14 +440,14 @@ pub fn compile_loop(
                     slots_ptr,
                     (idx * 8) as i32,
                 );
-                let val = decode_val(&mut b, raw, ty, ptr_ty);
+                let val = decode_val(&mut b, raw, ty);
                 b.def_var(vars[idx], val);
             } else {
-                let z = zero_val(&mut b, ty, ptr_ty);
+                let z = zero_val(&mut b, ty);
                 b.def_var(vars[idx], z);
             }
         }
-        let iter_vars = init_iter_vars(&mut b, &plan.fe_iters, ctx_ptr, ptr_ty);
+        let iter_vars = init_iter_vars(&mut b, &plan.fe_iters, ctx_ptr);
 
         let countdown = b.declare_var(types::I64);
         let init_cd = b.ins().iconst(types::I64, JIT_POLL_INTERVAL);
@@ -468,7 +465,6 @@ pub fn compile_loop(
         let mut lowerer = Lowerer {
             b: &mut b,
             oa,
-            ptr_ty,
             helpers,
             string_owners: &mut uses_string_owners,
             dynamic_strings: plan.total_str_bufs != 0,
@@ -628,7 +624,7 @@ fn compile_leaf_function(
         let slots_ptr = b.block_params(entry)[0];
         let ctx_ptr = b.block_params(entry)[1];
 
-        let vars = declare_slot_vars(&mut b, &plan.slots, ptr_ty);
+        let vars = declare_slot_vars(&mut b, &plan.slots);
         for (idx, &(php_slot, ty)) in plan.slots.iter().enumerate() {
             if (php_slot as usize) < plan.param_tys.len() {
                 let raw = b.ins().load(
@@ -637,14 +633,14 @@ fn compile_leaf_function(
                     slots_ptr,
                     (idx * 8) as i32,
                 );
-                let val = decode_val(&mut b, raw, ty, ptr_ty);
+                let val = decode_val(&mut b, raw, ty);
                 b.def_var(vars[idx], val);
             } else {
-                let z = zero_val(&mut b, ty, ptr_ty);
+                let z = zero_val(&mut b, ty);
                 b.def_var(vars[idx], z);
             }
         }
-        let iter_vars = init_iter_vars(&mut b, &plan.fe_iters, ctx_ptr, ptr_ty);
+        let iter_vars = init_iter_vars(&mut b, &plan.fe_iters, ctx_ptr);
 
         let countdown = b.declare_var(types::I64);
         let init_cd = b.ins().iconst(types::I64, JIT_POLL_INTERVAL);
@@ -658,7 +654,6 @@ fn compile_leaf_function(
         let mut lowerer = Lowerer {
             b: &mut b,
             oa,
-            ptr_ty,
             helpers,
             string_owners: &mut uses_string_owners,
             dynamic_strings: plan.total_str_bufs != 0,
@@ -757,7 +752,7 @@ fn compile_recursive_function(
         ctx.func
             .signature
             .params
-            .push(AbiParam::new(cl_val_type(ty, ptr_ty)));
+            .push(AbiParam::new(cl_val_type(ty)));
     }
     ctx.func.signature.params.push(AbiParam::new(ptr_ty)); // ctx_ptr
     ctx.func.signature.returns.push(AbiParam::new(ret_cl));
@@ -811,18 +806,18 @@ fn compile_recursive_function(
         let reset = b.ins().iconst(types::I32, JIT_POLL_INTERVAL);
         b.ins()
             .store(MemFlagsData::trusted(), reset, ctx_ptr, OFF_POLL_CD);
-        let interrupted = load_interrupt_flag(&mut b, ptr_ty, ctx_ptr);
+        let interrupted = emit_interrupt_poll(&mut b, helpers.interrupt_requested);
         b.ins()
             .brif(interrupted, fallback_blk, &[], body_start, &[]);
 
         b.switch_to_block(body_start);
-        let vars = declare_slot_vars(&mut b, &plan.slots, ptr_ty);
+        let vars = declare_slot_vars(&mut b, &plan.slots);
         for (idx, &(php_slot, ty)) in plan.slots.iter().enumerate() {
             if (php_slot as usize) < plan.param_tys.len() {
                 let pval = b.block_params(entry)[php_slot as usize];
                 b.def_var(vars[idx], pval);
             } else {
-                let z = zero_val(&mut b, ty, ptr_ty);
+                let z = zero_val(&mut b, ty);
                 b.def_var(vars[idx], z);
             }
         }
@@ -842,7 +837,6 @@ fn compile_recursive_function(
         let mut lowerer = Lowerer {
             b: &mut b,
             oa,
-            ptr_ty,
             helpers,
             string_owners: &mut uses_string_owners,
             dynamic_strings: plan.total_str_bufs != 0,
@@ -923,7 +917,7 @@ fn compile_recursive_function(
                 args_ptr,
                 (i * 8) as i32,
             );
-            call_args.push(decode_val(&mut b, raw, ty, ptr_ty));
+            call_args.push(decode_val(&mut b, raw, ty));
         }
         call_args.push(ctx_ptr);
         let call = b.ins().call(inner_ref, &call_args);
@@ -962,14 +956,10 @@ fn compile_recursive_function(
     })
 }
 
-fn declare_slot_vars(
-    b: &mut FunctionBuilder<'_>,
-    slots: &[(u32, ValTy)],
-    ptr_ty: Type,
-) -> Vec<Variable> {
+fn declare_slot_vars(b: &mut FunctionBuilder<'_>, slots: &[(u32, ValTy)]) -> Vec<Variable> {
     slots
         .iter()
-        .map(|&(_, ty)| b.declare_var(cl_val_type(ty, ptr_ty)))
+        .map(|&(_, ty)| b.declare_var(cl_val_type(ty)))
         .collect()
 }
 
@@ -981,15 +971,11 @@ fn create_ip_blocks(b: &mut FunctionBuilder<'_>, reachable: &[usize]) -> HashMap
     map
 }
 
-fn zero_val(b: &mut FunctionBuilder<'_>, ty: ValTy, ptr_ty: Type) -> Value {
+fn zero_val(b: &mut FunctionBuilder<'_>, ty: ValTy) -> Value {
     match ty {
-        ValTy::Scalar(ScalarTy::Int) | ValTy::FeIter(_) | ValTy::Str => {
-            b.ins().iconst(types::I64, 0)
-        }
         ValTy::Scalar(ScalarTy::Float) => b.ins().f64const(0.0),
         ValTy::Scalar(ScalarTy::Bool) => b.ins().iconst(types::I8, 0),
-        ValTy::Obj(_) => b.ins().iconst(ptr_ty, 0),
-        ValTy::PackedArr(_) | ValTy::AssocArr => b.ins().iconst(types::I64, 0),
+        _ => b.ins().iconst(types::I64, 0),
     }
 }
 
@@ -1001,18 +987,11 @@ fn zero_cl_val(b: &mut FunctionBuilder<'_>, ty: Type) -> Value {
     }
 }
 
-fn decode_val(b: &mut FunctionBuilder<'_>, raw: Value, ty: ValTy, ptr_ty: Type) -> Value {
+fn decode_val(b: &mut FunctionBuilder<'_>, raw: Value, ty: ValTy) -> Value {
     match ty {
-        ValTy::Scalar(ScalarTy::Int) | ValTy::FeIter(_) | ValTy::Str => raw,
         ValTy::Scalar(ScalarTy::Float) => b.ins().bitcast(types::F64, MemFlagsData::new(), raw),
         ValTy::Scalar(ScalarTy::Bool) => b.ins().ireduce(types::I8, raw),
-        ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_) => {
-            if ptr_ty == types::I64 {
-                raw
-            } else {
-                b.ins().ireduce(ptr_ty, raw)
-            }
-        }
+        _ => raw,
     }
 }
 
@@ -1056,22 +1035,14 @@ fn spill_scalar_slots(
     }
 }
 
-fn load_interrupt_flag(b: &mut FunctionBuilder<'_>, ptr_ty: Type, ctx_ptr: Value) -> Value {
-    let p_pcntl = b
-        .ins()
-        .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_PCNTL_PTR);
-    let f_pcntl = b.ins().load(types::I8, MemFlagsData::trusted(), p_pcntl, 0);
-    let p_timer = b
-        .ins()
-        .load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_TIMER_PTR);
-    let f_timer = b.ins().load(types::I8, MemFlagsData::trusted(), p_timer, 0);
-    b.ins().bor(f_pcntl, f_timer)
+fn emit_interrupt_poll(b: &mut FunctionBuilder<'_>, helper: FuncRef) -> Value {
+    let call = b.ins().call(helper, &[]);
+    b.inst_results(call)[0]
 }
 
 struct Lowerer<'a, 'b> {
     b: &'a mut FunctionBuilder<'b>,
     oa: &'a OpArray,
-    ptr_ty: Type,
     helpers: HelperRefs,
     string_owners: &'a mut bool,
     dynamic_strings: bool,
@@ -1157,13 +1128,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         Some((v, ty.as_scalar()?))
     }
 
-    fn read_obj_ptr(&mut self, o: Operand) -> Option<Value> {
+    fn read_obj_word(&mut self, o: Operand) -> Option<Value> {
         if o.is_unused() {
             Some(self.b.ins().load(
-                self.ptr_ty,
+                types::I64,
                 MemFlagsData::trusted(),
                 self.ctx_ptr,
-                OFF_THIS_PTR,
+                OFF_THIS_WORD,
             ))
         } else {
             Some(self.read_val(o)?.0)
@@ -1366,7 +1337,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         )
     }
 
-    fn emit_obj_get(&mut self, deopt_ip: usize, obj_ptr: Value, acc: PropAccess) -> Value {
+    fn emit_obj_get(&mut self, deopt_ip: usize, obj_word: Value, acc: PropAccess) -> Value {
         let fref = match acc.ty {
             ScalarTy::Int => self.helpers.obj_get_int,
             ScalarTy::Float => self.helpers.obj_get_float,
@@ -1374,13 +1345,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         };
         let cid = self.load_class_id(acc.class_slot);
         let slot = self.b.ins().iconst(types::I32, acc.slot as i64);
-        let call = self.b.ins().call(fref, &[obj_ptr, cid, slot, self.ctx_ptr]);
+        let call = self.b.ins().call(fref, &[obj_word, cid, slot]);
         let val = self.b.inst_results(call)[0];
-        self.check_ctx_status(deopt_ip);
+        let status = self.b.ins().call(self.helpers.object_failed, &[]);
+        let failed = self.b.inst_results(status)[0];
+        self.guard_zero(deopt_ip, failed);
         val
     }
 
-    fn emit_obj_set(&mut self, deopt_ip: usize, obj_ptr: Value, acc: PropAccess, val: Value) {
+    fn emit_obj_set(&mut self, deopt_ip: usize, obj_word: Value, acc: PropAccess, val: Value) {
         let fref = match acc.ty {
             ScalarTy::Int => self.helpers.obj_set_int,
             ScalarTy::Float => self.helpers.obj_set_float,
@@ -1388,19 +1361,25 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         };
         let cid = self.load_class_id(acc.class_slot);
         let slot = self.b.ins().iconst(types::I32, acc.slot as i64);
-        let call = self.b.ins().call(fref, &[obj_ptr, cid, slot, val]);
+        let call = self.b.ins().call(fref, &[obj_word, cid, slot, val]);
         let rc = self.b.inst_results(call)[0];
         let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
         self.guard_zero(deopt_ip, failed);
     }
 
-    fn emit_obj_add_int(&mut self, deopt_ip: usize, obj_ptr: Value, acc: PropAccess, delta: Value) {
+    fn emit_obj_add_int(
+        &mut self,
+        deopt_ip: usize,
+        obj_word: Value,
+        acc: PropAccess,
+        delta: Value,
+    ) {
         let cid = self.load_class_id(acc.class_slot);
         let slot = self.b.ins().iconst(types::I32, acc.slot as i64);
         let call = self
             .b
             .ins()
-            .call(self.helpers.obj_add_int, &[obj_ptr, cid, slot, delta]);
+            .call(self.helpers.obj_add_int, &[obj_word, cid, slot, delta]);
         let rc = self.b.inst_results(call)[0];
         let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
         self.guard_zero(deopt_ip, failed);
@@ -1518,7 +1497,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             self.b.switch_to_block(poll_blk);
             let reset = self.b.ins().iconst(types::I64, JIT_POLL_INTERVAL);
             self.b.def_var(cd_var, reset);
-            let interrupted = load_interrupt_flag(self.b, self.ptr_ty, self.ctx_ptr);
+            let interrupted = emit_interrupt_poll(self.b, self.helpers.interrupt_requested);
             let deopt = self.deopt_block(target_ip);
             self.b.ins().brif(interrupted, deopt, &[], dest, &[]);
         } else {
@@ -1776,7 +1755,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
         // 3. Declare fresh SSA variables for the callee's slots and bind parameters
         //    (cloning any mutable `ValTy::Str` param into its own callee execution-local string buffers slot).
-        let c_vars = declare_slot_vars(self.b, &c_plan.slots, self.ptr_ty);
+        let c_vars = declare_slot_vars(self.b, &c_plan.slots);
         let c_buf_base = self.callee_str_buf_base;
         for (idx, &(php_slot, ty)) in c_plan.slots.iter().enumerate() {
             if (php_slot as usize) < arg_vals.len() {
@@ -1795,7 +1774,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     self.b.def_var(c_vars[idx], v);
                 }
             } else {
-                let z = zero_val(self.b, ty, self.ptr_ty);
+                let z = zero_val(self.b, ty);
                 self.b.def_var(c_vars[idx], z);
             }
         }
@@ -1804,8 +1783,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let c_blocks = create_ip_blocks(self.b, &c_plan.reachable);
         let join_blk = self.b.create_block();
         if let Some(rty) = c_plan.ret_ty {
-            self.b
-                .append_block_param(join_blk, cl_val_type(rty, self.ptr_ty));
+            self.b.append_block_param(join_blk, cl_val_type(rty));
         }
         self.b.ins().jump(c_blocks[&0], &[]);
 
@@ -1815,7 +1793,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             oa: c_oa,
             string_owners: self.string_owners,
             dynamic_strings: self.dynamic_strings,
-            ptr_ty: self.ptr_ty,
             helpers: self.helpers,
             slots: &c_plan.slots,
             slot_index: &c_plan.slot_index,
@@ -1863,7 +1840,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         site: &InlinedMethodSite,
         call_result: Operand,
     ) -> Option<()> {
-        let (obj_ptr, _) = self.read_val(site.obj_op)?;
+        let (obj_word, _) = self.read_val(site.obj_op)?;
         let deopt_ip = site.init_ip;
 
         let m_vars: Vec<Variable> = site
@@ -1877,7 +1854,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let (v, _) = self.read_scalar(arg_op)?;
                 self.b.def_var(m_vars[idx], v);
             } else {
-                let z = zero_val(self.b, ValTy::Scalar(ty), self.ptr_ty);
+                let z = zero_val(self.b, ValTy::Scalar(ty));
                 self.b.def_var(m_vars[idx], z);
             }
         }
@@ -2024,25 +2001,25 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 FetchObjR => {
                     let acc = *site.prop_accesses.get(&mip)?;
-                    let v = self.emit_obj_get(deopt_ip, obj_ptr, acc);
+                    let v = self.emit_obj_get(deopt_ip, obj_word, acc);
                     write_m(self, mop.result, v)?;
                 }
                 AssignObj => {
                     let acc = *site.prop_accesses.get(&mip)?;
                     let (v, _) = read_m(self, m_oa.ops[mip + 1].op1)?;
-                    self.emit_obj_set(deopt_ip, obj_ptr, acc, v);
+                    self.emit_obj_set(deopt_ip, obj_word, acc, v);
                 }
                 AssignObjOp => {
                     let acc = *site.prop_accesses.get(&mip)?;
                     let (rhs, rhs_ty) = read_m(self, m_oa.ops[mip + 1].op1)?;
                     let bin = opcode_from_ext(mop.ext);
                     if bin == Add && acc.ty == ScalarTy::Int && rhs_ty == ScalarTy::Int {
-                        self.emit_obj_add_int(deopt_ip, obj_ptr, acc, rhs);
+                        self.emit_obj_add_int(deopt_ip, obj_word, acc, rhs);
                     } else {
-                        let cur = self.emit_obj_get(deopt_ip, obj_ptr, acc);
+                        let cur = self.emit_obj_get(deopt_ip, obj_word, acc);
                         let (next, _) =
                             self.lower_binary(deopt_ip, bin, cur, acc.ty, rhs, rhs_ty)?;
-                        self.emit_obj_set(deopt_ip, obj_ptr, acc, next);
+                        self.emit_obj_set(deopt_ip, obj_word, acc, next);
                     }
                 }
                 PreIncObj | PostIncObj | PreDecObj | PostDecObj => {
@@ -2050,9 +2027,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     let inc = matches!(mop.code, PreIncObj | PostIncObj);
                     if mop.result.is_unused() && acc.ty == ScalarTy::Int {
                         let delta = self.b.ins().iconst(types::I64, if inc { 1 } else { -1 });
-                        self.emit_obj_add_int(deopt_ip, obj_ptr, acc, delta);
+                        self.emit_obj_add_int(deopt_ip, obj_word, acc, delta);
                     } else {
-                        let cur = self.emit_obj_get(deopt_ip, obj_ptr, acc);
+                        let cur = self.emit_obj_get(deopt_ip, obj_word, acc);
                         let next = match acc.ty {
                             ScalarTy::Int => {
                                 let one = self.b.ins().iconst(types::I64, 1);
@@ -2074,7 +2051,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                             }
                             ScalarTy::Bool => return None,
                         };
-                        self.emit_obj_set(deopt_ip, obj_ptr, acc, next);
+                        self.emit_obj_set(deopt_ip, obj_word, acc, next);
                         let res = if matches!(mop.code, PreIncObj | PreDecObj) {
                             next
                         } else {
@@ -2639,41 +2616,41 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             FetchObjR => {
                 let acc = *self.prop_accesses.get(&ip)?;
-                let obj_ptr = self.read_obj_ptr(op.op1)?;
-                let v = self.emit_obj_get(ip, obj_ptr, acc);
+                let obj_word = self.read_obj_word(op.op1)?;
+                let v = self.emit_obj_get(ip, obj_word, acc);
                 self.write_operand(op.result, v)?;
                 Some(false)
             }
             AssignObj => {
                 let acc = *self.prop_accesses.get(&ip)?;
-                let obj_ptr = self.read_obj_ptr(op.op1)?;
+                let obj_word = self.read_obj_word(op.op1)?;
                 let (v, _) = self.read_scalar(self.oa.ops[ip + 1].op1)?;
-                self.emit_obj_set(ip, obj_ptr, acc, v);
+                self.emit_obj_set(ip, obj_word, acc, v);
                 Some(false)
             }
             AssignObjOp => {
                 let acc = *self.prop_accesses.get(&ip)?;
-                let obj_ptr = self.read_obj_ptr(op.op1)?;
+                let obj_word = self.read_obj_word(op.op1)?;
                 let (rhs, rhs_ty) = self.read_scalar(self.oa.ops[ip + 1].op1)?;
                 let bin = opcode_from_ext(op.ext);
                 if bin == Add && acc.ty == ScalarTy::Int && rhs_ty == ScalarTy::Int {
-                    self.emit_obj_add_int(ip, obj_ptr, acc, rhs);
+                    self.emit_obj_add_int(ip, obj_word, acc, rhs);
                 } else {
-                    let cur = self.emit_obj_get(ip, obj_ptr, acc);
+                    let cur = self.emit_obj_get(ip, obj_word, acc);
                     let (next, _) = self.lower_binary(ip, bin, cur, acc.ty, rhs, rhs_ty)?;
-                    self.emit_obj_set(ip, obj_ptr, acc, next);
+                    self.emit_obj_set(ip, obj_word, acc, next);
                 }
                 Some(false)
             }
             PreIncObj | PostIncObj | PreDecObj | PostDecObj => {
                 let acc = *self.prop_accesses.get(&ip)?;
-                let obj_ptr = self.read_obj_ptr(op.op1)?;
+                let obj_word = self.read_obj_word(op.op1)?;
                 let inc = matches!(op.code, PreIncObj | PostIncObj);
                 if op.result.is_unused() && acc.ty == ScalarTy::Int {
                     let delta = self.b.ins().iconst(types::I64, if inc { 1 } else { -1 });
-                    self.emit_obj_add_int(ip, obj_ptr, acc, delta);
+                    self.emit_obj_add_int(ip, obj_word, acc, delta);
                 } else {
-                    let cur = self.emit_obj_get(ip, obj_ptr, acc);
+                    let cur = self.emit_obj_get(ip, obj_word, acc);
                     let next = match acc.ty {
                         ScalarTy::Int => {
                             let one = self.b.ins().iconst(types::I64, 1);
@@ -2695,7 +2672,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         }
                         ScalarTy::Bool => return None,
                     };
-                    self.emit_obj_set(ip, obj_ptr, acc, next);
+                    self.emit_obj_set(ip, obj_word, acc, next);
                     let res = if matches!(op.code, PreIncObj | PreDecObj) {
                         next
                     } else {
