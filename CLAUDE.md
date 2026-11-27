@@ -144,6 +144,11 @@ Cross-cutting details:
   and consuming iteration retains the old capacity until physical release.
   A per-thread cache retains at most 32 empty ownership descriptors after
   payload release or transfer; it retains no PHP values, capacity or live lease.
+  Parked generator and recursive synthetic frames use pointer-sized OwnedFrame
+  handles. Their fixed header ticket preserves the original 304-byte request;
+  clone allocates the destination before cloning children. Moving a frame to
+  the VM stack retains its empty box/ticket until the old owner's scope ends,
+  matching the original Box move and its delayed physical deallocation.
   Native Context snapshots and Reflection positional invocations retain owned
   argument values through callbacks; the owned invocation bridge shares the
   legacy Vec entry point's preparation and source-buffer release order.

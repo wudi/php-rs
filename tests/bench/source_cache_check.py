@@ -95,6 +95,7 @@ CORPUS = (
     'reflection/owned_invocation_snapshots.php', 'reflection/owned_constructor_arguments.php',
     'functions/owned_frame_buffers.php', 'functions/owned_magic_buffers.php',
     'functions/owned_attached_slots.php',
+    'functions/owned_generator_frames.php',
     'exceptions/owned_trace_prefix.php',
     'reflection/default_value_format.php', 'reflection/trait_aliases.php',
     'reflection/interface_order.php', 'closures/fcc_constexpr.php',
