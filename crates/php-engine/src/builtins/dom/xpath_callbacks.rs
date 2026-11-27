@@ -68,6 +68,8 @@ pub struct Transform {
     vm: *mut Vm,
     xpath: bool,
     pub(super) xpath_errors: RefCell<Vec<Vec<u8>>>,
+    #[cfg(feature = "ext-xsl")]
+    transform_errors: RefCell<Vec<u8>>,
 }
 
 impl Transform {
@@ -92,6 +94,8 @@ impl Transform {
             vm,
             xpath,
             xpath_errors: RefCell::new(Vec::new()),
+            #[cfg(feature = "ext-xsl")]
+            transform_errors: RefCell::new(Vec::new()),
         }
     }
 
@@ -240,6 +244,37 @@ pub unsafe extern "C" fn trampoline(ctxt: *mut c_void, nargs: c_int, mode: c_int
     // userdata belongs to the Rust caller until the C context is freed.
     let data = unsafe { crate::builtins::xsl::ffi::php_xsl_shim_callback_data(ctxt) };
     unsafe { dispatch_native(data, ctxt, nargs, mode) };
+}
+
+#[cfg(feature = "ext-xsl")]
+pub unsafe extern "C" fn xsl_error_fragment(
+    fragment: *const std::ffi::c_char,
+    length: usize,
+    data: *mut c_void,
+) {
+    // SAFETY: the native error target points into the live transform caller.
+    // The shim supplies a formatted fragment valid for this callback.
+    let transform = unsafe { &*data.cast::<Transform>() };
+    let fragment = unsafe { std::slice::from_raw_parts(fragment.cast::<u8>(), length) };
+    let message = {
+        let _metadata = crate::mem::pause();
+        let mut pending = transform.transform_errors.borrow_mut();
+        if fragment.ends_with(b"\n") {
+            let mut end = fragment.len();
+            while end > 0 && fragment[end - 1] == b'\n' {
+                end -= 1;
+            }
+            pending.extend_from_slice(&fragment[..end]);
+            std::mem::take(&mut *pending)
+        } else {
+            pending.extend_from_slice(fragment);
+            return;
+        }
+    };
+    if let Some(vm) = (unsafe { transform.vm.as_mut() }).filter(|vm| vm.active_state().is_some()) {
+        let message = message.split(|&byte| byte == 0).next().unwrap_or_default();
+        crate::builtins::xsl::report_native_error(vm, message);
+    }
 }
 
 pub unsafe extern "C" fn xpath_string(ctxt: *mut c_void, nargs: c_int) {

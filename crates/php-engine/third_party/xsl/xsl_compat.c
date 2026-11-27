@@ -170,6 +170,12 @@ void php_xsl_shim_exslt_register_all(void)
 /* ext/libxml reports every libxslt fragment as an E_WARNING, so the callback
  * needs neither a level nor a line. */
 typedef void (*php_xsl_error_cb)(const char *msg, void *user);
+typedef void (*php_xsl_error_fragment_cb)(const char *frag, size_t len, void *user);
+
+typedef struct {
+	php_xsl_error_fragment_cb fragment;
+	void *user;
+} php_xsl_transform_errors;
 
 static php_xsl_error_cb php_xsl_error_handler_cb = NULL;
 static void *php_xsl_error_handler_user = NULL;
@@ -177,9 +183,10 @@ static char *php_xsl_error_buffer = NULL;
 static size_t php_xsl_error_buffer_len = 0;
 static size_t php_xsl_error_buffer_cap = 0;
 
-static void php_xsl_emit(const char *frag, size_t len)
+static void php_xsl_emit(const char *frag, size_t len, void *user)
 {
 	int output = 0;
+	(void) user;
 	size_t i;
 
 	while (len > 0 && frag[len - 1] == '\n') {
@@ -239,14 +246,12 @@ static char *php_xsl_replace(const char *msg, size_t len, const char *search,
 /* `xsl_libxslt_error_handler` (ext/xsl/php_xsl.c): libxslt's generic error.
  * A literal "%s" means libxslt already built the whole message and wants PHP's
  * property names substituted for libxslt's --maxdepth/--maxvars wording. */
-static void php_xsl_generic_error(void *ctx, const char *msg, ...)
+static void php_xsl_format_error(const char *msg, va_list ap,
+	php_xsl_error_fragment_cb emit, void *user)
 {
-	va_list ap;
 	char *buf = NULL;
 	int len;
 
-	(void) ctx;
-	va_start(ap, msg);
 	if (strcmp(msg, "%s") == 0) {
 		const char *arg = va_arg(ap, const char *);
 		if (arg != NULL) {
@@ -256,8 +261,8 @@ static void php_xsl_generic_error(void *ctx, const char *msg, ...)
 				rewritten = php_xsl_replace(arg, strlen(arg),
 					"maxTemplateVars (--maxvars)", "$maxTemplateVars");
 			}
-			php_xsl_emit(rewritten != NULL ? rewritten : arg,
-				rewritten != NULL ? strlen(rewritten) : strlen(arg));
+			emit(rewritten != NULL ? rewritten : arg,
+				rewritten != NULL ? strlen(rewritten) : strlen(arg), user);
 			free(rewritten);
 		}
 	} else {
@@ -269,12 +274,37 @@ static void php_xsl_generic_error(void *ctx, const char *msg, ...)
 			buf = malloc((size_t) len + 1);
 			if (buf != NULL) {
 				vsnprintf(buf, (size_t) len + 1, msg, ap);
-				php_xsl_emit(buf, (size_t) len);
+				emit(buf, (size_t) len, user);
 				free(buf);
 			}
 		}
 	}
+}
+
+static void php_xsl_generic_error(void *ctx, const char *msg, ...)
+{
+	va_list ap;
+
+	(void) ctx;
+	va_start(ap, msg);
+	php_xsl_format_error(msg, ap, php_xsl_emit, NULL);
 	va_end(ap);
+}
+
+static void php_xsl_transform_error(void *ctx, const char *msg, ...)
+{
+	const php_xsl_transform_errors *errors = ctx;
+	va_list ap;
+
+	va_start(ap, msg);
+	php_xsl_format_error(msg, ap, errors->fragment, errors->user);
+	va_end(ap);
+}
+
+void php_xsl_shim_set_transform_errors(xsltTransformContextPtr ctxt,
+	const php_xsl_transform_errors *errors)
+{
+	xsltSetTransformErrorFunc(ctxt, (void *) errors, php_xsl_transform_error);
 }
 
 /* ext/libxml installs a global handler for libxml2's own messages; libxslt
@@ -297,7 +327,7 @@ static void php_xsl_xml_error(void *ctx, const char *msg, ...)
 		buf = malloc((size_t) len + 1);
 		if (buf != NULL) {
 			vsnprintf(buf, (size_t) len + 1, msg, ap);
-			php_xsl_emit(buf, (size_t) len);
+			php_xsl_emit(buf, (size_t) len, NULL);
 			free(buf);
 		}
 	}

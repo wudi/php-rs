@@ -36,6 +36,12 @@ pub const XSLT_SECPREF_WRITE_NETWORK: c_int = 5;
 pub type FuncCb = unsafe extern "C" fn(*mut c_void, c_int, c_int);
 pub type ErrorCb = unsafe extern "C" fn(*const c_char, *mut c_void);
 
+#[repr(C)]
+pub struct TransformErrors {
+    pub fragment: unsafe extern "C" fn(*const c_char, usize, *mut c_void),
+    pub user: *mut c_void,
+}
+
 unsafe extern "C" {
     pub fn xsltParseStylesheetDoc(doc: xmlDocPtr) -> xsltStylesheetPtr;
     pub fn xsltFreeStylesheet(sheet: xsltStylesheetPtr);
@@ -99,6 +105,10 @@ unsafe extern "C" {
         ns: *const xmlChar,
     ) -> c_int;
     pub fn php_xsl_shim_exslt_register_all();
+    pub fn php_xsl_shim_set_transform_errors(
+        ctxt: xsltTransformContextPtr,
+        errors: *const TransformErrors,
+    );
     pub fn php_xsl_shim_install_error_handlers(cb: Option<ErrorCb>, user: *mut c_void);
     pub fn php_xsl_shim_clear_error_handlers();
 }

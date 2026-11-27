@@ -229,6 +229,10 @@ unsafe extern "C" fn error_cb(msg: *const c_char, _user: *mut c_void) {
     }
     let vm = unsafe { &mut *p };
     let bytes = unsafe { std::ffi::CStr::from_ptr(msg) }.to_bytes();
+    report_native_error(vm, bytes);
+}
+
+pub(super) fn report_native_error(vm: &mut Vm, bytes: &[u8]) {
     // `php_libxml_internal_error_handler_ex`: the list wins over the warning
     // and is fed even while an exception is pending
     if super::dom::libxml::issue_generic_error(vm, bytes) {

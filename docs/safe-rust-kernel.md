@@ -5144,6 +5144,20 @@ the CLI. The Linux release passes the same 48 DOM and XSL fixtures in both
 modes and matches all 284 cross-request HTTP responses. Compiler logs on both
 systems have zero warnings.
 
+Checkpoint 66 attaches libxslt transformation diagnostics to the live
+transform context. The C shim formats variadic messages and delivers fragments
+to that transform's Rust buffer. The buffer borrow ends before PHP diagnostics
+run, so an error handler can suspend while the fragment and the native context
+remain alive. Both default warnings and suspending PHP error handlers now
+match the pinned reference when two transforms resume out of order. Stylesheet
+import and libxml's generic fallback still use the existing ambient route.
+On macOS all 1138 CLI cases pass. Both CLI modes agree with the reference on
+49 tracked DOM and XSL fixtures and the two diagnostic probes. The pinned
+XSL and XPath PHPT results agree with checkpoint 65, including the same
+existing failure and stale expectation. The full and libxml-only compile
+checks pass without warnings. The Linux release also passes the diagnostics
+and DOM/XSL fixtures in both modes and all 284 HTTP comparisons.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

@@ -407,6 +407,10 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
 
     callbacks::delayed_lib_registration(ctxt, &cbs.borrow());
     let callback_scope = callbacks::Transform::for_xsl(vm, cbs, docref);
+    let errors = ffi::TransformErrors {
+        fragment: callbacks::xsl_error_fragment,
+        user: callback_scope.userdata(),
+    };
     let result = if sec_error {
         let name = vm.current_function_name();
         vm.docref_warning(
@@ -417,6 +421,7 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
     } else {
         unsafe {
             ffi::php_xsl_shim_set_callback_data(ctxt, callback_scope.userdata());
+            ffi::php_xsl_shim_set_transform_errors(ctxt, &errors);
             ffi::xsltApplyStylesheetUser(
                 sheet,
                 doc,
