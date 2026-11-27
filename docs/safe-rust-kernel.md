@@ -4769,6 +4769,17 @@ arithmetic; the task module continues to forbid unsafe code. The calendar tests
 cover UTC boundaries, Sunday numbering, leap days, DOM/DOW matching and rejected
 unrepresentable timestamps. This introduces no new C shim or raw Rust pointer.
 
+The scheduler-integrated macOS gate passes: 333 shadow tests, 1026 workspace
+checks (2 ignored), 1132 differential cases, 275 cross-request responses and 16
+JIT fixtures in both modes, plus reduced/frame and seven release CLI groups.
+The saved stage56-final CLI SHA-256 is
+ed5cc038856beff64f9be2a5fa9e127de585104c409c61b9ee003384822b70af.
+Performance/RSS probes were retained as trials because another workspace was
+running tests. The PHP heap tuple remained 489676:489936:2097152 in those probes;
+no idle timing claim is made. Linux validation was stopped when master advanced
+to 9452d2f5 (Tier-8 helper inlining). That integration requires request-local
+callee literal ownership without moving PHP handles into the compiler thread.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin
