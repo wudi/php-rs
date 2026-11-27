@@ -17,7 +17,8 @@ use crate::vm::paths::opcode_from_ext;
 use crate::zval::{ZStr, Zval};
 
 use super::{
-    CompiledFeIter, MAX_JIT_ITERS, MAX_JIT_SLOTS, ScalarTy, ValTy, compute_op_array_fingerprint,
+    CompiledFeIter, MAX_JIT_CLASSES, MAX_JIT_ITERS, MAX_JIT_SLOTS, ScalarTy, ValTy,
+    compute_op_array_fingerprint,
 };
 
 const OBJ_UNSAFE_FLAGS: u32 =
@@ -44,10 +45,12 @@ impl SlotState {
     }
 }
 
-/// Verified property slot access on a known `ClassId`.
+/// Verified property slot access on a known `ClassId` (indexed indirectly via
+/// `JitCtx::class_ids[class_slot]` so OOP machine code is VM-independent).
 #[derive(Clone, Copy, Debug)]
 pub struct PropAccess {
     pub class_id: u32,
+    pub class_slot: u8,
     pub slot: u32,
     pub ty: ScalarTy,
 }
@@ -213,7 +216,9 @@ pub struct InlinedMethodSite {
     pub do_fcall_ip: usize,
     pub obj_op: Operand,
     pub class_id: u32,
+    pub class_slot: u8,
     pub m_oa: Rc<OpArray>,
+    pub m_oa_fp: u64,
     pub arg_ops: Vec<(usize, Operand, ScalarTy)>,
     pub local_slots: Vec<(u32, ScalarTy)>,
     pub local_slot_index: HashMap<u32, usize>,
@@ -245,8 +250,20 @@ pub struct LoopPlan {
     pub inlined_funcs: Vec<InlinedFuncSite>,
     pub builtin_intrinsics: Vec<BuiltinIntrinsicSite>,
     pub this_class_id: Option<u32>,
+    pub this_class_slot: Option<u8>,
+    pub class_ids: Vec<u32>,
     pub uses_objects: bool,
     pub uses_ns_builtins: bool,
+}
+
+impl LoopPlan {
+    pub fn class_ids_array(&self) -> [u32; MAX_JIT_CLASSES] {
+        let mut arr = [0u32; MAX_JIT_CLASSES];
+        for (dst, &src) in arr.iter_mut().zip(self.class_ids.iter()) {
+            *dst = src;
+        }
+        arr
+    }
 }
 
 /// Verified compilation plan for a whole PHP user function or instance method.
@@ -268,8 +285,32 @@ pub struct FuncPlan {
     pub inlined_funcs: Vec<InlinedFuncSite>,
     pub builtin_intrinsics: Vec<BuiltinIntrinsicSite>,
     pub this_class_id: Option<u32>,
+    pub this_class_slot: Option<u8>,
+    pub class_ids: Vec<u32>,
     pub uses_objects: bool,
     pub uses_ns_builtins: bool,
+}
+
+impl FuncPlan {
+    pub fn class_ids_array(&self) -> [u32; MAX_JIT_CLASSES] {
+        let mut arr = [0u32; MAX_JIT_CLASSES];
+        for (dst, &src) in arr.iter_mut().zip(self.class_ids.iter()) {
+            *dst = src;
+        }
+        arr
+    }
+}
+
+fn intern_class_id(class_ids: &mut Vec<u32>, cid: u32) -> Option<u8> {
+    if let Some(pos) = class_ids.iter().position(|&c| c == cid) {
+        return Some(pos as u8);
+    }
+    if class_ids.len() >= MAX_JIT_CLASSES {
+        return None;
+    }
+    let idx = class_ids.len() as u8;
+    class_ids.push(cid);
+    Some(idx)
 }
 
 fn resolve_assoc_access(
@@ -344,6 +385,7 @@ fn resolve_prop_access(
     }
     Some(PropAccess {
         class_id: ce.id,
+        class_slot: 0,
         slot,
         ty,
     })
@@ -848,6 +890,38 @@ pub fn analyze_loop(
         .collect();
     exits.sort_by_key(|&(ip, _)| ip);
 
+    let this_class_id = if uses_this {
+        frame_this.map(|o| o.ce().id)
+    } else {
+        None
+    };
+    let mut class_ids = Vec::new();
+    let this_class_slot = match this_class_id {
+        Some(cid) => Some(intern_class_id(&mut class_ids, cid)?),
+        None => None,
+    };
+    for &(_s, ty) in &slots {
+        if let ValTy::Obj(cid) = ty {
+            intern_class_id(&mut class_ids, cid)?;
+        }
+    }
+    let mut prop_ips: Vec<usize> = prop_accesses.keys().copied().collect();
+    prop_ips.sort_unstable();
+    for ip in prop_ips {
+        let acc = prop_accesses.get_mut(&ip)?;
+        acc.class_slot = intern_class_id(&mut class_ids, acc.class_id)?;
+    }
+    inlined_methods.sort_by_key(|m| m.do_fcall_ip);
+    for site in &mut inlined_methods {
+        site.class_slot = intern_class_id(&mut class_ids, site.class_id)?;
+        let mut mips: Vec<usize> = site.prop_accesses.keys().copied().collect();
+        mips.sort_unstable();
+        for mip in mips {
+            let acc = site.prop_accesses.get_mut(&mip)?;
+            acc.class_slot = intern_class_id(&mut class_ids, acc.class_id)?;
+        }
+    }
+
     Some(LoopPlan {
         header_ip,
         backedge_ip,
@@ -867,11 +941,9 @@ pub fn analyze_loop(
         inlined_methods,
         inlined_funcs,
         builtin_intrinsics,
-        this_class_id: if uses_this {
-            frame_this.map(|o| o.ce().id)
-        } else {
-            None
-        },
+        this_class_id,
+        this_class_slot,
+        class_ids,
         uses_objects,
         uses_ns_builtins,
     })
@@ -1368,6 +1440,23 @@ fn analyze_function_impl(
     let uses_objects = this_obj.is_some()
         || !prop_accesses.is_empty()
         || arg_tys.iter().any(|t| matches!(t, ValTy::Obj(_)));
+    let this_class_id = this_obj.map(|o| o.ce().id);
+    let mut class_ids = Vec::new();
+    let this_class_slot = match this_class_id {
+        Some(cid) => Some(intern_class_id(&mut class_ids, cid)?),
+        None => None,
+    };
+    for &ty in arg_tys {
+        if let ValTy::Obj(cid) = ty {
+            intern_class_id(&mut class_ids, cid)?;
+        }
+    }
+    let mut prop_ips: Vec<usize> = prop_accesses.keys().copied().collect();
+    prop_ips.sort_unstable();
+    for ip in prop_ips {
+        let acc = prop_accesses.get_mut(&ip)?;
+        acc.class_slot = intern_class_id(&mut class_ids, acc.class_id)?;
+    }
 
     Some(FuncPlan {
         param_tys: arg_tys.to_vec(),
@@ -1386,7 +1475,9 @@ fn analyze_function_impl(
         self_calls: typed_self_calls,
         inlined_funcs,
         builtin_intrinsics,
-        this_class_id: this_obj.map(|o| o.ce().id),
+        this_class_id,
+        this_class_slot,
+        class_ids,
         uses_objects,
         uses_ns_builtins,
     })
@@ -2239,12 +2330,15 @@ fn finalize_inlined_method(
         entry_mask,
     )?;
 
+    let m_oa_fp = compute_op_array_fingerprint(&raw.m_oa);
     Some(InlinedMethodSite {
         init_ip: raw.init_ip,
         do_fcall_ip: raw.do_fcall_ip,
         obj_op: raw.obj_op,
         class_id: raw.obj.ce().id,
+        class_slot: 0,
         m_oa: raw.m_oa,
+        m_oa_fp,
         arg_ops: typed_args,
         local_slots,
         local_slot_index,

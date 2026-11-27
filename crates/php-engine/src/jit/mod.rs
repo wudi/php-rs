@@ -37,6 +37,9 @@ use crate::zval::Zval;
 /// Maximum number of active `foreach` iterators tracked in a single JIT unit.
 pub const MAX_JIT_ITERS: usize = 4;
 
+/// Maximum number of distinct `ClassId`s bound via `JitCtx::class_ids` in a single JIT unit.
+pub const MAX_JIT_CLASSES: usize = 8;
+
 /// Maximum number of active slots tracked in a single JIT compilation unit.
 pub const MAX_JIT_SLOTS: usize = 64;
 
@@ -238,6 +241,9 @@ pub struct JitCtx {
     pub status: u32,
     /// Target opcode IP for OSR exit or deopt resumption.
     pub resume_ip: u32,
+    /// VM-local `ClassId` table indexed by compile-time `PropAccess::class_slot`,
+    /// keeping OOP machine code 100% `ClassId`-independent across requests and workers.
+    pub class_ids: [u32; MAX_JIT_CLASSES],
     /// Active packed `foreach` iterator states (`0..MAX_JIT_ITERS`).
     pub iters: [JitIterBuf; MAX_JIT_ITERS],
 }
@@ -260,6 +266,7 @@ impl JitCtx {
             poll_countdown: JIT_POLL_INTERVAL as i32,
             status: STATUS_OK,
             resume_ip: 0,
+            class_ids: [0; MAX_JIT_CLASSES],
             iters: [JitIterBuf::default(); MAX_JIT_ITERS],
         }
     }
@@ -307,6 +314,8 @@ pub struct CompiledLoop {
     pub exit_valid_masks: Vec<(u32, u64)>,
     /// Expected `$this` `ClassId` if the loop accesses `$this->prop`.
     pub this_class_id: Option<u32>,
+    /// VM-local `ClassId` table copied into `JitCtx::class_ids` on loop entry.
+    pub class_ids: [u32; MAX_JIT_CLASSES],
     pub uses_objects: bool,
     pub entry_fn: LoopEntryFn,
     /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
@@ -343,6 +352,8 @@ pub struct CompiledFunc {
     pub deopt_valid_masks: Vec<(u32, u64)>,
     /// Expected `$this` `ClassId` for compiled instance methods (`None` for free functions).
     pub this_class_id: Option<u32>,
+    /// VM-local `ClassId` table copied into `JitCtx::class_ids` on function entry.
+    pub class_ids: [u32; MAX_JIT_CLASSES],
     pub uses_objects: bool,
     pub entry_fn: FuncEntryFn,
     /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
@@ -578,10 +589,10 @@ impl JitRuntime {
         ))
     }
 
-    /// Compile a function plan: pure scalar/array/string plans go into the
-    /// process-wide `PROCESS_JIT` cache so every worker thread reuses the exact
-    /// same compiled machine code with 0 duplicate compilations; object-specialized
-    /// plans stay request-local.
+    /// Compile a function plan: scalar, array, string, and OOP (`ClassId`-indirect)
+    /// plans all share compiled machine code through the process-wide `PROCESS_JIT`
+    /// cache so every worker thread and request reuses the exact same native code
+    /// with 0 duplicate compilations.
     pub fn compile_or_get_function(
         &mut self,
         oa: &OpArray,
@@ -590,24 +601,19 @@ impl JitRuntime {
         allow_persistent: bool,
     ) -> Option<Arc<CompiledFunc>> {
         let _pause = crate::mem::pause();
-        if allow_persistent && !plan.uses_objects && !plan.uses_ns_builtins {
-            let key = make_func_cache_key(
-                oa_fp,
-                &plan.param_tys,
-                &plan.inlined_funcs,
-                &plan.assoc_accesses,
-            );
-            if let Some(hit) = persistent_lookup_func(key) {
+        if allow_persistent && !plan.uses_ns_builtins && plan.class_ids.len() <= MAX_JIT_CLASSES {
+            let key = make_func_cache_key(oa_fp, plan);
+            if let Some(shared) = persistent_lookup_func(key) {
                 self.stats.cache_hits += 1;
-                return Some(hit);
+                return Some(bind_shared_func(shared, plan));
             }
-            if let Some((compiled, was_hit)) = persistent_compile_func(key, oa, plan) {
+            if let Some((shared, was_hit)) = persistent_compile_func(key, oa, plan) {
                 if was_hit {
                     self.stats.cache_hits += 1;
                 } else {
                     self.stats.funcs_compiled += 1;
                 }
-                return Some(compiled);
+                return Some(bind_shared_func(shared, plan));
             }
         }
         let id = self.next_id;
@@ -618,8 +624,9 @@ impl JitRuntime {
         Some(compiled)
     }
 
-    /// Compile a loop plan: pure scalar/array/string loops go into the
-    /// process-wide `PROCESS_JIT` cache; object-specialized loops stay request-local.
+    /// Compile a loop plan: scalar, array, string, and OOP (`ClassId`-indirect,
+    /// including inlined methods) loops share compiled machine code through the
+    /// process-wide `PROCESS_JIT` cache across all worker threads and requests.
     pub fn compile_or_get_loop(
         &mut self,
         oa: &OpArray,
@@ -628,27 +635,19 @@ impl JitRuntime {
         allow_persistent: bool,
     ) -> Option<Arc<CompiledLoop>> {
         let _pause = crate::mem::pause();
-        if allow_persistent && !plan.uses_objects && !plan.uses_ns_builtins {
-            let key = make_loop_cache_key(
-                oa_fp,
-                plan.header_ip,
-                plan.backedge_ip,
-                &plan.slots,
-                plan.live_in_mask,
-                &plan.inlined_funcs,
-                &plan.assoc_accesses,
-            );
-            if let Some(hit) = persistent_lookup_loop(key) {
+        if allow_persistent && !plan.uses_ns_builtins && plan.class_ids.len() <= MAX_JIT_CLASSES {
+            let key = make_loop_cache_key(oa_fp, plan);
+            if let Some(shared) = persistent_lookup_loop(key) {
                 self.stats.cache_hits += 1;
-                return Some(hit);
+                return Some(bind_shared_loop(shared, plan));
             }
-            if let Some((compiled, was_hit)) = persistent_compile_loop(key, oa, plan) {
+            if let Some((shared, was_hit)) = persistent_compile_loop(key, oa, plan) {
                 if was_hit {
                     self.stats.cache_hits += 1;
                 } else {
                     self.stats.loops_compiled += 1;
                 }
-                return Some(compiled);
+                return Some(bind_shared_loop(shared, plan));
             }
         }
         let id = self.next_id;
@@ -736,15 +735,117 @@ pub(crate) struct SharedCodeOwner(#[allow(dead_code)] Arc<Mutex<SendCompilerStat
 // lifetime pinning of finalized read+execute JIT memory pages.
 unsafe impl Sync for SharedCodeOwner {}
 
+/// VM-independent compiled function code artifact stored in `PROCESS_JIT`.
+/// Bound cheaply to any request's VM-local `ClassId`s via `bind_shared_func`.
+#[derive(Clone)]
+struct SharedFuncCode {
+    entry_fn: FuncEntryFn,
+    is_recursive: bool,
+    deopt_valid_masks: Vec<(u32, u64)>,
+    code_owner: SharedCodeOwner,
+}
+
+/// VM-independent compiled OSR loop code artifact stored in `PROCESS_JIT`.
+/// Bound cheaply to any request's VM-local `ClassId`s via `bind_shared_loop`.
+#[derive(Clone)]
+struct SharedLoopCode {
+    entry_fn: LoopEntryFn,
+    exit_valid_masks: Vec<(u32, u64)>,
+    code_owner: SharedCodeOwner,
+}
+
+fn bind_shared_func(shared: SharedFuncCode, plan: &analyze::FuncPlan) -> Arc<CompiledFunc> {
+    Arc::new(CompiledFunc {
+        param_tys: plan.param_tys.clone(),
+        ret_ty: plan.ret_ty,
+        is_recursive: shared.is_recursive,
+        slots: plan.slots.clone(),
+        arr_write_mask: plan.arr_write_mask,
+        dense_arr_mask: plan.dense_arr_mask,
+        fe_iters: plan.fe_iters.clone(),
+        deopt_valid_masks: shared.deopt_valid_masks,
+        this_class_id: plan.this_class_id,
+        class_ids: plan.class_ids_array(),
+        uses_objects: plan.uses_objects,
+        entry_fn: shared.entry_fn,
+        _code_owner: Some(shared.code_owner),
+    })
+}
+
+fn bind_shared_loop(shared: SharedLoopCode, plan: &analyze::LoopPlan) -> Arc<CompiledLoop> {
+    Arc::new(CompiledLoop {
+        header_ip: plan.header_ip as u32,
+        backedge_ip: plan.backedge_ip as u32,
+        slots: plan.slots.clone(),
+        live_in_mask: plan.live_in_mask,
+        written_mask: plan.written_mask,
+        arr_write_mask: plan.arr_write_mask,
+        dense_arr_mask: plan.dense_arr_mask,
+        fe_iters: plan.fe_iters.clone(),
+        exit_valid_masks: shared.exit_valid_masks,
+        this_class_id: plan.this_class_id,
+        class_ids: plan.class_ids_array(),
+        uses_objects: plan.uses_objects,
+        entry_fn: shared.entry_fn,
+        _code_owner: Some(shared.code_owner),
+    })
+}
+
 struct ProcessJitGen {
     compiler: Arc<Mutex<SendCompilerState>>,
-    funcs: RwLock<HashMap<PersistentKey, Arc<CompiledFunc>>>,
-    loops: RwLock<HashMap<PersistentKey, Arc<CompiledLoop>>>,
+    funcs: RwLock<HashMap<PersistentKey, SharedFuncCode>>,
+    loops: RwLock<HashMap<PersistentKey, SharedLoopCode>>,
 }
 
 static PROCESS_JIT: RwLock<Option<Arc<ProcessJitGen>>> = RwLock::new(None);
 
-fn hash_assoc_accesses(assoc: &HashMap<usize, analyze::AssocAccess>, h: &mut Xxh3) {
+fn hash_scalar_ty(s: ScalarTy, h: &mut Xxh3) {
+    match s {
+        ScalarTy::Int => h.update(&[1]),
+        ScalarTy::Float => h.update(&[2]),
+        ScalarTy::Bool => h.update(&[3]),
+    }
+}
+
+fn hash_prop_accesses(props: &HashMap<usize, analyze::PropAccess>, h: &mut Xxh3) {
+    h.update(&(props.len() as u32).to_le_bytes());
+    if props.is_empty() {
+        return;
+    }
+    let mut entries: Vec<(usize, analyze::PropAccess)> =
+        props.iter().map(|(&ip, &acc)| (ip, acc)).collect();
+    entries.sort_unstable_by_key(|&(ip, _)| ip);
+    for (ip, acc) in entries {
+        h.update(&(ip as u32).to_le_bytes());
+        h.update(&[acc.class_slot]);
+        h.update(&acc.slot.to_le_bytes());
+        hash_scalar_ty(acc.ty, h);
+    }
+}
+
+fn hash_inlined_methods(methods: &[analyze::InlinedMethodSite], h: &mut Xxh3) {
+    h.update(&(methods.len() as u32).to_le_bytes());
+    for site in methods {
+        h.update(&(site.init_ip as u32).to_le_bytes());
+        h.update(&(site.do_fcall_ip as u32).to_le_bytes());
+        h.update(&[site.class_slot, site.ret_widen_float as u8]);
+        h.update(&site.m_oa_fp.to_le_bytes());
+        match site.ret_ty {
+            None => h.update(&[0]),
+            Some(s) => {
+                h.update(&[1]);
+                hash_scalar_ty(s, h);
+            }
+        }
+        hash_prop_accesses(&site.prop_accesses, h);
+    }
+}
+
+fn hash_assoc_accesses(
+    assoc: &HashMap<usize, analyze::AssocAccess>,
+    class_ids: &[u32],
+    h: &mut Xxh3,
+) {
     if assoc.is_empty() {
         return;
     }
@@ -754,24 +855,43 @@ fn hash_assoc_accesses(assoc: &HashMap<usize, analyze::AssocAccess>, h: &mut Xxh
     for (ip, acc) in entries {
         h.update(&(ip as u32).to_le_bytes());
         h.update(&acc.lit_idx.to_le_bytes());
-        hash_val_ty(acc.ty, h);
+        hash_val_ty(acc.ty, class_ids, h);
     }
 }
 
-fn make_func_cache_key(
-    oa_fp: u64,
-    param_tys: &[ValTy],
-    inlined_funcs: &[analyze::InlinedFuncSite],
-    assoc_accesses: &HashMap<usize, analyze::AssocAccess>,
-) -> PersistentKey {
+fn make_func_cache_key(oa_fp: u64, plan: &analyze::FuncPlan) -> PersistentKey {
     let mut h = Xxh3::new();
-    for &t in param_tys {
-        hash_val_ty(t, &mut h);
+    match plan.this_class_slot {
+        None => h.update(&[0]),
+        Some(slot) => h.update(&[1, slot]),
     }
-    for site in inlined_funcs {
+    h.update(&[
+        !plan.self_calls.is_empty() as u8,
+        plan.ret_widen_float as u8,
+    ]);
+    match plan.ret_ty {
+        None => h.update(&[0]),
+        Some(s) => {
+            h.update(&[1]);
+            hash_scalar_ty(s, &mut h);
+        }
+    }
+    h.update(&plan.arr_write_mask.to_le_bytes());
+    h.update(&plan.dense_arr_mask.to_le_bytes());
+    h.update(&(plan.param_tys.len() as u32).to_le_bytes());
+    for &t in &plan.param_tys {
+        hash_val_ty(t, &plan.class_ids, &mut h);
+    }
+    h.update(&(plan.slots.len() as u32).to_le_bytes());
+    for &(php_slot, ty) in &plan.slots {
+        h.update(&php_slot.to_le_bytes());
+        hash_val_ty(ty, &plan.class_ids, &mut h);
+    }
+    for site in &plan.inlined_funcs {
         h.update(&site.callee_fp.to_le_bytes());
     }
-    hash_assoc_accesses(assoc_accesses, &mut h);
+    hash_assoc_accesses(&plan.assoc_accesses, &plan.class_ids, &mut h);
+    hash_prop_accesses(&plan.prop_accesses, &mut h);
     PersistentKey {
         oa_fp,
         entry_tag: 0,
@@ -779,27 +899,28 @@ fn make_func_cache_key(
     }
 }
 
-fn make_loop_cache_key(
-    oa_fp: u64,
-    header_ip: usize,
-    backedge_ip: usize,
-    slots: &[(u32, ValTy)],
-    live_in_mask: u64,
-    inlined_funcs: &[analyze::InlinedFuncSite],
-    assoc_accesses: &HashMap<usize, analyze::AssocAccess>,
-) -> PersistentKey {
+fn make_loop_cache_key(oa_fp: u64, plan: &analyze::LoopPlan) -> PersistentKey {
     let mut h = Xxh3::new();
-    for (idx, &(php_slot, ty)) in slots.iter().enumerate() {
-        if (live_in_mask & (1u64 << idx)) != 0 {
-            h.update(&php_slot.to_le_bytes());
-            hash_val_ty(ty, &mut h);
-        }
+    match plan.this_class_slot {
+        None => h.update(&[0]),
+        Some(slot) => h.update(&[1, slot]),
     }
-    for site in inlined_funcs {
+    h.update(&plan.live_in_mask.to_le_bytes());
+    h.update(&plan.written_mask.to_le_bytes());
+    h.update(&plan.arr_write_mask.to_le_bytes());
+    h.update(&plan.dense_arr_mask.to_le_bytes());
+    h.update(&(plan.slots.len() as u32).to_le_bytes());
+    for &(php_slot, ty) in &plan.slots {
+        h.update(&php_slot.to_le_bytes());
+        hash_val_ty(ty, &plan.class_ids, &mut h);
+    }
+    for site in &plan.inlined_funcs {
         h.update(&site.callee_fp.to_le_bytes());
     }
-    hash_assoc_accesses(assoc_accesses, &mut h);
-    let entry_tag = (1u64 << 63) | ((header_ip as u64) << 31) | (backedge_ip as u64);
+    hash_assoc_accesses(&plan.assoc_accesses, &plan.class_ids, &mut h);
+    hash_prop_accesses(&plan.prop_accesses, &mut h);
+    hash_inlined_methods(&plan.inlined_methods, &mut h);
+    let entry_tag = (1u64 << 63) | ((plan.header_ip as u64) << 31) | (plan.backedge_ip as u64);
     PersistentKey {
         oa_fp,
         entry_tag,
@@ -807,7 +928,7 @@ fn make_loop_cache_key(
     }
 }
 
-fn hash_val_ty(t: ValTy, h: &mut Xxh3) {
+fn hash_val_ty(t: ValTy, class_ids: &[u32], h: &mut Xxh3) {
     match t {
         ValTy::Scalar(ScalarTy::Int) => h.update(&[1]),
         ValTy::Scalar(ScalarTy::Float) => h.update(&[2]),
@@ -816,8 +937,11 @@ fn hash_val_ty(t: ValTy, h: &mut Xxh3) {
         ValTy::PackedArr(ScalarTy::Float) => h.update(&[5]),
         ValTy::PackedArr(ScalarTy::Bool) => h.update(&[6]),
         ValTy::Obj(cid) => {
-            h.update(&[7]);
-            h.update(&cid.to_le_bytes());
+            let slot = class_ids
+                .iter()
+                .position(|&c| c == cid)
+                .unwrap_or(u8::MAX as usize) as u8;
+            h.update(&[7, slot]);
         }
         ValTy::FeIter(ScalarTy::Int) => h.update(&[8]),
         ValTy::FeIter(ScalarTy::Float) => h.update(&[9]),
@@ -853,7 +977,7 @@ fn get_or_init_process_jit() -> Option<Arc<ProcessJitGen>> {
     Some(generation)
 }
 
-fn persistent_lookup_func(key: PersistentKey) -> Option<Arc<CompiledFunc>> {
+fn persistent_lookup_func(key: PersistentKey) -> Option<SharedFuncCode> {
     let generation = {
         let guard = PROCESS_JIT.read().unwrap_or_else(|e| e.into_inner());
         guard.as_ref()?.clone()
@@ -862,7 +986,7 @@ fn persistent_lookup_func(key: PersistentKey) -> Option<Arc<CompiledFunc>> {
     map.get(&key).cloned()
 }
 
-fn persistent_lookup_loop(key: PersistentKey) -> Option<Arc<CompiledLoop>> {
+fn persistent_lookup_loop(key: PersistentKey) -> Option<SharedLoopCode> {
     let generation = {
         let guard = PROCESS_JIT.read().unwrap_or_else(|e| e.into_inner());
         guard.as_ref()?.clone()
@@ -875,7 +999,7 @@ fn persistent_compile_func(
     key: PersistentKey,
     oa: &OpArray,
     plan: &analyze::FuncPlan,
-) -> Option<(Arc<CompiledFunc>, bool)> {
+) -> Option<(SharedFuncCode, bool)> {
     let generation = get_or_init_process_jit()?;
     let mut comp = generation
         .compiler
@@ -912,20 +1036,24 @@ fn persistent_compile_func(
         fb_ctx,
         ..
     } = &mut *comp;
-    let mut compiled = lower::compile_function(module, ctx, fb_ctx, oa, plan, id)?;
-    compiled._code_owner = Some(SharedCodeOwner(generation.compiler.clone()));
-    let arc = Arc::new(compiled);
+    let compiled = lower::compile_function(module, ctx, fb_ctx, oa, plan, id)?;
+    let shared = SharedFuncCode {
+        entry_fn: compiled.entry_fn,
+        is_recursive: compiled.is_recursive,
+        deopt_valid_masks: compiled.deopt_valid_masks,
+        code_owner: SharedCodeOwner(generation.compiler.clone()),
+    };
     let mut map = generation.funcs.write().unwrap_or_else(|e| e.into_inner());
-    map.insert(key, arc.clone());
+    map.insert(key, shared.clone());
     GLOBAL_JIT_SHARED_ENTRIES.fetch_add(1, Ordering::Relaxed);
-    Some((arc, false))
+    Some((shared, false))
 }
 
 fn persistent_compile_loop(
     key: PersistentKey,
     oa: &OpArray,
     plan: &analyze::LoopPlan,
-) -> Option<(Arc<CompiledLoop>, bool)> {
+) -> Option<(SharedLoopCode, bool)> {
     let generation = get_or_init_process_jit()?;
     let mut comp = generation
         .compiler
@@ -961,13 +1089,16 @@ fn persistent_compile_loop(
         fb_ctx,
         ..
     } = &mut *comp;
-    let mut compiled = lower::compile_loop(module, ctx, fb_ctx, oa, plan, id)?;
-    compiled._code_owner = Some(SharedCodeOwner(generation.compiler.clone()));
-    let arc = Arc::new(compiled);
+    let compiled = lower::compile_loop(module, ctx, fb_ctx, oa, plan, id)?;
+    let shared = SharedLoopCode {
+        entry_fn: compiled.entry_fn,
+        exit_valid_masks: compiled.exit_valid_masks,
+        code_owner: SharedCodeOwner(generation.compiler.clone()),
+    };
     let mut map = generation.loops.write().unwrap_or_else(|e| e.into_inner());
-    map.insert(key, arc.clone());
+    map.insert(key, shared.clone());
     GLOBAL_JIT_SHARED_ENTRIES.fetch_add(1, Ordering::Relaxed);
-    Some((arc, false))
+    Some((shared, false))
 }
 
 /// Allocate a fresh monotonic VM identifier for JIT cache scoping.

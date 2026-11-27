@@ -25,7 +25,7 @@ use super::analyze::{
 };
 use super::{
     CompiledFeIter, CompiledFunc, CompiledLoop, FuncEntryFn, JIT_POLL_INTERVAL, JitCtx, JitIterBuf,
-    LoopEntryFn, STATUS_DEOPT, STATUS_FALLBACK_ENTRY, STATUS_OK, ScalarTy, ValTy,
+    LoopEntryFn, MAX_JIT_CLASSES, STATUS_DEOPT, STATUS_FALLBACK_ENTRY, STATUS_OK, ScalarTy, ValTy,
 };
 
 const OFF_PCNTL_PTR: i32 = std::mem::offset_of!(JitCtx, pcntl_interrupt) as i32;
@@ -35,6 +35,7 @@ const OFF_REC_LIMIT: i32 = std::mem::offset_of!(JitCtx, recursion_limit) as i32;
 const OFF_POLL_CD: i32 = std::mem::offset_of!(JitCtx, poll_countdown) as i32;
 const OFF_STATUS: i32 = std::mem::offset_of!(JitCtx, status) as i32;
 const OFF_RESUME_IP: i32 = std::mem::offset_of!(JitCtx, resume_ip) as i32;
+const OFF_CLASS_IDS: i32 = std::mem::offset_of!(JitCtx, class_ids) as i32;
 const OFF_ITERS_BASE: i32 = std::mem::offset_of!(JitCtx, iters) as i32;
 const ITER_STRIDE: i32 = std::mem::size_of::<JitIterBuf>() as i32;
 const ITER_OFF_ARR: i32 = std::mem::offset_of!(JitIterBuf, arr) as i32;
@@ -474,6 +475,7 @@ pub fn compile_loop(
         fe_iters: plan.fe_iters.clone(),
         exit_valid_masks: deopt_valid_masks,
         this_class_id: plan.this_class_id,
+        class_ids: plan.class_ids_array(),
         uses_objects: plan.uses_objects,
         entry_fn,
         _code_owner: None,
@@ -624,6 +626,7 @@ fn compile_leaf_function(
         fe_iters: plan.fe_iters.clone(),
         deopt_valid_masks,
         this_class_id: plan.this_class_id,
+        class_ids: plan.class_ids_array(),
         uses_objects: plan.uses_objects,
         entry_fn,
         _code_owner: None,
@@ -830,6 +833,7 @@ fn compile_recursive_function(
         fe_iters: Vec::new(),
         deopt_valid_masks: Vec::new(),
         this_class_id: None,
+        class_ids: [0; MAX_JIT_CLASSES],
         uses_objects: false,
         entry_fn,
         _code_owner: None,
@@ -1197,13 +1201,22 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.guard_zero(deopt_ip, failed);
     }
 
+    fn load_class_id(&mut self, class_slot: u8) -> Value {
+        self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            OFF_CLASS_IDS + (class_slot as i32) * 4,
+        )
+    }
+
     fn emit_obj_get(&mut self, deopt_ip: usize, obj_ptr: Value, acc: PropAccess) -> Value {
         let fref = match acc.ty {
             ScalarTy::Int => self.helpers.obj_get_int,
             ScalarTy::Float => self.helpers.obj_get_float,
             ScalarTy::Bool => self.helpers.obj_get_bool,
         };
-        let cid = self.b.ins().iconst(types::I32, acc.class_id as i64);
+        let cid = self.load_class_id(acc.class_slot);
         let slot = self.b.ins().iconst(types::I32, acc.slot as i64);
         let call = self.b.ins().call(fref, &[obj_ptr, cid, slot, self.ctx_ptr]);
         let val = self.b.inst_results(call)[0];
@@ -1217,7 +1230,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             ScalarTy::Float => self.helpers.obj_set_float,
             ScalarTy::Bool => self.helpers.obj_set_bool,
         };
-        let cid = self.b.ins().iconst(types::I32, acc.class_id as i64);
+        let cid = self.load_class_id(acc.class_slot);
         let slot = self.b.ins().iconst(types::I32, acc.slot as i64);
         let call = self.b.ins().call(fref, &[obj_ptr, cid, slot, val]);
         let rc = self.b.inst_results(call)[0];
@@ -1226,7 +1239,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     fn emit_obj_add_int(&mut self, deopt_ip: usize, obj_ptr: Value, acc: PropAccess, delta: Value) {
-        let cid = self.b.ins().iconst(types::I32, acc.class_id as i64);
+        let cid = self.load_class_id(acc.class_slot);
         let slot = self.b.ins().iconst(types::I32, acc.slot as i64);
         let call = self
             .b

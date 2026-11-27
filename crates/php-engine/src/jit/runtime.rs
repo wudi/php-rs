@@ -147,6 +147,7 @@ impl Vm {
             this_ptr,
             0,
         );
+        ctx.class_ids = cl.class_ids;
         {
             let frame = &mut self.frames[fi];
             // Check live foreach iterators first (before any COW separation).
@@ -526,6 +527,7 @@ impl Vm {
             this_ptr,
             MAX_NATIVE_REC_DEPTH,
         );
+        ctx.class_ids = cf.class_ids;
         // SAFETY: `buf` holds `MAX_JIT_SLOTS` i64s; `call.args` and `call.this` keep any pinned
         // `Rc<ZArray>`, `ZStr`, and `ZObject` handles alive and immovable across the native call.
         let raw_ret = unsafe { (cf.entry_fn)(buf.as_mut_ptr(), &mut ctx) };

@@ -259,3 +259,208 @@ echo "v2:", poly_sum(500);
     assert!(status.success(), "serve exited with {status}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn oop_methods_and_inlined_loops_compile_once_across_workers_and_preload() {
+    let dir = temp_dir("oop_workers4");
+    let preload = write_file(
+        &dir,
+        "preload.php",
+        r#"<?php
+class Body {
+    public float $x;
+    public float $y;
+
+    public function __construct(float $x, float $y) {
+        $this->x = $x;
+        $this->y = $y;
+    }
+
+    public function integrate(int $steps, float $dt): float {
+        $t = 0.0;
+        for ($i = 0; $i < $steps; $i++) {
+            $this->x += 1.5 * $dt;
+            $this->y -= 0.5 * $dt;
+            $t += $this->x;
+        }
+        return $t;
+    }
+
+    public function pairEnergy(self $other): float {
+        $dx = $this->x - $other->x;
+        $dy = $this->y - $other->y;
+        return ($dx * $dx + $dy * $dy) * 0.5;
+    }
+}
+
+class Counter {
+    public int $v = 0;
+    public function inc(int $d): void { $this->v += $d; }
+    public function get(): int { return $this->v; }
+}
+"#,
+    );
+    write_file(
+        &dir,
+        "index.php",
+        r#"<?php
+$a = new Body(1.0, 2.0);
+$b = new Body(4.0, 6.0);
+$sum = $a->integrate(200, 0.01);
+
+// Standalone method with typed `self` param (outer loop intentionally non-JIT)
+$energy = 0.0;
+$keep = [];
+for ($i = 0; $i < 24; $i++) {
+    $energy += $a->pairEnergy($b);
+    if ($i === 23) { $keep[] = $i; }
+}
+
+// Hot OSR loop with inlined Counter::inc / Counter::get
+$c = new Counter();
+$csum = 0;
+for ($i = 0; $i < 200; $i++) {
+    $c->inc(2);
+    $csum += $c->get();
+}
+
+printf("v1:%.3f:%.3f:%d", $sum, $energy, $csum);
+"#,
+    );
+
+    let (mut child, addr) = spawn_serve(&[
+        "--listen",
+        "127.0.0.1:0",
+        "--docroot",
+        dir.to_str().unwrap(),
+        "--preload",
+        preload.to_str().unwrap(),
+        "--workers",
+        "4",
+        "--metrics",
+        "/metrics",
+    ]);
+
+    // 1. Warm up request #1 so all 3 OOP kernels compile once into PROCESS_JIT.
+    let (st0, body0) = http_get(&addr, "/index.php");
+    assert_eq!(st0, 200);
+    assert!(body0.starts_with("v1:"), "unexpected body: {body0}");
+
+    // 2. Fire 32 concurrent requests across 4 client threads (fresh VM + fresh ClassIds each!).
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let a = addr.clone();
+        let expected = body0.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..8 {
+                let (st, b) = http_get(&a, "/index.php");
+                assert_eq!(st, 200);
+                assert_eq!(b, expected);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let (mst, metrics) = http_get(&addr, "/metrics");
+    assert_eq!(mst, 200);
+    let compilations = parse_metric(&metrics, "phprs_jit_compilations_total");
+    let cache_hits = parse_metric(&metrics, "phprs_jit_cache_hits_total");
+    let shared_entries = parse_metric(&metrics, "phprs_jit_shared_cache_entries");
+    // 5 OOP kernels in index.php:
+    //   1) Body::integrate ($this->prop loop method)
+    //   2) Body::pairEnergy (standalone method with typed `self` param)
+    //   3) Counter::inc (standalone method before OSR threshold at iter 16)
+    //   4) Counter::get (standalone method before OSR threshold at iter 16)
+    //   5) Top-level OSR loop inlining Counter::inc + Counter::get (at iter 32)
+    // All 5 compile ONCE on request #1 and get 5 * 32 = 160 cache hits across 4 workers!
+    assert_eq!(
+        compilations, 5,
+        "expected exactly 5 OOP compilations across 4 workers and 33 requests, got {compilations}\n{metrics}"
+    );
+    assert_eq!(
+        cache_hits, 160,
+        "expected exact 160 (5 * 32) cross-worker OOP PROCESS_JIT cache hits, got {cache_hits}\n{metrics}"
+    );
+    assert_eq!(
+        shared_entries, 5,
+        "expected 5 OOP entries in PROCESS_JIT shared cache, got {shared_entries}\n{metrics}"
+    );
+
+    // 3. Change class property layout (prepend extra field so slot offsets shift!) and SIGHUP.
+    write_file(
+        &dir,
+        "preload.php",
+        r#"<?php
+class Body {
+    public string $label = "shifted";
+    public float $y;
+    public float $x;
+
+    public function __construct(float $x, float $y) {
+        $this->x = $x;
+        $this->y = $y;
+    }
+
+    public function integrate(int $steps, float $dt): float {
+        $t = 0.0;
+        for ($i = 0; $i < $steps; $i++) {
+            $this->x += 2.5 * $dt;
+            $this->y -= 0.5 * $dt;
+            $t += $this->x;
+        }
+        return $t;
+    }
+
+    public function pairEnergy(self $other): float {
+        $dx = $this->x - $other->x;
+        $dy = $this->y - $other->y;
+        return ($dx * $dx + $dy * $dy) * 0.5;
+    }
+}
+
+class Counter {
+    public string $pad = "pad";
+    public int $v = 0;
+    public function inc(int $d): void { $this->v += $d + 1; }
+    public function get(): int { return $this->v; }
+}
+"#,
+    );
+    let gen_before = parse_metric(&metrics, "phprs_reload_generation");
+    let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
+    assert_eq!(rc, 0, "SIGHUP failed");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, m) = http_get(&addr, "/metrics");
+        if parse_metric(&m, "phprs_reload_generation") > gen_before {
+            assert_eq!(parse_metric(&m, "phprs_jit_shared_cache_entries"), 0);
+            break;
+        }
+        assert!(Instant::now() < deadline, "SIGHUP reload timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let (st1, body1) = http_get(&addr, "/index.php");
+    assert_eq!(st1, 200);
+    assert_ne!(
+        body1, body0,
+        "shifted class layout + updated logic should change output"
+    );
+    let (st2, body2) = http_get(&addr, "/index.php");
+    assert_eq!(st2, 200);
+    assert_eq!(body2, body1);
+
+    let (_, metrics_after) = http_get(&addr, "/metrics");
+    assert_eq!(
+        parse_metric(&metrics_after, "phprs_jit_shared_cache_entries"),
+        5
+    );
+
+    let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let status = child.wait().expect("wait serve");
+    assert!(status.success(), "serve exited with {status}");
+    let _ = fs::remove_dir_all(&dir);
+}
