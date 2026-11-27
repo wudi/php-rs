@@ -1644,15 +1644,14 @@ impl Vm {
             for &slot_idx in &oa.auto_globals {
                 let i = slot_idx as usize;
                 if let Some(name) = oa.vars.get(i) {
-                    let entry = self.var_slot(0, name.as_bytes());
-                    let r = match entry {
+                    let r = self.var_update(0, name.as_bytes(), |entry| match entry {
                         Zval::Ref(r) => r.clone(),
                         v => {
                             let r = crate::zval::ZRef::new(std::mem::take(v));
                             *v = Zval::Ref(r.clone());
                             r
                         }
-                    };
+                    });
                     f.slots[i] = Zval::Ref(r);
                 }
             }

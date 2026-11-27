@@ -4006,6 +4006,50 @@ producers, parent frame/call/Fiber vectors, startup calibration, global allocato
 removal, owned Fiber VM/yielder state, and the final narrow C/OS ABI audit and
 compiler enforcement remain required for the overall goal.
 
+#### Checkpoint 48: integration with bundle/index/runtime master
+
+The checkpoint was rebased onto master `d5f3e2b7`, including symbol indexes,
+single-file bundles, sandbox checks, and the minimal runtime. The historical
+checkpoint-48 measurements above precede that integration and do not measure
+the newer master's code or binary.
+
+Two integration repairs preserve the existing ownership/accounting contracts:
+
+- Indexed isolated-file execution now updates auto-global references through
+  `var_update`, replacing the removed mutable `var_slot` interface. It attaches
+  only auto-globals. A CLI integration test builds a precompiled index, deletes
+  its source directory, and verifies shared auto-global writes while ordinary
+  library locals remain isolated from the caller.
+- The extracted cache-freezing helper takes borrowed source bytes and copies
+  them inside its existing metadata-accounting boundary. Passing an already
+  copied Vec charged the retained source snapshot to the PHP request. A shadow
+  regression test compares full live/released accounting states for identical
+  ASTs and equal-length filenames with small versus 128 KiB source snapshots.
+  Before the repair, live usage changed from 489648 to 624796 bytes and released
+  usage from 489192 to 624340 bytes; after it, both traces match, including both
+  accounting lanes at every endpoint.
+
+Post-integration validation includes 309 passing shadow engine tests and 984
+passing workspace tests (two ignored). The reduced-feature all-target workspace
+check and formatting check pass. A read-only review of the upstream engine
+additions found no further definite bypass of the migrated ownership APIs.
+New unsafe code in `symbol_index.rs` implements the OS mmap/munmap boundary and
+its shared backing; this remains part of the final narrow ABI audit rather than
+evidence that the complete kernel is already unsafe-free.
+
+The freshly rebuilt macOS release passes all 1113 local differential cases
+(zero failures/skips) and all 242 cross-request source-cache responses against
+the pinned reference. Its SHA-256 is
+`0866bfb55f4df585d272e121b8d67d1cc22e2784059f5a6afb19abdcdc8fb7d7`.
+These additional integration gates are macOS checks; they do not replace or
+extend the historical pre-rebase Linux and performance measurements above.
+Integration logs are retained as `target/safe-kernel/stage48-rebase-*`.
+The minimal runtime was separately built with the runtime profile and its
+source-deletion single-file integration test actually executed and passed;
+the workspace test's early return when that artifact is absent is not counted
+as runtime execution evidence. Runtime SHA-256:
+`4f5113bd558b568afa11e2f0da717d5a8b6891fc2def7da9d1abacb3cd71bbfb`.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin
