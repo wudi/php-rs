@@ -102,6 +102,7 @@ CORPUS = (
     'jit/owned_string_words.php', 'jit/tier7_string_rope.php',
     'jit/owned_mutable_strings.php', 'jit/tier8_inline_strings_assoc.php',
     'jit/owned_inlined_literals.php',
+    'jit/owned_array_words.php',
     'jit/packed_arrays.php', 'jit/typed_objects_and_methods.php',
     'jit/packed_foreach.php', 'jit/cross_func_inlining.php',
     'operators/checked_scalar_assign.php',

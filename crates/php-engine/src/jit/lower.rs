@@ -55,7 +55,8 @@ fn cl_scalar_type(ty: ScalarTy) -> Type {
 fn cl_val_type(ty: ValTy, ptr_ty: Type) -> Type {
     match ty {
         ValTy::Scalar(s) => cl_scalar_type(s),
-        ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_) => ptr_ty,
+        ValTy::Obj(_) => ptr_ty,
+        ValTy::PackedArr(_) | ValTy::AssocArr => types::I64,
         ValTy::Str => types::I64,
         ValTy::FeIter(_) => types::I64,
     }
@@ -74,6 +75,9 @@ struct IterVars {
 #[derive(Clone, Copy)]
 struct HelperRefs {
     arr_len: FuncRef,
+    array_failed: FuncRef,
+    iter_reset: FuncRef,
+    iter_free: FuncRef,
     arr_get_int: FuncRef,
     arr_get_float: FuncRef,
     arr_get_bool: FuncRef,
@@ -138,37 +142,44 @@ impl HelperRefs {
         };
 
         Some(Self {
-            arr_len: decl("phprs_jit_arr_len", &[ptr_ty], types::I64)?,
+            arr_len: decl("phprs_jit_arr_len", &[types::I64], types::I64)?,
             arr_get_int: decl(
                 "phprs_jit_arr_get_int",
-                &[ptr_ty, types::I64, ptr_ty],
+                &[types::I64, types::I64],
                 types::I64,
             )?,
             arr_get_float: decl(
                 "phprs_jit_arr_get_float",
-                &[ptr_ty, types::I64, ptr_ty],
+                &[types::I64, types::I64],
                 types::F64,
             )?,
             arr_get_bool: decl(
                 "phprs_jit_arr_get_bool",
-                &[ptr_ty, types::I64, ptr_ty],
+                &[types::I64, types::I64],
                 types::I8,
             )?,
             arr_set_int: decl(
                 "phprs_jit_arr_set_int",
-                &[ptr_ty, types::I64, types::I64],
+                &[types::I64, types::I64, types::I64],
                 types::I32,
             )?,
             arr_set_float: decl(
                 "phprs_jit_arr_set_float",
-                &[ptr_ty, types::I64, types::F64],
+                &[types::I64, types::I64, types::F64],
                 types::I32,
             )?,
             arr_set_bool: decl(
                 "phprs_jit_arr_set_bool",
-                &[ptr_ty, types::I64, types::I8],
+                &[types::I64, types::I64, types::I8],
                 types::I32,
             )?,
+            array_failed: decl("phprs_jit_array_failed", &[], types::I32)?,
+            iter_reset: decl(
+                "phprs_jit_iter_reset",
+                &[types::I64, types::I32],
+                types::I64,
+            )?,
+            iter_free: decl("phprs_jit_iter_free", &[types::I64], types::I32)?,
             obj_get_int: decl(
                 "phprs_jit_obj_get_int",
                 &[ptr_ty, types::I32, types::I32, ptr_ty],
@@ -229,42 +240,42 @@ impl HelperRefs {
             )?,
             assoc_get_int: decl(
                 "phprs_jit_assoc_get_int",
-                &[ptr_ty, types::I32, types::I64, ptr_ty],
+                &[types::I64, types::I32, types::I64],
                 types::I64,
             )?,
             assoc_get_float: decl(
                 "phprs_jit_assoc_get_float",
-                &[ptr_ty, types::I32, types::I64, ptr_ty],
+                &[types::I64, types::I32, types::I64],
                 types::F64,
             )?,
             assoc_get_bool: decl(
                 "phprs_jit_assoc_get_bool",
-                &[ptr_ty, types::I32, types::I64, ptr_ty],
+                &[types::I64, types::I32, types::I64],
                 types::I8,
             )?,
             assoc_get_str: decl(
                 "phprs_jit_assoc_get_str",
-                &[ptr_ty, types::I32, types::I64, ptr_ty],
+                &[types::I64, types::I32, types::I64],
                 types::I64,
             )?,
             assoc_set_int: decl(
                 "phprs_jit_assoc_set_int",
-                &[ptr_ty, types::I32, types::I64, types::I64, ptr_ty],
+                &[types::I64, types::I32, types::I64, types::I64],
                 types::I32,
             )?,
             assoc_set_float: decl(
                 "phprs_jit_assoc_set_float",
-                &[ptr_ty, types::I32, types::I64, types::F64, ptr_ty],
+                &[types::I64, types::I32, types::I64, types::F64],
                 types::I32,
             )?,
             assoc_set_bool: decl(
                 "phprs_jit_assoc_set_bool",
-                &[ptr_ty, types::I32, types::I64, types::I8, ptr_ty],
+                &[types::I64, types::I32, types::I64, types::I8],
                 types::I32,
             )?,
             assoc_isset: decl(
                 "phprs_jit_assoc_isset",
-                &[ptr_ty, types::I32, types::I64, ptr_ty],
+                &[types::I64, types::I32, types::I64],
                 types::I8,
             )?,
             str_buf_word: decl("phprs_jit_str_buf_word", &[types::I32], types::I64)?,
@@ -325,17 +336,17 @@ fn init_iter_vars(
     b: &mut FunctionBuilder<'_>,
     fe_iters: &[CompiledFeIter],
     ctx_ptr: Value,
-    ptr_ty: Type,
+    _ptr_ty: Type,
 ) -> Vec<IterVars> {
     let mut out = Vec::with_capacity(fe_iters.len());
     for (iid, fi) in fe_iters.iter().enumerate() {
-        let arr = b.declare_var(ptr_ty);
+        let arr = b.declare_var(types::I64);
         let pos = b.declare_var(types::I64);
         let len = b.declare_var(types::I64);
         if fi.arr_php_slot.is_none() {
             let base = OFF_ITERS_BASE + (iid as i32) * ITER_STRIDE;
             let a = b.ins().load(
-                ptr_ty,
+                types::I64,
                 MemFlagsData::trusted(),
                 ctx_ptr,
                 base + ITER_OFF_ARR,
@@ -356,7 +367,7 @@ fn init_iter_vars(
             b.def_var(pos, p);
             b.def_var(len, l);
         } else {
-            let z_ptr = b.ins().iconst(ptr_ty, 0);
+            let z_ptr = b.ins().iconst(types::I64, 0);
             let z_i64 = b.ins().iconst(types::I64, 0);
             b.def_var(arr, z_ptr);
             b.def_var(pos, z_i64);
@@ -977,7 +988,8 @@ fn zero_val(b: &mut FunctionBuilder<'_>, ty: ValTy, ptr_ty: Type) -> Value {
         }
         ValTy::Scalar(ScalarTy::Float) => b.ins().f64const(0.0),
         ValTy::Scalar(ScalarTy::Bool) => b.ins().iconst(types::I8, 0),
-        ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_) => b.ins().iconst(ptr_ty, 0),
+        ValTy::Obj(_) => b.ins().iconst(ptr_ty, 0),
+        ValTy::PackedArr(_) | ValTy::AssocArr => b.ins().iconst(types::I64, 0),
     }
 }
 
@@ -1258,6 +1270,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.guard_zero(deopt_ip, failed);
     }
 
+    fn check_array_status(&mut self, deopt_ip: usize) {
+        let call = self.b.ins().call(self.helpers.array_failed, &[]);
+        let failed = self.b.inst_results(call)[0];
+        self.guard_zero(deopt_ip, failed);
+    }
+
     fn emit_arr_get(
         &mut self,
         deopt_ip: usize,
@@ -1270,9 +1288,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             ScalarTy::Float => self.helpers.arr_get_float,
             ScalarTy::Bool => self.helpers.arr_get_bool,
         };
-        let call = self.b.ins().call(fref, &[arr_ptr, idx, self.ctx_ptr]);
+        let call = self.b.ins().call(fref, &[arr_ptr, idx]);
         let val = self.b.inst_results(call)[0];
-        self.check_ctx_status(deopt_ip);
+        self.check_array_status(deopt_ip);
         val
     }
 
@@ -1311,12 +1329,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         };
         let lit_idx = self.b.ins().iconst(types::I32, acc.lit_idx as i64);
         let key_hash = self.b.ins().iconst(types::I64, acc.key_hash as i64);
-        let call = self
-            .b
-            .ins()
-            .call(fref, &[arr_ptr, lit_idx, key_hash, self.ctx_ptr]);
+        let call = self.b.ins().call(fref, &[arr_ptr, lit_idx, key_hash]);
         let val = self.b.inst_results(call)[0];
-        self.check_ctx_status(deopt_ip);
+        self.check_array_status(deopt_ip);
         Some(val)
     }
 
@@ -1336,10 +1351,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         };
         let lit_idx = self.b.ins().iconst(types::I32, acc.lit_idx as i64);
         let key_hash = self.b.ins().iconst(types::I64, acc.key_hash as i64);
-        let call = self
-            .b
-            .ins()
-            .call(fref, &[arr_ptr, lit_idx, key_hash, val, self.ctx_ptr]);
+        let call = self.b.ins().call(fref, &[arr_ptr, lit_idx, key_hash, val]);
         let rc = self.b.inst_results(call)[0];
         let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
         self.guard_zero(deopt_ip, failed);
@@ -2449,7 +2461,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 };
                 let iid = *self.fe_iter_index.get(&iter_slot)?;
                 let iv = self.iter_vars[iid];
-                let (arr_ptr, _) = self.read_val(op.op1)?;
+                let (source, _) = self.read_val(op.op1)?;
+                let id = self.b.ins().iconst(types::I32, iid as i64);
+                let call = self.b.ins().call(self.helpers.iter_reset, &[source, id]);
+                let arr_ptr = self.b.inst_results(call)[0];
+                let invalid = self.b.ins().icmp_imm_s(IntCC::Equal, arr_ptr, 0);
+                self.guard_zero(ip, invalid);
                 let call = self.b.ins().call(self.helpers.arr_len, &[arr_ptr]);
                 let len = self.b.inst_results(call)[0];
                 let zero = self.b.ins().iconst(types::I64, 0);
@@ -2490,8 +2507,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 if let Operand::Tmp(iter_slot) = op.op1
                     && let Some(&iid) = self.fe_iter_index.get(&iter_slot)
                 {
-                    let null_ptr = self.b.ins().iconst(self.ptr_ty, 0);
-                    self.b.def_var(self.iter_vars[iid].arr, null_ptr);
+                    let arr = self.b.use_var(self.iter_vars[iid].arr);
+                    let call = self.b.ins().call(self.helpers.iter_free, &[arr]);
+                    let failed = self.b.inst_results(call)[0];
+                    self.guard_zero(ip, failed);
+                    let inactive = self.b.ins().iconst(types::I64, 0);
+                    self.b.def_var(self.iter_vars[iid].arr, inactive);
                 }
                 Some(false)
             }
@@ -2499,6 +2520,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let (arr_ptr, _) = self.read_val(op.op1)?;
                 let call = self.b.ins().call(self.helpers.arr_len, &[arr_ptr]);
                 let len = self.b.inst_results(call)[0];
+                let invalid = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, len, 0);
+                self.guard_zero(ip, invalid);
                 self.write_operand(op.result, len)?;
                 Some(false)
             }
@@ -2536,11 +2559,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let acc = *self.assoc_accesses.get(&ip)?;
                 let lit_idx = self.b.ins().iconst(types::I32, acc.lit_idx as i64);
                 let key_hash = self.b.ins().iconst(types::I64, acc.key_hash as i64);
-                let call = self.b.ins().call(
-                    self.helpers.assoc_isset,
-                    &[arr_ptr, lit_idx, key_hash, self.ctx_ptr],
-                );
+                let call = self
+                    .b
+                    .ins()
+                    .call(self.helpers.assoc_isset, &[arr_ptr, lit_idx, key_hash]);
                 let res = self.b.inst_results(call)[0];
+                let invalid = self.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, res, 1);
+                self.guard_zero(ip, invalid);
                 self.write_operand(op.result, res)?;
                 Some(false)
             }

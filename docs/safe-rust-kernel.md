@@ -4829,6 +4829,74 @@ d58fa0b920c8d18619f56950f092890646ad8dbf2f36830674bf8b7223300bf6.
 Before fresh Linux/performance verification, master advances to b610cc44's PDO
 pool management APIs, requiring their owned-argument/array adaptation.
 
+#### Checked array owners at the native JIT boundary
+
+Checkpoint 58 continues on the existing Tier-8 base (9452d2f5). Newer master
+features remain outside this checkpoint; integration is deferred until the
+migration is ready for its final rebase.
+
+The new jit/array_owner.rs forbids unsafe code. Fixed execution-local slots own
+up to 64 canonical inputs and four independent foreach snapshots. Native array
+values and JitIterBuf carry checked i64 words rather than ZArray addresses.
+Fifteen array helpers now have safe interfaces; their keys, values, lookup
+failures and iterator operations require no Rust array or context pointer.
+Object helpers and the machine-code/context boundary remain unfinished.
+
+All entry guards and fallible string admission finish before array ownership
+moves out of a frame or call argument. Canonical owners return immediately after
+native execution. Shared/weak owners validate a write before make_mut; unique
+owners validate and overwrite through one table borrow. A failing target does
+not cause COW. FE_RESET_R retains the actual PHP snapshot, FE_FREE releases it
+outside the state borrow, and deopt moves the active snapshot into the frame at
+its exact cursor. Repeated resets reuse fixed slots. Scope restoration and PHP
+cleanup run outside metadata accounting pauses.
+
+Two scope tests cover invalid words, nested scopes, owner counts, COW snapshots
+and heap release. The new owned_array_words.php fixture additionally proves two
+simultaneous native iterators, mixed-type deopt, repeated free/reset, overflow
+after FE_FREE, and external-iterator OSR. Its runtime test requires actual
+compiled functions, native entries and deopts. Independent helper/lowering and
+runtime reviews found no concrete issue. A direct early-return foreach probe
+with object elements and a temporary method receiver matches reference cleanup
+order in both modes, with two native entries and no deopts.
+
+Final macOS gates pass 338 shadow tests, 1032 workspace tests (two ignored), all
+1135 CLI differential cases, reduced/frame/minimal-runtime checks and seven
+release CLI groups. Linux passes 338 optimized shadow tests, 26 extension tests,
+seven release CLI groups and 109 focused cases in both modes. Both platforms
+match 284 cross-request HTTP responses and all 19 JIT fixtures in both modes.
+Post-build manual fixtures and fork checks pass on both platforms; all compiler
+logs are warning-free. The isolated Linux container is stopped with caches kept.
+No full PHPT/OOM matrix or general HTTP reflection claim is made.
+
+Saved CLI SHA-256 values:
+
+- macOS: d2538c0c105674304712569fc8060f79292642388d2c045551298b00468d8582
+- Linux: e34812f2ae89e37dd428f9190ae9d037a7270dc7f80d5b7e3570b5aacc1aad56
+
+The initial idle comparison against the saved checkpoint-57 binary found real
+native overhead: read 1.81x, write 2.40x and foreach 1.73x median elapsed time.
+This prompted the unique-owner single-borrow write path before the final gates
+above. Initial binaries/logs and measurements remain separately retained under
+stage58-pre-write-fastpath and stage58-array-initial-perf; they are not proof of
+the final fast path's timing.
+
+Final fast-path samples use nine rotating rounds per mode/version, the same CLI
+path, fixed checksums and zero native deopts. Although the process check before
+launch was idle, another workspace's cargo/rustc appeared by the final check.
+The results remain explicitly trials (stage58-array-trial-perf), not clean-idle
+performance evidence. Native median milliseconds, checkpoint 57 to 58: empty
+0.993 to 1.014; calls 0.430 to 0.455; reads 1.889 to 3.465; writes 3.390 to 6.680;
+foreach 1.239 to 2.128. The corresponding interpreter medians differ by
+0.2–1.4%. Checked owner lookup/status calls remain a measured optimization concern;
+this checkpoint does not establish performance neutrality.
+
+PHP heap tuples remain identical by mode: 491960:492760:2097152 interpreted and
+491960:492712:2097152 native. Trial median RSS is 25,919,488 to 26,001,408 bytes
+interpreted and 28,835,840 to 29,016,064 native. These samples do not establish a
+general RSS bound. The final candidate is restored and SHA-256 verified after
+every timing run.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

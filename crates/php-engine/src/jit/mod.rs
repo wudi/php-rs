@@ -16,6 +16,7 @@
 //! deoptimization stub and resumes the exact interpreter opcode.
 
 pub mod analyze;
+mod array_owner;
 mod compiler_service;
 pub mod helpers;
 pub mod lower;
@@ -168,9 +169,9 @@ impl ScalarTy {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum ValTy {
     Scalar(ScalarTy),
-    /// Pinned `*mut ZArray` for a packed array with expected scalar element type.
+    /// Checked execution-local owner word for a packed array of scalar elements.
     PackedArr(ScalarTy),
-    /// Pinned `*mut ZArray` for an associative (hash-indexed) array accessed by literal string keys.
+    /// Checked execution-local owner word for literal-key associative access.
     AssocArr,
     /// Pinned `*const ZObject` for an object with expected `ClassId`.
     Obj(u32),
@@ -224,8 +225,8 @@ impl ValTy {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct JitIterBuf {
-    /// Pinned `*const ZArray` (null when this iterator slot is inactive).
-    pub arr: *const crate::array::ZArray,
+    /// Checked execution-local snapshot word (zero when inactive).
+    pub arr: i64,
     /// Current dense element index (`0..=len`).
     pub pos: i64,
     /// Cached array length (`arr.len()`).
@@ -235,7 +236,7 @@ pub struct JitIterBuf {
 impl Default for JitIterBuf {
     fn default() -> Self {
         Self {
-            arr: std::ptr::null(),
+            arr: 0,
             pos: 0,
             len: 0,
         }

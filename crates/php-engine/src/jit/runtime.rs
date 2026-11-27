@@ -185,6 +185,12 @@ impl Vm {
             0,
         );
         ctx.class_ids = cl.class_ids;
+        let arrays = cl
+            .slots
+            .iter()
+            .any(|(_, ty)| matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr))
+            .then(super::array_owner::Scope::enter)
+            .or_else(|| (!cl.fe_iters.is_empty()).then(super::array_owner::Scope::enter));
         let mut moved_str_slots: SmallVec<[(usize, usize, usize); 4]> = SmallVec::new();
         {
             let frame = &mut self.frames[fi];
@@ -202,7 +208,7 @@ impl Vm {
                         return false;
                     }
                     ctx.iters[iid] = JitIterBuf {
-                        arr: crate::array::ArrayHandle::as_ptr(arr),
+                        arr: 0,
                         pos: *pos as i64,
                         len: arr.len() as i64,
                     };
@@ -270,23 +276,6 @@ impl Vm {
                     return false;
                 }
             }
-            // Separate mutated array owners before publishing their native views.
-            for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
-                if (cl.live_in_mask & (1u64 << idx)) != 0
-                    && matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr)
-                {
-                    let Zval::Arr(rc) = &mut slots[php_slot as usize] else {
-                        return false;
-                    };
-                    let ptr = if (cl.arr_write_mask & (1u64 << idx)) != 0 {
-                        crate::array::ArrayHandle::make_mut(rc) as *mut crate::array::ZArray
-                            as usize
-                    } else {
-                        crate::array::ArrayHandle::as_ptr(rc) as usize
-                    };
-                    buf[idx] = ptr as i64;
-                }
-            }
             // Finish all guards before moving any live PHP owner into the scope.
             for &php_slot in &cl.str_buf_slots {
                 if let Some(idx) = cl.slots.iter().position(|&(slot, _)| slot == php_slot)
@@ -327,10 +316,52 @@ impl Vm {
             }
         }
 
+        // Every entry guard has finished. Move canonical inputs and live PHP
+        // snapshots into fixed scope slots; no extra owner alters COW counts.
+        {
+            let frame = &mut self.frames[fi];
+            for (iid, meta) in cl.fe_iters.iter().enumerate() {
+                if meta.arr_php_slot.is_none() {
+                    let position = frame
+                        .iters
+                        .iter()
+                        .position(|(slot, _)| *slot == meta.iter_tmp_slot)
+                        .expect("guarded iterator");
+                    let (_, FeIter::Arr { arr, .. }) = frame.iters.remove(position) else {
+                        unreachable!()
+                    };
+                    ctx.iters[iid].arr = super::array_owner::seed(MAX_JIT_SLOTS + iid, arr);
+                }
+            }
+            for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
+                if cl.live_in_mask & (1u64 << idx) != 0
+                    && matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr)
+                {
+                    let Zval::Arr(owner) =
+                        std::mem::replace(&mut frame.slots[php_slot as usize], Zval::Undef)
+                    else {
+                        unreachable!()
+                    };
+                    buf[idx] = super::array_owner::seed(idx, owner);
+                }
+            }
+        }
+
         // 4. Execute native loop code.
-        // SAFETY: `buf` has space for `MAX_JIT_SLOTS` i64s; all pinned `ZArray`/`ZObject`/
-        // `FeIter::Arr` handles remain live and immovable in `self.frames[fi]` across the call.
+        // SAFETY: `buf` has MAX_JIT_SLOTS entries and ctx lives across the call.
+        // Object addresses remain pinned by the frame; arrays use checked words.
         let target_ip = unsafe { (cl.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
+
+        for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
+            if cl.live_in_mask & (1u64 << idx) != 0
+                && matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr)
+            {
+                self.frames[fi].slots[php_slot as usize] = Zval::Arr(
+                    super::array_owner::take(super::array_owner::word(idx))
+                        .expect("moved array input"),
+                );
+            }
+        }
 
         if let Some(rt) = self.jit_runtime.as_deref_mut() {
             rt.stats.loop_osr_entries += 1;
@@ -385,36 +416,26 @@ impl Vm {
             for (php_slot, s) in str_writes {
                 frame.slots[php_slot] = Zval::Str(s);
             }
-            for (iid, fi_meta) in cl.fe_iters.iter().enumerate() {
+            for (iid, meta) in cl.fe_iters.iter().enumerate() {
                 let ib = ctx.iters[iid];
-                if fi_meta.arr_php_slot.is_none() {
-                    if let Some((_, FeIter::Arr { pos, .. })) = frame
-                        .iters
-                        .iter_mut()
-                        .find(|(s, _)| *s == fi_meta.iter_tmp_slot)
-                    {
-                        *pos = ib.pos.max(0) as usize;
-                    }
-                } else if !ib.arr.is_null()
-                    && let Some(arr_slot) = fi_meta.arr_php_slot
-                    && let Some(Zval::Arr(rc)) = frame.slots.get(arr_slot as usize)
-                {
-                    let new_it = FeIter::Arr {
-                        arr: rc.clone(),
+                if let Some(arr) = super::array_owner::take(ib.arr) {
+                    let value = FeIter::Arr {
+                        arr,
                         pos: ib.pos.max(0) as usize,
                     };
-                    if let Some((_, slot_it)) = frame
+                    if let Some((_, old)) = frame
                         .iters
                         .iter_mut()
-                        .find(|(s, _)| *s == fi_meta.iter_tmp_slot)
+                        .find(|(slot, _)| *slot == meta.iter_tmp_slot)
                     {
-                        *slot_it = new_it;
+                        *old = value;
                     } else {
-                        frame.iters.push((fi_meta.iter_tmp_slot, new_it));
+                        frame.iters.push((meta.iter_tmp_slot, value));
                     }
                 }
             }
         }
+        drop(arrays);
         drop(strings);
         self.frames[fi].ip = target_ip;
 
@@ -615,20 +636,6 @@ impl Vm {
                 ValTy::FeIter(_) => return None,
             }
         }
-        for (i, (a, &ty)) in call.args.iter_mut().zip(cf.param_tys.iter()).enumerate() {
-            if matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr) {
-                let Zval::Arr(rc) = a else {
-                    return None;
-                };
-                let ptr = if (cf.arr_write_mask & (1u64 << i)) != 0 {
-                    crate::array::ArrayHandle::make_mut(rc) as *mut crate::array::ZArray as usize
-                } else {
-                    crate::array::ArrayHandle::as_ptr(rc) as usize
-                };
-                buf[i] = ptr as i64;
-            }
-        }
-
         // 4. Execute native function.
         let mut moved_params: SmallVec<[(usize, usize); 4]> = SmallVec::new();
         for (id, &php_slot) in cf.str_buf_slots.iter().enumerate() {
@@ -657,6 +664,20 @@ impl Vm {
                 moved_params.push((slot, id));
             }
         }
+        let arrays = (cf
+            .param_tys
+            .iter()
+            .any(|ty| matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr))
+            || !cf.fe_iters.is_empty())
+        .then(super::array_owner::Scope::enter);
+        for (index, &ty) in cf.param_tys.iter().enumerate() {
+            if matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr) {
+                let Zval::Arr(owner) = std::mem::replace(&mut call.args[index], Zval::Undef) else {
+                    unreachable!()
+                };
+                buf[index] = super::array_owner::seed(index, owner);
+            }
+        }
         let this_ptr = call
             .this
             .as_ref()
@@ -668,9 +689,18 @@ impl Vm {
             MAX_NATIVE_REC_DEPTH,
         );
         ctx.class_ids = cf.class_ids;
-        // SAFETY: `buf` holds `MAX_JIT_SLOTS` i64s; `call.args` and `call.this`
-        // retain the array, string and object owners through the native call.
+        // SAFETY: buf holds MAX_JIT_SLOTS entries, ctx remains live, and call
+        // retains object owners. Array/string words resolve in their safe scopes.
         let raw_ret = unsafe { (cf.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
+
+        for (index, &ty) in cf.param_tys.iter().enumerate() {
+            if matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr) {
+                call.args[index] = Zval::Arr(
+                    super::array_owner::take(super::array_owner::word(index))
+                        .expect("moved array parameter"),
+                );
+            }
+        }
 
         if let Some(rt) = self.jit_runtime.as_deref_mut() {
             rt.stats.func_entries += 1;
@@ -690,6 +720,7 @@ impl Vm {
                     ),
                     Some(_) | None => Zval::Null,
                 };
+                drop(arrays);
                 drop(strings);
                 call.args.resize_undef(0);
                 call.this = None;
@@ -718,6 +749,7 @@ impl Vm {
                         super::string_owner::value((id + 1) as i64).expect("admitted buffer"),
                     );
                 }
+                drop(arrays);
                 drop(strings);
                 None
             }
@@ -757,22 +789,21 @@ impl Vm {
                 }
                 drop(strings);
                 let mut f = Frame::with_slots(func.clone(), Some(oa.clone()), slots);
-                // Reconstruct any active `foreach` iterators on the materialized frame.
-                for (iid, fi_meta) in cf.fe_iters.iter().enumerate() {
+                // Move each actual snapshot, rather than cloning the current
+                // array CV which may have separated since FE_RESET_R.
+                for (iid, meta) in cf.fe_iters.iter().enumerate() {
                     let ib = ctx.iters[iid];
-                    if !ib.arr.is_null()
-                        && let Some(arr_slot) = fi_meta.arr_php_slot
-                        && let Some(Zval::Arr(rc)) = f.slots.get(arr_slot as usize)
-                    {
+                    if let Some(arr) = super::array_owner::take(ib.arr) {
                         f.iters.push((
-                            fi_meta.iter_tmp_slot,
+                            meta.iter_tmp_slot,
                             FeIter::Arr {
-                                arr: rc.clone(),
+                                arr,
                                 pos: ib.pos.max(0) as usize,
                             },
                         ));
                     }
                 }
+                drop(arrays);
                 f.ip = ctx.resume_ip;
                 f.num_args = cf.param_tys.len() as u32;
                 f.this = call.this.take();
@@ -882,6 +913,56 @@ mod tests {
         assert!(enabled.func_entries > 0, "{enabled:?}");
         assert!(enabled.deopts > 0, "{enabled:?}");
         assert!(enabled.fallbacks > 0, "{enabled:?}");
+    }
+
+    #[test]
+    fn native_array_words_restore_nested_and_retired_foreach_snapshots() {
+        let mut expected = None;
+        for enabled in [false, true] {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(
+                vm.run_stdin_source(include_bytes!(
+                    "../../../../tests/cases/jit/owned_array_words.php"
+                )),
+                0
+            );
+            let output = vm.take_output();
+            if let Some(expected) = &expected {
+                assert_eq!(&output, expected);
+            } else {
+                expected = Some(output);
+            }
+            if enabled {
+                for (name, iterators) in [
+                    (b"array_word_nested".as_slice(), 2),
+                    (b"array_word_repeated".as_slice(), 1),
+                ] {
+                    let function = vm.functions.get(name).unwrap();
+                    let FuncBody::User(ops) = &function.body else {
+                        panic!("user function");
+                    };
+                    let jit = ops.jit.borrow();
+                    let FuncJitState::Compiled(compiled) = &jit.func else {
+                        panic!("native array function required: {name:?}");
+                    };
+                    assert_eq!(compiled.fe_iters.len(), iterators);
+                }
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert!(
+                    stats.func_entries >= 4 && stats.loop_osr_entries > 0 && stats.deopts > 0,
+                    "{stats:?}"
+                );
+            }
+            drop(vm);
+            #[cfg(feature = "heap-accounting-shadow")]
+            assert_eq!(
+                crate::mem::accounting_comparison().0,
+                crate::mem::accounting_comparison().1
+            );
+        }
     }
 
     #[test]

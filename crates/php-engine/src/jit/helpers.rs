@@ -8,7 +8,6 @@
 
 use cranelift_jit::JITBuilder;
 
-use crate::array::ZArray;
 use crate::object::{ZObject, oflags};
 use crate::zval::Zval;
 
@@ -20,6 +19,12 @@ const OBJ_UNSAFE_FLAGS: u32 =
 /// Register all Tier-2 JIT helper symbols on a `JITBuilder`.
 pub fn register_symbols(builder: &mut JITBuilder) {
     builder.symbol("phprs_jit_arr_len", phprs_jit_arr_len as *const u8);
+    builder.symbol(
+        "phprs_jit_array_failed",
+        phprs_jit_array_failed as *const u8,
+    );
+    builder.symbol("phprs_jit_iter_reset", phprs_jit_iter_reset as *const u8);
+    builder.symbol("phprs_jit_iter_free", phprs_jit_iter_free as *const u8);
     builder.symbol("phprs_jit_arr_get_int", phprs_jit_arr_get_int as *const u8);
     builder.symbol(
         "phprs_jit_arr_get_float",
@@ -166,10 +171,18 @@ fn is_plain_overwritable(v: &Zval) -> bool {
     )
 }
 
-/// `count($arr)` for a packed `ZArray`.
-pub unsafe extern "C" fn phprs_jit_arr_len(arr: *const ZArray) -> i64 {
-    // SAFETY: caller guarantees `arr` points to a live `ZArray` pinned in a VM frame slot.
-    unsafe { (*arr).len() as i64 }
+/// Array metadata uses checked execution-local owners.
+pub extern "C" fn phprs_jit_arr_len(arr: i64) -> i64 {
+    super::array_owner::with(arr, |array| array.len() as i64).unwrap_or(-1)
+}
+pub extern "C" fn phprs_jit_array_failed() -> u32 {
+    super::array_owner::failed() as u32
+}
+pub extern "C" fn phprs_jit_iter_reset(arr: i64, iid: u32) -> i64 {
+    super::array_owner::reset_iter(arr, iid).unwrap_or(0)
+}
+pub extern "C" fn phprs_jit_iter_free(arr: i64) -> u32 {
+    (!super::array_owner::free_iter(arr)) as u32
 }
 
 /// `fmod($a, $b)`.
@@ -224,210 +237,139 @@ pub extern "C" fn phprs_jit_str_contains(a: i64, b: i64) -> u8 {
         .unwrap_or(2)
 }
 
-// Array/context pointers retain their existing native ABI contract. Keys and
-// returned strings now use checked owners; no Rust container pointer escapes.
-pub unsafe extern "C" fn phprs_jit_assoc_get_int(
-    arr: *const ZArray,
-    lit: u32,
-    hash: u64,
-    ctx: *mut JitCtx,
-) -> i64 {
-    let value = super::string_owner::with_literal(lit, |key| unsafe {
-        (*arr).jit_get_str_hashed(key, hash)
+// Arrays and keys resolve through independent execution-local safe scopes.
+pub extern "C" fn phprs_jit_assoc_get_int(arr: i64, lit: u32, hash: u64) -> i64 {
+    let value = super::string_owner::with_literal(lit, |key| {
+        super::array_owner::with(arr, |array| array.jit_get_str_hashed(key, hash)).flatten()
     })
     .flatten();
     if let Some(Zval::Long(n)) = value {
         return n;
     }
-    unsafe {
-        (*ctx).status = STATUS_DEOPT;
-    }
+    super::array_owner::fail();
     0
 }
-pub unsafe extern "C" fn phprs_jit_assoc_get_float(
-    arr: *const ZArray,
-    lit: u32,
-    hash: u64,
-    ctx: *mut JitCtx,
-) -> f64 {
-    let value = super::string_owner::with_literal(lit, |key| unsafe {
-        (*arr).jit_get_str_hashed(key, hash)
+pub extern "C" fn phprs_jit_assoc_get_float(arr: i64, lit: u32, hash: u64) -> f64 {
+    let value = super::string_owner::with_literal(lit, |key| {
+        super::array_owner::with(arr, |array| array.jit_get_str_hashed(key, hash)).flatten()
     })
     .flatten();
     if let Some(Zval::Double(n)) = value {
         return n;
     }
-    unsafe {
-        (*ctx).status = STATUS_DEOPT;
-    }
+    super::array_owner::fail();
     0.0
 }
-pub unsafe extern "C" fn phprs_jit_assoc_get_bool(
-    arr: *const ZArray,
-    lit: u32,
-    hash: u64,
-    ctx: *mut JitCtx,
-) -> u8 {
-    let value = super::string_owner::with_literal(lit, |key| unsafe {
-        (*arr).jit_get_str_hashed(key, hash)
+pub extern "C" fn phprs_jit_assoc_get_bool(arr: i64, lit: u32, hash: u64) -> u8 {
+    let value = super::string_owner::with_literal(lit, |key| {
+        super::array_owner::with(arr, |array| array.jit_get_str_hashed(key, hash)).flatten()
     })
     .flatten();
     if let Some(Zval::Bool(n)) = value {
         return n as u8;
     }
-    unsafe {
-        (*ctx).status = STATUS_DEOPT;
-    }
+    super::array_owner::fail();
     0
 }
-pub unsafe extern "C" fn phprs_jit_assoc_get_str(
-    arr: *const ZArray,
-    lit: u32,
-    hash: u64,
-    ctx: *mut JitCtx,
-) -> i64 {
-    let value = super::string_owner::with_literal(lit, |key| unsafe {
-        (*arr).jit_get_str_hashed(key, hash)
+pub extern "C" fn phprs_jit_assoc_get_str(arr: i64, lit: u32, hash: u64) -> i64 {
+    let value = super::string_owner::with_literal(lit, |key| {
+        super::array_owner::with(arr, |array| array.jit_get_str_hashed(key, hash)).flatten()
     })
     .flatten();
-    if let Some(Zval::Str(s)) = value
-        && let Some(word) = super::string_owner::pin(s)
+    if let Some(Zval::Str(n)) = value {
+        if let Some(word) = super::string_owner::pin(n) {
+            return word;
+        }
+    }
+    super::array_owner::fail();
+    0
+}
+pub extern "C" fn phprs_jit_assoc_set_int(arr: i64, lit: u32, hash: u64, val: i64) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
+    }
+    let ok = super::string_owner::with_literal(lit, |key| {
+        super::array_owner::assoc_set(arr, key, hash, Zval::Long(val))
+    });
+    u32::from(ok != Some(true))
+}
+pub extern "C" fn phprs_jit_assoc_set_float(arr: i64, lit: u32, hash: u64, val: f64) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
+    }
+    let ok = super::string_owner::with_literal(lit, |key| {
+        super::array_owner::assoc_set(arr, key, hash, Zval::Double(val))
+    });
+    u32::from(ok != Some(true))
+}
+pub extern "C" fn phprs_jit_assoc_set_bool(arr: i64, lit: u32, hash: u64, val: u8) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
+    }
+    let ok = super::string_owner::with_literal(lit, |key| {
+        super::array_owner::assoc_set(arr, key, hash, Zval::Bool(val != 0))
+    });
+    u32::from(ok != Some(true))
+}
+pub extern "C" fn phprs_jit_assoc_isset(arr: i64, lit: u32, hash: u64) -> u8 {
+    super::string_owner::with_literal(lit, |key| {
+        super::array_owner::with(arr, |array| array.jit_assoc_isset(key, hash))
+    })
+    .flatten()
+    .map(u8::from)
+    .unwrap_or(2)
+}
+pub extern "C" fn phprs_jit_arr_get_int(arr: i64, idx: i64) -> i64 {
+    if let Ok(idx) = usize::try_from(idx)
+        && let Some(Some(Zval::Long(n))) =
+            super::array_owner::with(arr, |array| array.jit_packed_get(idx))
     {
-        return word;
+        return n;
     }
-    unsafe {
-        (*ctx).status = STATUS_DEOPT;
-    }
+    super::array_owner::fail();
     0
 }
-pub unsafe extern "C" fn phprs_jit_assoc_set_int(
-    arr: *mut ZArray,
-    lit: u32,
-    hash: u64,
-    val: i64,
-    _ctx: *const JitCtx,
-) -> u32 {
-    let ok = super::string_owner::with_literal(lit, |key| unsafe {
-        (*arr).jit_assoc_set_scalar(key, hash, Zval::Long(val))
-    });
-    u32::from(ok != Some(true))
-}
-pub unsafe extern "C" fn phprs_jit_assoc_set_float(
-    arr: *mut ZArray,
-    lit: u32,
-    hash: u64,
-    val: f64,
-    _ctx: *const JitCtx,
-) -> u32 {
-    let ok = super::string_owner::with_literal(lit, |key| unsafe {
-        (*arr).jit_assoc_set_scalar(key, hash, Zval::Double(val))
-    });
-    u32::from(ok != Some(true))
-}
-pub unsafe extern "C" fn phprs_jit_assoc_set_bool(
-    arr: *mut ZArray,
-    lit: u32,
-    hash: u64,
-    val: u8,
-    _ctx: *const JitCtx,
-) -> u32 {
-    let ok = super::string_owner::with_literal(lit, |key| unsafe {
-        (*arr).jit_assoc_set_scalar(key, hash, Zval::Bool(val != 0))
-    });
-    u32::from(ok != Some(true))
-}
-pub unsafe extern "C" fn phprs_jit_assoc_isset(
-    arr: *const ZArray,
-    lit: u32,
-    hash: u64,
-    _ctx: *const JitCtx,
-) -> u8 {
-    super::string_owner::with_literal(lit, |key| unsafe { (*arr).jit_assoc_isset(key, hash) })
-        .unwrap_or(false) as u8
-}
-
-/// Read packed `$arr[$idx]` expecting `Zval::Long`. On miss, sets `ctx.status = STATUS_DEOPT`.
-pub unsafe extern "C" fn phprs_jit_arr_get_int(
-    arr: *const ZArray,
-    idx: i64,
-    ctx: *mut JitCtx,
-) -> i64 {
-    if idx >= 0 {
-        // SAFETY: `arr` is pinned for the duration of the JIT call.
-        if let Some(Zval::Long(n)) = unsafe { (*arr).jit_packed_get(idx as usize) } {
-            return n;
-        }
+pub extern "C" fn phprs_jit_arr_set_int(arr: i64, idx: i64, val: i64) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
     }
-    // SAFETY: `ctx` is a valid stack-allocated `JitCtx`.
-    unsafe {
-        (*ctx).status = STATUS_DEOPT;
-    }
-    0
+    u32::from(!super::array_owner::packed_set(arr, idx, Zval::Long(val)))
 }
-
-/// Read packed `$arr[$idx]` expecting `Zval::Double`. On miss, sets `ctx.status = STATUS_DEOPT`.
-pub unsafe extern "C" fn phprs_jit_arr_get_float(
-    arr: *const ZArray,
-    idx: i64,
-    ctx: *mut JitCtx,
-) -> f64 {
-    if idx >= 0 {
-        // SAFETY: `arr` is pinned for the duration of the JIT call.
-        if let Some(Zval::Double(d)) = unsafe { (*arr).jit_packed_get(idx as usize) } {
-            return d;
-        }
+pub extern "C" fn phprs_jit_arr_get_float(arr: i64, idx: i64) -> f64 {
+    if let Ok(idx) = usize::try_from(idx)
+        && let Some(Some(Zval::Double(n))) =
+            super::array_owner::with(arr, |array| array.jit_packed_get(idx))
+    {
+        return n;
     }
-    // SAFETY: `ctx` is a valid stack-allocated `JitCtx`.
-    unsafe {
-        (*ctx).status = STATUS_DEOPT;
-    }
+    super::array_owner::fail();
     0.0
 }
-
-/// Read packed `$arr[$idx]` expecting `Zval::Bool`. On miss, sets `ctx.status = STATUS_DEOPT`.
-pub unsafe extern "C" fn phprs_jit_arr_get_bool(
-    arr: *const ZArray,
-    idx: i64,
-    ctx: *mut JitCtx,
-) -> u8 {
-    if idx >= 0 {
-        // SAFETY: `arr` is pinned for the duration of the JIT call.
-        if let Some(Zval::Bool(b)) = unsafe { (*arr).jit_packed_get(idx as usize) } {
-            return b as u8;
-        }
+pub extern "C" fn phprs_jit_arr_set_float(arr: i64, idx: i64, val: f64) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
     }
-    // SAFETY: `ctx` is a valid stack-allocated `JitCtx`.
-    unsafe {
-        (*ctx).status = STATUS_DEOPT;
+    u32::from(!super::array_owner::packed_set(arr, idx, Zval::Double(val)))
+}
+pub extern "C" fn phprs_jit_arr_get_bool(arr: i64, idx: i64) -> u8 {
+    if let Ok(idx) = usize::try_from(idx)
+        && let Some(Some(Zval::Bool(n))) =
+            super::array_owner::with(arr, |array| array.jit_packed_get(idx))
+    {
+        return n as u8;
     }
+    super::array_owner::fail();
     0
 }
-
-/// Overwrite packed `$arr[$idx] = Long(val)` in place (0 = ok, 1 = deopt).
-pub unsafe extern "C" fn phprs_jit_arr_set_int(arr: *mut ZArray, idx: i64, val: i64) -> u32 {
-    // SAFETY: the live array owner was COW-separated before native entry.
-    if idx >= 0 && unsafe { (*arr).jit_packed_set_scalar(idx as usize, Zval::Long(val)) } {
-        return 0;
+pub extern "C" fn phprs_jit_arr_set_bool(arr: i64, idx: i64, val: u8) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
     }
-    1
-}
-
-/// Overwrite packed `$arr[$idx] = Double(val)` in place (0 = ok, 1 = deopt).
-pub unsafe extern "C" fn phprs_jit_arr_set_float(arr: *mut ZArray, idx: i64, val: f64) -> u32 {
-    // SAFETY: the live array owner was COW-separated before native entry.
-    if idx >= 0 && unsafe { (*arr).jit_packed_set_scalar(idx as usize, Zval::Double(val)) } {
-        return 0;
-    }
-    1
-}
-
-/// Overwrite packed `$arr[$idx] = Bool(val)` in place (0 = ok, 1 = deopt).
-pub unsafe extern "C" fn phprs_jit_arr_set_bool(arr: *mut ZArray, idx: i64, val: u8) -> u32 {
-    // SAFETY: the live array owner was COW-separated before native entry.
-    if idx >= 0 && unsafe { (*arr).jit_packed_set_scalar(idx as usize, Zval::Bool(val != 0)) } {
-        return 0;
-    }
-    1
+    u32::from(!super::array_owner::packed_set(
+        arr,
+        idx,
+        Zval::Bool(val != 0),
+    ))
 }
 
 #[inline]
