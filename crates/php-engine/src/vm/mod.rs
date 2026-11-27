@@ -573,6 +573,18 @@ pub struct Vm {
     /// `auto_globals_jit` superglobals the compiler has referenced
     /// (`zend_is_auto_global`): created when the main frame starts
     jit_globals: std::cell::RefCell<Vec<Vec<u8>>>,
+    /// Whether the built-in Cranelift Tier-1 native JIT compiler is active.
+    #[cfg(feature = "jit")]
+    pub jit_enabled: bool,
+    /// Print JIT compilation & execution summary on VM drop.
+    #[cfg(feature = "jit")]
+    pub jit_print_stats: bool,
+    /// Unique monotonic ID scoping per-`OpArray` JIT caches to this `Vm`.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_vm_id: u64,
+    /// Lazily-created Cranelift JIT runtime (None until a hot loop/function triggers).
+    #[cfg(feature = "jit")]
+    pub(crate) jit_runtime: Option<Box<crate::jit::JitRuntime>>,
 }
 
 pub(crate) struct Env<'a> {
@@ -857,6 +869,14 @@ impl Vm {
             include_streams: Vec::new(),
             default_context: None,
             jit_globals: std::cell::RefCell::new(Vec::new()),
+            #[cfg(feature = "jit")]
+            jit_enabled: crate::jit::default_enabled(),
+            #[cfg(feature = "jit")]
+            jit_print_stats: false,
+            #[cfg(feature = "jit")]
+            jit_vm_id: crate::jit::next_vm_id(),
+            #[cfg(feature = "jit")]
+            jit_runtime: None,
         };
         // zend_reset_lc_ctype_locale(): process-global, so once per process,
         // not once per Vm. macOS's setlocale mutates shared libc state and

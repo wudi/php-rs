@@ -150,6 +150,12 @@ unsafe extern "C" fn signal_handler(
     }
 }
 
+/// Raw pointer to the async-signal interrupt flag for JIT back-edge polling.
+#[inline]
+pub fn interrupt_flag_ptr() -> *const AtomicBool {
+    &INTERRUPT as *const AtomicBool
+}
+
 /// Is there an asynchronous signal to deliver? Clears `EG(vm_interrupt)`.
 pub fn interrupt_pending() -> bool {
     if !INTERRUPT.load(Ordering::Relaxed) {

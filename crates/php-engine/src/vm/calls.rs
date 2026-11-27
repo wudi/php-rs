@@ -1525,6 +1525,14 @@ impl Vm {
                     return None;
                 }
                 let oa = oa.clone();
+                #[cfg(feature = "jit")]
+                if self.jit_enabled {
+                    if let Some(outcome) =
+                        self.try_jit_function(fi, ret, unused, nested, &func, &oa, &mut call)
+                    {
+                        return outcome;
+                    }
+                }
                 let nparams = func.num_params();
                 let n = call.args.len();
                 // Positional/named parameter slots already have the compiler's

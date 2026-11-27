@@ -114,6 +114,21 @@ impl Vm {
         }
     }
 
+    /// Borrow a plain numeric operand (Long or Double) as `(f64, is_double)`.
+    #[inline(always)]
+    fn num_operand(&self, fi: usize, operand: Operand) -> Option<(f64, bool)> {
+        let value = match operand {
+            Operand::Cv(_) | Operand::Tmp(_) => self.slot(fi, operand),
+            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            _ => return None,
+        };
+        match value {
+            Zval::Double(d) => Some((*d, true)),
+            Zval::Long(n) => Some((*n as f64, false)),
+            _ => None,
+        }
+    }
+
     #[inline(always)]
     fn borrowed_string(&self, fi: usize, operand: Operand) -> Option<&ZStr> {
         let value = match operand {
@@ -323,6 +338,24 @@ impl Vm {
             {
                 self.handle_delayed_oom();
                 return;
+            }
+            // Tier-1 Cranelift OSR on taken loop back-edges.
+            #[cfg(feature = "jit")]
+            if self.jit_enabled
+                && (self.frames[fi].ip as usize) <= ip
+                && self.frames[fi].flags & fflags::ATTACHED == 0
+            {
+                let target_ip = self.frames[fi].ip as usize;
+                if self.try_jit_loop(fi, oa, target_ip, ip) {
+                    if self.exception.is_some()
+                        || self.exiting
+                        || self.bailout
+                        || self.frames.len() != fi + 1
+                    {
+                        return;
+                    }
+                    continue;
+                }
             }
             // a fired deadline is reported here, at the op about to run
             timeout_countdown -= 1;
@@ -684,6 +717,36 @@ impl Vm {
                         return;
                     }
                 }
+                // Numeric float fast path (at least one operand is Double, other is Long or Double).
+                if let (Some((x, xd)), Some((y, yd))) =
+                    (self.num_operand(fi, op.op1), self.num_operand(fi, op.op2))
+                    && (xd || yd)
+                {
+                    let r = match op.code {
+                        Add => Some(Zval::Double(x + y)),
+                        Sub => Some(Zval::Double(x - y)),
+                        Mul => Some(Zval::Double(x * y)),
+                        Div if y != 0.0 => Some(Zval::Double(x / y)),
+                        IsEqual => Some(Zval::Bool(x == y)),
+                        IsNotEqual => Some(Zval::Bool(x != y)),
+                        IsIdentical if xd && yd => Some(Zval::Bool(x == y)),
+                        IsNotIdentical if xd && yd => Some(Zval::Bool(x != y)),
+                        IsSmaller => Some(Zval::Bool(x < y)),
+                        IsSmallerOrEqual => Some(Zval::Bool(x <= y)),
+                        Spaceship => Some(Zval::Long(if x == y {
+                            0
+                        } else if x < y {
+                            -1
+                        } else {
+                            1
+                        })),
+                        _ => None,
+                    };
+                    if let Some(r) = r {
+                        self.set(fi, op.result, r);
+                        return;
+                    }
+                }
                 // A strict comparison needs only the bytes of plain CVs and
                 // literals. Temporary operands still use rd() to consume them.
                 if matches!(op.code, IsIdentical | IsNotIdentical)
@@ -788,7 +851,58 @@ impl Vm {
                 }
                 self.op_assign(fi, op)
             }
-            AssignOp => self.op_assign_op(fi, op),
+            AssignOp => {
+                // Fast path for `$cv op= scalar` with unused result (the hottest loop accumulator).
+                if op.result.is_unused()
+                    && let Operand::Cv(i) = op.op1
+                {
+                    let code = op.ext;
+                    if let Some(y) = self.int_operand(fi, op.op2)
+                        && let Zval::Long(l) =
+                            unsafe { self.frames[fi].slots.get_unchecked_mut(i as usize) }
+                    {
+                        let next = if code == Add as u32 {
+                            l.checked_add(y)
+                        } else if code == Sub as u32 {
+                            l.checked_sub(y)
+                        } else if code == Mul as u32 {
+                            l.checked_mul(y)
+                        } else if code == BwAnd as u32 {
+                            Some(*l & y)
+                        } else if code == BwOr as u32 {
+                            Some(*l | y)
+                        } else if code == BwXor as u32 {
+                            Some(*l ^ y)
+                        } else {
+                            None
+                        };
+                        if let Some(n) = next {
+                            *l = n;
+                            return;
+                        }
+                    } else if let Some((y, _)) = self.num_operand(fi, op.op2)
+                        && let Zval::Double(d) =
+                            unsafe { self.frames[fi].slots.get_unchecked_mut(i as usize) }
+                    {
+                        let next = if code == Add as u32 {
+                            Some(*d + y)
+                        } else if code == Sub as u32 {
+                            Some(*d - y)
+                        } else if code == Mul as u32 {
+                            Some(*d * y)
+                        } else if code == Div as u32 && y != 0.0 {
+                            Some(*d / y)
+                        } else {
+                            None
+                        };
+                        if let Some(n) = next {
+                            *d = n;
+                            return;
+                        }
+                    }
+                }
+                self.op_assign_op(fi, op)
+            }
             AssignRef => self.op_assign_ref(fi, op),
             AssignDim | AssignDimOp => self.op_assign_dim(fi, op, ip),
             AssignObj | AssignObjOp => self.op_assign_obj(fi, op, ip),

@@ -22,6 +22,35 @@ static SYMBOL_INDEX: std::sync::OnceLock<std::sync::Arc<php_engine::symbol_index
 static SANDBOX_POLICY: std::sync::OnceLock<std::sync::Arc<php_engine::sandbox::SandboxPolicy>> =
     std::sync::OnceLock::new();
 
+// Process-wide JIT override from CLI (`--no-jit`, `--jit-stats`).
+static JIT_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static JIT_STATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn configure_jit(no_jit: bool, jit_stats: bool) {
+    if no_jit {
+        JIT_DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if jit_stats {
+        JIT_STATS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn apply_jit_config(vm: &mut php_engine::Vm) {
+    #[cfg(feature = "jit")]
+    {
+        if JIT_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
+            vm.jit_enabled = false;
+        }
+        if JIT_STATS.load(std::sync::atomic::Ordering::Relaxed) {
+            vm.jit_print_stats = true;
+        }
+    }
+    #[cfg(not(feature = "jit"))]
+    {
+        let _ = vm;
+    }
+}
+
 pub fn configure_sandbox(explicit: Option<&str>) -> Result<(), String> {
     let path = match explicit {
         Some(p) if !p.is_empty() => p.to_string(),
@@ -137,6 +166,7 @@ pub fn build_vm(ini: &[(String, String)]) -> php_engine::Vm {
     load_ini(&mut vm);
     load_symbol_index(&mut vm);
     load_sandbox(&mut vm);
+    apply_jit_config(&mut vm);
     // Zend applies ini values in registration order, not in `-d` order:
     // max_memory_limit is registered just before memory_limit and caps it,
     // and the mbstring handlers run before internal_encoding

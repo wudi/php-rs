@@ -167,6 +167,14 @@ pub struct Cli {
     #[arg(long = "policy", value_name = "file")]
     pub policy: Option<String>,
 
+    /// Disable the built-in Cranelift Tier-1 native JIT compiler
+    #[arg(long = "no-jit", action = ArgAction::SetTrue)]
+    pub no_jit: bool,
+
+    /// Print Cranelift JIT compilation and execution statistics to stderr
+    #[arg(long = "jit-stats", action = ArgAction::SetTrue)]
+    pub jit_stats: bool,
+
     /// Run every --run file on N worker threads
     #[arg(long = "workers", value_name = "N")]
     pub workers: Option<usize>,

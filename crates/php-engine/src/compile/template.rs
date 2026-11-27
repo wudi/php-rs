@@ -1000,6 +1000,8 @@ impl Thaw<'_> {
                     slot,
                 })
                 .collect(),
+            #[cfg(feature = "jit")]
+            jit: Default::default(),
         });
         self.code[id] = Some(out.clone());
         out

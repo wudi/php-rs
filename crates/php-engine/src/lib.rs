@@ -14,6 +14,8 @@ pub mod constexpr;
 pub mod extension;
 pub mod func;
 mod glob;
+#[cfg(feature = "jit")]
+pub mod jit;
 pub mod mem;
 pub mod net;
 pub mod object;

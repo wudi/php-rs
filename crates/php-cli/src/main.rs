@@ -64,6 +64,7 @@ fn main() -> ExitCode {
         eprintln!("PHP Fatal error: {error}");
         return ExitCode::from(1);
     }
+    php_cli::configure_jit(cli.no_jit, cli.jit_stats);
     let startup_ini: Vec<_> = seq
         .iter()
         .take_while(|(option, _)| !matches!(option, 'i' | 'm' | 'v' | 'M'))

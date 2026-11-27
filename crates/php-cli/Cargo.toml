@@ -51,7 +51,9 @@ default = [
     "ext-mysqli",
     "ext-pdo-mysql",
     "password-argon2",
+    "jit",
 ]
+jit = ["php-engine/jit"]
 password-argon2 = ["php-engine/password-argon2"]
 ext-openssl = ["php-engine/ext-openssl"]
 ftp-tls = ["php-engine/ftp-tls"]

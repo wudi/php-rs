@@ -190,6 +190,19 @@ impl ExecutionTimer {
         self.shared.timed_out.load(Ordering::Relaxed)
     }
 
+    /// Raw pointer to a flag that becomes `true` when the execution timer
+    /// expires. When no timer is armed, returns a pointer to a static `false`
+    /// so JIT back-edges can poll it unconditionally with zero overhead.
+    #[inline]
+    pub fn expired_flag_ptr(&self) -> *const AtomicBool {
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        if self.armed {
+            &self.shared.timed_out as *const AtomicBool
+        } else {
+            &NEVER as *const AtomicBool
+        }
+    }
+
     /// `zend_timeout()` clears the flag before it reports. Polling continues
     /// only while the hard timer the handler armed is still running; without
     /// one nothing can fire again, so the loop stops looking.

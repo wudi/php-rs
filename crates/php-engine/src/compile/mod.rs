@@ -945,6 +945,8 @@ impl<'e> Compiler<'e> {
             strict_types: self.strict_types,
             is_generator: f.is_generator,
             halt_offset: None,
+            #[cfg(feature = "jit")]
+            jit: Default::default(),
         })
     }
 
