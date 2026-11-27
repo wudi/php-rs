@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::class::ClassId;
-use crate::compile::expr::{CAST_BOOL, CAST_DOUBLE, CAST_LONG};
+use crate::compile::expr::{CAST_BOOL, CAST_DOUBLE, CAST_LONG, CAST_STRING};
 use crate::func::{BuiltinFn, Func, FuncBody, acc};
 use crate::object::{ZObj, oflags};
 use crate::opcode::{Op, OpArray, Opcode, Operand};
@@ -17,8 +17,8 @@ use crate::vm::paths::opcode_from_ext;
 use crate::zval::{ZStr, Zval};
 
 use super::{
-    CompiledFeIter, MAX_JIT_CLASSES, MAX_JIT_ITERS, MAX_JIT_SLOTS, ScalarTy, ValTy,
-    compute_op_array_fingerprint,
+    CompiledFeIter, MAX_JIT_CLASSES, MAX_JIT_ITERS, MAX_JIT_SLOTS, MAX_JIT_STR_BUFS, ScalarTy,
+    ValTy, compute_op_array_fingerprint,
 };
 
 const OBJ_UNSAFE_FLAGS: u32 =
@@ -242,6 +242,10 @@ pub struct LoopPlan {
     pub fe_iters: Vec<CompiledFeIter>,
     /// Map from PHP iterator TMP slot -> `0..fe_iters.len()`.
     pub fe_iter_index: HashMap<u32, usize>,
+    /// Sorted PHP slot indices backed by exclusive `JitStrPool` buffers.
+    pub str_buf_slots: Vec<u32>,
+    /// Map from PHP slot index -> `0..str_buf_slots.len()`.
+    pub str_buf_index: HashMap<u32, usize>,
     pub def_before: Vec<u64>,
     pub exits: Vec<(u32, u64)>,
     pub prop_accesses: HashMap<usize, PropAccess>,
@@ -269,7 +273,7 @@ impl LoopPlan {
 /// Verified compilation plan for a whole PHP user function or instance method.
 pub struct FuncPlan {
     pub param_tys: Vec<ValTy>,
-    pub ret_ty: Option<ScalarTy>,
+    pub ret_ty: Option<ValTy>,
     pub ret_widen_float: bool,
     pub reachable: Vec<usize>,
     pub slots: Vec<(u32, ValTy)>,
@@ -278,6 +282,8 @@ pub struct FuncPlan {
     pub dense_arr_mask: u64,
     pub fe_iters: Vec<CompiledFeIter>,
     pub fe_iter_index: HashMap<u32, usize>,
+    pub str_buf_slots: Vec<u32>,
+    pub str_buf_index: HashMap<u32, usize>,
     pub def_before: Vec<u64>,
     pub prop_accesses: HashMap<usize, PropAccess>,
     pub assoc_accesses: HashMap<usize, AssocAccess>,
@@ -311,6 +317,96 @@ fn intern_class_id(class_ids: &mut Vec<u32>, cid: u32) -> Option<u8> {
     let idx = class_ids.len() as u8;
     class_ids.push(cid);
     Some(idx)
+}
+
+/// Identify all PHP CV/TMP slots that require an exclusive mutable `JitStrPool`
+/// buffer (for `AssignOp(Concat)`, `Concat`, `RopeInit`, `RopeAdd`, `(string)` casts,
+/// and any slot receiving a copy from a mutable buffer to guarantee PHP COW semantics).
+fn collect_str_buf_slots(
+    oa: &OpArray,
+    reachable: &[usize],
+) -> Option<(Vec<u32>, HashMap<u32, usize>)> {
+    let mut set = HashSet::<u32>::new();
+    let slot_of = |o: Operand| -> Option<u32> {
+        match o {
+            Operand::Cv(i) | Operand::Tmp(i) => Some(i),
+            _ => None,
+        }
+    };
+    for &ip in reachable {
+        let op = &oa.ops[ip];
+        match op.code {
+            Opcode::AssignOp if opcode_from_ext(op.ext) == Opcode::Concat => {
+                if let Some(s) = slot_of(op.op1) {
+                    set.insert(s);
+                }
+            }
+            Opcode::Concat | Opcode::RopeInit | Opcode::RopeAdd => {
+                if let Some(s) = slot_of(op.result) {
+                    set.insert(s);
+                }
+            }
+            Opcode::Cast if op.ext == CAST_STRING => {
+                if let Some(s) = slot_of(op.result) {
+                    set.insert(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    if set.is_empty() {
+        return Some((Vec::new(), HashMap::new()));
+    }
+    // Fixed-point COW closure: copying out of a mutable string buffer must copy
+    // into an independent buffer so subsequent `.=` mutations never alias!
+    loop {
+        let mut changed = false;
+        for &ip in reachable {
+            let op = &oa.ops[ip];
+            match op.code {
+                Opcode::Assign => {
+                    if let Some(src) = slot_of(op.op2)
+                        && set.contains(&src)
+                    {
+                        if let Some(dst) = slot_of(op.op1)
+                            && set.insert(dst)
+                        {
+                            changed = true;
+                        }
+                        if let Some(dst2) = slot_of(op.result)
+                            && set.insert(dst2)
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+                Opcode::QmAssign | Opcode::CopyTmp => {
+                    if let Some(src) = slot_of(op.op1)
+                        && set.contains(&src)
+                        && let Some(dst) = slot_of(op.result)
+                        && set.insert(dst)
+                    {
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut slots: Vec<u32> = set.into_iter().collect();
+    slots.sort_unstable();
+    if slots.len() > MAX_JIT_STR_BUFS {
+        return None;
+    }
+    let index: HashMap<u32, usize> = slots
+        .iter()
+        .enumerate()
+        .map(|(idx, &php_slot)| (php_slot, idx))
+        .collect();
+    Some((slots, index))
 }
 
 fn resolve_assoc_access(
@@ -922,6 +1018,8 @@ pub fn analyze_loop(
         }
     }
 
+    let (str_buf_slots, str_buf_index) = collect_str_buf_slots(oa, &reachable)?;
+
     Some(LoopPlan {
         header_ip,
         backedge_ip,
@@ -934,6 +1032,8 @@ pub fn analyze_loop(
         dense_arr_mask,
         fe_iters,
         fe_iter_index,
+        str_buf_slots,
+        str_buf_index,
         def_before,
         exits,
         prop_accesses,
@@ -1361,8 +1461,8 @@ fn analyze_function_impl(
     let uses_ns_builtins = builtin_intrinsics.iter().any(|b| b.is_ns)
         || inlined_funcs.iter().any(|f| f.plan.uses_ns_builtins);
 
-    // 7. Determine concrete function return type.
-    let mut ret_ty: Option<Option<ScalarTy>> = None;
+    // 7. Determine concrete function return type (scalar, string, or void).
+    let mut ret_ty: Option<Option<ValTy>> = None;
     let mut ret_widen_float = false;
     for &ip in &reachable {
         let op = &oa.ops[ip];
@@ -1376,16 +1476,29 @@ fn analyze_function_impl(
                     return None;
                 }
             } else {
-                let mut t = operand_ty(oa, op.op1, &slot_states)?.as_scalar()?;
-                if let Some(m) = declared_ret_info {
-                    if m & mask::DOUBLE != 0 && m & mask::LONG == 0 && t == ScalarTy::Int {
-                        t = ScalarTy::Float;
-                        ret_widen_float = true;
-                    } else if !ret_mask_accepts(m, t) {
-                        return None;
+                let vt = operand_ty(oa, op.op1, &slot_states)?;
+                match vt {
+                    ValTy::Scalar(mut t) => {
+                        if let Some(m) = declared_ret_info {
+                            if m & mask::DOUBLE != 0 && m & mask::LONG == 0 && t == ScalarTy::Int {
+                                t = ScalarTy::Float;
+                                ret_widen_float = true;
+                            } else if !ret_mask_accepts(m, t) {
+                                return None;
+                            }
+                        }
+                        Some(ValTy::Scalar(t))
                     }
+                    ValTy::Str => {
+                        if let Some(m) = declared_ret_info
+                            && (m & (mask::STRING | mask::MIXED)) == 0
+                        {
+                            return None;
+                        }
+                        Some(ValTy::Str)
+                    }
+                    _ => return None,
                 }
-                Some(t)
             };
             match ret_ty {
                 None => ret_ty = Some(r),
@@ -1395,7 +1508,10 @@ fn analyze_function_impl(
         }
     }
     let ret_ty = ret_ty?;
-    if !typed_self_calls.is_empty() && ret_ty != expected_self_ret {
+    let (str_buf_slots, str_buf_index) = collect_str_buf_slots(oa, &reachable)?;
+    if !typed_self_calls.is_empty()
+        && (ret_ty != expected_self_ret.map(ValTy::Scalar) || !str_buf_slots.is_empty())
+    {
         return None;
     }
 
@@ -1469,6 +1585,8 @@ fn analyze_function_impl(
         dense_arr_mask,
         fe_iters,
         fe_iter_index,
+        str_buf_slots,
+        str_buf_index,
         def_before,
         prop_accesses,
         assoc_accesses,
@@ -2436,14 +2554,17 @@ fn is_scalar_or_arr_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
         | BwNot | BoolNot | Bool | QmAssign | CopyTmp | IsIdentical | IsNotIdentical | IsEqual
         | IsNotEqual | IsSmaller | IsSmallerOrEqual | Spaceship | Jmp | JmpZ | JmpNz | JmpZEx
         | JmpNzEx => true,
-        Cast => matches!(op.ext, CAST_LONG | CAST_DOUBLE | CAST_BOOL),
+        Cast => matches!(op.ext, CAST_LONG | CAST_DOUBLE | CAST_BOOL | CAST_STRING),
+        Concat => matches!(op.result, Operand::Cv(_) | Operand::Tmp(_)) && op.result != op.op2,
+        RopeInit => matches!(op.result, Operand::Cv(_) | Operand::Tmp(_)),
+        RopeAdd => matches!(op.result, Operand::Cv(_) | Operand::Tmp(_)) && op.op1 == op.result,
         Assign => matches!(op.op1, Operand::Cv(_)) && op.op2 != Operand::Path,
         AssignOp => {
             matches!(op.op1, Operand::Cv(_))
-                && matches!(
+                && (matches!(
                     opcode_from_ext(op.ext),
                     Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr | BwXor
-                )
+                ) || (opcode_from_ext(op.ext) == Concat && op.result.is_unused()))
         }
         PreInc | PreDec | PostInc | PostDec => {
             matches!(op.op1, Operand::Cv(_)) && op.result != op.op1
@@ -2600,7 +2721,7 @@ fn collect_op_reads(oa: &OpArray, ip: usize, op: &Op, out: &mut HashSet<u32>) {
         }
         FeResetR | FeFetchR | FeFree | InitMethodCall | Count | TypeCheck | FetchObjR | Return
         | VerifyReturnType | SendVal | SendVar | SendVarEx | JmpZ | JmpNz | JmpZEx | JmpNzEx
-        | BwNot | BoolNot | Bool | Cast | QmAssign | CopyTmp => add(op.op1),
+        | BwNot | BoolNot | Bool | Cast | QmAssign | CopyTmp | RopeInit => add(op.op1),
         _ => {
             add(op.op1);
             add(op.op2);
@@ -2764,15 +2885,30 @@ fn infer_types_fixed_point(
                         unresolved = true;
                         continue;
                     };
-                    let mut t = vt.as_scalar()?;
-                    if let Some(m) = ctx.declared_ret_mask {
-                        if m & mask::DOUBLE != 0 && m & mask::LONG == 0 && t == ScalarTy::Int {
-                            t = ScalarTy::Float;
-                        } else if !ret_mask_accepts(m, t) {
-                            return None;
+                    match vt {
+                        ValTy::Scalar(mut t) => {
+                            if let Some(m) = ctx.declared_ret_mask {
+                                if m & mask::DOUBLE != 0
+                                    && m & mask::LONG == 0
+                                    && t == ScalarTy::Int
+                                {
+                                    t = ScalarTy::Float;
+                                } else if !ret_mask_accepts(m, t) {
+                                    return None;
+                                }
+                            }
+                            join_slot(states, op.result, ValTy::Scalar(t), &mut changed)?;
                         }
+                        ValTy::Str => {
+                            if let Some(m) = ctx.declared_ret_mask
+                                && (m & (mask::STRING | mask::MIXED)) == 0
+                            {
+                                return None;
+                            }
+                            join_slot(states, op.result, ValTy::Str, &mut changed)?;
+                        }
+                        _ => return None,
                     }
-                    join_slot(states, op.result, ValTy::Scalar(t), &mut changed)?;
                 }
                 DoFcall => {
                     if let Some(self_set) = ctx.self_do_fcalls
@@ -2798,7 +2934,7 @@ fn infer_types_fixed_point(
                         let pf = &ctx.pending_funcs[fidx];
                         if let Some(site) = resolved_funcs.get(&ip) {
                             if let Some(rty) = site.plan.ret_ty {
-                                join_slot(states, op.result, ValTy::Scalar(rty), &mut changed)?;
+                                join_slot(states, op.result, rty, &mut changed)?;
                             } else if !op.result.is_unused() {
                                 return None;
                             }
@@ -2836,6 +2972,8 @@ fn infer_types_fixed_point(
                             || !plan.fe_iters.is_empty()
                             || !plan.builtin_intrinsics.is_empty()
                             || !plan.assoc_accesses.is_empty()
+                            || !plan.str_buf_slots.is_empty()
+                            || plan.ret_ty.is_some_and(|r| !r.is_scalar())
                         {
                             return None;
                         }
@@ -2853,7 +2991,7 @@ fn infer_types_fixed_point(
                             },
                         );
                         if let Some(rty) = rty {
-                            join_slot(states, op.result, ValTy::Scalar(rty), &mut changed)?;
+                            join_slot(states, op.result, rty, &mut changed)?;
                         } else if !op.result.is_unused() {
                             return None;
                         }
@@ -3206,23 +3344,66 @@ fn infer_types_fixed_point(
                         unresolved = true;
                         continue;
                     };
-                    let target = if op.ext == CAST_BOOL && av == ValTy::Str {
-                        ScalarTy::Bool
-                    } else {
-                        let a = av.as_scalar()?;
-                        match op.ext {
-                            CAST_LONG => {
-                                if a == ScalarTy::Float {
-                                    return None;
-                                }
-                                ScalarTy::Int
-                            }
-                            CAST_DOUBLE => ScalarTy::Float,
-                            CAST_BOOL => ScalarTy::Bool,
-                            _ => return None,
+                    if op.ext == CAST_STRING {
+                        if !av.is_writebackable() {
+                            return None;
                         }
+                        join_slot(states, op.result, ValTy::Str, &mut changed)?;
+                    } else {
+                        let target = if op.ext == CAST_BOOL && av == ValTy::Str {
+                            ScalarTy::Bool
+                        } else {
+                            let a = av.as_scalar()?;
+                            match op.ext {
+                                CAST_LONG => {
+                                    if a == ScalarTy::Float {
+                                        return None;
+                                    }
+                                    ScalarTy::Int
+                                }
+                                CAST_DOUBLE => ScalarTy::Float,
+                                CAST_BOOL => ScalarTy::Bool,
+                                _ => return None,
+                            }
+                        };
+                        join_slot(states, op.result, ValTy::Scalar(target), &mut changed)?;
+                    }
+                }
+                Concat => {
+                    let (Some(av), Some(bv)) = (
+                        operand_ty(oa, op.op1, states),
+                        operand_ty(oa, op.op2, states),
+                    ) else {
+                        unresolved = true;
+                        continue;
                     };
-                    join_slot(states, op.result, ValTy::Scalar(target), &mut changed)?;
+                    if !av.is_writebackable() || !bv.is_writebackable() {
+                        return None;
+                    }
+                    join_slot(states, op.result, ValTy::Str, &mut changed)?;
+                }
+                RopeInit => {
+                    let Some(av) = operand_ty(oa, op.op1, states) else {
+                        unresolved = true;
+                        continue;
+                    };
+                    if !av.is_writebackable() {
+                        return None;
+                    }
+                    join_slot(states, op.result, ValTy::Str, &mut changed)?;
+                }
+                RopeAdd => {
+                    let (Some(av), Some(bv)) = (
+                        operand_ty(oa, op.op1, states),
+                        operand_ty(oa, op.op2, states),
+                    ) else {
+                        unresolved = true;
+                        continue;
+                    };
+                    if av != ValTy::Str || !bv.is_writebackable() {
+                        return None;
+                    }
+                    join_slot(states, op.result, ValTy::Str, &mut changed)?;
                 }
                 QmAssign | CopyTmp => {
                     let Some(av) = operand_ty(oa, op.op1, states) else {
@@ -3253,13 +3434,21 @@ fn infer_types_fixed_point(
                         unresolved = true;
                         continue;
                     };
-                    let (a, b) = (av.as_scalar()?, bv.as_scalar()?);
-                    let rty = binary_result_ty(opcode_from_ext(op.ext), a, b)?;
-                    if rty != a {
-                        return None;
+                    let bin = opcode_from_ext(op.ext);
+                    if bin == Concat {
+                        if av != ValTy::Str || !bv.is_writebackable() || !op.result.is_unused() {
+                            return None;
+                        }
+                        join_slot(states, op.op1, ValTy::Str, &mut changed)?;
+                    } else {
+                        let (a, b) = (av.as_scalar()?, bv.as_scalar()?);
+                        let rty = binary_result_ty(bin, a, b)?;
+                        if rty != a {
+                            return None;
+                        }
+                        join_slot(states, op.op1, ValTy::Scalar(rty), &mut changed)?;
+                        join_slot(states, op.result, ValTy::Scalar(rty), &mut changed)?;
                     }
-                    join_slot(states, op.op1, ValTy::Scalar(rty), &mut changed)?;
-                    join_slot(states, op.result, ValTy::Scalar(rty), &mut changed)?;
                 }
                 PreInc | PreDec | PostInc | PostDec => {
                     let Some(av) = operand_ty(oa, op.op1, states) else {

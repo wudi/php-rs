@@ -111,6 +111,40 @@ pub fn register_symbols(builder: &mut JITBuilder) {
         phprs_jit_assoc_set_bool as *const u8,
     );
     builder.symbol("phprs_jit_assoc_isset", phprs_jit_assoc_isset as *const u8);
+    // Tier-7 mutable string buffer, Concat, Rope, and (string) cast helpers
+    builder.symbol("phprs_jit_str_buf_ptr", phprs_jit_str_buf_ptr as *const u8);
+    builder.symbol(
+        "phprs_jit_str_reset_str",
+        phprs_jit_str_reset_str as *const u8,
+    );
+    builder.symbol(
+        "phprs_jit_str_reset_int",
+        phprs_jit_str_reset_int as *const u8,
+    );
+    builder.symbol(
+        "phprs_jit_str_reset_float",
+        phprs_jit_str_reset_float as *const u8,
+    );
+    builder.symbol(
+        "phprs_jit_str_reset_bool",
+        phprs_jit_str_reset_bool as *const u8,
+    );
+    builder.symbol(
+        "phprs_jit_str_append_str",
+        phprs_jit_str_append_str as *const u8,
+    );
+    builder.symbol(
+        "phprs_jit_str_append_int",
+        phprs_jit_str_append_int as *const u8,
+    );
+    builder.symbol(
+        "phprs_jit_str_append_float",
+        phprs_jit_str_append_float as *const u8,
+    );
+    builder.symbol(
+        "phprs_jit_str_append_bool",
+        phprs_jit_str_append_bool as *const u8,
+    );
 }
 
 #[inline]
@@ -646,4 +680,149 @@ pub unsafe extern "C" fn phprs_jit_obj_add_int(
         return 0;
     }
     1
+}
+
+// ---- Tier-7 mutable string buffer / Concat / Rope / (string) cast helpers ----------------------
+
+#[inline]
+fn append_i64_decimal(dst: &mut Vec<u8>, val: i64) {
+    let mut tmp = [0u8; 24];
+    let mut pos = tmp.len();
+    let neg = val < 0;
+    let mut u = val.unsigned_abs();
+    loop {
+        pos -= 1;
+        tmp[pos] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if neg {
+        pos -= 1;
+        tmp[pos] = b'-';
+    }
+    dst.extend_from_slice(&tmp[pos..]);
+}
+
+/// Fetch the stable `*mut Vec<u8>` pointer for owned buffer slot `buf_id` in `ctx.str_pool`.
+pub unsafe extern "C" fn phprs_jit_str_buf_ptr(buf_id: u32, ctx: *mut JitCtx) -> *mut Vec<u8> {
+    // SAFETY: `ctx.str_pool` points to a live `JitStrPool` with `buf_id < bufs.len()`.
+    unsafe { (*(*ctx).str_pool).buf_ptr(buf_id as usize) }
+}
+
+/// Overwrite `dst` with a copy of `src` (handles aliasing `dst == src`; returns 1 on OOM pending).
+pub unsafe extern "C" fn phprs_jit_str_reset_str(dst: *mut Vec<u8>, src: *const Vec<u8>) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
+    }
+    if std::ptr::eq(dst, src) {
+        return 0;
+    }
+    // SAFETY: `dst` is an exclusive `JitStrPool` buffer and `src` is a live pinned string buffer.
+    let (d, s) = unsafe { (&mut *dst, &*src) };
+    d.clear();
+    d.extend_from_slice(s.as_slice());
+    0
+}
+
+/// Overwrite `dst` with decimal ASCII representation of `val` (zero allocation).
+pub unsafe extern "C" fn phprs_jit_str_reset_int(dst: *mut Vec<u8>, val: i64) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
+    }
+    // SAFETY: `dst` is an exclusive `JitStrPool` buffer.
+    let d = unsafe { &mut *dst };
+    d.clear();
+    append_i64_decimal(d, val);
+    0
+}
+
+/// Overwrite `dst` with PHP `format_double_prec(val, ctx.precision)` (deopts on NaN before mutating).
+pub unsafe extern "C" fn phprs_jit_str_reset_float(
+    dst: *mut Vec<u8>,
+    val: f64,
+    ctx: *mut JitCtx,
+) -> u32 {
+    if val.is_nan() || crate::mem::overflow_pending() {
+        return 1;
+    }
+    // SAFETY: `dst` is an exclusive `JitStrPool` buffer and `ctx` is valid.
+    let (d, prec) = unsafe { (&mut *dst, (*ctx).precision) };
+    d.clear();
+    let formatted = crate::vm::fmt::format_double_prec(val, prec);
+    d.extend_from_slice(formatted.as_bytes());
+    0
+}
+
+/// Overwrite `dst` with PHP bool-to-string (`""` or `"1"`).
+pub unsafe extern "C" fn phprs_jit_str_reset_bool(dst: *mut Vec<u8>, val: u8) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
+    }
+    // SAFETY: `dst` is an exclusive `JitStrPool` buffer.
+    let d = unsafe { &mut *dst };
+    d.clear();
+    if val != 0 {
+        d.push(b'1');
+    }
+    0
+}
+
+/// Append `src` bytes onto `dst` (handles self-append `$s .= $s` safely).
+pub unsafe extern "C" fn phprs_jit_str_append_str(dst: *mut Vec<u8>, src: *const Vec<u8>) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
+    }
+    if std::ptr::eq(dst, src) {
+        // SAFETY: `dst` is an exclusive `JitStrPool` buffer.
+        let d = unsafe { &mut *dst };
+        let n = d.len();
+        d.extend_from_within(..n);
+        return 0;
+    }
+    // SAFETY: `dst` and `src` do not alias; `src` is pinned across the call.
+    let (d, s) = unsafe { (&mut *dst, &*src) };
+    d.extend_from_slice(s.as_slice());
+    0
+}
+
+/// Append decimal ASCII integer onto `dst` (zero allocation).
+pub unsafe extern "C" fn phprs_jit_str_append_int(dst: *mut Vec<u8>, val: i64) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
+    }
+    // SAFETY: `dst` is an exclusive `JitStrPool` buffer.
+    let d = unsafe { &mut *dst };
+    append_i64_decimal(d, val);
+    0
+}
+
+/// Append PHP float-to-string onto `dst` (deopts on NaN before mutating).
+pub unsafe extern "C" fn phprs_jit_str_append_float(
+    dst: *mut Vec<u8>,
+    val: f64,
+    ctx: *mut JitCtx,
+) -> u32 {
+    if val.is_nan() || crate::mem::overflow_pending() {
+        return 1;
+    }
+    // SAFETY: `dst` is an exclusive `JitStrPool` buffer and `ctx` is valid.
+    let (d, prec) = unsafe { (&mut *dst, (*ctx).precision) };
+    let formatted = crate::vm::fmt::format_double_prec(val, prec);
+    d.extend_from_slice(formatted.as_bytes());
+    0
+}
+
+/// Append PHP bool-to-string (`""` or `"1"`) onto `dst`.
+pub unsafe extern "C" fn phprs_jit_str_append_bool(dst: *mut Vec<u8>, val: u8) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
+    }
+    // SAFETY: `dst` is an exclusive `JitStrPool` buffer.
+    let d = unsafe { &mut *dst };
+    if val != 0 {
+        d.push(b'1');
+    }
+    0
 }

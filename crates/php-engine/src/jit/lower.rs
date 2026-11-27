@@ -13,7 +13,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module};
 
-use crate::compile::expr::{CAST_BOOL, CAST_DOUBLE, CAST_LONG};
+use crate::compile::expr::{CAST_BOOL, CAST_DOUBLE, CAST_LONG, CAST_STRING};
 use crate::opcode::{Op, OpArray, Opcode, Operand};
 use crate::types::mask;
 use crate::vm::paths::opcode_from_ext;
@@ -108,6 +108,15 @@ struct HelperRefs {
     assoc_set_float: FuncRef,
     assoc_set_bool: FuncRef,
     assoc_isset: FuncRef,
+    str_buf_ptr: FuncRef,
+    str_reset_str: FuncRef,
+    str_reset_int: FuncRef,
+    str_reset_float: FuncRef,
+    str_reset_bool: FuncRef,
+    str_append_str: FuncRef,
+    str_append_int: FuncRef,
+    str_append_float: FuncRef,
+    str_append_bool: FuncRef,
 }
 
 impl HelperRefs {
@@ -245,6 +254,31 @@ impl HelperRefs {
                 "phprs_jit_assoc_isset",
                 &[ptr_ty, types::I32, types::I64, ptr_ty],
                 types::I8,
+            )?,
+            str_buf_ptr: decl("phprs_jit_str_buf_ptr", &[types::I32, ptr_ty], ptr_ty)?,
+            str_reset_str: decl("phprs_jit_str_reset_str", &[ptr_ty, ptr_ty], types::I32)?,
+            str_reset_int: decl("phprs_jit_str_reset_int", &[ptr_ty, types::I64], types::I32)?,
+            str_reset_float: decl(
+                "phprs_jit_str_reset_float",
+                &[ptr_ty, types::F64, ptr_ty],
+                types::I32,
+            )?,
+            str_reset_bool: decl("phprs_jit_str_reset_bool", &[ptr_ty, types::I8], types::I32)?,
+            str_append_str: decl("phprs_jit_str_append_str", &[ptr_ty, ptr_ty], types::I32)?,
+            str_append_int: decl(
+                "phprs_jit_str_append_int",
+                &[ptr_ty, types::I64],
+                types::I32,
+            )?,
+            str_append_float: decl(
+                "phprs_jit_str_append_float",
+                &[ptr_ty, types::F64, ptr_ty],
+                types::I32,
+            )?,
+            str_append_bool: decl(
+                "phprs_jit_str_append_bool",
+                &[ptr_ty, types::I8],
+                types::I32,
             )?,
         })
     }
@@ -392,6 +426,7 @@ pub fn compile_loop(
             vars: &vars,
             iter_vars: &iter_vars,
             fe_iter_index: &plan.fe_iter_index,
+            str_buf_index: &plan.str_buf_index,
             ip_blocks: &ip_blocks,
             exit_blocks: &exit_blocks,
             ctx_ptr,
@@ -473,6 +508,7 @@ pub fn compile_loop(
         arr_write_mask: plan.arr_write_mask,
         dense_arr_mask: plan.dense_arr_mask,
         fe_iters: plan.fe_iters.clone(),
+        str_buf_slots: plan.str_buf_slots.clone(),
         exit_valid_masks: deopt_valid_masks,
         this_class_id: plan.this_class_id,
         class_ids: plan.class_ids_array(),
@@ -569,6 +605,7 @@ fn compile_leaf_function(
             vars: &vars,
             iter_vars: &iter_vars,
             fe_iter_index: &plan.fe_iter_index,
+            str_buf_index: &plan.str_buf_index,
             ip_blocks: &ip_blocks,
             exit_blocks: &empty_exits,
             ctx_ptr,
@@ -624,6 +661,7 @@ fn compile_leaf_function(
         arr_write_mask: plan.arr_write_mask,
         dense_arr_mask: plan.dense_arr_mask,
         fe_iters: plan.fe_iters.clone(),
+        str_buf_slots: plan.str_buf_slots.clone(),
         deopt_valid_masks,
         this_class_id: plan.this_class_id,
         class_ids: plan.class_ids_array(),
@@ -642,7 +680,8 @@ fn compile_recursive_function(
     unique_id: u64,
 ) -> Option<CompiledFunc> {
     let ptr_ty = module.target_config().pointer_type();
-    let ret_cl = plan.ret_ty.map_or(types::I64, cl_scalar_type);
+    let scalar_ret_ty = plan.ret_ty.and_then(ValTy::as_scalar);
+    let ret_cl = scalar_ret_ty.map_or(types::I64, cl_scalar_type);
 
     module.clear_context(ctx);
     for &ty in &plan.param_tys {
@@ -725,6 +764,7 @@ fn compile_recursive_function(
         let empty_exits = HashMap::new();
         let empty_props = HashMap::new();
         let empty_fe_idx = HashMap::new();
+        let empty_str_idx = HashMap::new();
         b.ins().jump(ip_blocks[&0], &[]);
 
         let mut deopt_blocks: Vec<(u32, Block)> = Vec::new();
@@ -738,6 +778,7 @@ fn compile_recursive_function(
             vars: &vars,
             iter_vars: &[],
             fe_iter_index: &empty_fe_idx,
+            str_buf_index: &empty_str_idx,
             ip_blocks: &ip_blocks,
             exit_blocks: &empty_exits,
             ctx_ptr,
@@ -810,7 +851,7 @@ fn compile_recursive_function(
         call_args.push(ctx_ptr);
         let call = b.ins().call(inner_ref, &call_args);
         let res = b.inst_results(call)[0];
-        let encoded = match plan.ret_ty {
+        let encoded = match scalar_ret_ty {
             Some(ty) => encode_scalar_val(&mut b, res, ty),
             None => res,
         };
@@ -831,6 +872,7 @@ fn compile_recursive_function(
         arr_write_mask: 0,
         dense_arr_mask: 0,
         fe_iters: Vec::new(),
+        str_buf_slots: Vec::new(),
         deopt_valid_masks: Vec::new(),
         this_class_id: None,
         class_ids: [0; MAX_JIT_CLASSES],
@@ -955,6 +997,7 @@ struct Lowerer<'a, 'b> {
     vars: &'a [Variable],
     iter_vars: &'a [IterVars],
     fe_iter_index: &'a HashMap<u32, usize>,
+    str_buf_index: &'a HashMap<u32, usize>,
     ip_blocks: &'a HashMap<usize, Block>,
     exit_blocks: &'a HashMap<u32, Block>,
     ctx_ptr: Value,
@@ -966,7 +1009,7 @@ struct Lowerer<'a, 'b> {
     inlined_methods: &'a [InlinedMethodSite],
     inlined_funcs: &'a [InlinedFuncSite],
     builtin_intrinsics: &'a [BuiltinIntrinsicSite],
-    ret_ty: Option<ScalarTy>,
+    ret_ty: Option<ValTy>,
     ret_widen_float: bool,
     is_recursive: bool,
     deopt_blocks: &'a mut Vec<(u32, Block)>,
@@ -1250,6 +1293,89 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.guard_zero(deopt_ip, failed);
     }
 
+    fn str_buf_id(&self, o: Operand) -> Option<usize> {
+        match o {
+            Operand::Cv(i) | Operand::Tmp(i) => self.str_buf_index.get(&i).copied(),
+            _ => None,
+        }
+    }
+
+    fn emit_str_buf_ptr(&mut self, buf_id: usize) -> Value {
+        let id = self.b.ins().iconst(types::I32, buf_id as i64);
+        let call = self
+            .b
+            .ins()
+            .call(self.helpers.str_buf_ptr, &[id, self.ctx_ptr]);
+        self.b.inst_results(call)[0]
+    }
+
+    fn emit_str_reset(&mut self, deopt_ip: usize, dst: Value, val: Value, ty: ValTy) -> Option<()> {
+        let call = match ty {
+            ValTy::Str => self.b.ins().call(self.helpers.str_reset_str, &[dst, val]),
+            ValTy::Scalar(ScalarTy::Int) => {
+                self.b.ins().call(self.helpers.str_reset_int, &[dst, val])
+            }
+            ValTy::Scalar(ScalarTy::Float) => self
+                .b
+                .ins()
+                .call(self.helpers.str_reset_float, &[dst, val, self.ctx_ptr]),
+            ValTy::Scalar(ScalarTy::Bool) => {
+                self.b.ins().call(self.helpers.str_reset_bool, &[dst, val])
+            }
+            _ => return None,
+        };
+        let rc = self.b.inst_results(call)[0];
+        let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
+        self.guard_zero(deopt_ip, failed);
+        Some(())
+    }
+
+    fn emit_str_append(
+        &mut self,
+        deopt_ip: usize,
+        dst: Value,
+        val: Value,
+        ty: ValTy,
+    ) -> Option<()> {
+        let call = match ty {
+            ValTy::Str => self.b.ins().call(self.helpers.str_append_str, &[dst, val]),
+            ValTy::Scalar(ScalarTy::Int) => {
+                self.b.ins().call(self.helpers.str_append_int, &[dst, val])
+            }
+            ValTy::Scalar(ScalarTy::Float) => self
+                .b
+                .ins()
+                .call(self.helpers.str_append_float, &[dst, val, self.ctx_ptr]),
+            ValTy::Scalar(ScalarTy::Bool) => {
+                self.b.ins().call(self.helpers.str_append_bool, &[dst, val])
+            }
+            _ => return None,
+        };
+        let rc = self.b.inst_results(call)[0];
+        let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
+        self.guard_zero(deopt_ip, failed);
+        Some(())
+    }
+
+    /// Write a `ValTy::Str` or scalar into `dst_op`, cloning into `dst_op`'s own
+    /// `JitStrPool` buffer when `dst_op` is tracked in `str_buf_index` (preserving PHP COW).
+    fn write_val_cow(
+        &mut self,
+        deopt_ip: usize,
+        dst_op: Operand,
+        val: Value,
+        ty: ValTy,
+    ) -> Option<()> {
+        if ty == ValTy::Str
+            && let Some(buf_id) = self.str_buf_id(dst_op)
+        {
+            let dst = self.emit_str_buf_ptr(buf_id);
+            self.emit_str_reset(deopt_ip, dst, val, ValTy::Str)?;
+            return self.write_operand(dst_op, dst);
+        }
+        self.write_operand(dst_op, val)
+    }
+
     fn jump_to(&mut self, current_ip: usize, target_ip: usize) -> Option<()> {
         let dest = self.target_block(target_ip)?;
         if target_ip <= current_ip
@@ -1527,7 +1653,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         // Create Cranelift blocks for each reachable IP in callee + one join block.
         let c_blocks = create_ip_blocks(self.b, &c_plan.reachable);
         let join_blk = self.b.create_block();
-        if let Some(rty) = c_plan.ret_ty {
+        let c_ret_scalar = c_plan.ret_ty.and_then(ValTy::as_scalar);
+        if let Some(rty) = c_ret_scalar {
             self.b.append_block_param(join_blk, cl_scalar_type(rty));
         }
 
@@ -1720,7 +1847,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     true
                 }
                 Return => {
-                    if let Some(rty) = c_plan.ret_ty {
+                    if let Some(rty) = c_ret_scalar {
                         let (v, vty) = read_c(self, cop.op1)?;
                         let v = if rty == ScalarTy::Float && vty == ScalarTy::Int {
                             self.b.ins().fcvt_from_sint(types::F64, v)
@@ -2603,6 +2730,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Cast => {
                 let (a, av) = self.read_val(op.op1)?;
+                if op.ext == CAST_STRING {
+                    let dst = self.emit_str_buf_ptr(self.str_buf_id(op.result)?);
+                    self.emit_str_reset(ip, dst, a, av)?;
+                    self.write_operand(op.result, dst)?;
+                    return Some(false);
+                }
                 let r = if op.ext == CAST_BOOL {
                     self.to_bool_val(ip, a, av)?
                 } else {
@@ -2620,16 +2753,46 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.write_operand(op.result, r)?;
                 Some(false)
             }
+            Concat => {
+                let dst = self.emit_str_buf_ptr(self.str_buf_id(op.result)?);
+                let (a, aty) = self.read_val(op.op1)?;
+                let (b, bty) = self.read_val(op.op2)?;
+                if op.result != op.op1 {
+                    self.emit_str_reset(ip, dst, a, aty)?;
+                }
+                self.emit_str_append(ip, dst, b, bty)?;
+                self.write_operand(op.result, dst)?;
+                Some(false)
+            }
+            RopeInit => {
+                let (v, ty) = self.read_val(op.op1)?;
+                let dst = self.emit_str_buf_ptr(self.str_buf_id(op.result)?);
+                self.emit_str_reset(ip, dst, v, ty)?;
+                self.write_operand(op.result, dst)?;
+                Some(false)
+            }
+            RopeAdd => {
+                let (v, ty) = self.read_val(op.op2)?;
+                let dst = self.emit_str_buf_ptr(self.str_buf_id(op.result)?);
+                self.emit_str_append(ip, dst, v, ty)?;
+                self.write_operand(op.result, dst)?;
+                Some(false)
+            }
             QmAssign | CopyTmp => {
-                let (a, _) = self.read_val(op.op1)?;
-                self.write_operand(op.result, a)?;
+                let (a, av) = self.read_val(op.op1)?;
+                self.write_val_cow(ip, op.result, a, av)?;
                 Some(false)
             }
             VerifyReturnType => {
                 if op.op1.is_unused() {
                     return Some(false);
                 }
-                let (a, aty) = self.read_scalar(op.op1)?;
+                let (a, av) = self.read_val(op.op1)?;
+                if av == ValTy::Str {
+                    self.write_val_cow(ip, op.result, a, ValTy::Str)?;
+                    return Some(false);
+                }
+                let aty = av.as_scalar()?;
                 let dst_is_float = self.slot_ty(op.result) == Some(ValTy::Scalar(ScalarTy::Float));
                 let r = if (self.ret_widen_float || dst_is_float) && aty == ScalarTy::Int {
                     self.b.ins().fcvt_from_sint(types::F64, a)
@@ -2640,15 +2803,23 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 Some(false)
             }
             Assign => {
-                let (v, _) = self.read_val(op.op2)?;
-                self.write_operand(op.op1, v)?;
-                self.write_operand(op.result, v)?;
+                let (v, vt) = self.read_val(op.op2)?;
+                self.write_val_cow(ip, op.op1, v, vt)?;
+                self.write_val_cow(ip, op.result, v, vt)?;
                 Some(false)
             }
             AssignOp => {
+                let bin = opcode_from_ext(op.ext);
+                if bin == Concat {
+                    let dst = self.emit_str_buf_ptr(self.str_buf_id(op.op1)?);
+                    let (b, bty) = self.read_val(op.op2)?;
+                    self.emit_str_append(ip, dst, b, bty)?;
+                    self.write_operand(op.op1, dst)?;
+                    return Some(false);
+                }
                 let (a, aty) = self.read_scalar(op.op1)?;
                 let (b, bty) = self.read_scalar(op.op2)?;
-                let (r, _) = self.lower_binary(ip, opcode_from_ext(op.ext), a, aty, b, bty)?;
+                let (r, _) = self.lower_binary(ip, bin, a, aty, b, bty)?;
                 self.write_operand(op.op1, r)?;
                 self.write_operand(op.result, r)?;
                 Some(false)
@@ -2736,7 +2907,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
 
                 let ret_val = match self.ret_ty {
-                    Some(rty) => {
+                    Some(ValTy::Scalar(rty)) => {
                         let (v, vty) = self.read_scalar(op.op1)?;
                         let v = if rty == ScalarTy::Float && vty == ScalarTy::Int {
                             self.b.ins().fcvt_from_sint(types::F64, v)
@@ -2749,6 +2920,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                             encode_scalar_val(self.b, v, rty)
                         }
                     }
+                    Some(ValTy::Str) => {
+                        let (v, _) = self.read_val(op.op1)?;
+                        if self.b.func.dfg.value_type(v) == types::I64 {
+                            v
+                        } else {
+                            self.b.ins().uextend(types::I64, v)
+                        }
+                    }
+                    Some(_) => return None,
                     None => self.b.ins().iconst(types::I64, 0),
                 };
                 self.b.ins().return_(&[ret_val]);

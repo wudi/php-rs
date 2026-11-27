@@ -40,6 +40,9 @@ pub const MAX_JIT_ITERS: usize = 4;
 /// Maximum number of distinct `ClassId`s bound via `JitCtx::class_ids` in a single JIT unit.
 pub const MAX_JIT_CLASSES: usize = 8;
 
+/// Maximum number of mutable string buffer slots owned by `JitStrPool` in a single JIT unit.
+pub const MAX_JIT_STR_BUFS: usize = 16;
+
 /// Maximum number of active slots tracked in a single JIT compilation unit.
 pub const MAX_JIT_SLOTS: usize = 64;
 
@@ -222,6 +225,31 @@ impl Default for JitIterBuf {
     }
 }
 
+/// Per-invocation pool of owned mutable string buffers stored inline on the stack
+/// (`[Vec<u8>; MAX_JIT_STR_BUFS]` for zero-malloc creation and stable `*mut Vec<u8>`
+/// addresses across the native JIT call) used by Tier-7 `Concat`, `AssignOp(Concat)`,
+/// `RopeInit`, `RopeAdd`, and `(string)` casts.
+///
+/// Buffer byte storage allocates on the active PHP request heap (outside `mem::pause()`)
+/// so string growth is accounted identically in `memory_get_usage()` and `memory_limit`.
+pub struct JitStrPool {
+    pub bufs: [Vec<u8>; MAX_JIT_STR_BUFS],
+}
+
+impl JitStrPool {
+    #[inline]
+    pub fn new(_count: usize) -> Self {
+        Self {
+            bufs: [const { Vec::new() }; MAX_JIT_STR_BUFS],
+        }
+    }
+
+    #[inline]
+    pub fn buf_ptr(&mut self, id: usize) -> *mut Vec<u8> {
+        &mut self.bufs[id] as *mut Vec<u8>
+    }
+}
+
 /// Shared execution context passed by pointer from the VM into JIT code.
 #[repr(C)]
 pub struct JitCtx {
@@ -233,6 +261,10 @@ pub struct JitCtx {
     pub literals: *const Zval,
     /// Pointer to the active instance `$this` (`*const ZObject`) for standalone method JIT (null for free functions/loops).
     pub this_ptr: *const crate::object::ZObject,
+    /// Pointer to stack-owned `JitStrPool` for Tier-7 mutable string buffers (null when unused).
+    pub str_pool: *mut JitStrPool,
+    /// Active PHP `precision` INI setting for exact `float -> string` formatting.
+    pub precision: i32,
     /// Remaining recursive call depth before falling back to the interpreter.
     pub recursion_limit: i32,
     /// Poll countdown shared across recursive calls.
@@ -255,6 +287,8 @@ impl JitCtx {
         timer_expired: *const AtomicBool,
         literals: *const Zval,
         this_ptr: *const crate::object::ZObject,
+        str_pool: *mut JitStrPool,
+        precision: i32,
         recursion_limit: i32,
     ) -> Self {
         Self {
@@ -262,6 +296,8 @@ impl JitCtx {
             timer_expired,
             literals,
             this_ptr,
+            str_pool,
+            precision,
             recursion_limit,
             poll_countdown: JIT_POLL_INTERVAL as i32,
             status: STATUS_OK,
@@ -310,6 +346,8 @@ pub struct CompiledLoop {
     pub dense_arr_mask: u64,
     /// Packed `foreach` iterators bound to `JitCtx::iters[0..fe_iters.len()]`.
     pub fe_iters: Vec<CompiledFeIter>,
+    /// Sorted PHP slot indices backed by exclusive `JitStrPool` buffers (`0..str_buf_slots.len()`).
+    pub str_buf_slots: Vec<u32>,
     /// Per-target-ip bitmask of scalar slots valid to write back on exit/deopt.
     pub exit_valid_masks: Vec<(u32, u64)>,
     /// Expected `$this` `ClassId` if the loop accesses `$this->prop`.
@@ -338,7 +376,7 @@ impl CompiledLoop {
 #[derive(Clone)]
 pub struct CompiledFunc {
     pub param_tys: Vec<ValTy>,
-    pub ret_ty: Option<ScalarTy>,
+    pub ret_ty: Option<ValTy>,
     pub is_recursive: bool,
     /// `(php_slot_index, ValTy)` ordered to match `slots_buf`.
     pub slots: Vec<(u32, ValTy)>,
@@ -348,6 +386,8 @@ pub struct CompiledFunc {
     pub dense_arr_mask: u64,
     /// Packed `foreach` iterators bound to `JitCtx::iters[0..fe_iters.len()]`.
     pub fe_iters: Vec<CompiledFeIter>,
+    /// Sorted PHP slot indices backed by exclusive `JitStrPool` buffers (`0..str_buf_slots.len()`).
+    pub str_buf_slots: Vec<u32>,
     /// Per-deopt-ip bitmask of scalar slots valid to write back into a materialized frame.
     pub deopt_valid_masks: Vec<(u32, u64)>,
     /// Expected `$this` `ClassId` for compiled instance methods (`None` for free functions).
@@ -763,6 +803,7 @@ fn bind_shared_func(shared: SharedFuncCode, plan: &analyze::FuncPlan) -> Arc<Com
         arr_write_mask: plan.arr_write_mask,
         dense_arr_mask: plan.dense_arr_mask,
         fe_iters: plan.fe_iters.clone(),
+        str_buf_slots: plan.str_buf_slots.clone(),
         deopt_valid_masks: shared.deopt_valid_masks,
         this_class_id: plan.this_class_id,
         class_ids: plan.class_ids_array(),
@@ -782,6 +823,7 @@ fn bind_shared_loop(shared: SharedLoopCode, plan: &analyze::LoopPlan) -> Arc<Com
         arr_write_mask: plan.arr_write_mask,
         dense_arr_mask: plan.dense_arr_mask,
         fe_iters: plan.fe_iters.clone(),
+        str_buf_slots: plan.str_buf_slots.clone(),
         exit_valid_masks: shared.exit_valid_masks,
         this_class_id: plan.this_class_id,
         class_ids: plan.class_ids_array(),
@@ -871,13 +913,17 @@ fn make_func_cache_key(oa_fp: u64, plan: &analyze::FuncPlan) -> PersistentKey {
     ]);
     match plan.ret_ty {
         None => h.update(&[0]),
-        Some(s) => {
+        Some(vt) => {
             h.update(&[1]);
-            hash_scalar_ty(s, &mut h);
+            hash_val_ty(vt, &plan.class_ids, &mut h);
         }
     }
     h.update(&plan.arr_write_mask.to_le_bytes());
     h.update(&plan.dense_arr_mask.to_le_bytes());
+    h.update(&(plan.str_buf_slots.len() as u32).to_le_bytes());
+    for &s in &plan.str_buf_slots {
+        h.update(&s.to_le_bytes());
+    }
     h.update(&(plan.param_tys.len() as u32).to_le_bytes());
     for &t in &plan.param_tys {
         hash_val_ty(t, &plan.class_ids, &mut h);
@@ -909,6 +955,10 @@ fn make_loop_cache_key(oa_fp: u64, plan: &analyze::LoopPlan) -> PersistentKey {
     h.update(&plan.written_mask.to_le_bytes());
     h.update(&plan.arr_write_mask.to_le_bytes());
     h.update(&plan.dense_arr_mask.to_le_bytes());
+    h.update(&(plan.str_buf_slots.len() as u32).to_le_bytes());
+    for &s in &plan.str_buf_slots {
+        h.update(&s.to_le_bytes());
+    }
     h.update(&(plan.slots.len() as u32).to_le_bytes());
     for &(php_slot, ty) in &plan.slots {
         h.update(&php_slot.to_le_bytes());

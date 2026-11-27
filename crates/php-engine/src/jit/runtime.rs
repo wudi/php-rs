@@ -13,7 +13,7 @@ use crate::zval::{ZStr, Zval};
 
 use super::{
     CompiledFunc, CompiledLoop, FUNC_JIT_THRESHOLD, FuncJitState, JitCtx, JitIterBuf, JitRuntime,
-    LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS, STATUS_DEOPT,
+    JitStrPool, LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS, STATUS_DEOPT,
     STATUS_FALLBACK_ENTRY, STATUS_OK, ValTy,
 };
 
@@ -140,14 +140,23 @@ impl Vm {
             .as_ref()
             .map_or(std::ptr::null(), |o| &**o as *const crate::object::ZObject);
         let mut buf = [0i64; MAX_JIT_SLOTS];
+        let mut str_pool = JitStrPool::new(cl.str_buf_slots.len());
+        let str_pool_ptr = if cl.str_buf_slots.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            &mut str_pool as *mut JitStrPool
+        };
         let mut ctx = JitCtx::new(
             crate::builtins::pcntl::interrupt_flag_ptr(),
             self.timer.expired_flag_ptr(),
             oa.literals.as_ptr(),
             this_ptr,
+            str_pool_ptr,
+            self.precision,
             0,
         );
         ctx.class_ids = cl.class_ids;
+        let mut moved_str_slots: SmallVec<[(usize, usize, usize); 4]> = SmallVec::new();
         {
             let frame = &mut self.frames[fi];
             // Check live foreach iterators first (before any COW separation).
@@ -239,6 +248,28 @@ impl Vm {
                     buf[idx] = ptr as i64;
                 }
             }
+            // Seed exclusive mutable `JitStrPool` buffers for live-in `str_buf_slots` (zero-copy move when unique!).
+            for (buf_id, &php_slot) in cl.str_buf_slots.iter().enumerate() {
+                if let Some(idx) = cl.slots.iter().position(|&(s, _)| s == php_slot)
+                    && (cl.live_in_mask & (1u64 << idx)) != 0
+                {
+                    let vec = match &slots[php_slot as usize] {
+                        Zval::Str(s) if !s.is_interned() && s.rc_count() == 1 => {
+                            let Zval::Str(owned) =
+                                std::mem::replace(&mut slots[php_slot as usize], Zval::Undef)
+                            else {
+                                unreachable!()
+                            };
+                            moved_str_slots.push((idx, php_slot as usize, buf_id));
+                            owned.into_vec()
+                        }
+                        Zval::Str(s) => s.as_bytes().to_vec(),
+                        _ => return false,
+                    };
+                    str_pool.bufs[buf_id] = vec;
+                    buf[idx] = str_pool.buf_ptr(buf_id) as usize as i64;
+                }
+            }
         }
 
         // 4. Execute native loop code.
@@ -263,16 +294,34 @@ impl Vm {
         {
             let frame = &mut self.frames[fi];
             // Materialize any written `ValTy::Str` buffers BEFORE mutating `frame.slots`
-            // so aliasing string pointers stay valid throughout the copy.
+            // so aliasing read-only string pointers stay valid throughout the copy.
             let mut str_writes: SmallVec<[(usize, ZStr); 4]> = SmallVec::new();
+            let mut moved_back: SmallVec<[usize; 4]> = SmallVec::new();
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
                 if (write_mask & (1u64 << idx)) != 0 && ty == ValTy::Str {
                     let ptr = buf[idx] as usize as *const Vec<u8>;
                     if !ptr.is_null() {
-                        // SAFETY: `ptr` points to a live `ZStr` pinned in `frame.slots` or `oa.literals`.
-                        let bytes = unsafe { &*ptr };
-                        str_writes.push((php_slot as usize, ZStr::from_slice(bytes)));
+                        if let Some(buf_id) =
+                            cl.str_buf_slots.iter().enumerate().find_map(|(bid, _)| {
+                                (str_pool.buf_ptr(bid) as *const Vec<u8> == ptr).then_some(bid)
+                            })
+                        {
+                            let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
+                            moved_back.push(buf_id);
+                            str_writes.push((php_slot as usize, ZStr::new(owned)));
+                        } else {
+                            // SAFETY: `ptr` points to a live `ZStr` pinned in `frame.slots` or `oa.literals`.
+                            let bytes = unsafe { &*ptr };
+                            str_writes.push((php_slot as usize, ZStr::from_slice(bytes)));
+                        }
                     }
+                }
+            }
+            // Restore any live-in string slot moved into `str_pool` that wasn't part of `write_mask`.
+            for &(_, php_slot, buf_id) in &moved_str_slots {
+                if !moved_back.contains(&buf_id) {
+                    let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
+                    str_writes.push((php_slot, ZStr::new(owned)));
                 }
             }
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
@@ -516,6 +565,20 @@ impl Vm {
         }
 
         // 4. Execute native function.
+        let mut str_pool = JitStrPool::new(cf.str_buf_slots.len());
+        for (buf_id, &php_slot) in cf.str_buf_slots.iter().enumerate() {
+            if (php_slot as usize) < cf.param_tys.len()
+                && let Zval::Str(s) = &call.args[php_slot as usize]
+            {
+                str_pool.bufs[buf_id] = s.as_bytes().to_vec();
+                buf[php_slot as usize] = str_pool.buf_ptr(buf_id) as usize as i64;
+            }
+        }
+        let str_pool_ptr = if cf.str_buf_slots.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            &mut str_pool as *mut JitStrPool
+        };
         let this_ptr = call
             .this
             .as_ref()
@@ -525,6 +588,8 @@ impl Vm {
             self.timer.expired_flag_ptr(),
             oa.literals.as_ptr(),
             this_ptr,
+            str_pool_ptr,
+            self.precision,
             MAX_NATIVE_REC_DEPTH,
         );
         ctx.class_ids = cf.class_ids;
@@ -543,6 +608,28 @@ impl Vm {
 
         match ctx.status {
             STATUS_OK => {
+                let val = match cf.ret_ty {
+                    Some(ValTy::Scalar(ty)) => ty.decode_zval(raw_ret),
+                    Some(ValTy::Str) => {
+                        let ptr = raw_ret as usize as *const Vec<u8>;
+                        if ptr.is_null() {
+                            Zval::Str(ZStr::empty())
+                        } else if let Some(buf_id) =
+                            cf.str_buf_slots.iter().enumerate().find_map(|(bid, _)| {
+                                (str_pool.buf_ptr(bid) as *const Vec<u8> == ptr).then_some(bid)
+                            })
+                        {
+                            let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
+                            Zval::Str(ZStr::new(owned))
+                        } else {
+                            // SAFETY: `ptr` points to a live `ZStr` in `call.args` or `oa.literals`
+                            // (materialized BEFORE `call.args.clear()`!).
+                            let bytes = unsafe { &*ptr };
+                            Zval::Str(ZStr::from_slice(bytes))
+                        }
+                    }
+                    Some(_) | None => Zval::Null,
+                };
                 call.args.clear();
                 call.this = None;
                 if self.timer.armed() && self.timer.expired() {
@@ -555,10 +642,6 @@ impl Vm {
                         return Some(None);
                     }
                 }
-                let val = match cf.ret_ty {
-                    Some(ty) => ty.decode_zval(raw_ret),
-                    None => Zval::Null,
-                };
                 if nested {
                     Some(Some(val))
                 } else {
@@ -578,9 +661,18 @@ impl Vm {
                     if (valid_mask & (1u64 << idx)) != 0 && ty == ValTy::Str {
                         let ptr = buf[idx] as usize as *const Vec<u8>;
                         if !ptr.is_null() {
-                            // SAFETY: `ptr` points to a live `ZStr` pinned in `slots` or `oa.literals`.
-                            let bytes = unsafe { &*ptr };
-                            str_writes.push((php_slot as usize, ZStr::from_slice(bytes)));
+                            if let Some(buf_id) =
+                                cf.str_buf_slots.iter().enumerate().find_map(|(bid, _)| {
+                                    (str_pool.buf_ptr(bid) as *const Vec<u8> == ptr).then_some(bid)
+                                })
+                            {
+                                let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
+                                str_writes.push((php_slot as usize, ZStr::new(owned)));
+                            } else {
+                                // SAFETY: `ptr` points to a live `ZStr` pinned in `slots` or `oa.literals`.
+                                let bytes = unsafe { &*ptr };
+                                str_writes.push((php_slot as usize, ZStr::from_slice(bytes)));
+                            }
                         }
                     }
                 }
