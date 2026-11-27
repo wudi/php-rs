@@ -226,25 +226,23 @@ impl CronExpr {
 
     /// Compute the next UTC Unix timestamp strictly after `now_unix_secs` matching this cron.
     pub fn next_timestamp_after(&self, now_unix_secs: i64) -> Option<i64> {
-        let mut ts = (now_unix_secs.div_euclid(60) + 1) * 60;
+        let mut ts = now_unix_secs
+            .div_euclid(60)
+            .checked_add(1)?
+            .checked_mul(60)?;
         // Scan up to 4 years (covers leap-year Feb 29 schedules).
-        let max_ts = ts + 4 * 366 * 86_400;
+        let max_ts = ts.checked_add(4 * 366 * 86_400)?;
         while ts <= max_ts {
-            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-            let t = ts as libc::time_t;
-            let ok = unsafe { libc::gmtime_r(&t, &mut tm) };
-            if ok.is_null() {
-                return None;
-            }
-            let mon = (tm.tm_mon + 1) as u32;
-            let dom = tm.tm_mday as u32;
-            let dow = tm.tm_wday as u32;
-            let hour = tm.tm_hour as u32;
-            let min = tm.tm_min as u32;
+            let utc = time::OffsetDateTime::from_unix_timestamp(ts).ok()?;
+            let mon = utc.month() as u32;
+            let dom = u32::from(utc.day());
+            let dow = u32::from(utc.weekday().number_days_from_sunday());
+            let hour = u32::from(utc.hour());
+            let min = u32::from(utc.minute());
 
             if (self.months & (1u16 << mon)) == 0 {
                 // Skip ahead to 00:00 of the next day (quickly crosses non-matching months).
-                ts += (24 - hour as i64) * 3600 - (min as i64) * 60;
+                ts = ts.checked_add((24 - hour as i64) * 3600 - (min as i64) * 60)?;
                 continue;
             }
             let dom_match = (self.doms & (1u32 << dom)) != 0;
@@ -255,15 +253,15 @@ impl CronExpr {
                 dom_match && dow_match
             };
             if !day_match {
-                ts += (24 - hour as i64) * 3600 - (min as i64) * 60;
+                ts = ts.checked_add((24 - hour as i64) * 3600 - (min as i64) * 60)?;
                 continue;
             }
             if (self.hours & (1u32 << hour)) == 0 {
-                ts += (60 - min as i64) * 60;
+                ts = ts.checked_add((60 - min as i64) * 60)?;
                 continue;
             }
             if (self.minutes & (1u64 << min)) == 0 {
-                ts += 60;
+                ts = ts.checked_add(60)?;
                 continue;
             }
             return Some(ts);
@@ -1581,7 +1579,7 @@ fn parse_schedule_options(vm: &mut Vm, arr: &ZArray) -> Option<ScheduleOptions> 
         ..Default::default()
     };
     for (k, v) in arr.iter() {
-        let Key::Str(ks) = k else {
+        let Key::Str(ks) = &*k else {
             continue;
         };
         let dv = v.deref();
@@ -1610,11 +1608,11 @@ fn parse_schedule_options(vm: &mut Vm, arr: &ZArray) -> Option<ScheduleOptions> 
     Some(opts)
 }
 
-fn fn_task_schedule(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_task_schedule(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(queue) = require_queue(vm) else {
         return Zval::Bool(false);
     };
-    let name = match args.first().map(Zval::deref) {
+    let name = match args.deref_value(0) {
         Some(Zval::Str(s)) => s.to_string_lossy(),
         _ => {
             vm.throw_error(
@@ -1632,7 +1630,7 @@ fn fn_task_schedule(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
 
-    let target = match args.get(1).map(Zval::deref) {
+    let target = match args.deref_value(1) {
         Some(Zval::Str(s)) => s.to_string_lossy(),
         _ => {
             vm.throw_error(
@@ -1655,7 +1653,7 @@ fn fn_task_schedule(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
 
-    let (spec, spec_text) = match args.get(2).map(Zval::deref) {
+    let (spec, spec_text) = match args.deref_value(2) {
         Some(Zval::Long(ms)) => {
             if ms < MIN_SCHEDULE_INTERVAL_MS as i64 {
                 vm.throw_error(
@@ -1687,8 +1685,8 @@ fn fn_task_schedule(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     };
 
-    let payload = match args.get(3) {
-        Some(v) => match SharedVal::from_zval(v) {
+    let payload = if has_arg(args, 3) {
+        match SharedVal::from_zval(&arg(args, 3)) {
             Ok(sv) => sv,
             Err(msg) => {
                 vm.throw_error(
@@ -1697,11 +1695,12 @@ fn fn_task_schedule(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 );
                 return Zval::Bool(false);
             }
-        },
-        None => SharedVal::Null,
+        }
+    } else {
+        SharedVal::Null
     };
 
-    let opts = match args.get(4).map(Zval::deref) {
+    let opts = match args.deref_value(4) {
         Some(Zval::Arr(arr)) => match parse_schedule_options(vm, &arr) {
             Some(o) => o,
             None => return Zval::Bool(false),
@@ -1725,11 +1724,11 @@ fn fn_task_schedule(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn fn_task_unschedule(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_task_unschedule(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(queue) = require_queue(vm) else {
         return Zval::Bool(false);
     };
-    let name = match args.first().map(Zval::deref) {
+    let name = match args.deref_value(0) {
         Some(Zval::Str(s)) => s.to_string_lossy(),
         _ => {
             vm.throw_error(
@@ -1742,7 +1741,7 @@ fn fn_task_unschedule(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Bool(queue.unschedule(&name))
 }
 
-fn fn_task_schedules(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn fn_task_schedules(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(queue) = require_queue(vm) else {
         return Zval::Null;
     };
@@ -1791,6 +1790,21 @@ fn fn_task_schedules(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cron_calendar_handles_pre_epoch_leap_days_and_timestamp_bounds() {
+        let hourly = CronExpr::parse("0 * * * *").unwrap();
+        assert_eq!(hourly.next_timestamp_after(-1), Some(0));
+        let sunday = CronExpr::parse("0 0 * * 0").unwrap();
+        assert_eq!(sunday.next_timestamp_after(-86400), Some(259200));
+        let leap = CronExpr::parse("0 0 29 2 *").unwrap();
+        assert_eq!(leap.next_timestamp_after(1767225600), Some(1835395200));
+        let either = CronExpr::parse("0 0 1 * 0").unwrap();
+        assert_eq!(either.next_timestamp_after(1767225600), Some(1767484800));
+        for bound in [i64::MIN, i64::MAX - 120, i64::MAX] {
+            assert_eq!(hourly.next_timestamp_after(bound), None);
+        }
+    }
 
     #[test]
     fn cron_parser_and_next_timestamp_utc() {

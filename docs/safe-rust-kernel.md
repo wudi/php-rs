@@ -4759,6 +4759,16 @@ Before fresh Linux/performance gates, master advances again to 50c99d5f's recurr
 scheduler. These stage55-final macOS artifacts certify 4dfbc18c-based code only;
 they are not Linux or performance results for the next integrated source.
 
+#### Recurring scheduler integration
+
+Replaying 50c99d5f retains interval/cron scheduling, preload deduplication,
+overlap control, finite run counts and metrics. Its three new handlers use
+owned Arguments and array versions. UTC calendar conversion uses the existing
+locked time crate through its checked timestamp API, with checked minute/scan
+arithmetic; the task module continues to forbid unsafe code. The calendar tests
+cover UTC boundaries, Sunday numbering, leap days, DOM/DOW matching and rejected
+unrepresentable timestamps. This introduces no new C shim or raw Rust pointer.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin
