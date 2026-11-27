@@ -111,8 +111,14 @@ pub fn register_symbols(builder: &mut JITBuilder) {
         phprs_jit_assoc_set_bool as *const u8,
     );
     builder.symbol("phprs_jit_assoc_isset", phprs_jit_assoc_isset as *const u8);
+    builder.symbol("phprs_jit_str_length", phprs_jit_str_length as *const u8);
+    builder.symbol("phprs_jit_str_first", phprs_jit_str_first as *const u8);
+    builder.symbol("phprs_jit_str_truthy", phprs_jit_str_truthy as *const u8);
     // Tier-7 mutable string buffer, Concat, Rope, and (string) cast helpers
-    builder.symbol("phprs_jit_str_buf_ptr", phprs_jit_str_buf_ptr as *const u8);
+    builder.symbol(
+        "phprs_jit_str_buf_word",
+        phprs_jit_str_buf_word as *const u8,
+    );
     builder.symbol(
         "phprs_jit_str_reset_str",
         phprs_jit_str_reset_str as *const u8,
@@ -145,42 +151,6 @@ pub fn register_symbols(builder: &mut JITBuilder) {
         "phprs_jit_str_append_bool",
         phprs_jit_str_append_bool as *const u8,
     );
-    // Tier-9 packed-array push, array_key_exists, and array_sum helpers
-    builder.symbol(
-        "phprs_jit_arr_push_int",
-        phprs_jit_arr_push_int as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_arr_push_float",
-        phprs_jit_arr_push_float as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_arr_push_bool",
-        phprs_jit_arr_push_bool as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_arr_key_exists_str",
-        phprs_jit_arr_key_exists_str as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_arr_key_exists_int",
-        phprs_jit_arr_key_exists_int as *const u8,
-    );
-    builder.symbol("phprs_jit_arr_sum_int", phprs_jit_arr_sum_int as *const u8);
-    builder.symbol(
-        "phprs_jit_arr_sum_float",
-        phprs_jit_arr_sum_float as *const u8,
-    );
-    // Tier-10 string object properties and framework-hot string intrinsics
-    builder.symbol("phprs_jit_obj_get_str", phprs_jit_obj_get_str as *const u8);
-    builder.symbol("phprs_jit_strspn", phprs_jit_strspn as *const u8);
-    builder.symbol("phprs_jit_strcspn", phprs_jit_strcspn as *const u8);
-    builder.symbol(
-        "phprs_jit_substr_count",
-        phprs_jit_substr_count as *const u8,
-    );
-    // Tier-11 Hybrid JIT VM callouts
-    super::hybrid::register_symbols(builder);
 }
 
 #[inline]
@@ -452,94 +422,6 @@ pub unsafe extern "C" fn phprs_jit_arr_set_bool(arr: *mut ZArray, idx: i64, val:
     1
 }
 
-/// Append `$arr[] = Long(val)` onto a dense packed `ZArray` (0 = ok, 1 = deopt).
-pub unsafe extern "C" fn phprs_jit_arr_push_int(arr: *mut ZArray, val: i64) -> u32 {
-    if crate::mem::overflow_pending() {
-        return 1;
-    }
-    // SAFETY: caller separated `Rc<ZArray>` via `Rc::make_mut` before entering JIT.
-    if unsafe { (*arr).jit_packed_push(Zval::Long(val)) } {
-        0
-    } else {
-        1
-    }
-}
-
-/// Append `$arr[] = Double(val)` onto a dense packed `ZArray` (0 = ok, 1 = deopt).
-pub unsafe extern "C" fn phprs_jit_arr_push_float(arr: *mut ZArray, val: f64) -> u32 {
-    if crate::mem::overflow_pending() {
-        return 1;
-    }
-    // SAFETY: caller separated `Rc<ZArray>` via `Rc::make_mut` before entering JIT.
-    if unsafe { (*arr).jit_packed_push(Zval::Double(val)) } {
-        0
-    } else {
-        1
-    }
-}
-
-/// Append `$arr[] = Bool(val)` onto a dense packed `ZArray` (0 = ok, 1 = deopt).
-pub unsafe extern "C" fn phprs_jit_arr_push_bool(arr: *mut ZArray, val: u8) -> u32 {
-    if crate::mem::overflow_pending() {
-        return 1;
-    }
-    // SAFETY: caller separated `Rc<ZArray>` via `Rc::make_mut` before entering JIT.
-    if unsafe { (*arr).jit_packed_push(Zval::Bool(val != 0)) } {
-        0
-    } else {
-        1
-    }
-}
-
-/// `array_key_exists(string $key, array $arr)` (handles canonical numeric strings).
-pub unsafe extern "C" fn phprs_jit_arr_key_exists_str(
-    key: *const Vec<u8>,
-    arr: *const ZArray,
-) -> u8 {
-    // SAFETY: `key` and `arr` are live pinned buffers across the JIT call.
-    let (bytes, a) = unsafe { ((*key).as_slice(), &*arr) };
-    if let Some(n) = crate::array::numeric_key(bytes) {
-        a.get_int(n).is_some() as u8
-    } else {
-        a.get_str(bytes).is_some() as u8
-    }
-}
-
-/// `array_key_exists(int $key, array $arr)` for a packed `ZArray`.
-pub unsafe extern "C" fn phprs_jit_arr_key_exists_int(idx: i64, arr: *const ZArray) -> u8 {
-    if idx >= 0 {
-        // SAFETY: `arr` is pinned across the JIT call.
-        if let Some(v) = unsafe { (*arr).jit_packed_get(idx as usize) } {
-            return (!v.is_undef()) as u8;
-        }
-    }
-    0
-}
-
-/// `array_sum($arr)` over a packed `int[]` (deopts on non-int element or overflow).
-pub unsafe extern "C" fn phprs_jit_arr_sum_int(arr: *const ZArray, ctx: *mut JitCtx) -> i64 {
-    // SAFETY: `arr` is pinned across the JIT call.
-    if let Some(sum) = unsafe { (*arr).jit_packed_sum_int() } {
-        return sum;
-    }
-    unsafe {
-        (*ctx).status = STATUS_DEOPT;
-    }
-    0
-}
-
-/// `array_sum($arr)` over a non-empty packed `float[]` (deopts on empty/non-float).
-pub unsafe extern "C" fn phprs_jit_arr_sum_float(arr: *const ZArray, ctx: *mut JitCtx) -> f64 {
-    // SAFETY: `arr` is pinned across the JIT call.
-    if let Some(sum) = unsafe { (*arr).jit_packed_sum_float() } {
-        return sum;
-    }
-    unsafe {
-        (*ctx).status = STATUS_DEOPT;
-    }
-    0.0
-}
-
 #[inline]
 fn obj_slot_safe(obj: &ZObject, class_id: u32, slot: u32) -> bool {
     if obj.ce.id != class_id || (obj.flags.get() & OBJ_UNSAFE_FLAGS) != 0 {
@@ -615,124 +497,6 @@ pub unsafe extern "C" fn phprs_jit_obj_get_bool(
         (*ctx).status = STATUS_DEOPT;
     }
     0
-}
-
-/// Read declared `ZObject` property slot expecting `Zval::Str`, returning its pinned buffer ptr.
-pub unsafe extern "C" fn phprs_jit_obj_get_str(
-    obj: *const ZObject,
-    class_id: u32,
-    slot: u32,
-    ctx: *mut JitCtx,
-) -> *const Vec<u8> {
-    // SAFETY: `obj` points to a live `ZObject` pinned in a VM frame slot.
-    let o = unsafe { &*obj };
-    if obj_slot_safe(o, class_id, slot)
-        && let Ok(props) = o.props.try_borrow()
-        && let Some(Zval::Str(s)) = props.get(slot as usize)
-    {
-        return s.as_vec_ptr();
-    }
-    // SAFETY: `ctx` is a valid stack-allocated `JitCtx`.
-    unsafe {
-        (*ctx).status = STATUS_DEOPT;
-    }
-    std::ptr::null()
-}
-
-/// `strspn(string $s, string $mask, int $offset = 0)` — Tier-10 native helper.
-pub unsafe extern "C" fn phprs_jit_strspn(
-    s: *const Vec<u8>,
-    mask: *const Vec<u8>,
-    offset: i64,
-) -> i64 {
-    // SAFETY: `s` and `mask` point to live pinned `ZStr` buffers.
-    let (bytes, mask_bytes) = unsafe { ((*s).as_slice(), (*mask).as_slice()) };
-    let len = bytes.len();
-    let start = if offset < 0 {
-        (len as i64).saturating_add(offset).max(0) as usize
-    } else if (offset as usize) >= len {
-        return 0;
-    } else {
-        offset as usize
-    };
-    let mut table = [false; 256];
-    for &b in mask_bytes {
-        table[b as usize] = true;
-    }
-    let mut n = 0usize;
-    for &b in &bytes[start..] {
-        if !table[b as usize] {
-            break;
-        }
-        n += 1;
-    }
-    n as i64
-}
-
-/// `strcspn(string $s, string $mask, int $offset = 0)` — Tier-10 native helper.
-pub unsafe extern "C" fn phprs_jit_strcspn(
-    s: *const Vec<u8>,
-    mask: *const Vec<u8>,
-    offset: i64,
-) -> i64 {
-    // SAFETY: `s` and `mask` point to live pinned `ZStr` buffers.
-    let (bytes, mask_bytes) = unsafe { ((*s).as_slice(), (*mask).as_slice()) };
-    let len = bytes.len();
-    let start = if offset < 0 {
-        (len as i64).saturating_add(offset).max(0) as usize
-    } else if (offset as usize) >= len {
-        return 0;
-    } else {
-        offset as usize
-    };
-    let mut table = [false; 256];
-    for &b in mask_bytes {
-        table[b as usize] = true;
-    }
-    let mut n = 0usize;
-    for &b in &bytes[start..] {
-        if table[b as usize] {
-            break;
-        }
-        n += 1;
-    }
-    n as i64
-}
-
-/// `substr_count(string $haystack, string $needle)` (deopts on empty needle for ValueError).
-pub unsafe extern "C" fn phprs_jit_substr_count(
-    hay: *const Vec<u8>,
-    needle: *const Vec<u8>,
-    ctx: *mut JitCtx,
-) -> i64 {
-    // SAFETY: `hay` and `needle` point to live pinned `ZStr` buffers.
-    let (h, n) = unsafe { ((*hay).as_slice(), (*needle).as_slice()) };
-    if n.is_empty() {
-        unsafe {
-            (*ctx).status = STATUS_DEOPT;
-        }
-        return 0;
-    }
-    if n.len() > h.len() {
-        return 0;
-    }
-    if n.len() == 1 {
-        let target = n[0];
-        return h.iter().filter(|&&b| b == target).count() as i64;
-    }
-    let mut count = 0i64;
-    let mut pos = 0usize;
-    let first = n[0];
-    let limit = h.len() - n.len();
-    while pos <= limit {
-        if h[pos] == first && h[pos..pos + n.len()] == *n {
-            count += 1;
-            pos += n.len();
-        } else {
-            pos += 1;
-        }
-    }
-    count
 }
 
 /// Write declared `ZObject` property slot with `Zval::Long(val)` (0 = ok, 1 = deopt).
@@ -816,147 +580,67 @@ pub unsafe extern "C" fn phprs_jit_obj_add_int(
     1
 }
 
-// ---- Tier-7 mutable string buffer / Concat / Rope / (string) cast helpers ----------------------
+// ---- Checked execution-local mutable string words ----------------------------
 
-#[inline]
-fn append_i64_decimal(dst: &mut Vec<u8>, val: i64) {
-    let mut tmp = [0u8; 24];
-    let mut pos = tmp.len();
-    let neg = val < 0;
-    let mut u = val.unsigned_abs();
-    loop {
-        pos -= 1;
-        tmp[pos] = b'0' + (u % 10) as u8;
-        u /= 10;
-        if u == 0 {
-            break;
-        }
-    }
-    if neg {
-        pos -= 1;
-        tmp[pos] = b'-';
-    }
-    dst.extend_from_slice(&tmp[pos..]);
+pub extern "C" fn phprs_jit_str_buf_word(id: u32) -> i64 {
+    super::string_owner::buffer_word(id as usize).unwrap_or(0)
 }
-
-/// Fetch the stable `*mut Vec<u8>` pointer for owned buffer slot `buf_id` in `ctx.str_pool`.
-pub unsafe extern "C" fn phprs_jit_str_buf_ptr(buf_id: u32, ctx: *mut JitCtx) -> *mut Vec<u8> {
-    // SAFETY: `ctx.str_pool` points to a live `ScopedStrPool` with `buf_id < init_len`.
-    unsafe { super::JitStrPool::buf_ptr_raw((*ctx).str_pool, buf_id as usize) }
+pub extern "C" fn phprs_jit_str_length(word: i64) -> i64 {
+    super::string_owner::with_bytes(word, |bytes| bytes.len() as i64).unwrap_or(-1)
 }
-
-/// Overwrite `dst` with a copy of `src` (handles aliasing `dst == src`; returns 1 on OOM pending).
-pub unsafe extern "C" fn phprs_jit_str_reset_str(dst: *mut Vec<u8>, src: *const Vec<u8>) -> u32 {
+pub extern "C" fn phprs_jit_str_first(word: i64) -> i64 {
+    super::string_owner::with_bytes(word, |bytes| {
+        bytes.first().copied().map(i64::from).unwrap_or(0)
+    })
+    .unwrap_or(-1)
+}
+pub extern "C" fn phprs_jit_str_truthy(word: i64) -> u8 {
+    super::string_owner::with_bytes(word, |bytes| (!bytes.is_empty() && bytes != b"0") as u8)
+        .unwrap_or(2)
+}
+fn update_bytes(dst: i64, bytes: &[u8], reset: bool) -> u32 {
     if crate::mem::overflow_pending() {
         return 1;
     }
-    if std::ptr::eq(dst, src) {
-        return 0;
-    }
-    // SAFETY: `dst` is an exclusive `JitStrPool` buffer and `src` is a live pinned string buffer.
-    let (d, s) = unsafe { (&mut *dst, &*src) };
-    d.clear();
-    d.extend_from_slice(s.as_slice());
-    0
+    super::string_owner::write_bytes(dst, bytes, reset).is_none() as u32
 }
-
-/// Overwrite `dst` with decimal ASCII representation of `val` (zero allocation).
-pub unsafe extern "C" fn phprs_jit_str_reset_int(dst: *mut Vec<u8>, val: i64) -> u32 {
+fn update_string(dst: i64, src: i64, reset: bool) -> u32 {
     if crate::mem::overflow_pending() {
         return 1;
     }
-    // SAFETY: `dst` is an exclusive `JitStrPool` buffer.
-    let d = unsafe { &mut *dst };
-    d.clear();
-    append_i64_decimal(d, val);
-    0
+    super::string_owner::write_string(dst, src, reset).is_none() as u32
 }
-
-/// Overwrite `dst` with PHP `format_double_prec(val, ctx.precision)` (deopts on NaN before mutating).
-pub unsafe extern "C" fn phprs_jit_str_reset_float(
-    dst: *mut Vec<u8>,
-    val: f64,
-    ctx: *mut JitCtx,
-) -> u32 {
+fn update_float(dst: i64, val: f64, reset: bool) -> u32 {
     if val.is_nan() || crate::mem::overflow_pending() {
         return 1;
     }
-    // SAFETY: `dst` is an exclusive `JitStrPool` buffer and `ctx` is valid.
-    let (d, prec) = unsafe { (&mut *dst, (*ctx).precision) };
-    d.clear();
-    let formatted = crate::vm::fmt::format_double_prec(val, prec);
-    d.extend_from_slice(formatted.as_bytes());
-    0
-}
-
-/// Overwrite `dst` with PHP bool-to-string (`""` or `"1"`).
-pub unsafe extern "C" fn phprs_jit_str_reset_bool(dst: *mut Vec<u8>, val: u8) -> u32 {
-    if crate::mem::overflow_pending() {
+    let Some(precision) = super::string_owner::precision() else {
         return 1;
-    }
-    // SAFETY: `dst` is an exclusive `JitStrPool` buffer.
-    let d = unsafe { &mut *dst };
-    d.clear();
-    if val != 0 {
-        d.push(b'1');
-    }
-    0
+    };
+    let formatted = crate::vm::fmt::format_double_prec(val, precision);
+    update_bytes(dst, formatted.as_bytes(), reset)
 }
-
-/// Append `src` bytes onto `dst` (handles self-append `$s .= $s` safely).
-pub unsafe extern "C" fn phprs_jit_str_append_str(dst: *mut Vec<u8>, src: *const Vec<u8>) -> u32 {
-    if crate::mem::overflow_pending() {
-        return 1;
-    }
-    if std::ptr::eq(dst, src) {
-        // SAFETY: `dst` is an exclusive `JitStrPool` buffer.
-        let d = unsafe { &mut *dst };
-        let n = d.len();
-        d.extend_from_within(..n);
-        return 0;
-    }
-    // SAFETY: `dst` and `src` do not alias; `src` is pinned across the call.
-    let (d, s) = unsafe { (&mut *dst, &*src) };
-    d.extend_from_slice(s.as_slice());
-    0
+pub extern "C" fn phprs_jit_str_reset_str(dst: i64, src: i64) -> u32 {
+    update_string(dst, src, true)
 }
-
-/// Append decimal ASCII integer onto `dst` (zero allocation).
-pub unsafe extern "C" fn phprs_jit_str_append_int(dst: *mut Vec<u8>, val: i64) -> u32 {
-    if crate::mem::overflow_pending() {
-        return 1;
-    }
-    // SAFETY: `dst` is an exclusive `JitStrPool` buffer.
-    let d = unsafe { &mut *dst };
-    append_i64_decimal(d, val);
-    0
+pub extern "C" fn phprs_jit_str_append_str(dst: i64, src: i64) -> u32 {
+    update_string(dst, src, false)
 }
-
-/// Append PHP float-to-string onto `dst` (deopts on NaN before mutating).
-pub unsafe extern "C" fn phprs_jit_str_append_float(
-    dst: *mut Vec<u8>,
-    val: f64,
-    ctx: *mut JitCtx,
-) -> u32 {
-    if val.is_nan() || crate::mem::overflow_pending() {
-        return 1;
-    }
-    // SAFETY: `dst` is an exclusive `JitStrPool` buffer and `ctx` is valid.
-    let (d, prec) = unsafe { (&mut *dst, (*ctx).precision) };
-    let formatted = crate::vm::fmt::format_double_prec(val, prec);
-    d.extend_from_slice(formatted.as_bytes());
-    0
+pub extern "C" fn phprs_jit_str_reset_int(dst: i64, val: i64) -> u32 {
+    update_bytes(dst, itoa::Buffer::new().format(val).as_bytes(), true)
 }
-
-/// Append PHP bool-to-string (`""` or `"1"`) onto `dst`.
-pub unsafe extern "C" fn phprs_jit_str_append_bool(dst: *mut Vec<u8>, val: u8) -> u32 {
-    if crate::mem::overflow_pending() {
-        return 1;
-    }
-    // SAFETY: `dst` is an exclusive `JitStrPool` buffer.
-    let d = unsafe { &mut *dst };
-    if val != 0 {
-        d.push(b'1');
-    }
-    0
+pub extern "C" fn phprs_jit_str_append_int(dst: i64, val: i64) -> u32 {
+    update_bytes(dst, itoa::Buffer::new().format(val).as_bytes(), false)
+}
+pub extern "C" fn phprs_jit_str_reset_float(dst: i64, val: f64) -> u32 {
+    update_float(dst, val, true)
+}
+pub extern "C" fn phprs_jit_str_append_float(dst: i64, val: f64) -> u32 {
+    update_float(dst, val, false)
+}
+pub extern "C" fn phprs_jit_str_reset_bool(dst: i64, val: u8) -> u32 {
+    update_bytes(dst, if val != 0 { b"1" } else { b"" }, true)
+}
+pub extern "C" fn phprs_jit_str_append_bool(dst: i64, val: u8) -> u32 {
+    update_bytes(dst, if val != 0 { b"1" } else { b"" }, false)
 }

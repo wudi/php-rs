@@ -13,7 +13,7 @@ use crate::zval::{ZStr, Zval};
 
 use super::{
     CompiledFunc, CompiledLoop, FUNC_JIT_THRESHOLD, FuncJitState, JitCtx, JitIterBuf, JitRuntime,
-    JitStrPool, LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS, STATUS_DEOPT,
+    LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS, STATUS_DEOPT,
     STATUS_FALLBACK_ENTRY, STATUS_OK, ValTy,
 };
 
@@ -165,7 +165,11 @@ impl Vm {
             .as_ref()
             .map_or(std::ptr::null(), |o| &**o as *const crate::object::ZObject);
         let strings = if cl.uses_string_owners {
-            let Some(scope) = super::string_owner::Scope::enter(&oa.literals) else {
+            let Some(scope) = super::string_owner::Scope::enter_mutable(
+                &oa.literals,
+                cl.str_buf_slots.len(),
+                self.precision,
+            ) else {
                 return false;
             };
             Some(scope)
@@ -173,18 +177,10 @@ impl Vm {
             None
         };
         let mut buf = [0i64; MAX_JIT_SLOTS];
-        let mut str_pool = JitStrPool::new(cl.total_str_bufs);
-        let str_pool_ptr = if cl.total_str_bufs == 0 {
-            std::ptr::null_mut()
-        } else {
-            &mut str_pool as *mut JitStrPool
-        };
         let mut ctx = JitCtx::new(
             crate::builtins::pcntl::interrupt_flag_ptr(),
             self.timer.expired_flag_ptr(),
             this_ptr,
-            str_pool_ptr,
-            self.precision,
             0,
         );
         ctx.class_ids = cl.class_ids;
@@ -258,6 +254,9 @@ impl Vm {
                             let Zval::Str(s) = val else {
                                 return false;
                             };
+                            if cl.str_buf_slots.binary_search(&php_slot).is_ok() {
+                                continue;
+                            }
                             let Some(summary) =
                                 super::string_owner::entry_word(s, cl.uses_string_owners)
                             else {
@@ -288,26 +287,42 @@ impl Vm {
                     buf[idx] = ptr as i64;
                 }
             }
-            // Seed exclusive mutable `JitStrPool` buffers for live-in `str_buf_slots` (zero-copy move when unique!).
-            for (buf_id, &php_slot) in cl.str_buf_slots.iter().enumerate() {
-                if let Some(idx) = cl.slots.iter().position(|&(s, _)| s == php_slot)
-                    && (cl.live_in_mask & (1u64 << idx)) != 0
+            // Finish all guards before moving any live PHP owner into the scope.
+            for &php_slot in &cl.str_buf_slots {
+                if let Some(idx) = cl.slots.iter().position(|&(slot, _)| slot == php_slot)
+                    && cl.live_in_mask & (1u64 << idx) != 0
+                    && !matches!(slots.get(php_slot as usize), Some(Zval::Str(_)))
                 {
-                    let vec = match &slots[php_slot as usize] {
-                        Zval::Str(s) if !s.is_interned() && s.rc_count() == 1 => {
-                            let Zval::Str(owned) =
-                                std::mem::replace(&mut slots[php_slot as usize], Zval::Undef)
-                            else {
-                                unreachable!()
-                            };
-                            moved_str_slots.push((idx, php_slot as usize, buf_id));
-                            owned.into_vec()
-                        }
-                        Zval::Str(s) => s.as_bytes().to_vec(),
-                        _ => return false,
+                    return false;
+                }
+            }
+            for (id, &php_slot) in cl.str_buf_slots.iter().enumerate() {
+                if let Some(idx) = cl.slots.iter().position(|&(slot, _)| slot == php_slot)
+                    && cl.live_in_mask & (1u64 << idx) != 0
+                {
+                    let Zval::Str(value) =
+                        std::mem::replace(&mut slots[php_slot as usize], Zval::Undef)
+                    else {
+                        unreachable!()
                     };
-                    str_pool.bufs[buf_id] = vec;
-                    buf[idx] = str_pool.buf_ptr(buf_id) as usize as i64;
+                    match super::string_owner::seed_buffer(id, value) {
+                        Ok(word) => buf[idx] = word,
+                        Err(value) => {
+                            slots[php_slot as usize] = Zval::Str(value);
+                            for &(_, slot, old_id) in &moved_str_slots {
+                                slots[slot] = Zval::Str(
+                                    super::string_owner::value((old_id + 1) as i64)
+                                        .expect("admitted buffer"),
+                                );
+                            }
+                            return false;
+                        }
+                    }
+                    if moved_str_slots.len() == moved_str_slots.capacity() {
+                        let _metadata = crate::mem::pause();
+                        moved_str_slots.reserve(1);
+                    }
+                    moved_str_slots.push((idx, php_slot as usize, id));
                 }
             }
         }
@@ -336,7 +351,6 @@ impl Vm {
             // Recover owned handles before replacing slots. No string payload
             // is copied and aliases retain their original header/flags.
             let mut str_writes: SmallVec<[(usize, ZStr); 4]> = SmallVec::new();
-            let mut moved_back: SmallVec<[usize; 4]> = SmallVec::new();
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
                 if cl.uses_string_owners && (write_mask & (1u64 << idx)) != 0 && ty == ValTy::Str {
                     if let Some(value) = super::string_owner::value(buf[idx]) {
@@ -348,11 +362,17 @@ impl Vm {
                     }
                 }
             }
-            // Restore any live-in string slot moved into `str_pool` that wasn't part of `write_mask`.
-            for &(_, php_slot, buf_id) in &moved_str_slots {
-                if !moved_back.contains(&buf_id) {
-                    let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
-                    str_writes.push((php_slot, ZStr::new(owned)));
+            // A moved live-in owner must also return on exits before its first write.
+            for &(idx, php_slot, id) in &moved_str_slots {
+                if write_mask & (1u64 << idx) == 0 {
+                    if str_writes.len() == str_writes.capacity() {
+                        let _metadata = crate::mem::pause();
+                        str_writes.reserve(1);
+                    }
+                    str_writes.push((
+                        php_slot,
+                        super::string_owner::value((id + 1) as i64).expect("admitted buffer"),
+                    ));
                 }
             }
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
@@ -543,7 +563,11 @@ impl Vm {
         }
 
         let strings = if cf.uses_string_owners {
-            Some(super::string_owner::Scope::enter(&oa.literals)?)
+            Some(super::string_owner::Scope::enter_mutable(
+                &oa.literals,
+                cf.str_buf_slots.len(),
+                self.precision,
+            )?)
         } else {
             None
         };
@@ -574,7 +598,9 @@ impl Vm {
                     let Zval::Str(s) = a else {
                         return None;
                     };
-                    buf[i] = super::string_owner::entry_word(s, cf.uses_string_owners)?;
+                    if cf.str_buf_slots.binary_search(&(i as u32)).is_err() {
+                        buf[i] = super::string_owner::entry_word(s, cf.uses_string_owners)?;
+                    }
                 }
                 ValTy::Obj(expected_cid) => {
                     let Zval::Obj(o) = a else {
@@ -603,20 +629,33 @@ impl Vm {
         }
 
         // 4. Execute native function.
-        let mut str_pool = JitStrPool::new(cf.total_str_bufs);
-        for (buf_id, &php_slot) in cf.str_buf_slots.iter().enumerate() {
-            if (php_slot as usize) < cf.param_tys.len()
-                && let Zval::Str(s) = &call.args[php_slot as usize]
-            {
-                str_pool.bufs[buf_id] = s.as_bytes().to_vec();
-                buf[php_slot as usize] = str_pool.buf_ptr(buf_id) as usize as i64;
+        let mut moved_params: SmallVec<[(usize, usize); 4]> = SmallVec::new();
+        for (id, &php_slot) in cf.str_buf_slots.iter().enumerate() {
+            let slot = php_slot as usize;
+            if slot < cf.param_tys.len() && matches!(&call.args[slot], Zval::Str(_)) {
+                let Zval::Str(value) = std::mem::replace(&mut call.args[slot], Zval::Undef) else {
+                    unreachable!()
+                };
+                match super::string_owner::seed_buffer(id, value) {
+                    Ok(word) => buf[slot] = word,
+                    Err(value) => {
+                        call.args[slot] = Zval::Str(value);
+                        for &(old_slot, old_id) in &moved_params {
+                            call.args[old_slot] = Zval::Str(
+                                super::string_owner::value((old_id + 1) as i64)
+                                    .expect("admitted buffer"),
+                            );
+                        }
+                        return None;
+                    }
+                }
+                if moved_params.len() == moved_params.capacity() {
+                    let _metadata = crate::mem::pause();
+                    moved_params.reserve(1);
+                }
+                moved_params.push((slot, id));
             }
         }
-        let str_pool_ptr = if cf.total_str_bufs == 0 {
-            std::ptr::null_mut()
-        } else {
-            &mut str_pool as *mut JitStrPool
-        };
         let this_ptr = call
             .this
             .as_ref()
@@ -625,8 +664,6 @@ impl Vm {
             crate::builtins::pcntl::interrupt_flag_ptr(),
             self.timer.expired_flag_ptr(),
             this_ptr,
-            str_pool_ptr,
-            self.precision,
             MAX_NATIVE_REC_DEPTH,
         );
         ctx.class_ids = cf.class_ids;
@@ -648,24 +685,9 @@ impl Vm {
             STATUS_OK => {
                 let val = match cf.ret_ty {
                     Some(ValTy::Scalar(ty)) => ty.decode_zval(raw_ret),
-                    Some(ValTy::Str) => {
-                        let ptr = raw_ret as usize as *const Vec<u8>;
-                        if ptr.is_null() {
-                            Zval::Str(ZStr::empty())
-                        } else if let Some(buf_id) =
-                            cf.str_buf_slots.iter().enumerate().find_map(|(bid, _)| {
-                                (str_pool.buf_ptr(bid) as *const Vec<u8> == ptr).then_some(bid)
-                            })
-                        {
-                            let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
-                            Zval::Str(ZStr::new(owned))
-                        } else {
-                            // SAFETY: `ptr` points to a live `ZStr` in `call.args` or `oa.literals`
-                            // (materialized BEFORE `call.args.clear()`!).
-                            let bytes = unsafe { &*ptr };
-                            Zval::Str(ZStr::from_slice(bytes))
-                        }
-                    }
+                    Some(ValTy::Str) => Zval::Str(
+                        super::string_owner::value(raw_ret).expect("admitted native string result"),
+                    ),
                     Some(_) | None => Zval::Null,
                 };
                 drop(strings);
@@ -691,10 +713,20 @@ impl Vm {
                 }
             }
             STATUS_FALLBACK_ENTRY => {
+                for &(slot, id) in &moved_params {
+                    call.args[slot] = Zval::Str(
+                        super::string_owner::value((id + 1) as i64).expect("admitted buffer"),
+                    );
+                }
                 drop(strings);
                 None
             }
             STATUS_DEOPT => {
+                for &(slot, id) in &moved_params {
+                    call.args[slot] = Zval::Str(
+                        super::string_owner::value((id + 1) as i64).expect("admitted buffer"),
+                    );
+                }
                 let mut slots = std::mem::take(&mut call.args);
                 slots.resize_undef(oa.num_slots as usize);
                 let valid_mask = cf.valid_mask_for_ip(ctx.resume_ip);
@@ -896,6 +928,58 @@ var_dump($sum);
                 let (owned, observed) = crate::mem::accounting_comparison();
                 assert_eq!(owned, observed);
             }
+        }
+    }
+
+    #[test]
+    fn native_mutable_strings_restore_moved_parameters_and_return_owned_handles() {
+        for enabled in [false, true] {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(
+                vm.run_stdin_source(include_bytes!(
+                    "../../../../tests/cases/jit/owned_mutable_strings.php"
+                )),
+                0
+            );
+            assert_eq!(vm.take_output(), b"00ff307c00ff3000ff303a363a31\nAaBbCcDdEe\n00ff30:00ff\nDivision by zero\n00ff30\n");
+            if enabled {
+                for name in [
+                    b"mutable_checks".as_slice(),
+                    b"mutable_deopt",
+                    b"return_input",
+                    b"return_literal",
+                ] {
+                    let function = vm.functions.get(name).unwrap();
+                    let FuncBody::User(ops) = &function.body else {
+                        panic!("user function");
+                    };
+                    let jit = ops.jit.borrow();
+                    let FuncJitState::Compiled(compiled) = &jit.func else {
+                        panic!("native string function required: {name:?}");
+                    };
+                    assert_eq!(compiled.ret_ty, Some(ValTy::Str));
+                    assert!(compiled.uses_string_owners);
+                    if name == b"mutable_deopt" {
+                        assert!(compiled.str_buf_slots.len() >= 5);
+                    }
+                }
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert!(stats.func_entries > 0 && stats.deopts > 0, "{stats:?}");
+            }
+            #[cfg(feature = "heap-accounting-shadow")]
+            assert_eq!(
+                crate::mem::accounting_comparison().0,
+                crate::mem::accounting_comparison().1
+            );
+            drop(vm);
+            #[cfg(feature = "heap-accounting-shadow")]
+            assert_eq!(
+                crate::mem::accounting_comparison().0,
+                crate::mem::accounting_comparison().1
+            );
         }
     }
 

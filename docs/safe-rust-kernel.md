@@ -4728,6 +4728,28 @@ code only. Before new performance/RSS measurements, master advances to
 4dfbc18c (Tier-7 mutable/returned strings), requiring another ownership migration
 and fresh builds. No performance-neutrality claim is made for checkpoint 54.
 
+#### Tier-7 mutable and returned strings through owned words
+
+The 4dfbc18c rebase retains Concat, .=, rope, string casts and returned strings,
+but removes its JitStrPool, Vec pointers and string-pool/context pointer helpers.
+Mutable words use the otherwise invalid zero immutable-owner field and resolve
+through up to 16 execution-local ZStr owners. Safe ZStr/ByteBuffer mutation keeps
+PHP COW, overlap-safe self-append, byte-growth accounting and header provenance.
+Existing input owners move into the scope after all entry guards, and return
+before argument cleanup or interpreter callbacks; moved live-ins also restore
+on exits before their first write. Returned immutable strings retain their
+original headers and flags. No raw Vec or payload pointer crosses the native
+string ABI. Object/array/context pointers remain a separate unfinished boundary.
+
+Mutable length, first-byte and truth queries resolve current owners. Read-only
+inspection regions retain their scalar-summary fast path. Float formatting reads
+per-entry precision and rejects NaN before mutation. Recursive plan conversion,
+shared artifact binding and both cache keys preserve the new string-buffer slot
+layout and ValTy return type. All-target checks and the first 330 shadow tests
+pass; a further native five-parameter deopt/accounting test also passes. The 16
+JIT fixtures match the reference in both modes, with native Tier-7 execution and
+deopt observed. New full gates must certify this integrated source.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

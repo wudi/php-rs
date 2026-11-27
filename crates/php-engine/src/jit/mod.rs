@@ -44,7 +44,7 @@ pub const MAX_JIT_ITERS: usize = 4;
 /// Maximum number of distinct `ClassId`s bound via `JitCtx::class_ids` in a single JIT unit.
 pub const MAX_JIT_CLASSES: usize = 8;
 
-/// Maximum number of mutable string buffer slots owned by `JitStrPool` in a single JIT unit.
+/// Maximum number of mutable string buffer slots owned by execution-local string owners in a single JIT unit.
 pub const MAX_JIT_STR_BUFS: usize = 24;
 
 /// Maximum number of distinct inlined helper `OpArray::literals` slices bound per JIT unit.
@@ -242,31 +242,6 @@ impl Default for JitIterBuf {
     }
 }
 
-/// Per-invocation pool of owned mutable string buffers stored inline on the stack
-/// (`[Vec<u8>; MAX_JIT_STR_BUFS]` for zero-malloc creation and stable `*mut Vec<u8>`
-/// addresses across the native JIT call) used by Tier-7 `Concat`, `AssignOp(Concat)`,
-/// `RopeInit`, `RopeAdd`, and `(string)` casts.
-///
-/// Buffer byte storage allocates on the active PHP request heap (outside `mem::pause()`)
-/// so string growth is accounted identically in `memory_get_usage()` and `memory_limit`.
-pub struct JitStrPool {
-    pub bufs: [Vec<u8>; MAX_JIT_STR_BUFS],
-}
-
-impl JitStrPool {
-    #[inline]
-    pub fn new(_count: usize) -> Self {
-        Self {
-            bufs: [const { Vec::new() }; MAX_JIT_STR_BUFS],
-        }
-    }
-
-    #[inline]
-    pub fn buf_ptr(&mut self, id: usize) -> *mut Vec<u8> {
-        &mut self.bufs[id] as *mut Vec<u8>
-    }
-}
-
 /// Shared execution context passed by pointer from the VM into JIT code.
 #[repr(C)]
 pub struct JitCtx {
@@ -276,10 +251,6 @@ pub struct JitCtx {
     pub timer_expired: *const AtomicBool,
     /// Pointer to the active instance `$this` (`*const ZObject`) for standalone method JIT (null for free functions/loops).
     pub this_ptr: *const crate::object::ZObject,
-    /// Pointer to stack-owned `JitStrPool` for Tier-7 mutable string buffers (null when unused).
-    pub str_pool: *mut JitStrPool,
-    /// Active PHP `precision` INI setting for exact `float -> string` formatting.
-    pub precision: i32,
     /// Remaining recursive call depth before falling back to the interpreter.
     pub recursion_limit: i32,
     /// Poll countdown shared across recursive calls.
@@ -304,16 +275,12 @@ impl JitCtx {
         pcntl_interrupt: *const AtomicBool,
         timer_expired: *const AtomicBool,
         this_ptr: *const crate::object::ZObject,
-        str_pool: *mut JitStrPool,
-        precision: i32,
         recursion_limit: i32,
     ) -> Self {
         Self {
             pcntl_interrupt,
             timer_expired,
             this_ptr,
-            str_pool,
-            precision,
             recursion_limit,
             poll_countdown: JIT_POLL_INTERVAL as i32,
             status: STATUS_OK,
@@ -363,7 +330,7 @@ pub struct CompiledLoop {
     pub dense_arr_mask: u64,
     /// Packed `foreach` iterators bound to `JitCtx::iters[0..fe_iters.len()]`.
     pub fe_iters: Vec<CompiledFeIter>,
-    /// Sorted PHP slot indices backed by exclusive `JitStrPool` buffers (`0..str_buf_slots.len()`).
+    /// Sorted PHP slot indices backed by exclusive execution-local string buffers (`0..str_buf_slots.len()`).
     pub str_buf_slots: Vec<u32>,
     /// Total `JitStrPool` buffers needed (caller `str_buf_slots` + max inlined callee scratch).
     pub total_str_bufs: usize,
@@ -410,7 +377,7 @@ pub struct CompiledFunc {
     pub dense_arr_mask: u64,
     /// Packed `foreach` iterators bound to `JitCtx::iters[0..fe_iters.len()]`.
     pub fe_iters: Vec<CompiledFeIter>,
-    /// Sorted PHP slot indices backed by exclusive `JitStrPool` buffers (`0..str_buf_slots.len()`).
+    /// Sorted PHP slot indices backed by exclusive execution-local string buffers (`0..str_buf_slots.len()`).
     pub str_buf_slots: Vec<u32>,
     /// Total `JitStrPool` buffers needed (caller `str_buf_slots` + max inlined callee scratch).
     pub total_str_bufs: usize,

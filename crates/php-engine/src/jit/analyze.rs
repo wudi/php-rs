@@ -278,7 +278,7 @@ pub struct LoopPlan<C = Rc<OpArray>> {
     pub fe_iters: Vec<CompiledFeIter>,
     /// Map from PHP iterator TMP slot -> `0..fe_iters.len()`.
     pub fe_iter_index: HashMap<u32, usize>,
-    /// Sorted PHP slot indices backed by exclusive `JitStrPool` buffers.
+    /// Sorted PHP slot indices backed by exclusive execution-local string buffers.
     pub str_buf_slots: Vec<u32>,
     /// Map from PHP slot index -> `0..str_buf_slots.len()`.
     pub str_buf_index: HashMap<u32, usize>,
@@ -417,7 +417,7 @@ fn callee_needs_literals(oa: &OpArray, plan: &FuncPlan) -> bool {
     })
 }
 
-/// Identify all PHP CV/TMP slots that require an exclusive mutable `JitStrPool`
+/// Identify all PHP CV/TMP slots that require an exclusive mutable execution-local string owners
 /// buffer (for `AssignOp(Concat)`, `Concat`, `RopeInit`, `RopeAdd`, `(string)` casts,
 /// string-returning inlined helper results, and any slot receiving a copy from a
 /// mutable buffer to guarantee PHP COW semantics).

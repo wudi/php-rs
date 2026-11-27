@@ -14,6 +14,9 @@ struct State {
     owners: Vec<ZStr>,
     identities: HashMap<(usize, bool, bool), i64>,
     literals: Vec<i64>,
+    buffers: [Option<ZStr>; super::MAX_JIT_STR_BUFS],
+    buffer_count: usize,
+    precision: i32,
 }
 impl State {
     fn pin(&mut self, pending: &mut Option<ZStr>) -> Option<i64> {
@@ -37,7 +40,15 @@ impl State {
         self.identities.insert(identity, word);
         Some(word)
     }
+    fn buffer_index(&self, word: i64) -> Option<usize> {
+        let index = usize::try_from(word).ok()?.checked_sub(1)?;
+        (index < self.buffer_count).then_some(index)
+    }
     fn value(&self, word: i64) -> Option<&ZStr> {
+        // Mutable words use the otherwise-invalid zero immutable-owner field.
+        if let Some(index) = self.buffer_index(word) {
+            return self.buffers[index].as_ref();
+        }
         let index = string_summary::owner(word)?;
         let value = self.owners.get(index)?;
         (string_summary::encode(value.as_bytes(), index + 1)? == word).then_some(value)
@@ -51,11 +62,20 @@ pub(super) struct Scope {
     previous: Option<State>,
 }
 impl Scope {
+    #[cfg(test)]
     pub(super) fn enter(literals: &[Zval]) -> Option<Self> {
+        Self::enter_mutable(literals, 0, 14)
+    }
+    pub(super) fn enter_mutable(literals: &[Zval], count: usize, precision: i32) -> Option<Self> {
+        if count > super::MAX_JIT_STR_BUFS {
+            return None;
+        }
         let mut state = {
             let _metadata = crate::mem::pause();
             State {
                 literals: vec![0; literals.len()],
+                buffer_count: count,
+                precision,
                 ..State::default()
             }
         };
@@ -165,9 +185,133 @@ pub(super) fn with_pair<R>(
     result
 }
 
+/// Buffer handles never expose a Rust address or a cached mutable length.
+pub(super) fn buffer_word(index: usize) -> Option<i64> {
+    CURRENT
+        .try_with(|cell| {
+            let state = cell.try_borrow().ok()?;
+            let state = state.as_ref()?;
+            (index < state.buffer_count).then_some((index + 1) as i64)
+        })
+        .ok()
+        .flatten()
+}
+pub(super) fn seed_buffer(index: usize, value: ZStr) -> Result<i64, ZStr> {
+    let mut pending = Some(value);
+    let word = CURRENT
+        .try_with(|cell| {
+            let mut current = cell.try_borrow_mut().ok()?;
+            let state = current.as_mut()?;
+            if index >= state.buffer_count || state.buffers[index].is_some() {
+                return None;
+            }
+            state.buffers[index] = pending.take();
+            Some((index + 1) as i64)
+        })
+        .ok()
+        .flatten();
+    match word {
+        Some(word) => Ok(word),
+        None => Err(pending.unwrap()),
+    }
+}
+pub(super) fn with_bytes<R>(word: i64, query: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    CURRENT
+        .try_with(|cell| {
+            let state = cell.try_borrow().ok()?;
+            Some(query(state.as_ref()?.value(word)?.as_bytes()))
+        })
+        .ok()
+        .flatten()
+}
+pub(super) fn precision() -> Option<i32> {
+    CURRENT
+        .try_with(|cell| Some(cell.try_borrow().ok()?.as_ref()?.precision))
+        .ok()
+        .flatten()
+}
+pub(super) fn write_bytes(dst: i64, bytes: &[u8], reset: bool) -> Option<()> {
+    CURRENT
+        .try_with(|cell| {
+            let mut state = cell.try_borrow_mut().ok()?;
+            let state = state.as_mut()?;
+            let index = state.buffer_index(dst)?;
+            let value = state.buffers[index].get_or_insert_with(|| ZStr::new(Vec::new()));
+            let buffer = value.make_mut();
+            if reset {
+                buffer.clear();
+            }
+            buffer.extend_from_slice(bytes);
+            Some(())
+        })
+        .ok()
+        .flatten()
+}
+pub(super) fn write_string(dst: i64, src: i64, reset: bool) -> Option<()> {
+    CURRENT
+        .try_with(|cell| {
+            let mut state = cell.try_borrow_mut().ok()?;
+            let state = state.as_mut()?;
+            let index = state.buffer_index(dst)?;
+            if dst == src {
+                let value = state.buffers[index].as_mut()?;
+                if !reset {
+                    value.make_mut().append_self();
+                }
+            } else {
+                let source = state.value(src)?.clone();
+                let value = state.buffers[index].get_or_insert_with(|| ZStr::new(Vec::new()));
+                let buffer = value.make_mut();
+                if reset {
+                    buffer.clear();
+                }
+                buffer.extend_from_slice(source.as_bytes());
+            }
+            Some(())
+        })
+        .ok()
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mutable_words_preserve_cow_self_append_and_payload_accounting() {
+        let _request = crate::RequestGuard::begin();
+        let original = ZStr::new(vec![0, 0xff, b'0']);
+        let snapshot = original.clone();
+        {
+            let _scope = Scope::enter_mutable(&[], 2, 6).unwrap();
+            let word = seed_buffer(0, original).unwrap();
+            assert_eq!(word, 1);
+            assert_eq!(buffer_word(2), None);
+            let other = buffer_word(1).unwrap();
+            assert!(value(other).is_none());
+            write_string(word, word, false).unwrap();
+            assert_eq!(
+                with_bytes(word, |s| s.to_vec()),
+                Some(vec![0, 0xff, b'0', 0, 0xff, b'0'])
+            );
+            assert_eq!(snapshot.as_bytes(), &[0, 0xff, b'0']);
+            write_string(other, word, true).unwrap();
+            let returned = value(other).unwrap();
+            write_bytes(other, b"new", true).unwrap();
+            assert_eq!(returned.as_bytes(), &[0, 0xff, b'0', 0, 0xff, b'0']);
+            assert_eq!(with_bytes(other, |s| s.to_vec()), Some(b"new".to_vec()));
+            assert_eq!(write_string(3, word, false), None);
+            assert_eq!(write_string(word, 0, false), None);
+            assert_eq!(precision(), Some(6));
+        }
+        assert_eq!(snapshot.rc_count(), 1);
+        assert!(value(1).is_none());
+        #[cfg(feature = "heap-accounting-shadow")]
+        {
+            let (owned, observed) = crate::mem::accounting_comparison();
+            assert_eq!(owned, observed);
+        }
+    }
 
     #[test]
     fn owners_preserve_identity_flags_and_release_at_scope_exit() {

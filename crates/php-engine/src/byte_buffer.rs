@@ -149,6 +149,14 @@ impl ByteBuffer {
             bytes.resize(len, value)
         });
     }
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+    }
+    /// Duplicate the current bytes with std's overlap-safe bulk operation.
+    pub fn append_self(&mut self) {
+        let len = self.len();
+        self.mutate(len, false, |bytes| bytes.extend_from_within(..len));
+    }
     pub fn push(&mut self, value: u8) {
         self.mutate(1, false, |bytes| bytes.push(value));
     }
