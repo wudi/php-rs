@@ -888,7 +888,7 @@ impl Vm {
                     }
                     Some(_) | None => Zval::Null,
                 };
-                call.args.clear();
+                call.args.resize_undef(0);
                 call.this = None;
                 if self.timer.armed() && self.timer.expired() {
                     self.execution_timeout();
@@ -931,7 +931,7 @@ impl Vm {
                     }
                 }
                 let mut slots = std::mem::take(&mut call.args);
-                slots.resize_with(oa.num_slots as usize, || Zval::Undef);
+                slots.resize_undef(oa.num_slots as usize);
                 let valid_mask = cf.valid_mask_for_ip(ctx.resume_ip);
                 let mut str_writes: SmallVec<[(usize, ZStr); 4]> = SmallVec::new();
                 for (idx, &(php_slot, ty)) in cf.slots.iter().enumerate() {
@@ -1014,5 +1014,53 @@ impl Vm {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::jit::JitStats;
+    use crate::{RequestGuard, Vm};
+
+    fn run(enabled: bool) -> (Vec<u8>, JitStats) {
+        let _request = RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.jit_enabled = enabled;
+        vm.jit_print_stats = false;
+        vm.capture_output();
+        assert_eq!(
+            vm.run_stdin_source(include_bytes!(
+                "../../../../tests/cases/jit/owned_deopt_frames.php"
+            )),
+            0
+        );
+        let stats = vm
+            .jit_runtime
+            .as_ref()
+            .map_or_else(JitStats::default, |runtime| runtime.stats.clone());
+        let output = vm.take_output();
+        #[cfg(feature = "heap-accounting-shadow")]
+        {
+            let (owned, observed) = crate::mem::accounting_comparison();
+            assert_eq!(owned, observed);
+        }
+        drop(vm);
+        #[cfg(feature = "heap-accounting-shadow")]
+        {
+            let (owned, observed) = crate::mem::accounting_comparison();
+            assert_eq!(owned, observed);
+        }
+        (output, stats)
+    }
+
+    #[test]
+    fn native_return_deopt_and_fallback_use_owned_frames() {
+        let (interpreted, disabled) = run(false);
+        assert_eq!(disabled.func_entries, 0);
+        let (native, enabled) = run(true);
+        assert_eq!(native, interpreted);
+        assert!(enabled.func_entries > 0, "{enabled:?}");
+        assert!(enabled.deopts > 0, "{enabled:?}");
+        assert!(enabled.fallbacks > 0, "{enabled:?}");
     }
 }

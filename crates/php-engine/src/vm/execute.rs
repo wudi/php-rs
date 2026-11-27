@@ -1011,8 +1011,7 @@ impl Vm {
                 {
                     let code = op.ext;
                     if let Some(y) = self.int_operand(fi, op.op2)
-                        && let Zval::Long(l) =
-                            unsafe { self.frames[fi].slots.get_unchecked_mut(i as usize) }
+                        && let Zval::Long(l) = &mut self.frames[fi].slots[i as usize]
                     {
                         let next = if code == Add as u32 {
                             l.checked_add(y)
@@ -1034,8 +1033,7 @@ impl Vm {
                             return;
                         }
                     } else if let Some((y, _)) = self.num_operand(fi, op.op2)
-                        && let Zval::Double(d) =
-                            unsafe { self.frames[fi].slots.get_unchecked_mut(i as usize) }
+                        && let Zval::Double(d) = &mut self.frames[fi].slots[i as usize]
                     {
                         let next = if code == Add as u32 {
                             Some(*d + y)

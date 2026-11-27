@@ -4050,6 +4050,73 @@ the workspace test's early return when that artifact is absent is not counted
 as runtime execution evidence. Runtime SHA-256:
 `4f5113bd558b568afa11e2f0da717d5a8b6891fc2def7da9d1abacb3cd71bbfb`.
 
+#### Checkpoint 49: JIT integration and checked scalar assignment plan
+
+Master `c7f02b20` enables a new Cranelift JIT by default. The first rebased
+engine check fails on the two new unchecked scalar-assignment accesses, two
+legacy argument-clear calls, a Vec passed to the owned frame constructor, and
+the parked-frame layout assertion. The interpreter's existing unsafe prohibition
+must remain in force.
+
+Replace the unchecked accesses with ordinary mutable indexing without changing
+operand evaluation or overflow fallback. Keep JIT scalar-argument clearing on
+the existing capacity-retaining owner API and construct deoptimization slots
+with ValueBuffer from the start, rather than adopting an existing Vec.
+
+Cranelift enables smallvec's union feature through Cargo feature unification.
+That representation omits one machine-word tag, changing the inline Path and
+therefore Frame even though their fields were not edited upstream. Preserve the
+original Path/Frame allocation sizes with explicit layout reserve, checked in
+both default-JIT and reduced-feature builds. Do not remove the fixed-header
+assertion or merely change its request to conceal the drift.
+
+Verify actual native entries, mid-function deoptimization, fallback recursion,
+and restored-frame exception traces with JIT enabled and disabled. Compare both
+accounting lanes, run the existing frame-owner independent Box oracle, rebuild
+release before PHP differential checks, and include warm source-cache execution.
+The native entry-pointer conversions and calls are a new unsafe surface: this
+checkpoint does not establish that generated-machine-code invocation qualifies
+for the original C/OS exception or that it meets the final unsafe-free goal.
+That boundary still needs an explicit final design and audit.
+
+The Tier-1 integration is implemented and validated on macOS before the next
+upstream Tier-2 rebase. Both unchecked accesses now use checked indexing, keeping
+the module's unsafe prohibition. `resize_undef(0)` clears scalar arguments while
+retaining their original capacity until call cleanup; deoptimization constructs
+owned slots directly. The inline reserve compensates for smallvec's 32-byte
+union versus 40-byte tagged representation without an extra allocation or Drop
+field. Path remains 64 bytes and Frame remains 304 bytes.
+
+Validation for that fixed `c7f02b20` baseline:
+
+- 310 shadow engine tests and 985 workspace tests pass (two ignored).
+- The reduced-feature all-target workspace check and six reduced-feature
+  frame-owner tests pass, including independent std Box clone/unwind/drop traces.
+- The freshly rebuilt release passes 1119 local differential cases, with zero
+  failures/skips, and 248 byte-identical cross-request cache responses.
+- All five JIT fixtures match the pinned reference with native execution enabled
+  and disabled. The new owned-frame fixture records 85 native function entries,
+  three deoptimizations and 63 recursive fallbacks, with identical 144-byte
+  output. A separate 688-byte scalar-assignment fixture covers integer overflow,
+  float arithmetic, references, bitwise operations, NaN/INF and division by zero
+  in both modes. The runtime unit also checks both accounting lanes after
+  execution and VM destruction.
+
+The first workspace attempt used the previous checkpoint's runtime executable
+and failed the source-deleted minimal-bundle test after the compiler's AOT
+fingerprint changed. Rebuilding the current runtime repaired the artifact
+mismatch; the full rerun actually executes and passes that test. Both the failed
+attempt and successful rerun are retained. No test was weakened or skipped.
+
+Tier-1 release SHA-256:
+`2c6e87ca42e7420103be2accffc72b94c3e2336e3627c4d0857c5b01ad98158d`;
+runtime SHA-256:
+`5b54355b49b4aff3607d71a32956c242b21372147871657b44b2b47d4cea6631`.
+Logs and captured mode/reference outputs are in `target/safe-kernel/stage49-*`.
+These results do not cover the subsequently added Tier-2 master, Linux, or an
+isolated performance comparison. Earlier checkpoint performance measurements
+must not be presented as measurements of this JIT-enabled binary.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

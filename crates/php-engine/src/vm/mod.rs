@@ -157,6 +157,10 @@ pub enum PathBase {
 pub struct Path {
     pub base: PathBase,
     pub segs: smallvec::SmallVec<[Seg; 1]>,
+    // Cargo feature unification can enable smallvec's compact union layout.
+    // Keep the original inline path/frame request in JIT and non-JIT builds.
+    #[cfg(target_pointer_width = "64")]
+    _layout_reserve: [u8; 40 - size_of::<smallvec::SmallVec<[Seg; 1]>>()],
 }
 
 fn lowercase_lookup_name<'a>(name: &[u8], buffer: &'a mut [u8]) -> std::borrow::Cow<'a, [u8]> {

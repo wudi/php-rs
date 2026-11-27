@@ -109,6 +109,7 @@ mod tests {
     fn parked_frame_and_parent_layouts_match_the_legacy_boxes() {
         #[cfg(target_pointer_width = "64")]
         {
+            assert_eq!(size_of::<super::super::Path>(), 64);
             assert_eq!(size_of::<Frame>(), 304);
             assert_eq!(size_of::<super::super::Call>(), 88);
             assert_eq!(size_of::<super::super::generator::GeneratorData>(), 144);
