@@ -256,6 +256,9 @@ Cross-cutting details:
   String bitwise operators share an owned byte producer between compiler folding
   and execution. VM complement/increment and integer-to-PHP-string/key conversions
   also allocate owned buffers directly; integer rendering uses itoa's stack buffer.
+  stream_get_contents creates its raw output ByteBuffer before the first read,
+  preserves Vec's amortized reserve order, and transfers the same capacity/kind
+  into ZStr. The transitional global allocator still consumes the raw-next marker.
   Internal Vec-returning conversions and builtin str_increment remain separate
   legacy producers pending migration.
   Its mutable slice cannot change allocation ownership; Vec growth goes through

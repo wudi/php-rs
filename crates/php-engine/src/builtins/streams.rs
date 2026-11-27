@@ -3049,7 +3049,7 @@ pub fn stream_get_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     // the fallible falloc is a raw allocation, not a zend_string
     crate::mem::raw_next();
-    let mut out = Vec::with_capacity(buflen);
+    let mut out = crate::byte_buffer::ByteBuffer::with_capacity(buflen);
     loop {
         if max >= 0 && out.len() >= max as usize {
             break;
@@ -3071,7 +3071,7 @@ pub fn stream_get_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         out.reserve(8192);
     }
-    Zval::Str(ZStr::new(out))
+    Zval::Str(ZStr::from_buffer(out))
 }
 
 // ---------------------------------------------------------------------------
