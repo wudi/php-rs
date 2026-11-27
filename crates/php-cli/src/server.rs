@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use php_engine::{ServerRequest, Vm};
 
 /// `php_cli_server_parse_addr`: `host:port`, or `[v6addr]:port`.
-fn parse_addr(addr: &str) -> Option<(String, u16)> {
+pub(crate) fn parse_addr(addr: &str) -> Option<(String, u16)> {
     if let Some(rest) = addr.strip_prefix('[') {
         let (host, rest) = rest.split_once(']')?;
         let port = rest.strip_prefix(':')?;
@@ -59,7 +59,7 @@ impl Request {
 }
 
 /// `normalize_vpath`: URL-decode, collapse slashes, drop `.`/`..` segments.
-fn normalize_vpath(path: &[u8]) -> Vec<u8> {
+pub(crate) fn normalize_vpath(path: &[u8]) -> Vec<u8> {
     let p = php_engine::builtins::string::url_decode(path, false);
     let mut out: Vec<u8> = Vec::new();
     // a leading run of slashes collapses to one
@@ -102,7 +102,7 @@ fn normalize_vpath(path: &[u8]) -> Vec<u8> {
 /// `php_cli_server_request_translate_vpath`: map the vpath onto the document
 /// root, resolving a directory to its index file and splitting off PATH_INFO.
 /// Returns (vpath, path_translated, path_info).
-fn translate_vpath(
+pub(crate) fn translate_vpath(
     docroot: &[u8],
     vpath: Option<&[u8]>,
 ) -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>) {
@@ -170,14 +170,14 @@ fn translate_vpath(
     )
 }
 
-fn ext_of(vpath: &[u8]) -> (usize, usize) {
+pub(crate) fn ext_of(vpath: &[u8]) -> (usize, usize) {
     match vpath.iter().rposition(|&c| c == b'.') {
         Some(p) => (p + 1, vpath.len() - p - 1),
         None => (vpath.len(), 0),
     }
 }
 
-fn status_string(code: i64) -> &'static str {
+pub(crate) fn status_string(code: i64) -> &'static str {
     match code {
         100 => "Continue",
         101 => "Switching Protocols",
@@ -294,7 +294,7 @@ fn escape_html(s: &[u8]) -> String {
     out
 }
 
-fn http_date() -> String {
+pub(crate) fn http_date() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -781,7 +781,7 @@ fn response_log_status(req: &Request) -> i64 {
 
 /// `php_handle_auth_data`: `Basic` decodes the credentials, `Digest` keeps the
 /// raw parameters.
-fn handle_auth_data(v: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+pub(crate) fn handle_auth_data(v: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let lower = v.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix(b"digest ") {
         let _ = rest;
@@ -1154,11 +1154,11 @@ fn error_page(req: &Request, status: i64, _msg: Option<&str>) -> Vec<u8> {
 /// returns more, so a request line that reaches this offset is split in two.
 const RECV_BUFFER: usize = 16384;
 /// `PHP_HTTP_MAX_HEADER_SIZE`: more header bytes than this is a parse error.
-const MAX_HEADER_SIZE: usize = 80 * 1024;
+pub(crate) const MAX_HEADER_SIZE: usize = 80 * 1024;
 
 /// `method_strings` (sapi/cli/php_http_parser.c); anything else is
 /// PHP_HTTP_NOT_IMPLEMENTED and gets a 501.
-const KNOWN_METHODS: [&str; 27] = [
+pub(crate) const KNOWN_METHODS: [&str; 27] = [
     "DELETE",
     "GET",
     "HEAD",
@@ -1190,7 +1190,7 @@ const KNOWN_METHODS: [&str; 27] = [
 
 /// `get_mime_type`: the extension looked up in `mime_type_map` (ASCII
 /// case-insensitive; the map is sorted).
-fn mime_type(ext: &[u8]) -> Option<&'static str> {
+pub(crate) fn mime_type(ext: &[u8]) -> Option<&'static str> {
     let ext = String::from_utf8_lossy(ext).to_ascii_lowercase();
     crate::mime_types::MIME_TYPES
         .binary_search_by(|(e, _)| (*e).cmp(ext.as_str()))
@@ -1199,7 +1199,7 @@ fn mime_type(ext: &[u8]) -> Option<&'static str> {
 }
 
 /// A `Vm` with the command line's ini applied, output and stderr captured.
-fn build_vm(ini: Vec<(String, String)>, sapi: &'static str) -> Vm {
+pub(crate) fn build_vm(ini: Vec<(String, String)>, sapi: &'static str) -> Vm {
     let preload = crate::prepare_preload(sapi);
     let mut vm = Vm::with_extensions(sapi, crate::native::registry())
         .expect("validated startup extension registry");

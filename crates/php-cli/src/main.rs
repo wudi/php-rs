@@ -133,6 +133,12 @@ fn main() -> ExitCode {
         {
             return status;
         }
+        if let Some(status) = php_cli::serve::dispatch(
+            cli.args.iter().map(std::ffi::OsString::from),
+            scan.ini.clone(),
+        ) {
+            return status;
+        }
         if let Some(status) = composer::dispatch(cli.args.iter().map(std::ffi::OsString::from)) {
             return status;
         }

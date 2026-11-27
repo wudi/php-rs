@@ -7,6 +7,7 @@ pub mod fpm;
 pub mod index;
 pub mod mime_types;
 pub mod native;
+pub mod serve;
 pub mod server;
 pub mod worker;
 
