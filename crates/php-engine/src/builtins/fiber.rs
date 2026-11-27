@@ -814,7 +814,8 @@ pub(crate) fn abandon_suspended(vm: &mut Vm) {
         return;
     }
     if vm.frames.is_empty() {
-        vm.frames.push(Frame::new(vm.dummy_func(), None));
+        let main = Frame::new(vm.dummy_func(), None);
+        vm.frames.push(main);
     }
     for fiber in fibers {
         with_fiber(&fiber, |data| data.destroyed = true);

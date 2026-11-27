@@ -115,11 +115,13 @@ impl Context {
         }
     }
     fn vm(&mut self) -> Result<&mut Vm> {
-        if self.vm.is_null() {
-            Err(WRONG_PHASE)
-        } else {
-            Ok(unsafe { &mut *self.vm })
+        // SAFETY: the foreign invocation registers this pointer only while
+        // its execution wrapper lives. A suspended wrapper may have no state.
+        let vm = unsafe { self.vm.as_mut() }.ok_or(WRONG_PHASE)?;
+        if vm.active_state().is_none() {
+            return Err(INVALID_CONTEXT);
         }
+        Ok(vm)
     }
     fn put(&mut self, value: Zval) -> Result<Value> {
         if self.vm.is_null() {
@@ -288,12 +290,10 @@ fn guard(env: Env, operation: impl FnOnce(&mut Context) -> Result) -> Status {
             }
             match entry.frame {
                 Some((vm, key)) => {
-                    if unsafe { &*vm }
-                        .frames
-                        .last()
-                        .map(|frame| frame.args.identity())
-                        != Some(key)
-                    {
+                    // The registered wrapper can be suspended. Check for its
+                    // state before inspecting the frame that owns this handle.
+                    let state = unsafe { &*vm }.active_state()?;
+                    if state.frames.last().map(|frame| frame.args.identity()) != Some(key) {
                         return None;
                     }
                 }
@@ -327,16 +327,20 @@ fn guard(env: Env, operation: impl FnOnce(&mut Context) -> Result) -> Status {
     if context.poisoned {
         return HOST_FAILURE;
     }
-    if !context.vm.is_null() && unsafe { &*context.vm }.abandoning {
-        return BAILOUT;
+    if !context.vm.is_null() {
+        let Some(state) = (unsafe { &*context.vm }).active_state() else {
+            return INVALID_CONTEXT;
+        };
+        if state.abandoning {
+            return BAILOUT;
+        }
     }
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(context))) {
         Ok(Ok(())) => OK,
         Ok(Err(status)) => status,
         Err(_) => {
             context.poisoned = true;
-            if !context.vm.is_null() {
-                let vm = unsafe { &mut *context.vm };
+            if let Ok(vm) = context.vm() {
                 vm.bailout = true;
                 vm.exiting = true;
                 vm.exit_status = 255;

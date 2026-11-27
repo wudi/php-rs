@@ -373,7 +373,13 @@ pub struct ServerRequest {
 /// Contiguous VM frames with capacity accounted by their owner.
 pub type FrameStack = crate::owned_vec::OwnedVec<Frame>;
 
+/// The active execution wrapper for a PHP request.
 pub struct Vm {
+    state: Option<Box<VmState>>,
+}
+
+/// Request-owned data. Its address does not depend on the execution wrapper.
+pub struct VmState {
     pub(crate) request_identity: u64,
     pub(crate) abandoning: bool,
     pub frames: FrameStack,
@@ -640,6 +646,29 @@ pub struct Vm {
     pub(crate) jit_runtime: Option<Box<crate::jit::JitRuntime>>,
 }
 
+impl std::ops::Deref for Vm {
+    type Target = VmState;
+
+    fn deref(&self) -> &Self::Target {
+        self.active_state()
+            .expect("request state is on another stack")
+    }
+}
+
+impl std::ops::DerefMut for Vm {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.state
+            .as_deref_mut()
+            .expect("request state is on another stack")
+    }
+}
+
+impl Vm {
+    pub(crate) fn active_state(&self) -> Option<&VmState> {
+        self.state.as_deref()
+    }
+}
+
 pub(crate) struct Env<'a> {
     pub vm: &'a Vm,
 }
@@ -758,13 +787,16 @@ impl crate::compile::CompileEnv for StubEnv {
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        let Some(state) = self.active_state() else {
+            return;
+        };
         struct Invalidate(u64);
         impl Drop for Invalidate {
             fn drop(&mut self) {
                 crate::extension::native::invalidate_request(self.0);
             }
         }
-        let _invalidate = Invalidate(self.request_identity);
+        let _invalidate = Invalidate(state.request_identity);
         let _persistent = crate::mem::pause();
         self.abandoning = true;
         self.bailout = true;
@@ -811,7 +843,7 @@ impl Vm {
                 |id| id.checked_add(1),
             )
             .expect("VM identity space exhausted");
-        let mut vm = Vm {
+        let state = VmState {
             request_identity,
             abandoning: false,
             frames: FrameStack::new(),
@@ -946,6 +978,14 @@ impl Vm {
             jit_vm_id: crate::jit::next_vm_id(),
             #[cfg(feature = "jit")]
             jit_runtime: None,
+        };
+        let mut vm = {
+            // The execution wrapper's box is host bookkeeping. Allocations
+            // made while constructing the request above keep their charges.
+            let _metadata = crate::mem::pause();
+            Vm {
+                state: Some(Box::new(state)),
+            }
         };
         // zend_reset_lc_ctype_locale(): process-global, so once per process,
         // not once per Vm. macOS's setlocale mutates shared libc state and
@@ -1769,7 +1809,8 @@ impl Vm {
             }
             if ok {
                 if let Some(off) = cf.main.halt_offset {
-                    self.halt_offsets.insert(self.main_file.clone(), off);
+                    let state = &mut **self;
+                    state.halt_offsets.insert(state.main_file.clone(), off);
                 }
                 Some(cf.main)
             } else {
@@ -3236,6 +3277,30 @@ pub(crate) fn strip_shebang(src: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             std::borrow::Cow::Owned(v)
         }
         None => std::borrow::Cow::Owned(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod request_state_tests {
+    use super::*;
+
+    #[test]
+    fn request_can_leave_a_wrapper_without_running_its_teardown() {
+        let _request = crate::RequestGuard::begin();
+        let mut first = Vm::new();
+        first.precision = 17;
+        first.capture_output();
+        let identity = first.request_identity;
+        let mut next = Vm {
+            state: first.state.take(),
+        };
+        assert!(first.active_state().is_none());
+        drop(first);
+
+        assert_eq!(next.request_identity, identity);
+        assert_eq!(next.precision, 17);
+        assert_eq!(next.run_direct("echo 'request survived';"), 0);
+        assert_eq!(next.take_output(), b"request survived");
     }
 }
 

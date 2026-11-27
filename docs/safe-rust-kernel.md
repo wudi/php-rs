@@ -5089,6 +5089,46 @@ heap-shadow tests, eighteen optimized engine C tests, eight optimized native
 CLI tests, the same fifteen focused fixtures, and 284 HTTP responses. Linux
 compiler logs have zero warnings.
 
+Checkpoint 64 splits production Vm into an execution wrapper and a separately
+owned VmState. The wrapper holds an optional box. Constructing the box does
+not charge the PHP heap, while initialization of its fields keeps its normal
+accounting. Dropping an empty wrapper neither tears down the request nor
+invalidates its native handles. The VM test moves a request to a different
+wrapper, drops the empty wrapper and successfully executes PHP through the
+new one. The native extension ABI checks whether the registered wrapper is
+active before inspecting its frame list or accessing request state, including
+during panic recovery. Production Fiber still uses the previous switch
+protocol.
+
+On macOS, 344 heap-shadow tests, 1037 workspace tests (two ignored), and eight
+optimized native CLI tests pass. All 1135 CLI differential cases, 15 focused
+fixtures in both modes, and 284 cross-request HTTP responses match the pinned
+PHP reference. A separate comparison against checkpoint 63 preserves the
+reported usage and peak before, during and after a suspended Fiber. In nine
+alternating interpreter-only benchmark runs, the Fiber switch median rose
+from 716.16 to 741.54 ns (+3.5%). Generator frame transfer improved by 1.6%.
+The three call and foreach controls moved by 0.3% to 1.6%.
+Linux passes 344 optimized heap-shadow tests, 18 engine native C tests, eight
+native CLI tests, the same 15 dual-mode fixtures, and 284 cross-request HTTP
+comparisons. Both systems' recorded builds have zero compiler warnings.
+
+The libxml adapter cannot inherit a request-entry TLS pointer once the state
+moves between wrappers. XMLReader and DOM callbacks use that binding even
+when the reader operation does not set its own guard. XMLWriter and XSL can
+also install nested guards across callbacks. Production activation must route
+the C bridge to the current live wrapper on entry, resume and cancellation,
+including when a different Fiber resumes an outstanding callback. This is
+separate from passing state through the coroutine, which needs no VM pointer.
+Two suspended XSLT conversions expose this requirement independently of the VM
+split. Resuming the first conversion while the second is suspended can select
+the second conversion's PHP callback table. Finishing the first can also
+clear the native error handler that the second still uses. Both behaviors
+reproduce on checkpoint 63. The pinned PHP reference uses each conversion's
+own callback registrations and reports diagnostics for both conversions.
+DOMXPath evaluations exhibit the same callback-table mismatch on the same
+schedule. The native transform and XPath contexts can carry their own callback
+data.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
