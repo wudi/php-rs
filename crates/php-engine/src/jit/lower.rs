@@ -20,8 +20,8 @@ use crate::vm::paths::opcode_from_ext;
 use crate::zval::Zval;
 
 use super::analyze::{
-    BuiltinIntrinsicKind, BuiltinIntrinsicSite, FuncPlan, InlinedFuncSite, InlinedMethodSite,
-    LoopPlan, PropAccess, SelfCallSite, successors,
+    AssocAccess, BuiltinArg, BuiltinIntrinsicKind, BuiltinIntrinsicSite, FuncPlan, InlinedFuncSite,
+    InlinedMethodSite, LoopPlan, PropAccess, SelfCallSite, successors,
 };
 use super::{
     CompiledFeIter, CompiledFunc, CompiledLoop, FuncEntryFn, JIT_POLL_INTERVAL, JitCtx, JitIterBuf,
@@ -53,7 +53,7 @@ fn cl_scalar_type(ty: ScalarTy) -> Type {
 fn cl_val_type(ty: ValTy, ptr_ty: Type) -> Type {
     match ty {
         ValTy::Scalar(s) => cl_scalar_type(s),
-        ValTy::PackedArr(_) | ValTy::Obj(_) | ValTy::Str => ptr_ty,
+        ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_) | ValTy::Str => ptr_ty,
         ValTy::FeIter(_) => types::I64,
     }
 }
@@ -91,6 +91,21 @@ struct HelperRefs {
     cos: FuncRef,
     exp: FuncRef,
     log: FuncRef,
+    lit_str_ptr: FuncRef,
+    str_eq: FuncRef,
+    str_truthy: FuncRef,
+    str_cmp: FuncRef,
+    str_starts_with: FuncRef,
+    str_ends_with: FuncRef,
+    str_contains: FuncRef,
+    assoc_get_int: FuncRef,
+    assoc_get_float: FuncRef,
+    assoc_get_bool: FuncRef,
+    assoc_get_str: FuncRef,
+    assoc_set_int: FuncRef,
+    assoc_set_float: FuncRef,
+    assoc_set_bool: FuncRef,
+    assoc_isset: FuncRef,
 }
 
 impl HelperRefs {
@@ -182,6 +197,53 @@ impl HelperRefs {
             cos: decl("phprs_jit_cos", &[types::F64], types::F64)?,
             exp: decl("phprs_jit_exp", &[types::F64], types::F64)?,
             log: decl("phprs_jit_log", &[types::F64], types::F64)?,
+            lit_str_ptr: decl("phprs_jit_lit_str_ptr", &[types::I32, ptr_ty], ptr_ty)?,
+            str_eq: decl("phprs_jit_str_eq", &[ptr_ty, ptr_ty], types::I8)?,
+            str_truthy: decl("phprs_jit_str_truthy", &[ptr_ty], types::I8)?,
+            str_cmp: decl("phprs_jit_str_cmp", &[ptr_ty, ptr_ty], types::I64)?,
+            str_starts_with: decl("phprs_jit_str_starts_with", &[ptr_ty, ptr_ty], types::I8)?,
+            str_ends_with: decl("phprs_jit_str_ends_with", &[ptr_ty, ptr_ty], types::I8)?,
+            str_contains: decl("phprs_jit_str_contains", &[ptr_ty, ptr_ty], types::I8)?,
+            assoc_get_int: decl(
+                "phprs_jit_assoc_get_int",
+                &[ptr_ty, types::I32, types::I64, ptr_ty],
+                types::I64,
+            )?,
+            assoc_get_float: decl(
+                "phprs_jit_assoc_get_float",
+                &[ptr_ty, types::I32, types::I64, ptr_ty],
+                types::F64,
+            )?,
+            assoc_get_bool: decl(
+                "phprs_jit_assoc_get_bool",
+                &[ptr_ty, types::I32, types::I64, ptr_ty],
+                types::I8,
+            )?,
+            assoc_get_str: decl(
+                "phprs_jit_assoc_get_str",
+                &[ptr_ty, types::I32, types::I64, ptr_ty],
+                ptr_ty,
+            )?,
+            assoc_set_int: decl(
+                "phprs_jit_assoc_set_int",
+                &[ptr_ty, types::I32, types::I64, types::I64, ptr_ty],
+                types::I32,
+            )?,
+            assoc_set_float: decl(
+                "phprs_jit_assoc_set_float",
+                &[ptr_ty, types::I32, types::I64, types::F64, ptr_ty],
+                types::I32,
+            )?,
+            assoc_set_bool: decl(
+                "phprs_jit_assoc_set_bool",
+                &[ptr_ty, types::I32, types::I64, types::I8, ptr_ty],
+                types::I32,
+            )?,
+            assoc_isset: decl(
+                "phprs_jit_assoc_isset",
+                &[ptr_ty, types::I32, types::I64, ptr_ty],
+                types::I8,
+            )?,
         })
     }
 }
@@ -335,6 +397,7 @@ pub fn compile_loop(
             self_ref: None,
             self_calls: &[],
             prop_accesses: &plan.prop_accesses,
+            assoc_accesses: &plan.assoc_accesses,
             inlined_methods: &plan.inlined_methods,
             inlined_funcs: &plan.inlined_funcs,
             builtin_intrinsics: &plan.builtin_intrinsics,
@@ -509,6 +572,7 @@ fn compile_leaf_function(
             self_ref: None,
             self_calls: &[],
             prop_accesses: &empty_props,
+            assoc_accesses: &plan.assoc_accesses,
             inlined_methods: &[],
             inlined_funcs: &plan.inlined_funcs,
             builtin_intrinsics: &plan.builtin_intrinsics,
@@ -674,6 +738,7 @@ fn compile_recursive_function(
             self_ref: Some(self_ref),
             self_calls: &plan.self_calls,
             prop_accesses: &empty_props,
+            assoc_accesses: &plan.assoc_accesses,
             inlined_methods: &[],
             inlined_funcs: &[],
             builtin_intrinsics: &plan.builtin_intrinsics,
@@ -789,7 +854,9 @@ fn zero_val(b: &mut FunctionBuilder<'_>, ty: ValTy, ptr_ty: Type) -> Value {
         ValTy::Scalar(ScalarTy::Int) | ValTy::FeIter(_) => b.ins().iconst(types::I64, 0),
         ValTy::Scalar(ScalarTy::Float) => b.ins().f64const(0.0),
         ValTy::Scalar(ScalarTy::Bool) => b.ins().iconst(types::I8, 0),
-        ValTy::PackedArr(_) | ValTy::Obj(_) | ValTy::Str => b.ins().iconst(ptr_ty, 0),
+        ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_) | ValTy::Str => {
+            b.ins().iconst(ptr_ty, 0)
+        }
     }
 }
 
@@ -806,7 +873,7 @@ fn decode_val(b: &mut FunctionBuilder<'_>, raw: Value, ty: ValTy, ptr_ty: Type) 
         ValTy::Scalar(ScalarTy::Int) | ValTy::FeIter(_) => raw,
         ValTy::Scalar(ScalarTy::Float) => b.ins().bitcast(types::F64, MemFlagsData::new(), raw),
         ValTy::Scalar(ScalarTy::Bool) => b.ins().ireduce(types::I8, raw),
-        ValTy::PackedArr(_) | ValTy::Obj(_) | ValTy::Str => {
+        ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_) | ValTy::Str => {
             if ptr_ty == types::I64 {
                 raw
             } else {
@@ -832,13 +899,26 @@ fn spill_scalar_slots(
     mask: u64,
 ) {
     for (idx, &(_, ty)) in slots.iter().enumerate() {
-        if (mask & (1u64 << idx)) != 0
-            && let ValTy::Scalar(s) = ty
-        {
-            let v = b.use_var(vars[idx]);
-            let raw = encode_scalar_val(b, v, s);
-            b.ins()
-                .store(MemFlagsData::trusted(), raw, slots_ptr, (idx * 8) as i32);
+        if (mask & (1u64 << idx)) != 0 {
+            match ty {
+                ValTy::Scalar(s) => {
+                    let v = b.use_var(vars[idx]);
+                    let raw = encode_scalar_val(b, v, s);
+                    b.ins()
+                        .store(MemFlagsData::trusted(), raw, slots_ptr, (idx * 8) as i32);
+                }
+                ValTy::Str => {
+                    let v = b.use_var(vars[idx]);
+                    let raw = if b.func.dfg.value_type(v) == types::I64 {
+                        v
+                    } else {
+                        b.ins().uextend(types::I64, v)
+                    };
+                    b.ins()
+                        .store(MemFlagsData::trusted(), raw, slots_ptr, (idx * 8) as i32);
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -872,6 +952,7 @@ struct Lowerer<'a, 'b> {
     self_ref: Option<FuncRef>,
     self_calls: &'a [SelfCallSite],
     prop_accesses: &'a HashMap<usize, PropAccess>,
+    assoc_accesses: &'a HashMap<usize, AssocAccess>,
     inlined_methods: &'a [InlinedMethodSite],
     inlined_funcs: &'a [InlinedFuncSite],
     builtin_intrinsics: &'a [BuiltinIntrinsicSite],
@@ -914,6 +995,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     self.b.ins().iconst(types::I8, *v as i64),
                     ValTy::Scalar(ScalarTy::Bool),
                 )),
+                Zval::Str(_) => {
+                    let lit_idx = self.b.ins().iconst(types::I32, c as i64);
+                    let call = self
+                        .b
+                        .ins()
+                        .call(self.helpers.lit_str_ptr, &[lit_idx, self.ctx_ptr]);
+                    Some((self.b.inst_results(call)[0], ValTy::Str))
+                }
                 _ => None,
             },
             Operand::Cv(i) | Operand::Tmp(i) => {
@@ -928,6 +1017,17 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     fn read_scalar(&mut self, o: Operand) -> Option<(Value, ScalarTy)> {
         let (v, ty) = self.read_val(o)?;
         Some((v, ty.as_scalar()?))
+    }
+
+    fn to_bool_val(&mut self, deopt_ip: usize, val: Value, ty: ValTy) -> Option<Value> {
+        match ty {
+            ValTy::Scalar(s) => Some(self.to_bool(deopt_ip, val, s)),
+            ValTy::Str => {
+                let call = self.b.ins().call(self.helpers.str_truthy, &[val]);
+                Some(self.b.inst_results(call)[0])
+            }
+            _ => None,
+        }
     }
 
     fn slot_ty(&self, o: Operand) -> Option<ValTy> {
@@ -1025,6 +1125,54 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             ScalarTy::Bool => self.helpers.arr_set_bool,
         };
         let call = self.b.ins().call(fref, &[arr_ptr, idx, val]);
+        let rc = self.b.inst_results(call)[0];
+        let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
+        self.guard_zero(deopt_ip, failed);
+    }
+
+    fn emit_assoc_get(
+        &mut self,
+        deopt_ip: usize,
+        arr_ptr: Value,
+        acc: AssocAccess,
+    ) -> Option<Value> {
+        let fref = match acc.ty {
+            ValTy::Scalar(ScalarTy::Int) => self.helpers.assoc_get_int,
+            ValTy::Scalar(ScalarTy::Float) => self.helpers.assoc_get_float,
+            ValTy::Scalar(ScalarTy::Bool) => self.helpers.assoc_get_bool,
+            ValTy::Str => self.helpers.assoc_get_str,
+            _ => return None,
+        };
+        let lit_idx = self.b.ins().iconst(types::I32, acc.lit_idx as i64);
+        let key_hash = self.b.ins().iconst(types::I64, acc.key_hash as i64);
+        let call = self
+            .b
+            .ins()
+            .call(fref, &[arr_ptr, lit_idx, key_hash, self.ctx_ptr]);
+        let val = self.b.inst_results(call)[0];
+        self.check_ctx_status(deopt_ip);
+        Some(val)
+    }
+
+    fn emit_assoc_set(
+        &mut self,
+        deopt_ip: usize,
+        arr_ptr: Value,
+        acc: AssocAccess,
+        val: Value,
+        elem_ty: ScalarTy,
+    ) {
+        let fref = match elem_ty {
+            ScalarTy::Int => self.helpers.assoc_set_int,
+            ScalarTy::Float => self.helpers.assoc_set_float,
+            ScalarTy::Bool => self.helpers.assoc_set_bool,
+        };
+        let lit_idx = self.b.ins().iconst(types::I32, acc.lit_idx as i64);
+        let key_hash = self.b.ins().iconst(types::I64, acc.key_hash as i64);
+        let call = self
+            .b
+            .ins()
+            .call(fref, &[arr_ptr, lit_idx, key_hash, val, self.ctx_ptr]);
         let rc = self.b.inst_results(call)[0];
         let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
         self.guard_zero(deopt_ip, failed);
@@ -1814,6 +1962,44 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     /// Lower a Tier-4 native builtin call intrinsic directly to Cranelift IR
+    fn read_builtin_arg(&mut self, deopt_ip: usize, arg: BuiltinArg) -> Option<(Value, ValTy)> {
+        match arg {
+            BuiltinArg::Direct(opnd) => self.read_val(opnd),
+            BuiltinArg::Dim {
+                dim_ip,
+                arr_slot,
+                key_op,
+                ..
+            } => {
+                let (arr_ptr, arr_ty) = self.read_val(Operand::Cv(arr_slot))?;
+                match arr_ty {
+                    ValTy::AssocArr => {
+                        let acc = *self.assoc_accesses.get(&dim_ip)?;
+                        Some((self.emit_assoc_get(deopt_ip, arr_ptr, acc)?, acc.ty))
+                    }
+                    ValTy::PackedArr(elem_ty) => {
+                        let (idx, _) = self.read_scalar(key_op)?;
+                        Some((
+                            self.emit_arr_get(deopt_ip, arr_ptr, idx, elem_ty),
+                            ValTy::Scalar(elem_ty),
+                        ))
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn read_builtin_scalar(
+        &mut self,
+        deopt_ip: usize,
+        arg: BuiltinArg,
+    ) -> Option<(Value, ScalarTy)> {
+        let (v, ty) = self.read_builtin_arg(deopt_ip, arg)?;
+        Some((v, ty.as_scalar()?))
+    }
+
+    /// Lower a Tier-4 / Tier-5 native builtin intrinsic directly to Cranelift IR
     /// or a fast C-ABI math/string helper. Any deopt guard jumps to `site.init_ip`.
     fn lower_builtin_intrinsic(
         &mut self,
@@ -1826,7 +2012,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let res = match site.kind {
             Abs => {
                 let (_, arg0, ty0) = site.arg_ops[0];
-                let (v, _) = self.read_scalar(arg0)?;
+                let (v, _) = self.read_builtin_scalar(deopt_ip, arg0)?;
                 match ty0 {
                     ValTy::Scalar(ScalarTy::Int) => {
                         // In PHP 8.5, abs(PHP_INT_MIN) promotes to float; deopt to interpreter.
@@ -1844,8 +2030,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Intdiv => {
                 let (_, arg0, _) = site.arg_ops[0];
                 let (_, arg1, _) = site.arg_ops[1];
-                let (a, _) = self.read_scalar(arg0)?;
-                let (b, _) = self.read_scalar(arg1)?;
+                let (a, _) = self.read_builtin_scalar(deopt_ip, arg0)?;
+                let (b, _) = self.read_builtin_scalar(deopt_ip, arg1)?;
                 let is_zero = self.b.ins().icmp_imm_s(IntCC::Equal, b, 0);
                 self.guard_zero(deopt_ip, is_zero);
                 let is_min = self.b.ins().icmp_imm_s(IntCC::Equal, a, i64::MIN);
@@ -1857,8 +2043,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Min | Max => {
                 let (_, arg0, ty0) = site.arg_ops[0];
                 let (_, arg1, _) = site.arg_ops[1];
-                let (a, _) = self.read_scalar(arg0)?;
-                let (b, _) = self.read_scalar(arg1)?;
+                let (a, _) = self.read_builtin_scalar(deopt_ip, arg0)?;
+                let (b, _) = self.read_builtin_scalar(deopt_ip, arg1)?;
                 match ty0 {
                     ValTy::Scalar(ScalarTy::Int) => {
                         let cc = if site.kind == Min {
@@ -1885,7 +2071,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Sqrt | Floor | Ceil | Sin | Cos | Exp | Log => {
                 let (_, arg0, _) = site.arg_ops[0];
-                let (v, ty0) = self.read_scalar(arg0)?;
+                let (v, ty0) = self.read_builtin_scalar(deopt_ip, arg0)?;
                 let f = self.as_f64(v, ty0);
                 match site.kind {
                     Sqrt => self.b.ins().sqrt(f),
@@ -1913,8 +2099,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Fmod => {
                 let (_, arg0, _) = site.arg_ops[0];
                 let (_, arg1, _) = site.arg_ops[1];
-                let (a, ta) = self.read_scalar(arg0)?;
-                let (b, tb) = self.read_scalar(arg1)?;
+                let (a, ta) = self.read_builtin_scalar(deopt_ip, arg0)?;
+                let (b, tb) = self.read_builtin_scalar(deopt_ip, arg1)?;
                 let fa = self.as_f64(a, ta);
                 let fb = self.as_f64(b, tb);
                 let c = self.b.ins().call(self.helpers.fmod, &[fa, fb]);
@@ -1922,7 +2108,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             IsNan | IsFinite | IsInfinite => {
                 let (_, arg0, _) = site.arg_ops[0];
-                let (v, ty0) = self.read_scalar(arg0)?;
+                let (v, ty0) = self.read_builtin_scalar(deopt_ip, arg0)?;
                 match ty0 {
                     ScalarTy::Int => {
                         let c = if site.kind == IsFinite { 1 } else { 0 };
@@ -1947,7 +2133,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Strlen | Ord => {
                 let (_, arg0, _) = site.arg_ops[0];
-                if let Operand::Const(c) = arg0
+                if let BuiltinArg::Direct(Operand::Const(c)) = arg0
                     && let Some(Zval::Str(s)) = self.oa.literals.get(c as usize)
                 {
                     if site.kind == Strlen {
@@ -1959,7 +2145,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         return None;
                     }
                 } else {
-                    let (str_ptr, _) = self.read_val(arg0)?;
+                    let (str_ptr, _) = self.read_builtin_arg(deopt_ip, arg0)?;
                     if site.kind == Strlen {
                         let call = self.b.ins().call(self.helpers.str_len, &[str_ptr]);
                         self.b.inst_results(call)[0]
@@ -1973,6 +2159,21 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         res
                     }
                 }
+            }
+            StrStartsWith | StrEndsWith | StrContains | Strcmp => {
+                let (_, arg0, _) = site.arg_ops[0];
+                let (_, arg1, _) = site.arg_ops[1];
+                let (p0, _) = self.read_builtin_arg(deopt_ip, arg0)?;
+                let (p1, _) = self.read_builtin_arg(deopt_ip, arg1)?;
+                let fref = match site.kind {
+                    StrStartsWith => self.helpers.str_starts_with,
+                    StrEndsWith => self.helpers.str_ends_with,
+                    StrContains => self.helpers.str_contains,
+                    Strcmp => self.helpers.str_cmp,
+                    _ => unreachable!(),
+                };
+                let call = self.b.ins().call(fref, &[p0, p1]);
+                self.b.inst_results(call)[0]
             }
         };
 
@@ -2014,7 +2215,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 std::iter::once(f.init_ip).chain(f.arg_ops.iter().map(|&(sip, _, _)| sip))
             }))
             .chain(self.builtin_intrinsics.iter().flat_map(|bi| {
-                std::iter::once(bi.init_ip).chain(bi.arg_ops.iter().map(|&(sip, _, _)| sip))
+                let mut ips: Vec<usize> = Vec::with_capacity(1 + bi.arg_ops.len() * 3);
+                ips.push(bi.init_ip);
+                for &(sip, arg, _) in &bi.arg_ops {
+                    ips.push(sip);
+                    if let BuiltinArg::Dim {
+                        begin_ip, dim_ip, ..
+                    } = arg
+                    {
+                        ips.push(begin_ip);
+                        ips.push(dim_ip);
+                    }
+                }
+                ips
             }))
             .collect();
 
@@ -2148,7 +2361,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     ValTy::Scalar(ScalarTy::Int) => (op.ext & mask::LONG) != 0,
                     ValTy::Scalar(ScalarTy::Float) => (op.ext & mask::DOUBLE) != 0,
                     ValTy::Scalar(ScalarTy::Bool) => (op.ext & mask::BOOL) != 0,
-                    ValTy::PackedArr(_) => (op.ext & mask::ARRAY) != 0,
+                    ValTy::PackedArr(_) | ValTy::AssocArr => (op.ext & mask::ARRAY) != 0,
                     ValTy::Obj(_) => (op.ext & mask::OBJECT) != 0,
                     ValTy::Str => (op.ext & mask::STRING) != 0,
                     ValTy::FeIter(_) => return None,
@@ -2157,37 +2370,88 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.write_operand(op.result, res)?;
                 Some(false)
             }
+            IssetIsEmptyDimObj => {
+                let (arr_ptr, arr_ty) = self.read_val(op.op1)?;
+                if arr_ty != ValTy::AssocArr {
+                    return None;
+                }
+                let acc = *self.assoc_accesses.get(&ip)?;
+                let lit_idx = self.b.ins().iconst(types::I32, acc.lit_idx as i64);
+                let key_hash = self.b.ins().iconst(types::I64, acc.key_hash as i64);
+                let call = self.b.ins().call(
+                    self.helpers.assoc_isset,
+                    &[arr_ptr, lit_idx, key_hash, self.ctx_ptr],
+                );
+                let res = self.b.inst_results(call)[0];
+                self.write_operand(op.result, res)?;
+                Some(false)
+            }
             FetchDimR => {
                 let (arr_ptr, arr_ty) = self.read_val(op.op1)?;
-                let ValTy::PackedArr(elem_ty) = arr_ty else {
-                    return None;
+                let val = match arr_ty {
+                    ValTy::PackedArr(elem_ty) => {
+                        let (idx, _) = self.read_scalar(op.op2)?;
+                        self.emit_arr_get(ip, arr_ptr, idx, elem_ty)
+                    }
+                    ValTy::AssocArr => {
+                        let acc = *self.assoc_accesses.get(&ip)?;
+                        self.emit_assoc_get(ip, arr_ptr, acc)?
+                    }
+                    _ => return None,
                 };
-                let (idx, _) = self.read_scalar(op.op2)?;
-                let val = self.emit_arr_get(ip, arr_ptr, idx, elem_ty);
                 self.write_operand(op.result, val)?;
                 Some(false)
             }
             AssignDim => {
                 let (arr_ptr, arr_ty) = self.read_val(op.op1)?;
-                let ValTy::PackedArr(elem_ty) = arr_ty else {
-                    return None;
-                };
-                let (idx, _) = self.read_scalar(op.op2)?;
                 let (val, _) = self.read_scalar(self.oa.ops[ip + 1].op1)?;
-                self.emit_arr_set(ip, arr_ptr, idx, val, elem_ty);
+                match arr_ty {
+                    ValTy::PackedArr(elem_ty) => {
+                        let (idx, _) = self.read_scalar(op.op2)?;
+                        self.emit_arr_set(ip, arr_ptr, idx, val, elem_ty);
+                    }
+                    ValTy::AssocArr => {
+                        let acc = *self.assoc_accesses.get(&ip)?;
+                        let elem_ty = acc.ty.as_scalar()?;
+                        self.emit_assoc_set(ip, arr_ptr, acc, val, elem_ty);
+                    }
+                    _ => return None,
+                }
                 Some(false)
             }
             AssignDimOp => {
                 let (arr_ptr, arr_ty) = self.read_val(op.op1)?;
-                let ValTy::PackedArr(elem_ty) = arr_ty else {
-                    return None;
-                };
-                let (idx, _) = self.read_scalar(op.op2)?;
                 let (rhs, rhs_ty) = self.read_scalar(self.oa.ops[ip + 1].op1)?;
-                let cur = self.emit_arr_get(ip, arr_ptr, idx, elem_ty);
-                let (next, _) =
-                    self.lower_binary(ip, opcode_from_ext(op.ext), cur, elem_ty, rhs, rhs_ty)?;
-                self.emit_arr_set(ip, arr_ptr, idx, next, elem_ty);
+                match arr_ty {
+                    ValTy::PackedArr(elem_ty) => {
+                        let (idx, _) = self.read_scalar(op.op2)?;
+                        let cur = self.emit_arr_get(ip, arr_ptr, idx, elem_ty);
+                        let (next, _) = self.lower_binary(
+                            ip,
+                            opcode_from_ext(op.ext),
+                            cur,
+                            elem_ty,
+                            rhs,
+                            rhs_ty,
+                        )?;
+                        self.emit_arr_set(ip, arr_ptr, idx, next, elem_ty);
+                    }
+                    ValTy::AssocArr => {
+                        let acc = *self.assoc_accesses.get(&ip)?;
+                        let elem_ty = acc.ty.as_scalar()?;
+                        let cur = self.emit_assoc_get(ip, arr_ptr, acc)?;
+                        let (next, _) = self.lower_binary(
+                            ip,
+                            opcode_from_ext(op.ext),
+                            cur,
+                            elem_ty,
+                            rhs,
+                            rhs_ty,
+                        )?;
+                        self.emit_assoc_set(ip, arr_ptr, acc, next, elem_ty);
+                    }
+                    _ => return None,
+                }
                 Some(false)
             }
             FetchObjR => {
@@ -2260,9 +2524,28 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr | BwXor | IsIdentical
             | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller | IsSmallerOrEqual | Spaceship => {
-                let (a, aty) = self.read_scalar(op.op1)?;
-                let (b, bty) = self.read_scalar(op.op2)?;
-                let (r, _) = self.lower_binary(ip, op.code, a, aty, b, bty)?;
+                let (a, av) = self.read_val(op.op1)?;
+                let (b, bv) = self.read_val(op.op2)?;
+                let r = if matches!(op.code, IsIdentical | IsNotIdentical)
+                    && (av == ValTy::Str || bv == ValTy::Str)
+                {
+                    let eq = if av == ValTy::Str && bv == ValTy::Str {
+                        let call = self.b.ins().call(self.helpers.str_eq, &[a, b]);
+                        self.b.inst_results(call)[0]
+                    } else {
+                        self.b.ins().iconst(types::I8, 0)
+                    };
+                    if op.code == IsNotIdentical {
+                        let one = self.b.ins().iconst(types::I8, 1);
+                        self.b.ins().bxor(eq, one)
+                    } else {
+                        eq
+                    }
+                } else {
+                    let (aty, bty) = (av.as_scalar()?, bv.as_scalar()?);
+                    let (res, _) = self.lower_binary(ip, op.code, a, aty, b, bty)?;
+                    res
+                };
                 self.write_operand(op.result, r)?;
                 Some(false)
             }
@@ -2273,36 +2556,40 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 Some(false)
             }
             Bool => {
-                let (a, aty) = self.read_scalar(op.op1)?;
-                let r = self.to_bool(ip, a, aty);
+                let (a, av) = self.read_val(op.op1)?;
+                let r = self.to_bool_val(ip, a, av)?;
                 self.write_operand(op.result, r)?;
                 Some(false)
             }
             BoolNot => {
-                let (a, aty) = self.read_scalar(op.op1)?;
-                let truthy = self.to_bool(ip, a, aty);
+                let (a, av) = self.read_val(op.op1)?;
+                let truthy = self.to_bool_val(ip, a, av)?;
                 let one = self.b.ins().iconst(types::I8, 1);
                 let r = self.b.ins().bxor(truthy, one);
                 self.write_operand(op.result, r)?;
                 Some(false)
             }
             Cast => {
-                let (a, aty) = self.read_scalar(op.op1)?;
-                let r = match op.ext {
-                    CAST_LONG => match aty {
-                        ScalarTy::Int => a,
-                        ScalarTy::Bool => self.b.ins().uextend(types::I64, a),
-                        ScalarTy::Float => return None,
-                    },
-                    CAST_DOUBLE => self.as_f64(a, aty),
-                    CAST_BOOL => self.to_bool(ip, a, aty),
-                    _ => return None,
+                let (a, av) = self.read_val(op.op1)?;
+                let r = if op.ext == CAST_BOOL {
+                    self.to_bool_val(ip, a, av)?
+                } else {
+                    let aty = av.as_scalar()?;
+                    match op.ext {
+                        CAST_LONG => match aty {
+                            ScalarTy::Int => a,
+                            ScalarTy::Bool => self.b.ins().uextend(types::I64, a),
+                            ScalarTy::Float => return None,
+                        },
+                        CAST_DOUBLE => self.as_f64(a, aty),
+                        _ => return None,
+                    }
                 };
                 self.write_operand(op.result, r)?;
                 Some(false)
             }
             QmAssign | CopyTmp => {
-                let (a, _) = self.read_scalar(op.op1)?;
+                let (a, _) = self.read_val(op.op1)?;
                 self.write_operand(op.result, a)?;
                 Some(false)
             }
@@ -2321,7 +2608,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 Some(false)
             }
             Assign => {
-                let (v, _) = self.read_scalar(op.op2)?;
+                let (v, _) = self.read_val(op.op2)?;
                 self.write_operand(op.op1, v)?;
                 self.write_operand(op.result, v)?;
                 Some(false)
@@ -2372,8 +2659,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 Some(true)
             }
             JmpZ | JmpNz => {
-                let (a, aty) = self.read_scalar(op.op1)?;
-                let truthy = self.to_bool(ip, a, aty);
+                let (a, av) = self.read_val(op.op1)?;
+                let truthy = self.to_bool_val(ip, a, av)?;
                 let (then_ip, else_ip) = if op.code == JmpNz {
                     (op.jmp as usize, ip + 1)
                 } else {
@@ -2383,8 +2670,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 Some(true)
             }
             JmpZEx | JmpNzEx => {
-                let (a, aty) = self.read_scalar(op.op1)?;
-                let truthy = self.to_bool(ip, a, aty);
+                let (a, av) = self.read_val(op.op1)?;
+                let truthy = self.to_bool_val(ip, a, av)?;
                 self.write_operand(op.result, truthy)?;
                 let (then_ip, else_ip) = if op.code == JmpNzEx {
                     (op.jmp as usize, ip + 1)

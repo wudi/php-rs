@@ -1,4 +1,4 @@
-# Cranelift Tier-1 / Tier-2 / Tier-3 / Tier-4 Native JIT (`php-jit`)
+# Cranelift Tier-1 / Tier-2 / Tier-3 / Tier-4 / Tier-5 Native JIT (`php-jit`)
 
 `php-rs` ships an embedded, pure-Rust **Cranelift native JIT compiler** (`crates/php-engine/src/jit/`) with **zero LLVM/C++ dependencies**:
 
@@ -6,6 +6,7 @@
 - **Tier 2**: Extends the type lattice (`ValTy::{Scalar, PackedArr, Obj}`) to accelerate **packed `ZArray` indexing** (`count()`, `sizeof()`, `$a[$i]`, `$a[$i] = $v`, `$a[$i] += $v`), **typed `ZObject` property fast paths** (`$c->v`, `$c->v = $x`, `$c->v += $d`, `$c->v++`), **monomorphic straight-line method inlining** inside hot loops (`$c->inc(1)`, `$c->get()`), and a **thread-persistent worker JIT cache** so worker/FPM threads never recompile pure scalar/array kernels across requests.
 - **Tier 3**: Adds **native dense-packed `foreach ($arr as [$k =>] $v)` iteration** (both whole-function and mid-loop OSR, with exact `JitIterBuf` cursor writeback/materialization on deopt) and **cross-function acyclic pure-scalar CFG inlining** (e.g., `clamp()`, `sq()`, `lerp()`, supporting branches & multiple `return`s inside inlined helpers, with exact caller-IP deopt replay and worker-cache fingerprinting).
 - **Tier 4**: Adds **native builtin call intrinsics** (`abs`, `intdiv`, `min`, `max`, `sqrt`, `floor`, `ceil`, `fmod`, `sin`, `cos`, `exp`, `log`, `is_nan`, `is_finite`, `is_infinite`, `strlen`, `ord`), read-only pinned strings (`ValTy::Str`), and **compile-time `Opcode::TypeCheck` constant folding** (`is_int`, `is_float`, `is_bool`, `is_string`, `is_array`, `is_object`, `is_null`, `is_scalar`) — eliminating PHP frame push and ZPP overhead for hot math, clamp, and string-inspection loops while preserving exact PHP 8.5 deopt guards (`abs(PHP_INT_MIN)`, `intdiv` division-by-zero / `PHP_INT_MIN / -1`, `min`/`max` NaN, PHP 8.5 `ord()` `len != 1` deprecation, `disable_functions`, and namespace shadowing).
+- **Tier 5**: Extends JIT into real-world web/routing/data workloads with **associative array literal-key access (`ValTy::AssocArr`)** using compile-time precomputed key hashes (`$req['price']`, `$req['path']`, `$req['hits'] += 1`, `isset($req['active'])`, `count($req)`), **native string comparison & predicates** (`===`, `!==`, PHP string truthiness `""`/`"0"`, `strcmp`, `str_starts_with`, `str_ends_with`, SIMD `str_contains` via `memchr::memmem`), **`PathBegin` + `PathDim` + `SendVarEx PATH` direct array-element builtin arguments** (e.g. `strcmp($req['region'], 'us-east')`), `WORKER_JIT`-safe literal resolution via `JitCtx::literals`, and full `ValTy::Str` CV/TMP writeback on loop exit and deopt.
 
 All tiers preserve **100% byte-identical `php -n` semantics** through cold deoptimization stubs.
 
@@ -79,6 +80,7 @@ Every operation that can diverge from raw machine instructions is explicitly gua
 | **Packed `foreach` cursor & holes** | Only dense packed arrays (`is_dense_packed()`, zero holes) enter native `foreach`. On heterogeneous element deopt, `FeFetchR` leaves `iter_pos` un-incremented, spills `JitCtx::iters[i]` back to `frame.iters` (or materializes `FeIter::Arr` at exact `pos`), and resumes `FeFetchR` in the interpreter. |
 | **Cross-function inlining deopt** | Inlined pure-scalar helpers (`<= 48` ops, loop-free) have zero observable side effects; any overflow or `DivisionByZeroError` inside the helper deopts cleanly to the caller's `InitFcallByName` IP so PHP produces the exact exception stack trace including the helper's frame. |
 | **Tier-4 Builtin Intrinsics & PHP 8.5 edge cases** | `abs(PHP_INT_MIN)` deopts to float promotion; `intdiv` guards `rhs == 0` (`DivisionByZeroError`) and `PHP_INT_MIN / -1` (`ArithmeticError`); `min`/`max` on floats guard `NaN`; `ord($s)` guards `strlen($s) == 1` and deopts otherwise so PHP 8.5 emits its exact deprecation warning; `disable_functions` and namespace-scoped builtins skip persistent caching and respect user overrides. |
+| **Tier-5 Associative Arrays & Strings** | Only non-numeric string keys (`numeric_key(k).is_none()`) use pre-hashed `jit_get_str_hashed` lookups; missing keys or mismatched element types trigger clean `STATUS_DEOPT`; in-place writes (`AssignDim` / `AssignDimOp`) separate COW once via `Rc::make_mut` on entry and only overwrite existing plain scalar slots (never reallocating buckets); string truthiness matches PHP (`""` and `"0"` falsy); `strcmp` matches `zend_binary_strcmp` (`memcmp` + three-way length); `ValTy::Str` CVs/TMPs are materialized safely back into `frame.slots` on loop exit and deopt. |
 
 ---
 
@@ -179,10 +181,20 @@ All benchmarks execute inside PHP measured via `hrtime(true)` (median of 5 runs)
 | `str_ord` (`is_string` + `strlen` + `ord`) | 18.87 ms | 574.00 ms | **4.37 ms** | **4.32× faster** | **131.4×** |
 | **Total (6M iterations)** | **138.47 ms** | **3,936.34 ms** | **11.53 ms** | **12.01× faster** | **341.4×** |
 
+### Tier-5 Kernels (Associative Array Literal-Key Access + String Predicates, 500K iters each)
+
+Workload: 7-key associative request map (`active`, `path`, `method`, `region`, `price`, `qty`, `hits`) exercising `isset($req['path'])`, `str_starts_with`, `str_contains`, `str_ends_with`, `===`, `strcmp($req['region'], 'us-east')`, `$req['hits'] += 1`, and float scoring:
+
+| Kernel | Ref PHP 8.5 `-n` | `php-rs --no-jit` (Interp) | **`php-rs` Cranelift JIT5** | **JIT5 vs Ref PHP** | **JIT5 vs Interp** |
+|---|---:|---:|---:|---:|---:|
+| `osr_route_500k` (OSR assoc read/write + strings) | 53.33 ms | 528.48 ms | **36.15 ms** | **1.48× faster** | **14.62×** |
+| `func_route_500k` (500K calls `classify_route(array $req)`) | 57.86 ms | 685.57 ms | **77.95 ms** | 1.35× | **8.80×** |
+| **Total (1M iterations)** | **111.18 ms** | **1,214.05 ms** | **114.10 ms** | **0.97× (parity)** | **10.64×** |
+
 ### Differential Parity Gate
-- `tests/cases/jit/*.php`: 9 dedicated differential suites covering scalar kernels, overflow promotion, division/modulo/shift/NaN deopts, polymorphic fallback, reference aliasing, deep recursion, packed arrays (COW, mixed types, OOB warnings), typed object properties, monomorphic method inlining, PHP 8.4 property hooks, packed `foreach` (value, key+value, mid-loop heterogeneous deopt, sparse holes, empty arrays), cross-function scalar CFG inlining, and Tier-4 native builtin intrinsics + `TypeCheck` folding (`abs(PHP_INT_MIN)`, `intdiv` errors, PHP 8.5 `ord()` deprecation deopt, `is_nan`/`is_finite`/`is_infinite`, `strlen`, `sizeof`).
+- `tests/cases/jit/*.php`: 10 dedicated differential suites covering scalar kernels, overflow promotion, division/modulo/shift/NaN deopts, polymorphic fallback, reference aliasing, deep recursion, packed arrays (COW, mixed types, OOB warnings), typed object properties, monomorphic method inlining, PHP 8.4 property hooks, packed `foreach` (value, key+value, mid-loop heterogeneous deopt, sparse holes, empty arrays), cross-function scalar CFG inlining, Tier-4 native builtin intrinsics + `TypeCheck` folding, and Tier-5 associative array literal-key access + string predicates/comparison (`isset`, COW isolation, `strcmp` edge cases, shape-change deopt, CV string writeback).
 - `set_time_limit(1)` infinite-loop timeout inside JIT: byte-identical to `php -n`.
-- Full differential regression suite `tests/run.sh`: **`passed 1060, failed 0, skipped 0`** with JIT enabled by default.
+- Full differential regression suite `tests/run.sh`: **`passed 1061, failed 0, skipped 0`** with JIT enabled by default.
 
 ---
 
@@ -190,4 +202,4 @@ All benchmarks execute inside PHP measured via `hrtime(true)` (median of 5 runs)
 
 - **Standalone method JIT**: extend `try_jit_function` to compile `$this->prop` methods even when invoked outside a JIT loop.
 - **Process-wide `Arc<JITModule>` code sharing**: share compiled pure-scalar/array machine code across all worker threads in a pool instead of one cache per thread.
-- **Cross-worker immutable shared KV store**: zero-serialization `Arc<RwLock<...>>` shared memory cache across `php-rs serve` / `php-fpm` / `--workers` threads.
+- *(Completed in Phase 12)* Cross-worker immutable shared KV store (`phprs_shared_*`): see [`docs/shared-store.md`](shared-store.md).

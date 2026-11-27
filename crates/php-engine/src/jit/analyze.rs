@@ -52,6 +52,14 @@ pub struct PropAccess {
     pub ty: ScalarTy,
 }
 
+/// Verified associative-array literal-key access with compile-time precomputed hash.
+#[derive(Clone, Copy, Debug)]
+pub struct AssocAccess {
+    pub lit_idx: u32,
+    pub key_hash: u64,
+    pub ty: ValTy,
+}
+
 /// Analyzed self-call site inside a recursive scalar function.
 #[derive(Clone, Debug)]
 pub struct SelfCallSite {
@@ -80,6 +88,10 @@ pub enum BuiltinIntrinsicKind {
     IsInfinite,
     Strlen,
     Ord,
+    StrStartsWith,
+    StrEndsWith,
+    StrContains,
+    Strcmp,
 }
 
 impl BuiltinIntrinsicKind {
@@ -102,6 +114,10 @@ impl BuiltinIntrinsicKind {
             (b"is_infinite", 1) => Some(Self::IsInfinite),
             (b"strlen", 1) => Some(Self::Strlen),
             (b"ord", 1) => Some(Self::Ord),
+            (b"str_starts_with", 2) => Some(Self::StrStartsWith),
+            (b"str_ends_with", 2) => Some(Self::StrEndsWith),
+            (b"str_contains", 2) => Some(Self::StrContains),
+            (b"strcmp", 2) => Some(Self::Strcmp),
             _ => None,
         }
     }
@@ -146,18 +162,36 @@ impl BuiltinIntrinsicKind {
                 [ValTy::Scalar(ScalarTy::Int | ScalarTy::Float)],
             ) => Some(ScalarTy::Bool),
             (Self::Strlen | Self::Ord, [ValTy::Str]) => Some(ScalarTy::Int),
+            (
+                Self::StrStartsWith | Self::StrEndsWith | Self::StrContains,
+                [ValTy::Str, ValTy::Str],
+            ) => Some(ScalarTy::Bool),
+            (Self::Strcmp, [ValTy::Str, ValTy::Str]) => Some(ScalarTy::Int),
             _ => None,
         }
     }
 }
 
-/// Analyzed Tier-4 native builtin call site lowered directly to Cranelift IR / C-ABI helpers.
+/// Argument source for a Tier-4 / Tier-5 builtin intrinsic call.
+#[derive(Clone, Copy, Debug)]
+pub enum BuiltinArg {
+    Direct(Operand),
+    /// `PathBegin $arr` + `PathDim PATH $key` + `SendVarEx PATH`
+    Dim {
+        begin_ip: usize,
+        dim_ip: usize,
+        arr_slot: u32,
+        key_op: Operand,
+    },
+}
+
+/// Analyzed Tier-4 / Tier-5 native builtin call site lowered directly to Cranelift IR / C-ABI helpers.
 #[derive(Clone, Debug)]
 pub struct BuiltinIntrinsicSite {
     pub init_ip: usize,
     pub do_fcall_ip: usize,
     pub kind: BuiltinIntrinsicKind,
-    pub arg_ops: Vec<(usize, Operand, ValTy)>,
+    pub arg_ops: Vec<(usize, BuiltinArg, ValTy)>,
     pub ret_ty: ScalarTy,
     pub is_ns: bool,
 }
@@ -206,6 +240,7 @@ pub struct LoopPlan {
     pub def_before: Vec<u64>,
     pub exits: Vec<(u32, u64)>,
     pub prop_accesses: HashMap<usize, PropAccess>,
+    pub assoc_accesses: HashMap<usize, AssocAccess>,
     pub inlined_methods: Vec<InlinedMethodSite>,
     pub inlined_funcs: Vec<InlinedFuncSite>,
     pub builtin_intrinsics: Vec<BuiltinIntrinsicSite>,
@@ -226,11 +261,38 @@ pub struct FuncPlan {
     pub fe_iters: Vec<CompiledFeIter>,
     pub fe_iter_index: HashMap<u32, usize>,
     pub def_before: Vec<u64>,
+    pub assoc_accesses: HashMap<usize, AssocAccess>,
     pub self_calls: Vec<SelfCallSite>,
     pub inlined_funcs: Vec<InlinedFuncSite>,
     pub builtin_intrinsics: Vec<BuiltinIntrinsicSite>,
     pub uses_objects: bool,
     pub uses_ns_builtins: bool,
+}
+
+fn resolve_assoc_access(
+    arr: &crate::array::ZArray,
+    lit_idx: u32,
+    key_bytes: &[u8],
+    is_write: bool,
+) -> Option<AssocAccess> {
+    // Reject canonical integer strings (PHP normalizes "123" to Key::Int(123)).
+    if crate::array::numeric_key(key_bytes).is_some() {
+        return None;
+    }
+    let key_hash = crate::array::ZArray::jit_hash_bytes(key_bytes);
+    let val = arr.jit_get_str_hashed(key_bytes, key_hash)?;
+    let ty = match val {
+        Zval::Long(_) => ValTy::Scalar(ScalarTy::Int),
+        Zval::Double(_) => ValTy::Scalar(ScalarTy::Float),
+        Zval::Bool(_) => ValTy::Scalar(ScalarTy::Bool),
+        Zval::Str(_) if !is_write => ValTy::Str,
+        _ => return None,
+    };
+    Some(AssocAccess {
+        lit_idx,
+        key_hash,
+        ty,
+    })
 }
 
 fn resolve_prop_access(
@@ -451,6 +513,7 @@ pub fn analyze_loop(
     let mut arr_write_slots = HashSet::<u32>::new();
     let mut dense_arr_slots = HashSet::<u32>::new();
     let mut prop_accesses = HashMap::<usize, PropAccess>::new();
+    let mut assoc_accesses = HashMap::<usize, AssocAccess>::new();
     let mut fe_iters: Vec<CompiledFeIter> = Vec::new();
     let mut fe_iter_index: HashMap<u32, usize> = HashMap::new();
     let mut fe_reset_slots = HashSet::<u32>::new();
@@ -460,9 +523,67 @@ pub fn analyze_loop(
         collect_op_reads(oa, ip, op, &mut read_slots);
         collect_op_writes(op, &mut write_slots);
         match op.code {
+            Opcode::FetchDimR => {
+                if let (Operand::Cv(arr_slot), Operand::Const(lit_c)) = (op.op1, op.op2)
+                    && let Some(Zval::Str(key_str)) = oa.literals.get(lit_c as usize)
+                    && let Some(Zval::Arr(arr)) = frame_slots.get(arr_slot as usize)
+                    && !arr.is_packed()
+                {
+                    let acc = resolve_assoc_access(arr, lit_c, key_str.as_bytes(), false)?;
+                    assoc_accesses.insert(ip, acc);
+                }
+            }
+            Opcode::PathDim => {
+                if ip >= 1
+                    && let Operand::Cv(arr_slot) = oa.ops[ip - 1].op1
+                    && let Operand::Const(lit_c) = op.op2
+                    && let Some(Zval::Str(key_str)) = oa.literals.get(lit_c as usize)
+                    && let Some(Zval::Arr(arr)) = frame_slots.get(arr_slot as usize)
+                    && !arr.is_packed()
+                {
+                    let acc = resolve_assoc_access(arr, lit_c, key_str.as_bytes(), false)?;
+                    assoc_accesses.insert(ip, acc);
+                }
+            }
+            Opcode::IssetIsEmptyDimObj => {
+                let (Operand::Cv(arr_slot), Operand::Const(lit_c)) = (op.op1, op.op2) else {
+                    return None;
+                };
+                if (op.ext & 1) != 0 {
+                    return None;
+                }
+                let Some(Zval::Str(key_str)) = oa.literals.get(lit_c as usize) else {
+                    return None;
+                };
+                if crate::array::numeric_key(key_str.as_bytes()).is_some() {
+                    return None;
+                }
+                let Some(Zval::Arr(arr)) = frame_slots.get(arr_slot as usize) else {
+                    return None;
+                };
+                if arr.is_packed() {
+                    return None;
+                }
+                assoc_accesses.insert(
+                    ip,
+                    AssocAccess {
+                        lit_idx: lit_c,
+                        key_hash: crate::array::ZArray::jit_hash_bytes(key_str.as_bytes()),
+                        ty: ValTy::Scalar(ScalarTy::Bool),
+                    },
+                );
+            }
             Opcode::AssignDim | Opcode::AssignDimOp => {
                 if let Operand::Cv(s) = op.op1 {
                     arr_write_slots.insert(s);
+                    if let Operand::Const(lit_c) = op.op2
+                        && let Some(Zval::Str(key_str)) = oa.literals.get(lit_c as usize)
+                        && let Some(Zval::Arr(arr)) = frame_slots.get(s as usize)
+                        && !arr.is_packed()
+                    {
+                        let acc = resolve_assoc_access(arr, lit_c, key_str.as_bytes(), true)?;
+                        assoc_accesses.insert(ip, acc);
+                    }
                 } else {
                     return None;
                 }
@@ -588,7 +709,7 @@ pub fn analyze_loop(
             return None;
         };
         if let Some(ty) = ValTy::from_zval(v) {
-            if !ty.is_scalar() && write_slots.contains(&s) {
+            if !ty.is_writebackable() && write_slots.contains(&s) {
                 return None;
             }
             if (s as usize) < oa.vars.len() || read_slots.contains(&s) {
@@ -615,6 +736,7 @@ pub fn analyze_loop(
         self_ret_ty: None,
         declared_ret_mask: None,
         prop_accesses: &prop_accesses,
+        assoc_accesses: &assoc_accesses,
         inlined_methods: &inlined_methods_raw,
         inlined_do_fcalls: &inlined_do_fcalls,
         pending_funcs: &pending_funcs_raw,
@@ -673,19 +795,19 @@ pub fn analyze_loop(
     let mut written_mask = 0u64;
     let mut arr_write_mask = 0u64;
     let mut dense_arr_mask = 0u64;
-    let mut scalar_mask = 0u64;
+    let mut writeback_mask = 0u64;
     for &(s, ty) in &slots {
         let idx = slot_index[&s];
         if live_in_slots.contains(&s) {
             live_in_mask |= 1u64 << idx;
         }
-        if ty.is_scalar() {
-            scalar_mask |= 1u64 << idx;
+        if ty.is_writebackable() {
+            writeback_mask |= 1u64 << idx;
             if write_slots.contains(&s) {
                 written_mask |= 1u64 << idx;
             }
         }
-        if matches!(ty, ValTy::PackedArr(_)) {
+        if matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr) {
             if arr_write_slots.contains(&s) {
                 arr_write_mask |= 1u64 << idx;
             }
@@ -705,11 +827,11 @@ pub fn analyze_loop(
         live_in_mask,
     )?;
     for m in &mut def_before {
-        *m &= scalar_mask;
+        *m &= writeback_mask;
     }
     let mut exits: Vec<(u32, u64)> = exit_masks
         .into_iter()
-        .map(|(ip, m)| (ip, m & scalar_mask))
+        .map(|(ip, m)| (ip, m & writeback_mask))
         .collect();
     exits.sort_by_key(|&(ip, _)| ip);
 
@@ -728,6 +850,7 @@ pub fn analyze_loop(
         def_before,
         exits,
         prop_accesses,
+        assoc_accesses,
         inlined_methods,
         inlined_funcs,
         builtin_intrinsics,
@@ -742,6 +865,7 @@ pub fn analyze_function(
     oa: &OpArray,
     func: &Func,
     arg_tys: &[ValTy],
+    arg_vals: &[Zval],
     allow_self_call: bool,
     functions: &HashMap<ZStr, Rc<Func>>,
     builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
@@ -750,6 +874,7 @@ pub fn analyze_function(
         oa,
         func,
         arg_tys,
+        Some(arg_vals),
         allow_self_call,
         true,
         functions,
@@ -757,10 +882,12 @@ pub fn analyze_function(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_function_impl(
     oa: &OpArray,
     func: &Func,
     arg_tys: &[ValTy],
+    arg_vals: Option<&[Zval]>,
     allow_self_call: bool,
     allow_callee_inlining: bool,
     functions: &HashMap<ZStr, Rc<Func>>,
@@ -890,6 +1017,7 @@ fn analyze_function_impl(
     let mut write_slots = HashSet::<u32>::new();
     let mut arr_write_slots = HashSet::<u32>::new();
     let mut dense_arr_slots = HashSet::<u32>::new();
+    let mut assoc_accesses = HashMap::<usize, AssocAccess>::new();
     let mut fe_iters: Vec<CompiledFeIter> = Vec::new();
     let mut fe_iter_index: HashMap<u32, usize> = HashMap::new();
 
@@ -902,9 +1030,73 @@ fn analyze_function_impl(
         collect_op_writes(op, &mut all_slots_set);
         collect_op_writes(op, &mut write_slots);
         match op.code {
+            Opcode::FetchDimR => {
+                if let (Operand::Cv(arr_slot), Operand::Const(lit_c)) = (op.op1, op.op2)
+                    && let Some(Zval::Str(key_str)) = oa.literals.get(lit_c as usize)
+                    && let Some(vals) = arg_vals
+                    && let Some(Zval::Arr(arr)) = vals.get(arr_slot as usize)
+                    && !arr.is_packed()
+                {
+                    let acc = resolve_assoc_access(arr, lit_c, key_str.as_bytes(), false)?;
+                    assoc_accesses.insert(ip, acc);
+                }
+            }
+            Opcode::PathDim => {
+                if ip >= 1
+                    && let Operand::Cv(arr_slot) = oa.ops[ip - 1].op1
+                    && let Operand::Const(lit_c) = op.op2
+                    && let Some(Zval::Str(key_str)) = oa.literals.get(lit_c as usize)
+                    && let Some(vals) = arg_vals
+                    && let Some(Zval::Arr(arr)) = vals.get(arr_slot as usize)
+                    && !arr.is_packed()
+                {
+                    let acc = resolve_assoc_access(arr, lit_c, key_str.as_bytes(), false)?;
+                    assoc_accesses.insert(ip, acc);
+                }
+            }
+            Opcode::IssetIsEmptyDimObj => {
+                let (Operand::Cv(arr_slot), Operand::Const(lit_c)) = (op.op1, op.op2) else {
+                    return None;
+                };
+                if (op.ext & 1) != 0 {
+                    return None;
+                }
+                let Some(Zval::Str(key_str)) = oa.literals.get(lit_c as usize) else {
+                    return None;
+                };
+                if crate::array::numeric_key(key_str.as_bytes()).is_some() {
+                    return None;
+                }
+                let Some(vals) = arg_vals else {
+                    return None;
+                };
+                let Some(Zval::Arr(arr)) = vals.get(arr_slot as usize) else {
+                    return None;
+                };
+                if arr.is_packed() {
+                    return None;
+                }
+                assoc_accesses.insert(
+                    ip,
+                    AssocAccess {
+                        lit_idx: lit_c,
+                        key_hash: crate::array::ZArray::jit_hash_bytes(key_str.as_bytes()),
+                        ty: ValTy::Scalar(ScalarTy::Bool),
+                    },
+                );
+            }
             Opcode::AssignDim | Opcode::AssignDimOp => {
                 if let Operand::Cv(s) = op.op1 {
                     arr_write_slots.insert(s);
+                    if let Operand::Const(lit_c) = op.op2
+                        && let Some(Zval::Str(key_str)) = oa.literals.get(lit_c as usize)
+                        && let Some(vals) = arg_vals
+                        && let Some(Zval::Arr(arr)) = vals.get(s as usize)
+                        && !arr.is_packed()
+                    {
+                        let acc = resolve_assoc_access(arr, lit_c, key_str.as_bytes(), true)?;
+                        assoc_accesses.insert(ip, acc);
+                    }
                 } else {
                     return None;
                 }
@@ -951,7 +1143,7 @@ fn analyze_function_impl(
     }
     // Disallow overwriting an array parameter slot via Assign.
     for (i, &aty) in arg_tys.iter().enumerate() {
-        if !aty.is_scalar() && write_slots.contains(&(i as u32)) {
+        if !aty.is_writebackable() && write_slots.contains(&(i as u32)) {
             let non_recv_write = reachable.iter().any(|&ip| {
                 let op = &oa.ops[ip];
                 !matches!(op.code, Opcode::Recv | Opcode::RecvInit)
@@ -995,6 +1187,7 @@ fn analyze_function_impl(
         self_ret_ty: expected_self_ret,
         declared_ret_mask: declared_ret_info,
         prop_accesses: &empty_props,
+        assoc_accesses: &assoc_accesses,
         inlined_methods: &[],
         inlined_do_fcalls: &empty_inlined_do,
         pending_funcs: &pending_funcs_raw,
@@ -1076,7 +1269,7 @@ fn analyze_function_impl(
     let mut slot_index = HashMap::with_capacity(all_slots.len());
     let mut arr_write_mask = 0u64;
     let mut dense_arr_mask = 0u64;
-    let mut scalar_mask = 0u64;
+    let mut writeback_mask = 0u64;
     for &s in &all_slots {
         let SlotState::Known(ty) = *slot_states.get(&s)? else {
             return None;
@@ -1084,10 +1277,10 @@ fn analyze_function_impl(
         let idx = slots.len();
         slots.push((s, ty));
         slot_index.insert(s, idx);
-        if ty.is_scalar() {
-            scalar_mask |= 1u64 << idx;
+        if ty.is_writebackable() {
+            writeback_mask |= 1u64 << idx;
         }
-        if matches!(ty, ValTy::PackedArr(_)) {
+        if matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr) {
             if arr_write_slots.contains(&s) {
                 arr_write_mask |= 1u64 << idx;
             }
@@ -1106,7 +1299,7 @@ fn analyze_function_impl(
     let (mut def_before, _) =
         compute_def_before(oa, 0, oa.ops.len() - 1, &reachable, &slot_index, entry_mask)?;
     for m in &mut def_before {
-        *m &= scalar_mask;
+        *m &= writeback_mask;
     }
 
     Some(FuncPlan {
@@ -1121,6 +1314,7 @@ fn analyze_function_impl(
         fe_iters,
         fe_iter_index,
         def_before,
+        assoc_accesses,
         self_calls: typed_self_calls,
         inlined_funcs,
         builtin_intrinsics,
@@ -1155,7 +1349,29 @@ struct PendingBuiltinCall {
     do_fcall_ip: usize,
     kind: BuiltinIntrinsicKind,
     is_ns: bool,
-    arg_ops: Vec<(usize, Operand)>,
+    arg_ops: Vec<(usize, BuiltinArg)>,
+}
+
+fn match_path_dim_arg(oa: &OpArray, send_ip: usize) -> Option<BuiltinArg> {
+    if send_ip < 2 {
+        return None;
+    }
+    let begin = &oa.ops[send_ip - 2];
+    let dim = &oa.ops[send_ip - 1];
+    if begin.code == Opcode::PathBegin
+        && let Operand::Cv(arr_slot) = begin.op1
+        && dim.code == Opcode::PathDim
+        && dim.op1 == Operand::Path
+    {
+        Some(BuiltinArg::Dim {
+            begin_ip: send_ip - 2,
+            dim_ip: send_ip - 1,
+            arr_slot,
+            key_op: dim.op2,
+        })
+    } else {
+        None
+    }
 }
 
 fn check_inlineable_helper(callee: &Func) -> Option<Rc<OpArray>> {
@@ -1241,7 +1457,7 @@ fn match_loop_calls(
     struct Pending {
         init_ip: usize,
         kind: PendingKind,
-        args: Vec<(usize, Operand)>,
+        args: Vec<(usize, BuiltinArg)>,
     }
 
     let mut stack: Vec<Pending> = Vec::new();
@@ -1353,7 +1569,16 @@ fn match_loop_calls(
                 if !op.op2.is_unused() {
                     return None;
                 }
-                stack.last_mut()?.args.push((ip, op.op1));
+                let top = stack.last_mut()?;
+                let arg = if op.op1 == Operand::Path {
+                    if !matches!(top.kind, PendingKind::Builtin { .. }) {
+                        return None;
+                    }
+                    match_path_dim_arg(oa, ip)?
+                } else {
+                    BuiltinArg::Direct(op.op1)
+                };
+                top.args.push((ip, arg));
             }
             Opcode::DoFcall => {
                 let p = stack.pop()?;
@@ -1371,6 +1596,13 @@ fn match_loop_calls(
                         if declared_ret_ty.is_none() && !op.result.is_unused() {
                             return None;
                         }
+                        let mut direct_args = Vec::with_capacity(p.args.len());
+                        for (sip, a) in p.args {
+                            let BuiltinArg::Direct(opnd) = a else {
+                                return None;
+                            };
+                            direct_args.push((sip, opnd));
+                        }
                         method_sites.push(RawInlinedMethod {
                             init_ip: p.init_ip,
                             do_fcall_ip: ip,
@@ -1378,7 +1610,7 @@ fn match_loop_calls(
                             obj,
                             method,
                             m_oa,
-                            arg_ops: p.args,
+                            arg_ops: direct_args,
                             declared_ret_ty,
                         });
                     }
@@ -1386,12 +1618,19 @@ fn match_loop_calls(
                         if p.args.len() != callee.params.len() {
                             return None;
                         }
+                        let mut direct_args = Vec::with_capacity(p.args.len());
+                        for (sip, a) in p.args {
+                            let BuiltinArg::Direct(opnd) = a else {
+                                return None;
+                            };
+                            direct_args.push((sip, opnd));
+                        }
                         func_sites.push(PendingFuncCall {
                             init_ip: p.init_ip,
                             do_fcall_ip: ip,
                             callee,
                             callee_oa,
-                            arg_ops: p.args,
+                            arg_ops: direct_args,
                         });
                     }
                     PendingKind::Builtin { lcname, is_ns } => {
@@ -1477,7 +1716,7 @@ fn match_func_calls(
     struct Pending {
         init_ip: usize,
         kind: PendingKind,
-        args: Vec<(usize, Operand)>,
+        args: Vec<(usize, BuiltinArg)>,
     }
 
     let mut stack: Vec<Pending> = Vec::new();
@@ -1527,7 +1766,16 @@ fn match_func_calls(
                 if !op.op2.is_unused() {
                     return None;
                 }
-                stack.last_mut()?.args.push((ip, op.op1));
+                let top = stack.last_mut()?;
+                let arg = if op.op1 == Operand::Path {
+                    if !matches!(top.kind, PendingKind::Builtin { .. }) {
+                        return None;
+                    }
+                    match_path_dim_arg(oa, ip)?
+                } else {
+                    BuiltinArg::Direct(op.op1)
+                };
+                top.args.push((ip, arg));
             }
             Opcode::DoFcall => {
                 let p = stack.pop()?;
@@ -1536,26 +1784,36 @@ fn match_func_calls(
                         if p.args.len() != expected_self_arity {
                             return None;
                         }
+                        let mut direct_args = Vec::with_capacity(p.args.len());
+                        for (sip, a) in p.args {
+                            let BuiltinArg::Direct(opnd) = a else {
+                                return None;
+                            };
+                            direct_args.push((sip, opnd, ScalarTy::Int));
+                        }
                         self_sites.push(SelfCallSite {
                             init_ip: p.init_ip,
                             do_fcall_ip: ip,
-                            arg_ops: p
-                                .args
-                                .into_iter()
-                                .map(|(sip, opnd)| (sip, opnd, ScalarTy::Int))
-                                .collect(),
+                            arg_ops: direct_args,
                         });
                     }
                     PendingKind::Helper { callee, callee_oa } => {
                         if p.args.len() != callee.params.len() {
                             return None;
                         }
+                        let mut direct_args = Vec::with_capacity(p.args.len());
+                        for (sip, a) in p.args {
+                            let BuiltinArg::Direct(opnd) = a else {
+                                return None;
+                            };
+                            direct_args.push((sip, opnd));
+                        }
                         helper_sites.push(PendingFuncCall {
                             init_ip: p.init_ip,
                             do_fcall_ip: ip,
                             callee,
                             callee_oa,
-                            arg_ops: p.args,
+                            arg_ops: direct_args,
                         });
                     }
                     PendingKind::Builtin { lcname, is_ns } => {
@@ -1834,11 +2092,13 @@ fn finalize_inlined_method(
     let empty_bfns = HashMap::new();
     let mut unused_resolved = HashMap::new();
     let mut unused_builtins = HashMap::new();
+    let empty_assoc = HashMap::new();
     let ctx = InferCtx {
         self_do_fcalls: None,
         self_ret_ty: None,
         declared_ret_mask,
         prop_accesses: &prop_accesses,
+        assoc_accesses: &empty_assoc,
         inlined_methods: &[],
         inlined_do_fcalls: &empty_inlined_do,
         pending_funcs: &[],
@@ -1936,7 +2196,7 @@ fn param_type_accepts_exact(ty: &crate::types::TypeDecl, aty: ValTy) -> bool {
         ValTy::Scalar(ScalarTy::Int) => ty.mask & mask::LONG != 0,
         ValTy::Scalar(ScalarTy::Float) => ty.mask & mask::DOUBLE != 0,
         ValTy::Scalar(ScalarTy::Bool) => ty.mask & mask::BOOL == mask::BOOL,
-        ValTy::PackedArr(_) => ty.mask & mask::ARRAY != 0,
+        ValTy::PackedArr(_) | ValTy::AssocArr => ty.mask & mask::ARRAY != 0,
         ValTy::Str => ty.mask & mask::STRING != 0,
         ValTy::Obj(_) | ValTy::FeIter(_) => false,
     }
@@ -2010,6 +2270,28 @@ fn is_scalar_or_arr_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
         }
         Count => op.ext <= 1 && matches!(op.op1, Operand::Cv(_)),
         TypeCheck => true,
+        IssetIsEmptyDimObj => {
+            (op.ext & 1) == 0
+                && matches!(op.op1, Operand::Cv(_))
+                && matches!(op.op2, Operand::Const(_))
+        }
+        PathBegin => {
+            matches!(op.op1, Operand::Cv(_))
+                && ip + 2 < oa.ops.len()
+                && oa.ops[ip + 1].code == Opcode::PathDim
+                && oa.ops[ip + 1].op1 == Operand::Path
+                && oa.ops[ip + 2].code == Opcode::SendVarEx
+                && oa.ops[ip + 2].op1 == Operand::Path
+        }
+        PathDim => {
+            op.op1 == Operand::Path
+                && ip >= 1
+                && oa.ops[ip - 1].code == Opcode::PathBegin
+                && matches!(oa.ops[ip - 1].op1, Operand::Cv(_))
+                && ip + 1 < oa.ops.len()
+                && oa.ops[ip + 1].code == Opcode::SendVarEx
+                && oa.ops[ip + 1].op1 == Operand::Path
+        }
         FetchDimR => matches!(op.op1, Operand::Cv(_)),
         AssignDim => {
             matches!(op.op1, Operand::Cv(_))
@@ -2168,6 +2450,7 @@ struct InferCtx<'a> {
     self_ret_ty: Option<ScalarTy>,
     declared_ret_mask: Option<u32>,
     prop_accesses: &'a HashMap<usize, PropAccess>,
+    assoc_accesses: &'a HashMap<usize, AssocAccess>,
     inlined_methods: &'a [RawInlinedMethod],
     inlined_do_fcalls: &'a HashMap<usize, usize>,
     pending_funcs: &'a [PendingFuncCall],
@@ -2354,6 +2637,7 @@ fn infer_types_fixed_point(
                             &pf.callee_oa,
                             &pf.callee,
                             &arg_val_tys,
+                            None,
                             false,
                             false,
                             ctx.functions,
@@ -2362,6 +2646,7 @@ fn infer_types_fixed_point(
                         if plan.uses_objects
                             || !plan.fe_iters.is_empty()
                             || !plan.builtin_intrinsics.is_empty()
+                            || !plan.assoc_accesses.is_empty()
                         {
                             return None;
                         }
@@ -2394,13 +2679,46 @@ fn infer_types_fixed_point(
                         let mut arg_val_tys = Vec::with_capacity(pb.arg_ops.len());
                         let mut typed_args = Vec::with_capacity(pb.arg_ops.len());
                         let mut ready = true;
-                        for &(send_ip, operand) in &pb.arg_ops {
-                            let Some(vt) = operand_ty(oa, operand, states) else {
-                                ready = false;
-                                break;
+                        for &(send_ip, arg) in &pb.arg_ops {
+                            let vt = match arg {
+                                BuiltinArg::Direct(operand) => {
+                                    match operand_ty(oa, operand, states) {
+                                        Some(vt) => vt,
+                                        None => {
+                                            ready = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                BuiltinArg::Dim {
+                                    dim_ip,
+                                    arr_slot,
+                                    key_op,
+                                    ..
+                                } => {
+                                    let Some(arr_v) = operand_ty(oa, Operand::Cv(arr_slot), states)
+                                    else {
+                                        ready = false;
+                                        break;
+                                    };
+                                    match arr_v {
+                                        ValTy::AssocArr => ctx.assoc_accesses.get(&dim_ip)?.ty,
+                                        ValTy::PackedArr(elem_ty) => {
+                                            let Some(kv) = operand_ty(oa, key_op, states) else {
+                                                ready = false;
+                                                break;
+                                            };
+                                            if kv != ValTy::Scalar(ScalarTy::Int) {
+                                                return None;
+                                            }
+                                            ValTy::Scalar(elem_ty)
+                                        }
+                                        _ => return None,
+                                    }
+                                }
                             };
                             arg_val_tys.push(vt);
-                            typed_args.push((send_ip, operand, vt));
+                            typed_args.push((send_ip, arg, vt));
                         }
                         if !ready {
                             unresolved = true;
@@ -2423,6 +2741,7 @@ fn infer_types_fixed_point(
                     }
                     return None;
                 }
+                PathBegin | PathDim => {}
                 FeResetR => {
                     let Some(av) = operand_ty(oa, op.op1, states) else {
                         unresolved = true;
@@ -2454,13 +2773,28 @@ fn infer_types_fixed_point(
                         unresolved = true;
                         continue;
                     };
-                    if !matches!(vt, ValTy::PackedArr(_)) {
+                    if !matches!(vt, ValTy::PackedArr(_) | ValTy::AssocArr) {
                         return None;
                     }
                     join_slot(
                         states,
                         op.result,
                         ValTy::Scalar(ScalarTy::Int),
+                        &mut changed,
+                    )?;
+                }
+                IssetIsEmptyDimObj => {
+                    let Some(arr_v) = operand_ty(oa, op.op1, states) else {
+                        unresolved = true;
+                        continue;
+                    };
+                    if arr_v != ValTy::AssocArr || !ctx.assoc_accesses.contains_key(&ip) {
+                        return None;
+                    }
+                    join_slot(
+                        states,
+                        op.result,
+                        ValTy::Scalar(ScalarTy::Bool),
                         &mut changed,
                     )?;
                 }
@@ -2487,13 +2821,19 @@ fn infer_types_fixed_point(
                         unresolved = true;
                         continue;
                     };
-                    let ValTy::PackedArr(elem_ty) = arr_v else {
-                        return None;
-                    };
-                    if idx_v != ValTy::Scalar(ScalarTy::Int) {
-                        return None;
+                    match arr_v {
+                        ValTy::PackedArr(elem_ty) => {
+                            if idx_v != ValTy::Scalar(ScalarTy::Int) {
+                                return None;
+                            }
+                            join_slot(states, op.result, ValTy::Scalar(elem_ty), &mut changed)?;
+                        }
+                        ValTy::AssocArr => {
+                            let acc = ctx.assoc_accesses.get(&ip)?;
+                            join_slot(states, op.result, acc.ty, &mut changed)?;
+                        }
+                        _ => return None,
                     }
-                    join_slot(states, op.result, ValTy::Scalar(elem_ty), &mut changed)?;
                 }
                 AssignDim => {
                     let data_op = oa.ops.get(ip + 1)?;
@@ -2505,11 +2845,22 @@ fn infer_types_fixed_point(
                         unresolved = true;
                         continue;
                     };
-                    let ValTy::PackedArr(elem_ty) = arr_v else {
-                        return None;
-                    };
-                    if idx_v != ValTy::Scalar(ScalarTy::Int) || val_v != ValTy::Scalar(elem_ty) {
-                        return None;
+                    match arr_v {
+                        ValTy::PackedArr(elem_ty) => {
+                            if idx_v != ValTy::Scalar(ScalarTy::Int)
+                                || val_v != ValTy::Scalar(elem_ty)
+                            {
+                                return None;
+                            }
+                        }
+                        ValTy::AssocArr => {
+                            let acc = ctx.assoc_accesses.get(&ip)?;
+                            let elem_ty = acc.ty.as_scalar()?;
+                            if val_v != ValTy::Scalar(elem_ty) {
+                                return None;
+                            }
+                        }
+                        _ => return None,
                     }
                 }
                 AssignDimOp => {
@@ -2522,12 +2873,19 @@ fn infer_types_fixed_point(
                         unresolved = true;
                         continue;
                     };
-                    let ValTy::PackedArr(elem_ty) = arr_v else {
-                        return None;
+                    let elem_ty = match arr_v {
+                        ValTy::PackedArr(elem_ty) => {
+                            if idx_v != ValTy::Scalar(ScalarTy::Int) {
+                                return None;
+                            }
+                            elem_ty
+                        }
+                        ValTy::AssocArr => {
+                            let acc = ctx.assoc_accesses.get(&ip)?;
+                            acc.ty.as_scalar()?
+                        }
+                        _ => return None,
                     };
-                    if idx_v != ValTy::Scalar(ScalarTy::Int) {
-                        return None;
-                    }
                     let rhs_ty = val_v.as_scalar()?;
                     if binary_result_ty(opcode_from_ext(op.ext), elem_ty, rhs_ty)? != elem_ty {
                         return None;
@@ -2613,8 +2971,15 @@ fn infer_types_fixed_point(
                         unresolved = true;
                         continue;
                     };
-                    let (a, b) = (av.as_scalar()?, bv.as_scalar()?);
-                    let rty = binary_result_ty(op.code, a, b)?;
+                    let rty = if matches!(op.code, IsIdentical | IsNotIdentical)
+                        && (av == ValTy::Str || bv == ValTy::Str)
+                        && (av.is_writebackable() && bv.is_writebackable())
+                    {
+                        ScalarTy::Bool
+                    } else {
+                        let (a, b) = (av.as_scalar()?, bv.as_scalar()?);
+                        binary_result_ty(op.code, a, b)?
+                    };
                     join_slot(states, op.result, ValTy::Scalar(rty), &mut changed)?;
                 }
                 BwNot => {
@@ -2637,7 +3002,9 @@ fn infer_types_fixed_point(
                         unresolved = true;
                         continue;
                     };
-                    av.as_scalar()?;
+                    if !av.is_writebackable() {
+                        return None;
+                    }
                     join_slot(
                         states,
                         op.result,
@@ -2650,17 +3017,21 @@ fn infer_types_fixed_point(
                         unresolved = true;
                         continue;
                     };
-                    let a = av.as_scalar()?;
-                    let target = match op.ext {
-                        CAST_LONG => {
-                            if a == ScalarTy::Float {
-                                return None;
+                    let target = if op.ext == CAST_BOOL && av == ValTy::Str {
+                        ScalarTy::Bool
+                    } else {
+                        let a = av.as_scalar()?;
+                        match op.ext {
+                            CAST_LONG => {
+                                if a == ScalarTy::Float {
+                                    return None;
+                                }
+                                ScalarTy::Int
                             }
-                            ScalarTy::Int
+                            CAST_DOUBLE => ScalarTy::Float,
+                            CAST_BOOL => ScalarTy::Bool,
+                            _ => return None,
                         }
-                        CAST_DOUBLE => ScalarTy::Float,
-                        CAST_BOOL => ScalarTy::Bool,
-                        _ => return None,
                     };
                     join_slot(states, op.result, ValTy::Scalar(target), &mut changed)?;
                 }
@@ -2669,7 +3040,9 @@ fn infer_types_fixed_point(
                         unresolved = true;
                         continue;
                     };
-                    av.as_scalar()?;
+                    if !av.is_writebackable() {
+                        return None;
+                    }
                     join_slot(states, op.result, av, &mut changed)?;
                 }
                 Assign => {
@@ -2677,7 +3050,9 @@ fn infer_types_fixed_point(
                         unresolved = true;
                         continue;
                     };
-                    v.as_scalar()?;
+                    if !v.is_writebackable() {
+                        return None;
+                    }
                     join_slot(states, op.op1, v, &mut changed)?;
                     join_slot(states, op.result, v, &mut changed)?;
                 }
@@ -2714,14 +3089,18 @@ fn infer_types_fixed_point(
                         unresolved = true;
                         continue;
                     };
-                    av.as_scalar()?;
+                    if !av.is_writebackable() {
+                        return None;
+                    }
                 }
                 JmpZEx | JmpNzEx => {
                     let Some(av) = operand_ty(oa, op.op1, states) else {
                         unresolved = true;
                         continue;
                     };
-                    av.as_scalar()?;
+                    if !av.is_writebackable() {
+                        return None;
+                    }
                     join_slot(
                         states,
                         op.result,

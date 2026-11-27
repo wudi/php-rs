@@ -8,7 +8,7 @@ use crate::func::{Func, acc};
 use crate::opcode::{OpArray, Operand};
 use crate::vm::iter::FeIter;
 use crate::vm::{Call, Frame, Vm, fflags};
-use crate::zval::Zval;
+use crate::zval::{ZStr, Zval};
 
 use super::{
     CompiledFunc, CompiledLoop, FUNC_JIT_THRESHOLD, FuncJitState, JitCtx, JitIterBuf, JitRuntime,
@@ -132,6 +132,7 @@ impl Vm {
         let mut ctx = JitCtx::new(
             crate::builtins::pcntl::interrupt_flag_ptr(),
             self.timer.expired_flag_ptr(),
+            oa.literals.as_ptr(),
             0,
         );
         {
@@ -184,6 +185,11 @@ impl Vm {
                                 return false;
                             }
                         }
+                        ValTy::AssocArr => {
+                            if !matches!(val, Zval::Arr(_)) {
+                                return false;
+                            }
+                        }
                         ValTy::Obj(expected_cid) => {
                             let Zval::Obj(o) = val else {
                                 return false;
@@ -206,7 +212,9 @@ impl Vm {
                 }
             }
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
-                if (cl.live_in_mask & (1u64 << idx)) != 0 && matches!(ty, ValTy::PackedArr(_)) {
+                if (cl.live_in_mask & (1u64 << idx)) != 0
+                    && matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr)
+                {
                     let Zval::Arr(rc) = &mut slots[php_slot as usize] else {
                         return false;
                     };
@@ -241,12 +249,28 @@ impl Vm {
         };
         {
             let frame = &mut self.frames[fi];
+            // Materialize any written `ValTy::Str` buffers BEFORE mutating `frame.slots`
+            // so aliasing string pointers stay valid throughout the copy.
+            let mut str_writes: SmallVec<[(usize, ZStr); 4]> = SmallVec::new();
+            for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
+                if (write_mask & (1u64 << idx)) != 0 && ty == ValTy::Str {
+                    let ptr = buf[idx] as usize as *const Vec<u8>;
+                    if !ptr.is_null() {
+                        // SAFETY: `ptr` points to a live `ZStr` pinned in `frame.slots` or `oa.literals`.
+                        let bytes = unsafe { &*ptr };
+                        str_writes.push((php_slot as usize, ZStr::from_slice(bytes)));
+                    }
+                }
+            }
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
                 if (write_mask & (1u64 << idx)) != 0
                     && let ValTy::Scalar(s) = ty
                 {
                     frame.slots[php_slot as usize] = s.decode_zval(buf[idx]);
                 }
+            }
+            for (php_slot, s) in str_writes {
+                frame.slots[php_slot] = Zval::Str(s);
             }
             for (iid, fi_meta) in cl.fe_iters.iter().enumerate() {
                 let ib = ctx.iters[iid];
@@ -381,6 +405,7 @@ impl Vm {
                 oa,
                 func,
                 &arg_tys,
+                &call.args,
                 allow_self_call,
                 &self.functions,
                 &self.builtin_fns,
@@ -436,6 +461,11 @@ impl Vm {
                         return None;
                     }
                 }
+                ValTy::AssocArr => {
+                    if !matches!(a, Zval::Arr(_)) {
+                        return None;
+                    }
+                }
                 ValTy::Str => {
                     let Zval::Str(s) = a else {
                         return None;
@@ -446,7 +476,7 @@ impl Vm {
             }
         }
         for (i, (a, &ty)) in call.args.iter_mut().zip(cf.param_tys.iter()).enumerate() {
-            if matches!(ty, ValTy::PackedArr(_)) {
+            if matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr) {
                 let Zval::Arr(rc) = a else {
                     return None;
                 };
@@ -463,6 +493,7 @@ impl Vm {
         let mut ctx = JitCtx::new(
             crate::builtins::pcntl::interrupt_flag_ptr(),
             self.timer.expired_flag_ptr(),
+            oa.literals.as_ptr(),
             MAX_NATIVE_REC_DEPTH,
         );
         // SAFETY: `buf` holds `MAX_JIT_SLOTS` i64s; `call.args` keeps any pinned `Rc<ZArray>`
@@ -509,12 +540,26 @@ impl Vm {
                 let mut slots = std::mem::take(&mut call.args);
                 slots.resize_with(oa.num_slots as usize, || Zval::Undef);
                 let valid_mask = cf.valid_mask_for_ip(ctx.resume_ip);
+                let mut str_writes: SmallVec<[(usize, ZStr); 4]> = SmallVec::new();
+                for (idx, &(php_slot, ty)) in cf.slots.iter().enumerate() {
+                    if (valid_mask & (1u64 << idx)) != 0 && ty == ValTy::Str {
+                        let ptr = buf[idx] as usize as *const Vec<u8>;
+                        if !ptr.is_null() {
+                            // SAFETY: `ptr` points to a live `ZStr` pinned in `slots` or `oa.literals`.
+                            let bytes = unsafe { &*ptr };
+                            str_writes.push((php_slot as usize, ZStr::from_slice(bytes)));
+                        }
+                    }
+                }
                 for (idx, &(php_slot, ty)) in cf.slots.iter().enumerate() {
                     if (valid_mask & (1u64 << idx)) != 0
                         && let ValTy::Scalar(s) = ty
                     {
                         slots[php_slot as usize] = s.decode_zval(buf[idx]);
                     }
+                }
+                for (php_slot, s) in str_writes {
+                    slots[php_slot] = Zval::Str(s);
                 }
                 let mut f = Frame::with_slots(func.clone(), Some(oa.clone()), slots);
                 // Reconstruct any active `foreach` iterators on the materialized frame.

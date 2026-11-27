@@ -470,6 +470,47 @@ impl ZArray {
         }
     }
 
+    /// Precompute the internal string-key hash at JIT compile time.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_hash_bytes(k: &[u8]) -> u64 {
+        hash_bytes(k)
+    }
+
+    /// Fast associative-array lookup using a compile-time precomputed key hash.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_get_str_hashed(&self, k: &[u8], h: u64) -> Option<&Zval> {
+        if self.hash_reset.get() {
+            return None;
+        }
+        let ix = self.index.as_ref()?;
+        let data = &self.data;
+        ix.find(
+            h,
+            |&p| matches!(&data[p as usize].key, Key::Str(s) if s.as_bytes() == k),
+        )
+        .map(|&p| &data[p as usize].val)
+    }
+
+    /// Fast mutable associative-array lookup using a compile-time precomputed key hash.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_get_str_hashed_mut(&mut self, k: &[u8], h: u64) -> Option<&mut Zval> {
+        if self.hash_reset.get() {
+            return None;
+        }
+        let ix = self.index.as_ref()?;
+        let data = &self.data;
+        let pos = ix
+            .find(
+                h,
+                |&p| matches!(&data[p as usize].key, Key::Str(s) if s.as_bytes() == k),
+            )
+            .copied()? as usize;
+        Some(&mut self.data[pos].val)
+    }
+
     /// True when the array is packed with no tombstone holes (`data[0..len]` maps keys `0..len`).
     #[cfg(feature = "jit")]
     #[inline]

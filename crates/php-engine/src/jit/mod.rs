@@ -135,17 +135,19 @@ impl ScalarTy {
     }
 }
 
-/// Extended Tier-2 / Tier-3 / Tier-4 value type for a JIT-tracked PHP slot.
+/// Extended Tier-2 / Tier-3 / Tier-4 / Tier-5 value type for a JIT-tracked PHP slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum ValTy {
     Scalar(ScalarTy),
     /// Pinned `*mut ZArray` for a packed array with expected scalar element type.
     PackedArr(ScalarTy),
+    /// Pinned `*mut ZArray` for an associative (hash-indexed) array accessed by literal string keys.
+    AssocArr,
     /// Pinned `*const ZObject` for an object with expected `ClassId`.
     Obj(u32),
     /// Dense packed `foreach` iterator backed by `JitCtx::iters[iter_id]`.
     FeIter(ScalarTy),
-    /// Pinned `*const Vec<u8>` for a read-only `ZStr` (`strlen`, `ord`, `is_string`).
+    /// Pinned `*const Vec<u8>` for a read-only `ZStr` (`strlen`, `ord`, `===`, `str_*`, assoc reads).
     Str,
 }
 
@@ -163,14 +165,25 @@ impl ValTy {
         matches!(self, ValTy::Scalar(_))
     }
 
-    /// Infer a Tier-2 / Tier-4 value type from a live runtime `Zval`.
+    /// True for value types that can be assigned to local CV/TMP slots and
+    /// materialized back into `Frame::slots` on loop exit or deoptimization.
+    #[inline]
+    pub fn is_writebackable(self) -> bool {
+        matches!(self, ValTy::Scalar(_) | ValTy::Str)
+    }
+
+    /// Infer a Tier-2 / Tier-4 / Tier-5 value type from a live runtime `Zval`.
     #[inline]
     pub fn from_zval(v: &Zval) -> Option<Self> {
         match v {
             Zval::Long(_) => Some(ValTy::Scalar(ScalarTy::Int)),
             Zval::Double(_) => Some(ValTy::Scalar(ScalarTy::Float)),
             Zval::Bool(_) => Some(ValTy::Scalar(ScalarTy::Bool)),
-            Zval::Arr(a) => a.jit_packed_sample_scalar().map(ValTy::PackedArr),
+            Zval::Arr(a) => Some(
+                a.jit_packed_sample_scalar()
+                    .map(ValTy::PackedArr)
+                    .unwrap_or(ValTy::AssocArr),
+            ),
             Zval::Obj(o) => Some(ValTy::Obj(o.ce().id)),
             Zval::Str(_) => Some(ValTy::Str),
             _ => None,
@@ -207,6 +220,8 @@ pub struct JitCtx {
     pub pcntl_interrupt: *const AtomicBool,
     /// Pointer to `timer` expired atomic bool (or static `false` if unarmed).
     pub timer_expired: *const AtomicBool,
+    /// Pointer to the active `OpArray::literals` slice for WORKER_JIT-safe literal access.
+    pub literals: *const Zval,
     /// Remaining recursive call depth before falling back to the interpreter.
     pub recursion_limit: i32,
     /// Poll countdown shared across recursive calls.
@@ -224,11 +239,13 @@ impl JitCtx {
     pub fn new(
         pcntl_interrupt: *const AtomicBool,
         timer_expired: *const AtomicBool,
+        literals: *const Zval,
         recursion_limit: i32,
     ) -> Self {
         Self {
             pcntl_interrupt,
             timer_expired,
+            literals,
             recursion_limit,
             poll_countdown: JIT_POLL_INTERVAL as i32,
             status: STATUS_OK,
@@ -555,7 +572,12 @@ impl JitRuntime {
     ) -> Option<Rc<CompiledFunc>> {
         let _pause = crate::mem::pause();
         if allow_persistent && !plan.uses_objects && !plan.uses_ns_builtins {
-            let key = make_func_cache_key(oa_fp, &plan.param_tys, &plan.inlined_funcs);
+            let key = make_func_cache_key(
+                oa_fp,
+                &plan.param_tys,
+                &plan.inlined_funcs,
+                &plan.assoc_accesses,
+            );
             if let Some(hit) = persistent_lookup_func(key) {
                 self.stats.cache_hits += 1;
                 return Some(hit);
@@ -591,6 +613,7 @@ impl JitRuntime {
                 &plan.slots,
                 plan.live_in_mask,
                 &plan.inlined_funcs,
+                &plan.assoc_accesses,
             );
             if let Some(hit) = persistent_lookup_loop(key) {
                 self.stats.cache_hits += 1;
@@ -671,10 +694,25 @@ thread_local! {
     static WORKER_JIT: RefCell<Option<PersistentCache>> = const { RefCell::new(None) };
 }
 
+fn hash_assoc_accesses(assoc: &HashMap<usize, analyze::AssocAccess>, h: &mut Xxh3) {
+    if assoc.is_empty() {
+        return;
+    }
+    let mut entries: Vec<(usize, analyze::AssocAccess)> =
+        assoc.iter().map(|(&ip, &acc)| (ip, acc)).collect();
+    entries.sort_unstable_by_key(|&(ip, _)| ip);
+    for (ip, acc) in entries {
+        h.update(&(ip as u32).to_le_bytes());
+        h.update(&acc.lit_idx.to_le_bytes());
+        hash_val_ty(acc.ty, h);
+    }
+}
+
 fn make_func_cache_key(
     oa_fp: u64,
     param_tys: &[ValTy],
     inlined_funcs: &[analyze::InlinedFuncSite],
+    assoc_accesses: &HashMap<usize, analyze::AssocAccess>,
 ) -> PersistentKey {
     let mut h = Xxh3::new();
     for &t in param_tys {
@@ -683,6 +721,7 @@ fn make_func_cache_key(
     for site in inlined_funcs {
         h.update(&site.callee_fp.to_le_bytes());
     }
+    hash_assoc_accesses(assoc_accesses, &mut h);
     PersistentKey {
         oa_fp,
         entry_tag: 0,
@@ -697,6 +736,7 @@ fn make_loop_cache_key(
     slots: &[(u32, ValTy)],
     live_in_mask: u64,
     inlined_funcs: &[analyze::InlinedFuncSite],
+    assoc_accesses: &HashMap<usize, analyze::AssocAccess>,
 ) -> PersistentKey {
     let mut h = Xxh3::new();
     for (idx, &(php_slot, ty)) in slots.iter().enumerate() {
@@ -708,6 +748,7 @@ fn make_loop_cache_key(
     for site in inlined_funcs {
         h.update(&site.callee_fp.to_le_bytes());
     }
+    hash_assoc_accesses(assoc_accesses, &mut h);
     let entry_tag = (1u64 << 63) | ((header_ip as u64) << 31) | (backedge_ip as u64);
     PersistentKey {
         oa_fp,
@@ -732,6 +773,7 @@ fn hash_val_ty(t: ValTy, h: &mut Xxh3) {
         ValTy::FeIter(ScalarTy::Float) => h.update(&[9]),
         ValTy::FeIter(ScalarTy::Bool) => h.update(&[10]),
         ValTy::Str => h.update(&[11]),
+        ValTy::AssocArr => h.update(&[12]),
     }
 }
 
