@@ -4587,6 +4587,48 @@ when master advanced to `f28c1bf9`'s HTTP pool; these macOS results precede that
 next rebase and do not certify its integrated source. No Linux result for this
 Tier-5 source is claimed yet.
 
+#### HTTP-pool integration after the Tier-5 checkpoint
+
+Master subsequently advances to `f28c1bf9`, adding the structured-concurrency
+HTTP client pool. The rebase preserves both its module declaration and the
+owned-allocation modules. Its four handlers now accept Arguments; direct slice
+indexing becomes an owned argument snapshot, and array-key reads use the
+existing ArrayRead version before explicitly cloning a key for the result map.
+No array-storage guard spans VM string conversion. The HTTP module forbids
+unsafe code; this port introduces neither a C shim nor a hidden pointer owner.
+Returned PHP arrays still hydrate outside the pool's accounting pause.
+
+HTTP integration tests now use CARGO_BIN_EXE instead of preferring a saved
+release binary. Besides testing the intended build, this avoids trying a macOS
+executable from the shared source mount during Linux tests. The integrated
+source initially passes 329 shadow tests. Fresh macOS and Linux gates, HTTP
+pool tests and post-build hashes are recorded under `stage52-final-*`; the
+preceding Tier-5 hashes and samples remain evidence for their earlier sources.
+
+#### Startup-template registry identity regression
+
+The HTTP-rebased workspace run exposes a repeatable XML-provider failure:
+xml_parser_create is absent even though the selected registry contains XML.
+The original provider test also fails in isolation. The startup-template cache
+keys by the registry's storage address and SAPI, so a later registry can inherit
+a retired registry's template when storage is reused. A deterministic test
+replaces a uniquely owned registry at the same Arc address: switching JSON to
+standard incorrectly leaves json_encode visible and array_map absent.
+
+The key now uses a separate Arc identity token, allocated under the registry's
+existing metadata pause. Each bounded cache entry retains only a Weak token;
+its allocation cannot be reused while that key exists, and it does not retain
+the registry, module state or process callbacks. Moving/replacing a registry's
+storage therefore cannot substitute its function/constant tables. The registry
+module also forbids unsafe code. All 25 provider integration tests now pass,
+including the original XML case and deterministic replacement regression.
+The first regression probe used strlen, which Core provides independently;
+array_map is used for the actual standard-only availability check.
+
+Master advances again to `60c4233a`'s Tier-6 process cache before these revised
+full gates complete. The earlier `stage52-final-*` failure logs are retained;
+they are not a completed validation of the subsequent integrated source.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

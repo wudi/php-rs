@@ -4,9 +4,11 @@
 //! native implementation is still partial. Declaration ownership stays in the
 //! generated stub metadata; having a stub is not what makes a module loaded.
 
+#![forbid(unsafe_code)]
+
 #[cfg(test)]
 use crate::args::Arguments as CallArgs;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 
 use crate::extension::{
     ClassDefinition, ConstantDefinition, FunctionDefinition, IniDefinition, IniStage,
@@ -637,6 +639,9 @@ impl std::error::Error for RegistryError {}
 /// Prepared once before any VM is mutated. Dependency order is separate from
 /// PHP's observable module enumeration and declaration registration orders.
 pub struct ExtensionRegistry {
+    // Separate from registry storage: hosts may move or uniquely replace a
+    // registry, and cache entries must not retain native process state.
+    startup_identity: Arc<()>,
     process_states: crate::extension::ProcessStates,
     definitions: Vec<ExtensionDefinition>,
     all_builtins: bool,
@@ -907,6 +912,7 @@ impl ExtensionRegistry {
                 && (!module.function_tables.is_empty() || !module.function_definitions.is_empty())
         });
         let mut registry = Self {
+            startup_identity: Arc::new(()),
             process_states: Default::default(),
             definitions,
             has_custom_functions,
@@ -1232,11 +1238,13 @@ impl ExtensionRegistry {
     }
 
     fn install_cached(&self, vm: &mut Vm) -> Result<(), RegistryError> {
-        let key = (self as *const ExtensionRegistry as usize, vm.sapi_name);
+        // Weak identity keeps the token's allocation distinct after registry
+        // retirement without retaining the registry or its process callbacks.
+        let key = (Arc::downgrade(&self.startup_identity), vm.sapi_name);
         let cached = STARTUP_TEMPLATES.with(|cell| {
             cell.borrow()
                 .iter()
-                .find(|(k, _)| *k == key)
+                .find(|((identity, sapi), _)| *sapi == key.1 && Weak::ptr_eq(identity, &key.0))
                 .map(|(_, tpl)| tpl.clone())
         });
         let tpl = if let Some(tpl) = cached {
@@ -1536,7 +1544,7 @@ impl Drop for CachedStartupTemplate {
 
 thread_local! {
     static STARTUP_TEMPLATES: std::cell::RefCell<
-        Vec<((usize, &'static str), std::rc::Rc<CachedStartupTemplate>)>,
+        Vec<((Weak<()>, &'static str), std::rc::Rc<CachedStartupTemplate>)>,
     > = const { std::cell::RefCell::new(Vec::new()) };
 }
 

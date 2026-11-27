@@ -18,6 +18,20 @@ fn execute(registry: Arc<ExtensionRegistry>, source: &str) -> String {
 }
 
 #[test]
+fn startup_templates_follow_registry_identity_when_its_storage_is_reused() {
+    let mut registry = Arc::new(ExtensionRegistry::select_builtins(&["json"]).unwrap());
+    let query = "echo (int) function_exists('json_encode'), (int) function_exists('array_map');";
+    assert_eq!(execute(registry.clone(), query), "10");
+    let address = Arc::as_ptr(&registry);
+    // Replacing the uniquely owned value deterministically reuses its storage;
+    // a startup-cache key cannot use that address as the registry's identity.
+    *Arc::get_mut(&mut registry).expect("completed requests release the registry") =
+        ExtensionRegistry::select_builtins(&["standard"]).unwrap();
+    assert_eq!(Arc::as_ptr(&registry), address);
+    assert_eq!(execute(registry, query), "01");
+}
+
+#[test]
 fn selected_modules_control_introspection_declarations_constants_and_ini() {
     let registry = Arc::new(ExtensionRegistry::select_builtins(&["jSoN"]).unwrap());
     let classes: Vec<String> = serde_json::from_str(&execute(
