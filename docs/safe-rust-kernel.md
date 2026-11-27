@@ -3777,6 +3777,235 @@ producers and one legacy stream_get_contents Vec producer; explicit owners
 currently record raw kind while the global allocator still consumes the marker.
 Remaining legacy call snapshots also need their own source/retention proofs.
 
+#### Raw stream-copy buffer checkpoint 48: plan
+
+Migrate stream_get_contents' fresh raw output Vec to the existing ByteBuffer.
+The stream reader still supplies its existing input chunks; this step owns the
+output allocation from its first allocation, rather than adopting a completed
+Vec. Add ByteBuffer::reserve with the same amortized Vec::reserve operation,
+using its existing allocation guard. Keep the initial demand_raw, raw_next,
+capacity calculation, per-read bound, short/failed-read handling, demand check
+and unconditional reserve(8192) in their current order. Transfer the same pointer,
+capacity, raw kind and epoch into ZStr::from_buffer, including empty output with
+spare capacity. No parent heap field changes size: the larger local owner lives
+on the Rust stack. C/OS calls and dependencies remain unchanged.
+
+Primary PHP source locates copy-to-memory at main/streams/streams.c1608-1708 and
+its public entry in ext/standard/streamsfuncs.c432-478. Upstream returns a static
+empty string for zero length, uses a different short-path allocation threshold,
+may truncate successful copies and has different EOF/read sequencing. Current
+php-rs already differs in these details. Preserve those established decisions
+in this ownership-only step and record old/new comparisons separately from
+pinned-reference functional comparisons; do not claim identical internal Zend
+allocation behavior or introduce unrelated copy-algorithm changes.
+
+Prove complete accounting/raw-marker/capacity traces against an independent std
+Vec loop: exact initial allocation, allocating input chunks, extend, amortized
+reserve, empty/partial results, string ownership transfer, shared copy and final
+release. Include retired/paused growth and no-op reserve behavior. Existing
+ByteBuffer tests continue to cover pointer transfer and rejected capacity.
+Add one focused binary/length-boundary/user-wrapper reentry case, one stream-copy
+CPU benchmark and a twelfth memory probe recording real user stat/read callback
+usage/peaks and nested copies. Test finite limits with known/unknown-size streams
+at short and growth boundaries. Check the saved checkpoint-47 binary and pinned
+PHP before candidate comparisons. Then run the established macOS/Linux gates,
+adding the standard streams PHPT directory, full CPU pairs and every memory
+sample. Remaining normal legacy producers, control vectors and explicit marker
+consumption/global allocator removal are separate required work.
+
+The implementation changes only the fresh output constructor and its string
+handoff, plus the existing ByteBuffer allocation guard's amortized reserve API.
+The 299 shadow engine tests pass. The new independent std-Vec trace compares
+complete AccountingState, capacity and raw-marker readings at every initial,
+read-input, copy, reserve, transfer, shared-copy and release observation. It spans
+0/25/8192/16385/32768 initial capacities, raw/ordinary kinds, empty/nonempty
+results and current/excluded construction. A unique string unwrap retains the
+same pointer and capacity; shared extraction gets a fresh exact-length copy.
+Existing tests additionally exercise retired-buffer reserve growth and no-op
+reserve. All observed and explicit lanes agree throughout each paired trace.
+
+The new focused case covers binary data, 0/1/8191/8192/32742/32743/unbounded
+lengths, unknown-size short user reads and nested stream copies during a read
+callback. Saved checkpoint 47 and pinned PHP agree at 531 bytes, exit 0. The
+45-section stream memory smoke comparison records stat/read callbacks, nested
+copies, final result, COW and release at five sizes and three length bounds;
+all 4779 bytes agree with the release candidate. Eighteen finite-limit cases
+cover known/unknown-size and failed reads at 128/32743/1048577 bytes, with two
+limits. Their complete output/status results match checkpoint 47 on both platforms.
+
+The shared php-src checkout currently names commit 19fcd2e80f2; both inspected
+copy implementation files have identical Git blobs at pinned 50207d1f5ad and
+that checkout. Its streams corpus has 170 tests, including two added tests and
+one modified test since the pinned commit. The pinned reference executable
+remains authoritative; the existing harness compares both binaries to it and
+keeps stale verdicts distinct. No shared source checkout was modified here.
+
+The first same-path performance pair passes the early guard: bounded stream
+copy is 4480 to 4340 ns/iteration, ordinary calls 167.94 to 165.77, multi-local
+transfer 258.20 to 268.20 and Fiber switching 629.34 to 636.88. The completed repeated
+pairs below supersede this early sample; it establishes neither general
+performance neutrality nor a causal improvement.
+
+Validation completed for checkpoint 48:
+
+- macOS workspace: 968 passed, 2 ignored; shadow engine: 299 passed on each
+  platform. Reduced-provider all-target checks and final formatting pass.
+- All 1,113 local differential cases pass. All 40 macOS focused cases match
+  pinned PHP; Linux has 159 exact reference matches and one unchanged strcmp
+  baseline discrepancy among 160 focused cases. The new stream case also has
+  an explicit Linux old/candidate/reference comparison: 531 bytes, exit 0.
+- Both platforms pass 242 cross-request HTTP responses and 18 optimized native
+  ABI tests; Linux enables shadow accounting. Compiled native callback fixtures
+  pass. macOS stream/frame/generator memory smoke comparisons and capture-only
+  mail checks pass; no mail was delivered. Eight compilation logs are warning-free.
+- All 150 finite-limit cases per platform match complete checkpoint-47 output
+  and exit status: 110 successes, 39 ordinary memory fatals and one hard-limit
+  exit. The 18 new stream cases contribute seven successes and 11 ordinary
+  fatals, covering known/unknown-size and failed reads.
+- All 144 complete PHP-memory outputs agree: 12 probes, three runs per binary,
+  two binaries and two platforms. Every sample is checked. Both canonical
+  candidate hashes are verified after the full runs and the extra profiling.
+
+The eight PHPT suites contain 9,306 cases per binary. Only four verdicts change:
+array_rand and three deprecated attribute/constant tests using random_int switch
+from pass to fail. Three repeats per binary show random array elements or a/b
+suffixes on both implementations. No new deterministic difference was found.
+The 170 streams cases retain exactly the same per-case verdicts: 149 passes,
+eight failures, 11 skips and two stale results. Existing failures and timeouts
+remain failures; unchanged verdicts are not 170 passing tests. The language suite
+remains 281/0/13/0. All comparisons use the same harness and reference binary.
+
+PHPT results (pass/fail/skip/stale):
+
+| Suite | Cases | Checkpoint 47 | Checkpoint 48 |
+|---|---|---|---|
+| array | 852 | 827/16/9/0 | 826/17/9/0 |
+| spl | 803 | 795/5/2/1 | 795/5/2/1 |
+| zend | 5436 | 5271/32/130/3 | 5268/35/130/3 |
+| strings | 756 | 692/9/55/0 | 692/9/55/0 |
+| reflection | 544 | 533/3/8/0 | 533/3/8/0 |
+| mbstring | 451 | 424/17/10/0 | 424/17/10/0 |
+| lang | 294 | 281/0/13/0 | 281/0/13/0 |
+| streams | 170 | 149/8/11/2 | 149/8/11/2 |
+
+Both platforms use two sequential CPU pairs at the same canonical executable
+path, best of five ns/iteration. Each cell gives the first and second pair.
+macOS atomically replaces the executable; Linux copies into the container
+canonical path. Both candidates are restored and hash-verified afterwards.
+
+| Benchmark | macOS 47 | macOS 48 | Linux 47 | Linux 48 |
+|---|---|---|---|---|
+| empty_loop | 17.31 / 17.51 | 16.85 / 16.48 | 17.44 / 18.71 | 18.53 / 18.09 |
+| func_call | 170.27 / 169.25 | 169.04 / 169.60 | 167.45 / 167.82 | 172.11 / 174.19 |
+| array_access | 57.24 / 57.10 | 56.96 / 57.08 | 57.07 / 59.10 | 57.83 / 58.67 |
+| array_write | 78.93 / 80.00 | 79.98 / 79.25 | 82.15 / 82.94 | 84.83 / 84.07 |
+| reference_array_write | 124.41 / 123.95 | 125.56 / 124.54 | 116.22 / 117.52 | 115.78 / 116.73 |
+| prop_access | 55.56 / 56.92 | 58.57 / 58.62 | 57.17 / 55.65 | 58.40 / 57.90 |
+| prop_write | 73.72 / 73.51 | 74.51 / 74.47 | 77.43 / 77.47 | 77.77 / 77.33 |
+| prop_dimension_write | 194.73 / 194.85 | 196.15 / 194.81 | 189.48 / 187.56 | 189.60 / 188.19 |
+| dynamic_prop_write | 104.16 / 104.14 | 103.82 / 103.59 | 98.49 / 98.78 | 97.90 / 98.88 |
+| gc_cycles | 3000.35 / 3026.45 | 3011.30 / 2978.80 | 2791.15 / 2802.84 | 2805.37 / 2811.03 |
+| array_gc_cycles | 1655.85 / 1650.20 | 1652.80 / 1653.30 | 1605.20 / 1642.52 | 1632.81 / 1635.03 |
+| fiber_switch | 637.65 / 640.93 | 635.04 / 636.82 | 639.66 / 636.92 | 660.63 / 655.42 |
+| string_bitwise | 438.10 / 422.70 | 423.95 / 430.90 | 365.76 / 361.32 | 368.34 / 365.96 |
+| integer_string | 91.81 / 91.09 | 92.01 / 91.23 | 78.14 / 78.62 | 78.04 / 78.21 |
+| array_hash_access | 57.65 / 57.50 | 56.63 / 56.64 | 56.00 / 57.02 | 58.64 / 58.28 |
+| array_hash_cow | 7797.10 / 7842.60 | 8868.10 / 8819.60 | 7928.07 / 7891.20 | 7832.04 / 7850.20 |
+| array_hash_create | 324.49 / 324.42 | 322.56 / 325.12 | 309.97 / 310.10 | 314.54 / 303.04 |
+| array_bucket_cow | 6194.80 / 6245.30 | 6265.40 / 6227.60 | 5594.06 / 5592.91 | 5557.91 / 5666.60 |
+| array_cursor_splice | 50580.70 / 50688.10 | 50476.00 / 50586.50 | 28212.41 / 28131.90 | 28336.54 / 28240.36 |
+| array_values_snapshot | 7748.40 / 7764.60 | 7723.70 / 7731.80 | 7709.50 / 7716.55 | 7756.65 / 7691.07 |
+| json_snapshot | 6315.20 / 6189.60 | 6263.30 / 6349.70 | 4921.01 / 4814.33 | 4959.24 / 4908.12 |
+| array_splice_replacement | 8383.00 / 8354.00 | 8458.50 / 8416.50 | 7127.50 / 7165.85 | 7285.81 / 7247.87 |
+| array_local_snapshots | 32681.50 / 32509.50 | 32718.00 / 33166.50 | 28436.37 / 28130.12 | 28661.90 / 28703.33 |
+| array_shuffle_snapshot | 2353.50 / 2440.50 | 2420.00 / 2447.50 | 2239.31 / 2247.40 | 2250.67 / 2269.35 |
+| bounded_trace_snapshot | 9391.00 / 9334.00 | 9365.00 / 9324.00 | 8551.08 / 8513.37 | 8654.92 / 8705.79 |
+| array_nested_map | 22515.00 / 22410.00 | 22401.00 / 22657.00 | 22139.21 / 22204.58 | 21582.46 / 22013.87 |
+| array_sort_snapshots | 45873.00 / 45623.00 | 45538.00 / 45231.00 | 43066.67 / 43414.87 | 42677.33 / 42690.96 |
+| array_set_snapshots | 356160.00 / 352362.00 | 354150.00 / 352472.00 | 263277.58 / 264729.99 | 266139.24 / 260229.83 |
+| array_multisort_snapshots | 17841.00 / 17616.00 | 17778.00 / 17709.00 | 17374.58 / 17107.92 | 17540.33 / 17471.88 |
+| argument_snapshot_format | 8483.00 / 8365.50 | 8232.50 / 8379.50 | 7053.58 / 7107.00 | 7093.29 / 7020.50 |
+| argument_variadic_copy | 2615.80 / 2630.90 | 2631.50 / 2611.40 | 2291.40 / 2293.82 | 2317.67 / 2313.15 |
+| argument_reflection_calls | 11131.67 / 11129.33 | 11133.67 / 11072.67 | 10250.21 / 10224.07 | 10173.58 / 10266.99 |
+| frame_slot_transfer | 264.70 / 259.50 | 263.00 / 256.90 | 245.47 / 247.03 | 259.89 / 261.82 |
+| generator_frame_transfer | 1362.70 / 1378.20 | 1379.00 / 1364.20 | 1248.88 / 1278.82 | 1315.42 / 1325.62 |
+| stream_get_contents_copy | 4230.00 / 4340.00 | 4490.00 / 4380.00 | 2999.58 / 3071.25 | 3089.58 / 3114.58 |
+
+Peak process RSS ranges across three runs per binary (bytes):
+
+| Probe | macOS 47 | macOS 48 | Linux 47 | Linux 48 |
+|---|---|---|---|---|
+| array | 42713088–42975232 | 42778624–43466752 | 51687424–51695616 | 51486720–51494912 |
+| deep | 49840128–50003968 | 49250304–50184192 | 58814464–58814464 | 58605568–58658816 |
+| hash_deep | 57933824–58064896 | 57262080–58081280 | 67608576–67649536 | 67399680–67416064 |
+| cursor | 82542592–83279872 | 82558976–82968576 | 76931072–76980224 | 76898304–76914688 |
+| snapshot | 26476544–27033600 | 26492928–26624000 | 42143744–42164224 | 42086400–42102784 |
+| callback | 26165248–26378240 | 26198016–26296320 | 42573824–42586112 | 42377216–42377216 |
+| nested | 30195712–30277632 | 30031872–30277632 | 41799680–41820160 | 41664512–41684992 |
+| argument | 31948800–33325056 | 31916032–33603584 | 45236224–45256704 | 43970560–44990464 |
+| callback_argument | 32620544–33898496 | 32555008–33128448 | 48091136–48111616 | 47890432–47915008 |
+| frame | 25739264–25853952 | 25575424–25755648 | 41029632–41050112 | 40886272–40890368 |
+| generator | 25903104–26165248 | 25985024–26198016 | 41848832–41869312 | 41512960–41525248 |
+| stream | 26263552–26312704 | 26247168–26345472 | 41689088–41754624 | 41738240–41742336 |
+
+All 144 complete PHP-memory outputs match checkpoint 47 (12 probes × 3 runs ×
+2 binaries × 2 platforms); all samples are checked, not only their first run.
+The ninth probe runs inside the compiled native fixture with 0/1/17/129/8193
+extra arguments. Its callback invokes ReflectionFunction::invoke and both
+ReflectionMethod positional interfaces, then clears the source array and
+collects cycles. Usage and peak readings are captured before, during and after
+these calls, plus result/release deltas. Each section resets its peak. The
+existing eight probes retain their previously corrected variadic reindexing.
+Excluded metadata and overlapping RSS samples do not establish process-memory
+bounds or zero ownership overhead.
+
+The tenth probe varies 0/1/3/17/129 local slots in generated functions and
+checks both direct calls and include/eval attachment. It records callee/include
+usage, peaks, result and final-release deltas after per-section peak reset.
+
+The eleventh probe follows creation, resume/send, Reflection trace, completion
+and release of generators with 0/1/3/17/129 locals, retaining all usage and peak
+samples.
+
+The twelfth probe covers 45 known/unknown/failed user-stream copies at five input
+sizes and three length bounds, captures stat/read/nested-copy callbacks, then
+COW and final release.
+
+Saved/tested release SHA-256: macOS `6271b8a03fe8e04d552b10e5efc923444abf7bf63bc6dc64f09750221c86cbdc`; Linux `61f386dd4ac4a14e9acc8706d2301b30830601cc983d6e74630f5b3dcbc77e6c`.
+
+
+The full stream-copy pairs are 6.2/0.9% slower on macOS and 3.0/1.4% slower on
+Linux. Linux ordinary calls regress 2.8/3.8%, Fiber switching 3.3/2.9%, frame-slot
+transfer 5.9/6.0% and generator transfer 5.3/3.7%; several unrelated controls move
+in opposite directions. These are retained costs and observations, not evidence
+of general performance neutrality or recovery of earlier checkpoints' costs.
+
+A material macOS hash-COW regression appears in both full pairs: 7797.1 to
+8868.1 ns (+13.7%) and 7842.6 to 8819.6 (+12.5%). This benchmark does not call
+stream_get_contents. Two additional same-path pairs confirm 7581.2 to 8470.2
+(+11.7%) and 7478.3 to 8391.4 (+12.2%), with near-stable ordinary-call controls.
+The stream-copy results in those repeats move the other way (3950 to 3890 and
+4270 to 3960); all samples remain archived rather than replacing the full pairs.
+
+Five-second profiles over two-million-iteration hash-COW loops show more samples
+in ArrayBody drop glue; profiled whole-loop means are 7911.767 and 8705.083 ns.
+The retained per-symbol disassembly has the same 165 instructions, registers,
+field offsets and call symbols after normalizing absolute link addresses. This
+narrows the observation but does not establish a cause. The macOS hash-COW
+regression remains an unresolved performance limitation of this release;
+no unrelated array/unsafe workaround was introduced to conceal it. Both candidate
+binaries are restored and independently hash-checked after profiling.
+
+All gate logs, source/reference captures, full CPU/RSS data, targeted repeats,
+profiles and per-symbol disassembly remain under `target/safe-kernel/stage48-*`.
+The isolated Docker container is removed after hash/manual checks, retaining the
+Cargo/target cache volumes. All three production raw-next sites now feed explicit
+ByteBuffer owners, but BufferAllocation still only records the raw kind while
+Counting consumes the marker. Explicit consumption, other normal legacy
+producers, parent frame/call/Fiber vectors, startup calibration, global allocator
+removal, owned Fiber VM/yielder state, and the final narrow C/OS ABI audit and
+compiler enforcement remain required for the overall goal.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

@@ -121,6 +121,9 @@ impl ByteBuffer {
     pub fn reserve_exact(&mut self, additional: usize) {
         self.mutate(additional, |bytes| bytes.reserve_exact(additional));
     }
+    pub fn reserve(&mut self, additional: usize) {
+        self.mutate(additional, |bytes| bytes.reserve(additional));
+    }
     pub fn extend_from_slice(&mut self, suffix: &[u8]) {
         self.mutate(suffix.len(), |bytes| bytes.extend_from_slice(suffix));
     }
@@ -186,6 +189,11 @@ mod tests {
         reserved.extend_from_slice(b"\xffright");
         assert_eq!(&*reserved, b"left\0\xffright");
         assert_eq!(reserved.capacity(), 17);
+        reserved.reserve(1);
+        assert_eq!(reserved.capacity(), 17);
+        reserved.reserve(8192);
+        assert!(reserved.capacity() >= reserved.len() + 8192);
+        assert_eq!(&*reserved, b"left\0\xffright");
         for count in [0, 1, 2, 3, 7, 16, 8193] {
             let repeated = ByteBuffer::repeat(b"a\0\xff", count);
             assert_eq!(repeated.len(), count * 3);
@@ -228,6 +236,8 @@ mod tests {
         let live = crate::mem::usage_now();
         let mut old = crate::zval::ZStr::from_buffer(old).into_buffer();
         assert_eq!(crate::mem::usage_now(), live);
+        old.reserve(65536);
+        assert_eq!(crate::mem::usage_now(), live);
         old.resize(32768, b'y');
         assert_eq!(&old[..8192], &[b'x'; 8192]);
         assert_eq!(crate::mem::usage_now(), live);
@@ -250,5 +260,134 @@ mod tests {
         // Panic formatting may allocate; calibrate only after it has unwound.
         drop(result);
         assert_eq!(crate::mem::usage_now(), live);
+    }
+
+    #[cfg(feature = "heap-accounting-shadow")]
+    #[test]
+    fn stream_style_raw_growth_and_string_transfers_match_independent_std_vec() {
+        use crate::mem;
+        use crate::zval::ZStr;
+
+        trait Buffer: Deref<Target = [u8]> {
+            fn new(capacity: usize) -> Self;
+            fn capacity(&self) -> usize;
+            fn extend(&mut self, bytes: &[u8]);
+            fn reserve(&mut self, additional: usize);
+            fn finish(self) -> ZStr;
+        }
+        impl Buffer for Vec<u8> {
+            fn new(capacity: usize) -> Self {
+                Self::with_capacity(capacity)
+            }
+            fn capacity(&self) -> usize {
+                self.capacity()
+            }
+            fn extend(&mut self, bytes: &[u8]) {
+                self.extend_from_slice(bytes);
+            }
+            fn reserve(&mut self, additional: usize) {
+                self.reserve(additional);
+            }
+            fn finish(self) -> ZStr {
+                ZStr::new(self)
+            }
+        }
+        impl Buffer for ByteBuffer {
+            fn new(capacity: usize) -> Self {
+                Self::with_capacity(capacity)
+            }
+            fn capacity(&self) -> usize {
+                self.capacity()
+            }
+            fn extend(&mut self, bytes: &[u8]) {
+                self.extend_from_slice(bytes);
+            }
+            fn reserve(&mut self, additional: usize) {
+                self.reserve(additional);
+            }
+            fn finish(self) -> ZStr {
+                ZStr::from_buffer(self)
+            }
+        }
+        fn snap(out: &mut Vec<(mem::AccountingState, usize, bool)>, capacity: usize) {
+            let (owned, observed) = mem::accounting_comparison();
+            assert_eq!(owned, observed);
+            let item = (owned, capacity, mem::next_is_raw());
+            let _metadata = mem::pause();
+            out.push(item);
+        }
+        fn trace<B: Buffer>(
+            capacity: usize,
+            raw: bool,
+            empty: bool,
+            excluded: bool,
+        ) -> Vec<(mem::AccountingState, usize, bool)> {
+            mem::reset_request();
+            mem::calibrate();
+            let mut out = Vec::new();
+            if raw {
+                mem::raw_next();
+            }
+            let mut bytes = {
+                let _metadata = excluded.then(mem::pause);
+                B::new(capacity)
+            };
+            snap(&mut out, bytes.capacity());
+            bytes.reserve(0);
+            snap(&mut out, bytes.capacity());
+            if !empty {
+                for count in [1, 17, 8191, 8192, 8193, 0] {
+                    // Like a real read callback, the input allocates while the
+                    // original output capacity is still charged.
+                    snap(&mut out, bytes.capacity());
+                    let chunk = vec![b'x'; count];
+                    snap(&mut out, bytes.capacity());
+                    if chunk.is_empty() {
+                        drop(chunk);
+                        snap(&mut out, bytes.capacity());
+                        break;
+                    }
+                    bytes.extend(&chunk);
+                    snap(&mut out, bytes.capacity());
+                    drop(chunk);
+                    snap(&mut out, bytes.capacity());
+                    bytes.reserve(8192);
+                    snap(&mut out, bytes.capacity());
+                }
+            }
+            let capacity = bytes.capacity();
+            let pointer = bytes.as_ptr();
+            let value = bytes.finish();
+            snap(&mut out, capacity);
+            let bytes = value.into_buffer();
+            assert_eq!(bytes.capacity(), capacity);
+            assert_eq!(bytes.as_ptr(), pointer);
+            snap(&mut out, bytes.capacity());
+            let value = ZStr::from_buffer(bytes);
+            let shared = value.clone();
+            snap(&mut out, capacity);
+            let mut copy = value.into_buffer();
+            assert_eq!(copy.capacity(), copy.len());
+            snap(&mut out, copy.capacity());
+            copy.reserve(8192);
+            snap(&mut out, copy.capacity());
+            drop(copy);
+            snap(&mut out, capacity);
+            drop(shared);
+            snap(&mut out, 0);
+            out
+        }
+        for capacity in [0, 25, 8192, 16385, 32768] {
+            for raw in [false, true] {
+                for empty in [false, true] {
+                    for excluded in [false, true] {
+                        assert_eq!(
+                            trace::<ByteBuffer>(capacity, raw, empty, excluded),
+                            trace::<Vec<u8>>(capacity, raw, empty, excluded)
+                        );
+                    }
+                }
+            }
+        }
     }
 }
