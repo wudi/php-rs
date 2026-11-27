@@ -37,6 +37,7 @@ use crate::class::ClassEntry;
 use crate::func::{Func, FuncBody};
 use crate::object::ZObj;
 use crate::opcode::{OpArray, Operand};
+use crate::value_buffer::ValueBuffer;
 use crate::zval::{ZRef, ZStr, Zval};
 
 pub use errors::E;
@@ -538,7 +539,7 @@ pub struct VmState {
     /// `script_filename` in sapi/cli: what `SCRIPT_FILENAME`/`PATH_TRANSLATED`
     /// report. `None` means `$argv[0]`; `php -r` passes an empty string.
     pub script_filename: Option<ZStr>,
-    pub shutdown_functions: Vec<(Call, Vec<Zval>)>,
+    pub shutdown_functions: Vec<(Call, ValueBuffer)>,
     /// `BG(user_tick_functions)`: (callback, bound args, `calling`)
     pub tick_functions: Vec<(Zval, Vec<Zval>, bool)>,
     /// `EG(ticks_count)`
@@ -2831,7 +2832,7 @@ impl Vm<'_> {
         while i < self.shutdown_functions.len() {
             let (call, args) = self.shutdown_functions[i].clone();
             self.exiting = false;
-            let _ = self.invoke_call(call, args);
+            let _ = self.invoke_call_values(call, args.into_values());
             // Cloning a callback/its arguments can trip the allocator before
             // invoke_call enters PHP. That call refuses a pending raw OOM,
             // so the request-shutdown boundary must report it itself rather

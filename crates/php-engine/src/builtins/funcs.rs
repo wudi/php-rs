@@ -337,7 +337,7 @@ fn resolve_callback_param(vm: &mut Vm, fi: usize, cb: &Zval) -> Option<crate::vm
 
 fn call_user_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let cb = arg(args, 0);
-    let rest: Vec<Zval> = args.slice(1..).iter().map(|v| v.deref()).collect();
+    let rest = args.slice(1..).to_dereferenced_values();
     // ZPP for the `callable` parameter already resolved it; resolve again only
     // if it was not validated (e.g. forwarded from a dynamic call)
     let fi = vm.caller_frame_idx();
@@ -364,8 +364,8 @@ fn call_user_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let packed = vm.with_extra_named(&args.slice(1..));
         return vm.invoke_call_named(call, &packed).unwrap_or(Zval::Null);
     }
-    // `invoke_call` wraps by-ref parameters and warns
-    vm.invoke_call(call, rest).unwrap_or(Zval::Null)
+    // Positional preparation wraps by-ref parameters and warns.
+    vm.invoke_call_values(call, rest).unwrap_or(Zval::Null)
 }
 
 fn call_user_func_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -392,7 +392,7 @@ fn forward_static_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     let cb = arg(args, 0);
-    let rest: Vec<Zval> = args.slice(1..).iter().map(|v| v.deref()).collect();
+    let rest = args.slice(1..).to_dereferenced_values();
     let Some(mut call) = resolve_callback_param(vm, fi, &cb) else {
         return Zval::Null;
     };
@@ -408,7 +408,7 @@ fn forward_static_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     {
         call.called_scope = Some(cs);
     }
-    vm.invoke_call(call, rest).unwrap_or(Zval::Null)
+    vm.invoke_call_values(call, rest).unwrap_or(Zval::Null)
 }
 
 fn forward_static_call_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -792,7 +792,7 @@ fn closure_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         magic_name: None,
         extra_named: false,
     });
-    let rest: Vec<Zval> = args.slice(1..).to_vec();
+    let rest = args.slice(1..).to_values();
     let fi = vm.caller_frame_idx();
     let Some(call) = vm.callable_to_call(fi, &Zval::Obj(tmp), false) else {
         return Zval::Null;
@@ -806,7 +806,7 @@ fn closure_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let packed = vm.with_extra_named(&rest);
         return vm.invoke_call_named(call, &packed).unwrap_or(Zval::Null);
     }
-    vm.invoke_call(call, rest).unwrap_or(Zval::Null)
+    vm.invoke_call_values(call, rest).unwrap_or(Zval::Null)
 }
 
 fn closure_from_callable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -861,7 +861,8 @@ pub(crate) fn closure_invoke(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let packed = vm.with_extra_named(args);
         return vm.invoke_call_named(call, &packed).unwrap_or(Zval::Null);
     }
-    vm.invoke_call(call, args.to_vec()).unwrap_or(Zval::Null)
+    vm.invoke_call_values(call, args.to_values())
+        .unwrap_or(Zval::Null)
 }
 
 fn closure_get_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -905,7 +906,8 @@ pub(crate) fn closure_call_magic(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut call = crate::vm::Call::new(f);
     call.this = vm.frames.last().and_then(|f| f.this.clone());
     call.called_scope = vm.frames.last().and_then(|f| f.called_scope.clone());
-    vm.invoke_call(call, args.to_vec()).unwrap_or(Zval::Null)
+    vm.invoke_call_values(call, args.to_values())
+        .unwrap_or(Zval::Null)
 }
 
 pub static CLOSURE: BuiltinClass = BuiltinClass {

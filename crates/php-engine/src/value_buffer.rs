@@ -93,7 +93,7 @@ impl ValueBuffer {
         )))
     }
 
-    fn from_values(values: ArgumentValues) -> Self {
+    pub(crate) fn from_values(values: ArgumentValues) -> Self {
         if values.capacity() == 0 {
             return Self::new();
         }

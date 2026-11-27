@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::args::Arguments as CallArgs;
+use crate::args::{ArgumentValues, Arguments as CallArgs};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 
@@ -342,12 +342,12 @@ fn start(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             call.closure = Some(c);
         }
     }
-    start_with(vm, &o, call, args.to_vec(), false)
+    start_with(vm, &o, call, args.to_values(), false)
 }
 
 /// `zend_fiber_init_context` + `zend_fiber_resume_internal`, shared by
 /// `Fiber::start()` and the collector's destructor fiber (`gc_dtor_fiber`).
-fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: Vec<Zval>, gc_dtor: bool) -> Zval {
+fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: ArgumentValues, gc_dtor: bool) -> Zval {
     // zend_fiber_stack_allocate (zend_fibers.c:210): one guard page plus one
     // page of stack. The stack runs Rust frames, so a stack that passes Zend's
     // check still keeps our own floor (`FIBER_STACK_MIN`).
@@ -405,7 +405,7 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: Vec<Zval>, gc_dtor: bool)
                 vm.frames.pop();
                 None
             } else {
-                let r = vm.invoke_call(call, args);
+                let r = vm.invoke_call_values(call, args);
                 // `zend_fiber_release_callable`: the callback is released
                 // before the fiber switches back. Dropping it can fill the
                 // root buffer, and that collection (and a destructor's
@@ -746,7 +746,7 @@ fn new_gc_dtor(vm: &mut Vm) -> ZObj {
     };
     let o = vm.instantiate_raw(&ce);
     let call = Call::new(Rc::new(gc_dtor_func()));
-    let _ = start_with(vm, &o, call, Vec::new(), true);
+    let _ = start_with(vm, &o, call, ArgumentValues::new(), true);
     o
 }
 

@@ -333,6 +333,18 @@ impl Arguments {
         )
     }
 
+    /// Copy dereferenced arguments with the capacity of the previous
+    /// `iter().map(...).collect::<Vec<_>>()` path, including its minimum
+    /// allocation for a short nonempty list.
+    pub(crate) fn to_dereferenced_values(&self) -> ArgumentValues {
+        let mut values = ArgumentValues::new();
+        values.reserve(self.len());
+        for value in self {
+            values.push(value.deref());
+        }
+        values
+    }
+
     /// Recover a unique full backing in place, or copy a shared/range view.
     /// The result keeps the allocation owner through later consuming iteration.
     pub fn into_values(self) -> ArgumentValues {
@@ -654,6 +666,37 @@ mod tests {
         let values = args.into_values();
         assert_eq!(crate::mem::usage_now(), charged);
         assert!(matches!(values[1], Zval::Long(2)));
+    }
+
+    #[test]
+    fn dereferenced_snapshot_preserves_legacy_capacity_and_charge() {
+        for count in 0..8i32 {
+            let args = Arguments::from(ArgumentValues::from_exact_iter((0..count).map(|i| {
+                let value = Zval::Long(i64::from(i));
+                if i == 0 {
+                    Zval::Ref(ZRef::new(value))
+                } else {
+                    value
+                }
+            })));
+            let baseline = crate::mem::usage_now();
+            let legacy: Vec<_> = args.iter().map(|value| value.deref()).collect();
+            let capacity = legacy.capacity();
+            let live = crate::mem::usage_now();
+            drop(legacy);
+
+            let owned = args.to_dereferenced_values();
+            assert_eq!(owned.capacity(), capacity);
+            assert_eq!(crate::mem::usage_now(), live);
+            assert!(
+                owned
+                    .iter()
+                    .zip(0..count)
+                    .all(|(value, i)| matches!(value, Zval::Long(n) if *n == i64::from(i)))
+            );
+            drop(owned);
+            assert_eq!(crate::mem::usage_now(), baseline);
+        }
     }
 
     #[test]

@@ -3026,7 +3026,8 @@ fn register_write_close(vm: &mut Vm) {
     let cb = Zval::from("session_write_close");
     let fi = vm.caller_frame_idx();
     if let Some(call) = vm.callable_to_call(fi, &cb, false) {
-        vm.shutdown_functions.push((call, Vec::new()));
+        vm.shutdown_functions
+            .push((call, crate::value_buffer::ValueBuffer::new()));
     }
 }
 

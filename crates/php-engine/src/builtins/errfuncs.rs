@@ -346,7 +346,7 @@ fn register_shutdown_function(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if vm.exception.is_some() {
         return Zval::Null;
     }
-    let rest: Vec<Zval> = a.slice(1..).to_vec();
+    let rest = crate::value_buffer::ValueBuffer::from_values(a.slice(1..).to_values());
     // the call keeps the callable, and the argument is consumed (Z_PARAM_FUNC):
     // releasing it here must not buffer the closure as a GC root
     let borrowed = match (&cb, &call.closure) {

@@ -5307,6 +5307,28 @@ cases and 284 HTTP comparisons.
 Linux passes the same 21 focused cases in both modes, the four-worker reload
 probe, 284 HTTP comparisons and 349 optimized heap-shadow tests.
 
+Checkpoint 73 carries request allocation ownership through dynamic positional
+calls, closure invocation and binding, Fiber startup, and shutdown callbacks.
+Dereferenced copies in `call_user_func` and `forward_static_call` keep the
+old minimum capacity for short nonempty lists and the snapshot before
+callable resolution. The two closure paths that forward names still use the
+existing named argument handling. The shutdown list uses the existing
+`ValueBuffer` for its arguments, preserving its charged entry layout and
+retaining the original snapshot until request cleanup. Its invocation clone
+keeps the pending memory-limit check at the same call boundary.
+
+On macOS, 14 focused cases match PHP in both modes, including named and
+positional forwarding, Fiber suspension, shutdown registration reentry and
+shutdown memory limits. Five warmed memory traces match the previous build.
+Seven alternating JIT-disabled trials measure a median of 99.368 → 102.047 ms
+for 150000 dynamic calls and 93.995 → 94.172 ms for 10000 Fiber starts.
+macOS passes 1044 workspace tests (two ignored), 350 heap-shadow tests,
+the reduced all-target check and formatting. All 1140 CLI differential cases
+and 284 HTTP comparisons match the pinned reference.
+Linux matches the same 14 cases in both modes and 284 HTTP comparisons, and
+passes 350 optimized heap-shadow tests. The five memory traces also match its
+own previous build exactly.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
