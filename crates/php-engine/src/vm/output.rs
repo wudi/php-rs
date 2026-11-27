@@ -154,12 +154,12 @@ impl Vm {
             let grow = initbuf(buf.chunk_size).max(initbuf(b.len() - free));
             // this is `safe_erealloc` of a raw buffer, not a zend_string
             // A moved/cleaned buffer has no allocation yet. Reallocation of
-            // an existing buffer retains its raw kind without arming a marker
-            // that could be consumed by a later unrelated allocation.
+            // an existing buffer retains its raw kind.
             if size == 0 {
-                crate::mem::raw_next();
+                buf.data = ByteBuffer::with_raw_capacity(grow);
+            } else {
+                buf.data.reserve_exact(size + grow - used);
             }
-            buf.data.reserve_exact(size + grow - used);
         }
         buf.data.extend_from_slice(b);
     }
@@ -629,9 +629,8 @@ impl Vm {
             0x4000
         };
         // `php_output_handler_init`: a raw `emalloc`, no zend_string header
-        crate::mem::raw_next();
         self.ob.push(ObBuffer {
-            data: ByteBuffer::with_capacity(init),
+            data: ByteBuffer::with_raw_capacity(init),
             callback,
             chunk_size,
             flags: flags as i32,

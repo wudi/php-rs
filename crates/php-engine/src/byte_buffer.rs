@@ -32,6 +32,14 @@ impl ByteBuffer {
         buffer
     }
 
+    /// A raw emalloc payload, without a zend_string header. Allocation kind
+    /// belongs to this buffer rather than the next unrelated Rust allocation.
+    pub(crate) fn with_raw_capacity(capacity: usize) -> Self {
+        let mut buffer = Self::new();
+        buffer.mutate(capacity, true, |bytes| bytes.reserve_exact(capacity));
+        buffer
+    }
+
     /// Keep std's single exact allocation and bulk-copy repetition algorithm.
     pub fn repeat(source: &[u8], count: usize) -> Self {
         if source.is_empty() || count == 0 {
@@ -70,7 +78,12 @@ impl ByteBuffer {
         self.bytes.capacity()
     }
 
-    fn mutate<R>(&mut self, additional: usize, operation: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    fn mutate<R>(
+        &mut self,
+        additional: usize,
+        raw: bool,
+        operation: impl FnOnce(&mut Vec<u8>) -> R,
+    ) -> R {
         // No allocation is possible with spare capacity. An impossible request
         // must reach Vec's own panic before arming the next-allocation marker:
         // otherwise panic machinery could consume it instead of a byte buffer.
@@ -101,7 +114,11 @@ impl ByteBuffer {
         let capacity = self.bytes.capacity();
         // An empty Vec has no allocation provenance until its first growth.
         if capacity == 0 {
-            self.allocation = BufferAllocation::new();
+            self.allocation = if raw {
+                BufferAllocation::new_raw()
+            } else {
+                BufferAllocation::new()
+            };
         }
         let _physical = if capacity == 0 {
             self.allocation.physical_scope()
@@ -119,21 +136,21 @@ impl ByteBuffer {
     }
 
     pub fn reserve_exact(&mut self, additional: usize) {
-        self.mutate(additional, |bytes| bytes.reserve_exact(additional));
+        self.mutate(additional, false, |bytes| bytes.reserve_exact(additional));
     }
     pub fn reserve(&mut self, additional: usize) {
-        self.mutate(additional, |bytes| bytes.reserve(additional));
+        self.mutate(additional, false, |bytes| bytes.reserve(additional));
     }
     pub fn extend_from_slice(&mut self, suffix: &[u8]) {
-        self.mutate(suffix.len(), |bytes| bytes.extend_from_slice(suffix));
+        self.mutate(suffix.len(), false, |bytes| bytes.extend_from_slice(suffix));
     }
     pub fn resize(&mut self, len: usize, value: u8) {
-        self.mutate(len.saturating_sub(self.len()), |bytes| {
+        self.mutate(len.saturating_sub(self.len()), false, |bytes| {
             bytes.resize(len, value)
         });
     }
     pub fn push(&mut self, value: u8) {
-        self.mutate(1, |bytes| bytes.push(value));
+        self.mutate(1, false, |bytes| bytes.push(value));
     }
 }
 
@@ -264,19 +281,67 @@ mod tests {
 
     #[cfg(feature = "heap-accounting-shadow")]
     #[test]
+    fn explicit_raw_intent_does_not_escape_empty_paused_or_failed_construction() {
+        use crate::mem;
+        fn check() {
+            let (owned, observed) = mem::accounting_comparison();
+            assert_eq!(owned, observed);
+            assert!(!mem::next_is_raw());
+        }
+        mem::reset_request();
+        mem::calibrate();
+        let empty = ByteBuffer::with_raw_capacity(0);
+        check();
+        let mut excluded = {
+            let _pause = mem::pause();
+            ByteBuffer::with_raw_capacity(25)
+        };
+        check();
+        excluded.resize(8192, b'x');
+        check();
+        let failure = std::panic::catch_unwind(|| ByteBuffer::with_raw_capacity(usize::MAX));
+        assert!(failure.is_err());
+        drop(failure);
+        check();
+        // Neither excluded/empty storage nor overflow may mark a subsequent
+        // unrelated allocation raw; its physical tag must match its owner.
+        let ordinary = ByteBuffer::with_capacity(25);
+        check();
+        drop((empty, excluded, ordinary));
+        check();
+
+        let mut retired = ByteBuffer::with_raw_capacity(25);
+        mem::reset_request();
+        mem::calibrate();
+        let live = mem::usage_now();
+        retired.resize(8192, b'x');
+        // The legacy physical observer has no request epoch. Its old tags
+        // deliberately cannot serve as an oracle across reset_request().
+        assert_eq!(mem::usage_now(), live);
+        assert!(!mem::next_is_raw());
+        drop(retired);
+        assert_eq!(mem::usage_now(), live);
+        assert!(!mem::next_is_raw());
+    }
+
+    #[cfg(feature = "heap-accounting-shadow")]
+    #[test]
     fn stream_style_raw_growth_and_string_transfers_match_independent_std_vec() {
         use crate::mem;
         use crate::zval::ZStr;
 
         trait Buffer: Deref<Target = [u8]> {
-            fn new(capacity: usize) -> Self;
+            fn new(capacity: usize, raw: bool, explicit: bool) -> Self;
             fn capacity(&self) -> usize;
             fn extend(&mut self, bytes: &[u8]);
             fn reserve(&mut self, additional: usize);
             fn finish(self) -> ZStr;
         }
         impl Buffer for Vec<u8> {
-            fn new(capacity: usize) -> Self {
+            fn new(capacity: usize, raw: bool, explicit: bool) -> Self {
+                if explicit && raw {
+                    mem::raw_next();
+                }
                 Self::with_capacity(capacity)
             }
             fn capacity(&self) -> usize {
@@ -293,8 +358,12 @@ mod tests {
             }
         }
         impl Buffer for ByteBuffer {
-            fn new(capacity: usize) -> Self {
-                Self::with_capacity(capacity)
+            fn new(capacity: usize, raw: bool, explicit: bool) -> Self {
+                if explicit && raw {
+                    Self::with_raw_capacity(capacity)
+                } else {
+                    Self::with_capacity(capacity)
+                }
             }
             fn capacity(&self) -> usize {
                 self.capacity()
@@ -321,16 +390,17 @@ mod tests {
             raw: bool,
             empty: bool,
             excluded: bool,
+            explicit: bool,
         ) -> Vec<(mem::AccountingState, usize, bool)> {
             mem::reset_request();
             mem::calibrate();
             let mut out = Vec::new();
-            if raw {
+            if raw && !explicit {
                 mem::raw_next();
             }
             let mut bytes = {
                 let _metadata = excluded.then(mem::pause);
-                B::new(capacity)
+                B::new(capacity, raw, explicit)
             };
             snap(&mut out, bytes.capacity());
             bytes.reserve(0);
@@ -377,13 +447,24 @@ mod tests {
             snap(&mut out, 0);
             out
         }
+        // Production raw intent is explicit. The oracle still arms the legacy
+        // allocator immediately before an ordinary Vec allocation, independently
+        // of BufferAllocation's events and physical scope.
+        for capacity in [1, 25, 8192, 16385, 32768] {
+            for empty in [false, true] {
+                assert_eq!(
+                    trace::<ByteBuffer>(capacity, true, empty, false, true),
+                    trace::<Vec<u8>>(capacity, true, empty, false, true)
+                );
+            }
+        }
         for capacity in [0, 25, 8192, 16385, 32768] {
             for raw in [false, true] {
                 for empty in [false, true] {
                     for excluded in [false, true] {
                         assert_eq!(
-                            trace::<ByteBuffer>(capacity, raw, empty, excluded),
-                            trace::<Vec<u8>>(capacity, raw, empty, excluded)
+                            trace::<ByteBuffer>(capacity, raw, empty, excluded, false),
+                            trace::<Vec<u8>>(capacity, raw, empty, excluded, false)
                         );
                     }
                 }

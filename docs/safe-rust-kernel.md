@@ -4295,6 +4295,59 @@ is claimed for this integration. The overall unsafe-free objective remains
 unfinished, including Counting, ordinary producer/control buffers, Fiber
 VM/yielder ownership and the new native-code helper/iterator pointer boundary.
 
+#### Explicit raw byte-buffer allocation (checkpoint 50)
+
+Rebased onto `81027206`, including the thread-local builtin startup template.
+The template's function-table mutations retain Rc COW and request constants
+remain separate from the shared builtin table. This checkpoint changes the
+three production raw allocation sites: output-buffer creation, output-buffer
+regrowth after extraction, and `stream_get_contents` now construct a raw
+`ByteBuffer` explicitly. Its allocation ticket retains the kind through growth,
+string transfer and final release. Empty raw construction has no allocation
+and leaves no ambient intent for a later allocation.
+
+`RAW_NEXT`, `raw_next()` and its consumer now exist only under `cfg(test)`;
+production code cannot arm a thread-wide raw marker. The physical allocation
+scope carries the explicit owner's kind to the transitional observer. Counting
+still supplies physical tags and observes ordinary, unmigrated allocations;
+this step does not remove its unsafe implementation. Normal header/buffer
+constructors no longer depend on a production raw marker.
+
+The independent std-Vec trace retains its test-only allocator marker and
+compares explicit raw buffers at capacities 1, 25, 8192, 16385 and 32768,
+including allocating read callbacks, growth, empty reads and string transfers.
+Separate checks cover empty, excluded and overflowing construction and retired
+request owners. The first new test incorrectly compared the legacy observer
+across an epoch reset: its physical tags have no request epoch. That failed log
+is retained; cross-epoch checks instead verify that growth and release cannot
+debit the current request, while same-epoch checks retain both independent
+accounting lanes. No allocator event or oracle was changed to hide this
+limitation. The overall unsafe-free objective remains unfinished.
+
+The `81027206` integration passes 313 shadow tests on both macOS and Linux
+aarch64, 993 macOS workspace tests (two ignored), reduced-provider checks, six
+reduced frame-owner tests, minimal runtime/JIT compilation, four optimized
+preload tests and two optimized serve tests on each platform. All 1123 local
+macOS differential cases pass with zero failures/skips; both platforms match
+260 cached responses and the JIT enabled/disabled/reference fixtures. Linux's
+107 focused operator/output/stream/owner cases pass in both modes with pipe
+stdin. Its first expanded run inherited `/dev/null`: `meta_data.php` reports
+different STDIN seekability on both the previous and current engine versus
+the reference, and closing unread `popen` output can race shell diagnostics.
+The original failure is retained; five pipe-stdin repetitions per reference,
+previous binary and candidate produce identical bytes and exit codes. No
+test fixture or compared output was altered.
+
+Thirteen final compiler/test logs have zero warnings/errors. Direct manual
+output/stream cases, native/interpreter/reference owner probes and repeated
+preload requests also match on both systems. Saved/canonical binaries match
+SHA-256: macOS `2e2750c3c7a5f6180d5db49b5e355d3074653c935259863dbc7b916eb032e739`,
+runtime `75fa59443409918262af45814eabf7ec9e7e1b07b124317ed037668e96dd7169`,
+Linux `a16725a6ddfcdc4480c7a74d7599cc8ecc59675edde0b777c2eb0d58b36c060c`.
+These results and failure investigations use `target/safe-kernel/stage50-*`.
+They precede the subsequent Tier-4 rebase and do not certify that newer source.
+No full PHPT, finite-limit matrix or isolated performance claim is made.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

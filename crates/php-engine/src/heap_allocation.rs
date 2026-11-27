@@ -130,10 +130,16 @@ impl BufferAllocation {
         }
     }
     pub(crate) fn new() -> Self {
+        Self::new_kind(crate::mem::next_is_raw())
+    }
+    pub(crate) fn new_raw() -> Self {
+        Self::new_kind(true)
+    }
+    fn new_kind(raw: bool) -> Self {
         let state = if crate::mem::accounting_paused() {
             1
         } else {
-            (epoch() << 8) | if crate::mem::next_is_raw() { 3 } else { 2 }
+            (epoch() << 8) | if raw { 3 } else { 2 }
         };
         Self {
             state,
@@ -141,7 +147,7 @@ impl BufferAllocation {
         }
     }
     pub(crate) fn physical_scope(&self) -> crate::mem::OwnedAllocationScope {
-        crate::mem::owned_allocation_scope(self.state > 1)
+        crate::mem::owned_allocation_kind_scope(self.state > 1, self.state & 255 == 3)
     }
     fn active(&self) -> bool {
         self.state > 1 && self.state >> 8 == epoch()

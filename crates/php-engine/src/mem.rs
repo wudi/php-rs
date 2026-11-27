@@ -198,18 +198,25 @@ pub(crate) fn accounting_paused() -> bool {
     paused()
 }
 pub(crate) fn next_is_raw() -> bool {
-    RAW_NEXT.with(Cell::get)
+    #[cfg(test)]
+    return RAW_NEXT.with(Cell::get);
+    #[cfg(not(test))]
+    false
 }
 
 pub(crate) struct OwnedAllocationScope {
-    previous: bool,
+    previous: Option<bool>,
     #[cfg(feature = "heap-accounting-shadow")]
     observed_request: usize,
 }
 
 pub(crate) fn owned_allocation_scope(owned: bool) -> OwnedAllocationScope {
+    owned_allocation_kind_scope(owned, next_is_raw())
+}
+
+pub(crate) fn owned_allocation_kind_scope(owned: bool, raw: bool) -> OwnedAllocationScope {
     OwnedAllocationScope {
-        previous: OWNED_NEXT.with(|next| next.replace(owned)),
+        previous: OWNED_NEXT.with(|next| next.replace(owned.then_some(raw))),
         #[cfg(feature = "heap-accounting-shadow")]
         observed_request: OBSERVED_REQUEST.with(|next| next.replace(0)),
     }
@@ -242,8 +249,19 @@ fn allocation_tag() -> usize {
     if paused() {
         return TAG_NONE;
     }
-    let kind = if take_raw() { TAG_RAW } else { TAG_STRING };
-    let tag = if OWNED_NEXT.with(|next| next.replace(false)) {
+    // The owner supplies production allocation kind. The ambient marker is
+    // retained only for tests that compare owners against ordinary std types.
+    #[cfg(test)]
+    let raw = take_raw();
+    #[cfg(not(test))]
+    let raw = false;
+    let owned = OWNED_NEXT.with(|next| next.replace(None));
+    let kind = if owned.unwrap_or(raw) {
+        TAG_RAW
+    } else {
+        TAG_STRING
+    };
+    let tag = if owned.is_some() {
         kind | TAG_OWNED
     } else {
         kind
@@ -369,8 +387,9 @@ thread_local! {
     static PAUSED: Cell<u32> = const { Cell::new(0) };
     /// The next allocation is a raw `emalloc` block.
     static UNTRACKED_MEASURE: Cell<Option<isize>> = const { Cell::new(None) };
+    #[cfg(test)]
     static RAW_NEXT: Cell<bool> = const { Cell::new(false) };
-    static OWNED_NEXT: Cell<bool> = const { Cell::new(false) };
+    static OWNED_NEXT: Cell<Option<bool>> = const { Cell::new(None) };
     #[cfg(feature = "heap-accounting-shadow")]
     static OBSERVED_REQUEST: Cell<usize> = const { Cell::new(0) };
     static INFALLIBLE: Cell<u32> = const { Cell::new(0) };
@@ -393,11 +412,13 @@ impl Drop for Infallible {
 
 /// Charge the next allocation on this thread as a raw `emalloc` block (an
 /// output buffer), which carries no `zend_string` header.
-pub fn raw_next() {
+#[cfg(test)]
+pub(crate) fn raw_next() {
     RAW_NEXT.with(|f| f.set(true));
 }
 
 #[inline]
+#[cfg(test)]
 fn take_raw() -> bool {
     RAW_NEXT.with(|f| f.replace(false))
 }
