@@ -22,13 +22,14 @@ pub mod helpers;
 pub mod lower;
 mod object_owner;
 pub mod runtime;
+mod safe_scalar;
 mod string_owner;
 mod string_summary;
 
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use cranelift_codegen::Context;
 use cranelift_codegen::settings::{self, Configurable};
@@ -287,6 +288,12 @@ pub type LoopEntryFn = unsafe extern "C" fn(*mut i64, *mut JitCtx) -> u32;
 /// `(slots_buf, ctx) -> raw_return_bits`.
 pub type FuncEntryFn = unsafe extern "C" fn(*mut i64, *mut JitCtx) -> i64;
 
+#[derive(Clone)]
+enum FunctionEntry {
+    Native(FuncEntryFn),
+    IntegerLeaf(Arc<safe_scalar::Function>),
+}
+
 /// Metadata for one packed `foreach` iterator tracked in `JitCtx::iters[iter_id]`.
 #[derive(Clone, Copy, Debug)]
 pub struct CompiledFeIter {
@@ -401,7 +408,7 @@ pub struct CompiledFunc<C = Rc<OpArray>> {
     pub _inlined_oas: Vec<C>,
     pub uses_objects: bool,
     pub uses_string_owners: bool,
-    pub entry_fn: FuncEntryFn,
+    entry: FunctionEntry,
     /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
     pub(crate) _code_owner: Option<SharedCodeOwner>,
 }
@@ -424,7 +431,7 @@ impl<C> CompiledFunc<C> {
             _inlined_oas: self._inlined_oas.into_iter().map(|_| ()).collect(),
             uses_objects: self.uses_objects,
             uses_string_owners: self.uses_string_owners,
-            entry_fn: self.entry_fn,
+            entry: self.entry,
             _code_owner: self._code_owner,
         }
     }
@@ -661,10 +668,8 @@ impl JitRuntime {
         ))
     }
 
-    /// Compile a function plan: scalar, array, string, and OOP (`ClassId`-indirect)
-    /// plans all share compiled machine code through the process-wide `PROCESS_JIT`
-    /// cache so every worker thread and request reuses the exact same native code
-    /// with 0 duplicate compilations.
+    /// Compile a function plan. Workers can share either checked integer code
+    /// or native code through the process-wide `PROCESS_JIT` cache.
     pub fn compile_or_get_function(
         &mut self,
         oa: &OpArray,
@@ -687,6 +692,10 @@ impl JitRuntime {
                 }
                 return Some(bind_shared_func(shared, plan));
             }
+        }
+        if let Some(compiled) = compile_integer_leaf(oa, plan) {
+            self.stats.funcs_compiled += 1;
+            return Some(bind_shared_func(compiled, plan));
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -789,11 +798,23 @@ pub(crate) struct SharedCodeOwner(#[allow(dead_code)] Arc<compiler_service::Comp
 /// Bound cheaply to any request's VM-local `ClassId`s via `bind_shared_func`.
 #[derive(Clone)]
 struct SharedFuncCode {
-    entry_fn: FuncEntryFn,
+    entry: FunctionEntry,
     is_recursive: bool,
     deopt_valid_masks: Vec<(u32, u64)>,
     uses_string_owners: bool,
-    code_owner: SharedCodeOwner,
+    code_owner: Option<SharedCodeOwner>,
+}
+
+fn compile_integer_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<SharedFuncCode> {
+    let code = safe_scalar::Function::compile(oa, plan)?;
+    let deopt_valid_masks = code.deopt_masks(plan);
+    Some(SharedFuncCode {
+        entry: FunctionEntry::IntegerLeaf(Arc::new(code)),
+        is_recursive: false,
+        deopt_valid_masks,
+        uses_string_owners: false,
+        code_owner: None,
+    })
 }
 
 /// VM-independent compiled OSR loop code artifact stored in `PROCESS_JIT`.
@@ -823,8 +844,8 @@ fn bind_shared_func(shared: SharedFuncCode, plan: &analyze::FuncPlan) -> Arc<Com
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         uses_string_owners: shared.uses_string_owners,
-        entry_fn: shared.entry_fn,
-        _code_owner: Some(shared.code_owner),
+        entry: shared.entry,
+        _code_owner: shared.code_owner,
     })
 }
 
@@ -852,10 +873,22 @@ fn bind_shared_loop(shared: SharedLoopCode, plan: &analyze::LoopPlan) -> Arc<Com
 }
 
 struct ProcessJitGen {
-    compiler: Arc<compiler_service::CompilerService>,
+    compiler: OnceLock<Arc<compiler_service::CompilerService>>,
     compile_gate: Mutex<()>,
     funcs: RwLock<HashMap<PersistentKey, SharedFuncCode>>,
     loops: RwLock<HashMap<PersistentKey, SharedLoopCode>>,
+}
+
+impl ProcessJitGen {
+    // Called under compile_gate. Integer artifacts do not start the native
+    // worker, and a failed native startup may be retried.
+    fn native_compiler(&self) -> Option<&Arc<compiler_service::CompilerService>> {
+        if self.compiler.get().is_none() {
+            let compiler = Arc::new(compiler_service::CompilerService::new()?);
+            let _ = self.compiler.set(compiler);
+        }
+        self.compiler.get()
+    }
 }
 
 // A fork child must not touch inherited locks or a queue whose compiler thread
@@ -1117,7 +1150,7 @@ fn get_or_init_process_jit() -> Option<Arc<ProcessJitGen>> {
         return Some(g.clone());
     }
     let generation = Arc::new(ProcessJitGen {
-        compiler: Arc::new(compiler_service::CompilerService::new()?),
+        compiler: OnceLock::new(),
         compile_gate: Mutex::new(()),
         funcs: RwLock::new(HashMap::new()),
         loops: RwLock::new(HashMap::new()),
@@ -1199,13 +1232,18 @@ fn persistent_compile_func(
     if total >= MAX_PERSISTENT_CACHE_ENTRIES {
         return None;
     }
-    let compiled = generation.compiler.function(oa, plan)?;
-    let shared = SharedFuncCode {
-        entry_fn: compiled.entry_fn,
-        is_recursive: compiled.is_recursive,
-        deopt_valid_masks: compiled.deopt_valid_masks,
-        uses_string_owners: compiled.uses_string_owners,
-        code_owner: SharedCodeOwner(generation.compiler.clone()),
+    let shared = if let Some(compiled) = compile_integer_leaf(oa, plan) {
+        compiled
+    } else {
+        let compiler = generation.native_compiler()?;
+        let compiled = compiler.function(oa, plan)?;
+        SharedFuncCode {
+            entry: compiled.entry,
+            is_recursive: compiled.is_recursive,
+            deopt_valid_masks: compiled.deopt_valid_masks,
+            uses_string_owners: compiled.uses_string_owners,
+            code_owner: Some(SharedCodeOwner(compiler.clone())),
+        }
     };
     generation
         .funcs
@@ -1248,12 +1286,13 @@ fn persistent_compile_loop(
     if total >= MAX_PERSISTENT_CACHE_ENTRIES {
         return None;
     }
-    let compiled = generation.compiler.region(oa, plan)?;
+    let compiler = generation.native_compiler()?;
+    let compiled = compiler.region(oa, plan)?;
     let shared = SharedLoopCode {
         entry_fn: compiled.entry_fn,
         exit_valid_masks: compiled.exit_valid_masks,
         uses_string_owners: compiled.uses_string_owners,
-        code_owner: SharedCodeOwner(generation.compiler.clone()),
+        code_owner: SharedCodeOwner(compiler.clone()),
     };
     generation
         .loops

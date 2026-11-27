@@ -24,8 +24,9 @@ use super::analyze::{
     InlinedMethodSite, LoopPlan, PropAccess, SelfCallSite, successors,
 };
 use super::{
-    CompiledFeIter, CompiledFunc, CompiledLoop, FuncEntryFn, JIT_POLL_INTERVAL, JitCtx, JitIterBuf,
-    LoopEntryFn, MAX_JIT_CLASSES, STATUS_DEOPT, STATUS_FALLBACK_ENTRY, STATUS_OK, ScalarTy, ValTy,
+    CompiledFeIter, CompiledFunc, CompiledLoop, FuncEntryFn, FunctionEntry, JIT_POLL_INTERVAL,
+    JitCtx, JitIterBuf, LoopEntryFn, MAX_JIT_CLASSES, STATUS_DEOPT, STATUS_FALLBACK_ENTRY,
+    STATUS_OK, ScalarTy, ValTy,
 };
 
 const OFF_THIS_WORD: i32 = std::mem::offset_of!(JitCtx, this_word) as i32;
@@ -729,7 +730,7 @@ fn compile_leaf_function(
         class_ids: plan.class_ids_array(),
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
-        entry_fn,
+        entry: FunctionEntry::Native(entry_fn),
         _code_owner: None,
         uses_string_owners,
     })
@@ -950,7 +951,7 @@ fn compile_recursive_function(
         class_ids: [0; MAX_JIT_CLASSES],
         _inlined_oas: Vec::new(),
         uses_objects: false,
-        entry_fn,
+        entry: FunctionEntry::Native(entry_fn),
         _code_owner: None,
         uses_string_owners,
     })

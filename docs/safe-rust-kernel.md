@@ -5278,6 +5278,35 @@ mismatched only the generated integers on individual reruns.
 Linux passes the callback and five memory comparisons against its own
 baseline, all 284 HTTP comparisons and 348 optimized heap-shadow tests.
 
+Checkpoint 72 executes straight-line integer leaf functions through a safe
+compiled instruction sequence. The existing JIT analysis supplies typed slots
+and definition masks. This backend admits assignments and checked addition,
+subtraction and multiplication. Overflow leaves the destination slot untouched
+and returns the original opcode to the existing interpreter resumption path.
+The result and all intermediate slot words stay in Rust values with checked
+indexing. The integration test proves this backend is used and compares the
+result of an overflow after a local write against interpretation.
+
+Process-wide cache entries can own either checked instructions or native
+code. The shared compiler starts lazily when an entry needs native code.
+Functions and loops outside the checked subset still use the existing native
+backend and its code owner. The native reload test uses an integer XOR so it
+continues to exercise retention across a native compiler failure.
+
+All 19 JIT cases and two integer overflow probes match the PHP reference in
+both modes on macOS. With four HTTP workers, 34 responses match the reference
+before and after SIGHUP. The process compiles one shared artifact, records 32
+cache hits, clears the old entry on reload and compiles the updated entry once.
+In seven alternating trials of 300000 warmed dynamic calls, median elapsed
+time is 68.099 ms with the previous native backend, 69.158 ms with the checked
+backend and 82.304 ms with interpretation. Both compiled runs execute 300009
+compiled function calls including warmup, with zero OSR loop entries.
+macOS also passes 1043 workspace tests (two ignored), 349 heap-shadow tests,
+the reduced all-target and formatting checks, all 1140 CLI differential
+cases and 284 HTTP comparisons.
+Linux passes the same 21 focused cases in both modes, the four-worker reload
+probe, 284 HTTP comparisons and 349 optimized heap-shadow tests.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

@@ -12,9 +12,9 @@ use crate::vm::{Call, Frame, Vm, fflags};
 use crate::zval::{ZStr, Zval};
 
 use super::{
-    CompiledFunc, CompiledLoop, FUNC_JIT_THRESHOLD, FuncJitState, JitCtx, JitIterBuf, JitRuntime,
-    LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS, STATUS_DEOPT,
-    STATUS_FALLBACK_ENTRY, STATUS_OK, ValTy,
+    CompiledFunc, CompiledLoop, FUNC_JIT_THRESHOLD, FuncJitState, FunctionEntry, JitCtx,
+    JitIterBuf, JitRuntime, LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS,
+    STATUS_DEOPT, STATUS_FALLBACK_ENTRY, STATUS_OK, ValTy,
 };
 
 /// Cap native recursive JIT call depth so deep/infinite recursion bails out
@@ -694,9 +694,21 @@ impl Vm<'_> {
         let mut ctx = JitCtx::new(this_word, MAX_NATIVE_REC_DEPTH);
         ctx.class_ids = cf.class_ids;
         let poll = self.timer.jit_poll_scope();
-        // SAFETY: buf holds MAX_JIT_SLOTS entries and ctx remains live.
-        // Array, string and object words resolve in their execution scopes.
-        let raw_ret = unsafe { (cf.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
+        let raw_ret = match &cf.entry {
+            FunctionEntry::Native(entry) => {
+                // SAFETY: buf holds MAX_JIT_SLOTS entries and ctx remains live.
+                // Owner words resolve within their execution scopes.
+                unsafe { entry(buf.as_mut_ptr(), &mut ctx) }
+            }
+            FunctionEntry::IntegerLeaf(function) => match function.execute(&mut buf) {
+                Ok(value) => value,
+                Err(ip) => {
+                    ctx.status = STATUS_DEOPT;
+                    ctx.resume_ip = ip;
+                    0
+                }
+            },
+        };
         drop(poll);
         drop(objects);
 
@@ -909,6 +921,44 @@ mod tests {
             assert_eq!(owned, observed);
         }
         (output, stats)
+    }
+
+    #[test]
+    fn integer_leaf_uses_safe_code_and_restores_locals_after_overflow() {
+        let source = br"<?php
+            function arithmetic_leaf($a, $b, $c) {
+                $sum = $a + $b;
+                return $sum * $c;
+            }
+            for ($i = 0; $i < 24; ++$i) {
+                $last = arithmetic_leaf($i, 10, 3);
+            }
+            var_dump($last);
+            var_dump(arithmetic_leaf(PHP_INT_MAX - 1, 1, 2));
+            var_dump(arithmetic_leaf(11, -9, 8));";
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let function = vm.functions.get(b"arithmetic_leaf".as_slice()).unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let FuncJitState::Compiled(code) = &state.func else {
+                    panic!("arithmetic leaf did not compile");
+                };
+                assert!(matches!(&code.entry, super::FunctionEntry::IntegerLeaf(_)));
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert!(stats.func_entries > 1);
+                assert_eq!(stats.deopts, 1);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
     }
 
     #[test]
@@ -1198,7 +1248,7 @@ var_dump($sum);
             std::fs::write(
                 dir.join("warm.php"),
                 br#"<?php
-function reload_code_owner($x) { return $x + 1; }
+function reload_code_owner($x) { return $x ^ 3; }
 for ($i = 0; $i < 40; $i++) { reload_code_owner($i); }
 "#,
             )
@@ -1232,6 +1282,7 @@ for ($i = 0; $i < 40; $i++) { reload_code_owner($i); }
         };
         let before = vm.jit_runtime.as_ref().unwrap().stats.func_entries;
         assert!(before > 0);
+        assert!(matches!(&compiled.entry, super::FunctionEntry::Native(_)));
         let owner = compiled
             ._code_owner
             .as_ref()
