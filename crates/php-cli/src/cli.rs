@@ -195,6 +195,10 @@ pub struct Cli {
     #[arg(long = "task-workers", value_name = "N")]
     pub task_workers: Option<usize>,
 
+    /// Enable persistent PDO connection pool telemetry & management builtins (phprs_pdo_pool_*)
+    #[arg(long = "pdo-pool", action = ArgAction::SetTrue)]
+    pub pdo_pool: bool,
+
     /// Disable the built-in Cranelift Tier-1 native JIT compiler
     #[arg(long = "no-jit", action = ArgAction::SetTrue)]
     pub no_jit: bool,

@@ -373,6 +373,8 @@ impl Drop for DbObj {
             && d.in_transaction()
         {
             d.rollback_on_close();
+            self.d.in_txn.set(false);
+            crate::pdo_pool::record_txn_rollback();
         }
     }
 }
@@ -528,13 +530,230 @@ fn stmt_of(o: &ZObj) -> Option<Rc<Stmt>> {
 
 // `EG(persistent_list)`: `ATTR_PERSISTENT` connections, keyed as
 // `PDO:DBH:DSN=<dsn>:<user>:<password>[:<user key>]` (pdo_dbh.c).
+// Wrapped in `ThreadPdoPool` with process-wide atomic telemetry, idle/lifetime
+// eviction, per-worker LRU bounds, and generation-based cross-worker clear.
+
+pub(crate) struct PooledDbInfo {
+    pub driver: &'static str,
+    pub dsn: Vec<u8>,
+    pub age_ms: u64,
+    pub idle_ms: u64,
+    pub uses: u64,
+    pub in_use: bool,
+}
+
+struct PooledDb {
+    db: Rc<Db>,
+    driver_name: &'static str,
+    sanitized_dsn: Vec<u8>,
+    created_at: std::time::Instant,
+    last_used_at: std::time::Instant,
+    use_count: u64,
+}
+
+impl PooledDb {
+    #[inline]
+    fn is_idle(&self) -> bool {
+        Rc::strong_count(&self.db) == 1
+    }
+
+    #[inline]
+    fn is_expired(&self, now: std::time::Instant, cfg: crate::pdo_pool::PdoPoolConfig) -> bool {
+        if cfg.idle_timeout_ms > 0
+            && now.duration_since(self.last_used_at).as_millis() as u64 >= cfg.idle_timeout_ms
+        {
+            return true;
+        }
+        if cfg.max_lifetime_ms > 0
+            && now.duration_since(self.created_at).as_millis() as u64 >= cfg.max_lifetime_ms
+        {
+            return true;
+        }
+        false
+    }
+}
+
+struct ThreadPdoPool {
+    entries: std::collections::HashMap<Vec<u8>, PooledDb>,
+    clear_gen: u64,
+}
+
+impl ThreadPdoPool {
+    fn new() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            clear_gen: crate::pdo_pool::clear_generation(),
+        }
+    }
+}
+
+impl Drop for ThreadPdoPool {
+    fn drop(&mut self) {
+        let _pause = crate::mem::pause();
+        let n = self.entries.len();
+        for (_, entry) in self.entries.drain() {
+            if let Some(d) = entry.db.driver() {
+                d.close_connection();
+            }
+        }
+        if n > 0 {
+            crate::pdo_pool::record_close(n);
+        }
+    }
+}
+
 thread_local! {
-    static PERSISTENT: RefCell<std::collections::HashMap<Vec<u8>, Rc<Db>>> =
-        RefCell::new(std::collections::HashMap::new());
+    static PERSISTENT: RefCell<ThreadPdoPool> = RefCell::new(ThreadPdoPool::new());
     /// Non-persistent dbh handles created by this request. A PDOStatement can
     /// keep `Rc<Db>` in a cycle the collector has not run, so request teardown
     /// closes these explicitly instead of waiting for `Db::drop`.
     static REQUEST_DBS: RefCell<Vec<std::rc::Weak<Db>>> = RefCell::new(Vec::new());
+}
+
+fn detach_or_close_pooled(entry: PooledDb) {
+    if entry.is_idle() {
+        if let Some(d) = entry.db.driver() {
+            d.close_connection();
+        }
+    } else {
+        // Still referenced by a live PDO object in the current request: stop
+        // treating it as persistent so request teardown closes it cleanly.
+        entry.db.is_persistent.set(false);
+        REQUEST_DBS.with(|d| d.borrow_mut().push(Rc::downgrade(&entry.db)));
+    }
+}
+
+fn sync_clear_generation() {
+    let target_gen = crate::pdo_pool::clear_generation();
+    let drained: Vec<PooledDb> = {
+        let _pause = crate::mem::pause();
+        PERSISTENT.with(|p| {
+            let mut pool = p.borrow_mut();
+            if pool.clear_gen == target_gen {
+                return Vec::new();
+            }
+            pool.clear_gen = target_gen;
+            pool.entries.drain().map(|(_, v)| v).collect()
+        })
+    };
+    let n = drained.len();
+    if n > 0 {
+        for entry in drained {
+            detach_or_close_pooled(entry);
+        }
+        crate::pdo_pool::record_close(n);
+        crate::pdo_pool::record_clear(n);
+    }
+}
+
+pub(crate) fn worker_persistent_count() -> usize {
+    PERSISTENT.with(|p| p.borrow().entries.len())
+}
+
+pub(crate) fn list_worker_persistent() -> Vec<PooledDbInfo> {
+    sync_clear_generation();
+    let now = std::time::Instant::now();
+    PERSISTENT.with(|p| {
+        let pool = p.borrow();
+        let mut items: Vec<PooledDbInfo> = pool
+            .entries
+            .values()
+            .map(|e| PooledDbInfo {
+                driver: e.driver_name,
+                dsn: e.sanitized_dsn.clone(),
+                age_ms: now.duration_since(e.created_at).as_millis() as u64,
+                idle_ms: now.duration_since(e.last_used_at).as_millis() as u64,
+                uses: e.use_count,
+                in_use: !e.is_idle(),
+            })
+            .collect();
+        items.sort_by(|a, b| a.dsn.cmp(&b.dsn));
+        items
+    })
+}
+
+pub(crate) fn evict_worker_idle(max_idle_ms: u64) -> usize {
+    sync_clear_generation();
+    let now = std::time::Instant::now();
+    let evicted: Vec<PooledDb> = {
+        let _pause = crate::mem::pause();
+        PERSISTENT.with(|p| {
+            let mut pool = p.borrow_mut();
+            let mut keys = Vec::new();
+            for (k, e) in &pool.entries {
+                if e.is_idle()
+                    && now.duration_since(e.last_used_at).as_millis() as u64 >= max_idle_ms
+                {
+                    keys.push(k.clone());
+                }
+            }
+            keys.into_iter()
+                .filter_map(|k| pool.entries.remove(&k))
+                .collect()
+        })
+    };
+    let n = evicted.len();
+    for entry in evicted {
+        detach_or_close_pooled(entry);
+    }
+    if n > 0 {
+        crate::pdo_pool::record_close(n);
+        crate::pdo_pool::record_idle_eviction(n);
+    }
+    n
+}
+
+pub(crate) fn clear_worker_persistent(new_gen: Option<u64>) -> usize {
+    let drained: Vec<PooledDb> = {
+        let _pause = crate::mem::pause();
+        PERSISTENT.with(|p| {
+            let mut pool = p.borrow_mut();
+            if let Some(g) = new_gen {
+                pool.clear_gen = g;
+            }
+            pool.entries.drain().map(|(_, v)| v).collect()
+        })
+    };
+    let n = drained.len();
+    for entry in drained {
+        detach_or_close_pooled(entry);
+    }
+    if n > 0 {
+        crate::pdo_pool::record_close(n);
+        crate::pdo_pool::record_clear(n);
+    }
+    n
+}
+
+fn sweep_expired_idle() {
+    let cfg = crate::pdo_pool::config();
+    if cfg.idle_timeout_ms == 0 && cfg.max_lifetime_ms == 0 {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let evicted: Vec<PooledDb> = {
+        let _pause = crate::mem::pause();
+        PERSISTENT.with(|p| {
+            let mut pool = p.borrow_mut();
+            let mut keys = Vec::new();
+            for (k, e) in &pool.entries {
+                if e.is_idle() && e.is_expired(now, cfg) {
+                    keys.push(k.clone());
+                }
+            }
+            keys.into_iter()
+                .filter_map(|k| pool.entries.remove(&k))
+                .collect()
+        })
+    };
+    let n = evicted.len();
+    for entry in evicted {
+        detach_or_close_pooled(entry);
+    }
+    if n > 0 {
+        crate::pdo_pool::record_close(n);
+        crate::pdo_pool::record_idle_eviction(n);
+    }
 }
 
 /// `php_request_shutdown`: Zend frees the dbh (and its connection) even when
@@ -552,7 +771,8 @@ pub fn close_request_connections() {
     // A persistent connection may survive, never its request's PHP objects,
     // callbacks, statement class or transaction. Do not hold the pool borrow
     // while dropping values (their destructors may re-enter PDO).
-    let cached: Vec<_> = PERSISTENT.with(|p| p.borrow().values().cloned().collect());
+    let cached: Vec<_> =
+        PERSISTENT.with(|p| p.borrow().entries.values().map(|e| e.db.clone()).collect());
     for db in cached {
         db.query_stmt.borrow_mut().take();
         db.def_stmt_ctor_args.borrow_mut().take();
@@ -561,10 +781,13 @@ pub fn close_request_connections() {
             driver.request_shutdown();
             if driver.in_transaction() {
                 driver.rollback_on_close();
+                crate::pdo_pool::record_txn_rollback();
             }
         }
         db.in_txn.set(false);
     }
+    sync_clear_generation();
+    sweep_expired_idle();
 }
 
 // ---- error reporting (ext/pdo/pdo_dbh.c) --------------------------------------
@@ -1116,16 +1339,51 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
     }
     let mut fresh = true;
     if let Some(k) = &key {
-        let cached = PERSISTENT.with(|p| p.borrow().get(k).cloned());
+        sync_clear_generation();
+        let cfg = crate::pdo_pool::config();
+        let now = std::time::Instant::now();
+        let mut expired_entry: Option<PooledDb> = None;
+        let cached = PERSISTENT.with(|p| {
+            let mut pool = p.borrow_mut();
+            if let Some(e) = pool.entries.get(k) {
+                if e.is_idle() && e.is_expired(now, cfg) {
+                    let _pause = crate::mem::pause();
+                    expired_entry = pool.entries.remove(k);
+                    return None;
+                }
+                return Some(e.db.clone());
+            }
+            None
+        });
+        if let Some(exp) = expired_entry {
+            detach_or_close_pooled(exp);
+            crate::pdo_pool::record_close(1);
+            crate::pdo_pool::record_idle_eviction(1);
+        }
         if let Some(cached) = cached {
             // `check_liveness`: a handle whose server side went away is
             // dropped and the factory runs again
             if cached.driver().map_or(true, |d| d.check_liveness()) {
+                PERSISTENT.with(|p| {
+                    if let Some(e) = p.borrow_mut().entries.get_mut(k) {
+                        e.last_used_at = now;
+                        e.use_count = e.use_count.saturating_add(1);
+                    }
+                });
+                crate::pdo_pool::record_hit();
                 obj.native::<DbObj, _>(|d| d.d = cached.clone());
                 db = cached;
                 fresh = false;
             } else {
-                PERSISTENT.with(|p| p.borrow_mut().remove(k));
+                let removed = {
+                    let _pause = crate::mem::pause();
+                    PERSISTENT.with(|p| p.borrow_mut().entries.remove(k))
+                };
+                if let Some(dead) = removed {
+                    detach_or_close_pooled(dead);
+                    crate::pdo_pool::record_close(1);
+                }
+                crate::pdo_pool::record_liveness_failure();
             }
         }
     }
@@ -1151,7 +1409,55 @@ fn construct_driver(vm: &mut Vm, args: &[Zval], creating: bool) -> Option<ZObj> 
             REQUEST_DBS.with(|d| d.borrow_mut().push(std::rc::Rc::downgrade(&db)));
         }
         if let Some(k) = key {
-            PERSISTENT.with(|p| p.borrow_mut().insert(k, db.clone()));
+            let cfg = crate::pdo_pool::config();
+            let now = std::time::Instant::now();
+            let driver_name = db.driver().map_or("unknown", |d| d.driver_name());
+            let mut lru_evicted: Vec<PooledDb> = Vec::new();
+            let replaced = {
+                let _pause = crate::mem::pause();
+                PERSISTENT.with(|p| {
+                    let mut pool = p.borrow_mut();
+                    if cfg.max_per_worker > 0 && !pool.entries.contains_key(&k) {
+                        while pool.entries.len() >= cfg.max_per_worker {
+                            let victim_key = pool
+                                .entries
+                                .iter()
+                                .filter(|(_, e)| e.is_idle())
+                                .min_by_key(|(_, e)| e.last_used_at)
+                                .map(|(vk, _)| vk.clone());
+                            let Some(vk) = victim_key else { break };
+                            if let Some(victim) = pool.entries.remove(&vk) {
+                                lru_evicted.push(victim);
+                            }
+                        }
+                    }
+                    pool.entries.insert(
+                        k,
+                        PooledDb {
+                            db: db.clone(),
+                            driver_name,
+                            sanitized_dsn: data_source.clone(),
+                            created_at: now,
+                            last_used_at: now,
+                            use_count: 1,
+                        },
+                    )
+                })
+            };
+            let evicted_n = lru_evicted.len();
+            for victim in lru_evicted {
+                detach_or_close_pooled(victim);
+            }
+            if evicted_n > 0 {
+                crate::pdo_pool::record_close(evicted_n);
+                crate::pdo_pool::record_lru_eviction(evicted_n);
+            }
+            if let Some(old) = replaced {
+                detach_or_close_pooled(old);
+            } else {
+                crate::pdo_pool::record_open();
+            }
+            crate::pdo_pool::record_miss();
         }
     }
     // numeric option keys are applied after the connection exists

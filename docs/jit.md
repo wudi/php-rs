@@ -249,7 +249,8 @@ Workload per request: `$body->integrate(5000, 0.001)` (4× `$this->prop` float l
 
 ## 7. Future Roadmap
 
-- **Persistent PDO / SQLite / MySQL Connection Pool Telemetry & Management (`phprs_pdo_pool_*`)** + Prometheus gauges/counters in `php-rs serve`.
+- **Cranelift Tier-9**: Native array-push (`$arr[] = $v`), `array_sum`/`array_key_exists` intrinsics, and depth-2 helper inlining (`build_entry` -> `make_key` + `pick_label`).
+- *(Completed in Phase 22)* Persistent PDO connection pool governance, idle/LRU eviction, `phprs_pdo_pool_*` builtins, and `/__health` + Prometheus `/metrics` telemetry: see [`docs/pdo-pool.md`](pdo-pool.md).
 - *(Completed in Phase 21)* Tier-8 cross-function inlining of string/rope builders, associative-array helpers, and builtin-intrinsic helpers (`InlinedFuncSite` v2 + `JitCtx::inlined_literals`).
 - *(Completed in Phase 20)* Built-in recurring interval & 5-field UTC cron scheduler (`phprs_task_schedule` / `phprs_task_unschedule` / `phprs_task_schedules`): see [`docs/task-queue.md`](task-queue.md).
 - *(Completed in Phase 19)* Tier-7 native string concatenation, `.=`, `RopeInit`/`RopeAdd`, `(string)` casts, and string-returning functions.

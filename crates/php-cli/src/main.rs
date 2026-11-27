@@ -73,6 +73,7 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     php_cli::configure_http_pool(cli.http_pool);
+    php_cli::configure_pdo_pool(cli.pdo_pool, None);
     let task_queue_cfg = match php_cli::configure_task_queue(cli.tasks, cli.task_workers) {
         Ok(cfg) => cfg,
         Err(error) => {

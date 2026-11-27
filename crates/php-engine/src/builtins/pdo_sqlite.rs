@@ -366,6 +366,10 @@ impl PdoDriver for SqliteDriver {
         "sqlite"
     }
 
+    fn check_liveness(&self) -> bool {
+        !self.sh.db.get().is_null()
+    }
+
     fn close_connection(&self) {
         self.sh.close_connection();
     }

@@ -42,6 +42,9 @@ static HTTP_POOL: std::sync::OnceLock<std::sync::Arc<php_engine::http_pool::Http
 static TASK_QUEUE: std::sync::OnceLock<std::sync::Arc<php_engine::task_queue::TaskQueue>> =
     std::sync::OnceLock::new();
 
+// Process-wide persistent PDO pool telemetry & management builtins (`phprs_pdo_pool_*`).
+static PDO_POOL_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 // Process-wide JIT override from CLI (`--no-jit`, `--jit-stats`).
 static JIT_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static JIT_STATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -161,6 +164,7 @@ pub(crate) fn prepare_preload(
         load_shared_store(&mut boot);
         load_http_pool(&mut boot);
         load_task_queue(&mut boot);
+        load_pdo_pool(&mut boot);
         apply_jit_config(&mut boot);
         php_engine::builtins::errfuncs::startup_ini_finish(&mut boot);
         boot.capture_output();
@@ -391,6 +395,28 @@ pub(crate) fn load_task_queue(vm: &mut php_engine::Vm) {
     }
 }
 
+pub fn configure_pdo_pool(enabled: bool, cfg: Option<php_engine::pdo_pool::PdoPoolConfig>) {
+    let env_enabled = std::env::var("PHPRS_PDO_POOL")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if enabled || env_enabled || cfg.is_some() {
+        PDO_POOL_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(c) = cfg {
+            php_engine::pdo_pool::configure(c);
+        }
+    }
+}
+
+pub fn pdo_pool_enabled() -> bool {
+    PDO_POOL_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn load_pdo_pool(vm: &mut php_engine::Vm) {
+    if pdo_pool_enabled() {
+        vm.set_pdo_pool_enabled(true);
+    }
+}
+
 pub fn configure_symbol_index(explicit: Option<&str>) -> Result<(), String> {
     let path = match explicit {
         Some(p) if !p.is_empty() => p.to_string(),
@@ -495,6 +521,7 @@ pub fn build_vm(ini: &[(String, String)]) -> php_engine::Vm {
     load_shared_store(&mut vm);
     load_http_pool(&mut vm);
     load_task_queue(&mut vm);
+    load_pdo_pool(&mut vm);
     apply_jit_config(&mut vm);
     // Zend applies ini values in registration order, not in `-d` order:
     // max_memory_limit is registered just before memory_limit and caps it,

@@ -169,6 +169,7 @@ fn execute_task_job(
     }
     vm.set_task_queue(queue.clone());
     vm.set_current_task(job.id, job.payload.clone());
+    crate::load_pdo_pool(&mut vm);
     crate::apply_jit_config(&mut vm);
     vm.cache_source = true;
 

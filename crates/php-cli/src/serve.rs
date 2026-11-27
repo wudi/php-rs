@@ -78,6 +78,10 @@ pub struct ServeConfig {
     pub shared_store_mb: usize,
     pub http_pool: bool,
     pub task_workers: usize,
+    pub pdo_pool: bool,
+    pub pdo_pool_max_per_worker: usize,
+    pub pdo_pool_idle_secs: u64,
+    pub pdo_pool_max_lifetime_secs: u64,
     pub quiet: bool,
     pub ini: Vec<(String, String)>,
 }
@@ -103,6 +107,10 @@ impl Default for ServeConfig {
             shared_store_mb: 64,
             http_pool: true,
             task_workers: 2,
+            pdo_pool: true,
+            pdo_pool_max_per_worker: php_engine::pdo_pool::SERVE_DEFAULT_MAX_PER_WORKER,
+            pdo_pool_idle_secs: php_engine::pdo_pool::SERVE_DEFAULT_IDLE_TIMEOUT_MS / 1000,
+            pdo_pool_max_lifetime_secs: 0,
             quiet: false,
             ini: Vec::new(),
         }
@@ -150,6 +158,10 @@ fn print_usage() {
                --no-http-pool             Disable async Tokio HTTP client pool (phprs_http_*)\n  \
                --task-workers <N>         Background PHP task worker threads (default: 2, 0 disables)\n  \
                --no-tasks                 Disable background PHP task queue (phprs_task_*)\n  \
+               --pdo-pool-max-per-worker <N>  Max persistent PDO handles per worker (default: 32, 0=unlimited)\n  \
+               --pdo-pool-idle-secs <s>   Idle timeout for persistent PDO handles in seconds (default: 300, 0=off)\n  \
+               --pdo-pool-max-lifetime-secs <s>  Max lifetime for persistent PDO handles in seconds (default: 0=unlimited)\n  \
+               --no-pdo-pool              Disable persistent PDO pool governance & phprs_pdo_pool_* builtins\n  \
            -q, --quiet                    Disable per-request access logs\n  \
            -h, --help                     Show this help message"
     );
@@ -298,6 +310,37 @@ fn run_cli(args: &[String], ini: Vec<(String, String)>) -> ExitCode {
                 cfg.task_workers = 0;
                 Ok(())
             }
+            "--pdo-pool-max-per-worker" => {
+                let raw = next_val(&mut i, a)?;
+                let n: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --pdo-pool-max-per-worker value: '{raw}'"))?;
+                cfg.pdo_pool = true;
+                cfg.pdo_pool_max_per_worker = n;
+                Ok(())
+            }
+            "--pdo-pool-idle-secs" => {
+                let raw = next_val(&mut i, a)?;
+                let s: u64 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --pdo-pool-idle-secs value: '{raw}'"))?;
+                cfg.pdo_pool = true;
+                cfg.pdo_pool_idle_secs = s;
+                Ok(())
+            }
+            "--pdo-pool-max-lifetime-secs" => {
+                let raw = next_val(&mut i, a)?;
+                let s: u64 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --pdo-pool-max-lifetime-secs value: '{raw}'"))?;
+                cfg.pdo_pool = true;
+                cfg.pdo_pool_max_lifetime_secs = s;
+                Ok(())
+            }
+            "--no-pdo-pool" => {
+                cfg.pdo_pool = false;
+                Ok(())
+            }
             "-q" | "--quiet" => {
                 cfg.quiet = true;
                 Ok(())
@@ -339,6 +382,16 @@ fn run_cli(args: &[String], ini: Vec<(String, String)>) -> ExitCode {
     }
     if cfg.http_pool {
         crate::configure_http_pool(true);
+    }
+    if cfg.pdo_pool {
+        crate::configure_pdo_pool(
+            true,
+            Some(php_engine::pdo_pool::PdoPoolConfig {
+                max_per_worker: cfg.pdo_pool_max_per_worker,
+                idle_timeout_ms: cfg.pdo_pool_idle_secs.saturating_mul(1000),
+                max_lifetime_ms: cfg.pdo_pool_max_lifetime_secs.saturating_mul(1000),
+            }),
+        );
     }
     if cfg.task_workers > 0 {
         if let Err(err) = crate::configure_task_queue(true, Some(cfg.task_workers)) {
@@ -743,6 +796,7 @@ struct SharedState {
     shared_store: Option<Arc<php_engine::shared_store::SharedStore>>,
     http_pool: Option<Arc<php_engine::http_pool::HttpPool>>,
     task_queue: Option<Arc<php_engine::task_queue::TaskQueue>>,
+    pdo_pool: bool,
     quiet: bool,
     started_at: Instant,
     workers: usize,
@@ -914,6 +968,16 @@ impl AppServer {
         } else {
             None
         };
+        if cfg.pdo_pool {
+            crate::configure_pdo_pool(
+                true,
+                Some(php_engine::pdo_pool::PdoPoolConfig {
+                    max_per_worker: cfg.pdo_pool_max_per_worker,
+                    idle_timeout_ms: cfg.pdo_pool_idle_secs.saturating_mul(1000),
+                    max_lifetime_ms: cfg.pdo_pool_max_lifetime_secs.saturating_mul(1000),
+                }),
+            );
+        }
         let shared = Arc::new(SharedState {
             host,
             port: local_addr.port(),
@@ -926,6 +990,7 @@ impl AppServer {
             shared_store,
             http_pool,
             task_queue,
+            pdo_pool: cfg.pdo_pool,
             quiet: cfg.quiet,
             started_at: Instant::now(),
             workers: cfg.workers,
@@ -1475,8 +1540,23 @@ fn try_fast_path(
                 }
                 None => String::new(),
             };
+            let pdo_json = if shared.pdo_pool {
+                let st = php_engine::pdo_pool::stats();
+                format!(
+                    ",\"pdo_pool\":{{\"open_connections\":{},\"hits\":{},\"misses\":{},\"liveness_failures\":{},\"idle_evictions\":{},\"lru_evictions\":{},\"txn_rollbacks\":{}}}",
+                    st.open_connections,
+                    st.hits,
+                    st.misses,
+                    st.liveness_failures,
+                    st.idle_evictions,
+                    st.lru_evictions,
+                    st.txn_rollbacks
+                )
+            } else {
+                String::new()
+            };
             let body = format!(
-                "{{\"status\":\"ok\",\"workers\":{},\"requests\":{},\"active_connections\":{},\"keep_alive_reuses\":{},\"reload_generation\":{},\"reloads\":{},\"uptime_ms\":{}{}{}}}",
+                "{{\"status\":\"ok\",\"workers\":{},\"requests\":{},\"active_connections\":{},\"keep_alive_reuses\":{},\"reload_generation\":{},\"reloads\":{},\"uptime_ms\":{}{}{}{}}}",
                 shared.workers,
                 shared.requests_served.load(Ordering::Relaxed),
                 active_conns,
@@ -1485,7 +1565,8 @@ fn try_fast_path(
                 shared.reloads_total.load(Ordering::Relaxed),
                 shared.started_at.elapsed().as_millis(),
                 shared_json,
-                task_json
+                task_json,
+                pdo_json
             );
             return Some(format_raw_response(
                 req.protocol,
@@ -1761,6 +1842,46 @@ fn format_prometheus_metrics(shared: &SharedState, active_conns: u64) -> String 
         );
     }
 
+    // Persistent PDO connection pool metrics (when enabled)
+    if shared.pdo_pool {
+        let st = php_engine::pdo_pool::stats();
+        let _ = writeln!(
+            out,
+            "# HELP phprs_pdo_pool_open_connections Current cached persistent PDO connections across all worker threads.\n\
+             # TYPE phprs_pdo_pool_open_connections gauge\n\
+             phprs_pdo_pool_open_connections {}\n\
+             # HELP phprs_pdo_pool_hits_total Persistent PDO connection cache hits.\n\
+             # TYPE phprs_pdo_pool_hits_total counter\n\
+             phprs_pdo_pool_hits_total {}\n\
+             # HELP phprs_pdo_pool_misses_total Fresh persistent PDO connections opened.\n\
+             # TYPE phprs_pdo_pool_misses_total counter\n\
+             phprs_pdo_pool_misses_total {}\n\
+             # HELP phprs_pdo_pool_liveness_failures_total Persistent PDO handles replaced after failing liveness check.\n\
+             # TYPE phprs_pdo_pool_liveness_failures_total counter\n\
+             phprs_pdo_pool_liveness_failures_total {}\n\
+             # HELP phprs_pdo_pool_idle_evictions_total Persistent PDO handles closed due to idle timeout or max lifetime.\n\
+             # TYPE phprs_pdo_pool_idle_evictions_total counter\n\
+             phprs_pdo_pool_idle_evictions_total {}\n\
+             # HELP phprs_pdo_pool_lru_evictions_total Persistent PDO handles evicted to enforce per-worker cap.\n\
+             # TYPE phprs_pdo_pool_lru_evictions_total counter\n\
+             phprs_pdo_pool_lru_evictions_total {}\n\
+             # HELP phprs_pdo_pool_txn_rollbacks_total Uncommitted persistent PDO transactions rolled back on request teardown.\n\
+             # TYPE phprs_pdo_pool_txn_rollbacks_total counter\n\
+             phprs_pdo_pool_txn_rollbacks_total {}\n\
+             # HELP phprs_pdo_pool_clears_total Persistent PDO handles closed via phprs_pdo_pool_clear.\n\
+             # TYPE phprs_pdo_pool_clears_total counter\n\
+             phprs_pdo_pool_clears_total {}",
+            st.open_connections,
+            st.hits,
+            st.misses,
+            st.liveness_failures,
+            st.idle_evictions,
+            st.lru_evictions,
+            st.txn_rollbacks,
+            st.clears
+        );
+    }
+
     out
 }
 
@@ -1913,6 +2034,9 @@ fn build_request_vm(
     }
     if let Some(tq) = &shared.task_queue {
         vm.set_task_queue(tq.clone());
+    }
+    if shared.pdo_pool {
+        vm.set_pdo_pool_enabled(true);
     }
     if vm.ini_on(b"expose_php") {
         vm.headers.push(
