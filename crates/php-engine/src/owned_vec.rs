@@ -132,8 +132,35 @@ impl<T> OwnedVec<T> {
         // storage borrows before truncating payloads that can reenter them.
         self.values.truncate(len);
     }
+    pub(crate) fn clear(&mut self) {
+        self.values.clear();
+    }
     pub(crate) fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
         self.values.retain(keep);
+    }
+
+    pub(crate) fn split_off(&mut self, at: usize) -> Self {
+        let mut tail = Self::new();
+        if at == self.len() || size_of::<T>() == 0 {
+            tail.values = self.values.split_off(at);
+        } else {
+            assert!(at < self.len(), "split index is out of bounds");
+            // std keeps the original buffer and allocates only the tail.
+            tail.track(|values| *values = self.values.split_off(at));
+        }
+        tail
+    }
+
+    pub(crate) fn extend_owned(&mut self, source: Self) {
+        self.extend_remaining(source.into_iter());
+    }
+
+    pub(crate) fn extend_remaining(&mut self, mut source: IntoIter<T>) {
+        let values = source.values.take().expect("live consuming iterator");
+        // Keep std's IntoIter specialization and retire the source lease
+        // after the destination's growth has been accounted for.
+        self.mutate(values.len(), |target| target.extend(values));
+        drop(source);
     }
 
     fn into_parts(mut self) -> (Vec<T>, Lease) {
@@ -241,10 +268,6 @@ impl OwnedVec<u32> {
         let additional = source.len().saturating_sub(self.len());
         self.mutate(additional, |values| values.clone_from(&source.values));
     }
-
-    pub(crate) fn clear(&mut self) {
-        self.values.clear();
-    }
 }
 
 // Key/Zval clones only copy scalars or retain existing handles. Keep this
@@ -295,6 +318,13 @@ impl<T> DerefMut for OwnedVec<T> {
         &mut self.values
     }
 }
+impl<'a, T> IntoIterator for &'a OwnedVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
 impl<'a, T> IntoIterator for &'a mut OwnedVec<T> {
     type Item = &'a mut T;
     type IntoIter = std::slice::IterMut<'a, T>;
@@ -308,6 +338,21 @@ pub struct IntoIter<T> {
     // Payload/physical storage ends before the charge, including on unwinding.
     _lease: Lease,
 }
+impl<T> IntoIter<T> {
+    pub(crate) fn take_prefix(&mut self, len: usize) -> OwnedVec<T> {
+        let source = self.values.as_mut().expect("live consuming iterator");
+        let mut prefix = OwnedVec::new();
+        if len == 0 || source.len() == 0 || size_of::<T>() == 0 {
+            prefix.values = source.by_ref().take(len).collect();
+        } else {
+            // Match Vec's capacity selection for this borrowing iterator.
+            // Only existing elements move during collection.
+            prefix.track(|values| *values = source.by_ref().take(len).collect());
+        }
+        prefix
+    }
+}
+
 impl<T> Iterator for IntoIter<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
@@ -516,6 +561,76 @@ mod tests {
         {
             let (owned, observed) = crate::mem::accounting_comparison();
             assert_eq!(owned, observed);
+        }
+    }
+
+    #[cfg(feature = "heap-accounting-shadow")]
+    #[test]
+    fn frame_stride_split_prefix_and_join_match_std_allocation_trace() {
+        use crate::mem;
+        type Entry = [u64; 38];
+        type Checkpoint = (mem::AccountingState, usize, usize);
+
+        fn snap(len: usize, capacity: usize) -> Checkpoint {
+            let (owned, observed) = mem::accounting_comparison();
+            assert_eq!(owned, observed);
+            (observed, len, capacity)
+        }
+
+        macro_rules! trace {
+            ($owned:expr, $raw:expr, $at:expr) => {{
+                mem::reset_request();
+                mem::calibrate();
+                let baseline = snap(0, 0);
+                let entries = (0usize..160).map(|i| [i as u64; 38]);
+                let mut frames = $owned(entries);
+                let start = snap(frames.len(), frames.capacity());
+                if $raw && $at < frames.len() {
+                    mem::raw_next();
+                }
+                let tail = frames.split_off($at);
+                let split = snap(tail.len(), tail.capacity());
+                assert_eq!(frames.capacity(), start.2);
+                let rest = tail.into_iter();
+                (frames, rest, [baseline, start, split])
+            }};
+        }
+
+        for (at, count) in [(160, 0), (0, 3), (9, 150), (100, 10)] {
+            for raw in [false, true] {
+                let (mut old, mut old_rest, old_start) = trace!(Vec::<Entry>::from_iter, raw, at);
+                let prefix: Vec<Entry> = old_rest.by_ref().take(count).collect();
+                let prefix_state = snap(prefix.len(), prefix.capacity());
+                old.extend(prefix);
+                let rejoined = snap(old.len(), old.capacity());
+                old.extend(old_rest);
+                let done = snap(old.len(), old.capacity());
+                assert!(old.iter().map(|entry| entry[0]).eq(0..160));
+                let mut old_destination = Vec::new();
+                old_destination.extend(old);
+                let moved = snap(old_destination.len(), old_destination.capacity());
+                drop(old_destination);
+                let released = snap(0, 0);
+
+                let (mut owned, mut rest, owned_start) = trace!(OwnedVec::from_exact_iter, raw, at);
+                assert_eq!(owned_start, old_start, "initial: {at} {count} {raw}");
+                let prefix = rest.take_prefix(count);
+                assert_eq!(
+                    snap(prefix.len(), prefix.capacity()),
+                    prefix_state,
+                    "prefix: {at} {count} {raw}"
+                );
+                owned.extend_owned(prefix);
+                assert_eq!(snap(owned.len(), owned.capacity()), rejoined);
+                owned.extend_remaining(rest);
+                assert_eq!(snap(owned.len(), owned.capacity()), done);
+                assert!(owned.iter().map(|entry| entry[0]).eq(0..160));
+                let mut destination = OwnedVec::new();
+                destination.extend_owned(owned);
+                assert_eq!(snap(destination.len(), destination.capacity()), moved);
+                drop(destination);
+                assert_eq!(snap(0, 0), released);
+            }
         }
     }
 

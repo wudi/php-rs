@@ -706,7 +706,7 @@ impl Vm {
         ignore_args: bool,
     ) -> ZArray {
         let saved = std::mem::take(&mut self.frames);
-        self.frames = stack.to_vec();
+        self.frames = super::FrameStack::from_exact_iter(stack.iter().cloned());
         let out = self.debug_backtrace_inner(0, provide_object, ignore_args);
         self.frames = saved;
         out

@@ -103,13 +103,26 @@ impl<T> FrameControlBuffer<T> {
     }
     fn from_values(&self, values: OwnedVec<T>) -> Self {
         let mut result = Self::with_policy(self.acquire, self.release);
-        if values.capacity() != 0 {
-            let mut descriptor = (self.acquire)();
-            *descriptor = values;
-            result.values = Some(descriptor);
-        }
+        result.replace_payload(values);
         result
     }
+    pub(crate) fn replace_payload(&mut self, values: OwnedVec<T>) {
+        if let Some(descriptor) = &mut self.values {
+            **descriptor = values;
+        } else if values.capacity() != 0 {
+            let mut descriptor = (self.acquire)();
+            *descriptor = values;
+            self.values = Some(descriptor);
+        }
+    }
+
+    pub(crate) fn take_payload(&mut self) -> OwnedVec<T> {
+        self.values
+            .as_deref_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     pub fn capacity(&self) -> usize {
         self.values.as_ref().map_or(0, |values| values.capacity())
     }

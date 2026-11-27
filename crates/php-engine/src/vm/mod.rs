@@ -368,10 +368,13 @@ pub struct ServerRequest {
     pub auth_digest: Option<Vec<u8>>,
 }
 
+/// Contiguous VM frames with capacity accounted by their owner.
+pub type FrameStack = crate::owned_vec::OwnedVec<Frame>;
+
 pub struct Vm {
     pub(crate) request_identity: u64,
     pub(crate) abandoning: bool,
-    pub frames: Vec<Frame>,
+    pub frames: FrameStack,
     pub functions: HashMap<ZStr, Rc<Func>>,
     pub(crate) preload_request: Option<Box<crate::preload::RequestState>>,
     /// user functions in declaration order (get_defined_functions)
@@ -809,7 +812,7 @@ impl Vm {
         let mut vm = Vm {
             request_identity,
             abandoning: false,
-            frames: Vec::new(),
+            frames: FrameStack::new(),
             functions: HashMap::new(),
             preload_request: None,
             user_function_order: Vec::new(),

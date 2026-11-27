@@ -847,8 +847,8 @@ mod tests {
         let slot = Slot::frame(&mut vm, 0, 0);
         // Model callback stack growth and dynamic CV allocation.
         let frames = std::mem::take(&mut vm.frames);
-        vm.frames = Vec::with_capacity(frames.capacity() + 32);
-        vm.frames.extend(frames);
+        vm.frames = crate::vm::FrameStack::with_capacity(frames.capacity() + 32);
+        vm.frames.extend_owned(frames);
         let slots = std::mem::take(&mut vm.frames[0].slots);
         vm.frames[0].slots =
             crate::value_buffer::ValueBuffer::with_capacity(slots.capacity() + 1024);

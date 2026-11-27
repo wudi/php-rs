@@ -5001,6 +5001,48 @@ allocates an iterator buffer in each call frame, rose from 349.66 to 374.33 ns
 (+7.1%). No general performance claim is made from these probes. Raw
 samples are in `target/safe-kernel/stage61-perf.log`.
 
+#### Owned live and parked frame stacks
+
+Checkpoint 62 gives the VM's live stack and Fiber's saved and caller stacks
+explicit capacity owners. Splitting retains the source buffer and attaches a
+separate ticket to the exact tail allocation. Rejoining passes the original
+standard-library consuming iterator to Vec, preserving its growth
+specialization. The source ticket survives until its physical buffer is freed
+and destination growth is recorded. Trace unsplicing uses the same std
+collection behavior for each borrowed prefix. Parked fields reuse their
+descriptor after a transfer and retain the original Vec field stride.
+
+A shadow test compares capacity and PHP heap traces against ordinary Vec
+operations for frame-sized elements. It covers empty and nonempty splits,
+prefix extraction from a consuming iterator, destination growth, and final
+release, including the test-only raw allocation mode. The first test compared
+different inferred element widths and misattributed the difference to a raw
+marker. The corrected test pins both lanes to 304-byte elements. The macOS
+release probe with a twenty-frame Fiber recursion matches checkpoint 61
+byte for byte for the suspended, parked, resumed and released states, with
+a 539372-byte charged peak and 2097152-byte real usage in both versions.
+
+Transient reflection snapshots still use the existing plain Vec representation.
+The VM pointer and yielder used during native stack switches remain separate
+from these frame-buffer transfers.
+
+macOS passes 341 heap-shadow tests, 1034 workspace tests (two ignored), all
+1135 CLI differential cases, 284 warm HTTP responses, 19 JIT fixtures in both
+modes and 15 focused foreach/generator/Fiber cases in both modes. The
+optimized CLI, minimal runtime and reduced feature checks have zero warnings.
+Linux passes 341 optimized heap-shadow tests, 284 warm HTTP responses, all
+19 JIT fixtures and the same 15 focused cases in both modes. Its release
+build has zero warnings.
+
+In nine alternating interpreter-mode samples on macOS, median Fiber switch
+time rises from 643.06 to 716.10 ns (+11.4%) and generator frame transfer
+from 1417.4 to 1491.8 ns (+5.2%). Scalar calls change from 179.47 to 181.25 ns,
+long foreach from 78.01 to 79.06 ns and short foreach calls from 380.49 to
+394.21 ns. These measurements include both the explicit ownership cost and the
+still-active transitional allocator. They do not isolate those costs or
+establish a general regression bound. Raw samples are in
+`target/safe-kernel/stage62-perf.log`.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

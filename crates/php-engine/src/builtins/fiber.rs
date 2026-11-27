@@ -17,6 +17,7 @@ use corosensei::{Coroutine, CoroutineResult, Yielder};
 use super::{BuiltinClass, arg};
 use crate::class::ClassEntry;
 use crate::object::{Extra, ZObj, oflags};
+use crate::vm::call_buffer::FrameControlBuffer;
 use crate::vm::{Call, Frame, Vm, fflags};
 use crate::zval::{ZStr, Zval};
 
@@ -73,9 +74,9 @@ pub struct FiberData {
     co: Option<Co>,
     yielder: *const Yielder<ContextTransfer, ContextTransfer>,
     /// this fiber's frames (above main) while it is suspended
-    saved_frames: Vec<Frame>,
+    saved_frames: FrameControlBuffer<Frame>,
     /// the resumer's frames (above main) while this fiber runs
-    pub caller_frames: Vec<Frame>,
+    pub caller_frames: FrameControlBuffer<Frame>,
     result: Zval,
     /// `EG(stack_limit)` while this fiber runs; 0 until it is first entered
     stack_limit: usize,
@@ -106,8 +107,8 @@ fn create(vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
         constructed: false,
         co: None,
         yielder: std::ptr::null(),
-        saved_frames: Vec::new(),
-        caller_frames: Vec::new(),
+        saved_frames: FrameControlBuffer::new(),
+        caller_frames: FrameControlBuffer::new(),
         result: Zval::Null,
         stack_limit: 0,
         error_reporting: None,
@@ -221,12 +222,12 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
     // park the resumer's frames, bring in the fiber's
     let caller = vm.frames.split_off(1);
     let saved = with_fiber(o, |f| {
-        f.caller_frames = caller;
+        f.caller_frames.replace_payload(caller);
         f.status = Status::Running;
-        std::mem::take(&mut f.saved_frames)
+        f.saved_frames.take_payload()
     })
     .unwrap_or_default();
-    vm.frames.extend(saved);
+    vm.frames.extend_owned(saved);
     if let Some(f) = vm.frames.get_mut(1) {
         if f.flags & fflags::FIBER_ENTRY != 0 {
             if linked {
@@ -269,12 +270,12 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
     vm.error_reporting = resumer_er;
     vm.ext.fiber_chain.pop();
     let mine = vm.frames.split_off(1);
-    let caller = with_fiber(o, |f| std::mem::take(&mut f.caller_frames)).unwrap_or_default();
-    vm.frames.extend(caller);
+    let caller = with_fiber(o, |f| f.caller_frames.take_payload()).unwrap_or_default();
+    vm.frames.extend_owned(caller);
     let t = match r {
         CoroutineResult::Yield(t) => {
             with_fiber(o, |f| {
-                f.saved_frames = mine;
+                f.saved_frames.replace_payload(mine);
                 f.status = Status::Suspended;
                 f.co = Some(co);
             });
@@ -936,7 +937,7 @@ pub fn fiber_frames(vm: &Vm, o: &ZObj) -> Vec<Frame> {
             vm.frames.iter().skip(1).cloned().collect::<Vec<_>>()
         } else {
             let inner = vm.ext.fiber_chain[i + 1].clone();
-            with_fiber(&inner, |f| f.caller_frames.clone()).unwrap_or_default()
+            with_fiber(&inner, |f| f.caller_frames.to_vec()).unwrap_or_default()
         };
         if !last {
             // the entry frame is `Fiber::start`'s caller; a backtrace reports
@@ -953,7 +954,7 @@ pub fn fiber_frames(vm: &Vm, o: &ZObj) -> Vec<Frame> {
         }
         return frames;
     }
-    with_fiber(o, |f| f.saved_frames.clone()).unwrap_or_default()
+    with_fiber(o, |f| f.saved_frames.to_vec()).unwrap_or_default()
 }
 
 /// Temporarily rebuild the logical call stack (resumer frames below each
@@ -966,11 +967,11 @@ pub fn splice_frames(vm: &mut Vm) -> Vec<usize> {
     let chain = vm.ext.fiber_chain.clone();
     let mut lens = Vec::new();
     for f in &chain {
-        let parked = with_fiber(f, |d| std::mem::take(&mut d.caller_frames)).unwrap_or_default();
+        let parked = with_fiber(f, |d| d.caller_frames.take_payload()).unwrap_or_default();
         lens.push(parked.len());
-        vm.frames.extend(parked);
+        vm.frames.extend_owned(parked);
     }
-    vm.frames.extend(cur);
+    vm.frames.extend_owned(cur);
     lens
 }
 
@@ -981,10 +982,10 @@ pub fn unsplice_frames(vm: &mut Vm, lens: Vec<usize>) {
     let mut rest = vm.frames.split_off(1).into_iter();
     let chain = vm.ext.fiber_chain.clone();
     for (f, n) in chain.iter().zip(lens) {
-        let parked: Vec<Frame> = rest.by_ref().take(n).collect();
-        with_fiber(f, |d| d.caller_frames = parked);
+        let parked = rest.take_prefix(n);
+        with_fiber(f, |d| d.caller_frames.replace_payload(parked));
     }
-    vm.frames.extend(rest);
+    vm.frames.extend_remaining(rest);
 }
 
 impl crate::object::NativeData for FiberData {
