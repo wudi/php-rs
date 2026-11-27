@@ -374,7 +374,7 @@ impl Vm {
             if f.flags & fflags::GENERATOR != 0 {
                 self.generator_frame_unwound(f);
             } else {
-                drop(f);
+                self.recycle_frame(f);
             }
         }
     }
@@ -454,7 +454,7 @@ impl Vm {
             if f.flags & fflags::GENERATOR != 0 {
                 self.generator_frame_unwound(f);
             } else {
-                drop(f);
+                self.recycle_frame(f);
             }
             self.run_dtors_keep_exception();
             if nested {
@@ -795,8 +795,24 @@ impl Vm {
                 self.set(fi, op.result, r);
             }
             BoolNot => {
-                let a = self.rd(fi, op.op1);
-                let r = !self.is_true(&a);
+                let fast = match op.op1 {
+                    Operand::Tmp(i) | Operand::Cv(i) => {
+                        match unsafe { self.frames[fi].slots.get_unchecked(i as usize) } {
+                            Zval::Bool(b) => Some(!*b),
+                            Zval::Null => Some(true),
+                            Zval::Long(n) => Some(*n == 0),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let r = match fast {
+                    Some(b) => b,
+                    None => {
+                        let a = self.rd(fi, op.op1);
+                        !self.is_true(&a)
+                    }
+                };
                 self.set(fi, op.result, Zval::Bool(r));
             }
             Bool => {
@@ -1086,6 +1102,39 @@ impl Vm {
                 self.set(fi, op.result, v);
             }
             FetchDimR | FetchDimIs | FetchDimFuncArg => {
+                if let Operand::Cv(ai) = op.op1
+                    && let Zval::Arr(a) = &self.frames[fi].slots[ai as usize]
+                {
+                    let key_ref = match op.op2 {
+                        Operand::Const(ki) => {
+                            Some(&self.frames[fi].oa.as_ref().unwrap().literals[ki as usize])
+                        }
+                        Operand::Cv(ki) => Some(&self.frames[fi].slots[ki as usize]),
+                        _ => None,
+                    };
+                    let fast = match key_ref {
+                        Some(Zval::Long(idx)) => Some(a.get_int(*idx).map(Zval::deref)),
+                        Some(Zval::Str(name)) => {
+                            let hit = match crate::array::numeric_key(name) {
+                                Some(idx) => a.get_int(idx),
+                                None => a.get_str(name),
+                            };
+                            Some(hit.map(Zval::deref))
+                        }
+                        _ => None,
+                    };
+                    match fast {
+                        Some(Some(val)) => {
+                            self.set(fi, op.result, val);
+                            return;
+                        }
+                        Some(None) if op.code == FetchDimIs => {
+                            self.set(fi, op.result, Zval::Null);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let c = if op.code == FetchDimIs {
                     self.rd_is(fi, op.op1)
                 } else {
@@ -1099,6 +1148,51 @@ impl Vm {
             }
             FetchObjR | FetchObjIs | FetchObjFuncArg => {
                 let is = op.code == FetchObjIs;
+                // Monomorphic inline cache fast path for `$this->prop` / `$obj->prop`
+                // with a literal property name: zero `$this`/`ce`/`scope`/`name` refcount bumps.
+                if matches!(op.op2, Operand::Const(_)) {
+                    let cached_val = {
+                        let frame = &self.frames[fi];
+                        let obj_ref = match op.op1 {
+                            Operand::Unused => frame.this.as_ref(),
+                            Operand::Cv(ci) => match &frame.slots[ci as usize] {
+                                Zval::Obj(o) => Some(o),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let (Some(o), Some(oa)) = (obj_ref, frame.oa.as_ref()) {
+                            let scope_id = frame.scope.as_ref().map(|s| s.id);
+                            if o.flags()
+                                & (crate::object::oflags::LAZY_PROXY
+                                    | crate::object::oflags::LAZY_GHOST)
+                                == 0
+                            {
+                                match &*oa.op_cache[ip].borrow() {
+                                    crate::opcode::OpCache::Prop {
+                                        ce_id,
+                                        scope_id: cached_scope,
+                                        slot,
+                                        ..
+                                    } if o.ce().id == *ce_id && *cached_scope == scope_id => {
+                                        let props = o.props.borrow();
+                                        let v = &props[*slot];
+                                        (!v.is_undef()).then(|| v.deref())
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(val) = cached_val {
+                        self.set(fi, op.result, val);
+                        return;
+                    }
+                }
                 // Zend's SPEC_CV/SPEC_CONST FETCH_OBJ_R borrows the receiver.
                 // A Rust handle pins it across hooks that can replace the CV.
                 if !is {
@@ -1108,6 +1202,12 @@ impl Vm {
                         if let Zval::Obj(o) = obj {
                             let name = self.lit(fi, li);
                             if let Zval::Str(name) = name {
+                                if let Some(entry) =
+                                    self.prop_cache_entry(o.ce(), &name, scope.as_ref())
+                                    && let Some(oa) = self.frames[fi].oa.as_ref()
+                                {
+                                    oa.set_op_cache(ip, entry);
+                                }
                                 let r = self.read_property(&o, &name, scope.as_ref(), false);
                                 if self.exception.is_none() {
                                     self.set(fi, op.result, r);
@@ -1133,6 +1233,16 @@ impl Vm {
                 };
                 let n = self.rd(fi, op.op2);
                 if let Some(name) = self.to_zstr(&n) {
+                    if matches!(op.op2, Operand::Const(_))
+                        && let Zval::Obj(o) = &obj
+                    {
+                        let scope = self.frames[fi].scope.clone();
+                        if let Some(entry) = self.prop_cache_entry(o.ce(), &name, scope.as_ref())
+                            && let Some(oa) = self.frames[fi].oa.as_ref()
+                        {
+                            oa.set_op_cache(ip, entry);
+                        }
+                    }
                     let r = self.fetch_obj_read(fi, &obj, &name, is);
                     if self.exception.is_none() {
                         // ZEND_FETCH_OBJ_R always dereferences its result: only
@@ -1243,11 +1353,32 @@ impl Vm {
                 ));
             }
             IssetIsEmptyCv => {
-                let v = self.peek(fi, op.op1);
-                let r = if op.ext & 1 != 0 {
-                    !super::ops::truthy(&v)
+                let is_empty = op.ext & 1 != 0;
+                let r = if let Operand::Cv(i) = op.op1 {
+                    match &self.frames[fi].slots[i as usize] {
+                        Zval::Ref(rf) => {
+                            let v = rf.get();
+                            if is_empty {
+                                !super::ops::truthy(&v)
+                            } else {
+                                !v.is_null()
+                            }
+                        }
+                        v => {
+                            if is_empty {
+                                !super::ops::truthy(v)
+                            } else {
+                                !v.is_null()
+                            }
+                        }
+                    }
                 } else {
-                    !v.is_null()
+                    let v = self.peek(fi, op.op1);
+                    if is_empty {
+                        !super::ops::truthy(&v)
+                    } else {
+                        !v.is_null()
+                    }
                 };
                 self.set(fi, op.result, Zval::Bool(r));
             }
@@ -1270,14 +1401,109 @@ impl Vm {
                 self.set(fi, op.result, Zval::Bool(r));
             }
             IssetIsEmptyDimObj => {
+                let is_empty = op.ext & 1 != 0;
+                if let Operand::Cv(ai) = op.op1
+                    && let Zval::Arr(a) = &self.frames[fi].slots[ai as usize]
+                {
+                    let key_ref = match op.op2 {
+                        Operand::Const(ki) => {
+                            Some(&self.frames[fi].oa.as_ref().unwrap().literals[ki as usize])
+                        }
+                        Operand::Cv(ki) => Some(&self.frames[fi].slots[ki as usize]),
+                        _ => None,
+                    };
+                    let hit = match key_ref {
+                        Some(Zval::Long(idx)) => Some(a.get_int(*idx)),
+                        Some(Zval::Str(name)) => Some(match crate::array::numeric_key(name) {
+                            Some(idx) => a.get_int(idx),
+                            None => a.get_str(name),
+                        }),
+                        _ => None,
+                    };
+                    if let Some(found) = hit {
+                        let r = match found {
+                            Some(Zval::Ref(rf)) => {
+                                let v = rf.get();
+                                if is_empty {
+                                    !super::ops::truthy(&v)
+                                } else {
+                                    !v.is_null()
+                                }
+                            }
+                            Some(v) => {
+                                if is_empty {
+                                    !super::ops::truthy(v)
+                                } else {
+                                    !v.is_null()
+                                }
+                            }
+                            None => is_empty,
+                        };
+                        self.set(fi, op.result, Zval::Bool(r));
+                        return;
+                    }
+                }
                 let c = self.rd_is(fi, op.op1);
                 let d = self.rd(fi, op.op2);
-                let r = self.isset_dim(&c, &d, op.ext & 1 != 0);
+                let r = self.isset_dim(&c, &d, is_empty);
                 if self.exception.is_none() {
                     self.set(fi, op.result, Zval::Bool(r));
                 }
             }
             IssetIsEmptyPropObj => {
+                let is_empty = op.ext & 1 != 0;
+                if matches!(op.op2, Operand::Const(_)) {
+                    let cached_res = {
+                        let frame = &self.frames[fi];
+                        let obj_ref = match op.op1 {
+                            Operand::Unused => frame.this.as_ref(),
+                            Operand::Cv(ci) => match &frame.slots[ci as usize] {
+                                Zval::Obj(o) => Some(o),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let (Some(o), Some(oa)) = (obj_ref, frame.oa.as_ref()) {
+                            let scope_id = frame.scope.as_ref().map(|s| s.id);
+                            if o.flags()
+                                & (crate::object::oflags::LAZY_PROXY
+                                    | crate::object::oflags::LAZY_GHOST)
+                                == 0
+                            {
+                                match &*oa.op_cache[ip].borrow() {
+                                    crate::opcode::OpCache::Prop {
+                                        ce_id,
+                                        scope_id: cached_scope,
+                                        slot,
+                                        ..
+                                    } if o.ce().id == *ce_id && *cached_scope == scope_id => {
+                                        let props = o.props.borrow();
+                                        let v = &props[*slot];
+                                        if !v.is_undef() {
+                                            let d = v.deref();
+                                            Some(if is_empty {
+                                                !super::ops::truthy(&d)
+                                            } else {
+                                                !d.is_null()
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(r) = cached_res {
+                        self.set(fi, op.result, Zval::Bool(r));
+                        return;
+                    }
+                }
                 let obj = match op.op1 {
                     Operand::Unused => match &self.frames[fi].this {
                         Some(t) => Zval::Obj(t.clone()),
@@ -1290,11 +1516,19 @@ impl Vm {
                 };
                 // a non-object never looks at the name, so `$a-> $array`
                 // does not warn about converting that array to a string
-                let is_empty = op.ext & 1 != 0;
                 let r = match &obj {
                     Zval::Obj(o) => {
                         let n = self.rd(fi, op.op2);
                         let Some(name) = self.to_zstr(&n) else { return };
+                        if matches!(op.op2, Operand::Const(_)) {
+                            let scope = self.frames[fi].scope.clone();
+                            if let Some(entry) =
+                                self.prop_cache_entry(o.ce(), &name, scope.as_ref())
+                                && let Some(oa) = self.frames[fi].oa.as_ref()
+                            {
+                                oa.set_op_cache(ip, entry);
+                            }
+                        }
                         self.isset_property(fi, o, &name, is_empty)
                     }
                     _ => {
@@ -1955,6 +2189,18 @@ impl Vm {
     }
 
     fn op_fetch_constant(&mut self, fi: usize, op: &Op) {
+        let opi = self.frames[fi].ip as usize - 1;
+        let cached = self.frames[fi]
+            .oa
+            .as_ref()
+            .and_then(|oa| match &*oa.op_cache[opi].borrow() {
+                crate::opcode::OpCache::Const(v) => Some(v.clone()),
+                _ => None,
+            });
+        if let Some(v) = cached {
+            self.set(fi, op.result, v);
+            return;
+        }
         let name = self.lit(
             fi,
             match op.op1 {
@@ -1964,12 +2210,26 @@ impl Vm {
         );
         let Zval::Str(name) = name else { return };
         if let Some(v) = self.lookup_constant(&name, false) {
+            if matches!(
+                v,
+                Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+            ) && let Some(oa) = self.frames[fi].oa.as_ref()
+            {
+                oa.set_op_cache(opi, crate::opcode::OpCache::Const(v.clone()));
+            }
             self.set(fi, op.result, v);
             return;
         }
         if let Operand::Const(i) = op.op2 {
             if let Zval::Str(fb) = self.lit(fi, i) {
                 if let Some(v) = self.lookup_constant(&fb, false) {
+                    if matches!(
+                        v,
+                        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+                    ) && let Some(oa) = self.frames[fi].oa.as_ref()
+                    {
+                        oa.set_op_cache(opi, crate::opcode::OpCache::Const(v.clone()));
+                    }
                     self.set(fi, op.result, v);
                     return;
                 }
@@ -1981,7 +2241,56 @@ impl Vm {
     }
 
     fn op_fetch_class_constant(&mut self, fi: usize, op: &Op) {
-        let Some(ce) = self.resolve_class_operand(fi, op.op1, op.ext & 0xff) else {
+        let opi = self.frames[fi].ip as usize - 1;
+        let kind = op.ext & 0xff;
+        if matches!(op.op1, Operand::Const(_) | Operand::Unused)
+            && matches!(op.op2, Operand::Const(_))
+        {
+            let cached_val = {
+                let frame = &self.frames[fi];
+                let scope_id = frame.scope.as_ref().map(|s| s.id);
+                if let Some(oa) = frame.oa.as_ref() {
+                    match &*oa.op_cache[opi].borrow() {
+                        crate::opcode::OpCache::StaticClassConst {
+                            scope_id: cached_scope,
+                            c,
+                        } if *cached_scope == scope_id => {
+                            let v = c.value.borrow();
+                            (!v.is_undef()).then(|| v.clone())
+                        }
+                        crate::opcode::OpCache::ClassConst {
+                            ce_id,
+                            scope_id: cached_scope,
+                            c,
+                        } if *cached_scope == scope_id => {
+                            let cur_ce_id = match kind {
+                                fetch_class::SELF => frame.scope.as_ref().map(|s| s.id),
+                                fetch_class::PARENT => frame
+                                    .scope
+                                    .as_ref()
+                                    .and_then(|s| s.parent.as_ref())
+                                    .map(|p| p.id),
+                                _ => frame.called_scope.as_ref().map(|s| s.id),
+                            };
+                            if cur_ce_id == Some(*ce_id) {
+                                let v = c.value.borrow();
+                                (!v.is_undef()).then(|| v.clone())
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(v) = cached_val {
+                self.set(fi, op.result, v);
+                return;
+            }
+        }
+        let Some(ce) = self.resolve_class_operand(fi, op.op1, kind) else {
             return;
         };
         let n = self.rd(fi, op.op2);
@@ -1998,6 +2307,26 @@ impl Vm {
             return;
         }
         if let Some(v) = self.class_constant(fi, &ce, &name, false) {
+            if matches!(op.op1, Operand::Const(_) | Operand::Unused)
+                && matches!(op.op2, Operand::Const(_))
+                && ce.flags & crate::class::cflags::TRAIT == 0
+                && let Some(c) = ce.consts.get(name.as_bytes()).cloned()
+                && c.flags & (crate::func::acc::DEPRECATED | crate::func::acc::CASE) == 0
+                && !c.value.borrow().is_undef()
+                && let Some(oa) = self.frames[fi].oa.as_ref()
+            {
+                let scope_id = self.frames[fi].scope.as_ref().map(|s| s.id);
+                let entry = if matches!(op.op1, Operand::Const(_)) {
+                    crate::opcode::OpCache::StaticClassConst { scope_id, c }
+                } else {
+                    crate::opcode::OpCache::ClassConst {
+                        ce_id: ce.id,
+                        scope_id,
+                        c,
+                    }
+                };
+                oa.set_op_cache(opi, entry);
+            }
             self.set(fi, op.result, v);
         }
     }

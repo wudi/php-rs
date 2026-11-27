@@ -21,46 +21,47 @@ use std::sync::atomic::{Ordering, Ordering::Relaxed};
 struct Counter(usize);
 
 thread_local! {
-    static COUNTERS: Cell<[usize; N]> = const {
-        let mut v = [0usize; N];
-        v[LIMIT_I] = usize::MAX;
-        v[BASE_I] = REF_BASE;
-        v[BASE_REAL_I] = CHUNK;
-        Cell::new(v)
+    static COUNTERS: [Cell<usize>; N] = const {
+        [
+            Cell::new(0),         // SMALL_BYTES_I
+            Cell::new(0),         // LARGE_PAGES_I
+            Cell::new(0),         // HUGE_BYTES_I
+            Cell::new(0),         // CHUNKS_I
+            Cell::new(0),         // FREE_PAGES_I
+            Cell::new(0),         // TAIL_FREE_I
+            Cell::new(0),         // TAIL_PTR_I
+            Cell::new(0),         // PEAK_I
+            Cell::new(0),         // REAL_PEAK_I
+            Cell::new(usize::MAX),// LIMIT_I
+            Cell::new(0),         // OVERFLOW_I
+            Cell::new(0),         // HARD_TRIED_I
+            Cell::new(REF_BASE),  // BASE_I
+            Cell::new(CHUNK),     // BASE_REAL_I
+        ]
     };
 }
 
 impl Counter {
-    #[inline]
+    #[inline(always)]
     fn load(&self, _: Ordering) -> usize {
-        COUNTERS.with(|c| c.get()[self.0])
+        COUNTERS.with(|c| c[self.0].get())
     }
-    #[inline]
+    #[inline(always)]
     fn store(&self, n: usize, _: Ordering) {
-        COUNTERS.with(|c| {
-            let mut v = c.get();
-            v[self.0] = n;
-            c.set(v);
-        })
+        COUNTERS.with(|c| c[self.0].set(n));
     }
-    #[inline]
+    #[inline(always)]
     fn fetch_add(&self, n: usize, _: Ordering) -> usize {
         COUNTERS.with(|c| {
-            let mut v = c.get();
-            let old = v[self.0];
-            v[self.0] = old.wrapping_add(n);
-            c.set(v);
+            let cell = &c[self.0];
+            let old = cell.get();
+            cell.set(old.wrapping_add(n));
             old
         })
     }
-    #[inline]
+    #[inline(always)]
     fn swap(&self, n: usize, _: Ordering) -> usize {
-        COUNTERS.with(|c| {
-            let mut v = c.get();
-            let old = std::mem::replace(&mut v[self.0], n);
-            c.set(v);
-            old
-        })
+        COUNTERS.with(|c| c[self.0].replace(n))
     }
 }
 
@@ -156,17 +157,6 @@ fn zend_size_kind(n: usize, raw: bool) -> usize {
 #[inline]
 fn zend_size(n: usize) -> usize {
     align(n + ZEND_OVERHEAD, 8)
-}
-
-/// The bytes this allocation contributes to the heap counters.
-#[inline]
-fn charged(n: usize, raw: bool) -> usize {
-    let req = zend_size_kind(n, raw);
-    if req > MAX_SMALL {
-        req
-    } else {
-        req.div_ceil(SMALL_SCALE)
-    }
 }
 
 #[inline]
@@ -365,14 +355,32 @@ fn note_alloc_kind(n: usize, raw: bool, ptr: usize) {
     } else {
         // bin-sized blocks share pages: Zend grabs a new page run whenever the
         // bins run out, and that is where the limit is checked
-        let ch = charged(n, raw);
-        let before = SMALL_BYTES.load(Relaxed);
-        let pages_before = pages_for(before);
-        SMALL_BYTES.fetch_add(ch, Relaxed);
-        let pages = pages_for(before + ch) - pages_before;
-        if pages > 0 {
-            take_pages(pages);
+        let ch = req.div_ceil(SMALL_SCALE);
+        let mut grew_chunk = false;
+        COUNTERS.with(|c| {
+            let before = c[SMALL_BYTES_I].get();
+            let after = before + ch;
+            c[SMALL_BYTES_I].set(after);
+            let pages = pages_for(after) - pages_for(before);
+            if pages > 0 {
+                let free = c[FREE_PAGES_I].get();
+                if pages <= free {
+                    c[FREE_PAGES_I].set(free - pages);
+                } else {
+                    grew_chunk = true;
+                }
+            }
+            let raw_u = after + c[LARGE_PAGES_I].get() * PAGE + c[HUGE_BYTES_I].get();
+            let u = raw_u.saturating_sub(c[BASE_I].get()) + REF_BASE;
+            if u > c[PEAK_I].get() {
+                c[PEAK_I].set(u);
+            }
+        });
+        if grew_chunk {
+            take_pages(1);
+            raise_peaks();
         }
+        return;
     }
     raise_peaks();
 }
@@ -471,14 +479,21 @@ fn note_free_kind(n: usize, raw: bool, ptr: usize) {
         sub(&LARGE_PAGES, pages);
         FREE_PAGES.fetch_add(pages, Relaxed);
     } else {
-        let ch = charged(n, raw);
-        let before = SMALL_BYTES.load(Relaxed);
-        if ch > before {
-            SMALL_BYTES.store(0, Relaxed);
-        } else {
-            sub(&SMALL_BYTES, ch);
-            FREE_PAGES.fetch_add(pages_for(before) - pages_for(before - ch), Relaxed);
-        }
+        let ch = req.div_ceil(SMALL_SCALE);
+        COUNTERS.with(|c| {
+            let before = c[SMALL_BYTES_I].get();
+            if ch > before {
+                c[SMALL_BYTES_I].set(0);
+            } else {
+                let after = before - ch;
+                c[SMALL_BYTES_I].set(after);
+                let freed_pages = pages_for(before) - pages_for(after);
+                if freed_pages > 0 {
+                    c[FREE_PAGES_I].set(c[FREE_PAGES_I].get().wrapping_add(freed_pages));
+                }
+            }
+        });
+        return;
     }
     if ptr != 0 && TAIL_PTR.load(Relaxed) == ptr {
         TAIL_PTR.store(0, Relaxed);
@@ -612,7 +627,7 @@ pub fn take_overflow() -> Option<usize> {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub fn overflow_pending() -> bool {
     OVERFLOW.load(Relaxed) != 0
 }

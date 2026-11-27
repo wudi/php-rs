@@ -157,6 +157,7 @@ pub fn interrupt_flag_ptr() -> *const AtomicBool {
 }
 
 /// Is there an asynchronous signal to deliver? Clears `EG(vm_interrupt)`.
+#[inline(always)]
 pub fn interrupt_pending() -> bool {
     if !INTERRUPT.load(Ordering::Relaxed) {
         return false;

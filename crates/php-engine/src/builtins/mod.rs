@@ -789,6 +789,78 @@ pub fn zpp_skipped(func: &crate::func::Func) -> bool {
         || (func.scope.is_none() && func.name.as_bytes().eq_ignore_ascii_case(b"imagefilter"))
 }
 
+/// True when `func` has any special ZPP override, pre-ZPP deprecation,
+/// arity override, path NUL check, skipped ZPP, extra-named forwarding, or
+/// `= UNKNOWN` default. Computed once at builtin registration time to set
+/// `acc::FAST_ZPP` so ordinary builtins skip all per-name ZPP dispatch checks.
+pub fn has_special_zpp(func: &crate::func::Func, scope_lc: Option<&[u8]>) -> bool {
+    if func.params.iter().any(zpp_unknown_default) {
+        return true;
+    }
+    let name = func.name.as_bytes();
+    let eq = |s: &[u8]| name.eq_ignore_ascii_case(s);
+    match scope_lc {
+        None => {
+            eq(b"strtr")
+                || eq(b"hash_equals")
+                || eq(b"intlcal_create_instance")
+                || eq(b"intlcal_set_time_zone")
+                || eq(b"intlgregcal_create_instance")
+                || eq(b"get_class_methods")
+                || eq(b"get_parent_class")
+                || eq(b"number_format")
+                || eq(b"ini_set")
+                || eq(b"ini_alter")
+                || eq(b"fputcsv")
+                || eq(b"mysqli_fetch_object")
+                || eq(b"fetch_object")
+                || eq(b"timezone_open")
+                || eq(b"createfromformat")
+                || eq(b"date_parse_from_format")
+                || eq(b"bindtextdomain")
+                || eq(b"mt_rand")
+                || eq(b"rand")
+                || eq(b"invoke")
+                || eq(b"invokeargs")
+                || eq(b"session_set_save_handler")
+                || eq(b"imagefilter")
+                || eq(b"call_user_func")
+                || name.starts_with(b"xml_set_")
+                || name.starts_with(b"sodium_")
+                || name.starts_with(b"gmp_")
+        }
+        Some(sc) => {
+            eq(b"invoke")
+                || eq(b"invokeargs")
+                || eq(b"createfromformat")
+                || eq(b"fetch_object")
+                || (eq(b"__construct")
+                    && matches!(
+                        sc,
+                        b"datetimezone"
+                            | b"dateperiod"
+                            | b"reflectionattribute"
+                            | b"intlgregoriancalendar"
+                            | b"recursiveiteratoriterator"
+                            | b"recursivetreeiterator"
+                            | b"recursivecachingiterator"
+                    ))
+                || matches!(
+                    sc,
+                    b"closure"
+                        | b"dom\\tokenlist"
+                        | b"intlcalendar"
+                        | b"spldoublylinkedlist"
+                        | b"cachingiterator"
+                        | b"bcmath\\number"
+                        | b"reflectionfunction"
+                        | b"reflectionmethod"
+                        | b"reflectionclass"
+                )
+        }
+    }
+}
+
 /// Helper: argument `i` or Null if absent.
 #[inline]
 pub fn arg(args: &[Zval], i: usize) -> Zval {

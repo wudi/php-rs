@@ -380,11 +380,11 @@ pub struct OpArray {
     /// CV slots naming superglobals ($_GET, $_SERVER, ...): bound to the
     /// global symbol table on function entry
     pub auto_globals: Vec<u32>,
-    /// `ZEND_INIT_FCALL` runtime cache, per op index
-    pub fn_cache: Vec<std::cell::RefCell<Option<Rc<crate::func::Func>>>>,
-    /// Set whenever any slot in `fn_cache` becomes populated so shared preloaded
-    /// `OpArray`s can clear stale request-scoped `Rc<Func>` entries in O(1) when untouched.
-    pub fn_cache_dirty: std::cell::Cell<bool>,
+    /// Monomorphic per-opcode runtime inline cache (`RUN_TIME_CACHE`).
+    pub op_cache: Vec<std::cell::RefCell<OpCache>>,
+    /// Set whenever any slot in `op_cache` becomes populated so shared preloaded
+    /// `OpArray`s can clear stale request-scoped entries in O(1) when untouched.
+    pub op_cache_dirty: std::cell::Cell<bool>,
     /// The op that last writes each TMP slot. Zend's `live_range` is derived
     /// from the last write the same way.
     pub tmp_def: std::collections::HashMap<u32, usize>,
@@ -395,6 +395,70 @@ pub struct OpArray {
     /// Per-OpArray Tier-1 Cranelift JIT cache (runtime-only, not serialized).
     #[cfg(feature = "jit")]
     pub jit: std::cell::RefCell<crate::jit::OpArrayJit>,
+}
+
+/// Monomorphic per-opcode runtime inline cache (`RUN_TIME_CACHE`), cleared
+/// between requests on preloaded `OpArray`s via `clear_fn_cache_if_dirty`.
+#[derive(Default)]
+pub enum OpCache {
+    #[default]
+    Empty,
+    /// `InitFcallByName` / `InitNsFcallByName`
+    Func(Rc<crate::func::Func>),
+    /// `InitMethodCall` with a literal method name on a plain user class
+    Method {
+        ce_id: crate::class::ClassId,
+        scope_id: Option<crate::class::ClassId>,
+        func: Rc<crate::func::Func>,
+        wants_this: bool,
+    },
+    /// `InitStaticMethodCall` with a literal method name (non-trait, non-`__construct`)
+    StaticMethod {
+        ce_id: crate::class::ClassId,
+        scope_id: Option<crate::class::ClassId>,
+        ce: Rc<crate::class::ClassEntry>,
+        func: Rc<crate::func::Func>,
+    },
+    /// `New` with a literal class name
+    Class(Rc<crate::class::ClassEntry>),
+    /// `FetchObjR` / `FetchObjIs` / `FetchObjFuncArg` / `AssignObj` / `IssetIsEmptyPropObj`
+    /// with a literal property name on a plain user class
+    Prop {
+        ce_id: crate::class::ClassId,
+        scope_id: Option<crate::class::ClassId>,
+        slot: usize,
+        info: Rc<crate::class::PropInfo>,
+        write_ok: bool,
+    },
+    /// `FetchClassConstant` with `self`/`parent`/`static` class and literal const name
+    ClassConst {
+        ce_id: crate::class::ClassId,
+        scope_id: Option<crate::class::ClassId>,
+        c: Rc<crate::class::ClassConst>,
+    },
+    /// `FetchClassConstant` where both class and constant are literals
+    StaticClassConst {
+        scope_id: Option<crate::class::ClassId>,
+        c: Rc<crate::class::ClassConst>,
+    },
+    /// `FetchConstant` for immutable scalar global constants (`Null | Bool | Long | Double`)
+    Const(Zval),
+}
+
+impl std::fmt::Debug for OpCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpCache::Empty => write!(f, "Empty"),
+            OpCache::Func(func) => write!(f, "Func({})", func.name.to_string_lossy()),
+            OpCache::Method { ce_id, .. } => write!(f, "Method(ce={ce_id})"),
+            OpCache::StaticMethod { ce_id, .. } => write!(f, "StaticMethod(ce={ce_id})"),
+            OpCache::Class(ce) => write!(f, "Class({})", ce.name.to_string_lossy()),
+            OpCache::Prop { ce_id, slot, .. } => write!(f, "Prop(ce={ce_id}, slot={slot})"),
+            OpCache::ClassConst { ce_id, .. } => write!(f, "ClassConst(ce={ce_id})"),
+            OpCache::StaticClassConst { .. } => write!(f, "StaticClassConst"),
+            OpCache::Const(_) => write!(f, "Const"),
+        }
+    }
 }
 
 /// One `NEW` result's live range (see `OpArray::new_live`).
@@ -411,17 +475,27 @@ impl OpArray {
     /// `RUN_TIME_CACHE`).
     #[inline]
     pub fn cached_function(&self, i: usize) -> Option<Rc<crate::func::Func>> {
-        self.fn_cache[i].borrow().clone()
+        match &*self.op_cache[i].borrow() {
+            OpCache::Func(f) => Some(f.clone()),
+            _ => None,
+        }
     }
 
-    /// Clear any cached `INIT_FCALL` targets if this `OpArray` was executed since
+    /// Store an entry in `op_cache[i]` and mark the op array dirty for preload reset.
+    #[inline]
+    pub fn set_op_cache(&self, i: usize, entry: OpCache) {
+        *self.op_cache[i].borrow_mut() = entry;
+        self.op_cache_dirty.set(true);
+    }
+
+    /// Clear any cached runtime entries if this `OpArray` was executed since
     /// the last request boundary. Used by Super Preload hydration so shared
-    /// `Rc<OpArray>`s never leak a previous request's `Rc<Func>` (or its statics).
+    /// `Rc<OpArray>`s never leak a previous request's `Rc<Func>`/`Rc<ClassEntry>`.
     #[inline]
     pub fn clear_fn_cache_if_dirty(&self) {
-        if self.fn_cache_dirty.replace(false) {
-            for slot in &self.fn_cache {
-                *slot.borrow_mut() = None;
+        if self.op_cache_dirty.replace(false) {
+            for slot in &self.op_cache {
+                *slot.borrow_mut() = OpCache::Empty;
             }
         }
     }

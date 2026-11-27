@@ -573,7 +573,10 @@ impl Freeze {
         finish_node!(self, functions, ptr, value)
     }
     fn code(&mut self, o: &Rc<OpArray>) -> Option<Id> {
-        if o.fn_cache.iter().any(|c| c.borrow().is_some()) {
+        if o.op_cache
+            .iter()
+            .any(|c| !matches!(&*c.borrow(), crate::opcode::OpCache::Empty))
+        {
             return None;
         }
         let ptr = begin_node!(self, code, o);
@@ -988,8 +991,8 @@ impl Thaw<'_> {
             is_generator: o.is_generator,
             halt_offset: o.halt_offset,
             auto_globals: o.auto_globals.clone(),
-            fn_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
-            fn_cache_dirty: std::cell::Cell::new(false),
+            op_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
+            op_cache_dirty: std::cell::Cell::new(false),
             tmp_def: o.tmp_def.iter().copied().collect(),
             new_live: o
                 .new_live
@@ -1127,8 +1130,11 @@ mod tests {
         assert!(!Rc::ptr_eq(&a.main.filename.rc(), &b.main.filename.rc()));
         a.functions[0].statics.borrow_mut().push(Zval::Long(99));
         assert!(b.functions[0].statics.borrow().is_empty());
-        *a.main.fn_cache[0].borrow_mut() = Some(a.functions[0].clone());
-        assert!(b.main.fn_cache[0].borrow().is_none());
+        *a.main.op_cache[0].borrow_mut() = crate::opcode::OpCache::Func(a.functions[0].clone());
+        assert!(matches!(
+            &*b.main.op_cache[0].borrow(),
+            crate::opcode::OpCache::Empty
+        ));
         let arr = |f: &CompiledFile| {
             f.main
                 .literals

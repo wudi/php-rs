@@ -105,12 +105,17 @@ pub struct Call {
 
 impl Call {
     pub fn new(func: Rc<Func>) -> Call {
+        Self::with_args(func, Vec::new())
+    }
+
+    #[inline]
+    pub fn with_args(func: Rc<Func>, args: Vec<Zval>) -> Call {
         Call {
             func,
             this: None,
             called_scope: None,
             closure: None,
-            args: Vec::new(),
+            args,
             named: None,
             has_named: false,
             magic_name: None,
@@ -218,6 +223,17 @@ impl Frame {
 
     /// Construct a frame around already initialized, exclusively owned slots.
     pub(crate) fn with_slots(func: Rc<Func>, oa: Option<Rc<OpArray>>, slots: Vec<Zval>) -> Frame {
+        Self::with_buffers(func, oa, slots, Vec::new())
+    }
+
+    /// Construct a frame around pre-allocated slot and pending-call buffers.
+    #[inline]
+    pub(crate) fn with_buffers(
+        func: Rc<Func>,
+        oa: Option<Rc<OpArray>>,
+        slots: Vec<Zval>,
+        calls: Vec<Call>,
+    ) -> Frame {
         debug_assert_eq!(slots.len(), oa.as_ref().map_or(0, |o| o.num_slots as usize));
         let scope = func.scope.map(crate::class::class_by_id);
         Frame {
@@ -228,7 +244,7 @@ impl Frame {
             this: None,
             scope,
             called_scope: None,
-            calls: Vec::new(),
+            calls,
             silence: Vec::new(),
             args: Vec::new(),
             num_args: 0,
@@ -609,6 +625,10 @@ pub struct Vm {
     /// Lazily-created Cranelift JIT runtime (None until a hot loop/function triggers).
     #[cfg(feature = "jit")]
     pub(crate) jit_runtime: Option<Box<crate::jit::JitRuntime>>,
+    /// Bounded free-lists of reusable per-frame slot/argument and pending-call
+    /// buffers to eliminate per-call `malloc`/`realloc`/`free` churn.
+    pub(crate) zval_buf_pool: Vec<Vec<Zval>>,
+    pub(crate) call_vec_pool: Vec<Vec<Call>>,
 }
 
 pub(crate) struct Env<'a> {
@@ -918,6 +938,8 @@ impl Vm {
             jit_vm_id: crate::jit::next_vm_id(),
             #[cfg(feature = "jit")]
             jit_runtime: None,
+            zval_buf_pool: (0..32).map(|_| Vec::with_capacity(16)).collect(),
+            call_vec_pool: (0..16).map(|_| Vec::with_capacity(4)).collect(),
         };
         // zend_reset_lc_ctype_locale(): process-global, so once per process,
         // not once per Vm. macOS's setlocale mutates shared libc state and
@@ -1017,6 +1039,65 @@ impl Vm {
     }
 
     // ---- lookup -------------------------------------------------------------------------
+
+    /// Allocate a `Call` reusing a pooled argument buffer when available.
+    #[inline]
+    pub(crate) fn new_call(&mut self, func: Rc<Func>) -> Call {
+        let args = self.zval_buf_pool.pop().unwrap_or_default();
+        Call::with_args(func, args)
+    }
+
+    /// Take an empty slot buffer resized to `count` `Zval::Undef` entries.
+    #[inline]
+    pub(crate) fn take_slots(&mut self, count: usize) -> Vec<Zval> {
+        let mut slots = self.zval_buf_pool.pop().unwrap_or_default();
+        slots.resize_with(count, || Zval::Undef);
+        slots
+    }
+
+    /// Take a pooled pending-call buffer for a new user frame.
+    #[inline]
+    pub(crate) fn take_call_vec(&mut self) -> Vec<Call> {
+        self.call_vec_pool.pop().unwrap_or_default()
+    }
+
+    /// Return a cleared `Vec<Zval>` buffer to the unified pool if small enough.
+    #[inline]
+    pub(crate) fn recycle_args(&mut self, mut args: Vec<Zval>) {
+        args.clear();
+        if self.zval_buf_pool.len() < 32 && args.capacity() > 0 && args.capacity() <= 64 {
+            self.zval_buf_pool.push(args);
+        }
+    }
+
+    /// Drop a non-generator frame while preserving its exact field drop order
+    /// (`slots` before `this`) and recycling small heap buffers back to `Vm`.
+    #[inline]
+    pub(crate) fn recycle_frame(&mut self, mut f: Frame) {
+        f.slots.clear();
+        let slots = std::mem::take(&mut f.slots);
+        let calls = if f.calls.is_empty() && f.calls.capacity() > 0 {
+            std::mem::take(&mut f.calls)
+        } else {
+            Vec::new()
+        };
+        let extra_args = if f.args.is_empty() && f.args.capacity() > 0 {
+            std::mem::take(&mut f.args)
+        } else {
+            Vec::new()
+        };
+        drop(f);
+        if self.zval_buf_pool.len() < 32 && slots.capacity() > 0 && slots.capacity() <= 64 {
+            self.zval_buf_pool.push(slots);
+        }
+        if self.call_vec_pool.len() < 16 && calls.capacity() > 0 && calls.capacity() <= 8 {
+            self.call_vec_pool.push(calls);
+        }
+        if self.zval_buf_pool.len() < 32 && extra_args.capacity() > 0 && extra_args.capacity() <= 64
+        {
+            self.zval_buf_pool.push(extra_args);
+        }
+    }
 
     /// Find a function by name (case-insensitive), materializing builtins.
     pub fn find_function(&mut self, name: &[u8]) -> Option<Rc<Func>> {

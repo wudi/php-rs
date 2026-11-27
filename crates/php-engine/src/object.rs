@@ -562,7 +562,7 @@ pub fn request_safepoint() {
     DTOR_PENDING.with(|p| p.set(true));
 }
 
-#[inline]
+#[inline(always)]
 pub fn dtors_pending() -> bool {
     DTOR_PENDING.with(|p| p.get())
 }

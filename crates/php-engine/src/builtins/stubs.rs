@@ -203,6 +203,11 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<F
                                     p.prefer_ref = true;
                                 }
                             }
+                            if f.flags & acc::USER_ARG_INFO == 0
+                                && !super::has_special_zpp(&f, None)
+                            {
+                                f.flags |= acc::FAST_ZPP;
+                            }
                             return Rc::new(f);
                         }
                         if debug {
