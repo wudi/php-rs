@@ -120,6 +120,13 @@ struct HelperRefs {
     str_append_int: FuncRef,
     str_append_float: FuncRef,
     str_append_bool: FuncRef,
+    arr_push_int: FuncRef,
+    arr_push_float: FuncRef,
+    arr_push_bool: FuncRef,
+    arr_key_exists_str: FuncRef,
+    arr_key_exists_int: FuncRef,
+    arr_sum_int: FuncRef,
+    arr_sum_float: FuncRef,
 }
 
 impl HelperRefs {
@@ -283,6 +290,21 @@ impl HelperRefs {
                 &[ptr_ty, types::I8],
                 types::I32,
             )?,
+            arr_push_int: decl("phprs_jit_arr_push_int", &[ptr_ty, types::I64], types::I32)?,
+            arr_push_float: decl(
+                "phprs_jit_arr_push_float",
+                &[ptr_ty, types::F64],
+                types::I32,
+            )?,
+            arr_push_bool: decl("phprs_jit_arr_push_bool", &[ptr_ty, types::I8], types::I32)?,
+            arr_key_exists_str: decl("phprs_jit_arr_key_exists_str", &[ptr_ty, ptr_ty], types::I8)?,
+            arr_key_exists_int: decl(
+                "phprs_jit_arr_key_exists_int",
+                &[types::I64, ptr_ty],
+                types::I8,
+            )?,
+            arr_sum_int: decl("phprs_jit_arr_sum_int", &[ptr_ty, ptr_ty], types::I64)?,
+            arr_sum_float: decl("phprs_jit_arr_sum_float", &[ptr_ty, ptr_ty], types::F64)?,
         })
     }
 }
@@ -1224,6 +1246,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.guard_zero(deopt_ip, failed);
     }
 
+    fn emit_arr_push(&mut self, deopt_ip: usize, arr_ptr: Value, val: Value, elem_ty: ScalarTy) {
+        let fref = match elem_ty {
+            ScalarTy::Int => self.helpers.arr_push_int,
+            ScalarTy::Float => self.helpers.arr_push_float,
+            ScalarTy::Bool => self.helpers.arr_push_bool,
+        };
+        let call = self.b.ins().call(fref, &[arr_ptr, val]);
+        let rc = self.b.inst_results(call)[0];
+        let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
+        self.guard_zero(deopt_ip, failed);
+    }
+
     fn emit_assoc_get(
         &mut self,
         deopt_ip: usize,
@@ -1663,7 +1697,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     fn lower_inlined_func(&mut self, site: &InlinedFuncSite, call_result: Operand) -> Option<()> {
         let c_oa = &site.callee_oa;
         let c_plan = &site.plan;
-        let deopt_ip = site.init_ip;
+        // Preserve root caller's `init_ip` across depth-2 nested inlining so any
+        // deopt anywhere inside a nested helper replays from the top-level call.
+        let deopt_ip = self.deopt_override.unwrap_or(site.init_ip);
 
         // 1. Evaluate all caller arguments BEFORE swapping `ctx.literals`.
         let mut arg_vals = Vec::with_capacity(site.arg_ops.len());
@@ -1752,7 +1788,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             prop_accesses: &c_plan.prop_accesses,
             assoc_accesses: &c_plan.assoc_accesses,
             inlined_methods: &[],
-            inlined_funcs: &[],
+            inlined_funcs: &c_plan.inlined_funcs,
             builtin_intrinsics: &c_plan.builtin_intrinsics,
             ret_ty: c_plan.ret_ty,
             ret_widen_float: c_plan.ret_widen_float,
@@ -2235,6 +2271,32 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let call = self.b.ins().call(fref, &[p0, p1]);
                 self.b.inst_results(call)[0]
             }
+            ArrayKeyExists => {
+                let (_, arg0, ty0) = site.arg_ops[0];
+                let (_, arg1, _) = site.arg_ops[1];
+                let (k, _) = self.read_builtin_arg(deopt_ip, arg0)?;
+                let (arr_ptr, _) = self.read_builtin_arg(deopt_ip, arg1)?;
+                let fref = match ty0 {
+                    ValTy::Str => self.helpers.arr_key_exists_str,
+                    ValTy::Scalar(ScalarTy::Int) => self.helpers.arr_key_exists_int,
+                    _ => return None,
+                };
+                let call = self.b.ins().call(fref, &[k, arr_ptr]);
+                self.b.inst_results(call)[0]
+            }
+            ArraySum => {
+                let (_, arg0, ty0) = site.arg_ops[0];
+                let (arr_ptr, _) = self.read_builtin_arg(deopt_ip, arg0)?;
+                let fref = match ty0 {
+                    ValTy::PackedArr(ScalarTy::Int) => self.helpers.arr_sum_int,
+                    ValTy::PackedArr(ScalarTy::Float) => self.helpers.arr_sum_float,
+                    _ => return None,
+                };
+                let call = self.b.ins().call(fref, &[arr_ptr, self.ctx_ptr]);
+                let res = self.b.inst_results(call)[0];
+                self.check_ctx_status(deopt_ip);
+                res
+            }
         };
 
         self.write_operand(call_result, res)?;
@@ -2465,17 +2527,24 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             AssignDim => {
                 let (arr_ptr, arr_ty) = self.read_val(op.op1)?;
                 let (val, _) = self.read_scalar(self.oa.ops[ip + 1].op1)?;
-                match arr_ty {
-                    ValTy::PackedArr(elem_ty) => {
-                        let (idx, _) = self.read_scalar(op.op2)?;
-                        self.emit_arr_set(ip, arr_ptr, idx, val, elem_ty);
+                if op.op2.is_unused() {
+                    let ValTy::PackedArr(elem_ty) = arr_ty else {
+                        return None;
+                    };
+                    self.emit_arr_push(ip, arr_ptr, val, elem_ty);
+                } else {
+                    match arr_ty {
+                        ValTy::PackedArr(elem_ty) => {
+                            let (idx, _) = self.read_scalar(op.op2)?;
+                            self.emit_arr_set(ip, arr_ptr, idx, val, elem_ty);
+                        }
+                        ValTy::AssocArr => {
+                            let acc = *self.assoc_accesses.get(&ip)?;
+                            let elem_ty = acc.ty.as_scalar()?;
+                            self.emit_assoc_set(ip, arr_ptr, acc, val, elem_ty);
+                        }
+                        _ => return None,
                     }
-                    ValTy::AssocArr => {
-                        let acc = *self.assoc_accesses.get(&ip)?;
-                        let elem_ty = acc.ty.as_scalar()?;
-                        self.emit_assoc_set(ip, arr_ptr, acc, val, elem_ty);
-                    }
-                    _ => return None,
                 }
                 Some(false)
             }

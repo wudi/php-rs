@@ -470,6 +470,63 @@ impl ZArray {
         }
     }
 
+    /// Fast dense-packed `$arr[] = v` append without hash lookup or conversion.
+    /// Returns `false` if the array is not dense-packed or `next_free` would overflow `i64::MAX`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_packed_push(&mut self, v: Zval) -> bool {
+        let k = self.next_free.unwrap_or(0);
+        if self.index.is_none() && k >= 0 && (k as usize) == self.data.len() && k < i64::MAX {
+            self.data.push(Bucket {
+                key: Key::Int(k),
+                val: v,
+            });
+            self.next_free = Some(k + 1);
+            self.n_live += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Checked integer sum over a packed `ZArray` (`array_sum`).
+    /// Returns `None` on non-packed array, non-int element, or signed `i64` overflow.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_packed_sum_int(&self) -> Option<i64> {
+        if self.index.is_some() {
+            return None;
+        }
+        let mut acc = 0i64;
+        for b in &self.data {
+            match &b.val {
+                Zval::Long(n) => acc = acc.checked_add(*n)?,
+                Zval::Undef => {}
+                _ => return None,
+            }
+        }
+        Some(acc)
+    }
+
+    /// Float sum over a non-empty packed `ZArray` (`array_sum`).
+    /// Empty arrays return `None` so the interpreter returns PHP's `int(0)`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_packed_sum_float(&self) -> Option<f64> {
+        if self.index.is_some() || self.n_live == 0 {
+            return None;
+        }
+        let mut acc = 0.0f64;
+        for b in &self.data {
+            match &b.val {
+                Zval::Double(d) => acc += *d,
+                Zval::Undef => {}
+                _ => return None,
+            }
+        }
+        Some(acc)
+    }
+
     /// Precompute the internal string-key hash at JIT compile time.
     #[cfg(feature = "jit")]
     #[inline]

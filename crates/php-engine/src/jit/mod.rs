@@ -42,7 +42,7 @@ pub const MAX_JIT_ITERS: usize = 4;
 pub const MAX_JIT_CLASSES: usize = 8;
 
 /// Maximum number of mutable string buffer slots owned by `JitStrPool` in a single JIT unit.
-pub const MAX_JIT_STR_BUFS: usize = 24;
+pub const MAX_JIT_STR_BUFS: usize = 32;
 
 /// Maximum number of distinct inlined helper `OpArray::literals` slices bound per JIT unit.
 pub const MAX_JIT_INLINED_LITS: usize = 8;
@@ -949,11 +949,13 @@ fn hash_inlined_funcs(funcs: &[analyze::InlinedFuncSite], class_ids: &[u32], h: 
                 hash_val_ty(vt, class_ids, h);
             }
         }
+        h.update(&(site.plan.total_str_bufs as u32).to_le_bytes());
         h.update(&(site.plan.str_buf_slots.len() as u32).to_le_bytes());
         for &s in &site.plan.str_buf_slots {
             h.update(&s.to_le_bytes());
         }
         hash_assoc_accesses(&site.plan.assoc_accesses, class_ids, h);
+        hash_inlined_funcs(&site.plan.inlined_funcs, class_ids, h);
     }
 }
 

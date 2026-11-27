@@ -558,3 +558,102 @@ echo "tier8:{$len}:{$score}";
     assert!(status.success(), "serve exited with {status}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn depth2_nested_inlined_helpers_share_process_jit_across_workers() {
+    let dir = temp_dir("tier9_depth2_workers4");
+    let preload = write_file(
+        &dir,
+        "preload.php",
+        r#"<?php
+function make_key(string $ns, int $id, bool $flag): string {
+    $tag = $flag ? 'even' : 'odd';
+    return "{$ns}:{$id}:{$tag}";
+}
+
+function pick_label(int $x): string {
+    if ($x === 0) return "zero";
+    if ($x > 0) return "pos";
+    return "neg";
+}
+
+function build_entry(string $ns, int $id): string {
+    $k = make_key($ns, $id, ($id & 1) === 0);
+    $l = pick_label(($id % 3) - 1);
+    return "[{$k}=>{$l}]";
+}
+"#,
+    );
+    write_file(
+        &dir,
+        "index.php",
+        r#"<?php
+$total = 0;
+$vals = [];
+for ($i = 0; $i < 200; $i++) {
+    $e = build_entry('svc', $i);
+    $n = strlen($e);
+    $vals[] = $n;
+    $total += $n;
+}
+$sum = array_sum($vals);
+echo "tier9:{$total}:{$sum}";
+"#,
+    );
+
+    let (mut child, addr) = spawn_serve(&[
+        "--listen",
+        "127.0.0.1:0",
+        "--docroot",
+        dir.to_str().unwrap(),
+        "--preload",
+        preload.to_str().unwrap(),
+        "--workers",
+        "4",
+        "--no-tasks",
+        "--metrics",
+        "/metrics",
+    ]);
+
+    let (st0, body0) = http_get(&addr, "/index.php");
+    assert_eq!(st0, 200);
+    assert!(body0.starts_with("tier9:"), "unexpected body: {body0}");
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let a = addr.clone();
+        let expected = body0.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..8 {
+                let (st, b) = http_get(&a, "/index.php");
+                assert_eq!(st, 200);
+                assert_eq!(b, expected);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let (mst, metrics) = http_get(&addr, "/metrics");
+    assert_eq!(mst, 200);
+    let compilations = parse_metric(&metrics, "phprs_jit_compilations_total");
+    let cache_hits = parse_metric(&metrics, "phprs_jit_cache_hits_total");
+    let deopts = parse_metric(&metrics, "phprs_jit_deopts_total");
+    // 2 compiled units on req #1: build_entry (iter 16, inlining make_key + pick_label)
+    // and the OSR loop (iter 32, depth-2 inlining build_entry -> make_key + pick_label + push).
+    assert_eq!(
+        compilations, 2,
+        "expected exactly 2 Tier-9 compilations across 4 workers and 33 requests, got {compilations}\n{metrics}"
+    );
+    assert_eq!(
+        cache_hits, 64,
+        "expected exact 64 (2 * 32) cross-worker Tier-9 PROCESS_JIT cache hits, got {cache_hits}\n{metrics}"
+    );
+    assert_eq!(deopts, 0, "expected 0 deopts\n{metrics}");
+
+    let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let status = child.wait().expect("wait serve");
+    assert!(status.success(), "serve exited with {status}");
+    let _ = fs::remove_dir_all(&dir);
+}

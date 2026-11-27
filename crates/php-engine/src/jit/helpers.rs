@@ -145,6 +145,32 @@ pub fn register_symbols(builder: &mut JITBuilder) {
         "phprs_jit_str_append_bool",
         phprs_jit_str_append_bool as *const u8,
     );
+    // Tier-9 packed-array push, array_key_exists, and array_sum helpers
+    builder.symbol(
+        "phprs_jit_arr_push_int",
+        phprs_jit_arr_push_int as *const u8,
+    );
+    builder.symbol(
+        "phprs_jit_arr_push_float",
+        phprs_jit_arr_push_float as *const u8,
+    );
+    builder.symbol(
+        "phprs_jit_arr_push_bool",
+        phprs_jit_arr_push_bool as *const u8,
+    );
+    builder.symbol(
+        "phprs_jit_arr_key_exists_str",
+        phprs_jit_arr_key_exists_str as *const u8,
+    );
+    builder.symbol(
+        "phprs_jit_arr_key_exists_int",
+        phprs_jit_arr_key_exists_int as *const u8,
+    );
+    builder.symbol("phprs_jit_arr_sum_int", phprs_jit_arr_sum_int as *const u8);
+    builder.symbol(
+        "phprs_jit_arr_sum_float",
+        phprs_jit_arr_sum_float as *const u8,
+    );
 }
 
 #[inline]
@@ -522,6 +548,94 @@ pub unsafe extern "C" fn phprs_jit_arr_set_bool(arr: *mut ZArray, idx: i64, val:
         }
     }
     1
+}
+
+/// Append `$arr[] = Long(val)` onto a dense packed `ZArray` (0 = ok, 1 = deopt).
+pub unsafe extern "C" fn phprs_jit_arr_push_int(arr: *mut ZArray, val: i64) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
+    }
+    // SAFETY: caller separated `Rc<ZArray>` via `Rc::make_mut` before entering JIT.
+    if unsafe { (*arr).jit_packed_push(Zval::Long(val)) } {
+        0
+    } else {
+        1
+    }
+}
+
+/// Append `$arr[] = Double(val)` onto a dense packed `ZArray` (0 = ok, 1 = deopt).
+pub unsafe extern "C" fn phprs_jit_arr_push_float(arr: *mut ZArray, val: f64) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
+    }
+    // SAFETY: caller separated `Rc<ZArray>` via `Rc::make_mut` before entering JIT.
+    if unsafe { (*arr).jit_packed_push(Zval::Double(val)) } {
+        0
+    } else {
+        1
+    }
+}
+
+/// Append `$arr[] = Bool(val)` onto a dense packed `ZArray` (0 = ok, 1 = deopt).
+pub unsafe extern "C" fn phprs_jit_arr_push_bool(arr: *mut ZArray, val: u8) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
+    }
+    // SAFETY: caller separated `Rc<ZArray>` via `Rc::make_mut` before entering JIT.
+    if unsafe { (*arr).jit_packed_push(Zval::Bool(val != 0)) } {
+        0
+    } else {
+        1
+    }
+}
+
+/// `array_key_exists(string $key, array $arr)` (handles canonical numeric strings).
+pub unsafe extern "C" fn phprs_jit_arr_key_exists_str(
+    key: *const Vec<u8>,
+    arr: *const ZArray,
+) -> u8 {
+    // SAFETY: `key` and `arr` are live pinned buffers across the JIT call.
+    let (bytes, a) = unsafe { ((*key).as_slice(), &*arr) };
+    if let Some(n) = crate::array::numeric_key(bytes) {
+        a.get_int(n).is_some() as u8
+    } else {
+        a.get_str(bytes).is_some() as u8
+    }
+}
+
+/// `array_key_exists(int $key, array $arr)` for a packed `ZArray`.
+pub unsafe extern "C" fn phprs_jit_arr_key_exists_int(idx: i64, arr: *const ZArray) -> u8 {
+    if idx >= 0 {
+        // SAFETY: `arr` is pinned across the JIT call.
+        if let Some(v) = unsafe { (*arr).jit_packed_get(idx as usize) } {
+            return (!v.is_undef()) as u8;
+        }
+    }
+    0
+}
+
+/// `array_sum($arr)` over a packed `int[]` (deopts on non-int element or overflow).
+pub unsafe extern "C" fn phprs_jit_arr_sum_int(arr: *const ZArray, ctx: *mut JitCtx) -> i64 {
+    // SAFETY: `arr` is pinned across the JIT call.
+    if let Some(sum) = unsafe { (*arr).jit_packed_sum_int() } {
+        return sum;
+    }
+    unsafe {
+        (*ctx).status = STATUS_DEOPT;
+    }
+    0
+}
+
+/// `array_sum($arr)` over a non-empty packed `float[]` (deopts on empty/non-float).
+pub unsafe extern "C" fn phprs_jit_arr_sum_float(arr: *const ZArray, ctx: *mut JitCtx) -> f64 {
+    // SAFETY: `arr` is pinned across the JIT call.
+    if let Some(sum) = unsafe { (*arr).jit_packed_sum_float() } {
+        return sum;
+    }
+    unsafe {
+        (*ctx).status = STATUS_DEOPT;
+    }
+    0.0
 }
 
 #[inline]
