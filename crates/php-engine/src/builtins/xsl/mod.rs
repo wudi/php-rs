@@ -185,10 +185,6 @@ thread_local! {
     static ERROR_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-pub fn active_vm() -> *mut Vm {
-    ACTIVE_VM.with(|c| c.get())
-}
-
 pub struct ErrGuard {
     prev: *mut Vm,
     installed: bool,

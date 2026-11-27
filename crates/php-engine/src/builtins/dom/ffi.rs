@@ -1170,6 +1170,7 @@ unsafe extern "C" {
 
 // Shared XPath value-stack bridge (third_party/dom/xpath_compat.c).
 unsafe extern "C" {
+    pub fn php_dom_shim_xpath_callback_data(ctxt: *mut c_void) -> *mut c_void;
     pub fn php_dom_shim_context_function(ctxt: *mut c_void) -> *const xmlChar;
     pub fn php_dom_shim_context_function_uri(ctxt: *mut c_void) -> *const xmlChar;
     pub fn php_dom_shim_xpath_type(o: xmlXPathObjectPtr) -> c_int;

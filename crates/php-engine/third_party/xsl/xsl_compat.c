@@ -93,6 +93,17 @@ void php_xsl_shim_set_context(xsltTransformContextPtr ctxt, int xinclude,
 	ctxt->_private = priv;
 }
 
+void php_xsl_shim_set_callback_data(xsltTransformContextPtr ctxt, void *data)
+{
+	ctxt->_private = data;
+}
+
+void *php_xsl_shim_callback_data(xmlXPathParserContextPtr ctxt)
+{
+	xsltTransformContextPtr transform = xsltXPathGetTransformContext(ctxt);
+	return transform ? transform->_private : NULL;
+}
+
 int php_xsl_shim_set_secpref(xsltSecurityPrefsPtr prefs, int option)
 {
 	return xsltSetSecurityPrefs(prefs, (xsltSecurityOption) option, xsltSecurityForbid);

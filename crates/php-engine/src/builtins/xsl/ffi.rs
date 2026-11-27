@@ -88,6 +88,8 @@ unsafe extern "C" {
         max_vars: c_long,
         priv_: *mut c_void,
     );
+    pub fn php_xsl_shim_set_callback_data(ctxt: xsltTransformContextPtr, data: *mut c_void);
+    pub fn php_xsl_shim_callback_data(ctxt: *mut c_void) -> *mut c_void;
     pub fn php_xsl_shim_set_secpref(prefs: xsltSecurityPrefsPtr, option: c_int) -> c_int;
     pub fn php_xsl_shim_set_func_handler(cb: Option<FuncCb>);
     pub fn php_xsl_shim_register_php_ns();

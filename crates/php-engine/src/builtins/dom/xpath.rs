@@ -116,9 +116,9 @@ pub fn init_state(vm: &mut Vm, o: &ZObj, docref: Option<Rc<DocRef>>, register_ns
 const PHP_NAMESPACE: &[u8] = b"http://php.net/xpath";
 
 unsafe extern "C" fn collect_xpath_error(user: *mut c_void, error: *const c_void) {
-    let errors = unsafe { &mut *user.cast::<Vec<Vec<u8>>>() };
+    let transform = unsafe { &*user.cast::<callbacks::Transform>() };
     if let Some(message) = xmlbytes(unsafe { ffi::php_dom_shim_xpath_error_message(error) }) {
-        errors.push(message);
+        transform.xpath_errors.borrow_mut().push(message);
     }
 }
 
@@ -132,7 +132,7 @@ struct EvaluationContext {
 impl Drop for EvaluationContext {
     fn drop(&mut self) {
         self.owner.native(|d: &mut XPathData| {
-            d.active_contexts.pop();
+            d.active_contexts.retain(|&ctx| ctx != self.ptr);
         });
         unsafe {
             ffi::php_dom_shim_xpath_set_namespaces(self.ptr, std::ptr::null_mut(), 0);
@@ -194,7 +194,7 @@ pub fn evaluate(vm: &mut Vm, a: &mut CallArgs, query_only: bool) -> Zval {
         super::node::throw_dom_err(vm, super::node::DomErr::InvalidState, true);
         return Zval::Bool(false);
     }
-    let mut errors = Vec::<Vec<u8>>::new();
+    let transform = callbacks::Transform::for_xpath(vm, cbs.clone(), doc.clone());
     let mut state = EvaluationContext {
         owner: o.clone(),
         ptr: ctx,
@@ -210,11 +210,7 @@ pub fn evaluate(vm: &mut Vm, a: &mut CallArgs, query_only: bool) -> Zval {
     let php_namespace = cstr(PHP_NAMESPACE);
     unsafe {
         (*ctx).node = node;
-        ffi::php_dom_shim_xpath_set_errors(
-            ctx,
-            (&mut errors as *mut Vec<Vec<u8>>).cast(),
-            collect_xpath_error,
-        );
+        ffi::php_dom_shim_xpath_set_errors(ctx, transform.userdata(), collect_xpath_error);
         ffi::xmlXPathRegisterFuncNS(
             ctx,
             c"functionString".as_ptr().cast(),
@@ -292,8 +288,8 @@ pub fn evaluate(vm: &mut Vm, a: &mut CallArgs, query_only: bool) -> Zval {
             unsafe { ffi::php_dom_shim_xpath_set_namespaces(ctx, state.in_scope_ns, count as i32) };
         }
     }
-    let _evaluation = callbacks::enter_evaluation(cbs, doc.clone(), vm as *mut Vm);
     let result = unsafe { ffi::xmlXPathEvalExpression(cstr(&expr).as_ptr(), ctx) };
+    let errors = transform.xpath_errors.take();
     if vm.exception.is_none() {
         let name = vm.current_function_name();
         for error in &errors {
@@ -311,7 +307,7 @@ pub fn evaluate(vm: &mut Vm, a: &mut CallArgs, query_only: bool) -> Zval {
         return Zval::Bool(false);
     }
     let value = if vm.exception.is_none() {
-        object_to_zval(vm, &doc, result, query_only)
+        object_to_zval(vm, &transform, result, query_only)
     } else {
         Zval::Bool(false)
     };
@@ -321,7 +317,7 @@ pub fn evaluate(vm: &mut Vm, a: &mut CallArgs, query_only: bool) -> Zval {
 
 fn object_to_zval(
     vm: &mut Vm,
-    doc: &Rc<DocRef>,
+    transform: &callbacks::Transform,
     obj: *mut ffi::xmlXPathObject,
     query_only: bool,
 ) -> Zval {
@@ -337,14 +333,14 @@ fn object_to_zval(
             for index in 0..count {
                 let node = unsafe { *set.nodeTab.add(index) };
                 if !node.is_null() {
-                    nodes.push(callbacks::wrap_xpath_result(vm, node));
+                    nodes.push(callbacks::wrap_xpath_result(vm, transform, node));
                 }
                 if vm.exception.is_some() || crate::mem::overflow_pending() {
                     return Zval::Null;
                 }
             }
         }
-        return super::nodelist::new_nodeset_list(vm, doc, nodes);
+        return super::nodelist::new_nodeset_list(vm, &transform.doc, nodes);
     }
     match value.type_ {
         ffi::XPATH_BOOLEAN => Zval::Bool(value.boolval != 0),

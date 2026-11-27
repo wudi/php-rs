@@ -1,6 +1,11 @@
 /* Shared DOM/XSL XPath callbacks: only libxml2 is needed. */
 #include <libxml/xpathInternals.h>
 
+void *php_dom_shim_xpath_callback_data(xmlXPathParserContextPtr ctxt)
+{
+	return (ctxt && ctxt->context) ? ctxt->context->userData : NULL;
+}
+
 const xmlChar *php_dom_shim_context_function(xmlXPathParserContextPtr ctxt)
 {
 	return (ctxt && ctxt->context) ? ctxt->context->function : NULL;

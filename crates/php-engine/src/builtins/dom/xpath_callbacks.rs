@@ -2,8 +2,7 @@
 //! ext/dom implements in `xpath_callbacks.c` and ext/xsl reuses.
 //!
 //! DOM registers XPath callbacks directly; XSL uses `php_xsl_shim_set_func_handler`.
-//! Both paths keep the active document and callback table on a thread-local
-//! stack for the duration of their evaluation.
+//! Each native context carries the document and callback table for its evaluation.
 
 use crate::array::ArrayHandle;
 use std::cell::RefCell;
@@ -66,44 +65,39 @@ pub struct Transform {
     /// values stay alive until the transform ends (their document may be
     /// owned only by the wrapper the callback returned)
     pub keep: RefCell<Vec<Zval>>,
-    xpath_vm: *mut Vm,
+    vm: *mut Vm,
+    xpath: bool,
+    pub(super) xpath_errors: RefCell<Vec<Vec<u8>>>,
 }
 
-thread_local! {
-    static STACK: RefCell<Vec<Rc<Transform>>> = const { RefCell::new(Vec::new()) };
-}
-
-pub struct TransformGuard;
-
-impl Drop for TransformGuard {
-    fn drop(&mut self) {
-        STACK.with(|s| s.borrow_mut().pop());
+impl Transform {
+    #[cfg(feature = "ext-xsl")]
+    pub fn for_xsl(vm: &mut Vm, callbacks: Rc<RefCell<Callbacks>>, doc: Rc<DocRef>) -> Self {
+        Self::new(vm, callbacks, doc, false)
     }
-}
 
-#[cfg(feature = "ext-xsl")]
-pub fn enter_transform(callbacks: Rc<RefCell<Callbacks>>, doc: Rc<DocRef>) -> TransformGuard {
-    enter_evaluation(callbacks, doc, std::ptr::null_mut())
-}
+    pub(super) fn for_xpath(
+        vm: &mut Vm,
+        callbacks: Rc<RefCell<Callbacks>>,
+        doc: Rc<DocRef>,
+    ) -> Self {
+        Self::new(vm, callbacks, doc, true)
+    }
 
-pub fn enter_evaluation(
-    callbacks: Rc<RefCell<Callbacks>>,
-    doc: Rc<DocRef>,
-    xpath_vm: *mut Vm,
-) -> TransformGuard {
-    STACK.with(|s| {
-        s.borrow_mut().push(Rc::new(Transform {
+    fn new(vm: &mut Vm, callbacks: Rc<RefCell<Callbacks>>, doc: Rc<DocRef>, xpath: bool) -> Self {
+        Self {
             callbacks,
             doc,
             keep: RefCell::new(Vec::new()),
-            xpath_vm,
-        }))
-    });
-    TransformGuard
-}
+            vm,
+            xpath,
+            xpath_errors: RefCell::new(Vec::new()),
+        }
+    }
 
-fn current() -> Option<Rc<Transform>> {
-    STACK.with(|s| s.borrow().last().cloned())
+    pub fn userdata(&self) -> *mut c_void {
+        std::ptr::from_ref(self).cast_mut().cast()
+    }
 }
 
 // ---- registration ------------------------------------------------------------------------
@@ -141,11 +135,9 @@ pub fn update_handler(
 ) -> bool {
     // the php namespace is `php_ns`, a registered one lives in `namespaces`
     let target = match ns {
-        None => cbs.php_ns.get_or_insert_with(Ns::default) as *mut Ns,
-        Some(ns) => ensure(cbs, ns) as *mut Ns,
+        None => cbs.php_ns.get_or_insert_with(Ns::default),
+        Some(ns) => ensure(cbs, ns),
     };
-    // SAFETY: `target` points into `cbs`, which is not touched again below
-    let target = unsafe { &mut *target };
 
     if let Some(ht) = ht {
         for (key, entry) in ht.iter() {
@@ -244,15 +236,10 @@ pub fn delayed_lib_registration(
 /// `php_dom_xpath_callbacks_call_custom_ns` for a registered namespace (2).
 #[cfg(feature = "ext-xsl")]
 pub unsafe extern "C" fn trampoline(ctxt: *mut c_void, nargs: c_int, mode: c_int) {
-    let Some(t) = current() else {
-        return;
-    };
-    if let Some(p) = unsafe { crate::builtins::xsl::active_vm().as_mut() } {
-        match mode {
-            2 => call_custom(p, &t, ctxt, nargs, false),
-            _ => call(p, &t, ctxt, nargs, mode == 0),
-        }
-    }
+    // SAFETY: libxslt calls this with the live transform context. Its
+    // userdata belongs to the Rust caller until the C context is freed.
+    let data = unsafe { crate::builtins::xsl::ffi::php_xsl_shim_callback_data(ctxt) };
+    unsafe { dispatch_native(data, ctxt, nargs, mode) };
 }
 
 pub unsafe extern "C" fn xpath_string(ctxt: *mut c_void, nargs: c_int) {
@@ -268,13 +255,25 @@ pub unsafe extern "C" fn xpath_custom(ctxt: *mut c_void, nargs: c_int) {
 }
 
 fn xpath_trampoline(ctxt: *mut c_void, nargs: c_int, mode: c_int) {
-    let Some(t) = current() else { return };
-    if let Some(vm) = unsafe { t.xpath_vm.as_mut() } {
-        if mode == 2 {
-            call_custom(vm, &t, ctxt, nargs, false);
-        } else {
-            call(vm, &t, ctxt, nargs, mode == 0);
-        }
+    // SAFETY: the C evaluator supplies its current context and the Rust
+    // callback state remains live while that evaluation runs.
+    let data = unsafe { ffi::php_dom_shim_xpath_callback_data(ctxt) };
+    unsafe { dispatch_native(data, ctxt, nargs, mode) };
+}
+
+unsafe fn dispatch_native(data: *mut c_void, ctxt: *mut c_void, nargs: c_int, mode: c_int) {
+    // The native context carries the address of its caller's Transform.
+    // The caller keeps both that state and its VM wrapper alive during C calls.
+    let Some(t) = (unsafe { data.cast::<Transform>().as_ref() }) else {
+        return;
+    };
+    let Some(vm) = (unsafe { t.vm.as_mut() }).filter(|vm| vm.active_state().is_some()) else {
+        return;
+    };
+    if mode == 2 {
+        call_custom(vm, t, ctxt, nargs, false);
+    } else {
+        call(vm, t, ctxt, nargs, mode == 0);
     }
 }
 
@@ -432,7 +431,7 @@ fn finish(vm: &mut Vm, t: &Transform, ctxt: *mut c_void, ret: Option<Zval>) {
     match ret.deref() {
         Zval::Obj(o)
             if dom::is_dom_node(&o)
-                && (t.xpath_vm.is_null()
+                && (!t.xpath
                     || o.ce().is_subclass_of_name(if t.doc.modern.get() {
                         b"dom\\node"
                     } else {
@@ -553,7 +552,7 @@ fn node_object(vm: &mut Vm, t: &Transform, node: *mut domffi::xmlNode) -> Zval {
     if node.is_null() {
         return Zval::Null;
     }
-    if !t.xpath_vm.is_null() {
+    if t.xpath {
         return xpath_node(vm, t, node);
     }
     if dom::node_type(node) == dom::XML_NAMESPACE_DECL {
@@ -570,10 +569,7 @@ fn node_object(vm: &mut Vm, t: &Transform, node: *mut domffi::xmlNode) -> Zval {
     dom::node::create_object_in(vm, node, t.doc.clone())
 }
 
-pub fn wrap_xpath_result(vm: &mut Vm, node: *mut domffi::xmlNode) -> Zval {
-    let Some(t) = current() else {
-        return Zval::Null;
-    };
+pub(super) fn wrap_xpath_result(vm: &mut Vm, t: &Transform, node: *mut domffi::xmlNode) -> Zval {
     if t.doc.modern.get() && dom::node_type(node) == dom::XML_NAMESPACE_DECL {
         dom::node::throw_dom_err_msg(
             vm,
@@ -583,7 +579,7 @@ pub fn wrap_xpath_result(vm: &mut Vm, node: *mut domffi::xmlNode) -> Zval {
         );
         return Zval::Null;
     }
-    xpath_node(vm, &t, node)
+    xpath_node(vm, t, node)
 }
 
 fn xpath_node(vm: &mut Vm, t: &Transform, node: *mut domffi::xmlNode) -> Zval {

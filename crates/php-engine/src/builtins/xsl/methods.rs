@@ -406,7 +406,7 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
     }
 
     callbacks::delayed_lib_registration(ctxt, &cbs.borrow());
-    let mut callback_scope = None;
+    let callback_scope = callbacks::Transform::for_xsl(vm, cbs, docref);
     let result = if sec_error {
         let name = vm.current_function_name();
         vm.docref_warning(
@@ -415,8 +415,8 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
         );
         std::ptr::null_mut()
     } else {
-        callback_scope = Some(callbacks::enter_transform(cbs.clone(), docref.clone()));
         unsafe {
+            ffi::php_xsl_shim_set_callback_data(ctxt, callback_scope.userdata());
             ffi::xsltApplyStylesheetUser(
                 sheet,
                 doc,
@@ -434,7 +434,7 @@ fn apply_stylesheet(vm: &mut Vm, this: &ZObj, docp: &Zval) -> Option<*mut domffi
         ffi::xsltFreeTransformContext(ctxt);
         ffi::php_xsl_shim_close_profile(file);
     }
-    if callback_scope.is_some() {
+    if !sec_error {
         // Release the callback node list while reentrant stylesheet import
         // is still guarded, and after libxslt is done with its node pointers.
         drop(callback_scope);

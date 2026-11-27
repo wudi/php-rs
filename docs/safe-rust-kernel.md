@@ -5129,6 +5129,21 @@ DOMXPath evaluations exhibit the same callback-table mismatch on the same
 schedule. The native transform and XPath contexts can carry their own callback
 data.
 
+Checkpoint 65 gives each DOMXPath evaluation and XSLT transformation its own
+callback data through the native context. Both C trampolines can find their
+registered callbacks after resuming out of order. Rust XPath result conversion
+receives the evaluation state as a reference, and cleanup removes the evaluation
+by context identity. The two regression fixtures register different callbacks
+in each Fiber and now match the pinned reference in both CLI modes. The XSLT
+generic diagnostic handler still needs separate ownership and activation work.
+The macOS release passes all 1137 repository CLI cases and all 48 DOM and XSL
+fixtures in both modes. The pinned XSL and XPath PHPT comparison has the same
+verdicts as checkpoint 64 (106 passed, one failed, two skipped, one stale).
+The workspace compiles with default features and with only libxml enabled for
+the CLI. The Linux release passes the same 48 DOM and XSL fixtures in both
+modes and matches all 284 cross-request HTTP responses. Compiler logs on both
+systems have zero warnings.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
