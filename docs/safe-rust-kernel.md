@@ -4640,8 +4640,12 @@ on another thread. Both handwritten trait implementations are removed.
 A dedicated compiler thread now constructs, uses and drops each generation's
 backend. Requests send immutable native-lowering snapshots and receive plain
 compiled metadata. Snapshot strings carry bytes and flags, never PHP handles;
-Null remains distinct from Undef. Opaque literals and aggregate transfer payloads
-above 16 MiB use the existing local compilation/interpreter path. Every inlined
+Null remains distinct from Undef. Required opaque literals and aggregate transfer
+payloads above 16 MiB use the existing local compilation/interpreter path.
+Opaque literals outside the lowered operation set retain their index as an
+Unused placeholder without transferring the PHP owner. The required set includes
+constant operands of every reachable op and its adjacent OpData; nested inlined
+bodies conservatively retain all their operand reads. Every inlined
 callee/method body is converted recursively through a typed plan mapping;
 missing fields require an explicit constructor update. Reconstructed minimal
 OpArrays exist only inside the compiler and are never executed as PHP. Runtime
@@ -4677,6 +4681,52 @@ byte-access/writeback ownership or add tables to scalar-only inspection.
 The new shared-cache tests use Cargo's actual executable on both platforms.
 All-target engine checks and all 329 shadow tests pass after integration;
 full gates below must use newly built binaries for this source.
+
+#### Snapshot, host intrinsic and fork boundaries (checkpoint 54)
+
+The shared OOP test exposed a snapshot fallback: an unused array literal outside
+an OSR loop caused one local recompile per request (37 compilations instead of
+5). Omitting only unreferenced opaque values restores both four-worker shared
+cache tests, including their compilation/hit assertions.
+
+A custom Rust extension registering abs must retain that host handler after the
+JIT threshold. A new integration probe returned 1085 instead of 3360 before the
+fix. Intrinsic selection now excludes custom function names and verifies cached
+builtin handlers; both persistent keys explicitly include intrinsic descriptors.
+All 26 extension integration tests pass, including JIT enabled/disabled parity.
+
+Warming the background compiler before pcntl_fork exposed a child failure: its
+first cold compilation died with signal 5, whereas the reference and no-JIT run
+completed. PID guards now reject inherited process-cache locks and channels
+before touching them, allowing the child to use the local compiler. Inherited
+native code remains usable. Child service teardown retains inherited channel
+and thread metadata without joining vanished parent threads. The focused case
+matches the reference and confirms native entries for both inherited and newly
+compiled functions. This is not a general multithreaded-host fork guarantee.
+
+Master d4ec9da8 adds an asynchronous task queue. Its seven PHP handlers now use
+owned Arguments and versioned array reads. Awaiting a task borrows timer.expired()
+directly instead of dereferencing an exported flag pointer; task_queue forbids
+unsafe code. All three task integration tests pass, including an execution-time
+limit while awaiting a delayed task. Tests use Cargo's current executable so a
+Linux test cannot accidentally launch a saved macOS release build.
+
+Checkpoint-54 verification before the next master integration: macOS has 329
+shadow tests, 1021 workspace tests (2 ignored), 1130 local differential cases,
+269 cross-request responses, 14 JIT fixtures in both modes, reduced/frame checks
+and seven release CLI integration groups passing. Linux has 329 shadow tests,
+26 extension tests, the same seven CLI groups, 269 responses, 14 JIT fixtures
+and 109 focused cases in both modes passing. Explicit release probes on both
+platforms verify native string/deopt execution and healthy fork children with
+new native compilations. Compiler/test logs contain no warnings.
+
+The saved macOS CLI SHA-256 is
+6099542928107c378dc02b1a61dee29417d014d2743c4e38497807261a63b03c;
+Linux is 1b3f3f373c5424db75b85f18e12b26262c7de4181797274f31eed5bd3e9960eb.
+Artifacts use target/safe-kernel/stage54-final-*. These certify d4ec9da8-based
+code only. Before new performance/RSS measurements, master advances to
+4dfbc18c (Tier-7 mutable/returned strings), requiring another ownership migration
+and fresh builds. No performance-neutrality claim is made for checkpoint 54.
 
 ### 6. Remove cross-stack VM/yielder pointers
 
