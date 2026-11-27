@@ -6,6 +6,7 @@
 
 pub mod array;
 pub mod builtins;
+pub mod bundle;
 pub mod class;
 pub mod compile;
 mod compiled_cache;
@@ -19,7 +20,9 @@ pub mod object;
 pub mod opcode;
 pub mod ps_title;
 pub mod resource;
+pub mod sandbox;
 mod source_cache;
+pub mod symbol_index;
 pub mod timer;
 pub mod types;
 pub mod vm;

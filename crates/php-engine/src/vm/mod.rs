@@ -492,6 +492,17 @@ pub struct Vm {
     pub autoload_extensions: Option<ZStr>,
     /// classes currently being autoloaded (recursion guard)
     pub autoloading: HashSet<ZStr>,
+    /// Process-shared native binary symbol index (`.phprs-idx`).
+    pub symbol_index: Option<std::sync::Arc<crate::symbol_index::SymbolIndex>>,
+    /// Mounted `.prx` self-contained bundle (supplies `prx://` virtual FS and AOT entrypoint).
+    pub prx_bundle: Option<std::sync::Arc<crate::bundle::PrxBundle>>,
+    /// Optional package-level capability security sandbox policy.
+    pub sandbox: Option<std::sync::Arc<crate::sandbox::SandboxPolicy>>,
+    /// Per-`FileId` state for `symbol_index`: 0 = unloaded, 1 = loading,
+    /// 2 = loaded, 3 = failed.
+    pub(crate) index_file_state: Vec<u8>,
+    /// Whether `symbol_index`'s eager side-effect files already ran for this request.
+    pub(crate) index_eager_done: bool,
     /// return value handed back by a nested execute
     pub nested_ret: Zval,
     /// last byte the SAPI wrote (`php_last_char` in the `-a` shell)
@@ -803,6 +814,11 @@ impl Vm {
             autoloaders: Vec::new(),
             autoload_extensions: None,
             autoloading: HashSet::new(),
+            symbol_index: None,
+            prx_bundle: None,
+            sandbox: None,
+            index_file_state: Vec::new(),
+            index_eager_done: false,
             nested_ret: Zval::Null,
             sapi_last_char: 0,
             sapi_capture: None,
@@ -883,6 +899,19 @@ impl Vm {
         &self.extensions
     }
 
+    /// Attach a process-shared native binary symbol index to this VM.
+    pub fn set_symbol_index(&mut self, index: std::sync::Arc<crate::symbol_index::SymbolIndex>) {
+        self.index_file_state.clear();
+        self.index_file_state.resize(index.file_count(), 0);
+        self.index_eager_done = false;
+        self.symbol_index = Some(index);
+    }
+
+    /// Attach a package-level capability sandbox policy to this VM.
+    pub fn set_sandbox(&mut self, policy: std::sync::Arc<crate::sandbox::SandboxPolicy>) {
+        self.sandbox = Some(policy);
+    }
+
     /// Get this VM's state for a loaded module. The returned handle can be
     /// cloned before callback reentry; shutdown invalidates all retained values.
     pub fn extension_state(
@@ -922,13 +951,24 @@ impl Vm {
         if let Some(f) = self.functions.get(key) {
             return Some(f.clone());
         }
-        let handler = *self.builtin_fns.get(key)?;
-        // An internal function entry lives in Zend's persistent heap, so its
-        // first call does not show up in memory_get_usage()
-        let _persistent = crate::mem::pause();
-        let f = crate::builtins::stubs::make_builtin_func(self, key, handler);
-        self.functions.insert(ZStr::new(key.to_vec()), f.clone());
-        Some(f)
+        if let Some(&handler) = self.builtin_fns.get(key) {
+            // An internal function entry lives in Zend's persistent heap, so its
+            // first call does not show up in memory_get_usage()
+            let _persistent = crate::mem::pause();
+            let f = crate::builtins::stubs::make_builtin_func(self, key, handler);
+            self.functions.insert(ZStr::new(key.to_vec()), f.clone());
+            return Some(f);
+        }
+        if let Some(index) = self.symbol_index.clone() {
+            if let Some(file_id) = index.lookup_function(key) {
+                self.load_indexed_file(&index, file_id);
+                if self.exception.is_some() || self.bailout {
+                    return None;
+                }
+                return self.functions.get(key).cloned();
+            }
+        }
+        None
     }
 
     /// Find a declared class (no autoload).
@@ -983,7 +1023,21 @@ impl Vm {
         if let Some(c) = self.find_linked_class(&key) {
             return Some(c);
         }
-        if self.autoloaders.is_empty() || !crate::vm::classes::valid_class_name(name) {
+        if !crate::vm::classes::valid_class_name(name) {
+            return None;
+        }
+        if let Some(index) = self.symbol_index.clone() {
+            if let Some(file_id) = index.lookup_class(&key) {
+                self.load_indexed_file(&index, file_id);
+                if self.exception.is_some() || self.bailout {
+                    return None;
+                }
+                if let Some(c) = self.classes.get(key.as_ref()) {
+                    return Some(c.clone());
+                }
+            }
+        }
+        if self.autoloaders.is_empty() {
             return None;
         }
         let lc = ZStr::new(key.into_owned());
@@ -1138,7 +1192,27 @@ impl Vm {
                 return Some(v);
             }
         }
-        crate::builtins::constants::lazy_constant(self, name)
+        if let Some(v) = crate::builtins::constants::lazy_constant(self, name) {
+            return Some(v);
+        }
+        if let Some(index) = self.symbol_index.clone() {
+            let mut buf = [0u8; 128];
+            let canon = crate::symbol_index::canonicalize_const_key(name, &mut buf);
+            if let Some(file_id) = index.lookup_constant(&canon) {
+                self.load_indexed_file(&index, file_id);
+                if self.exception.is_some() || self.bailout {
+                    return None;
+                }
+                if let Some(c) = self.constants.get(canon.as_ref()) {
+                    let v = c.value.clone();
+                    if !silent && !self.const_eval_silent {
+                        self.deprecated_constant(&canon);
+                    }
+                    return Some(v);
+                }
+            }
+        }
+        None
     }
 
     pub fn define_constant(&mut self, name: ZStr, value: Zval, internal: bool) -> bool {
@@ -1480,6 +1554,143 @@ impl Vm {
         self.exit_status
     }
 
+    /// Execute a mounted `.prx` self-contained bundle (AOT entrypoint + embedded
+    /// symbol index + `prx://` virtual assets) with full request startup and shutdown.
+    pub fn run_bundle(&mut self, bundle: &std::sync::Arc<crate::bundle::PrxBundle>) -> i32 {
+        #[cfg(feature = "ext-libxml")]
+        let _vm_guard = crate::builtins::xmlrw::VmGuard::enter(self);
+
+        self.prx_bundle = Some(bundle.clone());
+        if let Some(policy) = bundle.sandbox_policy() {
+            self.set_sandbox(policy.clone());
+        }
+        if let Some(index) = bundle.symbol_index() {
+            self.set_symbol_index(index.clone());
+        }
+        let entry_path = bundle.entry_virtual_path();
+        let entry_z = ZStr::from_slice(&entry_path);
+        self.main_file = entry_z.clone();
+        if !self.start_request() {
+            self.shutdown();
+            return self.exit_status;
+        }
+        self.included.insert(entry_z.clone());
+        self.included_order.push(entry_z);
+
+        let startup_usage = crate::mem::snapshot_usage();
+        let short_tags = self.ini.get(b"short_open_tag".as_slice()).is_none_or(|v| {
+            !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
+        });
+
+        let aot_cf = bundle
+            .load_or_decode_entry()
+            .filter(|entry| entry.short_tags() == short_tags)
+            .and_then(|entry| {
+                let env = Env { vm: self };
+                let allocations = crate::mem::infallible();
+                let cf = entry.instantiate_for(&env);
+                drop(allocations);
+                cf
+            });
+
+        let main_oa = if let Some(cf) = aot_cf {
+            self.memory_overflow();
+            if !self.frames.is_empty() {
+                self.create_jit_globals();
+            }
+            let mut ok = true;
+            for f in cf.functions {
+                self.declare_function(f);
+                if self.bailout {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                for c in cf.classes {
+                    self.declare_class(&c, true);
+                    if self.bailout || self.exception.is_some() {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                if let Some(off) = cf.main.halt_offset {
+                    self.halt_offsets.insert(self.main_file.clone(), off);
+                }
+                Some(cf.main)
+            } else {
+                None
+            }
+        } else {
+            self.compile_source(bundle.entry_source(), &entry_path, false)
+        };
+
+        match main_oa {
+            Some(oa) => {
+                let carried = self.frame_symbols(0);
+                self.frames.clear();
+                let main = Rc::new(Func {
+                    name: ZStr::empty(),
+                    scope: None,
+                    flags: 0,
+                    params: Vec::new(),
+                    required: 0,
+                    ret_type: None,
+                    body: FuncBody::User(oa.clone()),
+                    attrs: Vec::new(),
+                    doc: None,
+                    line_start: 0,
+                    line_end: 0,
+                    trait_scope: None,
+                    hook: None,
+                    statics: Default::default(),
+                });
+                let mut f = Frame::new(main, Some(oa));
+                f.flags = fflags::MAIN | fflags::NESTED;
+                self.frames.push(f);
+                self.main_finished = false;
+                self.attach_symbols(carried);
+                self.create_jit_globals();
+                self.mark_sym_watermark();
+                crate::mem::calibrate_preserving(startup_usage);
+                if !self.index_eager_done
+                    && self.exception.is_none()
+                    && !self.bailout
+                    && !self.exiting
+                {
+                    self.index_eager_done = true;
+                    if let Some(index) = self.symbol_index.clone() {
+                        for file_id in index.eager_files() {
+                            self.load_indexed_file(&index, file_id);
+                            if self.exception.is_some() || self.bailout || self.exiting {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if self.exception.is_none() && !self.bailout && !self.exiting {
+                    self.execute(0);
+                    if !self.direct_mode {
+                        self.handle_delayed_oom();
+                    }
+                    self.main_finished = true;
+                    if self.exception.is_some() && !self.exiting {
+                        self.uncaught_exception();
+                    }
+                }
+            }
+            None if self.exception.is_some() && !self.bailout => {
+                self.uncaught_exception_with(E::PARSE);
+            }
+            None => {}
+        }
+
+        self.shutdown();
+        self.exit_status
+    }
+
     /// `php -r`: `zend_eval_string_ex(exec_direct, NULL, "Command line code", 1)`
     /// (sapi/cli/php_cli.c:990). The code is scanned as if it followed an open
     /// tag, so a leading `<?php` is a syntax error and `?>` still works.
@@ -1694,6 +1905,21 @@ impl Vm {
                 }
                 if let Some(p) = &prepend {
                     self.run_ini_script(p);
+                }
+                if !self.index_eager_done
+                    && self.exception.is_none()
+                    && !self.bailout
+                    && !self.exiting
+                {
+                    self.index_eager_done = true;
+                    if let Some(index) = self.symbol_index.clone() {
+                        for file_id in index.eager_files() {
+                            self.load_indexed_file(&index, file_id);
+                            if self.exception.is_some() || self.bailout || self.exiting {
+                                break;
+                            }
+                        }
+                    }
                 }
                 if self.exception.is_none() && !self.bailout && !self.exiting {
                     self.execute(0);

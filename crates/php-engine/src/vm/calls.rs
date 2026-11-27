@@ -1665,6 +1665,19 @@ impl Vm {
                     self.frames.pop();
                     return None;
                 }
+                if self.sandbox.is_some() {
+                    let scope_name = func
+                        .scope
+                        .map(|cid| crate::class::class_by_id(cid).name.clone());
+                    if !crate::sandbox::check_builtin(
+                        self,
+                        func.name.as_bytes(),
+                        scope_name.as_deref(),
+                    ) {
+                        self.frames.pop();
+                        return None;
+                    }
+                }
                 let args_ptr: *mut [Zval] = &mut self.frames[idx].args[..];
                 let r = h(self, unsafe { &mut *args_ptr });
                 // `ZEND_VM_FCALL_INTERRUPT_CHECK` runs after the internal

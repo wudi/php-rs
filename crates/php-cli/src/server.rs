@@ -1203,6 +1203,8 @@ fn build_vm(ini: Vec<(String, String)>, sapi: &'static str) -> Vm {
     let mut vm = Vm::with_extensions(sapi, crate::native::registry())
         .expect("validated startup extension registry");
     crate::load_ini(&mut vm);
+    crate::load_symbol_index(&mut vm);
+    crate::load_sandbox(&mut vm);
     vm.cache_source = true;
     // the cli-server SAPI has no HARDCODED_INI and no sapi_cli_ini_defaults,
     // so it sees the core defaults: html errors on, no implicit flush

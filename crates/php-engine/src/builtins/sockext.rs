@@ -695,6 +695,9 @@ fn socket_connect(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     };
     let addr = vm.zval_to_bytes_silent(&arg(args, 1));
+    if vm.sandbox.is_some() && !crate::sandbox::check_net(vm, &addr) {
+        return Zval::Bool(false);
+    }
     // Z_PARAM_LONG_OR_NULL: a default-filled null is "not passed"
     let port_is_null = !has_arg(args, 2) || matches!(arg(args, 2), Zval::Null);
     let port = if port_is_null {

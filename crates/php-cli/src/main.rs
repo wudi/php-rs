@@ -48,9 +48,22 @@ fn main() -> ExitCode {
     // Save the argv area for cli_set_process_title() before parsing PHP CLI
     // options or passing arguments to a script.
     php_engine::ps_title::save_ps_args();
+    // Self-contained single-file executable probe: must run BEFORE clap parses
+    // CLI flags so user arguments like `-v` or `--help` pass straight to `$argv`.
+    if let Some(code) = php_cli::bundle::maybe_run_embedded() {
+        return code;
+    }
     let (cli, matches) = cli::parse();
     let seq = cli::sequence(&matches);
     php_cli::configure_ini(&seq);
+    if let Err(error) = php_cli::configure_symbol_index(cli.index.as_deref()) {
+        eprintln!("PHP Fatal error: {error}");
+        return ExitCode::from(1);
+    }
+    if let Err(error) = php_cli::configure_sandbox(cli.policy.as_deref()) {
+        eprintln!("PHP Fatal error: {error}");
+        return ExitCode::from(1);
+    }
     let startup_ini: Vec<_> = seq
         .iter()
         .take_while(|(option, _)| !matches!(option, 'i' | 'm' | 'v' | 'M'))
@@ -105,6 +118,16 @@ fn main() -> ExitCode {
         && cli.ast.is_none()
         && cli.parse_all.is_empty()
     {
+        if let Some(status) =
+            php_cli::bundle::dispatch(cli.args.iter().map(std::ffi::OsString::from))
+        {
+            return status;
+        }
+        if let Some(status) =
+            php_cli::index::dispatch(cli.args.iter().map(std::ffi::OsString::from))
+        {
+            return status;
+        }
         if let Some(status) = composer::dispatch(cli.args.iter().map(std::ffi::OsString::from)) {
             return status;
         }

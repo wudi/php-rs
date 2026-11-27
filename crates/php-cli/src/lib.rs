@@ -1,8 +1,10 @@
 //! The pieces of the `php-rs` front end that tests link against.
 
+pub mod bundle;
 pub mod cli;
 pub mod direct;
 pub mod fpm;
+pub mod index;
 pub mod mime_types;
 pub mod native;
 pub mod server;
@@ -11,6 +13,53 @@ pub mod worker;
 // Selected once by the CLI, shared read-only by worker VMs.
 static INI_FILES: std::sync::OnceLock<(Option<std::path::PathBuf>, Vec<std::path::PathBuf>)> =
     std::sync::OnceLock::new();
+
+// Process-wide native binary symbol index (`.phprs-idx`), shared across all VMs/workers.
+static SYMBOL_INDEX: std::sync::OnceLock<std::sync::Arc<php_engine::symbol_index::SymbolIndex>> =
+    std::sync::OnceLock::new();
+
+// Process-wide package capability sandbox policy, shared across all VMs/workers.
+static SANDBOX_POLICY: std::sync::OnceLock<std::sync::Arc<php_engine::sandbox::SandboxPolicy>> =
+    std::sync::OnceLock::new();
+
+pub fn configure_sandbox(explicit: Option<&str>) -> Result<(), String> {
+    let path = match explicit {
+        Some(p) if !p.is_empty() => p.to_string(),
+        _ => match std::env::var("PHPRS_SANDBOX_POLICY") {
+            Ok(p) if !p.is_empty() => p,
+            _ => return Ok(()),
+        },
+    };
+    let policy = php_engine::sandbox::SandboxPolicy::from_file(std::path::Path::new(&path))?;
+    let _ = SANDBOX_POLICY.set(std::sync::Arc::new(policy));
+    Ok(())
+}
+
+pub(crate) fn load_sandbox(vm: &mut php_engine::Vm) {
+    if let Some(policy) = SANDBOX_POLICY.get() {
+        vm.set_sandbox(policy.clone());
+    }
+}
+
+pub fn configure_symbol_index(explicit: Option<&str>) -> Result<(), String> {
+    let path = match explicit {
+        Some(p) if !p.is_empty() => p.to_string(),
+        _ => match std::env::var("PHPRS_SYMBOL_INDEX") {
+            Ok(p) if !p.is_empty() => p,
+            _ => return Ok(()),
+        },
+    };
+    let index = php_engine::symbol_index::SymbolIndex::open(std::path::Path::new(&path))
+        .map_err(|e| format!("failed to load symbol index '{path}': {e}"))?;
+    let _ = SYMBOL_INDEX.set(index);
+    Ok(())
+}
+
+pub(crate) fn load_symbol_index(vm: &mut php_engine::Vm) {
+    if let Some(index) = SYMBOL_INDEX.get() {
+        vm.set_symbol_index(index.clone());
+    }
+}
 
 pub fn configure_ini(seq: &[(char, Option<String>)]) {
     use std::path::PathBuf;
@@ -86,6 +135,8 @@ pub fn build_vm(ini: &[(String, String)]) -> php_engine::Vm {
     let mut vm = php_engine::Vm::with_extensions("cli", native::registry())
         .expect("validated startup extension registry");
     load_ini(&mut vm);
+    load_symbol_index(&mut vm);
+    load_sandbox(&mut vm);
     // Zend applies ini values in registration order, not in `-d` order:
     // max_memory_limit is registered just before memory_limit and caps it,
     // and the mbstring handlers run before internal_encoding

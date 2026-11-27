@@ -618,6 +618,12 @@ fn nodelay(ctx: &Option<Zval>) -> bool {
 
 fn stream_socket_client(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let addr = vm.zval_to_bytes_silent(&arg(args, 0));
+    if vm.sandbox.is_some() {
+        let host = crate::sandbox::extract_url_host(&addr);
+        if !crate::sandbox::check_net(vm, &host) {
+            return Zval::Bool(false);
+        }
+    }
     let timeout = timeout_or_default(vm, args, 3);
     if !timeout.is_finite() {
         vm.arg_value_error(4, "must be a finite value");
@@ -1067,6 +1073,12 @@ fn quoted_name(b: &[u8]) -> String {
 /// `fsockopen` / `pfsockopen` (ext/standard/fsock.c).
 fn fsockopen_impl(vm: &mut Vm, args: &mut [Zval], persistent: bool) -> Zval {
     let host = vm.zval_to_bytes_silent(&arg(args, 0));
+    if vm.sandbox.is_some() {
+        let extracted = crate::sandbox::extract_url_host(&host);
+        if !crate::sandbox::check_net(vm, &extracted) {
+            return Zval::Bool(false);
+        }
+    }
     let port = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1))
     } else {

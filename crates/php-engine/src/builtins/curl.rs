@@ -252,6 +252,8 @@ struct CurlData {
     /// null when verbose output uses the default stderr
     stderr_fp: *mut libc::FILE,
     share: Option<Rc<SharedCurl>>,
+    /// Last URL configured via `CURLOPT_URL` (used for sandbox enforcement).
+    target_url: Option<Vec<u8>>,
 }
 
 impl Drop for CurlData {
@@ -522,6 +524,7 @@ fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
         stderr: None,
         stderr_fp: std::ptr::null_mut(),
         share: None,
+        target_url: None,
     })))
 }
 
@@ -801,6 +804,7 @@ fn apply_option(
             let Some(cs) = c_string(vm, &s) else {
                 return false;
             };
+            e.get_mut().target_url = Some(s.as_bytes().to_vec());
             setopt_str(e, opt, &cs)
         }
         o if o == OPT_PROTOCOLS || o == OPT_REDIR_PROTOCOLS => {
@@ -1685,6 +1689,22 @@ fn curl_exec(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     let Some(o) = handle_arg(vm, args, 1) else {
         return Zval::Bool(false);
     };
+    if vm.sandbox.is_some() {
+        let url = with_easy(&o, |e| e.get_ref().target_url.clone()).flatten();
+        let ok = match url {
+            Some(u) if u.len() >= 7 && u[..7].eq_ignore_ascii_case(b"file://") => {
+                crate::sandbox::check_fs(vm, &u[7..], false)
+            }
+            Some(u) => {
+                let host = crate::sandbox::extract_url_host(&u);
+                crate::sandbox::check_net(vm, &host)
+            }
+            None => crate::sandbox::check_net(vm, b""),
+        };
+        if !ok {
+            return Zval::Bool(false);
+        }
+    }
     with_easy(&o, |e| verify_handlers(vm, e, true));
     // Lift the handle out of the object for the transfer: callbacks fire with
     // `&mut self` and PHP lets them call back into the same handle, which would

@@ -273,6 +273,14 @@ pub fn main(argv: &[String]) -> i32 {
         ini_options.push(('c', Some(path.clone())));
     }
     crate::configure_ini(&ini_options);
+    if let Err(error) = crate::configure_symbol_index(None) {
+        eprintln!("Unable to load symbol index: {error}");
+        return EXIT_CONFIG;
+    }
+    if let Err(error) = crate::configure_sandbox(None) {
+        eprintln!("Unable to load sandbox policy: {error}");
+        return EXIT_CONFIG;
+    }
     let _native_configuration = match crate::native::configure(&args.ini) {
         Ok(configuration) => configuration,
         Err(error) => {

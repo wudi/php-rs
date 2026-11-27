@@ -1311,7 +1311,12 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
         return Some(*stat);
     }
     // the phar wrapper answers its own stat (phar_wrapper_stat)
-    let stat = if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+    let stat = if path.len() >= 6
+        && path[..6].eq_ignore_ascii_case(b"prx://")
+        && let Some(bundle) = &vm.prx_bundle
+    {
+        bundle.stat_buf(path)?
+    } else if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
         super::phar::stream::stat_buf(vm, path)?
     } else if crate::builtins::streams::path_scheme(path).is_some_and(|scheme| {
         scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps")
@@ -1814,6 +1819,9 @@ fn mkdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if check_open_basedir(vm, &path) {
         return Zval::Bool(false);
     }
+    if vm.sandbox.is_some() && !crate::sandbox::check_fs(vm, &path, true) {
+        return Zval::Bool(false);
+    }
     let mode = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1)) as u32
     } else {
@@ -1888,6 +1896,9 @@ fn rmdir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     if check_open_basedir(vm, &path) {
         return Zval::Bool(false);
     }
+    if vm.sandbox.is_some() && !crate::sandbox::check_fs(vm, &path, true) {
+        return Zval::Bool(false);
+    }
     // streams.c:2156: same silent 0 for a missing stream_rmdir
     if is_zlib_wrapper(&path) {
         return Zval::Bool(false);
@@ -1936,6 +1947,9 @@ fn unlink(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Bool(false);
     }
     if check_open_basedir(vm, &path) {
+        return Zval::Bool(false);
+    }
+    if vm.sandbox.is_some() && !crate::sandbox::check_fs(vm, &path, true) {
         return Zval::Bool(false);
     }
     // file.c:1259: no wops->unlink
@@ -3240,8 +3254,15 @@ fn opendir(vm: &mut Vm, args: &mut [Zval], fname: &str) -> Zval {
         None => dir_entries(vm, &open)
             .map_err(|e| os_error_text(e.raw_os_error().unwrap_or(libc::ENOENT))),
     };
-    // the phar wrapper answers its own dir_opendir (dirstream.c)
-    let names = if lower.starts_with(b"phar://") {
+    // the phar / prx wrappers answer their own dir_opendir
+    let names = if lower.starts_with(b"prx://")
+        && let Some(bundle) = &vm.prx_bundle
+    {
+        match bundle.list_dir(&path) {
+            Some(n) => Ok(n),
+            None => Err("No such file or directory".to_string()),
+        }
+    } else if lower.starts_with(b"phar://") {
         match super::phar::stream::read_dir(vm, &path) {
             Some(n) => Ok(n),
             None => Err("phar url is unknown".to_string()),
@@ -3333,6 +3354,14 @@ fn closedir(vm: &mut Vm, args: &mut [Zval]) -> Zval {
 /// `php_stream_scandir` (streams.c:2520): list through `php_stream_opendir`,
 /// which a userspace wrapper serves with its own `dir_*` methods.
 fn scandir_entries(vm: &mut Vm, path: &[u8]) -> Result<Vec<Vec<u8>>, std::io::Error> {
+    if path.len() >= 6
+        && path[..6].eq_ignore_ascii_case(b"prx://")
+        && let Some(bundle) = &vm.prx_bundle
+    {
+        return bundle
+            .list_dir(path)
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOENT));
+    }
     let Some(class) = super::streams::user_wrapper_class(vm, path) else {
         return dir_entries_burning(vm, path);
     };

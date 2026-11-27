@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use serde::{Deserialize, Serialize};
+
 use super::{CaseDecl, ClassDecl, CompiledFile, ConstDecl, PropDecl, TraitRule};
 use crate::array::{Key, ZArray};
 use crate::constexpr::{CArrayItem, CClass, CExpr, NameAttr};
@@ -18,19 +20,21 @@ use php_ast::{BinOp, CastKind, ClassKind};
 
 type Id = usize;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Str {
     buffer: Id,
     utf8: bool,
     interned: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 enum StringBuffer {
     Owned(Vec<u8>),
     // Index into validated request-owned constant buffers supplied at thaw.
     Bound(usize),
 }
 
+#[derive(Serialize, Deserialize)]
 enum Value {
     Undef,
     Null,
@@ -41,11 +45,13 @@ enum Value {
     Array(Id),
 }
 
+#[derive(Serialize, Deserialize)]
 enum ArrayKey {
     Int(i64),
     Str(Str),
 }
 
+#[derive(Serialize, Deserialize)]
 struct Array {
     entries: Vec<(ArrayKey, Value)>,
     next: i64,
@@ -53,6 +59,7 @@ struct Array {
     immutable: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 enum ClassRef {
     Named(Str, NameAttr),
     SelfRef,
@@ -60,6 +67,7 @@ enum ClassRef {
     Static,
 }
 
+#[derive(Serialize, Deserialize)]
 enum Expr {
     Lit(Value),
     Const(Str, Option<Str>, u32),
@@ -86,12 +94,14 @@ enum Expr {
     Error(String),
 }
 
+#[derive(Serialize, Deserialize)]
 struct Type {
     mask: u32,
     // Some = a named class; None = an intersection (also for one member).
     classes: Vec<(Option<Str>, Vec<Str>)>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Attr {
     name: Str,
     args: Vec<(Option<Str>, Expr)>,
@@ -100,6 +110,7 @@ struct Attr {
     validation_error: Option<Str>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Param {
     name: Str,
     ty: Option<Type>,
@@ -112,6 +123,7 @@ struct Param {
     prefer_ref: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Function {
     static_storage: Id,
     name: Str,
@@ -127,6 +139,7 @@ struct Function {
     hook: Option<(Str, bool)>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Code {
     ops: Vec<Op>,
     literals: Vec<Value>,
@@ -145,15 +158,17 @@ struct Code {
     is_generator: bool,
     halt_offset: Option<usize>,
     auto_globals: Vec<u32>,
-    tmp_def: HashMap<u32, usize>,
+    tmp_def: Vec<(u32, usize)>,
     new_live: Vec<(u32, u32, u32, u32)>,
 }
 
+#[derive(Serialize, Deserialize)]
 enum Trait {
     Precedence(Str, Str, Vec<Str>),
     Alias(Option<Str>, Str, u32, Option<Str>),
 }
 
+#[derive(Serialize, Deserialize)]
 struct Constant {
     name: Str,
     expr: Expr,
@@ -164,6 +179,7 @@ struct Constant {
     line: u32,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Property {
     name: Str,
     flags: u32,
@@ -175,6 +191,7 @@ struct Property {
     line: u32,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Case {
     name: Str,
     value: Option<Expr>,
@@ -183,6 +200,7 @@ struct Case {
     line: u32,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Class {
     name: Str,
     kind: ClassKind,
@@ -203,7 +221,7 @@ struct Class {
     line_end: u32,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Template {
     static_storage_count: usize,
     callable_cache_count: usize,
@@ -252,6 +270,10 @@ macro_rules! finish_node {
 }
 
 impl Template {
+    pub(crate) fn has_hoisted(&self) -> bool {
+        !self.hoisted_functions.is_empty() || !self.hoisted_classes.is_empty()
+    }
+
     pub(crate) fn freeze(file: &CompiledFile, bindings: &[ZStr]) -> Option<Self> {
         let mut f = Freeze::default();
         for (i, s) in bindings.iter().enumerate() {
@@ -597,7 +619,12 @@ impl Freeze {
             is_generator: o.is_generator,
             halt_offset: o.halt_offset,
             auto_globals: o.auto_globals.clone(),
-            tmp_def: o.tmp_def.clone(),
+            tmp_def: {
+                let mut pairs: Vec<(u32, usize)> =
+                    o.tmp_def.iter().map(|(&k, &v)| (k, v)).collect();
+                pairs.sort_unstable_by_key(|&(k, _)| k);
+                pairs
+            },
             new_live: o
                 .new_live
                 .iter()
@@ -962,7 +989,7 @@ impl Thaw<'_> {
             halt_offset: o.halt_offset,
             auto_globals: o.auto_globals.clone(),
             fn_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
-            tmp_def: o.tmp_def.clone(),
+            tmp_def: o.tmp_def.iter().copied().collect(),
             new_live: o
                 .new_live
                 .iter()

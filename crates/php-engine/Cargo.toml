@@ -67,9 +67,11 @@ ext-mysqli = ["native-openssl"]
 ext-pdo-mysql = ["native-openssl"]
 
 [dependencies]
-php-ast = { path = "../php-ast" }
+php-ast = { path = "../php-ast", features = ["serde"] }
 php-lexer = { path = "../php-lexer" }
 php-parser = { path = "../php-parser" }
+serde = { version = "1", features = ["derive"] }
+bincode = { version = "2.0.1", default-features = false, features = ["serde", "std"] }
 hashbrown = "0.17"
 smallvec = "1"
 libc = "0.2"

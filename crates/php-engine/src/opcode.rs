@@ -7,7 +7,7 @@ use crate::zval::{ZStr, Zval};
 
 /// An instruction operand. `Tmp` indexes the frame slot array directly
 /// (CVs occupy the first `vars.len()` slots).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum Operand {
     #[default]
     Unused,
@@ -24,7 +24,7 @@ impl Operand {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum Opcode {
     Nop,
@@ -280,7 +280,7 @@ pub enum Opcode {
     Ticks,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Op {
     pub code: Opcode,
     pub op1: Operand,
@@ -307,7 +307,7 @@ impl Op {
 }
 
 /// A try/catch/finally region (`zend_try_catch_element`), op indexes.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct TryCatch {
     pub try_op: u32,
     /// first Catch op (0 = none)

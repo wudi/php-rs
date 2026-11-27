@@ -8,6 +8,7 @@ pub struct Expr {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BinOp {
     Add,
     Sub,
@@ -43,6 +44,7 @@ pub enum UnaryOp {
 
 /// the cast a non-canonical spelling resolves to
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CanonCast {
     Int,
     Float,
@@ -51,6 +53,7 @@ pub enum CanonCast {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CastKind {
     Int,
     Float,

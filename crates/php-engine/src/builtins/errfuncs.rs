@@ -2599,8 +2599,11 @@ pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn getenv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
-    let _guard = env_lock();
     if !has_arg(a, 0) || arg(a, 0).is_null() {
+        if vm.sandbox.is_some() && !crate::sandbox::check_env_read(vm, None) {
+            return Zval::Bool(false);
+        }
+        let _guard = env_lock();
         let mut out = ZArray::new();
         for (k, v) in std::env::vars() {
             out.set(Key::from(k.as_str()), Zval::from(v));
@@ -2608,6 +2611,10 @@ fn getenv(vm: &mut Vm, a: &mut [Zval]) -> Zval {
         return Zval::arr(out);
     }
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
+    if vm.sandbox.is_some() && !crate::sandbox::check_env_read(vm, Some(&n)) {
+        return Zval::Bool(false);
+    }
+    let _guard = env_lock();
     match std::env::var(String::from_utf8_lossy(&n).as_ref()) {
         Ok(v) => Zval::from(v),
         Err(_) => Zval::Bool(false),

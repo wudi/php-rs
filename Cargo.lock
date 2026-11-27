@@ -1978,6 +1978,7 @@ version = "0.1.0"
 dependencies = [
  "allthehashes",
  "base64",
+ "bincode",
  "bzip2-sys",
  "cc",
  "corosensei",
@@ -2016,6 +2017,7 @@ dependencies = [
  "rand_pcg",
  "rand_xoshiro",
  "regex",
+ "serde",
  "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.1",

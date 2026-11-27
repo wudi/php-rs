@@ -5,7 +5,7 @@ use std::rc::Rc;
 use super::{E, Frame, Vm, fflags};
 use crate::builtins::{mb_tables, mbstring};
 use crate::func::{Func, FuncBody};
-use crate::opcode::{Op, OpArray};
+use crate::opcode::{Op, OpArray, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
 
 /// One `declare(encoding=...)` directive: its line, whether the value is a
@@ -19,6 +19,12 @@ struct EncodingDecl {
 
 fn utf8() -> &'static mb_tables::Info {
     mbstring::lookup(b"UTF-8").unwrap()
+}
+
+fn path_mtime_ns(path: &std::path::Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(dur.as_nanos() as u64)
 }
 
 /// `zend_multibyte_detect_unicode`: a BOM decides the script encoding (and is
@@ -904,37 +910,65 @@ impl Vm {
             Err(e) => return Err(e),
         };
         let lex_src = mb.as_ref().map_or(src.as_ref(), |(s, _, _)| s.as_slice());
-        // Zend frees each statement's AST as it compiles, so the tree never
-        // reaches `memory_limit`; this engine keeps the whole tree until the
-        // op array is built, so those bytes are not charged (see `mem::pause`).
-        let parse = crate::mem::pause();
-        let parsed = if self.cache_source && !is_eval {
-            crate::source_cache::parse(lex_src, short_tags)
-        } else {
-            php_parser::parse_with(lex_src, short_tags).map(std::sync::Arc::new)
-        };
-        let prog = match parsed {
-            Ok(p) => p,
-            Err(e) => {
-                return Err(CompileFail::Parse(
-                    crate::builtins::parse_error::zend_message(&e, lex_src),
-                    e.line,
-                ));
-            }
-        };
-        let prog = match &mb {
-            Some((_, from, to)) => std::sync::Arc::new(filter_program(&prog, from, to)),
-            None => prog,
-        };
-        drop(parse);
-        let env = super::Env { vm: self };
-        let allocations = crate::mem::infallible();
+        // Check the compiled template cache BEFORE touching `source_cache` so a
+        // warm hit avoids locking SOURCE_CACHE and re-hashing the raw source.
         let r = if self.cache_source && !is_eval && mb.is_none() {
-            crate::compiled_cache::compile(&env, &prog, filename, lex_src, short_tags)
+            let env = super::Env { vm: self };
+            let allocations = crate::mem::infallible();
+            let cached = crate::compiled_cache::lookup_cached(&env, filename, lex_src, short_tags);
+            drop(allocations);
+            if let Some(cf) = cached {
+                Ok((cf, Vec::new()))
+            } else {
+                // Zend frees each statement's AST as it compiles, so the tree never
+                // reaches `memory_limit`; this engine keeps the whole tree until the
+                // op array is built, so those bytes are not charged (see `mem::pause`).
+                let parse = crate::mem::pause();
+                let parsed = crate::source_cache::parse(lex_src, short_tags);
+                let prog = match parsed {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Err(CompileFail::Parse(
+                            crate::builtins::parse_error::zend_message(&e, lex_src),
+                            e.line,
+                        ));
+                    }
+                };
+                drop(parse);
+                let env = super::Env { vm: self };
+                let allocations = crate::mem::infallible();
+                let res =
+                    crate::compiled_cache::compile(&env, &prog, filename, lex_src, short_tags);
+                drop(allocations);
+                res
+            }
         } else {
-            crate::compile::compile(&env, &prog, filename, lex_src, is_eval, short_tags)
+            let parse = crate::mem::pause();
+            let parsed = if self.cache_source && !is_eval {
+                crate::source_cache::parse(lex_src, short_tags)
+            } else {
+                php_parser::parse_with(lex_src, short_tags).map(std::sync::Arc::new)
+            };
+            let prog = match parsed {
+                Ok(p) => p,
+                Err(e) => {
+                    return Err(CompileFail::Parse(
+                        crate::builtins::parse_error::zend_message(&e, lex_src),
+                        e.line,
+                    ));
+                }
+            };
+            let prog = match &mb {
+                Some((_, from, to)) => std::sync::Arc::new(filter_program(&prog, from, to)),
+                None => prog,
+            };
+            drop(parse);
+            let env = super::Env { vm: self };
+            let allocations = crate::mem::infallible();
+            let res = crate::compile::compile(&env, &prog, filename, lex_src, is_eval, short_tags);
+            drop(allocations);
+            res
         };
-        drop(allocations);
         self.memory_overflow();
         // an auto_globals_jit superglobal first named here is created now
         if !self.frames.is_empty() {
@@ -1088,6 +1122,12 @@ impl Vm {
     fn url_stat_ok(&mut self, url: &[u8], _fi: usize) -> bool {
         use std::os::unix::ffi::OsStrExt;
         let Some(class) = crate::builtins::streams::user_wrapper_class(self, url) else {
+            if url.len() >= 6
+                && url[..6].eq_ignore_ascii_case(b"prx://")
+                && let Some(bundle) = &self.prx_bundle
+            {
+                return bundle.stat_buf(url).is_some();
+            }
             if url.len() >= 7 && url[..7].eq_ignore_ascii_case(b"phar://") {
                 return crate::builtins::phar::stream::stat_url(self, url).is_some();
             }
@@ -1110,6 +1150,9 @@ impl Vm {
         let v = self.rd(fi, op.op1);
         let Some(arg) = self.to_zstr(&v) else { return };
         let kind = op.ext;
+        if kind == 5 && self.sandbox.is_some() && !crate::sandbox::check_eval(self) {
+            return;
+        }
         // `ZEND_VM_ENTER` for an eval checks the OOM interrupt before the
         // eval'd code runs, with its call frame on the stack for the trace
         if kind == 5 && self.delayed_oom.is_some() {
@@ -1285,6 +1328,342 @@ impl Vm {
         self.included_order.push(canon_z.clone());
         let _ = self.exec_include(fi, &src, &canon_z, false);
         self.exception.is_none() && self.find_class_noload(lc).is_some()
+    }
+
+    /// Load a file referenced by the native binary symbol index without
+    /// going through `spl_autoload`, `resolve_include_path`, or `canonicalize`.
+    pub(crate) fn load_indexed_file(
+        &mut self,
+        index: &std::sync::Arc<crate::symbol_index::SymbolIndex>,
+        file_id: u32,
+    ) {
+        let idx = file_id as usize;
+        if idx >= self.index_file_state.len() {
+            self.index_file_state.resize(index.file_count(), 0);
+        }
+        if self.index_file_state[idx] != 0 {
+            return;
+        }
+        self.index_file_state[idx] = 1;
+
+        let path_bytes = index.file_abs_path(file_id);
+        let fname = ZStr::from_slice(path_bytes);
+        if self.included.contains(&fname) {
+            self.index_file_state[idx] = 2;
+            return;
+        }
+
+        let saved_loc = self.const_expr_loc.take();
+        let short_tags = self.ini.get(b"short_open_tag".as_slice()).is_none_or(|v| {
+            !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
+        });
+
+        #[cfg(unix)]
+        let path_os = {
+            use std::os::unix::ffi::OsStrExt;
+            std::path::Path::new(std::ffi::OsStr::from_bytes(path_bytes))
+        };
+        #[cfg(not(unix))]
+        let path_owned = std::path::PathBuf::from(String::from_utf8_lossy(path_bytes).into_owned());
+        #[cfg(not(unix))]
+        let path_os = path_owned.as_path();
+
+        // Lock-free warm / AOT precompiled path: reuse the in-memory OnceLock
+        // or lazily decode the AOT bytecode blob straight from the mmap'd index.
+        let mtime_ok =
+            !index.verify_mtime() || path_mtime_ns(path_os) == Some(index.file_mtime_ns(file_id));
+        let warm = if mtime_ok {
+            index
+                .load_or_decode_template(file_id)
+                .filter(|entry| entry.short_tags() == short_tags)
+                .and_then(|entry| {
+                    let env = super::Env { vm: self };
+                    let allocations = crate::mem::infallible();
+                    let cf = entry.instantiate_for(&env);
+                    drop(allocations);
+                    cf.map(|cf| (cf, entry.exec_mode()))
+                })
+        } else {
+            None
+        };
+
+        let (cf, exec_mode, raw_len, src_len) = if let Some((cf, mode)) = warm {
+            self.memory_overflow();
+            if !self.frames.is_empty() {
+                self.create_jit_globals();
+            }
+            self.included.insert(fname.clone());
+            self.included_order.push(fname.clone());
+            (cf, mode, 0usize, 0usize)
+        } else {
+            let raw_src = if path_bytes.len() >= 6
+                && path_bytes[..6].eq_ignore_ascii_case(b"prx://")
+                && let Some(bundle) = &self.prx_bundle
+            {
+                bundle.lookup_asset(path_bytes).map(|s| s.to_vec())
+            } else {
+                std::fs::read(path_os).ok()
+            };
+            let Some(raw_src) = raw_src else {
+                self.index_file_state[idx] = 3;
+                self.const_expr_loc = saved_loc;
+                return;
+            };
+            self.included.insert(fname.clone());
+            self.included_order.push(fname.clone());
+
+            let raw_len = raw_src.len();
+            let src = super::strip_shebang(&raw_src);
+            let mb = match self.script_encoding(&src, path_bytes, short_tags) {
+                Ok(m) => m,
+                Err(CompileFail::Parse(msg, line)) => {
+                    self.throw_parse_error(path_bytes, msg, line);
+                    self.index_file_state[idx] = 3;
+                    self.const_expr_loc = saved_loc;
+                    return;
+                }
+                Err(CompileFail::Fatal | CompileFail::Thrown) => {
+                    self.index_file_state[idx] = 3;
+                    self.const_expr_loc = saved_loc;
+                    return;
+                }
+            };
+            let lex_src = mb.as_ref().map_or(src.as_ref(), |(s, _, _)| s.as_slice());
+            let parse = crate::mem::pause();
+            let parsed = php_parser::parse_with(lex_src, short_tags);
+            let prog = match parsed {
+                Ok(p) => p,
+                Err(e) => {
+                    let msg = crate::builtins::parse_error::zend_message(&e, lex_src);
+                    drop(parse);
+                    self.throw_parse_error(path_bytes, msg, e.line);
+                    self.index_file_state[idx] = 3;
+                    self.const_expr_loc = saved_loc;
+                    return;
+                }
+            };
+            let prog = match &mb {
+                Some((_, from, to)) => filter_program(&prog, from, to),
+                None => prog,
+            };
+            drop(parse);
+
+            let env = super::Env { vm: self };
+            let allocations = crate::mem::infallible();
+            let compiled = if mb.is_none() {
+                crate::compiled_cache::compile_for_index(
+                    &env, &prog, path_bytes, lex_src, short_tags,
+                )
+            } else {
+                crate::compile::compile(&env, &prog, path_bytes, lex_src, false, short_tags)
+                    .map(|(f, w)| (f, w, None))
+            };
+            drop(allocations);
+            self.memory_overflow();
+            if !self.frames.is_empty() {
+                self.create_jit_globals();
+            }
+
+            let (cf, warnings, maybe_entry) = match compiled {
+                Ok(v) => v,
+                Err(e) => {
+                    self.handle_compile_error(e, path_bytes);
+                    self.index_file_state[idx] = 3;
+                    self.const_expr_loc = saved_loc;
+                    return;
+                }
+            };
+
+            let mode = maybe_entry.as_ref().map_or_else(
+                || crate::compiled_cache::classify_exec_mode(&cf.main),
+                |e| e.exec_mode(),
+            );
+            if let Some(entry) = maybe_entry {
+                if mtime_ok && (src.len() == raw_len || cf.main.halt_offset.is_none()) {
+                    index.cache_template(file_id, entry);
+                }
+            }
+            for (level, msg, line) in warnings {
+                self.error_at(level, &msg, fname.clone(), line);
+                if self.bailout {
+                    self.index_file_state[idx] = 3;
+                    self.const_expr_loc = saved_loc;
+                    return;
+                }
+            }
+            (cf, mode, raw_len, src.len())
+        };
+
+        for f in cf.functions {
+            self.declare_function(f);
+            if self.bailout {
+                self.index_file_state[idx] = 3;
+                self.const_expr_loc = saved_loc;
+                return;
+            }
+        }
+        for c in cf.classes {
+            self.declare_class(&c, true);
+            if self.bailout || self.exception.is_some() {
+                self.index_file_state[idx] = 3;
+                self.const_expr_loc = saved_loc;
+                return;
+            }
+        }
+        if let Some(off) = cf.main.halt_offset {
+            let delta = src_len as isize - raw_len as isize;
+            let off = (off as isize - delta) as usize;
+            self.halt_offsets.insert(fname, off);
+        }
+
+        match exec_mode {
+            crate::compiled_cache::ExecMode::PureHoisted => {}
+            crate::compiled_cache::ExecMode::DeclOnly => self.exec_decl_only(&cf.main),
+            crate::compiled_cache::ExecMode::NeedsFrame => self.exec_isolated_file(cf.main),
+        }
+
+        self.const_expr_loc = saved_loc;
+        self.index_file_state[idx] = if self.exception.is_some() || self.bailout {
+            3
+        } else {
+            2
+        };
+    }
+
+    fn throw_parse_error(&mut self, filename: &[u8], msg: String, line: u32) {
+        let o = self.new_exception(b"ParseError", msg.as_bytes(), 0);
+        let (file, line) = if line == 0 {
+            if self.frames.iter().any(|f| f.is_user()) || self.main_finished {
+                self.executed_location()
+            } else {
+                (ZStr::from("[no active file]"), 0)
+            }
+        } else {
+            (ZStr::from_slice(filename), line)
+        };
+        super::errors::set_ex_prop(&o, super::errors::EX_FILE, Zval::Str(file));
+        super::errors::set_ex_prop(&o, super::errors::EX_LINE, Zval::Long(line as i64));
+        self.throw(o);
+    }
+
+    fn handle_compile_error(&mut self, e: crate::compile::CompileError, filename: &[u8]) {
+        if e.parse {
+            self.throw_parse_error(filename, e.msg, e.line);
+            return;
+        }
+        let fname = ZStr::from_slice(filename);
+        for (level, msg, line) in e.warnings {
+            self.error_at(level, &msg, fname.clone(), line);
+            if self.bailout {
+                return;
+            }
+        }
+        if e.throw {
+            let o = self.new_exception(b"CompileError", e.msg.as_bytes(), 0);
+            super::errors::set_ex_prop(&o, super::errors::EX_FILE, Zval::Str(fname));
+            super::errors::set_ex_prop(&o, super::errors::EX_LINE, Zval::Long(e.line as i64));
+            self.throw(o);
+            return;
+        }
+        self.error_at(E::COMPILE_ERROR, &e.msg, fname, e.line);
+    }
+
+    /// Execute a file whose top-level `main` only declares classes, functions,
+    /// or constants — zero PHP stack frame allocated.
+    fn exec_decl_only(&mut self, oa: &Rc<OpArray>) {
+        for op in &oa.ops {
+            match op.code {
+                Opcode::DeclareClass => {
+                    let decl = oa.classes[op.ext as usize].clone();
+                    self.declare_class(&decl, false);
+                }
+                Opcode::DeclareFunction => {
+                    let f = oa.funcs[op.ext as usize].clone();
+                    self.declare_function(f);
+                }
+                Opcode::DeclareConst => {
+                    let Operand::Const(ci) = op.op1 else {
+                        continue;
+                    };
+                    let Zval::Str(name) = oa.literals[ci as usize].clone() else {
+                        continue;
+                    };
+                    let e = oa.cexprs[op.ext as usize].clone();
+                    let attrs = oa
+                        .const_attrs
+                        .get(op.jmp as usize)
+                        .cloned()
+                        .unwrap_or_default();
+                    let prev_loc = self.const_expr_loc.replace((oa.filename.clone(), op.line));
+                    let val = self.eval_const_expr(&e, None, None);
+                    self.const_expr_loc = prev_loc;
+                    let Some(v) = val else {
+                        return;
+                    };
+                    let prev_loc = self.const_expr_loc.replace((oa.filename.clone(), op.line));
+                    if !self.define_constant_ex(name.clone(), v, false, attrs) {
+                        self.warn(format!(
+                            "Constant {} already defined, this will be an error in PHP 9",
+                            name.to_string_lossy()
+                        ));
+                    }
+                    self.const_expr_loc = prev_loc;
+                }
+                Opcode::Return => break,
+                _ => {}
+            }
+            if self.exception.is_some() || self.bailout || self.exiting {
+                return;
+            }
+        }
+    }
+
+    /// Execute an indexed file with top-level statements in an isolated frame
+    /// (without attaching/ref-wrapping the caller's local variables).
+    fn exec_isolated_file(&mut self, oa: Rc<OpArray>) {
+        let main = Rc::new(Func {
+            name: ZStr::empty(),
+            scope: None,
+            flags: 0,
+            params: Vec::new(),
+            required: 0,
+            ret_type: None,
+            body: FuncBody::User(oa.clone()),
+            attrs: Vec::new(),
+            doc: None,
+            line_start: 0,
+            line_end: 0,
+            trait_scope: None,
+            hook: None,
+            statics: Default::default(),
+        });
+        let mut f = Frame::new(main, Some(oa.clone()));
+        f.flags = fflags::NESTED | fflags::INCLUDE;
+        let has_auto = !oa.auto_globals.is_empty() && !self.frames.is_empty();
+        if has_auto {
+            for &slot_idx in &oa.auto_globals {
+                let i = slot_idx as usize;
+                if let Some(name) = oa.vars.get(i) {
+                    let entry = self.var_slot(0, name.as_bytes());
+                    let r = match entry {
+                        Zval::Ref(r) => r.clone(),
+                        v => {
+                            let r = crate::zval::ZRef::new(std::mem::take(v));
+                            *v = Zval::Ref(r.clone());
+                            r
+                        }
+                    };
+                    f.slots[i] = Zval::Ref(r);
+                }
+            }
+        }
+        let base = self.frames.len();
+        self.frames.push(f);
+        self.execute(base);
+        let _ = std::mem::take(&mut self.nested_ret);
+        if has_auto {
+            self.unref_frame_vars(0);
+        }
     }
 
     pub(crate) fn exec_include(

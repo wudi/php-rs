@@ -930,4 +930,39 @@ fn main() {
         // a process that has the Cyrus library loaded.
         println!("cargo:rustc-link-lib=sasl2");
     }
+
+    emit_index_abi_hash();
+}
+
+/// Deterministic ABI fingerprint for precompiled bytecode embedded in `.phprs-idx` v2.
+/// Any change to opcodes, template layout, AST enums, or target endianness/pointer
+/// width changes this hash so stale precompiled bytecode gracefully falls back to source.
+fn emit_index_abi_hash() {
+    let files = [
+        "src/opcode.rs",
+        "src/constexpr.rs",
+        "src/compile/template.rs",
+        "src/compiled_cache.rs",
+        "../php-ast/src/expr.rs",
+        "../php-ast/src/stmt.rs",
+    ];
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    feed(&mut hash, b"PHPRSIDX-ABI-v2");
+    if let Ok(target) = std::env::var("TARGET") {
+        feed(&mut hash, target.as_bytes());
+    }
+    for rel in files {
+        println!("cargo:rerun-if-changed={rel}");
+        if let Ok(bytes) = std::fs::read(rel) {
+            feed(&mut hash, rel.as_bytes());
+            feed(&mut hash, &bytes);
+        }
+    }
+    println!("cargo:rustc-env=PHPRS_INDEX_ABI_HASH={hash}");
 }

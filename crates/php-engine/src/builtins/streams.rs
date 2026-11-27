@@ -1030,6 +1030,12 @@ pub(crate) fn open_wrapper_ex(
     // streams.c:2119: a URL wrapper needs allow_url_fopen (or, for an include,
     // allow_url_include)
     if registered && (lower.starts_with(b"http://") || lower.starts_with(b"https://")) && readable {
+        if vm.sandbox.is_some() {
+            let host = crate::sandbox::extract_url_host(path);
+            if !crate::sandbox::check_net(vm, &host) {
+                return None;
+            }
+        }
         if !vm.ini_on(b"allow_url_fopen") {
             log(
                 vm,
@@ -1152,6 +1158,38 @@ pub(crate) fn open_wrapper_ex(
             o
         });
     }
+    // Embedded `.prx` read-only virtual bundle wrapper (active only when a bundle is mounted)
+    if lower.starts_with(b"prx://")
+        && let Some(bundle) = vm.prx_bundle.clone()
+    {
+        if writable {
+            log(
+                vm,
+                format!("{fname}({shown}): Failed to open stream: prx:// bundle is read-only"),
+            );
+            return None;
+        }
+        let Some(bytes) = bundle.lookup_asset(path) else {
+            log(
+                vm,
+                format!("{fname}({shown}): Failed to open stream: No such file or directory"),
+            );
+            return None;
+        };
+        let mut opened = Opened::new(
+            StreamData::Memory {
+                buf: bytes.to_vec(),
+                pos: 0,
+                smax: usize::MAX,
+                spill: None,
+            },
+            Some("PRX"),
+            "MEMORY",
+            mode,
+        );
+        opened.read_only = true;
+        return Some(opened);
+    }
     // the phar wrapper (ext/phar/stream.c)
     if registered && lower.starts_with(b"phar://") {
         return super::phar::stream::open(vm, path, mode, readable, writable, fname);
@@ -1266,6 +1304,9 @@ pub(crate) fn open_wrapper_ex(
     // (only a file:// prefix is stripped), and that is what the basedir
     // warning quotes (fopen_wrappers.c:331)
     let given = file_path.unwrap_or(path);
+    if vm.sandbox.is_some() && !crate::sandbox::check_fs(vm, given, writable) {
+        return None;
+    }
     // php_plain_files_stream_opener checks open_basedir before opening and
     // leaves errno at EPERM (plain_wrapper.c:1265, fopen_wrappers.c:338)
     if super::fs::check_open_basedir(vm, given) {

@@ -10,12 +10,195 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use serde::{Deserialize, Serialize};
+
 use crate::compile::{CResult, CompileEnv, CompiledFile, template::Template};
+use crate::opcode::{OpArray, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
+
+/// Execution shape of a compiled file's top-level `main` op array.
+///
+/// Used by the built-in symbol index loader to skip allocating a PHP call
+/// frame when a file only declares classes, functions, or constants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ExecMode {
+    /// `main` only returns 1; every declaration was hoisted at compile time.
+    PureHoisted,
+    /// `main` only executes `DeclareClass`/`DeclareFunction`/`DeclareConst`
+    /// followed by `Return`.
+    DeclOnly,
+    /// `main` has arbitrary top-level statements and needs an isolated frame.
+    NeedsFrame,
+}
+
+pub(crate) fn classify_exec_mode(oa: &OpArray) -> ExecMode {
+    if !oa.try_catch.is_empty() || !oa.vars.is_empty() || !oa.auto_globals.is_empty() {
+        return ExecMode::NeedsFrame;
+    }
+    let last = oa.ops.len().saturating_sub(1);
+    let mut has_decl = false;
+    for (i, op) in oa.ops.iter().enumerate() {
+        if i == last
+            && op.code == Opcode::Return
+            && matches!(op.op1, Operand::Const(_) | Operand::Unused)
+        {
+            continue;
+        }
+        match op.code {
+            Opcode::DeclareClass | Opcode::DeclareFunction => has_decl = true,
+            Opcode::DeclareConst if matches!(op.op1, Operand::Const(_)) => has_decl = true,
+            _ => return ExecMode::NeedsFrame,
+        }
+    }
+    if has_decl {
+        ExecMode::DeclOnly
+    } else {
+        ExecMode::PureHoisted
+    }
+}
+
+/// Process-shared immutable compiled template entry for `SymbolIndex`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CompiledEntry {
+    entry: Entry,
+    exec_mode: ExecMode,
+}
+
+impl CompiledEntry {
+    pub(crate) fn exec_mode(&self) -> ExecMode {
+        self.exec_mode
+    }
+
+    pub(crate) fn short_tags(&self) -> bool {
+        self.entry.short_tags
+    }
+
+    pub(crate) fn instantiate_for(&self, env: &dyn CompileEnv) -> Option<CompiledFile> {
+        // When a file only executes `DeclareClass`/`DeclareFunction`/`DeclareConst`
+        // with no hoisted declarations or preceding statements, whether a referenced
+        // parent class was already loaded at compile time cannot change behavior —
+        // relaxing `Read::Class(_, false)` lets sibling subclasses reuse the same
+        // AOT template regardless of load order.
+        let relax_missing_class =
+            self.exec_mode == ExecMode::DeclOnly && !self.entry.template.has_hoisted();
+        if !self.entry.reads.iter().all(|read| {
+            if relax_missing_class && matches!(read, Read::Class(_, false)) {
+                return true;
+            }
+            read.matches(env)
+        }) {
+            return None;
+        }
+        let bindings = bind_strings(&self.entry, env)?;
+        for name in &self.entry.globals {
+            env.auto_global(name);
+        }
+        Some(self.entry.template.instantiate(&bindings))
+    }
+
+    pub(crate) fn encode_bytes(&self) -> Option<Vec<u8>> {
+        bincode::serde::encode_to_vec(self, bincode::config::standard()).ok()
+    }
+
+    pub(crate) fn decode_bytes(bytes: &[u8]) -> Option<Arc<Self>> {
+        let (entry, consumed): (Self, usize) =
+            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
+        (consumed == bytes.len()).then(|| Arc::new(entry))
+    }
+}
+
+/// Thread-safe offline compilation context for AOT bytecode precompilation
+/// into `.phprs-idx` v2 images across parallel worker threads.
+pub struct PrecompileContext {
+    extensions: Arc<crate::builtins::extensions::ExtensionRegistry>,
+    builtin_fns: HashSet<Vec<u8>>,
+}
+
+impl PrecompileContext {
+    /// Snapshot builtin function/class metadata from the given extension registry.
+    pub fn from_extensions(
+        extensions: Arc<crate::builtins::extensions::ExtensionRegistry>,
+    ) -> Self {
+        let _guard = crate::RequestGuard::begin();
+        let vm = crate::Vm::with_extensions("cli", extensions.clone())
+            .expect("validated extension registry");
+        let builtin_fns = vm.builtin_fns.keys().map(|k| k.to_vec()).collect();
+        drop(vm);
+        Self {
+            extensions,
+            builtin_fns,
+        }
+    }
+
+    /// Snapshot builtin function/class metadata for the default CLI extension set.
+    pub fn default_cli() -> Self {
+        Self::from_extensions(crate::builtins::extensions::shared_registry())
+    }
+
+    /// Offline-compile `src` into a serialized `CompiledEntry` blob suitable for
+    /// embedding inside `.phprs-idx` v2. Returns `None` if the file contains
+    /// syntax errors, compile warnings, anonymous classes, shebangs, or
+    /// unsupported compile-time dependencies (it will fall back to source at runtime).
+    pub fn precompile_source(
+        &self,
+        src: &[u8],
+        filename: &[u8],
+        short_tags: bool,
+    ) -> Option<Vec<u8>> {
+        if src.starts_with(b"#!") {
+            return None;
+        }
+        let prog = php_parser::parse_with(src, short_tags).ok()?;
+        let env = PrecompileEnv { ctx: self };
+        let (_, warnings, cached) =
+            compile_for_index(&env, &prog, filename, src, short_tags).ok()?;
+        if !warnings.is_empty() {
+            return None;
+        }
+        let entry = cached?;
+        if !entry.entry.bindings.is_empty() {
+            return None;
+        }
+        entry.encode_bytes()
+    }
+}
+
+struct PrecompileEnv<'a> {
+    ctx: &'a PrecompileContext,
+}
+
+impl CompileEnv for PrecompileEnv<'_> {
+    fn class_exists(&self, lcname: &[u8]) -> bool {
+        self.ctx.extensions.class_definition(lcname).is_some()
+            || (self.ctx.extensions.symbol_available(lcname)
+                && (crate::builtins::stubs::class_stub(lcname).is_some()
+                    || crate::builtins::stubs::class_alias(lcname).is_some()))
+    }
+    fn function_exists(&self, lcname: &[u8]) -> bool {
+        self.ctx.builtin_fns.contains(lcname)
+    }
+    fn function_is_builtin(&self, lcname: &[u8]) -> bool {
+        if self
+            .ctx
+            .extensions
+            .function_owner(lcname)
+            .and_then(|owner| self.ctx.extensions.find(owner.as_bytes()))
+            .is_some_and(|module| !module.is_builtin())
+        {
+            return false;
+        }
+        self.ctx.builtin_fns.contains(lcname)
+    }
+    fn ct_eval_const(&self, _: &[u8]) -> Option<Zval> {
+        // Leave constant folding for runtime `FetchConstant` so precompiled
+        // bytecode is independent of host INI/constants and carries no `Bound` buffers.
+        None
+    }
+}
 
 type Output = CResult<(CompiledFile, Vec<(i64, String, u32)>)>;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Scalar {
     Undef,
     Null,
@@ -49,7 +232,7 @@ impl Scalar {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Read {
     Class(Vec<u8>, bool),
     Function(Vec<u8>, bool),
@@ -166,6 +349,7 @@ impl CompileEnv for Recorder<'_> {
 // Bytes are guarded by Read::Constant. Flags and buffer aliasing also affect
 // observable refcounts, so bind the original request buffers only after checking
 // those invariants. `alias` names the first binding with the same Rc buffer.
+#[derive(Serialize, Deserialize)]
 struct StringBinding {
     name: Vec<u8>,
     utf8: bool,
@@ -193,6 +377,7 @@ fn bind_strings(entry: &Entry, env: &dyn CompileEnv) -> Option<Vec<ZStr>> {
         .collect()
 }
 
+#[derive(Serialize, Deserialize)]
 struct Entry {
     bindings: Vec<StringBinding>,
     source: Vec<u8>,
@@ -259,6 +444,110 @@ fn store(filename: &[u8], entry: Arc<Entry>, bytes: usize) {
         .insert(filename.to_vec(), Cached { entry, bytes, used });
 }
 
+/// Fast-path lookup in the shared compiled cache before parsing source into an AST.
+pub(crate) fn lookup_cached(
+    env: &dyn CompileEnv,
+    filename: &[u8],
+    src: &[u8],
+    short_tags: bool,
+) -> Option<CompiledFile> {
+    let entry = lookup(filename, src, short_tags)?;
+    // No lock is held while querying the request or allocating its code.
+    if !entry.reads.iter().all(|read| read.matches(env)) {
+        return None;
+    }
+    let bindings = bind_strings(&entry, env)?;
+    for name in &entry.globals {
+        env.auto_global(name);
+    }
+    Some(entry.template.instantiate(&bindings))
+}
+
+fn freeze_entry(
+    recorder: &Recorder<'_>,
+    file: &CompiledFile,
+    src: Vec<u8>,
+    short_tags: bool,
+) -> (Option<Entry>, usize) {
+    crate::mem::measure_untracked(|| {
+        let strings = recorder.strings.borrow();
+        let buffers: Vec<_> = strings.iter().map(|(_, s)| s.clone()).collect();
+        let template = Template::freeze(file, &buffers)?;
+        let mut aliases = HashMap::new();
+        let bindings = strings
+            .iter()
+            .enumerate()
+            .map(|(i, (name, s))| {
+                let ptr = std::rc::Rc::as_ptr(&s.rc()) as usize;
+                StringBinding {
+                    name: name.clone(),
+                    utf8: s.is_valid_utf8(),
+                    interned: s.is_interned(),
+                    alias: *aliases.entry(ptr).or_insert(i),
+                }
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        let reads = recorder
+            .reads
+            .borrow()
+            .iter()
+            .filter(|r| seen.insert((*r).clone()))
+            .cloned()
+            .collect();
+        let mut seen = HashSet::new();
+        let globals = recorder
+            .globals
+            .borrow()
+            .iter()
+            .filter(|g| seen.insert((*g).clone()))
+            .cloned()
+            .collect();
+        Some(Entry {
+            bindings,
+            source: src,
+            short_tags,
+            template,
+            reads,
+            globals,
+        })
+    })
+}
+
+pub(crate) fn compile_for_index(
+    env: &dyn CompileEnv,
+    prog: &php_ast::Program,
+    filename: &[u8],
+    src: &[u8],
+    short_tags: bool,
+) -> CResult<(
+    CompiledFile,
+    Vec<(i64, String, u32)>,
+    Option<Arc<CompiledEntry>>,
+)> {
+    let recorder = Recorder {
+        strings: RefCell::new(Vec::new()),
+        env,
+        reads: RefCell::new(Vec::new()),
+        globals: RefCell::new(Vec::new()),
+        supported: Cell::new(true),
+    };
+    let rtd = crate::compile::rtd_key();
+    let (file, warnings) =
+        crate::compile::compile(&recorder, prog, filename, src, false, short_tags)?;
+    let cached =
+        if warnings.is_empty() && recorder.supported.get() && rtd == crate::compile::rtd_key() {
+            let exec_mode = classify_exec_mode(&file.main);
+            // Index-cached entries are keyed by FileId (plus optional mtime check),
+            // so we do not retain a duplicate copy of the raw PHP source bytes.
+            let (entry, _) = freeze_entry(&recorder, &file, Vec::new(), short_tags);
+            entry.map(|entry| Arc::new(CompiledEntry { entry, exec_mode }))
+        } else {
+            None
+        };
+    Ok((file, warnings, cached))
+}
+
 pub(crate) fn compile(
     env: &dyn CompileEnv,
     prog: &php_ast::Program,
@@ -266,16 +555,8 @@ pub(crate) fn compile(
     src: &[u8],
     short_tags: bool,
 ) -> Output {
-    if let Some(entry) = lookup(filename, src, short_tags) {
-        // No lock is held while querying the request or allocating its code.
-        if entry.reads.iter().all(|read| read.matches(env)) {
-            if let Some(bindings) = bind_strings(&entry, env) {
-                for name in &entry.globals {
-                    env.auto_global(name);
-                }
-                return Ok((entry.template.instantiate(&bindings), Vec::new()));
-            }
-        }
+    if let Some(file) = lookup_cached(env, filename, src, short_tags) {
+        return Ok((file, Vec::new()));
     }
     let recorder = Recorder {
         strings: RefCell::new(Vec::new()),
@@ -288,51 +569,9 @@ pub(crate) fn compile(
     let result = crate::compile::compile(&recorder, prog, filename, src, false, short_tags);
     if let Ok((file, warnings)) = &result {
         if warnings.is_empty() && recorder.supported.get() && rtd == crate::compile::rtd_key() {
-            let (entry, bytes) = crate::mem::measure_untracked(|| {
-                let strings = recorder.strings.borrow();
-                let buffers: Vec<_> = strings.iter().map(|(_, s)| s.clone()).collect();
-                let template = Template::freeze(file, &buffers)?;
-                let mut aliases = HashMap::new();
-                let bindings = strings
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (name, s))| {
-                        let ptr = std::rc::Rc::as_ptr(&s.rc()) as usize;
-                        StringBinding {
-                            name: name.clone(),
-                            utf8: s.is_valid_utf8(),
-                            interned: s.is_interned(),
-                            alias: *aliases.entry(ptr).or_insert(i),
-                        }
-                    })
-                    .collect();
-                let mut seen = HashSet::new();
-                let reads = recorder
-                    .reads
-                    .borrow()
-                    .iter()
-                    .filter(|r| seen.insert((*r).clone()))
-                    .cloned()
-                    .collect();
-                let mut seen = HashSet::new();
-                let globals = recorder
-                    .globals
-                    .borrow()
-                    .iter()
-                    .filter(|g| seen.insert((*g).clone()))
-                    .cloned()
-                    .collect();
-                Some(Arc::new(Entry {
-                    bindings,
-                    source: src.to_vec(),
-                    short_tags,
-                    template,
-                    reads,
-                    globals,
-                }))
-            });
+            let (entry, bytes) = freeze_entry(&recorder, file, src.to_vec(), short_tags);
             if let Some(entry) = entry {
-                store(filename, entry, bytes);
+                store(filename, Arc::new(entry), bytes);
             }
         }
     }

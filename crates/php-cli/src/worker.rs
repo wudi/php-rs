@@ -166,6 +166,8 @@ pub(crate) fn build_vm_for(job: &Job, sapi: &'static str) -> php_engine::Vm {
     let mut vm = php_engine::Vm::with_extensions(sapi, crate::native::registry())
         .expect("validated startup extension registry");
     crate::load_ini(&mut vm);
+    crate::load_symbol_index(&mut vm);
+    crate::load_sandbox(&mut vm);
     vm.argv = job.argv.iter().map(|a| ZStr::from(a.as_str())).collect();
     // Zend applies ini values in registration order, not in `-d` order:
     // max_memory_limit is registered just before memory_limit and caps it,

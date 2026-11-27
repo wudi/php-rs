@@ -18,7 +18,7 @@ pub enum CClass {
 }
 
 /// `zend_ast` name attribute (`ZEND_NAME_*`) kept for `zend_ast_export`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum NameAttr {
     NotFq,
     Fq,

@@ -159,6 +159,14 @@ pub struct Cli {
     #[arg(long = "run", value_name = "file")]
     pub run: Option<String>,
 
+    /// Native binary symbol index (.phprs-idx) for built-in autoloading
+    #[arg(long = "index", value_name = "file")]
+    pub index: Option<String>,
+
+    /// Package-level capability sandbox policy JSON
+    #[arg(long = "policy", value_name = "file")]
+    pub policy: Option<String>,
+
     /// Run every --run file on N worker threads
     #[arg(long = "workers", value_name = "N")]
     pub workers: Option<usize>,
