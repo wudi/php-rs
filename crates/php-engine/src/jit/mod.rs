@@ -1,22 +1,28 @@
-//! Cranelift Tier-1 native JIT compiler (`php-jit`).
+//! Cranelift Tier-1 / Tier-2 native JIT compiler (`php-jit`).
 //!
-//! Compiles hot monomorphic scalar PHP functions (including self-recursive
-//! kernels like Fibonacci) and hot scalar loop regions (via On-Stack
-//! Replacement on backward jumps) directly into native machine code using
-//! Cranelift SSA IR.
+//! - **Tier 1**: Monomorphic scalar PHP functions (including direct native
+//!   self-recursion) and hot scalar loop regions (via OSR on backward jumps).
+//! - **Tier 2**: Packed `ZArray` indexing (`FetchDimR`, `AssignDim`,
+//!   `AssignDimOp`, `Count`), typed `ZObject` property fast paths (`FetchObjR`,
+//!   `AssignObj`, `AssignObjOp`, `*IncObj`/`*DecObj`), monomorphic method
+//!   inlining inside hot loops, and a thread-persistent worker JIT cache so
+//!   worker/FPM threads never recompile pure scalar/array kernels across
+//!   requests.
 //!
-//! Correctness invariant: every operation that can diverge from unboxed native
-//! arithmetic (signed integer overflow -> float promotion, division/modulo by
-//! zero, negative or >=64-bit shift, NaN-to-bool PHP 8.5 warning, execution
-//! timeout, async `pcntl` signals, or recursion stack limits) branches to a
-//! cold deoptimization stub that spills live registers back to the VM and
-//! resumes the exact interpreter opcode. Thus `php -n` semantics stay
-//! byte-for-byte identical.
+//! Correctness invariant: every guard failure (overflow, div/mod by zero,
+//! invalid shift, NaN-to-bool PHP 8.5 warning, non-packed or out-of-bounds
+//! array element, mismatched `ClassId`, lazy/ref/unset object property,
+//! timeout, async `pcntl` signal, or recursion limit) branches to a cold
+//! deoptimization stub and resumes the exact interpreter opcode.
 
 pub mod analyze;
+pub mod helpers;
 pub mod lower;
 pub mod runtime;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranelift_codegen::Context;
@@ -24,22 +30,26 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::FunctionBuilderContext;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module;
+use xxhash_rust::xxh3::Xxh3;
 
-use crate::opcode::OpArray;
+use crate::opcode::{OpArray, Operand};
 use crate::zval::Zval;
 
-/// Maximum number of active scalar slots tracked in a single Tier-1 JIT unit.
+/// Maximum number of active slots tracked in a single JIT compilation unit.
 pub const MAX_JIT_SLOTS: usize = 64;
 
 /// Number of loop back-edge iterations between interrupt/timeout polls inside
 /// JIT code.
 pub const JIT_POLL_INTERVAL: i64 = 4096;
 
-/// Call count before a loop-free scalar function is JIT-compiled.
+/// Call count before a loop-free scalar/array function is JIT-compiled.
 pub const FUNC_JIT_THRESHOLD: u32 = 16;
 
 /// Loop back-edge hits before a natural loop region triggers OSR compilation.
 pub const LOOP_OSR_THRESHOLD: u32 = 32;
+
+/// Cap entries in the thread-persistent worker JIT cache.
+const MAX_PERSISTENT_CACHE_ENTRIES: usize = 512;
 
 /// Normal completion of a JIT function or OSR loop exit.
 pub const STATUS_OK: u32 = 0;
@@ -52,8 +62,8 @@ pub const STATUS_FALLBACK_ENTRY: u32 = 2;
 
 static NEXT_VM_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Unboxed scalar type tracked by the Tier-1 JIT.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Unboxed scalar type tracked by the JIT.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum ScalarTy {
     Int,
     Float,
@@ -87,6 +97,44 @@ impl ScalarTy {
             ScalarTy::Int => Zval::Long(raw),
             ScalarTy::Float => Zval::Double(f64::from_bits(raw as u64)),
             ScalarTy::Bool => Zval::Bool(raw != 0),
+        }
+    }
+}
+
+/// Extended Tier-2 value type for a JIT-tracked PHP slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum ValTy {
+    Scalar(ScalarTy),
+    /// Pinned `*mut ZArray` for a packed array with expected scalar element type.
+    PackedArr(ScalarTy),
+    /// Pinned `*const ZObject` for an object with expected `ClassId`.
+    Obj(u32),
+}
+
+impl ValTy {
+    #[inline]
+    pub fn as_scalar(self) -> Option<ScalarTy> {
+        match self {
+            ValTy::Scalar(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_scalar(self) -> bool {
+        matches!(self, ValTy::Scalar(_))
+    }
+
+    /// Infer a Tier-2 value type from a live runtime `Zval`.
+    #[inline]
+    pub fn from_zval(v: &Zval) -> Option<Self> {
+        match v {
+            Zval::Long(_) => Some(ValTy::Scalar(ScalarTy::Int)),
+            Zval::Double(_) => Some(ValTy::Scalar(ScalarTy::Float)),
+            Zval::Bool(_) => Some(ValTy::Scalar(ScalarTy::Bool)),
+            Zval::Arr(a) => a.jit_packed_sample_scalar().map(ValTy::PackedArr),
+            Zval::Obj(o) => Some(ValTy::Obj(o.ce().id)),
+            _ => None,
         }
     }
 }
@@ -130,7 +178,7 @@ impl JitCtx {
 /// `(slots_buf, ctx) -> target_ip`.
 pub type LoopEntryFn = unsafe extern "C" fn(*mut i64, *mut JitCtx) -> u32;
 
-/// Native entry signature for compiled scalar functions:
+/// Native entry signature for compiled functions:
 /// `(slots_buf, ctx) -> raw_return_bits`.
 pub type FuncEntryFn = unsafe extern "C" fn(*mut i64, *mut JitCtx) -> i64;
 
@@ -139,14 +187,18 @@ pub type FuncEntryFn = unsafe extern "C" fn(*mut i64, *mut JitCtx) -> i64;
 pub struct CompiledLoop {
     pub header_ip: u32,
     pub backedge_ip: u32,
-    /// `(php_slot_index, scalar_type)` ordered to match `slots_buf`.
-    pub slots: Vec<(u32, ScalarTy)>,
+    /// `(php_slot_index, ValTy)` ordered to match `slots_buf`.
+    pub slots: Vec<(u32, ValTy)>,
     /// Bitmask of entries in `slots` that must match types on entry.
     pub live_in_mask: u64,
-    /// Bitmask of entries in `slots` written anywhere in the region.
+    /// Bitmask of scalar entries in `slots` written anywhere in the region.
     pub written_mask: u64,
-    /// Per-target-ip bitmask of slots that are valid to write back on exit/deopt.
+    /// Bitmask of `PackedArr` entries mutated via `AssignDim`/`AssignDimOp`
+    /// (separated via `Rc::make_mut` once before entering JIT).
+    pub arr_write_mask: u64,
+    /// Per-target-ip bitmask of scalar slots valid to write back on exit/deopt.
     pub exit_valid_masks: Vec<(u32, u64)>,
+    pub uses_objects: bool,
     pub entry_fn: LoopEntryFn,
 }
 
@@ -162,17 +214,19 @@ impl CompiledLoop {
     }
 }
 
-/// A compiled scalar user function.
+/// A compiled user function.
 #[derive(Clone)]
 pub struct CompiledFunc {
-    pub param_tys: Vec<ScalarTy>,
+    pub param_tys: Vec<ValTy>,
     pub ret_ty: Option<ScalarTy>,
     pub is_recursive: bool,
-    /// `(php_slot_index, scalar_type)` ordered to match `slots_buf` for
-    /// non-recursive deopt writeback.
-    pub slots: Vec<(u32, ScalarTy)>,
-    /// Per-deopt-ip bitmask of slots valid to write back into a materialized frame.
+    /// `(php_slot_index, ValTy)` ordered to match `slots_buf`.
+    pub slots: Vec<(u32, ValTy)>,
+    /// Bitmask of `PackedArr` slots mutated in-place inside the function.
+    pub arr_write_mask: u64,
+    /// Per-deopt-ip bitmask of scalar slots valid to write back into a materialized frame.
     pub deopt_valid_masks: Vec<(u32, u64)>,
+    pub uses_objects: bool,
     pub entry_fn: FuncEntryFn,
 }
 
@@ -193,7 +247,7 @@ impl CompiledFunc {
 pub enum FuncJitState {
     #[default]
     Unprofiled,
-    Compiled(std::rc::Rc<CompiledFunc>),
+    Compiled(Rc<CompiledFunc>),
     Unsupported,
 }
 
@@ -207,7 +261,7 @@ pub struct LoopCacheEntry {
 
 pub enum LoopJitState {
     Profiling,
-    Compiled(std::rc::Rc<CompiledLoop>),
+    Compiled(Rc<CompiledLoop>),
     Unsupported,
 }
 
@@ -217,6 +271,7 @@ pub struct OpArrayJit {
     pub vm_id: u64,
     pub call_count: u32,
     pub has_backedge: Option<bool>,
+    pub fingerprint: Option<u64>,
     pub func: FuncJitState,
     pub loops: Vec<LoopCacheEntry>,
 }
@@ -268,21 +323,99 @@ impl OpArrayJit {
         self.has_backedge = Some(found);
         found
     }
+
+    pub fn fingerprint(&mut self, oa: &OpArray) -> u64 {
+        if let Some(fp) = self.fingerprint {
+            return fp;
+        }
+        let fp = compute_op_array_fingerprint(oa);
+        self.fingerprint = Some(fp);
+        fp
+    }
 }
 
-/// Runtime JIT diagnostics counters (printed when `PHPRS_JIT_STATS=1`).
+/// Stable content fingerprint of an `OpArray` for cross-request worker JIT caching.
+pub fn compute_op_array_fingerprint(oa: &OpArray) -> u64 {
+    let mut h = Xxh3::new();
+    h.update(oa.filename.as_bytes());
+    h.update(&oa.line_start.to_le_bytes());
+    h.update(&oa.num_slots.to_le_bytes());
+    h.update(&[oa.strict_types as u8]);
+    h.update(&(oa.ops.len() as u32).to_le_bytes());
+    let hash_operand = |o: Operand, h: &mut Xxh3| {
+        let (tag, idx) = match o {
+            Operand::Unused => (0u8, 0u32),
+            Operand::Const(i) => (1, i),
+            Operand::Cv(i) => (2, i),
+            Operand::Tmp(i) => (3, i),
+            Operand::Path => (4, 0),
+        };
+        h.update(&[tag]);
+        h.update(&idx.to_le_bytes());
+    };
+    for op in &oa.ops {
+        h.update(&[op.code as u8]);
+        hash_operand(op.op1, &mut h);
+        hash_operand(op.op2, &mut h);
+        hash_operand(op.result, &mut h);
+        h.update(&op.ext.to_le_bytes());
+        h.update(&op.jmp.to_le_bytes());
+    }
+    h.update(&(oa.literals.len() as u32).to_le_bytes());
+    for lit in &oa.literals {
+        match lit {
+            Zval::Long(n) => {
+                h.update(&[1]);
+                h.update(&n.to_le_bytes());
+            }
+            Zval::Double(d) => {
+                h.update(&[2]);
+                h.update(&d.to_bits().to_le_bytes());
+            }
+            Zval::Bool(b) => {
+                h.update(&[3, *b as u8]);
+            }
+            Zval::Str(s) => {
+                h.update(&[4]);
+                h.update(&(s.len() as u32).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+            Zval::Null => h.update(&[5]),
+            _ => h.update(&[6]),
+        }
+    }
+    h.digest()
+}
+
+/// Runtime JIT diagnostics counters (printed when `PHPRS_JIT_STATS=1` or `--jit-stats`).
 #[derive(Default, Clone, Debug)]
 pub struct JitStats {
     pub funcs_compiled: u64,
     pub loops_compiled: u64,
+    pub cache_hits: u64,
     pub func_entries: u64,
     pub loop_osr_entries: u64,
     pub deopts: u64,
     pub fallbacks: u64,
 }
 
-/// Per-`Vm` Cranelift JIT module & compiler state (lazily allocated on first
-/// hot function or loop so cold scripts pay zero initialization cost).
+fn build_jit_module() -> Option<(JITModule, Context)> {
+    let mut flag_builder = settings::builder();
+    flag_builder.set("opt_level", "speed").ok()?;
+    flag_builder.set("use_colocated_libcalls", "false").ok()?;
+    let isa_builder = cranelift_native::builder().ok()?;
+    let isa = isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .ok()?;
+    let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    helpers::register_symbols(&mut builder);
+    let module = JITModule::new(builder);
+    let ctx = module.make_context();
+    Some((module, ctx))
+}
+
+/// Per-`Vm` Cranelift JIT module & compiler state (used for request-scoped
+/// object-specialized kernels and request-level statistics).
 pub struct JitRuntime {
     pub vm_id: u64,
     module: Option<JITModule>,
@@ -296,68 +429,95 @@ pub struct JitRuntime {
 impl JitRuntime {
     pub fn new(vm_id: u64) -> Option<Self> {
         let _pause = crate::mem::pause();
-        let mut flag_builder = settings::builder();
-        flag_builder.set("opt_level", "speed").ok()?;
-        // Cranelift JIT requires PIC off or default on some hosts; use_colocated_libcalls
-        // false keeps host symbol relocations safe on macOS arm64 & Linux x86_64.
-        flag_builder.set("use_colocated_libcalls", "false").ok()?;
-        let isa_builder = cranelift_native::builder().ok()?;
-        let isa = isa_builder
-            .finish(settings::Flags::new(flag_builder))
-            .ok()?;
-        let builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-        let module = JITModule::new(builder);
-        let ctx = module.make_context();
         let print_stats = std::env::var("PHPRS_JIT_STATS")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Some(Self {
             vm_id,
-            module: Some(module),
-            ctx: Some(ctx),
-            fb_ctx: Some(FunctionBuilderContext::new()),
+            module: None,
+            ctx: None,
+            fb_ctx: None,
             next_id: 0,
             stats: JitStats::default(),
             print_stats,
         })
     }
 
-    pub fn compile_function_plan(
+    fn ensure_local_module(
         &mut self,
-        oa: &OpArray,
-        plan: &analyze::FuncPlan,
-    ) -> Option<CompiledFunc> {
-        let _pause = crate::mem::pause();
-        let id = self.next_id;
-        self.next_id += 1;
-        let compiled = lower::compile_function(
+    ) -> Option<(&mut JITModule, &mut Context, &mut FunctionBuilderContext)> {
+        if self.module.is_none() {
+            let (module, ctx) = build_jit_module()?;
+            self.module = Some(module);
+            self.ctx = Some(ctx);
+            self.fb_ctx = Some(FunctionBuilderContext::new());
+        }
+        Some((
             self.module.as_mut()?,
             self.ctx.as_mut()?,
             self.fb_ctx.as_mut()?,
-            oa,
-            plan,
-            id,
-        )?;
+        ))
+    }
+
+    /// Compile a function plan: pure scalar/array plans go into the
+    /// thread-persistent worker cache so future requests on this thread reuse
+    /// them with 0 compile time; object-specialized plans stay request-local.
+    pub fn compile_or_get_function(
+        &mut self,
+        oa: &OpArray,
+        oa_fp: u64,
+        plan: &analyze::FuncPlan,
+    ) -> Option<Rc<CompiledFunc>> {
+        let _pause = crate::mem::pause();
+        if !plan.uses_objects {
+            let key = make_func_cache_key(oa_fp, &plan.param_tys);
+            if let Some(hit) = persistent_lookup_func(key) {
+                self.stats.cache_hits += 1;
+                return Some(hit);
+            }
+            if let Some(compiled) = persistent_compile_func(key, oa, plan) {
+                self.stats.funcs_compiled += 1;
+                return Some(compiled);
+            }
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let (module, ctx, fb_ctx) = self.ensure_local_module()?;
+        let compiled = Rc::new(lower::compile_function(module, ctx, fb_ctx, oa, plan, id)?);
         self.stats.funcs_compiled += 1;
         Some(compiled)
     }
 
-    pub fn compile_loop_plan(
+    /// Compile a loop plan: pure scalar/array loops go into the
+    /// thread-persistent worker cache; object-specialized loops stay request-local.
+    pub fn compile_or_get_loop(
         &mut self,
         oa: &OpArray,
+        oa_fp: u64,
         plan: &analyze::LoopPlan,
-    ) -> Option<CompiledLoop> {
+    ) -> Option<Rc<CompiledLoop>> {
         let _pause = crate::mem::pause();
+        if !plan.uses_objects {
+            let key = make_loop_cache_key(
+                oa_fp,
+                plan.header_ip,
+                plan.backedge_ip,
+                &plan.slots,
+                plan.live_in_mask,
+            );
+            if let Some(hit) = persistent_lookup_loop(key) {
+                self.stats.cache_hits += 1;
+                return Some(hit);
+            }
+            if let Some(compiled) = persistent_compile_loop(key, oa, plan) {
+                self.stats.loops_compiled += 1;
+                return Some(compiled);
+            }
+        }
         let id = self.next_id;
         self.next_id += 1;
-        let compiled = lower::compile_loop(
-            self.module.as_mut()?,
-            self.ctx.as_mut()?,
-            self.fb_ctx.as_mut()?,
-            oa,
-            plan,
-            id,
-        )?;
+        let (module, ctx, fb_ctx) = self.ensure_local_module()?;
+        let compiled = Rc::new(lower::compile_loop(module, ctx, fb_ctx, oa, plan, id)?);
         self.stats.loops_compiled += 1;
         Some(compiled)
     }
@@ -366,11 +526,16 @@ impl JitRuntime {
 impl Drop for JitRuntime {
     fn drop(&mut self) {
         let _pause = crate::mem::pause();
-        if self.print_stats && (self.stats.funcs_compiled > 0 || self.stats.loops_compiled > 0) {
+        if self.print_stats
+            && (self.stats.funcs_compiled > 0
+                || self.stats.loops_compiled > 0
+                || self.stats.cache_hits > 0)
+        {
             eprintln!(
-                "[php-rs jit] funcs_compiled={} loops_compiled={} func_entries={} loop_osr_entries={} deopts={} fallbacks={}",
+                "[php-rs jit] funcs_compiled={} loops_compiled={} cache_hits={} func_entries={} loop_osr_entries={} deopts={} fallbacks={}",
                 self.stats.funcs_compiled,
                 self.stats.loops_compiled,
+                self.stats.cache_hits,
                 self.stats.func_entries,
                 self.stats.loop_osr_entries,
                 self.stats.deopts,
@@ -381,6 +546,152 @@ impl Drop for JitRuntime {
         self.ctx.take();
         self.module.take();
     }
+}
+
+// ---- Thread-persistent worker JIT cache ---------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PersistentKey {
+    oa_fp: u64,
+    entry_tag: u64,
+    sig_hash: u64,
+}
+
+struct PersistentCache {
+    module: JITModule,
+    ctx: Context,
+    fb_ctx: FunctionBuilderContext,
+    next_id: u64,
+    funcs: HashMap<PersistentKey, Rc<CompiledFunc>>,
+    loops: HashMap<PersistentKey, Rc<CompiledLoop>>,
+}
+
+thread_local! {
+    static WORKER_JIT: RefCell<Option<PersistentCache>> = const { RefCell::new(None) };
+}
+
+fn make_func_cache_key(oa_fp: u64, param_tys: &[ValTy]) -> PersistentKey {
+    let mut h = Xxh3::new();
+    for &t in param_tys {
+        hash_val_ty(t, &mut h);
+    }
+    PersistentKey {
+        oa_fp,
+        entry_tag: 0,
+        sig_hash: h.digest(),
+    }
+}
+
+fn make_loop_cache_key(
+    oa_fp: u64,
+    header_ip: usize,
+    backedge_ip: usize,
+    slots: &[(u32, ValTy)],
+    live_in_mask: u64,
+) -> PersistentKey {
+    let mut h = Xxh3::new();
+    for (idx, &(php_slot, ty)) in slots.iter().enumerate() {
+        if (live_in_mask & (1u64 << idx)) != 0 {
+            h.update(&php_slot.to_le_bytes());
+            hash_val_ty(ty, &mut h);
+        }
+    }
+    let entry_tag = (1u64 << 63) | ((header_ip as u64) << 31) | (backedge_ip as u64);
+    PersistentKey {
+        oa_fp,
+        entry_tag,
+        sig_hash: h.digest(),
+    }
+}
+
+fn hash_val_ty(t: ValTy, h: &mut Xxh3) {
+    match t {
+        ValTy::Scalar(ScalarTy::Int) => h.update(&[1]),
+        ValTy::Scalar(ScalarTy::Float) => h.update(&[2]),
+        ValTy::Scalar(ScalarTy::Bool) => h.update(&[3]),
+        ValTy::PackedArr(ScalarTy::Int) => h.update(&[4]),
+        ValTy::PackedArr(ScalarTy::Float) => h.update(&[5]),
+        ValTy::PackedArr(ScalarTy::Bool) => h.update(&[6]),
+        ValTy::Obj(cid) => {
+            h.update(&[7]);
+            h.update(&cid.to_le_bytes());
+        }
+    }
+}
+
+fn ensure_persistent(slot: &mut Option<PersistentCache>) -> Option<&mut PersistentCache> {
+    if slot.is_none() {
+        let (module, ctx) = build_jit_module()?;
+        *slot = Some(PersistentCache {
+            module,
+            ctx,
+            fb_ctx: FunctionBuilderContext::new(),
+            next_id: 0,
+            funcs: HashMap::new(),
+            loops: HashMap::new(),
+        });
+    }
+    slot.as_mut()
+}
+
+fn persistent_lookup_func(key: PersistentKey) -> Option<Rc<CompiledFunc>> {
+    WORKER_JIT.with(|cell| cell.borrow().as_ref()?.funcs.get(&key).cloned())
+}
+
+fn persistent_lookup_loop(key: PersistentKey) -> Option<Rc<CompiledLoop>> {
+    WORKER_JIT.with(|cell| cell.borrow().as_ref()?.loops.get(&key).cloned())
+}
+
+fn persistent_compile_func(
+    key: PersistentKey,
+    oa: &OpArray,
+    plan: &analyze::FuncPlan,
+) -> Option<Rc<CompiledFunc>> {
+    WORKER_JIT.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let cache = ensure_persistent(&mut guard)?;
+        if cache.funcs.len() + cache.loops.len() >= MAX_PERSISTENT_CACHE_ENTRIES {
+            return None;
+        }
+        let id = cache.next_id;
+        cache.next_id += 1;
+        let compiled = Rc::new(lower::compile_function(
+            &mut cache.module,
+            &mut cache.ctx,
+            &mut cache.fb_ctx,
+            oa,
+            plan,
+            id,
+        )?);
+        cache.funcs.insert(key, compiled.clone());
+        Some(compiled)
+    })
+}
+
+fn persistent_compile_loop(
+    key: PersistentKey,
+    oa: &OpArray,
+    plan: &analyze::LoopPlan,
+) -> Option<Rc<CompiledLoop>> {
+    WORKER_JIT.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let cache = ensure_persistent(&mut guard)?;
+        if cache.funcs.len() + cache.loops.len() >= MAX_PERSISTENT_CACHE_ENTRIES {
+            return None;
+        }
+        let id = cache.next_id;
+        cache.next_id += 1;
+        let compiled = Rc::new(lower::compile_loop(
+            &mut cache.module,
+            &mut cache.ctx,
+            &mut cache.fb_ctx,
+            oa,
+            plan,
+            id,
+        )?);
+        cache.loops.insert(key, compiled.clone());
+        Some(compiled)
+    })
 }
 
 /// Allocate a fresh monotonic VM identifier for JIT cache scoping.

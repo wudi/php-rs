@@ -1,4 +1,4 @@
-//! VM runtime trampolines for Tier-1 JIT function calls and loop OSR.
+//! VM runtime trampolines for Tier-1 / Tier-2 JIT function calls and loop OSR.
 
 use std::rc::Rc;
 
@@ -12,7 +12,7 @@ use crate::zval::Zval;
 use super::{
     CompiledFunc, CompiledLoop, FUNC_JIT_THRESHOLD, FuncJitState, JitCtx, JitRuntime,
     LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS, STATUS_DEOPT,
-    STATUS_FALLBACK_ENTRY, STATUS_OK, ScalarTy,
+    STATUS_FALLBACK_ENTRY, STATUS_OK, ValTy,
 };
 
 /// Cap native recursive JIT call depth so deep/infinite recursion bails out
@@ -47,6 +47,7 @@ impl Vm {
         // 1. Lookup or increment hit count in per-OpArray loop cache.
         let mut compiled: Option<Rc<CompiledLoop>> = None;
         let mut should_compile = false;
+        let mut oa_fp = 0u64;
         {
             let mut jit = oa.jit.borrow_mut();
             jit.ensure_vm(self.jit_vm_id);
@@ -62,6 +63,7 @@ impl Vm {
                         entry.hits += 1;
                         if entry.hits >= LOOP_OSR_THRESHOLD {
                             should_compile = true;
+                            oa_fp = jit.fingerprint(oa);
                         } else {
                             return false;
                         }
@@ -79,15 +81,20 @@ impl Vm {
             }
         }
 
-        // 2. Analyze BEFORE constructing Cranelift JITRuntime, with PHP heap accounting paused.
+        // 2. Analyze BEFORE touching Cranelift, with PHP heap accounting paused.
         if should_compile {
             let _pause = crate::mem::pause();
-            let plan =
-                super::analyze::analyze_loop(oa, header_ip, backedge_ip, &self.frames[fi].slots);
+            let frame_scope = self.frames[fi].scope.as_ref().map(|c| c.id);
+            let plan = super::analyze::analyze_loop(
+                oa,
+                header_ip,
+                backedge_ip,
+                &self.frames[fi].slots,
+                frame_scope,
+            );
             let res = plan.and_then(|p| {
                 self.ensure_jit_runtime()
-                    .and_then(|rt| rt.compile_loop_plan(oa, &p))
-                    .map(Rc::new)
+                    .and_then(|rt| rt.compile_or_get_loop(oa, oa_fp, &p))
             });
 
             let mut jit = oa.jit.borrow_mut();
@@ -113,21 +120,58 @@ impl Vm {
             return false;
         };
 
-        // 3. Entry guard: unbox all live-in scalar slots and verify written slots aren't refs.
+        // 3. Entry guard: unbox live-in scalars, pin packed arrays (COW-separating written ones
+        // once before entering JIT), and verify live objects match expected ClassIds.
         let mut buf = [0i64; MAX_JIT_SLOTS];
         {
-            let slots = &self.frames[fi].slots;
+            let slots = &mut self.frames[fi].slots;
+            // Pre-verify all entry invariants before any COW separation!
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
                 let Some(val) = slots.get(php_slot as usize) else {
                     return false;
                 };
                 if (cl.live_in_mask & (1u64 << idx)) != 0 {
-                    let Some(raw) = ty.encode_zval(val) else {
-                        return false;
-                    };
-                    buf[idx] = raw;
+                    match ty {
+                        ValTy::Scalar(s) => {
+                            let Some(raw) = s.encode_zval(val) else {
+                                return false;
+                            };
+                            buf[idx] = raw;
+                        }
+                        ValTy::PackedArr(_) => {
+                            let Zval::Arr(rc) = val else {
+                                return false;
+                            };
+                            if !rc.is_packed() {
+                                return false;
+                            }
+                        }
+                        ValTy::Obj(expected_cid) => {
+                            let Zval::Obj(o) = val else {
+                                return false;
+                            };
+                            if o.ce().id != expected_cid {
+                                return false;
+                            }
+                            buf[idx] = (&**o as *const crate::object::ZObject) as usize as i64;
+                        }
+                    }
                 } else if (cl.written_mask & (1u64 << idx)) != 0 && val.is_ref() {
                     return false;
+                }
+            }
+            // Now populate array pointers (calling `Rc::make_mut` once for mutated arrays).
+            for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
+                if (cl.live_in_mask & (1u64 << idx)) != 0 && matches!(ty, ValTy::PackedArr(_)) {
+                    let Zval::Arr(rc) = &mut slots[php_slot as usize] else {
+                        return false;
+                    };
+                    let ptr = if (cl.arr_write_mask & (1u64 << idx)) != 0 {
+                        Rc::make_mut(rc) as *mut crate::array::ZArray as usize
+                    } else {
+                        Rc::as_ptr(rc) as usize
+                    };
+                    buf[idx] = ptr as i64;
                 }
             }
         }
@@ -138,8 +182,8 @@ impl Vm {
             self.timer.expired_flag_ptr(),
             0,
         );
-        // SAFETY: `buf` has space for `MAX_JIT_SLOTS` i64s (>= `cl.slots.len()`), and
-        // `ctx` is valid for the duration of the native call.
+        // SAFETY: `buf` has space for `MAX_JIT_SLOTS` i64s; all pinned `ZArray`/`ZObject`
+        // slots remain live and immovable in `self.frames[fi].slots` across the call.
         let target_ip = unsafe { (cl.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
 
         if let Some(rt) = self.jit_runtime.as_deref_mut() {
@@ -159,14 +203,16 @@ impl Vm {
         {
             let slots = &mut self.frames[fi].slots;
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
-                if (write_mask & (1u64 << idx)) != 0 {
-                    slots[php_slot as usize] = ty.decode_zval(buf[idx]);
+                if (write_mask & (1u64 << idx)) != 0
+                    && let ValTy::Scalar(s) = ty
+                {
+                    slots[php_slot as usize] = s.decode_zval(buf[idx]);
                 }
             }
         }
         self.frames[fi].ip = target_ip;
 
-        // 6. If deopt was triggered by timeout or async signal, deliver it immediately.
+        // 6. Deliver timeout or async signal immediately if it triggered deopt.
         if ctx.status == STATUS_DEOPT {
             if self.timer.armed() && self.timer.expired() {
                 let _ = self.timer_tick();
@@ -178,7 +224,7 @@ impl Vm {
         true
     }
 
-    /// Attempt whole-function Tier-1 JIT execution for a user function call.
+    /// Attempt whole-function Tier-1 / Tier-2 JIT execution for a user function call.
     /// Returns `Some(ret_opt)` if handled (matching `do_call`'s return value),
     /// or `None` to fall back cleanly to the interpreter.
     #[allow(clippy::too_many_arguments)]
@@ -192,7 +238,6 @@ impl Vm {
         oa: &Rc<OpArray>,
         call: &mut Call,
     ) -> Option<Option<Zval>> {
-        // Quick structural eligibility gate (all cheap integer/option checks).
         if call.is_ctor
             || call.this.is_some()
             || call.closure.is_some()
@@ -217,15 +262,20 @@ impl Vm {
             return None;
         }
 
-        // Check incoming argument scalar types (no refs/objects/strings/arrays).
-        let mut arg_tys = SmallVec::<[ScalarTy; 8]>::new();
+        // Whole-function JIT accepts Scalar and PackedArr arguments.
+        let mut arg_tys = SmallVec::<[ValTy; 8]>::new();
         for a in &call.args {
-            arg_tys.push(ScalarTy::from_zval(a)?);
+            let vt = ValTy::from_zval(a)?;
+            if matches!(vt, ValTy::Obj(_)) {
+                return None;
+            }
+            arg_tys.push(vt);
         }
 
         // 1. Lookup or profile in per-OpArray cache.
         let mut compiled: Option<Rc<CompiledFunc>> = None;
         let mut should_compile = false;
+        let mut oa_fp = 0u64;
         {
             let mut jit = oa.jit.borrow_mut();
             jit.ensure_vm(self.jit_vm_id);
@@ -241,6 +291,7 @@ impl Vm {
                     };
                     if jit.call_count >= threshold {
                         should_compile = true;
+                        oa_fp = jit.fingerprint(oa);
                     } else {
                         return None;
                     }
@@ -248,7 +299,7 @@ impl Vm {
             }
         }
 
-        // 2. Analyze BEFORE constructing Cranelift JITRuntime, with PHP heap accounting paused.
+        // 2. Analyze BEFORE touching Cranelift, with PHP heap accounting paused.
         if should_compile {
             let _pause = crate::mem::pause();
             let allow_self_call = func.scope.is_none()
@@ -260,8 +311,7 @@ impl Vm {
             let plan = super::analyze::analyze_function(oa, func, &arg_tys, allow_self_call);
             let res = plan.and_then(|p| {
                 self.ensure_jit_runtime()
-                    .and_then(|rt| rt.compile_function_plan(oa, &p))
-                    .map(Rc::new)
+                    .and_then(|rt| rt.compile_or_get_function(oa, oa_fp, &p))
             });
 
             let mut jit = oa.jit.borrow_mut();
@@ -282,7 +332,6 @@ impl Vm {
             return None;
         }
         if cf.is_recursive {
-            // Re-verify the global function table still resolves self-name to `func`.
             let still_self = func.scope.is_none()
                 && self
                     .functions
@@ -293,10 +342,29 @@ impl Vm {
             }
         }
 
-        // 3. Unbox arguments into stack buffer.
+        // 3. Unbox arguments / pin packed arrays (COW-separating any mutated array param).
         let mut buf = [0i64; MAX_JIT_SLOTS];
-        for (i, (a, &ty)) in call.args.iter().zip(cf.param_tys.iter()).enumerate() {
-            buf[i] = ty.encode_zval(a)?;
+        for (i, (a, &ty)) in call.args.iter_mut().zip(cf.param_tys.iter()).enumerate() {
+            match ty {
+                ValTy::Scalar(s) => {
+                    buf[i] = s.encode_zval(a)?;
+                }
+                ValTy::PackedArr(_) => {
+                    let Zval::Arr(rc) = a else {
+                        return None;
+                    };
+                    if !rc.is_packed() {
+                        return None;
+                    }
+                    let ptr = if (cf.arr_write_mask & (1u64 << i)) != 0 {
+                        Rc::make_mut(rc) as *mut crate::array::ZArray as usize
+                    } else {
+                        Rc::as_ptr(rc) as usize
+                    };
+                    buf[i] = ptr as i64;
+                }
+                ValTy::Obj(_) => return None,
+            }
         }
 
         // 4. Execute native function.
@@ -305,7 +373,8 @@ impl Vm {
             self.timer.expired_flag_ptr(),
             MAX_NATIVE_REC_DEPTH,
         );
-        // SAFETY: `buf` holds `MAX_JIT_SLOTS` i64 slots and `ctx` is live across the call.
+        // SAFETY: `buf` holds `MAX_JIT_SLOTS` i64s; `call.args` keeps any pinned `Rc<ZArray>`
+        // alive and immovable across the native call.
         let raw_ret = unsafe { (cf.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
 
         if let Some(rt) = self.jit_runtime.as_deref_mut() {
@@ -319,7 +388,6 @@ impl Vm {
 
         match ctx.status {
             STATUS_OK => {
-                // Consume scalar args (no destructors possible for scalars).
                 call.args.clear();
                 if self.timer.armed() && self.timer.expired() {
                     self.execution_timeout();
@@ -344,19 +412,18 @@ impl Vm {
                     Some(None)
                 }
             }
-            STATUS_FALLBACK_ENTRY => {
-                // Pure function with zero side effects: let the interpreter execute from entry.
-                None
-            }
+            STATUS_FALLBACK_ENTRY => None,
             STATUS_DEOPT => {
-                // Non-recursive leaf function deopted mid-body: materialize the PHP frame at
-                // `ctx.resume_ip` with exact spilled slots and let the VM resume seamlessly!
-                call.args.clear();
-                let mut slots = vec![Zval::Undef; oa.num_slots as usize];
+                // Move incoming args (including any live packed arrays) into the frame first,
+                // then overwrite valid scalar slots from `buf`.
+                let mut slots = std::mem::take(&mut call.args);
+                slots.resize_with(oa.num_slots as usize, || Zval::Undef);
                 let valid_mask = cf.valid_mask_for_ip(ctx.resume_ip);
                 for (idx, &(php_slot, ty)) in cf.slots.iter().enumerate() {
-                    if (valid_mask & (1u64 << idx)) != 0 {
-                        slots[php_slot as usize] = ty.decode_zval(buf[idx]);
+                    if (valid_mask & (1u64 << idx)) != 0
+                        && let ValTy::Scalar(s) = ty
+                    {
+                        slots[php_slot as usize] = s.decode_zval(buf[idx]);
                     }
                 }
                 let mut f = Frame::with_slots(func.clone(), Some(oa.clone()), slots);

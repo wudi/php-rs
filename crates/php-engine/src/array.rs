@@ -447,6 +447,42 @@ impl ZArray {
     pub fn len(&self) -> usize {
         self.n_live as usize
     }
+
+    /// Fast packed-array element read without key hashing or refcounting.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_packed_get(&self, idx: usize) -> Option<&Zval> {
+        if self.index.is_none() {
+            self.data.get(idx).map(|b| &b.val)
+        } else {
+            None
+        }
+    }
+
+    /// Fast packed-array element mutable slot for in-place scalar overwrite.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn jit_packed_get_mut(&mut self, idx: usize) -> Option<&mut Zval> {
+        if self.index.is_none() {
+            self.data.get_mut(idx).map(|b| &mut b.val)
+        } else {
+            None
+        }
+    }
+
+    /// Infer the scalar element type of a non-empty packed array from its first live slot.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_packed_sample_scalar(&self) -> Option<crate::jit::ScalarTy> {
+        if self.index.is_some() || self.n_live == 0 {
+            return None;
+        }
+        for b in &self.data {
+            if !b.val.is_undef() {
+                return crate::jit::ScalarTy::from_zval(&b.val);
+            }
+        }
+        None
+    }
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.n_live == 0

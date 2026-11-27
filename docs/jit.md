@@ -1,6 +1,11 @@
-# Cranelift Tier-1 Native JIT (`php-jit`)
+# Cranelift Tier-1 / Tier-2 Native JIT (`php-jit`)
 
-`php-rs` ships an embedded, pure-Rust **Cranelift Tier-1 native JIT compiler** (`crates/php-engine/src/jit/`) with **zero LLVM/C++ dependencies**. It compiles hot monomorphic scalar PHP functions (including direct native self-recursion) and hot scalar loop regions (via On-Stack Replacement on backward jumps) directly to native ARM64 / x86_64 machine code while preserving **100% byte-identical `php -n` semantics** through cold deoptimization stubs.
+`php-rs` ships an embedded, pure-Rust **Cranelift native JIT compiler** (`crates/php-engine/src/jit/`) with **zero LLVM/C++ dependencies**:
+
+- **Tier 1**: Compiles hot monomorphic scalar PHP functions (including direct register-ABI native self-recursion) and hot scalar loop regions (via On-Stack Replacement on backward jumps) directly to native ARM64 / x86_64 machine code.
+- **Tier 2**: Extends the type lattice (`ValTy::{Scalar, PackedArr, Obj}`) to accelerate **packed `ZArray` indexing** (`count()`, `$a[$i]`, `$a[$i] = $v`, `$a[$i] += $v`), **typed `ZObject` property fast paths** (`$c->v`, `$c->v = $x`, `$c->v += $d`, `$c->v++`), **monomorphic straight-line method inlining** inside hot loops (`$c->inc(1)`, `$c->get()`), and a **thread-persistent worker JIT cache** so worker/FPM threads never recompile pure scalar/array kernels across requests.
+
+All tiers preserve **100% byte-identical `php -n` semantics** through cold deoptimization stubs.
 
 ---
 
@@ -23,10 +28,11 @@ flowchart TD
 
 | Module | Responsibility |
 |---|---|
-| [`crates/php-engine/src/jit/mod.rs`](../crates/php-engine/src/jit/mod.rs) | `JitRuntime` (lazy per-`Vm` Cranelift `JITModule`), `JitCtx` C-ABI context struct, `OpArrayJit` O(1) cache scoped by `vm_id`, `JitStats`, and `PHPRS_JIT` / `PHPRS_JIT_STATS` env defaults. |
-| [`crates/php-engine/src/jit/analyze.rs`](../crates/php-engine/src/jit/analyze.rs) | Fixed-point monomorphic scalar abstract interpreter (`Uninit < {Int, Float, Bool} < Conflict`), definite-initialization bitmask analysis (`def_before`), loop-region extraction, and self-recursive call sequence matcher. |
-| [`crates/php-engine/src/jit/lower.rs`](../crates/php-engine/src/jit/lower.rs) | Cranelift `0.138` SSA code generator: unboxed `I64` / `F64` / `I8` registers, hardware overflow checks (`sadd_overflow`/`ssub_overflow`/`smul_overflow`), direct register-ABI native self-recursion, back-edge interrupt countdown polling, and cold deopt stubs. |
-| [`crates/php-engine/src/jit/runtime.rs`](../crates/php-engine/src/jit/runtime.rs) | `Vm::try_jit_loop` (OSR hook in `Vm::run_ops`) and `Vm::try_jit_function` (call hook in `Vm::do_call`), symmetric `mem::pause()` heap isolation, and frame materialization on mid-function deopt. |
+| [`crates/php-engine/src/jit/mod.rs`](../crates/php-engine/src/jit/mod.rs) | `JitRuntime`, thread-persistent `WORKER_JIT` cache keyed by `xxh3_64` `OpArray` fingerprint (for `!uses_objects` kernels), `JitCtx`, `OpArrayJit` O(1) cache scoped by `vm_id`, `JitStats`, and `PHPRS_JIT` / `PHPRS_JIT_STATS` env defaults. |
+| [`crates/php-engine/src/jit/helpers.rs`](../crates/php-engine/src/jit/helpers.rs) | Fast C-ABI helpers registered on `JITBuilder` for packed `ZArray` reads/writes/len (`phprs_jit_arr_*`) and typed `ZObject` slot reads/writes/checked-add (`phprs_jit_obj_*`). |
+| [`crates/php-engine/src/jit/analyze.rs`](../crates/php-engine/src/jit/analyze.rs) | Fixed-point Tier-2 `ValTy` abstract interpreter (`Scalar`, `PackedArr`, `Obj`), definite-initialization bitmask (`def_before`), loop-region extraction, self-call matcher, and monomorphic straight-line method inliner. |
+| [`crates/php-engine/src/jit/lower.rs`](../crates/php-engine/src/jit/lower.rs) | Cranelift `0.138` SSA code generator: unboxed `I64` / `F64` / `I8` / pointer registers, hardware overflow checks (`sadd_overflow`/`ssub_overflow`/`smul_overflow`), native self-recursion, inline method bodies, back-edge interrupt polling, and cold deopt stubs. |
+| [`crates/php-engine/src/jit/runtime.rs`](../crates/php-engine/src/jit/runtime.rs) | `Vm::try_jit_loop` (OSR hook in `Vm::run_ops`) and `Vm::try_jit_function` (call hook in `Vm::do_call`), pre-entry `Rc::make_mut` COW separation for mutated arrays, symmetric `mem::pause()` heap isolation, and frame materialization on mid-function deopt. |
 
 ---
 
@@ -64,7 +70,10 @@ Every operation that can diverge from raw machine instructions is explicitly gua
 | **`max_execution_time` & `pcntl` async signals** | Loop back-edges decrement a register countdown (`4096`) and poll `*ctx.timer_expired \| *ctx.pcntl_interrupt` (2 byte loads every 4,096 iterations). Recursive functions share `ctx.poll_countdown`. On signal/expiry, JIT deopts cleanly so timeout fatal messages and signal handlers match `php -n`. |
 | **Deep / Infinite recursion** | Recursive JIT caps native call depth (`512` frames) and returns `STATUS_FALLBACK_ENTRY`, letting the VM hit `zend.max_allowed_stack_size` / `MAX_FRAMES` with the exact PHP fatal error. |
 | **`memory_get_usage()` & `memory_limit` isolation** | Analysis runs **before** lazily creating `JitRuntime`, and all JIT metadata/Cranelift allocations and drops are wrapped in symmetric `crate::mem::pause()` guards so internal compiler memory never perturbs PHP request heap accounting. |
-| **Polymorphic calls & references** | Entry type-guards verify argument/slot `ScalarTy` and non-reference status; mismatched calls fall through to the interpreter with zero penalty. |
+| **Polymorphic calls & references** | Entry type-guards verify argument/slot `ValTy`, packed flag, `ClassId`, and non-reference status; mismatched calls fall through to the interpreter with zero penalty. |
+| **Packed array COW & heterogeneous elements** | Mutated arrays undergo `Rc::make_mut` once at JIT entry (preserving Copy-On-Write aliases). Out-of-bounds indices, holes, refs, or non-matching element types trigger `STATUS_DEOPT` so PHP emits exact warnings or type promotions. |
+| **Object hooks, readonly, lazy & typed `TypeError`** | Properties with hooks, `readonly`, virtual, lazy, frozen, or unset flags are rejected/deopted. Checked `phprs_jit_obj_add_int` never mutates on overflow, so inlined methods replay cleanly from `InitMethodCall` to promote untyped properties or throw `TypeError` on typed properties. |
+| **Cross-request worker cache safety** | Only `!uses_objects` kernels (pure scalar + packed array, zero request-local `ClassId`s) are stored in the thread-local persistent cache (capped at 512 entries); object-specialized kernels remain request-scoped in `Vm::jit_runtime`. |
 
 ---
 
@@ -126,16 +135,35 @@ All benchmarks execute inside PHP measured via `hrtime(true)` (median of 5 runs)
 | `float_mandel` | 14.58 ms | 150.40 ms | **1.71 ms** | **8.53× faster** | **88.0×** |
 | `count_primes_50k` | 5.51 ms | 72.30 ms | **1.23 ms** | **4.48× faster** | **58.8×** |
 
+### Tier-2 Kernels (Packed Arrays, Typed Object Properties, Method Inlining)
+
+| Kernel | Ref PHP 8.5 `-n` | `php-rs --no-jit` (Interp) | **`php-rs` Cranelift JIT2** | **JIT2 vs Ref PHP** | **JIT2 vs Interp** |
+|---|---:|---:|---:|---:|---:|
+| `arr_sum_1m` (packed `int[]` + `count()`) | 3.89 ms | 41.25 ms | **2.08 ms** | **1.87× faster** | **19.8×** |
+| `dot_500k` (packed `float[]` dot product) | 3.25 ms | 32.94 ms | **1.90 ms** | **1.71× faster** | **17.3×** |
+| `sieve_200k` (`array_fill` + read/write OSR) | 3.12 ms | 35.73 ms | **4.87 ms** | 1.56× slower (incl. alloc+compile) | **7.3×** |
+| `obj_prop_500k` (`$c->v += 1`) | 3.83 ms | 59.03 ms | **1.53 ms** | **2.50× faster** | **38.6×** |
+| `obj_method_500k` (`$c->inc(1)` inlined) | 8.03 ms | 120.53 ms | **1.56 ms** | **5.15× faster** | **77.3×** |
+| `obj_get_inc_500k` (`inc` + `get` inlined) | 13.36 ms | 221.12 ms | **2.40 ms** | **5.57× faster** | **92.1×** |
+
+### Worker Pool Throughput (`--workers 4`, 40× `fib(25) + mandel(120)`)
+
+| Mode | Wall Time | Throughput | Speedup |
+|---|---:|---:|---:|
+| `php-rs --no-jit --workers 4` | 1,122.1 ms | 35.6 req/s | 1.0× |
+| **`php-rs --workers 4` (Tier-2 JIT + Thread-Persistent Cache)** | **58.0 ms** | **689.9 req/s** | **19.4×** |
+
+*(With `--jit-stats --workers 1`, Request #1 compiles 6 functions + 1 loop; Requests #2..#4 report `funcs_compiled=0 loops_compiled=0 cache_hits=7`.)*
+
 ### Differential Parity Gate
-- `tests/cases/jit/*.php`: 4 dedicated differential suites covering scalar kernels, overflow promotion, division/modulo/shift/NaN deopts, polymorphic fallback, reference aliasing, and deep recursion.
+- `tests/cases/jit/*.php`: 6 dedicated differential suites covering scalar kernels, overflow promotion, division/modulo/shift/NaN deopts, polymorphic fallback, reference aliasing, deep recursion, packed arrays (COW, mixed types, OOB warnings), typed object properties, monomorphic method inlining, and PHP 8.4 property hooks.
 - `set_time_limit(1)` infinite-loop timeout inside JIT: byte-identical to `php -n`.
-- Full differential regression suite `tests/run.sh`: **`passed 1055, failed 0, skipped 0`** with JIT enabled by default.
+- Full differential regression suite `tests/run.sh`: **`passed 1057, failed 0, skipped 0`** with JIT enabled by default.
 
 ---
 
-## 7. Future Roadmap (Tier-2 JIT)
+## 7. Future Roadmap (Tier-3 JIT & Super Preload)
 
-- **Packed-array (`Vec<Zval>`) element loads/stores & `foreach` loops** inside JIT via inline bounds + packed-flag guards.
-- **Typed object property inline caches** (`$this->v += $d` -> direct slot load/store after class-id guard) to accelerate OOP hot loops like `Counter::inc`.
-- **Cross-function scalar inlining & direct calls** between JIT-compiled functions.
-- **Process-wide shared `JITModule` across worker/FPM threads** so long-lived worker pools compile each hot function once per process rather than once per VM.
+- **Cross-function scalar inlining & direct calls** between JIT-compiled user functions.
+- **Inline `foreach ($packed_arr as $k => $v)` loops** lowered directly to packed pointer iteration.
+- **Super Preload (`Arc<ClassMeta>` snapshots)**: share pre-linked class inheritance chains, method tables, and property slot layouts read-only across worker/FPM requests to slash framework boot latency.
