@@ -278,6 +278,62 @@ impl ZArray {
         result
     }
 
+    /// Copy a plain scalar without exporting a bucket borrow or PHP owner.
+    #[cfg(feature = "jit")]
+    pub(crate) fn is_dense_packed(&self) -> bool {
+        self.body.borrow().is_dense_packed()
+    }
+
+    /// Copy a plain scalar without exporting a bucket borrow or PHP owner.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_packed_get(&self, idx: usize) -> Option<Zval> {
+        let body = self.body.borrow();
+        if body.index.is_some() {
+            return None;
+        }
+        match &*body.data.get(idx)?.val {
+            Zval::Long(n) => Some(Zval::Long(*n)),
+            Zval::Double(d) => Some(Zval::Double(*d)),
+            Zval::Bool(b) => Some(Zval::Bool(*b)),
+            _ => None,
+        }
+    }
+
+    /// The caller separates the array owner before entering native code.
+    /// Only plain scalar/null slots can be replaced; immutable read versions
+    /// remain unchanged and no PHP payload is dropped under this borrow.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_packed_set_scalar(&self, idx: usize, value: Zval) -> bool {
+        if !matches!(value, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_)) {
+            return false;
+        }
+        let mut body = self.body.borrow_mut();
+        if body.index.is_some() {
+            return false;
+        }
+        let Some(bucket) = body.data.get_mut(idx) else {
+            return false;
+        };
+        if !matches!(
+            &*bucket.val,
+            Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
+        ) {
+            return false;
+        }
+        *bucket.val.exclusive_mut() = value;
+        true
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_packed_sample_scalar(&self) -> Option<crate::jit::ScalarTy> {
+        let body = self.body.borrow();
+        if body.index.is_some() || body.n_live == 0 {
+            return None;
+        }
+        let bucket = body.data.iter().find(|bucket| !bucket.val.is_undef())?;
+        crate::jit::ScalarTy::from_zval(&bucket.val)
+    }
+
     pub fn query_str<R>(&self, key: &[u8], query: impl FnOnce(&Zval) -> R) -> Option<R> {
         let mut query = Some(query);
         let result = self
@@ -797,5 +853,49 @@ impl ZArray {
     }
     pub fn set_hash_reset(&self, on: bool) {
         self.body.borrow().set_hash_reset(on);
+    }
+}
+
+#[cfg(all(test, feature = "jit"))]
+mod jit_tests {
+    use super::*;
+    use crate::jit::ScalarTy;
+    use crate::zval::ZRef;
+
+    #[test]
+    fn packed_scalar_updates_preserve_reads_and_reject_non_plain_slots() {
+        let _request = crate::RequestGuard::begin();
+        let reference = ZRef::new(Zval::Long(7));
+        let mut array = ZArray::from_list(vec![
+            Zval::Long(1),
+            Zval::Null,
+            Zval::Ref(reference.clone()),
+            Zval::Str(crate::zval::ZStr::from("held")),
+            Zval::Bool(true),
+        ]);
+        assert_eq!(array.jit_packed_sample_scalar(), Some(ScalarTy::Int));
+        let old = array.get_int(0).unwrap();
+        assert!(array.jit_packed_set_scalar(0, Zval::Long(2)));
+        assert!(matches!(&*old, Zval::Long(1)));
+        assert!(matches!(array.jit_packed_get(0), Some(Zval::Long(2))));
+        assert!(array.jit_packed_set_scalar(1, Zval::Double(1.5)));
+        assert!(!array.jit_packed_set_scalar(2, Zval::Long(8)));
+        assert!(!array.jit_packed_set_scalar(3, Zval::Bool(false)));
+        assert!(!array.jit_packed_set_scalar(5, Zval::Long(8)));
+        assert!(array.jit_packed_get(2).is_none());
+        assert_eq!(reference.refcount(), 2);
+        drop(old);
+        array.remove(&Key::Int(4));
+        assert!(!array.jit_packed_set_scalar(4, Zval::Bool(false)));
+        assert!(array.jit_packed_get(4).is_none());
+        array.set(Key::Str(crate::zval::ZStr::from("mixed")), Zval::Long(1));
+        assert!(array.jit_packed_get(0).is_none());
+        assert!(!array.jit_packed_set_scalar(0, Zval::Long(3)));
+        assert!(array.jit_packed_sample_scalar().is_none());
+        #[cfg(feature = "heap-accounting-shadow")]
+        {
+            let (owned, observed) = crate::mem::accounting_comparison();
+            assert_eq!(owned, observed);
+        }
     }
 }

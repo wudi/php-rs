@@ -98,6 +98,7 @@ CORPUS = (
     'functions/owned_generator_frames.php',
     'streams/owned_get_contents.php',
     'jit/owned_deopt_frames.php',
+    'jit/packed_arrays.php', 'jit/typed_objects_and_methods.php',
     'operators/checked_scalar_assign.php',
     'exceptions/owned_trace_prefix.php',
     'reflection/default_value_format.php', 'reflection/trait_aliases.php',

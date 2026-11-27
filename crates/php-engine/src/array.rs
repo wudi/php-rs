@@ -670,86 +670,6 @@ impl ArrayBody {
         self.n_live as usize
     }
 
-    /// Fast packed-array element read without key hashing or refcounting.
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn jit_packed_get(&self, idx: usize) -> Option<&Zval> {
-        if self.index.is_none() {
-            self.data.get(idx).map(|b| &b.val)
-        } else {
-            None
-        }
-    }
-
-    /// Fast packed-array element mutable slot for in-place scalar overwrite.
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn jit_packed_get_mut(&mut self, idx: usize) -> Option<&mut Zval> {
-        if self.index.is_none() {
-            self.data.get_mut(idx).map(|b| &mut b.val)
-        } else {
-            None
-        }
-    }
-
-    /// Fast dense-packed `$arr[] = v` append without hash lookup or conversion.
-    /// Returns `false` if the array is not dense-packed or `next_free` would overflow `i64::MAX`.
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn jit_packed_push(&mut self, v: Zval) -> bool {
-        let k = self.next_index();
-        if self.index.is_none() && k >= 0 && (k as usize) == self.data.len() && k < i64::MAX {
-            self.data.push(Bucket {
-                key: Key::Int(k),
-                val: v,
-            });
-            self.next_free = k + 1;
-            self.next_free_present = true;
-            self.n_live += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Checked integer sum over a packed `ZArray` (`array_sum`).
-    /// Returns `None` on non-packed array, non-int element, or signed `i64` overflow.
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn jit_packed_sum_int(&self) -> Option<i64> {
-        if self.index.is_some() {
-            return None;
-        }
-        let mut acc = 0i64;
-        for b in &self.data {
-            match &b.val {
-                Zval::Long(n) => acc = acc.checked_add(*n)?,
-                Zval::Undef => {}
-                _ => return None,
-            }
-        }
-        Some(acc)
-    }
-
-    /// Float sum over a non-empty packed `ZArray` (`array_sum`).
-    /// Empty arrays return `None` so the interpreter returns PHP's `int(0)`.
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn jit_packed_sum_float(&self) -> Option<f64> {
-        if self.index.is_some() || self.n_live == 0 {
-            return None;
-        }
-        let mut acc = 0.0f64;
-        for b in &self.data {
-            match &b.val {
-                Zval::Double(d) => acc += *d,
-                Zval::Undef => {}
-                _ => return None,
-            }
-        }
-        Some(acc)
-    }
-
     /// Precompute the internal string-key hash at JIT compile time.
     #[cfg(feature = "jit")]
     #[inline]
@@ -798,19 +718,6 @@ impl ArrayBody {
         self.index.is_none() && (self.n_live as usize) == self.data.len()
     }
 
-    /// Infer the scalar element type of a non-empty packed array from its first live slot.
-    #[cfg(feature = "jit")]
-    pub(crate) fn jit_packed_sample_scalar(&self) -> Option<crate::jit::ScalarTy> {
-        if self.index.is_some() || self.n_live == 0 {
-            return None;
-        }
-        for b in &self.data {
-            if !b.val.is_undef() {
-                return crate::jit::ScalarTy::from_zval(&b.val);
-            }
-        }
-        None
-    }
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.n_live == 0

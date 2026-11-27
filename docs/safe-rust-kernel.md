@@ -4117,6 +4117,81 @@ These results do not cover the subsequently added Tier-2 master, Linux, or an
 isolated performance comparison. Earlier checkpoint performance measurements
 must not be presented as measurements of this JIT-enabled binary.
 
+#### Checkpoint 49 follow-up: Tier-2 owner integration
+
+Master advanced to `63b88f06` while the Tier-1 gates ran. Its packed-array JIT
+requires a separate integration and verification. The first engine check after
+rebasing reports 17 errors: direct Rc operations do not accept ArrayHandle,
+raw bucket references do not match versioned ArraySlot storage, and the new
+array APIs landed on the internal body rather than the public guarded table.
+
+The integration retains opaque ArrayHandle COW/addresses and replaces borrowed
+bucket exports with scalar-only table operations. Reads copy only int/float/bool
+values inside a short body borrow. Writes reject holes, references and non-plain
+payloads before obtaining an exclusive version, then replace a scalar/null slot
+without dropping a PHP payload under the borrow. Retained read versions stay
+unchanged. The table/root modules keep their unsafe prohibition.
+
+Tier-2 deoptimization intentionally moves its incoming argument owner into the
+frame, including array parameters and earlier native writes; resizing uses the
+existing owner API with std's original growth behavior. Rebuilding all slots as
+Undef would lose these parameters. The regression fixture now exercises overflow
+in both an array-reading function and an array-writing function, with the
+caller-owned array checked after COW. A Rust test also retains an old scalar
+read across an update and checks rejected reference, string, hole, out-of-bounds
+and mixed-table operations.
+
+Verification must be repeated for this newer master before using its results:
+default/shadow engine and workspace tests, reduced-provider compilation, fresh
+runtime/release builds, differential cases, cached requests, actual JIT mode
+counters, and Linux native execution. The raw ZArray/ZObject and JitCtx helper
+boundaries remain explicit unfinished unsafe work; a C calling convention alone
+does not make a Rust ownership workaround exempt from this migration.
+
+The rebuilt Tier-2 macOS tree passes 311 shadow engine tests and 986 workspace
+tests (two ignored), the reduced-feature all-target check and all six independent
+frame-owner tests. The newly rebuilt minimal runtime actually executes the
+source-deleted bundle test. The release passes all 1121 local differential cases
+(zero failures/skips) and all 254 cross-request cache responses, including the
+new packed-array and typed-object fixtures.
+
+All seven JIT fixtures match the pinned reference in enabled/disabled modes.
+The expanded owned-frame fixture produces 212 identical bytes and records 87
+native function entries, five deoptimizations and 63 fallbacks. The packed-array
+fixture records two native function entries and 16 OSR entries; the typed-object
+fixture records 53 OSR entries. Thus their successful comparisons do not merely
+exercise interpreter fallback. The Rust runtime test additionally requires both
+new array functions to have compiled PackedArr parameters.
+
+Tier-2 macOS release SHA-256:
+`18888a0c64b58eb8a10024cb852a9c4047b25b2eafd11cae372adb1afda24593`;
+minimal runtime SHA-256:
+`6bc8c4300a7d1a9801b3289764d7135b5ff3d14521077b166690b0999bff34b7`.
+These new gates and captured outputs use `target/safe-kernel/stage49-tier2-*`;
+the earlier Tier-1 files remain separate. No isolated performance comparison is
+claimed for either new upstream baseline.
+
+Linux aarch64, using Rust 1.100.0, also passes all 311 optimized shadow engine
+tests, 254 cache responses, all seven JIT fixtures in both modes, and 33 focused
+operator/frame/reflection/generator/GC cases in both modes. The owned-frame
+fixture has the same 212-byte output and 87/5/63 native-entry/deopt/fallback
+counters on both systems. Linux release SHA-256:
+`3a67f7826c350bf69421c7c2c3ee6959bcd37fa8182a7d9caaa341f1d04ba7fa`.
+The copied artifact matches the container binary; macOS release/runtime hashes
+are checked again after all these runs. All eight final compiler/test logs are
+warning-free. Linux captures use `target/safe-kernel/stage49-linux-*`.
+The minimal runtime with its optional `jit` feature also passes a separate
+warning-free check. A final direct native/interpreter/reference probe matches
+all 212 bytes and exit status zero on both systems. The isolated test container
+is removed after artifact verification, retaining the Cargo/target cache volumes.
+
+These Linux checks are a focused integration gate, not a rerun of the earlier
+full PHPT, finite-memory-limit or performance matrices. This checkpoint preserves
+the completed safe table/slot interfaces and removes the two reintroduced
+unchecked accesses; it does not finish global allocator migration, call/frame
+control-buffer ownership, native-stack Fiber ownership, or the expanded JIT
+pointer/helper audit.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

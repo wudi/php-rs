@@ -12,14 +12,9 @@ use crate::vm::{Call, Frame, Vm, fflags};
 use crate::zval::{ZStr, Zval};
 
 use super::{
-    CompiledFunc, CompiledLoop, DEOPT_BREAKER_MIN_DEOPTS, DEOPT_BREAKER_RATIO, FUNC_JIT_THRESHOLD,
-    FuncSpecEntry, FuncSpecState, HybridJitState, JitCtx, JitIterBuf, JitRuntime,
-    LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_FUNC_SPECIALIZATIONS, MAX_JIT_SLOTS,
-    STATUS_DEOPT, STATUS_FALLBACK_ENTRY, STATUS_OK, ScopedStrPool, ValTy,
-    hybrid::{
-        HYBRID_JIT_THRESHOLD, HYBRID_LOOP_FUNC_THRESHOLD, HYBRID_MAX_OPS, HYBRID_MIN_OPS,
-        HybridEntryFn, is_hybrid_profitable,
-    },
+    CompiledFunc, CompiledLoop, FUNC_JIT_THRESHOLD, FuncJitState, JitCtx, JitIterBuf, JitRuntime,
+    JitStrPool, LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS, STATUS_DEOPT,
+    STATUS_FALLBACK_ENTRY, STATUS_OK, ValTy,
 };
 
 /// Cap native recursive JIT call depth so deep/infinite recursion bails out
@@ -37,191 +32,6 @@ impl Vm {
             self.jit_runtime = Some(Box::new(rt));
         }
         self.jit_runtime.as_deref_mut()
-    }
-
-    /// Zero-`RefCell` fast entry into an already-attached `PROCESS_JIT` Tier-11 Hybrid function.
-    #[inline(always)]
-    pub(crate) fn enter_hybrid_fast(
-        &mut self,
-        fi: usize,
-        oa: &Rc<OpArray>,
-        fn_addr: usize,
-    ) -> bool {
-        if self.const_expr_loc.is_some()
-            || self.main_finished
-            || self.delayed_oom.is_some()
-            || self.frames[fi].flags & (fflags::MAIN | fflags::ATTACHED) != 0
-            || self
-                .ini
-                .get(b"disable_functions".as_slice())
-                .is_some_and(|v| !v.is_empty())
-        {
-            return false;
-        }
-        // SAFETY: `fn_addr` came from `CompiledHybrid::entry_fn` pinned in `oa.jit` for this generation.
-        let f: HybridEntryFn = unsafe { std::mem::transmute(fn_addr) };
-        self.invoke_hybrid(fi, oa, f);
-        true
-    }
-
-    #[inline(always)]
-    fn invoke_hybrid(&mut self, fi: usize, oa: &Rc<OpArray>, f: HybridEntryFn) {
-        self.jit_hybrid_execs += 1;
-        let frame = &mut self.frames[fi];
-        let entry_ip = frame.ip;
-        let scope_id = frame.scope.as_ref().map_or(u32::MAX, |s| s.id);
-        let entry_and_scope = ((scope_id as u64) << 32) | (entry_ip as u64);
-        let this_ptr = frame
-            .this
-            .as_ref()
-            .map_or(std::ptr::null(), |o| &**o as *const crate::object::ZObject);
-        let slots_ptr = frame.slots.as_mut_ptr();
-        let lits_ptr = oa.literals.as_ptr();
-        let fast_props_ptr = oa.fast_prop_cache.as_ptr() as *const crate::opcode::FastPropSlot;
-        let oa_ptr: *const OpArray = &**oa;
-        let vm_ptr: *mut Vm = self;
-        // SAFETY: `slots_ptr` points to fixed-size `Frame::slots` (`oa.num_slots`), `oa` is
-        // pinned by our caller keeping `oa.literals`, `oa.fast_prop_cache`, and `f`'s code
-        // owner live across the call, and `frame.this` is immutable for frame `fi`'s lifetime.
-        unsafe {
-            f(
-                vm_ptr,
-                fi,
-                slots_ptr,
-                lits_ptr,
-                oa_ptr,
-                fast_props_ptr,
-                this_ptr,
-                entry_and_scope,
-            );
-        }
-    }
-
-    /// Attempt Tier-11 Hybrid JIT execution for a non-generator frame in `Vm::run_ops`.
-    /// Returns `true` if Hybrid JIT ran the frame until an exit/push/return/exception.
-    pub(crate) fn try_jit_hybrid(
-        &mut self,
-        fi: usize,
-        oa: &Rc<OpArray>,
-        force_compile: bool,
-    ) -> bool {
-        if oa.is_generator || oa.ops.len() < HYBRID_MIN_OPS || oa.ops.len() > HYBRID_MAX_OPS {
-            oa.hybrid_fast_fn.set(1);
-            return false;
-        }
-        if self.const_expr_loc.is_some()
-            || self.main_finished
-            || self.delayed_oom.is_some()
-            || self.frames[fi].flags & (fflags::MAIN | fflags::ATTACHED) != 0
-            || self
-                .ini
-                .get(b"disable_functions".as_slice())
-                .is_some_and(|v| !v.is_empty())
-        {
-            return false;
-        }
-
-        let mut entry_fn: Option<HybridEntryFn> = None;
-        let mut should_compile = false;
-        let mut oa_fp = 0u64;
-        let mut shared_attach_hit = false;
-        {
-            let mut jit = oa.jit.borrow_mut();
-            jit.ensure_vm(self.jit_vm_id);
-            match &jit.hybrid {
-                HybridJitState::Compiled(c) => {
-                    entry_fn = Some(c.entry_fn);
-                    if c.gen_id != 0 {
-                        oa.hybrid_fast_gen.set(c.gen_id);
-                        oa.hybrid_fast_fn.set(c.entry_fn as usize);
-                    }
-                }
-                HybridJitState::Unsupported => {
-                    oa.hybrid_fast_fn.set(1);
-                    return false;
-                }
-                HybridJitState::Unprofiled => {
-                    if jit.tier1_succeeded && !force_compile {
-                        return false;
-                    }
-                    let has_loop = jit.op_array_has_backedge(oa);
-                    jit.hybrid_hits = jit.hybrid_hits.saturating_add(1);
-                    // Cross-worker fast attach: if another worker already compiled this
-                    // OpArray into PROCESS_JIT, attach immediately on the first hit.
-                    if !force_compile && jit.hybrid_hits == 1 && super::has_shared_hybrids() {
-                        if !is_hybrid_profitable(oa, has_loop) {
-                            jit.hybrid = HybridJitState::Unsupported;
-                            oa.hybrid_fast_fn.set(1);
-                            return false;
-                        }
-                        let fp = jit.fingerprint(oa);
-                        if let Some(c) = super::lookup_shared_hybrid(fp) {
-                            entry_fn = Some(c.entry_fn);
-                            if c.gen_id != 0 {
-                                oa.hybrid_fast_gen.set(c.gen_id);
-                                oa.hybrid_fast_fn.set(c.entry_fn as usize);
-                            }
-                            jit.hybrid = HybridJitState::Compiled(c);
-                            shared_attach_hit = true;
-                        }
-                    }
-                    if entry_fn.is_none() {
-                        let threshold = if has_loop {
-                            HYBRID_LOOP_FUNC_THRESHOLD
-                        } else {
-                            HYBRID_JIT_THRESHOLD
-                        };
-                        if force_compile || jit.hybrid_hits >= threshold {
-                            if !is_hybrid_profitable(oa, has_loop) {
-                                jit.hybrid = HybridJitState::Unsupported;
-                                oa.hybrid_fast_fn.set(1);
-                                return false;
-                            }
-                            should_compile = true;
-                            oa_fp = jit.fingerprint(oa);
-                        } else {
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
-        if shared_attach_hit {
-            if let Some(rt) = self.jit_runtime.as_deref_mut() {
-                rt.stats.cache_hits += 1;
-            } else {
-                super::record_hybrid_cache_hit();
-            }
-        }
-
-        if should_compile {
-            let _pause = crate::mem::pause();
-            let res = self
-                .ensure_jit_runtime()
-                .and_then(|rt| rt.compile_or_get_hybrid(oa, oa_fp));
-            let mut jit = oa.jit.borrow_mut();
-            match res {
-                Some(c) => {
-                    entry_fn = Some(c.entry_fn);
-                    if c.gen_id != 0 {
-                        oa.hybrid_fast_gen.set(c.gen_id);
-                        oa.hybrid_fast_fn.set(c.entry_fn as usize);
-                    }
-                    jit.hybrid = HybridJitState::Compiled(c);
-                }
-                None => {
-                    jit.hybrid = HybridJitState::Unsupported;
-                    oa.hybrid_fast_fn.set(1);
-                    return false;
-                }
-            }
-        }
-
-        let Some(f) = entry_fn else {
-            return false;
-        };
-        self.invoke_hybrid(fi, oa, f);
-        true
     }
 
     /// Attempt Loop-Region OSR on a taken backward jump (`backedge_ip -> header_ip`).
@@ -248,10 +58,7 @@ impl Vm {
                 .find(|e| e.header_ip == header32 && e.backedge_ip == back32)
             {
                 match &entry.state {
-                    LoopJitState::Compiled(c) => {
-                        entry.execs = entry.execs.saturating_add(1);
-                        compiled = Some(c.clone());
-                    }
+                    LoopJitState::Compiled(c) => compiled = Some(c.clone()),
                     LoopJitState::Unsupported => return false,
                     LoopJitState::Profiling => {
                         entry.hits += 1;
@@ -269,8 +76,6 @@ impl Vm {
                     header_ip: header32,
                     backedge_ip: back32,
                     hits: 1,
-                    execs: 0,
-                    deopts: 0,
                     state: LoopJitState::Profiling,
                 });
                 return false;
@@ -309,14 +114,12 @@ impl Vm {
             {
                 match res {
                     Some(c) => {
-                        entry.execs = 1;
                         entry.state = LoopJitState::Compiled(c.clone());
                         compiled = Some(c);
                     }
                     None => {
                         entry.state = LoopJitState::Unsupported;
-                        drop(jit);
-                        return self.try_jit_hybrid(fi, oa, true);
+                        return false;
                     }
                 }
             }
@@ -336,10 +139,13 @@ impl Vm {
             .this
             .as_ref()
             .map_or(std::ptr::null(), |o| &**o as *const crate::object::ZObject);
-        let mut buf = std::mem::MaybeUninit::<[i64; MAX_JIT_SLOTS]>::uninit();
-        let buf_ptr = buf.as_mut_ptr() as *mut i64;
-        let mut str_pool = ScopedStrPool::new(cl.total_str_bufs);
-        let str_pool_ptr = str_pool.as_mut_ptr();
+        let mut buf = [0i64; MAX_JIT_SLOTS];
+        let mut str_pool = JitStrPool::new(cl.total_str_bufs);
+        let str_pool_ptr = if cl.total_str_bufs == 0 {
+            std::ptr::null_mut()
+        } else {
+            &mut str_pool as *mut JitStrPool
+        };
         let mut ctx = JitCtx::new(
             crate::builtins::pcntl::interrupt_flag_ptr(),
             self.timer.expired_flag_ptr(),
@@ -368,7 +174,7 @@ impl Vm {
                         return false;
                     }
                     ctx.iters[iid] = JitIterBuf {
-                        arr: Rc::as_ptr(arr),
+                        arr: crate::array::ArrayHandle::as_ptr(arr),
                         pos: *pos as i64,
                         len: arr.len() as i64,
                     };
@@ -389,7 +195,7 @@ impl Vm {
                             let Some(raw) = s.encode_zval(val) else {
                                 return false;
                             };
-                            unsafe { buf_ptr.add(idx).write(raw) };
+                            buf[idx] = raw;
                         }
                         ValTy::PackedArr(_) => {
                             let Zval::Arr(rc) = val else {
@@ -414,17 +220,13 @@ impl Vm {
                             if o.ce().id != expected_cid {
                                 return false;
                             }
-                            unsafe {
-                                buf_ptr
-                                    .add(idx)
-                                    .write((&**o as *const crate::object::ZObject) as usize as i64)
-                            };
+                            buf[idx] = (&**o as *const crate::object::ZObject) as usize as i64;
                         }
                         ValTy::Str => {
                             let Zval::Str(s) = val else {
                                 return false;
                             };
-                            unsafe { buf_ptr.add(idx).write(s.as_vec_ptr() as usize as i64) };
+                            buf[idx] = s.as_vec_ptr() as usize as i64;
                         }
                         ValTy::FeIter(_) => {}
                     }
@@ -432,6 +234,7 @@ impl Vm {
                     return false;
                 }
             }
+            // Separate mutated array owners before publishing their native views.
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
                 if (cl.live_in_mask & (1u64 << idx)) != 0
                     && matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr)
@@ -440,14 +243,15 @@ impl Vm {
                         return false;
                     };
                     let ptr = if (cl.arr_write_mask & (1u64 << idx)) != 0 {
-                        Rc::make_mut(rc) as *mut crate::array::ZArray as usize
+                        crate::array::ArrayHandle::make_mut(rc) as *mut crate::array::ZArray
+                            as usize
                     } else {
-                        Rc::as_ptr(rc) as usize
+                        crate::array::ArrayHandle::as_ptr(rc) as usize
                     };
-                    unsafe { buf_ptr.add(idx).write(ptr as i64) };
+                    buf[idx] = ptr as i64;
                 }
             }
-            // Seed exclusive mutable `ScopedStrPool` buffers for live-in `str_buf_slots` (zero-copy move when unique!).
+            // Seed exclusive mutable `JitStrPool` buffers for live-in `str_buf_slots` (zero-copy move when unique!).
             for (buf_id, &php_slot) in cl.str_buf_slots.iter().enumerate() {
                 if let Some(idx) = cl.slots.iter().position(|&(s, _)| s == php_slot)
                     && (cl.live_in_mask & (1u64 << idx)) != 0
@@ -465,20 +269,16 @@ impl Vm {
                         Zval::Str(s) => s.as_bytes().to_vec(),
                         _ => return false,
                     };
-                    *str_pool.buf_mut(buf_id) = vec;
-                    unsafe {
-                        buf_ptr
-                            .add(idx)
-                            .write(str_pool.buf_ptr(buf_id) as usize as i64)
-                    };
+                    str_pool.bufs[buf_id] = vec;
+                    buf[idx] = str_pool.buf_ptr(buf_id) as usize as i64;
                 }
             }
         }
 
         // 4. Execute native loop code.
-        // SAFETY: `buf_ptr` has space for `MAX_JIT_SLOTS` i64s; all pinned `ZArray`/`ZObject`/
+        // SAFETY: `buf` has space for `MAX_JIT_SLOTS` i64s; all pinned `ZArray`/`ZObject`/
         // `FeIter::Arr` handles remain live and immovable in `self.frames[fi]` across the call.
-        let target_ip = unsafe { (cl.entry_fn)(buf_ptr, &mut ctx) };
+        let target_ip = unsafe { (cl.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
 
         if let Some(rt) = self.jit_runtime.as_deref_mut() {
             rt.stats.loop_osr_entries += 1;
@@ -502,14 +302,14 @@ impl Vm {
             let mut moved_back: SmallVec<[usize; 4]> = SmallVec::new();
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
                 if (write_mask & (1u64 << idx)) != 0 && ty == ValTy::Str {
-                    let ptr = unsafe { buf_ptr.add(idx).read() } as usize as *const Vec<u8>;
+                    let ptr = buf[idx] as usize as *const Vec<u8>;
                     if !ptr.is_null() {
                         if let Some(buf_id) =
                             cl.str_buf_slots.iter().enumerate().find_map(|(bid, _)| {
                                 (str_pool.buf_ptr(bid) as *const Vec<u8> == ptr).then_some(bid)
                             })
                         {
-                            let owned = std::mem::take(str_pool.buf_mut(buf_id));
+                            let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
                             moved_back.push(buf_id);
                             str_writes.push((php_slot as usize, ZStr::new(owned)));
                         } else {
@@ -523,7 +323,7 @@ impl Vm {
             // Restore any live-in string slot moved into `str_pool` that wasn't part of `write_mask`.
             for &(_, php_slot, buf_id) in &moved_str_slots {
                 if !moved_back.contains(&buf_id) {
-                    let owned = std::mem::take(str_pool.buf_mut(buf_id));
+                    let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
                     str_writes.push((php_slot, ZStr::new(owned)));
                 }
             }
@@ -531,8 +331,7 @@ impl Vm {
                 if (write_mask & (1u64 << idx)) != 0
                     && let ValTy::Scalar(s) = ty
                 {
-                    frame.slots[php_slot as usize] =
-                        s.decode_zval(unsafe { buf_ptr.add(idx).read() });
+                    frame.slots[php_slot as usize] = s.decode_zval(buf[idx]);
                 }
             }
             for (php_slot, s) in str_writes {
@@ -570,31 +369,12 @@ impl Vm {
         }
         self.frames[fi].ip = target_ip;
 
-        // 6. Deliver timeout or async signal immediately if it triggered deopt;
-        //    otherwise feed the deopt-rate circuit breaker so hot pruned branches
-        //    stop paying frame-sync overhead.
+        // 6. Deliver timeout or async signal immediately if it triggered deopt.
         if ctx.status == STATUS_DEOPT {
             if self.timer.armed() && self.timer.expired() {
                 let _ = self.timer_tick();
             } else if crate::builtins::pcntl::interrupt_pending() {
                 crate::builtins::pcntl::dispatch_interrupt(self);
-            } else {
-                let mut jit = oa.jit.borrow_mut();
-                if let Some(entry) = jit
-                    .loops
-                    .iter_mut()
-                    .find(|e| e.header_ip == header32 && e.backedge_ip == back32)
-                {
-                    entry.deopts = entry.deopts.saturating_add(1);
-                    if entry.deopts >= DEOPT_BREAKER_MIN_DEOPTS
-                        && entry.deopts.saturating_mul(DEOPT_BREAKER_RATIO) > entry.execs
-                    {
-                        entry.state = LoopJitState::Unsupported;
-                        if let Some(flag) = &cl.deopt_blacklisted {
-                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                }
             }
         }
 
@@ -630,14 +410,12 @@ impl Vm {
                     | acc::VARIADIC
                     | acc::HAS_HOOKS)
                 != 0
-            || call.args.len() < func.required as usize
-            || call.args.len() > func.params.len()
+            || call.args.len() != func.params.len()
             || call.args.len() > 8
         {
             return None;
         }
 
-        let this_cid = call.this.as_ref().map(|o| o.ce().id);
         let mut arg_tys = SmallVec::<[ValTy; 8]>::new();
         for a in &call.args {
             let vt = ValTy::from_zval(a)?;
@@ -647,38 +425,29 @@ impl Vm {
             arg_tys.push(vt);
         }
 
-        // 1. Lookup or profile in per-OpArray polymorphic specialization cache.
+        // 1. Lookup or profile in per-OpArray cache.
         let mut compiled: Option<Arc<CompiledFunc>> = None;
         let mut should_compile = false;
         let mut oa_fp = 0u64;
         {
             let mut jit = oa.jit.borrow_mut();
             jit.ensure_vm(self.jit_vm_id);
-            if let Some(spec) = jit.func_specs.iter_mut().find(|s| {
-                s.this_class_id == this_cid && s.param_tys.as_slice() == arg_tys.as_slice()
-            }) {
-                match &spec.state {
-                    FuncSpecState::Compiled(c) => {
-                        spec.execs = spec.execs.saturating_add(1);
-                        compiled = Some(c.clone());
+            match &jit.func {
+                FuncJitState::Compiled(c) => compiled = Some(c.clone()),
+                FuncJitState::Unsupported => return None,
+                FuncJitState::Unprofiled => {
+                    jit.call_count += 1;
+                    let threshold = if jit.op_array_has_backedge(oa) {
+                        1
+                    } else {
+                        FUNC_JIT_THRESHOLD
+                    };
+                    if jit.call_count >= threshold {
+                        should_compile = true;
+                        oa_fp = jit.fingerprint(oa);
+                    } else {
+                        return None;
                     }
-                    FuncSpecState::Unsupported => return None,
-                }
-            } else {
-                if jit.func_specs.len() >= MAX_FUNC_SPECIALIZATIONS {
-                    return None;
-                }
-                jit.call_count = jit.call_count.saturating_add(1);
-                let threshold = if jit.op_array_has_backedge(oa) {
-                    1
-                } else {
-                    FUNC_JIT_THRESHOLD
-                };
-                if jit.call_count >= threshold {
-                    should_compile = true;
-                    oa_fp = jit.fingerprint(oa);
-                } else {
-                    return None;
                 }
             }
         }
@@ -713,32 +482,15 @@ impl Vm {
             });
 
             let mut jit = oa.jit.borrow_mut();
-            if jit.func_specs.len() < MAX_FUNC_SPECIALIZATIONS {
-                match res {
-                    Some(c) => {
-                        jit.tier1_succeeded = true;
-                        jit.func_specs.push(FuncSpecEntry {
-                            this_class_id: this_cid,
-                            param_tys: arg_tys.clone(),
-                            execs: 1,
-                            deopts: 0,
-                            state: FuncSpecState::Compiled(c.clone()),
-                        });
-                        compiled = Some(c);
-                    }
-                    None => {
-                        jit.func_specs.push(FuncSpecEntry {
-                            this_class_id: this_cid,
-                            param_tys: arg_tys.clone(),
-                            execs: 0,
-                            deopts: 0,
-                            state: FuncSpecState::Unsupported,
-                        });
-                        return None;
-                    }
+            match res {
+                Some(c) => {
+                    jit.func = FuncJitState::Compiled(c.clone());
+                    compiled = Some(c);
                 }
-            } else {
-                compiled = res;
+                None => {
+                    jit.func = FuncJitState::Unsupported;
+                    return None;
+                }
             }
         }
 
@@ -761,13 +513,11 @@ impl Vm {
         }
 
         // 3. Pre-verify all entry invariants before any COW separation.
-        let mut buf = std::mem::MaybeUninit::<[i64; MAX_JIT_SLOTS]>::uninit();
-        let buf_ptr = buf.as_mut_ptr() as *mut i64;
+        let mut buf = [0i64; MAX_JIT_SLOTS];
         for (i, (a, &ty)) in call.args.iter().zip(cf.param_tys.iter()).enumerate() {
             match ty {
                 ValTy::Scalar(s) => {
-                    let raw = s.encode_zval(a)?;
-                    unsafe { buf_ptr.add(i).write(raw) };
+                    buf[i] = s.encode_zval(a)?;
                 }
                 ValTy::PackedArr(_) => {
                     let Zval::Arr(rc) = a else {
@@ -789,7 +539,7 @@ impl Vm {
                     let Zval::Str(s) = a else {
                         return None;
                     };
-                    unsafe { buf_ptr.add(i).write(s.as_vec_ptr() as usize as i64) };
+                    buf[i] = s.as_vec_ptr() as usize as i64;
                 }
                 ValTy::Obj(expected_cid) => {
                     let Zval::Obj(o) = a else {
@@ -798,11 +548,7 @@ impl Vm {
                     if o.ce().id != expected_cid {
                         return None;
                     }
-                    unsafe {
-                        buf_ptr
-                            .add(i)
-                            .write((&**o as *const crate::object::ZObject) as usize as i64)
-                    };
+                    buf[i] = (&**o as *const crate::object::ZObject) as usize as i64;
                 }
                 ValTy::FeIter(_) => return None,
             }
@@ -813,29 +559,29 @@ impl Vm {
                     return None;
                 };
                 let ptr = if (cf.arr_write_mask & (1u64 << i)) != 0 {
-                    Rc::make_mut(rc) as *mut crate::array::ZArray as usize
+                    crate::array::ArrayHandle::make_mut(rc) as *mut crate::array::ZArray as usize
                 } else {
-                    Rc::as_ptr(rc) as usize
+                    crate::array::ArrayHandle::as_ptr(rc) as usize
                 };
-                unsafe { buf_ptr.add(i).write(ptr as i64) };
+                buf[i] = ptr as i64;
             }
         }
 
         // 4. Execute native function.
-        let mut str_pool = ScopedStrPool::new(cf.total_str_bufs);
+        let mut str_pool = JitStrPool::new(cf.total_str_bufs);
         for (buf_id, &php_slot) in cf.str_buf_slots.iter().enumerate() {
             if (php_slot as usize) < cf.param_tys.len()
                 && let Zval::Str(s) = &call.args[php_slot as usize]
             {
-                *str_pool.buf_mut(buf_id) = s.as_bytes().to_vec();
-                unsafe {
-                    buf_ptr
-                        .add(php_slot as usize)
-                        .write(str_pool.buf_ptr(buf_id) as usize as i64)
-                };
+                str_pool.bufs[buf_id] = s.as_bytes().to_vec();
+                buf[php_slot as usize] = str_pool.buf_ptr(buf_id) as usize as i64;
             }
         }
-        let str_pool_ptr = str_pool.as_mut_ptr();
+        let str_pool_ptr = if cf.total_str_bufs == 0 {
+            std::ptr::null_mut()
+        } else {
+            &mut str_pool as *mut JitStrPool
+        };
         let this_ptr = call
             .this
             .as_ref()
@@ -851,9 +597,9 @@ impl Vm {
         );
         ctx.class_ids = cf.class_ids;
         ctx.inlined_literals = cf.inlined_literals;
-        // SAFETY: `buf_ptr` holds `MAX_JIT_SLOTS` i64s; `call.args` and `call.this` keep any pinned
-        // `Rc<ZArray>`, `ZStr`, and `ZObject` handles alive and immovable across the native call.
-        let raw_ret = unsafe { (cf.entry_fn)(buf_ptr, &mut ctx) };
+        // SAFETY: `buf` holds `MAX_JIT_SLOTS` i64s; `call.args` and `call.this`
+        // retain the array, string and object owners through the native call.
+        let raw_ret = unsafe { (cf.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
 
         if let Some(rt) = self.jit_runtime.as_deref_mut() {
             rt.stats.func_entries += 1;
@@ -877,7 +623,7 @@ impl Vm {
                                 (str_pool.buf_ptr(bid) as *const Vec<u8> == ptr).then_some(bid)
                             })
                         {
-                            let owned = std::mem::take(str_pool.buf_mut(buf_id));
+                            let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
                             Zval::Str(ZStr::new(owned))
                         } else {
                             // SAFETY: `ptr` points to a live `ZStr` in `call.args` or `oa.literals`
@@ -911,39 +657,20 @@ impl Vm {
             }
             STATUS_FALLBACK_ENTRY => None,
             STATUS_DEOPT => {
-                // Feed the per-specialization deopt-rate circuit breaker for non-timer/signal deopts.
-                if !(self.timer.armed() && self.timer.expired())
-                    && !crate::builtins::pcntl::interrupt_pending()
-                {
-                    let mut jit = oa.jit.borrow_mut();
-                    if let Some(spec) = jit.func_specs.iter_mut().find(|s| {
-                        s.this_class_id == this_cid && s.param_tys.as_slice() == arg_tys.as_slice()
-                    }) {
-                        spec.deopts = spec.deopts.saturating_add(1);
-                        if spec.deopts >= DEOPT_BREAKER_MIN_DEOPTS
-                            && spec.deopts.saturating_mul(DEOPT_BREAKER_RATIO) > spec.execs
-                        {
-                            spec.state = FuncSpecState::Unsupported;
-                            if let Some(flag) = &cf.deopt_blacklisted {
-                                flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
                 let mut slots = std::mem::take(&mut call.args);
                 slots.resize_undef(oa.num_slots as usize);
                 let valid_mask = cf.valid_mask_for_ip(ctx.resume_ip);
                 let mut str_writes: SmallVec<[(usize, ZStr); 4]> = SmallVec::new();
                 for (idx, &(php_slot, ty)) in cf.slots.iter().enumerate() {
                     if (valid_mask & (1u64 << idx)) != 0 && ty == ValTy::Str {
-                        let ptr = unsafe { buf_ptr.add(idx).read() } as usize as *const Vec<u8>;
+                        let ptr = buf[idx] as usize as *const Vec<u8>;
                         if !ptr.is_null() {
                             if let Some(buf_id) =
                                 cf.str_buf_slots.iter().enumerate().find_map(|(bid, _)| {
                                     (str_pool.buf_ptr(bid) as *const Vec<u8> == ptr).then_some(bid)
                                 })
                             {
-                                let owned = std::mem::take(str_pool.buf_mut(buf_id));
+                                let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
                                 str_writes.push((php_slot as usize, ZStr::new(owned)));
                             } else {
                                 // SAFETY: `ptr` points to a live `ZStr` pinned in `slots` or `oa.literals`.
@@ -957,8 +684,7 @@ impl Vm {
                     if (valid_mask & (1u64 << idx)) != 0
                         && let ValTy::Scalar(s) = ty
                     {
-                        slots[php_slot as usize] =
-                            s.decode_zval(unsafe { buf_ptr.add(idx).read() });
+                        slots[php_slot as usize] = s.decode_zval(buf[idx]);
                     }
                 }
                 for (php_slot, s) in str_writes {
@@ -1019,7 +745,8 @@ impl Vm {
 
 #[cfg(test)]
 mod tests {
-    use crate::jit::JitStats;
+    use crate::func::FuncBody;
+    use crate::jit::{FuncJitState, JitStats, ValTy};
     use crate::{RequestGuard, Vm};
 
     fn run(enabled: bool) -> (Vec<u8>, JitStats) {
@@ -1034,6 +761,22 @@ mod tests {
             )),
             0
         );
+        if enabled {
+            for name in [
+                b"owned_array_sum".as_slice(),
+                b"owned_array_write".as_slice(),
+            ] {
+                let function = vm.functions.get(name).unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected a user function");
+                };
+                let jit = ops.jit.borrow();
+                let FuncJitState::Compiled(compiled) = &jit.func else {
+                    panic!("array regression must enter whole-function JIT: {name:?}");
+                };
+                assert!(matches!(compiled.param_tys[0], ValTy::PackedArr(_)));
+            }
+        }
         let stats = vm
             .jit_runtime
             .as_ref()

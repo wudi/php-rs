@@ -470,7 +470,7 @@ pub unsafe extern "C" fn phprs_jit_arr_get_int(
     if idx >= 0 {
         // SAFETY: `arr` is pinned for the duration of the JIT call.
         if let Some(Zval::Long(n)) = unsafe { (*arr).jit_packed_get(idx as usize) } {
-            return *n;
+            return n;
         }
     }
     // SAFETY: `ctx` is a valid stack-allocated `JitCtx`.
@@ -489,7 +489,7 @@ pub unsafe extern "C" fn phprs_jit_arr_get_float(
     if idx >= 0 {
         // SAFETY: `arr` is pinned for the duration of the JIT call.
         if let Some(Zval::Double(d)) = unsafe { (*arr).jit_packed_get(idx as usize) } {
-            return *d;
+            return d;
         }
     }
     // SAFETY: `ctx` is a valid stack-allocated `JitCtx`.
@@ -508,7 +508,7 @@ pub unsafe extern "C" fn phprs_jit_arr_get_bool(
     if idx >= 0 {
         // SAFETY: `arr` is pinned for the duration of the JIT call.
         if let Some(Zval::Bool(b)) = unsafe { (*arr).jit_packed_get(idx as usize) } {
-            return *b as u8;
+            return b as u8;
         }
     }
     // SAFETY: `ctx` is a valid stack-allocated `JitCtx`.
@@ -520,42 +520,27 @@ pub unsafe extern "C" fn phprs_jit_arr_get_bool(
 
 /// Overwrite packed `$arr[$idx] = Long(val)` in place (0 = ok, 1 = deopt).
 pub unsafe extern "C" fn phprs_jit_arr_set_int(arr: *mut ZArray, idx: i64, val: i64) -> u32 {
-    if idx >= 0 {
-        // SAFETY: caller separated the `Rc<ZArray>` via `Rc::make_mut` before entering JIT.
-        if let Some(slot) = unsafe { (*arr).jit_packed_get_mut(idx as usize) }
-            && is_plain_overwritable(slot)
-        {
-            *slot = Zval::Long(val);
-            return 0;
-        }
+    // SAFETY: the live array owner was COW-separated before native entry.
+    if idx >= 0 && unsafe { (*arr).jit_packed_set_scalar(idx as usize, Zval::Long(val)) } {
+        return 0;
     }
     1
 }
 
 /// Overwrite packed `$arr[$idx] = Double(val)` in place (0 = ok, 1 = deopt).
 pub unsafe extern "C" fn phprs_jit_arr_set_float(arr: *mut ZArray, idx: i64, val: f64) -> u32 {
-    if idx >= 0 {
-        // SAFETY: caller separated the `Rc<ZArray>` via `Rc::make_mut` before entering JIT.
-        if let Some(slot) = unsafe { (*arr).jit_packed_get_mut(idx as usize) }
-            && is_plain_overwritable(slot)
-        {
-            *slot = Zval::Double(val);
-            return 0;
-        }
+    // SAFETY: the live array owner was COW-separated before native entry.
+    if idx >= 0 && unsafe { (*arr).jit_packed_set_scalar(idx as usize, Zval::Double(val)) } {
+        return 0;
     }
     1
 }
 
 /// Overwrite packed `$arr[$idx] = Bool(val)` in place (0 = ok, 1 = deopt).
 pub unsafe extern "C" fn phprs_jit_arr_set_bool(arr: *mut ZArray, idx: i64, val: u8) -> u32 {
-    if idx >= 0 {
-        // SAFETY: caller separated the `Rc<ZArray>` via `Rc::make_mut` before entering JIT.
-        if let Some(slot) = unsafe { (*arr).jit_packed_get_mut(idx as usize) }
-            && is_plain_overwritable(slot)
-        {
-            *slot = Zval::Bool(val != 0);
-            return 0;
-        }
+    // SAFETY: the live array owner was COW-separated before native entry.
+    if idx >= 0 && unsafe { (*arr).jit_packed_set_scalar(idx as usize, Zval::Bool(val != 0)) } {
+        return 0;
     }
     1
 }

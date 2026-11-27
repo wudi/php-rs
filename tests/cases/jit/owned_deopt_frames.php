@@ -48,3 +48,25 @@ try {
     echo get_class($error), '|', $frame['function'], '|',
         gettype($frame['args'][1]), "\n";
 }
+
+// Deoptimization must retain array parameters and writes already made by JIT.
+function owned_array_sum(array $values) {
+    $sum = 0;
+    $count = count($values);
+    for ($i = 0; $i < $count; $i++) {
+        $sum += $values[$i];
+    }
+    return $sum;
+}
+
+function owned_array_write(array $values, int $count): int {
+    for ($i = 0; $i < $count; $i++) {
+        $values[$i] += 1;
+    }
+    return $values[$count - 1];
+}
+
+$source = array_fill(0, 80, 1);
+$source[64] = PHP_INT_MAX;
+var_dump(owned_array_sum($source));
+var_dump(owned_array_write($source, 80), $source[0], $source[64]);
