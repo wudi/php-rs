@@ -204,7 +204,10 @@ pub(crate) fn prepare_preload(
             st.script_path
         );
     }
-    let rc = std::rc::Rc::new(snap);
+    let rc = {
+        let _metadata = php_engine::mem::pause();
+        std::rc::Rc::new(snap)
+    };
     THREAD_PRELOAD.with(|cell| {
         *cell.borrow_mut() = Some((cur_gen, sapi, rc.clone()));
     });

@@ -1047,7 +1047,8 @@ impl OpArray {
     pub fn clear_fn_cache_if_dirty(&self) {
         if self.op_cache_dirty.replace(false) {
             for slot in &self.op_cache {
-                *slot.borrow_mut() = OpCache::Empty;
+                let old = slot.replace(OpCache::Empty);
+                drop(old);
             }
             for fp in &self.fast_prop_cache {
                 fp.set(FastPropSlot::EMPTY);

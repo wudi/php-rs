@@ -372,6 +372,7 @@ pub struct Vm {
     pub(crate) abandoning: bool,
     pub frames: Vec<Frame>,
     pub functions: HashMap<ZStr, Rc<Func>>,
+    pub(crate) preload_request: Option<Box<crate::preload::RequestState>>,
     /// user functions in declaration order (get_defined_functions)
     pub user_function_order: Vec<ZStr>,
     pub classes: HashMap<ZStr, Rc<ClassEntry>>,
@@ -767,6 +768,7 @@ impl Drop for Vm {
         self.timer.shutdown();
         crate::builtins::fiber::abandon_suspended(self);
         self.extension_states.close();
+        drop(self.preload_request.take());
     }
 }
 
@@ -808,6 +810,7 @@ impl Vm {
             abandoning: false,
             frames: Vec::new(),
             functions: HashMap::new(),
+            preload_request: None,
             user_function_order: Vec::new(),
             classes: HashMap::new(),
             linking: HashMap::new(),

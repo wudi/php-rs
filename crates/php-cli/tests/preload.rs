@@ -17,18 +17,51 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn php_rs_bin() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root");
-    let release = workspace_root.join("target/release/php-rs");
-    if release.is_file() {
-        release
-    } else {
-        PathBuf::from(env!("CARGO_BIN_EXE_php-rs"))
+#[test]
+fn super_preload_nested_static_functions_stay_request_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let preload = write_file(
+        dir.path(),
+        "nested-preload.php",
+        r#"<?php
+function preload_outer() {
+    function request_nested_counter() {
+        static $value = 0;
+        return ++$value;
     }
+}
+function preload_factory() {
+    return function () { static $value = 0; return ++$value; };
+}
+"#,
+    );
+    let request = write_file(
+        dir.path(),
+        "nested-request.php",
+        r#"<?php
+preload_outer();
+$closure = preload_factory();
+echo request_nested_counter(), ':', request_nested_counter(), ':',
+    $closure(), ':', $closure(), "\n";
+"#,
+    );
+    // Exercise the binary built for this test, including debug regression runs.
+    let output = Command::new(env!("CARGO_BIN_EXE_php-rs"))
+        .arg("--preload")
+        .arg(preload)
+        .args(["--workers", "1", "--run"])
+        .arg(&request)
+        .arg(&request)
+        .arg(&request)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"1:2:1:2\n1:2:1:2\n1:2:1:2\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+fn php_rs_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_php-rs"))
 }
 
 fn temp_dir(label: &str) -> PathBuf {

@@ -27,6 +27,8 @@
 //! - Symmetric `crate::mem::pause()` around snapshot allocation and drop so
 //!   PHP `memory_get_usage()` and `memory_limit` accounting stay exact.
 
+#![forbid(unsafe_code)]
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -35,6 +37,59 @@ use std::time::Instant;
 use crate::array::FastIndexMap as IndexMap;
 
 use crate::class::{ClassConst, ClassEntry, ClassId, Magic, PropInfo};
+
+/// Request-owned mutable function instances; shared code never owns their state.
+pub(crate) struct RequestState {
+    functions: HashMap<*const Func, Rc<Func>>,
+    op_arrays: Vec<Rc<OpArray>>,
+}
+
+impl RequestState {
+    pub(crate) fn declared_function(&self, function: Rc<Func>) -> Rc<Func> {
+        self.functions
+            .get(&Rc::as_ptr(&function))
+            .cloned()
+            .unwrap_or(function)
+    }
+}
+
+impl Drop for RequestState {
+    fn drop(&mut self) {
+        // Retire cached request targets before their VM/class arena disappears.
+        for ops in &self.op_arrays {
+            ops.clear_fn_cache_if_dirty();
+        }
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn shared_code_releases_cached_request_functions_before_vm_retirement() {
+        let _request = crate::RequestGuard::begin();
+        let mut vm = Vm::new();
+        let function = Rc::new((*vm.dummy_func()).clone());
+        let weak = Rc::downgrade(&function);
+        let mut ops = OpArray::default();
+        ops.fn_cache = vec![RefCell::new(Some(function.clone()))];
+        ops.fn_cache_dirty.set(true);
+        let ops = Rc::new(ops);
+        vm.preload_request = Some({
+            let _metadata = crate::mem::pause();
+            Box::new(RequestState {
+                functions: HashMap::new(),
+                op_arrays: vec![ops.clone()],
+            })
+        });
+        drop(function);
+        assert!(weak.upgrade().is_some());
+        drop(vm);
+        assert!(weak.upgrade().is_none());
+        assert!(ops.fn_cache[0].borrow().is_none());
+    }
+}
 use crate::constexpr::CExpr;
 use crate::func::Func;
 use crate::opcode::OpArray;
@@ -196,7 +251,7 @@ fn is_pure_immutable_depth(v: &Zval, depth: usize) -> bool {
         | Zval::Str(_) => true,
         Zval::Arr(a) => a
             .iter()
-            .all(|(_, elem)| is_pure_immutable_depth(elem, depth + 1)),
+            .all(|(_, elem)| is_pure_immutable_depth(&elem, depth + 1)),
         Zval::Obj(_) | Zval::Ref(_) | Zval::Resource(_) => false,
     }
 }
@@ -228,6 +283,16 @@ fn collect_op_arrays(
     out.push(oa.clone());
     for nested in &oa.funcs {
         collect_op_arrays_from_func(nested, seen, out);
+    }
+    for class in &oa.classes {
+        for method in &class.methods {
+            collect_op_arrays_from_func(method, seen, out);
+        }
+        for property in &class.props {
+            for hook in property.hooks.iter().flatten() {
+                collect_op_arrays_from_func(hook, seen, out);
+            }
+        }
     }
 }
 
@@ -758,6 +823,17 @@ impl Vm {
             HashMap::new()
         };
 
+        // Delayed named declarations live in shared OpArrays, not vm.functions
+        // yet. Give their static storage a request owner without declaring them.
+        // Real closures already construct independent ClosureData::statics.
+        for ops in &inner.op_arrays {
+            for nested in &ops.funcs {
+                if nested.flags & crate::func::acc::CLOSURE == 0 && func_has_statics(nested) {
+                    hydrate_func(nested, &mut func_remap);
+                }
+            }
+        }
+
         for &idx in &inner.topo_order {
             let PreloadClassItem::User(u) = &inner.classes[idx] else {
                 continue;
@@ -982,6 +1058,16 @@ impl Vm {
         if inner.index_eager_done {
             self.index_eager_done = true;
         }
+
+        self.preload_request = Some({
+            // This box and Rc list are solely ownership bookkeeping. Function
+            // instances and per-request PHP payloads were constructed above.
+            let _metadata = crate::mem::pause();
+            Box::new(RequestState {
+                functions: func_remap,
+                op_arrays: inner.op_arrays.clone(),
+            })
+        });
 
         Ok(started.elapsed().as_micros() as u64)
     }

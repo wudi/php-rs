@@ -99,6 +99,11 @@ impl Vm {
     }
 
     pub fn declare_function(&mut self, f: Rc<Func>) {
+        let f = if let Some(state) = &self.preload_request {
+            state.declared_function(f)
+        } else {
+            f
+        };
         let lc = f.name.to_ascii_lowercase();
         if self.functions.contains_key(&lc) || self.builtin_fns.contains_key(lc.as_bytes()) {
             let (file, _) = self.current_location();

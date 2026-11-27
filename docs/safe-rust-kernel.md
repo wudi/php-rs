@@ -4244,6 +4244,57 @@ Counting, other ordinary producers/control vectors, owned Fiber VM/yielder
 state and the expanded native-code pointer/helper audit still prevent claiming
 the overall goal complete.
 
+#### Checkpoint 49 follow-up: preload request ownership
+
+The next upstream integration is `e38b56ac` (optional Super Preload). Its new
+module now forbids unsafe and uses borrowed ArrayRead views rather than assuming
+raw bucket references. A regression test demonstrates that a delayed named
+function's static counter leaked across worker requests (1/2, then 3/4, then
+5/6); real closure instances already reset correctly. Request-owned function
+remapping now isolates those delayed declarations without rewriting shared code
+or declaring them early. The traversal includes nested class methods and hooks.
+The same request owner clears shared call caches before VM retirement; cache
+targets are released outside their RefCell borrow. An independent Weak<Func>
+test checks that retained shared code cannot keep a request function alive after
+its VM disappears. Only the bookkeeping box/list and persistent snapshot Rc
+wrapper are metadata-excluded; hydration's PHP payload work remains outside
+those scopes. Preload integration tests select Cargo's actual binary, avoiding
+stale artifacts and host executables in a cross-platform target directory.
+
+The rebase actually targeted `1c85c18e`, which also includes the following native
+`serve` commit. Its shared `-S` helper edits only widen crate visibility; the new
+server is explicitly selected and its worker messages contain bytes/scalars,
+not Vm/Zval/Rc state. New unsafe sites are pipe/poll/signal OS adapters, still
+subject to the final ABI audit. Its two integration tests also now select
+Cargo's binary. The first workspace attempt found their stale-release selection
+before startup; that failed log is preserved, and the gate now rebuilds release
+before running integration tests. The rerun passes 993 workspace tests (two
+ignored), all 312 shadow engine tests, reduced-provider checks, six frame-owner
+tests, four optimized preload tests and two optimized serve tests on macOS.
+
+The final release passes all 1123 local differential cases (zero failures/skips)
+and 260 cache responses on macOS. Linux aarch64 also passes 312 optimized shadow
+tests, all four optimized preload and two optimized serve tests, 260 cache
+responses, nine native/interpreter/reference JIT fixtures and 33 focused cases in
+both JIT modes. The manual owner/iterator probe matches 241 bytes and exit zero
+on both systems; three independent reference requests match the single-worker
+preload counter output `1:2` on every request. All thirteen final compiler/test
+logs are warning-free. Hashes are verified against saved artifacts and the
+container binary before removing the isolated container and retaining its caches.
+
+Final `1c85c18e` integration SHA-256:
+
+- macOS release: `d7dbb58d275ca8889e1321a5611c5567c0a62eea24371d1c7b8495d910c5c8db`.
+- minimal runtime: `792a80a9502e384296a8f24053395103db706df62ca5897d1b0af336815b8db6`.
+- Linux release: `d01e859b816166c6597dfe0e8fd2521d6b353771de32b14811b3df0bfa1b792c`.
+
+These captures use `target/safe-kernel/stage49-preload-*`; the failed nested
+counter probe and stale-serve attempt are retained alongside the successful
+reruns. No full PHPT, old finite-limit matrix or isolated performance comparison
+is claimed for this integration. The overall unsafe-free objective remains
+unfinished, including Counting, ordinary producer/control buffers, Fiber
+VM/yielder ownership and the new native-code helper/iterator pointer boundary.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin
