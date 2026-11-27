@@ -18,6 +18,8 @@
 //! *only* when `vm.task_queue.is_some()`, preserving 100% byte-identical
 //! `php -n` behavior for standard CLI invocations.
 
+#![forbid(unsafe_code)]
+
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::rc::Rc;
@@ -25,7 +27,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
+use crate::builtins::{arg, has_arg};
 use crate::constexpr::CExpr;
 use crate::func::{BuiltinFn, Func, FuncBody, ParamInfo, acc};
 use crate::shared_store::SharedVal;
@@ -1237,7 +1241,7 @@ fn require_queue(vm: &mut Vm) -> Option<Arc<TaskQueue>> {
 fn parse_dispatch_options(vm: &mut Vm, arr: &ZArray) -> Option<DispatchOptions> {
     let mut opts = DispatchOptions::default();
     for (k, v) in arr.iter() {
-        let Key::Str(ks) = k else {
+        let Key::Str(ks) = &*k else {
             continue;
         };
         let n = match v.deref() {
@@ -1304,11 +1308,11 @@ fn parse_dispatch_options(vm: &mut Vm, arr: &ZArray) -> Option<DispatchOptions> 
     Some(opts)
 }
 
-fn fn_task_dispatch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_task_dispatch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(queue) = require_queue(vm) else {
         return Zval::Null;
     };
-    let target = match args.first().map(Zval::deref) {
+    let target = match args.deref_value(0) {
         Some(Zval::Str(s)) => s.to_string_lossy(),
         _ => {
             vm.throw_error(
@@ -1333,8 +1337,8 @@ fn fn_task_dispatch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         return Zval::Null;
     }
 
-    let payload = match args.get(1) {
-        Some(v) => match SharedVal::from_zval(v) {
+    let payload = if has_arg(args, 1) {
+        match SharedVal::from_zval(&arg(args, 1)) {
             Ok(sv) => sv,
             Err(msg) => {
                 vm.throw_error(
@@ -1343,11 +1347,12 @@ fn fn_task_dispatch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
                 );
                 return Zval::Null;
             }
-        },
-        None => SharedVal::Null,
+        }
+    } else {
+        SharedVal::Null
     };
 
-    let opts = match args.get(2).map(Zval::deref) {
+    let opts = match args.deref_value(2) {
         Some(Zval::Arr(arr)) => match parse_dispatch_options(vm, &arr) {
             Some(o) => o,
             None => return Zval::Null,
@@ -1371,11 +1376,11 @@ fn fn_task_dispatch(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     }
 }
 
-fn fn_task_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_task_status(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(queue) = require_queue(vm) else {
         return Zval::Null;
     };
-    let id = match args.first().map(Zval::deref) {
+    let id = match args.deref_value(0) {
         Some(Zval::Long(n)) if n > 0 => n as u64,
         _ => return Zval::Null,
     };
@@ -1414,11 +1419,11 @@ fn fn_task_status(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(arr)
 }
 
-fn fn_task_await(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_task_await(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(queue) = require_queue(vm) else {
         return Zval::Null;
     };
-    let id = match args.first().map(Zval::deref) {
+    let id = match args.deref_value(0) {
         Some(Zval::Long(n)) if n > 0 => n as u64,
         _ => {
             vm.throw_error(
@@ -1428,7 +1433,7 @@ fn fn_task_await(vm: &mut Vm, args: &mut [Zval]) -> Zval {
             return Zval::Null;
         }
     };
-    let timeout_ms = match args.get(1).map(Zval::deref) {
+    let timeout_ms = match args.deref_value(1) {
         Some(Zval::Long(n)) if n >= 0 => n as u64,
         None => 5000,
         _ => {
@@ -1440,11 +1445,9 @@ fn fn_task_await(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
     };
 
-    let timer_ptr = vm.timer.expired_flag_ptr();
     let timer_armed = vm.timer.armed();
     let res = queue.await_task(id, Duration::from_millis(timeout_ms), || {
-        // SAFETY: `timer_ptr` points to a valid AtomicBool on `vm.timer` or static false.
-        timer_armed && unsafe { (*timer_ptr).load(Ordering::Relaxed) }
+        timer_armed && vm.timer.expired()
     });
     if timer_armed && vm.timer.expired() {
         vm.execution_timeout();
@@ -1488,32 +1491,32 @@ fn fn_task_await(vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::arr(arr)
 }
 
-fn fn_task_cancel(vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_task_cancel(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(queue) = require_queue(vm) else {
         return Zval::Bool(false);
     };
-    let id = match args.first().map(Zval::deref) {
+    let id = match args.deref_value(0) {
         Some(Zval::Long(n)) if n > 0 => n as u64,
         _ => return Zval::Bool(false),
     };
     Zval::Bool(queue.cancel(id))
 }
 
-fn fn_task_payload(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn fn_task_payload(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     match &vm.current_task {
         Some((_, payload)) => payload.to_zval(),
         None => Zval::Null,
     }
 }
 
-fn fn_task_id(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn fn_task_id(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     match &vm.current_task {
         Some((id, _)) => Zval::Long(*id as i64),
         None => Zval::Null,
     }
 }
 
-fn fn_task_stats(vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn fn_task_stats(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(queue) = require_queue(vm) else {
         return Zval::Null;
     };

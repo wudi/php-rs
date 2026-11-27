@@ -23,17 +23,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn php_rs_bin() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root");
-    let release = workspace_root.join("target/release/php-rs");
-    if release.is_file() {
-        release
-    } else {
-        PathBuf::from(env!("CARGO_BIN_EXE_php-rs"))
-    }
+    PathBuf::from(env!("CARGO_BIN_EXE_php-rs"))
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -572,4 +562,35 @@ if ($act === 'add_slow') {
     let status = child.wait().expect("wait serve");
     assert!(status.success(), "serve exited with {status}");
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn awaiting_a_delayed_task_obeys_the_request_execution_timer() {
+    let dir = temp_dir("await_timer");
+    let job = write_file(&dir, "job.php", "<?php return 42;");
+    let main = write_file(
+        &dir,
+        "main.php",
+        &format!(
+            "<?php $id = phprs_task_dispatch('{}', null, ['delay_ms' => 5000]); phprs_task_await($id, 10000); echo 'unexpected completion';",
+            job.display()
+        ),
+    );
+    let output = Command::new(php_rs_bin())
+        .args(["-n", "-d", "max_execution_time=1", "--tasks"])
+        .arg(main)
+        .output()
+        .expect("run task await timer");
+    assert_eq!(output.status.code(), Some(255), "{output:?}");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("Maximum execution time of 1 second exceeded"),
+        "{text}"
+    );
+    assert!(!text.contains("unexpected completion"), "{text}");
+    let _ = fs::remove_dir_all(dir);
 }
