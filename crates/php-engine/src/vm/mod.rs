@@ -7,6 +7,8 @@ pub mod closure;
 pub mod consteval;
 pub mod errors;
 pub mod execute;
+#[cfg(test)]
+mod fiber_activation_prototype;
 pub mod fmt;
 pub mod frame_owner;
 pub mod gc;

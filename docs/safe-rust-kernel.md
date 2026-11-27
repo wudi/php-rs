@@ -5060,6 +5060,35 @@ stack/error-reporting restoration and all C callback captures. In particular,
 foreign callbacks must reach the currently active wrapper and reject an inactive
 one; do not assume a pointer captured by an earlier foreign call stays active.
 
+Checkpoint 63 adds a test-only executable prototype using the real Vm as the
+owned state. The active stack owns Box<Vm>, a transfer packet moves it through
+corosensei's safe API, and the child wrapper borrows its Yielder directly.
+Suspended wrappers own no VM. A request-local recovery cell returns the state
+during a running child's unwind, while force-unwinding a suspended child
+does not use the cell. Tests resume a child after its original resumer
+finishes, observe active/inactive wrapper tokens, and recover or cancel after
+panic. The prototype does not execute PHP as part of a coroutine or prove C
+callback aliasing. Production Fiber still uses its original raw transfer.
+
+Native ABI registration now obtains the request ID and current argument-store
+identity from the incoming Rust borrow, before creating the pointer for the
+foreign callback. The actual foreign callback still uses the existing context
+validation, including rejecting busy handles and matching the top frame on
+out-of-order resumes. The next integration must also reject an inactive
+wrapper before touching its frame stack. A token can provide that check, but
+the production request container and adapters still need to carry and preserve
+the activation lifetime.
+
+On macOS, 343 heap-shadow tests and 1036 workspace tests pass (two ignored).
+The eight optimized native CLI tests pass. The workspace also exercises the
+engine's eighteen native C tests, including out-of-order Fiber resumption and
+abandoned stacks. All 1135 CLI differential cases, 15 focused fixtures in both
+modes, and 284 HTTP responses match the pinned PHP reference. The optimized
+build and reduced feature check have zero warnings. Linux passes 343 optimized
+heap-shadow tests, eighteen optimized engine C tests, eight optimized native
+CLI tests, the same fifteen focused fixtures, and 284 HTTP responses. Linux
+compiler logs have zero warnings.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

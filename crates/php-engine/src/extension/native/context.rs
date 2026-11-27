@@ -79,7 +79,7 @@ impl Context {
         }
     }
     pub fn request(
-        vm: &mut Vm,
+        vm: &Vm,
         module: &'static NativeModule,
         data: Option<(Rc<RequestState>, Rc<Request>)>,
         args: ArgumentValues,
@@ -99,7 +99,7 @@ impl Context {
             (Some(state), Some(request))
         });
         Self {
-            vm,
+            vm: std::ptr::null_mut(),
             process: std::ptr::null(),
             module,
             state,
@@ -211,22 +211,29 @@ struct Active {
     busy: bool,
 }
 
-pub(super) fn invoke(context: &mut Context, operation: impl FnOnce(Env) -> Status) -> Status {
+pub(super) fn invoke(
+    context: &mut Context,
+    vm: Option<&mut Vm>,
+    operation: impl FnOnce(Env) -> Status,
+) -> Status {
     let Ok(id) = identity() else {
         return HOST_FAILURE;
     };
-    // The argument store's opaque identity follows its frame across suspended
-    // fibres. Preserve the existing zero-argument buffer reservation/accounting;
-    // unlike a TLS stack position the store identifies out-of-order resumes.
-    let frame = if context.vm.is_null() {
-        None
-    } else {
-        unsafe { &mut *context.vm }.frames.last_mut().map(|frame| {
+    // Bind a request while the caller can still lend the VM directly. The
+    // argument store identity validates callbacks across out-of-order resumes.
+    // Preserve the previous zero-argument reservation and its accounting.
+    let (owner, frame) = if let Some(vm) = vm {
+        let frame = vm.frames.last_mut().map(|frame| {
             if frame.args.capacity() == 0 {
                 frame.args.reserve_exact(1);
             }
-            (context.vm, frame.args.identity())
-        })
+            frame.args.identity()
+        });
+        let owner = vm.request_identity;
+        context.vm = std::ptr::from_mut(vm);
+        (owner, frame.map(|key| (context.vm, key)))
+    } else {
+        (0, None)
     };
     struct Scope(Env);
     impl Drop for Scope {
@@ -239,11 +246,7 @@ pub(super) fn invoke(context: &mut Context, operation: impl FnOnce(Env) -> Statu
         .try_with(|active| {
             active.borrow_mut().push(Active {
                 id,
-                owner: if context.vm.is_null() {
-                    0
-                } else {
-                    unsafe { &*context.vm }.request_identity
-                },
+                owner,
                 context,
                 frame,
                 busy: false,
@@ -251,11 +254,13 @@ pub(super) fn invoke(context: &mut Context, operation: impl FnOnce(Env) -> Statu
         })
         .is_err()
     {
+        context.vm = std::ptr::null_mut();
         return INVALID_CONTEXT;
     }
     let scope = Scope(id);
     let status = operation(id);
     drop(scope);
+    context.vm = std::ptr::null_mut();
     if context.poisoned {
         HOST_FAILURE
     } else {
@@ -964,7 +969,7 @@ mod tests {
             module: &registry.definitions()[0],
         };
         let mut context = Context::process(module, &process);
-        let status = invoke(&mut context, |env| {
+        let status = invoke(&mut context, None, |env| {
             assert_eq!(panicking_api(env), HOST_FAILURE);
             let mut value = 0;
             assert_eq!(make_null(env, &mut value), HOST_FAILURE);

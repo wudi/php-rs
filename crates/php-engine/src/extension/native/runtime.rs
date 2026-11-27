@@ -70,7 +70,7 @@ pub(crate) fn initialize_process(
     };
     if let Some(initialize) = module.process_initialize {
         let mut context = context::Context::process(module, ctx);
-        let status = context::invoke(&mut context, |env| unsafe {
+        let status = context::invoke(&mut context, None, |env| unsafe {
             initialize(env, &mut data.pointer)
         });
         if status != abi::OK {
@@ -119,7 +119,7 @@ pub(crate) fn start_request(vm: &mut Vm, module: &'static NativeModule) -> Resul
             ArgumentValues::default(),
             context::Phase::Request,
         );
-        let status = context::invoke(&mut context, |env| unsafe {
+        let status = context::invoke(&mut context, Some(vm), |env| unsafe {
             initialize(env, data.pointer.as_ptr())
         });
         if status != abi::OK {
@@ -147,7 +147,7 @@ pub(crate) fn shutdown_request(vm: &mut Vm, module: &'static NativeModule, post:
         ArgumentValues::default(),
         context::Phase::Cleanup,
     );
-    let status = context::invoke(&mut context, |env| unsafe { callback(env) });
+    let status = context::invoke(&mut context, Some(vm), |env| unsafe { callback(env) });
     report_status(vm, module, status);
 }
 fn report_status(vm: &mut Vm, module: &NativeModule, status: u32) {
@@ -192,7 +192,7 @@ pub(crate) fn dispatch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         args.to_values(),
         context::Phase::Function,
     );
-    let status = context::invoke(&mut context, |env| unsafe { callback(env) });
+    let status = context::invoke(&mut context, Some(vm), |env| unsafe { callback(env) });
     let value = context.return_value.take().unwrap_or(Zval::Null);
     report_status(vm, module, status);
     value
@@ -322,7 +322,7 @@ pub(super) fn modify_ini(
         IniStage::Restore => 2,
         IniStage::Shutdown => 3,
     };
-    context::invoke(&mut context, |env| unsafe {
+    context::invoke(&mut context, Some(vm), |env| unsafe {
         callback(
             env,
             abi::Bytes {
