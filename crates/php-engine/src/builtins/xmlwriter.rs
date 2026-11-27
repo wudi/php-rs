@@ -75,7 +75,7 @@ unsafe extern "C" fn out_write(ctx: *mut c_void, buffer: *const c_char, len: c_i
             // libxml also flushes while the writer is freed; with no
             // interpreter to run the stream's filters, drop the tail
             let Some(p) = xmlrw::cb_vm() else { return len };
-            let vm = unsafe { &mut *p };
+            let vm = unsafe { &mut *p.cast::<Vm<'_>>() };
             let Some(mut s) = stream_of_resource(vm, r) else {
                 return -1;
             };

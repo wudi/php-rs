@@ -296,13 +296,13 @@ pub(crate) fn save_to_stream(
         // a buffered single write, upgrade if a wrapper observes chunking
         return stream.write(&save(doc, root), vm);
     }
-    struct StreamSink<'a> {
-        vm: &'a mut crate::vm::Vm,
+    struct StreamSink<'a, 'stack> {
+        vm: &'a mut crate::vm::Vm<'stack>,
         stream: &'a mut crate::resource::Stream,
         written: usize,
         failed: bool,
     }
-    impl Sink for StreamSink<'_> {
+    impl Sink for StreamSink<'_, '_> {
         fn write(&mut self, bytes: &[u8]) {
             // the UTF-8 fast path drops empty pieces and stops at the first
             // failed write

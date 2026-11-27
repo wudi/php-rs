@@ -72,7 +72,7 @@ fn arg_separator(vm: &Vm) -> Vec<u8> {
 }
 
 /// The scanner for the session context, or the output one.
-pub fn scanner(vm: &mut Vm, is_session: bool) -> &mut Scanner {
+pub fn scanner<'a>(vm: &'a mut Vm<'_>, is_session: bool) -> &'a mut Scanner {
     if is_session {
         &mut vm.ext.session_scanner
     } else {

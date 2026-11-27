@@ -41,7 +41,7 @@ impl std::fmt::Display for RequestExit {
 impl std::error::Error for RequestExit {}
 
 pub(super) struct Session {
-    vm: Box<Vm>,
+    vm: Box<Vm<'static>>,
     services: Rc<script_services::Context>,
     inventory: Option<(Option<Vec<u8>>, bool)>,
     quiet: bool,

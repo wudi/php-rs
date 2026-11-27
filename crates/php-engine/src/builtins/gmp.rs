@@ -2285,7 +2285,7 @@ fn gmp_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Str(ZStr::from(mpz_export(&n, count, order, size, endian)))
 }
 
-fn random_state(vm: &mut Vm) -> &mut RandState {
+fn random_state<'a>(vm: &'a mut Vm<'_>) -> &'a mut RandState {
     &mut vm.ext.gmp_rand
 }
 

@@ -108,14 +108,14 @@ pub fn ini_compiled_default(name: &[u8]) -> Option<&'static str> {
 
 // ---- output primitives (ext/standard/info.c:1062) -----------------------------------------
 
-struct Printer<'a> {
-    vm: &'a mut Vm,
+struct Printer<'a, 'stack> {
+    vm: &'a mut Vm<'stack>,
     out: Vec<u8>,
     /// `sapi_module.phpinfo_as_text`: true for the CLI SAPI
     text: bool,
 }
 
-impl Printer<'_> {
+impl Printer<'_, '_> {
     fn put(&mut self, s: &str) {
         self.out.extend_from_slice(s.as_bytes());
     }

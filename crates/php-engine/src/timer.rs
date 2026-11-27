@@ -327,7 +327,7 @@ fn hard_exit(shared: &Shared) -> ! {
     }
 }
 
-impl crate::vm::Vm {
+impl crate::vm::Vm<'_> {
     /// The dispatch loop's `ZEND_VM_LOOP_INTERRUPT_CHECK` for the timer: a
     /// fired deadline is reported at the op about to run. Returns false when
     /// the caller must stop running ops.

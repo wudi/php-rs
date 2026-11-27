@@ -529,7 +529,7 @@ pub fn str_increment(s: &[u8]) -> ByteBuffer {
     out
 }
 
-impl Vm {
+impl Vm<'_> {
     /// `zend_is_true` (8.5 warns when NAN is coerced).
     pub fn is_true(&mut self, v: &Zval) -> bool {
         if let Zval::Double(d) = v {

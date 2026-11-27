@@ -728,7 +728,7 @@ fn split_include_path(path: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-impl Vm {
+impl Vm<'_> {
     /// Parse + compile `src`; declares hoisted functions/classes. Errors
     /// are reported as fatal errors (or returned for eval).
     pub fn compile_source(

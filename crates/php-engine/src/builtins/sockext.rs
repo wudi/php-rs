@@ -124,7 +124,7 @@ fn is_addrinfo(o: &ZObj) -> bool {
 }
 
 /// `SOCKETS_G(last_error)`.
-fn last_error(vm: &mut Vm) -> &mut i32 {
+fn last_error<'a>(vm: &'a mut Vm<'_>) -> &'a mut i32 {
     &mut vm.ext.sockets_last_error
 }
 

@@ -46,7 +46,7 @@ pub(super) enum Phase {
     Ini,
 }
 pub(super) struct Context {
-    vm: *mut Vm,
+    vm: *mut std::ffi::c_void,
     process: *const ProcessContext<'static>,
     pub module: &'static NativeModule,
     state: Option<Rc<RequestState>>,
@@ -114,10 +114,10 @@ impl Context {
             poisoned: false,
         }
     }
-    fn vm(&mut self) -> Result<&mut Vm> {
+    fn vm(&mut self) -> Result<&mut Vm<'_>> {
         // SAFETY: the foreign invocation registers this pointer only while
         // its execution wrapper lives. A suspended wrapper may have no state.
-        let vm = unsafe { self.vm.as_mut() }.ok_or(WRONG_PHASE)?;
+        let vm = unsafe { self.vm.cast::<Vm<'_>>().as_mut() }.ok_or(WRONG_PHASE)?;
         if vm.active_state().is_none() {
             return Err(INVALID_CONTEXT);
         }
@@ -209,7 +209,7 @@ struct Active {
     id: Env,
     owner: u64,
     context: *mut Context,
-    frame: Option<(*mut Vm, usize)>,
+    frame: Option<(*mut std::ffi::c_void, usize)>,
     busy: bool,
 }
 
@@ -232,7 +232,7 @@ pub(super) fn invoke(
             frame.args.identity()
         });
         let owner = vm.request_identity;
-        context.vm = std::ptr::from_mut(vm);
+        context.vm = std::ptr::from_mut(vm).cast();
         (owner, frame.map(|key| (context.vm, key)))
     } else {
         (0, None)
@@ -292,7 +292,7 @@ fn guard(env: Env, operation: impl FnOnce(&mut Context) -> Result) -> Status {
                 Some((vm, key)) => {
                     // The registered wrapper can be suspended. Check for its
                     // state before inspecting the frame that owns this handle.
-                    let state = unsafe { &*vm }.active_state()?;
+                    let state = unsafe { &*vm.cast::<Vm<'_>>() }.active_state()?;
                     if state.frames.last().map(|frame| frame.args.identity()) != Some(key) {
                         return None;
                     }
@@ -328,7 +328,7 @@ fn guard(env: Env, operation: impl FnOnce(&mut Context) -> Result) -> Status {
         return HOST_FAILURE;
     }
     if !context.vm.is_null() {
-        let Some(state) = (unsafe { &*context.vm }).active_state() else {
+        let Some(state) = (unsafe { &*context.vm.cast::<Vm<'_>>() }).active_state() else {
             return INVALID_CONTEXT;
         };
         if state.abandoning {

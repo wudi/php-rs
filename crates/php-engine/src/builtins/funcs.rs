@@ -1086,7 +1086,7 @@ pub static GENERATOR: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
-impl Vm {
+impl Vm<'_> {
     pub fn gen_mark_advanced_peek(o: &ZObj) -> bool {
         match &*o.extra.borrow() {
             Extra::Generator(g) => g.advanced,

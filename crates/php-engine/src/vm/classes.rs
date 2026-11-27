@@ -71,7 +71,7 @@ struct Builder {
     interfaces: Vec<Rc<ClassEntry>>,
 }
 
-impl Vm {
+impl Vm<'_> {
     /// Report a link-time fatal error at the class declaration.
     fn link_error(&mut self, msg: String, decl: &ClassDecl) {
         self.error_at(
@@ -3387,7 +3387,7 @@ pub enum VarianceObligation {
 
 /// `CG(delayed_variance_obligations)` bookkeeping lives on the Vm; these are
 /// the free functions that resolve it after the delayed autoloads ran.
-impl Vm {
+impl Vm<'_> {
     /// `load_delayed_classes` + `resolve_delayed_variance_obligations`.
     pub(crate) fn finish_delayed_variance(&mut self, ce: &Rc<ClassEntry>) -> bool {
         // `load_delayed_classes`: every name a signature check could not

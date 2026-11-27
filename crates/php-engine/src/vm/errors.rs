@@ -136,7 +136,7 @@ pub fn set_previous(ex: &ZObj, prev: &ZObj) {
     }
 }
 
-impl Vm {
+impl Vm<'_> {
     /// `zend_error`: raise a non-exception diagnostic at the current location.
     pub fn error(&mut self, level: i64, msg: impl AsRef<str>) {
         let (file, line) = self.current_location();

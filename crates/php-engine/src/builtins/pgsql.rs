@@ -548,13 +548,13 @@ fn lob_arg(vm: &mut Vm, args: &CallArgs, i: usize) -> Result<(*mut PGconn, c_int
 // ---- notices -------------------------------------------------------------------
 
 thread_local! {
-    pub(super) static CB_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+    pub(super) static CB_VM: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 /// The notice processor runs inside a libpq call, so every entry point that
 /// can produce one publishes its VM here for the duration.
 struct VmGuard {
-    prev: *mut Vm,
+    prev: *mut c_void,
 }
 
 impl Drop for VmGuard {
@@ -564,7 +564,7 @@ impl Drop for VmGuard {
 }
 
 fn cb_vm(vm: &mut Vm) -> VmGuard {
-    let prev = CB_VM.with(|c| c.replace(vm as *mut Vm));
+    let prev = CB_VM.with(|c| c.replace(std::ptr::from_mut(vm).cast()));
     VmGuard { prev }
 }
 
@@ -579,7 +579,7 @@ unsafe extern "C" fn notice_handler(arg: *mut c_void, message: *const c_char) {
     if vm_ptr.is_null() {
         return;
     }
-    let vm = unsafe { &mut *vm_ptr };
+    let vm = unsafe { &mut *vm_ptr.cast::<Vm<'_>>() };
     if vm.ini_on(b"pgsql.ignore_notice") {
         return;
     }

@@ -57,7 +57,7 @@ pub struct DbShared {
     in_callback: Cell<u32>,
     /// the VM the UDF/collation/authorizer trampolines call into, set around
     /// every call that can run SQL and restored on the way out
-    vm: Cell<*mut Vm>,
+    vm: Cell<*mut c_void>,
     authorizer: RefCell<Option<Zval>>,
     /// registered functions and collations; their box addresses are sqlite's
     /// `pApp` and must stay put
@@ -83,7 +83,7 @@ impl DbShared {
     }
 
     fn enter(&self, vm: &mut Vm) -> VmGuard<'_> {
-        let prev = self.vm.replace(vm as *mut Vm);
+        let prev = self.vm.replace(std::ptr::from_mut(vm).cast());
         VmGuard {
             cell: &self.vm,
             prev,
@@ -105,8 +105,8 @@ impl DbShared {
 }
 
 struct VmGuard<'a> {
-    cell: &'a Cell<*mut Vm>,
-    prev: *mut Vm,
+    cell: &'a Cell<*mut c_void>,
+    prev: *mut c_void,
 }
 
 impl Drop for VmGuard<'_> {
@@ -645,7 +645,7 @@ unsafe fn do_callback(
     if vmp.is_null() {
         return;
     }
-    let vm = unsafe { &mut *vmp };
+    let vm = unsafe { &mut *vmp.cast::<Vm<'_>>() };
 
     let mut zargs: Vec<Zval> = Vec::with_capacity(argc as usize + 2);
     let agg = if is_agg {
@@ -777,7 +777,7 @@ unsafe extern "C" fn collation_cb(
     if vmp.is_null() {
         return 0;
     }
-    let vm = unsafe { &mut *vmp };
+    let vm = unsafe { &mut *vmp.cast::<Vm<'_>>() };
     if vm.exception.is_some() {
         return 0;
     }
@@ -820,7 +820,7 @@ unsafe extern "C" fn authorizer_cb(
     let mut vm = if vmp.is_null() {
         None
     } else {
-        Some(unsafe { &mut *vmp })
+        Some(unsafe { &mut *vmp.cast::<Vm<'_>>() })
     };
 
     // open_basedir applies to ATTACH before any userland callback runs

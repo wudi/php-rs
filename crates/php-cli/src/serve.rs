@@ -2024,7 +2024,7 @@ fn build_request_vm(
     vpath: Option<&[u8]>,
     translated: Option<&[u8]>,
     path_info: Option<&[u8]>,
-) -> Vm {
+) -> Vm<'static> {
     let mut vm = build_vm(shared.ini.clone(), "cli-server");
     if let Some(store) = &shared.shared_store {
         vm.set_shared_store(store.clone());

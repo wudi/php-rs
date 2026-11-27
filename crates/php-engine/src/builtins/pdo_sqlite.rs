@@ -51,11 +51,11 @@ pub mod txn {
 thread_local! {
     /// The VM C callbacks (UDF, aggregate, collation, authorizer) report to;
     /// set around every call that can run user code and restored on the way out.
-    pub(super) static CB_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+    pub(super) static CB_VM: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 struct VmGuard {
-    prev: *mut Vm,
+    prev: *mut c_void,
 }
 
 impl Drop for VmGuard {
@@ -65,7 +65,7 @@ impl Drop for VmGuard {
 }
 
 fn enter(vm: &mut Vm) -> VmGuard {
-    let prev = CB_VM.with(|c| c.replace(vm as *mut Vm));
+    let prev = CB_VM.with(|c| c.replace(std::ptr::from_mut(vm).cast()));
     VmGuard { prev }
 }
 
@@ -74,7 +74,7 @@ fn with_vm<R>(f: impl FnOnce(&mut Vm) -> R) -> Option<R> {
     if p.is_null() {
         return None;
     }
-    Some(f(unsafe { &mut *p }))
+    Some(f(unsafe { &mut *p.cast::<Vm<'_>>() }))
 }
 
 // ---- shared state ------------------------------------------------------------

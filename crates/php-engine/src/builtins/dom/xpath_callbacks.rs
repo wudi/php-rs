@@ -65,7 +65,7 @@ pub struct Transform {
     /// values stay alive until the transform ends (their document may be
     /// owned only by the wrapper the callback returned)
     pub keep: RefCell<Vec<Zval>>,
-    vm: *mut Vm,
+    vm: *mut c_void,
     xpath: bool,
     pub(super) xpath_errors: RefCell<Vec<Vec<u8>>>,
     #[cfg(feature = "ext-xsl")]
@@ -91,7 +91,7 @@ impl Transform {
             callbacks,
             doc,
             keep: RefCell::new(Vec::new()),
-            vm,
+            vm: std::ptr::from_mut(vm).cast(),
             xpath,
             xpath_errors: RefCell::new(Vec::new()),
             #[cfg(feature = "ext-xsl")]
@@ -271,7 +271,9 @@ pub unsafe extern "C" fn xsl_error_fragment(
             return;
         }
     };
-    if let Some(vm) = (unsafe { transform.vm.as_mut() }).filter(|vm| vm.active_state().is_some()) {
+    if let Some(vm) =
+        (unsafe { transform.vm.cast::<Vm<'_>>().as_mut() }).filter(|vm| vm.active_state().is_some())
+    {
         let message = message.split(|&byte| byte == 0).next().unwrap_or_default();
         crate::builtins::xsl::report_native_error(vm, message);
     }
@@ -302,7 +304,9 @@ unsafe fn dispatch_native(data: *mut c_void, ctxt: *mut c_void, nargs: c_int, mo
     let Some(t) = (unsafe { data.cast::<Transform>().as_ref() }) else {
         return;
     };
-    let Some(vm) = (unsafe { t.vm.as_mut() }).filter(|vm| vm.active_state().is_some()) else {
+    let Some(vm) =
+        (unsafe { t.vm.cast::<Vm<'_>>().as_mut() }).filter(|vm| vm.active_state().is_some())
+    else {
         return;
     };
     if mode == 2 {

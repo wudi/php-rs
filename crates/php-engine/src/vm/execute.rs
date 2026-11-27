@@ -10,7 +10,7 @@ use crate::compile::expr::{SC_EMPTY, SC_EXPR, SC_ISSET};
 use crate::opcode::{Op, OpArray, Opcode, Operand, fetch_class, path_base};
 use crate::zval::{ZStr, Zval};
 
-impl Vm {
+impl Vm<'_> {
     // ---- operand access ---------------------------------------------------------------------
 
     #[inline(always)]
@@ -2712,7 +2712,7 @@ pub enum DimCtx {
     UnsetFinal,
 }
 
-impl Vm {
+impl Vm<'_> {
     /// `zend_find_array_dim_slow` / `slow_index_convert`'s refcount guard
     /// (zend_execute.c:3243): converting these offset types raises a warning,
     /// and that warning's error handler can replace or unset the array.

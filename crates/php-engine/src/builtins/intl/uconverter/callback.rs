@@ -11,7 +11,7 @@ use std::ptr;
 use std::slice;
 
 struct Context {
-    vm: *mut Vm,
+    vm: *mut c_void,
     object: ZObj,
 }
 
@@ -27,7 +27,7 @@ pub(in crate::builtins) fn park_callback() -> impl Drop {
 
 pub(super) fn scoped<R>(vm: &mut Vm, object: &ZObj, run: impl FnOnce() -> R) -> R {
     let context = Context {
-        vm,
+        vm: std::ptr::from_mut(vm).cast(),
         object: object.clone(),
     };
     let _restore = Restore::replace(&ACTIVE, &context as *const Context);
@@ -100,7 +100,7 @@ fn invoke<T>(
     }
     // The stack-owned context stays live for the synchronous ICU call.
     let context = unsafe { &*context };
-    let vm = unsafe { &mut *context.vm };
+    let vm = unsafe { &mut *context.vm.cast::<Vm<'_>>() };
     if vm.exception.is_some() || vm.bailout {
         return;
     }

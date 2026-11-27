@@ -21,7 +21,7 @@ use super::{
 /// cleanly to the interpreter long before exhausting the OS thread stack.
 const MAX_NATIVE_REC_DEPTH: i32 = 512;
 
-impl Vm {
+impl Vm<'_> {
     fn jit_builtin_targets(
         &self,
     ) -> Rc<std::collections::HashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>>

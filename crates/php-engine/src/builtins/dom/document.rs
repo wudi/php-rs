@@ -55,7 +55,7 @@ extern "C" fn internal_error_cb(
     if user.is_null() {
         return;
     }
-    let vm = unsafe { &mut *(user as *mut Vm) };
+    let vm = unsafe { &mut *user.cast::<Vm<'_>>() };
     let bytes = if msg.is_null() {
         Vec::new()
     } else {
@@ -72,7 +72,7 @@ pub fn with_validation_errors<T>(vm: &mut Vm, f: impl FnOnce() -> T) -> (T, Pars
         if vm.ext.libxml.internal {
             ffi::php_dom_shim_set_global_error_handler(
                 Some(internal_error_cb),
-                vm as *mut Vm as *mut c_void,
+                std::ptr::from_mut(vm).cast(),
             );
         } else {
             ffi::php_dom_shim_set_global_error_handler(

@@ -95,7 +95,7 @@ extern "C" fn error_cb(is_warning: c_int, msg: *const c_char, _line: c_int, _use
         return;
     }
     let Some(p) = xmlrw::cb_vm() else { return };
-    let vm = unsafe { &mut *p };
+    let vm = unsafe { &mut *p.cast::<Vm<'_>>() };
     if vm.exception.is_some() {
         return;
     }
@@ -194,7 +194,7 @@ unsafe extern "C" fn io_read(ctx: *mut c_void, buffer: *mut c_char, len: c_int) 
     }
     let res = unsafe { &*(ctx as *const Rc<Resource>) };
     let Some(p) = xmlrw::cb_vm() else { return -1 };
-    let vm = unsafe { &mut *p };
+    let vm = unsafe { &mut *p.cast::<Vm<'_>>() };
     let Some(mut s) = stream_of_resource(vm, res) else {
         return -1;
     };

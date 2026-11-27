@@ -8,6 +8,8 @@
 //! splice the parked frames back in, which mirrors Zend linking the fiber's
 //! bottom frame to the resumer (`stack_bottom->prev_execute_data`).
 
+#![forbid(unsafe_code)]
+
 use crate::args::Arguments as CallArgs;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
@@ -27,12 +29,6 @@ const FIBER_STACK_SIZE: usize = 8 << 20;
 /// frames; the VM's own overflow check reports the overflow, not the guard
 /// page.
 const FIBER_STACK_MIN: usize = 256 << 10;
-
-/// `zend_get_page_size()`.
-fn os_page_size() -> usize {
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if size <= 0 { 4096 } else { size as usize }
-}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Status {
@@ -355,7 +351,7 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: Vec<Zval>, gc_dtor: bool)
     // zend_fiber_stack_allocate (zend_fibers.c:210): one guard page plus one
     // page of stack. The stack runs Rust frames, so a stack that passes Zend's
     // check still keeps our own floor (`FIBER_STACK_MIN`).
-    let min = os_page_size() * 2;
+    let min = crate::mem::real_page() * 2;
     let wanted = vm.ext.fiber_stack_size.unwrap_or(FIBER_STACK_SIZE);
     if wanted < min {
         vm.throw_error(
@@ -386,8 +382,7 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: Vec<Zval>, gc_dtor: bool)
     let stack = Co::with_stack(
         stack,
         move |yielder: &FiberYielder, input: ContextTransfer| {
-            let mut activation = Vm::for_fiber(input.state, child_recovery);
-            activation.fiber_yielder = yielder;
+            let mut activation = Vm::for_fiber(input.state, child_recovery, yielder);
             let vm = &mut activation;
             #[cfg(feature = "ext-libxml")]
             let _xml = super::xmlrw::VmGuard::enter(vm);
@@ -558,16 +553,14 @@ fn suspend(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if switch_blocked(vm) {
         return Zval::Null;
     }
-    let y = vm.fiber_yielder;
-    if y.is_null() {
+    let Some(yielder) = vm.fiber_yielder() else {
         return Zval::Null;
-    }
+    };
     let value = arg(args, 0);
     drop(o);
-    // SAFETY: the yielder lives on this fiber's stack, which is running.
     let t = suspend_with_state(
         vm,
-        unsafe { &*y },
+        yielder,
         Transfer {
             value,
             error: false,
@@ -1037,5 +1030,53 @@ impl crate::object::NativeData for FiberData {
             }
             visit(v);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_fiber_restores_the_active_request() {
+        let _request = crate::RequestGuard::begin();
+        let mut resumer = Vm::new();
+        let identity = resumer.request_identity;
+        let recovery = Rc::new(RequestRecovery::default());
+        let child_recovery = recovery.clone();
+        let mut child = Co::new(move |yielder, input| {
+            let mut child = Vm::for_fiber(input.state, child_recovery, yielder);
+            child.precision = 17;
+            panic!("test panic on the fiber stack");
+        });
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            resumer.resume_with_state(&recovery, |state| {
+                let packet = ContextTransfer {
+                    state,
+                    transfer: Transfer {
+                        value: Zval::Null,
+                        error: false,
+                    },
+                };
+                let returned = match child.resume(packet) {
+                    CoroutineResult::Yield(returned) | CoroutineResult::Return(returned) => {
+                        returned
+                    }
+                };
+                (returned.state, ())
+            })
+        }));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"test panic on the fiber stack")
+        );
+        assert!(child.done());
+        assert!(recovery.take().is_none());
+        assert_eq!(resumer.request_identity, identity);
+        assert_eq!(resumer.precision, 17);
+        resumer.capture_output();
+        assert_eq!(resumer.run_direct("echo 'request survived';"), 0);
+        assert_eq!(resumer.take_output(), b"request survived");
     }
 }

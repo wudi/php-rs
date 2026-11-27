@@ -11,18 +11,18 @@ use corosensei::{Coroutine, CoroutineResult, Yielder};
 use super::Vm;
 
 struct Transfer {
-    vm: Box<Vm>,
+    vm: Box<Vm<'static>>,
     value: i64,
 }
 
 // The recovery slot is used only while a panic is unwinding toward a resumer.
 // No normal read or write to the VM goes through this slot.
-type Recovery = Cell<Option<Box<Vm>>>;
+type Recovery = Cell<Option<Box<Vm<'static>>>>;
 type Switch = Coroutine<Transfer, Transfer, Transfer>;
 type Suspend = Yielder<Transfer, Transfer>;
 
 struct Activation<'stack> {
-    vm: Option<Box<Vm>>,
+    vm: Option<Box<Vm<'static>>>,
     recovery: Rc<Recovery>,
     yielder: Option<&'stack Suspend>,
     active: Rc<Cell<bool>>,
@@ -39,7 +39,7 @@ impl ActivationToken {
 }
 
 struct RestoreOnUnwind<'a> {
-    vm: &'a mut Option<Box<Vm>>,
+    vm: &'a mut Option<Box<Vm<'static>>>,
     recovery: &'a Recovery,
     active: &'a Cell<bool>,
 }
@@ -54,11 +54,11 @@ impl Drop for RestoreOnUnwind<'_> {
 }
 
 impl<'stack> Activation<'stack> {
-    fn root(vm: Box<Vm>) -> Self {
+    fn root(vm: Box<Vm<'static>>) -> Self {
         Self::new(vm, Rc::new(Cell::new(None)), None)
     }
 
-    fn new(vm: Box<Vm>, recovery: Rc<Recovery>, yielder: Option<&'stack Suspend>) -> Self {
+    fn new(vm: Box<Vm<'static>>, recovery: Rc<Recovery>, yielder: Option<&'stack Suspend>) -> Self {
         Self {
             vm: Some(vm),
             recovery,
@@ -71,7 +71,7 @@ impl<'stack> Activation<'stack> {
         ActivationToken(Rc::downgrade(&self.active))
     }
 
-    fn vm(&mut self) -> &mut Vm {
+    fn vm(&mut self) -> &mut Vm<'static> {
         self.vm
             .as_deref_mut()
             .expect("request is active on this stack")

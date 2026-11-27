@@ -8080,7 +8080,7 @@ pub(crate) fn startup_http_input(vm: &mut Vm) {
 }
 
 /// `php_get_input_encoding`: input_encoding, then default_charset, then UTF-8.
-pub(crate) fn input_encoding_name(vm: &Vm) -> &[u8] {
+pub(crate) fn input_encoding_name<'a>(vm: &'a Vm<'_>) -> &'a [u8] {
     for k in [b"input_encoding".as_slice(), b"default_charset"] {
         if let Some(v) = vm.ini.get(k).filter(|v| !v.is_empty()) {
             return v.as_bytes();
@@ -8140,7 +8140,7 @@ pub(crate) fn set_internal_encoding(vm: &mut Vm, name: &[u8], startup: bool) {
 
 /// `php_get_internal_encoding` by name: internal_encoding, default_charset,
 /// then UTF-8.
-pub(crate) fn internal_encoding_name(vm: &Vm) -> &[u8] {
+pub(crate) fn internal_encoding_name<'a>(vm: &'a Vm<'_>) -> &'a [u8] {
     for k in [b"internal_encoding".as_slice(), b"default_charset"] {
         if let Some(v) = vm.ini.get(k).filter(|v| !v.is_empty()) {
             return v.as_bytes();
@@ -12315,7 +12315,7 @@ pub(crate) fn ini_encoding(name: &[u8]) -> Option<Option<ZStr>> {
 }
 
 /// `php_get_output_encoding`: output_encoding, then default_charset, then UTF-8.
-fn output_encoding_name(vm: &Vm) -> &[u8] {
+fn output_encoding_name<'a>(vm: &'a Vm<'_>) -> &'a [u8] {
     for k in [b"output_encoding".as_slice(), b"default_charset"] {
         if let Some(v) = vm.ini.get(k).filter(|v| !v.is_empty()) {
             return v.as_bytes();

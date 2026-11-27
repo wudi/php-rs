@@ -181,12 +181,12 @@ thread_local! {
     /// The VM libxslt's error callback reports to; set around every call into
     /// libxslt and restored on the way out (ext/xsl installs the handler for
     /// the whole request, but php-rs scopes it to the calls that can report).
-    pub(super) static ACTIVE_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+    pub(super) static ACTIVE_VM: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
     static ERROR_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
 pub struct ErrGuard {
-    prev: *mut Vm,
+    prev: *mut c_void,
     installed: bool,
     _io: super::xmlrw::VmGuard,
 }
@@ -204,7 +204,7 @@ impl Drop for ErrGuard {
 /// `xsl_libxslt_error_handler` reaches the VM through `user`.
 pub fn errors_begin(vm: &mut Vm) -> ErrGuard {
     let io = super::xmlrw::VmGuard::enter(vm);
-    let prev = ACTIVE_VM.with(|c| c.replace(vm as *mut Vm));
+    let prev = ACTIVE_VM.with(|c| c.replace(std::ptr::from_mut(vm).cast()));
     let installed = ERROR_DEPTH.with(|d| {
         let n = d.get();
         d.set(n + 1);
@@ -227,7 +227,7 @@ unsafe extern "C" fn error_cb(msg: *const c_char, _user: *mut c_void) {
     if p.is_null() || msg.is_null() {
         return;
     }
-    let vm = unsafe { &mut *p };
+    let vm = unsafe { &mut *p.cast::<Vm<'_>>() };
     let bytes = unsafe { std::ffi::CStr::from_ptr(msg) }.to_bytes();
     report_native_error(vm, bytes);
 }

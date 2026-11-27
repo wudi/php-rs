@@ -514,7 +514,7 @@ pub(crate) fn load_ini(vm: &mut php_engine::Vm) {
 }
 
 /// The VM every execution path starts from.
-pub fn build_vm(ini: &[(String, String)]) -> php_engine::Vm {
+pub fn build_vm(ini: &[(String, String)]) -> php_engine::Vm<'static> {
     let preload = prepare_preload("cli");
     let mut vm = php_engine::Vm::with_extensions("cli", native::registry())
         .expect("validated startup extension registry");

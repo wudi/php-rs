@@ -694,8 +694,8 @@ fn decoded_string(bytes: Cow<'_, [u8]>) -> ZStr {
     }
 }
 
-struct Parser<'a> {
-    vm: &'a mut Vm,
+struct Parser<'a, 'stack> {
+    vm: &'a mut Vm<'stack>,
     s: &'a [u8],
     pos: usize,
     options: i64,
@@ -746,7 +746,7 @@ fn push_utf8(out: &mut Vec<u8>, cp: u32) {
     }
 }
 
-impl<'a> Parser<'a> {
+impl<'a, 'stack> Parser<'a, 'stack> {
     /// Byte at `i`, with the terminating NUL past the end.
     fn at(&self, i: usize) -> u8 {
         self.s.get(i).copied().unwrap_or(0)

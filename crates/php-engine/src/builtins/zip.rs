@@ -316,7 +316,7 @@ pub struct Archive {
 /// libzip's own free callback is a no-op (PHP does the same and frees at
 /// archive release).
 pub struct CbState {
-    vm: *mut Vm,
+    vm: *mut c_void,
     progress: Option<Zval>,
     cancel: Option<Zval>,
 }
@@ -326,7 +326,7 @@ extern "C" fn progress_trampoline(_za: *mut zip_t, state: c_double, ud: *mut c_v
     if cb.vm.is_null() {
         return;
     }
-    let vm = unsafe { &mut *cb.vm };
+    let vm = unsafe { &mut *cb.vm.cast::<Vm<'_>>() };
     if let Some(f) = cb.progress.clone() {
         let _ = vm.call_value(&f, vec![Zval::Double(state)]);
     }
@@ -337,7 +337,7 @@ extern "C" fn cancel_trampoline(_za: *mut zip_t, ud: *mut c_void) -> c_int {
     if cb.vm.is_null() {
         return 0;
     }
-    let vm = unsafe { &mut *cb.vm };
+    let vm = unsafe { &mut *cb.vm.cast::<Vm<'_>>() };
     let Some(f) = cb.cancel.clone() else {
         return 0;
     };
@@ -400,7 +400,7 @@ impl Archive {
         if !self.za.is_null() {
             self.closing = true;
             if let Some(vm) = vm.as_deref_mut() {
-                self.cb.vm = vm;
+                self.cb.vm = std::ptr::from_mut(vm).cast();
             }
             // php_zip_archive_release: a failing close discards the archive
             if unsafe { zip_close(self.za) } != 0 {
@@ -454,7 +454,7 @@ fn with_za<R>(vm: &mut Vm, o: &ZObj, f: impl FnOnce(&mut Vm, *mut zip_t) -> R) -
         if za.is_null() {
             return None;
         }
-        a.borrow_mut().cb.vm = vm as *mut Vm;
+        a.borrow_mut().cb.vm = std::ptr::from_mut(vm).cast();
         let r = f(vm, za);
         a.borrow_mut().cb.vm = std::ptr::null_mut();
         Some(r)
@@ -1200,7 +1200,7 @@ fn z_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             {
                 let mut a = a.borrow_mut();
                 a.closing = true;
-                a.cb.vm = vm as *mut Vm;
+                a.cb.vm = std::ptr::from_mut(vm).cast();
             }
             let err = unsafe { zip_close(za) };
             a.borrow_mut().cb.vm = std::ptr::null_mut();
@@ -1269,7 +1269,7 @@ fn close_archive(vm: &mut Vm, o: &ZObj, archive: &RefCell<Archive>, destroying: 
     let za = {
         let mut a = archive.borrow_mut();
         a.closing = true;
-        a.cb.vm = vm as *mut Vm;
+        a.cb.vm = std::ptr::from_mut(vm).cast();
         a.za()
     };
     let err = unsafe { zip_close(za) };

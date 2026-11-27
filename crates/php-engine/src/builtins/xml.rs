@@ -158,7 +158,7 @@ pub struct XmlData {
     /// the parser object, for the callbacks' first argument (not owned)
     self_handle: u32,
     /// set while `XML_Parse` runs, so C callbacks can reach the interpreter
-    vm: *mut Vm,
+    vm: *mut c_void,
 }
 
 impl XmlData {
@@ -388,7 +388,7 @@ unsafe fn ctx<'a>(user: *mut c_void) -> &'a mut XmlData {
 /// C reads `vm`/`isparsing` from inside `XML_Parse`, while Rust still holds the
 /// `&mut XmlData` that wrote them. Volatile keeps the store from being sunk
 /// past the call (the `noalias` on that `&mut` otherwise allows it).
-fn set_vm(d: &mut XmlData, p: *mut Vm) {
+fn set_vm(d: &mut XmlData, p: *mut c_void) {
     unsafe { std::ptr::write_volatile(std::ptr::addr_of_mut!(d.vm), p) }
 }
 
@@ -400,8 +400,10 @@ fn get_isparsing(d: &XmlData) -> bool {
     unsafe { std::ptr::read_volatile(std::ptr::addr_of!(d.isparsing)) }
 }
 
-unsafe fn vm_mut<'a>(d: &XmlData) -> Option<&'a mut Vm> {
-    std::ptr::read_volatile(std::ptr::addr_of!(d.vm)).as_mut()
+unsafe fn vm_mut<'a>(d: &XmlData) -> Option<&'a mut Vm<'a>> {
+    std::ptr::read_volatile(std::ptr::addr_of!(d.vm))
+        .cast::<Vm<'_>>()
+        .as_mut()
 }
 
 /// `xml_decode_tag()`.
@@ -1285,7 +1287,7 @@ fn xml_set_object(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 fn parse_helper(vm: &mut Vm, d: &mut XmlData, data: &[u8], is_final: bool) -> i64 {
     unsafe { php_xml_shim_set_parse_huge(d.parser, d.parsehuge as c_int) };
     set_isparsing(d, true);
-    set_vm(d, vm as *mut Vm);
+    set_vm(d, std::ptr::from_mut(vm).cast());
     let ret = unsafe {
         XML_Parse(
             d.parser,

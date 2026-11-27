@@ -5185,6 +5185,24 @@ diagnostic probes in both modes, 18 engine and eight CLI native-extension
 tests, and 284 HTTP response comparisons. All 24 pinned ZIP callback and
 stream PHPT cases pass before and after the change on macOS.
 
+Checkpoint 68 borrows the coroutine's yielder for the lifetime of its
+stack-local VM wrapper. Only a child activation carries a yielder and its
+panic recovery slot. The owned packet still carries the boxed request state.
+The Fiber module now forbids unsafe Rust, and uses the existing cached OS
+page-size query for stack sizing. Root VM constructors return wrappers without
+stack borrows. C callback adapters store opaque userdata addresses and
+reconstruct a VM borrow only within the existing native invocation scope.
+macOS passes all 1140 CLI differential cases, 345 heap-shadow tests,
+26 native-extension tests and 284 HTTP comparisons. The Fiber heap probe
+matches checkpoint 67 byte for byte. The same 116 Fiber PHPT cases pass,
+with the same four pre-existing failures. The default and reduced feature
+checks, including libxml-only, have no compiler warnings. All 24 pinned ZIP
+callback and stream PHPT cases still pass.
+In nine alternating interpreter-only trials, median Fiber switch time moved
+from 796.10 to 789.53 ns (−0.8%). The four control medians varied by up to 2.9%.
+On Linux the optimized release passes the targeted Fiber, ZIP, XMLReader and
+XSL cases in both modes, 26 native-extension tests and 284 HTTP comparisons.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

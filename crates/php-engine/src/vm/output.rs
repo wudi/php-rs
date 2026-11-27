@@ -63,7 +63,7 @@ pub fn stderr_write(b: &[u8]) {
     });
 }
 
-impl Vm {
+impl Vm<'_> {
     /// Collect this request's output in memory instead of writing stdout.
     /// Used by worker threads, which run several Vms in one process.
     pub fn capture_output(&mut self) {

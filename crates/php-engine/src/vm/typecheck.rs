@@ -59,7 +59,7 @@ pub(crate) struct TypeCtx {
     pub declared: Option<String>,
 }
 
-impl Vm {
+impl Vm<'_> {
     fn class_matches(&mut self, o: &crate::object::ZObj, n: &ZStr, ctx: &TypeCtx) -> bool {
         let name = n.as_bytes();
         let actual = o.ce();

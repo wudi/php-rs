@@ -215,7 +215,7 @@ fn temporary_location(value: Zval, keep: &mut Vec<Keep>) -> Slot {
     slot
 }
 
-impl Vm {
+impl Vm<'_> {
     /// Pure array mutation; an escaping location retains only the original
     /// buffer identity/offset. The optional PHP pin keeps its native timing.
     fn fetch_array_slot(

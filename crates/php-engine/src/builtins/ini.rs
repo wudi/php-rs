@@ -1031,9 +1031,9 @@ enum PE {
 /// The INI grammar (`zend_ini_parser.y`) over the token stream, writing the
 /// result the way `php_simple_ini_parser_cb`/`php_ini_parser_cb_with_sections`
 /// do.
-struct Parser<'a, 'b> {
+struct Parser<'a, 'b, 'stack> {
     sc: Scanner<'a>,
-    vm: &'b mut Vm,
+    vm: &'b mut Vm<'stack>,
     mode: i64,
     /// the current section's key in `root` (`BG(active_ini_file_section)`)
     section_key: Option<Key>,
@@ -1044,7 +1044,7 @@ struct Parser<'a, 'b> {
     peeked: Option<PE>,
 }
 
-impl<'a, 'b> Parser<'a, 'b> {
+impl<'a, 'b, 'stack> Parser<'a, 'b, 'stack> {
     fn raw(&mut self) -> Result<Tok, String> {
         Ok(self.sc.next())
     }

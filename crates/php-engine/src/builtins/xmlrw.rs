@@ -15,18 +15,18 @@ pub const MAXPATHLEN: usize = libc::PATH_MAX as usize;
 thread_local! {
     /// The interpreter, set while a libxml call that may reach an I/O callback
     /// runs (`xml.rs` does the same per parse).
-    pub(super) static CB_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+    pub(super) static CB_VM: Cell<*mut std::ffi::c_void> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 /// Restores the previous pointer on drop, so a nested entry point works.
 pub struct VmGuard {
-    prev: *mut Vm,
+    prev: *mut std::ffi::c_void,
 }
 
 impl VmGuard {
     pub fn enter(vm: &mut Vm) -> VmGuard {
         VmGuard {
-            prev: CB_VM.replace(vm as *mut Vm),
+            prev: CB_VM.replace(std::ptr::from_mut(vm).cast()),
         }
     }
 }
@@ -38,7 +38,7 @@ impl Drop for VmGuard {
 }
 
 /// The interpreter inside a libxml callback.
-pub fn cb_vm() -> Option<*mut Vm> {
+pub fn cb_vm() -> Option<*mut std::ffi::c_void> {
     let p = CB_VM.with(|c| c.get());
     (!p.is_null()).then_some(p)
 }

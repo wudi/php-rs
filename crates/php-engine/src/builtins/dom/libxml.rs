@@ -64,7 +64,7 @@ unsafe extern "C" fn structured_error(
             unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes().to_vec()
         }
     };
-    let vm = unsafe { &mut *p };
+    let vm = unsafe { &mut *p.cast::<Vm<'_>>() };
     vm.ext.libxml.errors.push(XmlError {
         level: level as i64,
         code: code as i64,
@@ -103,7 +103,7 @@ pub(in crate::builtins) fn report_invalid_name_scalar(code: u32) {
     let Some(vm) = crate::builtins::xmlrw::cb_vm() else {
         return;
     };
-    let vm = unsafe { &mut *vm };
+    let vm = unsafe { &mut *vm.cast::<Vm<'_>>() };
     record_parser_error(
         vm,
         XmlError {
@@ -338,7 +338,7 @@ unsafe extern "C" fn entity_loader(
     let Some(p) = crate::builtins::xmlrw::cb_vm() else {
         return std::ptr::null_mut();
     };
-    let vm = unsafe { &mut *p };
+    let vm = unsafe { &mut *p.cast::<Vm<'_>>() };
     // `php_libxml_external_entity_loader`: no user callback installed means
     // the trampoline delegates to the loader libxml2 had before ext/libxml
     let Some(cb) = vm.ext.libxml.entity_loader.clone() else {
@@ -462,7 +462,7 @@ unsafe extern "C" fn streams_io_read(
     let Some(p) = crate::builtins::xmlrw::cb_vm() else {
         return 0;
     };
-    let vm = unsafe { &mut *p };
+    let vm = unsafe { &mut *p.cast::<Vm<'_>>() };
     if url.is_null() {
         return -1;
     }
@@ -581,7 +581,7 @@ unsafe extern "C" fn streams_io_write(
     let Some(p) = crate::builtins::xmlrw::cb_vm() else {
         return -1;
     };
-    let vm = unsafe { &mut *p };
+    let vm = unsafe { &mut *p.cast::<Vm<'_>>() };
     if url.is_null() {
         return -1;
     }
@@ -628,7 +628,7 @@ extern "C" fn generic_error(
     let Some(p) = crate::builtins::xmlrw::cb_vm() else {
         return;
     };
-    let vm = unsafe { &mut *p };
+    let vm = unsafe { &mut *p.cast::<Vm<'_>>() };
     if msg.is_null() || vm.bailout || vm.exiting {
         return;
     }

@@ -85,7 +85,7 @@ fn with_gen<R>(o: &ZObj, f: impl FnOnce(&mut GeneratorData) -> R) -> Option<R> {
     }
 }
 
-impl Vm {
+impl Vm<'_> {
     pub fn is_generator(o: &ZObj) -> bool {
         matches!(&*o.extra.borrow(), Extra::Generator(_))
     }

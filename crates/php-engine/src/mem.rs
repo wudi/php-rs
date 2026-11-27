@@ -41,7 +41,7 @@ fn read_model<R>(operation: impl FnOnce(&Model) -> R) -> R {
 // The OS page-size query is a genuine external ABI operation; the model itself
 // only receives the cached scalar result (16 KiB on Apple Silicon, 4 KiB here
 // on Linux).
-fn real_page() -> usize {
+pub(crate) fn real_page() -> usize {
     static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
     *PAGE_SIZE.get_or_init(|| {
         let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -282,7 +282,7 @@ pub struct DelayedOom {
     pub line: u32,
 }
 
-impl crate::vm::Vm {
+impl crate::vm::Vm<'_> {
     /// `zend_mm_hard_limit_error`: fprintf(stderr) then _exit(137), with no
     /// error handling, trace or shutdown. Output already written stays.
     pub fn memory_overflow(&mut self) {

@@ -1015,7 +1015,7 @@ fn adjust_threshold(count: i64) {
     });
 }
 
-impl Vm {
+impl Vm<'_> {
     /// Collect at a safepoint when the root buffer reached the threshold.
     pub fn gc_safepoint(&mut self) {
         if take_pending() && !active() && enabled() {

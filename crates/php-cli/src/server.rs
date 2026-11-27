@@ -622,7 +622,7 @@ impl Server {
         vpath: Option<&[u8]>,
         translated: Option<&[u8]>,
         path_info: Option<&[u8]>,
-    ) -> Vm {
+    ) -> Vm<'static> {
         // php_request_startup's request boundary: Zend's heap counters are
         // per request (AG(mm_heap) is swapped in at activate), so a request
         // that died on memory_limit must not poison the next one. Reset
@@ -1199,7 +1199,7 @@ pub(crate) fn mime_type(ext: &[u8]) -> Option<&'static str> {
 }
 
 /// A `Vm` with the command line's ini applied, output and stderr captured.
-pub(crate) fn build_vm(ini: Vec<(String, String)>, sapi: &'static str) -> Vm {
+pub(crate) fn build_vm(ini: Vec<(String, String)>, sapi: &'static str) -> Vm<'static> {
     let preload = crate::prepare_preload(sapi);
     let mut vm = Vm::with_extensions(sapi, crate::native::registry())
         .expect("validated startup extension registry");

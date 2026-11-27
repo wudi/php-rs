@@ -44,7 +44,7 @@ pub fn closure_lexical_line(c: &ZObj) -> u32 {
     Vm::closure_data(c, |d| d.func.line_start).unwrap_or(0)
 }
 
-impl Vm {
+impl Vm<'_> {
     pub fn closure_ce(&mut self) -> Rc<ClassEntry> {
         self.find_class_noload(b"closure").expect("Closure class")
     }

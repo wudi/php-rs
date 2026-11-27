@@ -73,7 +73,7 @@ fn accepts_plain_value(ty: &crate::types::TypeDecl, value: &Zval) -> bool {
     }
 }
 
-impl Vm {
+impl Vm<'_> {
     // ---- class operands ------------------------------------------------------------------------
 
     /// Resolve a class operand: Unused + kind (self/parent/static), a

@@ -607,7 +607,7 @@ impl ZObj {
 
     pub(crate) fn native_destructor(&self) -> Option<NativeDestructor> {
         match &*self.0.extra.borrow() {
-            Extra::Generator(_) => Some(Vm::generator_dtor),
+            Extra::Generator(_) => Some(|vm, object| vm.generator_dtor(object)),
             Extra::Native(data) => data.destructor(),
             _ => None,
         }

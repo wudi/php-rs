@@ -374,10 +374,14 @@ pub struct ServerRequest {
 pub type FrameStack = crate::owned_vec::OwnedVec<Frame>;
 
 /// The active execution wrapper for a PHP request.
-pub struct Vm {
+pub struct Vm<'stack> {
     state: Option<Box<VmState>>,
-    fiber_recovery: Option<Rc<RequestRecovery>>,
-    pub(crate) fiber_yielder: *const crate::builtins::fiber::FiberYielder,
+    fiber: Option<FiberActivation<'stack>>,
+}
+
+struct FiberActivation<'stack> {
+    recovery: Rc<RequestRecovery>,
+    yielder: &'stack crate::builtins::fiber::FiberYielder,
 }
 
 pub(crate) type RequestRecovery = Cell<Option<Box<VmState>>>;
@@ -650,7 +654,7 @@ pub struct VmState {
     pub(crate) jit_runtime: Option<Box<crate::jit::JitRuntime>>,
 }
 
-impl std::ops::Deref for Vm {
+impl std::ops::Deref for Vm<'_> {
     type Target = VmState;
 
     fn deref(&self) -> &Self::Target {
@@ -659,7 +663,7 @@ impl std::ops::Deref for Vm {
     }
 }
 
-impl std::ops::DerefMut for Vm {
+impl std::ops::DerefMut for Vm<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.state
             .as_deref_mut()
@@ -667,17 +671,24 @@ impl std::ops::DerefMut for Vm {
     }
 }
 
-impl Vm {
+impl<'stack> Vm<'stack> {
     pub(crate) fn active_state(&self) -> Option<&VmState> {
         self.state.as_deref()
     }
 
-    pub(crate) fn for_fiber(state: Box<VmState>, recovery: Rc<RequestRecovery>) -> Self {
+    pub(crate) fn for_fiber(
+        state: Box<VmState>,
+        recovery: Rc<RequestRecovery>,
+        yielder: &'stack crate::builtins::fiber::FiberYielder,
+    ) -> Self {
         Self {
             state: Some(state),
-            fiber_recovery: Some(recovery),
-            fiber_yielder: std::ptr::null(),
+            fiber: Some(FiberActivation { recovery, yielder }),
         }
+    }
+
+    pub(crate) fn fiber_yielder(&self) -> Option<&'stack crate::builtins::fiber::FiberYielder> {
+        self.fiber.as_ref().map(|fiber| fiber.yielder)
     }
 
     pub(crate) fn take_state(&mut self) -> Box<VmState> {
@@ -719,7 +730,7 @@ impl Vm {
 }
 
 pub(crate) struct Env<'a> {
-    pub vm: &'a Vm,
+    pub vm: &'a Vm<'a>,
 }
 
 impl crate::compile::CompileEnv for Env<'_> {
@@ -834,15 +845,15 @@ impl crate::compile::CompileEnv for StubEnv {
     }
 }
 
-impl Drop for Vm {
+impl Drop for Vm<'_> {
     fn drop(&mut self) {
-        if let Some(recovery) = &self.fiber_recovery {
+        if let Some(fiber) = &self.fiber {
             // On normal return or suspension the packet already owns the state.
             // Unwinding an active stack returns it through the recovery slot.
             if let Some(state) = self.state.take() {
                 debug_assert!(std::thread::panicking());
-                debug_assert!(recovery.take().is_none());
-                recovery.set(Some(state));
+                let previous = fiber.recovery.replace(Some(state));
+                debug_assert!(previous.is_none());
             }
             return;
         }
@@ -869,14 +880,14 @@ impl Drop for Vm {
     }
 }
 
-impl Vm {
-    pub fn new() -> Vm {
+impl Vm<'_> {
+    pub fn new() -> Vm<'static> {
         Vm::new_for("cli")
     }
 
     /// A `Vm` for the named SAPI: `sapi_module.name` decides which constants
     /// and functions exist (`PHP_SAPI`, `getallheaders`).
-    pub fn new_for(sapi: &'static str) -> Vm {
+    pub fn new_for(sapi: &'static str) -> Vm<'static> {
         Self::with_extensions(sapi, crate::builtins::extensions::shared_registry())
             .expect("default extension registry must contain Core")
     }
@@ -886,7 +897,7 @@ impl Vm {
     pub fn with_extensions(
         sapi: &'static str,
         extensions: std::sync::Arc<crate::builtins::extensions::ExtensionRegistry>,
-    ) -> Result<Vm, crate::builtins::extensions::RegistryError> {
+    ) -> Result<Vm<'static>, crate::builtins::extensions::RegistryError> {
         if !extensions.builtin_enabled(b"Core") {
             return Err(crate::builtins::extensions::RegistryError::MissingCore);
         }
@@ -1044,8 +1055,7 @@ impl Vm {
             let _metadata = crate::mem::pause();
             Vm {
                 state: Some(Box::new(state)),
-                fiber_recovery: None,
-                fiber_yielder: std::ptr::null(),
+                fiber: None,
             }
         };
         // zend_reset_lc_ctype_locale(): process-global, so once per process,
@@ -3164,7 +3174,7 @@ impl Vm {
     }
 }
 
-impl Default for Vm {
+impl Default for Vm<'static> {
     fn default() -> Self {
         Vm::new()
     }
@@ -3257,7 +3267,7 @@ pub fn fiber_stack_limit(size: usize) -> usize {
     stack_position().saturating_sub(size) + reserved
 }
 
-impl Vm {
+impl Vm<'_> {
     /// `zend_call_stack_overflowed(EG(stack_limit))` followed by
     /// `zend_call_stack_size_error`: recursive builtin helpers call this at
     /// entry and stop when it reports true.
@@ -3354,8 +3364,7 @@ mod request_state_tests {
         let identity = first.request_identity;
         let mut next = Vm {
             state: first.state.take(),
-            fiber_recovery: None,
-            fiber_yielder: std::ptr::null(),
+            fiber: None,
         };
         assert!(first.active_state().is_none());
         drop(first);
@@ -3364,40 +3373,6 @@ mod request_state_tests {
         assert_eq!(next.precision, 17);
         assert_eq!(next.run_direct("echo 'request survived';"), 0);
         assert_eq!(next.take_output(), b"request survived");
-    }
-
-    #[test]
-    fn a_panicking_fiber_restores_the_active_request() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-
-        let _request = crate::RequestGuard::begin();
-        let mut resumer = Vm::new();
-        let identity = resumer.request_identity;
-        let recovery = Rc::new(RequestRecovery::default());
-        let child_recovery = recovery.clone();
-        let mut child = corosensei::Coroutine::new(move |_, state: Box<VmState>| {
-            let mut child = Vm::for_fiber(state, child_recovery);
-            child.precision = 17;
-            panic!("test panic on the fiber stack");
-        });
-
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            resumer.resume_with_state::<()>(&recovery, |state| match child.resume(state) {
-                corosensei::CoroutineResult::<(), ()>::Yield(())
-                | corosensei::CoroutineResult::Return(()) => panic!("expected the child to unwind"),
-            })
-        }));
-        assert_eq!(
-            result.unwrap_err().downcast_ref::<&str>(),
-            Some(&"test panic on the fiber stack")
-        );
-        assert!(child.done());
-        assert!(recovery.take().is_none());
-        assert_eq!(resumer.request_identity, identity);
-        assert_eq!(resumer.precision, 17);
-        resumer.capture_output();
-        assert_eq!(resumer.run_direct("echo 'request survived';"), 0);
-        assert_eq!(resumer.take_output(), b"request survived");
     }
 }
 

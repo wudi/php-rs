@@ -843,7 +843,7 @@ fn set_error_info(ex: &ZObj, v: Zval) {
 pub fn raise_impl_error(db: &Rc<Db>, st: Option<&Stmt>, sqlstate: &[u8], supp: Option<&str>) {
     // the caller's Vm is required to warn/throw; reached through `Db`'s owner
     DB_ERR.with(|e| {
-        if let Some(vm) = unsafe { e.get().as_mut() } {
+        if let Some(vm) = unsafe { e.get().cast::<Vm<'_>>().as_mut() } {
             raise_impl_error_vm(vm, db, st, sqlstate, supp);
         }
     });
@@ -852,11 +852,11 @@ pub fn raise_impl_error(db: &Rc<Db>, st: Option<&Stmt>, sqlstate: &[u8], supp: O
 thread_local! {
     /// the live VM, set around every PDO entry point so deeply nested error
     /// helpers can report (drivers call them from `&self` methods)
-    pub(super) static DB_ERR: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+    pub(super) static DB_ERR: Cell<*mut std::ffi::c_void> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 struct ErrGuard {
-    prev: *mut Vm,
+    prev: *mut std::ffi::c_void,
 }
 
 impl Drop for ErrGuard {
@@ -866,7 +866,7 @@ impl Drop for ErrGuard {
 }
 
 fn err_guard(vm: &mut Vm) -> ErrGuard {
-    let prev = DB_ERR.with(|e| e.replace(vm as *mut Vm));
+    let prev = DB_ERR.with(|e| e.replace(std::ptr::from_mut(vm).cast()));
     ErrGuard { prev }
 }
 

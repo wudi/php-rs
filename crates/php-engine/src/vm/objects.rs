@@ -121,7 +121,7 @@ pub(crate) fn plain_stdclass(o: &ZObj) -> bool {
         && o.flags() & (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST) == 0
 }
 
-impl Vm {
+impl Vm<'_> {
     pub(crate) fn frame_strict(&self, fi: usize) -> bool {
         match self.frames.get(fi).and_then(|f| f.oa.as_ref()) {
             Some(oa) => oa.strict_types,

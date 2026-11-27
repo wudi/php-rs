@@ -152,7 +152,7 @@ pub enum FeIter {
     },
 }
 
-impl Vm {
+impl Vm<'_> {
     fn set_iter(&mut self, fi: usize, slot: u32, it: FeIter) {
         let iters = &mut self.frames[fi].iters;
         iters.retain(|(s, _)| *s != slot);

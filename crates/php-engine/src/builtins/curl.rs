@@ -208,7 +208,7 @@ struct CurlData {
     errno: i32,
     /// libcurl's error buffer (`CURLOPT_ERRORBUFFER`, `CURL_ERROR_SIZE + 1`)
     errbuf: Box<[u8; 257]>,
-    vm: *mut Vm,
+    vm: *mut c_void,
     /// the `CurlHandle` zval passed to callbacks (`ch->std`)
     handle: Option<ZObj>,
     /// a callback threw or returned the wrong length
@@ -356,7 +356,7 @@ impl CurlData {
                 HeaderMode::Callback(_) => self.deliver_header(data),
             };
         }
-        let vm = unsafe { &mut *self.vm };
+        let vm = unsafe { &mut *self.vm.cast::<Vm<'_>>() };
         match &self.write {
             WriteMode::Return(buf) => {
                 buf.borrow_mut().extend_from_slice(data);
@@ -386,7 +386,7 @@ impl CurlData {
         let Some(res) = res else {
             return data.len();
         };
-        let vm = unsafe { &mut *self.vm };
+        let vm = unsafe { &mut *self.vm.cast::<Vm<'_>>() };
         if write_to(res, data, vm) {
             data.len()
         } else {
@@ -400,7 +400,7 @@ impl CurlData {
         // borrows the detached `Easy2` again: hold only a `CurlData` pointer
         let d = self as *mut CurlData;
         let (handle, vm, was) = unsafe { ((*d).handle_zval(), (*d).vm, (*d).in_callback) };
-        let vm = unsafe { &mut *vm };
+        let vm = unsafe { &mut *vm.cast::<Vm<'_>>() };
         // `php_curl_call_callback`: in_callback is set around the call, so
         // curl_reset/curl_close refuse even from a destructor it runs
         unsafe { (*d).in_callback = true };
@@ -437,7 +437,7 @@ impl CurlData {
             let cb = cb.clone();
             let d = self as *mut CurlData;
             let (arg1, vm) = unsafe { ((*d).read_stream_zval(), (*d).vm) };
-            let vm = unsafe { &mut *vm };
+            let vm = unsafe { &mut *vm.cast::<Vm<'_>>() };
             let handle = unsafe { (*d).handle_zval() };
             let ret = vm.call_value(&cb, vec![handle, arg1, Zval::Long(n as i64)]);
             if vm.exception.is_some() {
@@ -462,7 +462,7 @@ impl CurlData {
                 None => 0,
             };
         }
-        let vm = unsafe { &mut *(*d).vm };
+        let vm = unsafe { &mut *(*d).vm.cast::<Vm<'_>>() };
         match &self.read {
             ReadMode::File(res) => {
                 let mut kind = res.kind.borrow_mut();
@@ -1724,7 +1724,7 @@ fn curl_exec(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         d.errbuf.fill(0);
         d.failed = false;
         d.header_str = None;
-        d.vm = vm as *mut Vm;
+        d.vm = std::ptr::from_mut(vm).cast();
         d.handle = Some(o.clone());
     }
     install_transfer_callbacks(&mut easy);
@@ -1861,7 +1861,7 @@ extern "C" fn xferinfo_cb(
     let Some(cb) = d.xferinfo.clone() else {
         return 0;
     };
-    let vm = unsafe { &mut *d.vm };
+    let vm = unsafe { &mut *d.vm.cast::<Vm<'_>>() };
     let was = d.in_callback;
     d.in_callback = true;
     let ret = vm.call_value(
@@ -1896,7 +1896,7 @@ extern "C" fn progress_cb(
     let Some(cb) = d.progress.clone() else {
         return 0;
     };
-    let vm = unsafe { &mut *d.vm };
+    let vm = unsafe { &mut *d.vm.cast::<Vm<'_>>() };
     let was = d.in_callback;
     d.in_callback = true;
     let ret = vm.call_value(
@@ -1940,7 +1940,7 @@ extern "C" fn debug_cb(
     let Some(cb) = d.debug.clone() else {
         return 0;
     };
-    let vm = unsafe { &mut *d.vm };
+    let vm = unsafe { &mut *d.vm.cast::<Vm<'_>>() };
     let was = d.in_callback;
     d.in_callback = true;
     vm.call_value(
@@ -1963,7 +1963,7 @@ extern "C" fn fnmatch_cb(
     let Some(cb) = d.fnmatch.clone() else {
         return -1;
     };
-    let vm = unsafe { &mut *d.vm };
+    let vm = unsafe { &mut *d.vm.cast::<Vm<'_>>() };
     let p = unsafe { CStr::from_ptr(pattern) }.to_bytes().to_vec();
     let s = unsafe { CStr::from_ptr(string) }.to_bytes().to_vec();
     let ret = vm.call_value(&cb, vec![d.handle_zval(), Zval::from(p), Zval::from(s)]);
@@ -1985,7 +1985,7 @@ extern "C" fn prereq_cb(
     let Some(cb) = d.prereq.clone() else {
         return 0;
     };
-    let vm = unsafe { &mut *d.vm };
+    let vm = unsafe { &mut *d.vm.cast::<Vm<'_>>() };
     let ip = |p: *mut c_char| {
         if p.is_null() {
             Vec::new()
@@ -2034,7 +2034,7 @@ extern "C" fn ssh_hostkey_cb(
     let Some(cb) = d.ssh_hostkey.clone() else {
         return 1;
     };
-    let vm = unsafe { &mut *d.vm };
+    let vm = unsafe { &mut *d.vm.cast::<Vm<'_>>() };
     let bytes = if key.is_null() {
         Vec::new()
     } else {
@@ -2665,7 +2665,7 @@ fn curl_multi_remove_handle(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 struct PushContext {
-    vm: *mut Vm,
+    vm: *mut c_void,
     multi: ZObj,
     // Boxes keep the detached addresses stable as new pushes are accepted.
     accepted: Vec<(ZObj, Box<Easy2<CurlData>>)>,
@@ -2687,7 +2687,7 @@ extern "C" fn server_push(
         return DENY;
     }
     let ctx = unsafe { &mut *user.cast::<PushContext>() };
-    let vm = unsafe { &mut *ctx.vm };
+    let vm = unsafe { &mut *ctx.vm.cast::<Vm<'_>>() };
     let Some((callback, parent)) = with_multi(&ctx.multi, |d| {
         let parent = d
             .handles
@@ -2761,7 +2761,7 @@ fn curl_multi_exec(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     for h in &handles {
         if let Some(mut easy) = detach_easy(h) {
             let d = easy.get_mut();
-            d.vm = vm as *mut Vm;
+            d.vm = std::ptr::from_mut(vm).cast();
             d.handle = Some(h.clone());
             d.failed = false;
             detached.push((h.clone(), easy));
@@ -2774,7 +2774,7 @@ fn curl_multi_exec(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         install_transfer_callbacks(easy);
     }
     let mut ctx = PushContext {
-        vm,
+        vm: std::ptr::from_mut(vm).cast(),
         multi: m.clone(),
         accepted: Vec::new(),
     };

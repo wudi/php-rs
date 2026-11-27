@@ -67,7 +67,7 @@ struct State {
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
     /// the VM a completion/callback re-enters from inside libedit
-    pub(super) static CUR_VM: Cell<*mut Vm> = const { Cell::new(std::ptr::null_mut()) };
+    pub(super) static CUR_VM: Cell<*mut std::ffi::c_void> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -93,7 +93,7 @@ fn cbytes(p: *const c_char) -> Vec<u8> {
 
 /// `readline(prompt)`: the line without its terminator, or NULL at end of
 /// input. libedit owns the prompt, the echo, the non-tty path and EOF.
-fn read_line(vm: *mut Vm, prompt: Option<&[u8]>) -> Option<Vec<u8>> {
+fn read_line(vm: *mut std::ffi::c_void, prompt: Option<&[u8]>) -> Option<Vec<u8>> {
     let p = prompt.map(cstr);
     // SAFETY: libedit only reads the prompt for the duration of the call
     let ptr = p.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
@@ -124,7 +124,7 @@ extern "C" fn completion_cb(text: *const c_char, start: c_int, end: c_int) -> *m
     // SAFETY: `text` is libedit's C string for the duration of this call
     let text = unsafe { CStr::from_ptr(text) };
     // SAFETY: the read publishes its caller's `&mut Vm` for exactly this call
-    let vm = unsafe { &mut *vm };
+    let vm = unsafe { &mut *vm.cast::<Vm<'_>>() };
     let r = vm.call_value(
         &cb,
         vec![
@@ -497,7 +497,7 @@ pub fn cli_shell_run(vm: &mut Vm) -> i32 {
     vm.exit_status = 0;
     let mut code: Vec<u8> = Vec::new();
     let mut history_lines_to_write = 0usize;
-    while let Some(line) = read_line(vm as *mut Vm, Some(&prompt)) {
+    while let Some(line) = read_line(std::ptr::from_mut(vm).cast(), Some(&prompt)) {
         if line == b"exit" || line == b"quit" {
             break;
         }
@@ -562,7 +562,7 @@ fn php_readline(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         Some(Zval::Str(s)) => Some(s.to_vec()),
         _ => None,
     };
-    match read_line(vm as *mut Vm, prompt.as_deref()) {
+    match read_line(std::ptr::from_mut(vm).cast(), prompt.as_deref()) {
         Some(line) => Zval::Str(ZStr::new(line)),
         None => Zval::Bool(false),
     }
@@ -744,13 +744,16 @@ extern "C" fn callback_handler(line: *mut c_char) {
         Zval::Str(ZStr::new(cbytes(line)))
     };
     // SAFETY: the read publishes its caller's `&mut Vm` for exactly this call
-    unsafe { &mut *vm }.call_value(&cb, vec![arg]);
+    unsafe { &mut *vm.cast::<Vm<'_>>() }.call_value(&cb, vec![arg]);
 }
 
 fn readline_callback_read_char(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     if with(|s| s.callback.is_some()) {
         // the handler above re-enters the VM from inside libedit
-        let _callback = super::native_callback_context::Restore::replace(&CUR_VM, vm);
+        let _callback = super::native_callback_context::Restore::replace(
+            &CUR_VM,
+            std::ptr::from_mut(vm).cast(),
+        );
         // SAFETY: libedit dispatches one ready line to `callback_handler`
         unsafe { rl_callback_read_char() };
     }

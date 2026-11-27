@@ -16,7 +16,7 @@ fn class_file(ce: &Rc<ClassEntry>) -> ZStr {
     ce.filename.clone().unwrap_or_default()
 }
 
-impl Vm {
+impl Vm<'_> {
     /// `zend_check_method_accessible` for a const-expression FCC: a
     /// non-public method needs the exact declaring scope.
     fn method_accessible_for(f: &crate::func::Func, scope: Option<&Rc<ClassEntry>>) -> bool {

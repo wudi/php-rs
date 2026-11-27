@@ -344,7 +344,7 @@ pub struct PreloadBaseline {
     pub base_included: usize,
 }
 
-impl Vm {
+impl Vm<'_> {
     /// Record pre-script table watermarks so `capture_preload_snapshot` knows
     /// exactly which declarations the preload script introduced.
     pub fn preload_baseline(&self) -> PreloadBaseline {
