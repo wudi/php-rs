@@ -1,10 +1,11 @@
-# Cranelift Tier-1 / Tier-2 / Tier-3 Native JIT (`php-jit`)
+# Cranelift Tier-1 / Tier-2 / Tier-3 / Tier-4 Native JIT (`php-jit`)
 
 `php-rs` ships an embedded, pure-Rust **Cranelift native JIT compiler** (`crates/php-engine/src/jit/`) with **zero LLVM/C++ dependencies**:
 
 - **Tier 1**: Compiles hot monomorphic scalar PHP functions (including direct register-ABI native self-recursion) and hot scalar loop regions (via On-Stack Replacement on backward jumps) directly to native ARM64 / x86_64 machine code.
-- **Tier 2**: Extends the type lattice (`ValTy::{Scalar, PackedArr, Obj}`) to accelerate **packed `ZArray` indexing** (`count()`, `$a[$i]`, `$a[$i] = $v`, `$a[$i] += $v`), **typed `ZObject` property fast paths** (`$c->v`, `$c->v = $x`, `$c->v += $d`, `$c->v++`), **monomorphic straight-line method inlining** inside hot loops (`$c->inc(1)`, `$c->get()`), and a **thread-persistent worker JIT cache** so worker/FPM threads never recompile pure scalar/array kernels across requests.
+- **Tier 2**: Extends the type lattice (`ValTy::{Scalar, PackedArr, Obj}`) to accelerate **packed `ZArray` indexing** (`count()`, `sizeof()`, `$a[$i]`, `$a[$i] = $v`, `$a[$i] += $v`), **typed `ZObject` property fast paths** (`$c->v`, `$c->v = $x`, `$c->v += $d`, `$c->v++`), **monomorphic straight-line method inlining** inside hot loops (`$c->inc(1)`, `$c->get()`), and a **thread-persistent worker JIT cache** so worker/FPM threads never recompile pure scalar/array kernels across requests.
 - **Tier 3**: Adds **native dense-packed `foreach ($arr as [$k =>] $v)` iteration** (both whole-function and mid-loop OSR, with exact `JitIterBuf` cursor writeback/materialization on deopt) and **cross-function acyclic pure-scalar CFG inlining** (e.g., `clamp()`, `sq()`, `lerp()`, supporting branches & multiple `return`s inside inlined helpers, with exact caller-IP deopt replay and worker-cache fingerprinting).
+- **Tier 4**: Adds **native builtin call intrinsics** (`abs`, `intdiv`, `min`, `max`, `sqrt`, `floor`, `ceil`, `fmod`, `sin`, `cos`, `exp`, `log`, `is_nan`, `is_finite`, `is_infinite`, `strlen`, `ord`), read-only pinned strings (`ValTy::Str`), and **compile-time `Opcode::TypeCheck` constant folding** (`is_int`, `is_float`, `is_bool`, `is_string`, `is_array`, `is_object`, `is_null`, `is_scalar`) — eliminating PHP frame push and ZPP overhead for hot math, clamp, and string-inspection loops while preserving exact PHP 8.5 deopt guards (`abs(PHP_INT_MIN)`, `intdiv` division-by-zero / `PHP_INT_MIN / -1`, `min`/`max` NaN, PHP 8.5 `ord()` `len != 1` deprecation, `disable_functions`, and namespace shadowing).
 
 All tiers preserve **100% byte-identical `php -n` semantics** through cold deoptimization stubs.
 
@@ -77,6 +78,7 @@ Every operation that can diverge from raw machine instructions is explicitly gua
 | **Cross-request worker cache safety** | Only `!uses_objects` kernels (pure scalar + packed array + packed foreach + inlined scalar helpers, mixing each callee's `xxh3_64` fingerprint into `PersistentKey`) are stored in the thread-local persistent cache (capped at 512 entries); object-specialized kernels remain request-scoped in `Vm::jit_runtime`. |
 | **Packed `foreach` cursor & holes** | Only dense packed arrays (`is_dense_packed()`, zero holes) enter native `foreach`. On heterogeneous element deopt, `FeFetchR` leaves `iter_pos` un-incremented, spills `JitCtx::iters[i]` back to `frame.iters` (or materializes `FeIter::Arr` at exact `pos`), and resumes `FeFetchR` in the interpreter. |
 | **Cross-function inlining deopt** | Inlined pure-scalar helpers (`<= 48` ops, loop-free) have zero observable side effects; any overflow or `DivisionByZeroError` inside the helper deopts cleanly to the caller's `InitFcallByName` IP so PHP produces the exact exception stack trace including the helper's frame. |
+| **Tier-4 Builtin Intrinsics & PHP 8.5 edge cases** | `abs(PHP_INT_MIN)` deopts to float promotion; `intdiv` guards `rhs == 0` (`DivisionByZeroError`) and `PHP_INT_MIN / -1` (`ArithmeticError`); `min`/`max` on floats guard `NaN`; `ord($s)` guards `strlen($s) == 1` and deopts otherwise so PHP 8.5 emits its exact deprecation warning; `disable_functions` and namespace-scoped builtins skip persistent caching and respect user overrides. |
 
 ---
 
@@ -168,15 +170,24 @@ All benchmarks execute inside PHP measured via `hrtime(true)` (median of 5 runs)
 | `clamp_sq_2m` (`sq(clamp($i % 200, 10, 150))`) | 54.56 ms | 796.55 ms | **3.45 ms** | **15.81× faster** | **230.9×** |
 | `lerp_loop_2m` (`lerp(1.0, 5.0, $t)` in OSR) | 35.71 ms | 542.04 ms | **2.56 ms** | **13.95× faster** | **211.7×** |
 
+### Tier-4 Kernels (Native Builtin Intrinsics & `TypeCheck` Folding, 2M iters each)
+
+| Kernel | Ref PHP 8.5 `-n` | `php-rs --no-jit` (Interp) | **`php-rs` Cranelift JIT4** | **JIT4 vs Ref PHP** | **JIT4 vs Interp** |
+|---|---:|---:|---:|---:|---:|
+| `math_int` (`abs` + `min` + `max` + `intdiv`) | 44.96 ms | 1,418.91 ms | **4.22 ms** | **10.65× faster** | **336.2×** |
+| `math_float` (`sqrt` + `abs` + `floor` + `ceil` + `min`/`max`) | 74.63 ms | 1,943.42 ms | **2.94 ms** | **25.38× faster** | **661.0×** |
+| `str_ord` (`is_string` + `strlen` + `ord`) | 18.87 ms | 574.00 ms | **4.37 ms** | **4.32× faster** | **131.4×** |
+| **Total (6M iterations)** | **138.47 ms** | **3,936.34 ms** | **11.53 ms** | **12.01× faster** | **341.4×** |
+
 ### Differential Parity Gate
-- `tests/cases/jit/*.php`: 8 dedicated differential suites covering scalar kernels, overflow promotion, division/modulo/shift/NaN deopts, polymorphic fallback, reference aliasing, deep recursion, packed arrays (COW, mixed types, OOB warnings), typed object properties, monomorphic method inlining, PHP 8.4 property hooks, packed `foreach` (value, key+value, mid-loop heterogeneous deopt, sparse holes, empty arrays), and cross-function scalar CFG inlining (branches, overflow, `DivisionByZeroError` helper stack trace).
+- `tests/cases/jit/*.php`: 9 dedicated differential suites covering scalar kernels, overflow promotion, division/modulo/shift/NaN deopts, polymorphic fallback, reference aliasing, deep recursion, packed arrays (COW, mixed types, OOB warnings), typed object properties, monomorphic method inlining, PHP 8.4 property hooks, packed `foreach` (value, key+value, mid-loop heterogeneous deopt, sparse holes, empty arrays), cross-function scalar CFG inlining, and Tier-4 native builtin intrinsics + `TypeCheck` folding (`abs(PHP_INT_MIN)`, `intdiv` errors, PHP 8.5 `ord()` deprecation deopt, `is_nan`/`is_finite`/`is_infinite`, `strlen`, `sizeof`).
 - `set_time_limit(1)` infinite-loop timeout inside JIT: byte-identical to `php -n`.
-- Full differential regression suite `tests/run.sh`: **`passed 1059, failed 0, skipped 0`** with JIT enabled by default.
+- Full differential regression suite `tests/run.sh`: **`passed 1060, failed 0, skipped 0`** with JIT enabled by default.
 
 ---
 
-## 7. Future Roadmap (Super Preload & Process-Wide JIT)
+## 7. Future Roadmap
 
-- **Super Preload (`Arc<ClassMeta>` snapshots)**: share pre-linked class inheritance chains, method tables, and property slot layouts read-only across worker/FPM requests to slash real-world PHP framework boot latency.
 - **Standalone method JIT**: extend `try_jit_function` to compile `$this->prop` methods even when invoked outside a JIT loop.
 - **Process-wide `Arc<JITModule>` code sharing**: share compiled pure-scalar/array machine code across all worker threads in a pool instead of one cache per thread.
+- **Cross-worker immutable shared KV store**: zero-serialization `Arc<RwLock<...>>` shared memory cache across `php-rs serve` / `php-fpm` / `--workers` threads.

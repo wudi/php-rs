@@ -94,6 +94,12 @@ impl ZStr {
     pub fn rc(&self) -> Rc<Vec<u8>> {
         self.0.clone()
     }
+    /// Raw pointer to the underlying immutable `Vec<u8>` buffer for read-only JIT pinning.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn as_vec_ptr(&self) -> *const Vec<u8> {
+        Rc::as_ptr(&self.0)
+    }
     /// Mark these bytes as one of Zend's interned strings.
     pub fn interned(rc: Rc<Vec<u8>>) -> ZStr {
         // Zend flags only the empty string, the ASCII one-char strings and

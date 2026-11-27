@@ -57,6 +57,14 @@ pub fn register_symbols(builder: &mut JITBuilder) {
         phprs_jit_obj_set_bool as *const u8,
     );
     builder.symbol("phprs_jit_obj_add_int", phprs_jit_obj_add_int as *const u8);
+    // Tier-4 native builtin intrinsic helpers
+    builder.symbol("phprs_jit_str_len", phprs_jit_str_len as *const u8);
+    builder.symbol("phprs_jit_str_ord", phprs_jit_str_ord as *const u8);
+    builder.symbol("phprs_jit_fmod", phprs_jit_fmod as *const u8);
+    builder.symbol("phprs_jit_sin", phprs_jit_sin as *const u8);
+    builder.symbol("phprs_jit_cos", phprs_jit_cos as *const u8);
+    builder.symbol("phprs_jit_exp", phprs_jit_exp as *const u8);
+    builder.symbol("phprs_jit_log", phprs_jit_log as *const u8);
 }
 
 #[inline]
@@ -71,6 +79,53 @@ fn is_plain_overwritable(v: &Zval) -> bool {
 pub unsafe extern "C" fn phprs_jit_arr_len(arr: *const ZArray) -> i64 {
     // SAFETY: caller guarantees `arr` points to a live `ZArray` pinned in a VM frame slot.
     unsafe { (*arr).len() as i64 }
+}
+
+/// `strlen($s)` for a pinned read-only `ZStr` buffer.
+pub unsafe extern "C" fn phprs_jit_str_len(s: *const Vec<u8>) -> i64 {
+    // SAFETY: caller guarantees `s` points to a live `ZStr` `Vec<u8>` pinned in a VM frame slot.
+    unsafe { (*s).len() as i64 }
+}
+
+/// `ord($s)` for a pinned read-only `ZStr` buffer.
+/// PHP 8.5 emits a deprecation warning whenever `strlen($s) != 1`, so only
+/// single-byte strings take the fast path; all other lengths deopt cleanly.
+pub unsafe extern "C" fn phprs_jit_str_ord(s: *const Vec<u8>, ctx: *mut JitCtx) -> i64 {
+    // SAFETY: caller guarantees `s` points to a live `ZStr` `Vec<u8>` pinned in a VM frame slot.
+    let bytes = unsafe { &*s };
+    if bytes.len() == 1 {
+        return bytes[0] as i64;
+    }
+    // SAFETY: `ctx` is a valid stack-allocated `JitCtx`.
+    unsafe {
+        (*ctx).status = STATUS_DEOPT;
+    }
+    0
+}
+
+/// `fmod($a, $b)`.
+pub extern "C" fn phprs_jit_fmod(a: f64, b: f64) -> f64 {
+    a % b
+}
+
+/// `sin($x)`.
+pub extern "C" fn phprs_jit_sin(x: f64) -> f64 {
+    x.sin()
+}
+
+/// `cos($x)`.
+pub extern "C" fn phprs_jit_cos(x: f64) -> f64 {
+    x.cos()
+}
+
+/// `exp($x)`.
+pub extern "C" fn phprs_jit_exp(x: f64) -> f64 {
+    x.exp()
+}
+
+/// `log($x)` (natural logarithm, 1-arg form).
+pub extern "C" fn phprs_jit_log(x: f64) -> f64 {
+    x.ln()
 }
 
 /// Read packed `$arr[$idx]` expecting `Zval::Long`. On miss, sets `ctx.status = STATUS_DEOPT`.

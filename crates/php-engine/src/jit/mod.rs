@@ -104,7 +104,7 @@ impl ScalarTy {
     }
 }
 
-/// Extended Tier-2 / Tier-3 value type for a JIT-tracked PHP slot.
+/// Extended Tier-2 / Tier-3 / Tier-4 value type for a JIT-tracked PHP slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum ValTy {
     Scalar(ScalarTy),
@@ -114,6 +114,8 @@ pub enum ValTy {
     Obj(u32),
     /// Dense packed `foreach` iterator backed by `JitCtx::iters[iter_id]`.
     FeIter(ScalarTy),
+    /// Pinned `*const Vec<u8>` for a read-only `ZStr` (`strlen`, `ord`, `is_string`).
+    Str,
 }
 
 impl ValTy {
@@ -130,7 +132,7 @@ impl ValTy {
         matches!(self, ValTy::Scalar(_))
     }
 
-    /// Infer a Tier-2 value type from a live runtime `Zval`.
+    /// Infer a Tier-2 / Tier-4 value type from a live runtime `Zval`.
     #[inline]
     pub fn from_zval(v: &Zval) -> Option<Self> {
         match v {
@@ -139,6 +141,7 @@ impl ValTy {
             Zval::Bool(_) => Some(ValTy::Scalar(ScalarTy::Bool)),
             Zval::Arr(a) => a.jit_packed_sample_scalar().map(ValTy::PackedArr),
             Zval::Obj(o) => Some(ValTy::Obj(o.ce().id)),
+            Zval::Str(_) => Some(ValTy::Str),
             _ => None,
         }
     }
@@ -517,9 +520,10 @@ impl JitRuntime {
         oa: &OpArray,
         oa_fp: u64,
         plan: &analyze::FuncPlan,
+        allow_persistent: bool,
     ) -> Option<Rc<CompiledFunc>> {
         let _pause = crate::mem::pause();
-        if !plan.uses_objects {
+        if allow_persistent && !plan.uses_objects && !plan.uses_ns_builtins {
             let key = make_func_cache_key(oa_fp, &plan.param_tys, &plan.inlined_funcs);
             if let Some(hit) = persistent_lookup_func(key) {
                 self.stats.cache_hits += 1;
@@ -545,9 +549,10 @@ impl JitRuntime {
         oa: &OpArray,
         oa_fp: u64,
         plan: &analyze::LoopPlan,
+        allow_persistent: bool,
     ) -> Option<Rc<CompiledLoop>> {
         let _pause = crate::mem::pause();
-        if !plan.uses_objects {
+        if allow_persistent && !plan.uses_objects && !plan.uses_ns_builtins {
             let key = make_loop_cache_key(
                 oa_fp,
                 plan.header_ip,
@@ -681,6 +686,7 @@ fn hash_val_ty(t: ValTy, h: &mut Xxh3) {
         ValTy::FeIter(ScalarTy::Int) => h.update(&[8]),
         ValTy::FeIter(ScalarTy::Float) => h.update(&[9]),
         ValTy::FeIter(ScalarTy::Bool) => h.update(&[10]),
+        ValTy::Str => h.update(&[11]),
     }
 }
 

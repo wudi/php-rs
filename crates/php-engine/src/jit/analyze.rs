@@ -2,12 +2,13 @@
 //! method-inlining, and cross-function scalar-inlining analyzer for
 //! Cranelift Tier-1 / Tier-2 / Tier-3 JIT.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::class::ClassId;
 use crate::compile::expr::{CAST_BOOL, CAST_DOUBLE, CAST_LONG};
-use crate::func::{Func, FuncBody, acc};
+use crate::func::{BuiltinFn, Func, FuncBody, acc};
 use crate::object::{ZObj, oflags};
 use crate::opcode::{Op, OpArray, Opcode, Operand};
 use crate::types::mask;
@@ -59,6 +60,108 @@ pub struct SelfCallSite {
     pub arg_ops: Vec<(usize, Operand, ScalarTy)>,
 }
 
+/// Tier-4 native builtin call intrinsic kind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum BuiltinIntrinsicKind {
+    Abs,
+    Intdiv,
+    Min,
+    Max,
+    Sqrt,
+    Floor,
+    Ceil,
+    Fmod,
+    Sin,
+    Cos,
+    Exp,
+    Log,
+    IsNan,
+    IsFinite,
+    IsInfinite,
+    Strlen,
+    Ord,
+}
+
+impl BuiltinIntrinsicKind {
+    fn from_name_and_arity(lcname: &[u8], arity: usize) -> Option<Self> {
+        match (lcname, arity) {
+            (b"abs", 1) => Some(Self::Abs),
+            (b"intdiv", 2) => Some(Self::Intdiv),
+            (b"min", 2) => Some(Self::Min),
+            (b"max", 2) => Some(Self::Max),
+            (b"sqrt", 1) => Some(Self::Sqrt),
+            (b"floor", 1) => Some(Self::Floor),
+            (b"ceil", 1) => Some(Self::Ceil),
+            (b"fmod", 2) => Some(Self::Fmod),
+            (b"sin", 1) => Some(Self::Sin),
+            (b"cos", 1) => Some(Self::Cos),
+            (b"exp", 1) => Some(Self::Exp),
+            (b"log", 1) => Some(Self::Log),
+            (b"is_nan", 1) => Some(Self::IsNan),
+            (b"is_finite", 1) => Some(Self::IsFinite),
+            (b"is_infinite", 1) => Some(Self::IsInfinite),
+            (b"strlen", 1) => Some(Self::Strlen),
+            (b"ord", 1) => Some(Self::Ord),
+            _ => None,
+        }
+    }
+
+    fn infer_ret_ty(self, arg_tys: &[ValTy]) -> Option<ScalarTy> {
+        match (self, arg_tys) {
+            (Self::Abs, [ValTy::Scalar(ScalarTy::Int)]) => Some(ScalarTy::Int),
+            (Self::Abs, [ValTy::Scalar(ScalarTy::Float)]) => Some(ScalarTy::Float),
+            (Self::Intdiv, [ValTy::Scalar(ScalarTy::Int), ValTy::Scalar(ScalarTy::Int)]) => {
+                Some(ScalarTy::Int)
+            }
+            (
+                Self::Min | Self::Max,
+                [ValTy::Scalar(ScalarTy::Int), ValTy::Scalar(ScalarTy::Int)],
+            ) => Some(ScalarTy::Int),
+            (
+                Self::Min | Self::Max,
+                [
+                    ValTy::Scalar(ScalarTy::Float),
+                    ValTy::Scalar(ScalarTy::Float),
+                ],
+            ) => Some(ScalarTy::Float),
+            (
+                Self::Sqrt
+                | Self::Floor
+                | Self::Ceil
+                | Self::Sin
+                | Self::Cos
+                | Self::Exp
+                | Self::Log,
+                [ValTy::Scalar(ScalarTy::Int | ScalarTy::Float)],
+            ) => Some(ScalarTy::Float),
+            (
+                Self::Fmod,
+                [
+                    ValTy::Scalar(ScalarTy::Int | ScalarTy::Float),
+                    ValTy::Scalar(ScalarTy::Int | ScalarTy::Float),
+                ],
+            ) => Some(ScalarTy::Float),
+            (
+                Self::IsNan | Self::IsFinite | Self::IsInfinite,
+                [ValTy::Scalar(ScalarTy::Int | ScalarTy::Float)],
+            ) => Some(ScalarTy::Bool),
+            (Self::Strlen | Self::Ord, [ValTy::Str]) => Some(ScalarTy::Int),
+            _ => None,
+        }
+    }
+}
+
+/// Analyzed Tier-4 native builtin call site lowered directly to Cranelift IR / C-ABI helpers.
+#[derive(Clone, Debug)]
+pub struct BuiltinIntrinsicSite {
+    pub init_ip: usize,
+    pub do_fcall_ip: usize,
+    pub kind: BuiltinIntrinsicKind,
+    pub arg_ops: Vec<(usize, Operand, ValTy)>,
+    pub ret_ty: ScalarTy,
+    pub is_ns: bool,
+}
+
 /// Analyzed pure-scalar external user function call inlined into a loop or function.
 pub struct InlinedFuncSite {
     pub init_ip: usize,
@@ -105,7 +208,9 @@ pub struct LoopPlan {
     pub prop_accesses: HashMap<usize, PropAccess>,
     pub inlined_methods: Vec<InlinedMethodSite>,
     pub inlined_funcs: Vec<InlinedFuncSite>,
+    pub builtin_intrinsics: Vec<BuiltinIntrinsicSite>,
     pub uses_objects: bool,
+    pub uses_ns_builtins: bool,
 }
 
 /// Verified compilation plan for a whole PHP user function.
@@ -123,7 +228,9 @@ pub struct FuncPlan {
     pub def_before: Vec<u64>,
     pub self_calls: Vec<SelfCallSite>,
     pub inlined_funcs: Vec<InlinedFuncSite>,
+    pub builtin_intrinsics: Vec<BuiltinIntrinsicSite>,
     pub uses_objects: bool,
+    pub uses_ns_builtins: bool,
 }
 
 fn resolve_prop_access(
@@ -201,6 +308,52 @@ fn resolve_named_func(
     None
 }
 
+fn resolve_builtin_name(
+    oa: &OpArray,
+    op: &Op,
+    functions: &HashMap<ZStr, Rc<Func>>,
+    builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
+) -> Option<(Vec<u8>, bool)> {
+    let is_non_builtin_override = |lc: &ZStr| {
+        functions
+            .get(lc)
+            .is_some_and(|f| !matches!(f.body, FuncBody::Builtin(_)))
+    };
+    let Operand::Const(c) = op.op2 else {
+        return None;
+    };
+    let Some(Zval::Str(name)) = oa.literals.get(c as usize) else {
+        return None;
+    };
+    let lc = name.to_ascii_lowercase();
+    if is_non_builtin_override(&lc) {
+        return None;
+    }
+    match op.code {
+        Opcode::InitFcallByName => {
+            if builtin_fns.contains_key(lc.as_bytes()) {
+                Some((lc.to_vec(), false))
+            } else {
+                None
+            }
+        }
+        Opcode::InitNsFcallByName => {
+            let Operand::Const(fb) = op.op1 else {
+                return None;
+            };
+            let Some(Zval::Str(fb_name)) = oa.literals.get(fb as usize) else {
+                return None;
+            };
+            let fb_lc = fb_name.to_ascii_lowercase();
+            if is_non_builtin_override(&fb_lc) || !builtin_fns.contains_key(fb_lc.as_bytes()) {
+                return None;
+            }
+            Some((fb_lc.to_vec(), true))
+        }
+        _ => None,
+    }
+}
+
 fn oa_has_backedge(oa: &OpArray) -> bool {
     oa.ops.iter().enumerate().any(|(ip, op)| {
         matches!(
@@ -221,6 +374,7 @@ pub fn analyze_loop(
     frame_iters: &[(u32, FeIter)],
     frame_scope: Option<ClassId>,
     functions: &HashMap<ZStr, Rc<Func>>,
+    builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<LoopPlan> {
     if header_ip > backedge_ip || backedge_ip >= oa.ops.len() {
         return None;
@@ -257,9 +411,15 @@ pub fn analyze_loop(
         .map(|i| header_ip + i)
         .collect();
 
-    // 2. Match monomorphic method calls AND external pure-scalar helper function calls.
-    let (inlined_methods_raw, pending_funcs_raw) =
-        match_loop_calls(oa, &reachable, frame_slots, frame_scope, functions)?;
+    // 2. Match monomorphic method calls, external pure-scalar helpers, and Tier-4 builtins.
+    let (inlined_methods_raw, pending_funcs_raw, pending_builtins_raw) = match_loop_calls(
+        oa,
+        &reachable,
+        frame_slots,
+        frame_scope,
+        functions,
+        builtin_fns,
+    )?;
     let inlined_do_fcalls: HashMap<usize, usize> = inlined_methods_raw
         .iter()
         .enumerate()
@@ -270,10 +430,16 @@ pub fn analyze_loop(
         .enumerate()
         .map(|(idx, f)| (f.do_fcall_ip, idx))
         .collect();
+    let builtin_do_fcalls: HashMap<usize, usize> = pending_builtins_raw
+        .iter()
+        .enumerate()
+        .map(|(idx, b)| (b.do_fcall_ip, idx))
+        .collect();
     for &ip in &reachable {
         if oa.ops[ip].code == Opcode::DoFcall
             && !inlined_do_fcalls.contains_key(&ip)
             && !func_do_fcalls.contains_key(&ip)
+            && !builtin_do_fcalls.contains_key(&ip)
         {
             return None;
         }
@@ -441,8 +607,9 @@ pub fn analyze_loop(
         }
     }
 
-    // 5. Fixed-point type inference (resolving any pure-scalar helper callees on demand).
+    // 5. Fixed-point type inference (resolving helper callees and Tier-4 builtins on demand).
     let mut resolved_funcs: HashMap<usize, InlinedFuncSite> = HashMap::new();
+    let mut resolved_builtins: HashMap<usize, BuiltinIntrinsicSite> = HashMap::new();
     let infer_ctx = InferCtx {
         self_do_fcalls: None,
         self_ret_ty: None,
@@ -452,7 +619,10 @@ pub fn analyze_loop(
         inlined_do_fcalls: &inlined_do_fcalls,
         pending_funcs: &pending_funcs_raw,
         func_do_fcalls: &func_do_fcalls,
+        pending_builtins: &pending_builtins_raw,
+        builtin_do_fcalls: &builtin_do_fcalls,
         functions,
+        builtin_fns,
     };
     infer_types_fixed_point(
         oa,
@@ -460,9 +630,10 @@ pub fn analyze_loop(
         &mut slot_states,
         &infer_ctx,
         &mut resolved_funcs,
+        &mut resolved_builtins,
     )?;
 
-    // 6. Finalize inlined methods and collect inlined helper functions.
+    // 6. Finalize inlined methods, helper functions, and Tier-4 builtin intrinsics.
     let mut inlined_methods = Vec::with_capacity(inlined_methods_raw.len());
     for raw in inlined_methods_raw {
         let mut arg_tys = Vec::with_capacity(raw.arg_ops.len());
@@ -476,6 +647,11 @@ pub fn analyze_loop(
     }
     let mut inlined_funcs: Vec<InlinedFuncSite> = resolved_funcs.into_values().collect();
     inlined_funcs.sort_by_key(|s| s.do_fcall_ip);
+    let mut builtin_intrinsics: Vec<BuiltinIntrinsicSite> =
+        resolved_builtins.into_values().collect();
+    builtin_intrinsics.sort_by_key(|s| s.do_fcall_ip);
+    let uses_ns_builtins = builtin_intrinsics.iter().any(|b| b.is_ns)
+        || inlined_funcs.iter().any(|f| f.plan.uses_ns_builtins);
 
     // 7. Build compact slot table.
     let mut slots = Vec::with_capacity(all_slots.len());
@@ -554,7 +730,9 @@ pub fn analyze_loop(
         prop_accesses,
         inlined_methods,
         inlined_funcs,
+        builtin_intrinsics,
         uses_objects,
+        uses_ns_builtins,
     })
 }
 
@@ -566,8 +744,17 @@ pub fn analyze_function(
     arg_tys: &[ValTy],
     allow_self_call: bool,
     functions: &HashMap<ZStr, Rc<Func>>,
+    builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<FuncPlan> {
-    analyze_function_impl(oa, func, arg_tys, allow_self_call, true, functions)
+    analyze_function_impl(
+        oa,
+        func,
+        arg_tys,
+        allow_self_call,
+        true,
+        functions,
+        builtin_fns,
+    )
 }
 
 fn analyze_function_impl(
@@ -577,6 +764,7 @@ fn analyze_function_impl(
     allow_self_call: bool,
     allow_callee_inlining: bool,
     functions: &HashMap<ZStr, Rc<Func>>,
+    builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<FuncPlan> {
     if oa.ops.is_empty() || oa.ops.len() > 512 {
         return None;
@@ -661,14 +849,15 @@ fn analyze_function_impl(
 
     let reachable: Vec<usize> = (0..oa.ops.len()).filter(|&i| visited[i]).collect();
 
-    // 2. Match self-call sequences AND external pure-scalar helper function calls.
-    let (self_calls, pending_funcs_raw) = match_func_calls(
+    // 2. Match self-call sequences, external pure-scalar helpers, and Tier-4 builtins.
+    let (self_calls, pending_funcs_raw, pending_builtins_raw) = match_func_calls(
         oa,
         &reachable,
         self_lcname.as_deref(),
         arg_tys.len(),
         allow_callee_inlining,
         functions,
+        builtin_fns,
     )?;
     // Disallow mixing self-recursion with external inlining in the same Tier-3 function for simplicity.
     if !self_calls.is_empty() && !pending_funcs_raw.is_empty() {
@@ -681,10 +870,16 @@ fn analyze_function_impl(
         .enumerate()
         .map(|(idx, f)| (f.do_fcall_ip, idx))
         .collect();
+    let builtin_do_fcalls: HashMap<usize, usize> = pending_builtins_raw
+        .iter()
+        .enumerate()
+        .map(|(idx, b)| (b.do_fcall_ip, idx))
+        .collect();
     for &ip in &reachable {
         if oa.ops[ip].code == Opcode::DoFcall
             && !self_do_fcalls.contains(&ip)
             && !func_do_fcalls.contains_key(&ip)
+            && !builtin_do_fcalls.contains_key(&ip)
         {
             return None;
         }
@@ -794,6 +989,7 @@ fn analyze_function_impl(
     let empty_props = HashMap::new();
     let empty_inlined_do = HashMap::new();
     let mut resolved_funcs: HashMap<usize, InlinedFuncSite> = HashMap::new();
+    let mut resolved_builtins: HashMap<usize, BuiltinIntrinsicSite> = HashMap::new();
     let infer_ctx = InferCtx {
         self_do_fcalls: Some(&self_do_fcalls),
         self_ret_ty: expected_self_ret,
@@ -803,7 +999,10 @@ fn analyze_function_impl(
         inlined_do_fcalls: &empty_inlined_do,
         pending_funcs: &pending_funcs_raw,
         func_do_fcalls: &func_do_fcalls,
+        pending_builtins: &pending_builtins_raw,
+        builtin_do_fcalls: &builtin_do_fcalls,
         functions,
+        builtin_fns,
     };
     infer_types_fixed_point(
         oa,
@@ -811,6 +1010,7 @@ fn analyze_function_impl(
         &mut slot_states,
         &infer_ctx,
         &mut resolved_funcs,
+        &mut resolved_builtins,
     )?;
 
     // 6. Verify all self-call arguments match `arg_tys`.
@@ -827,6 +1027,11 @@ fn analyze_function_impl(
     }
     let mut inlined_funcs: Vec<InlinedFuncSite> = resolved_funcs.into_values().collect();
     inlined_funcs.sort_by_key(|s| s.do_fcall_ip);
+    let mut builtin_intrinsics: Vec<BuiltinIntrinsicSite> =
+        resolved_builtins.into_values().collect();
+    builtin_intrinsics.sort_by_key(|s| s.do_fcall_ip);
+    let uses_ns_builtins = builtin_intrinsics.iter().any(|b| b.is_ns)
+        || inlined_funcs.iter().any(|f| f.plan.uses_ns_builtins);
 
     // 7. Determine concrete function return type.
     let mut ret_ty: Option<Option<ScalarTy>> = None;
@@ -918,7 +1123,9 @@ fn analyze_function_impl(
         def_before,
         self_calls: typed_self_calls,
         inlined_funcs,
+        builtin_intrinsics,
         uses_objects: false,
+        uses_ns_builtins,
     })
 }
 
@@ -940,6 +1147,14 @@ struct PendingFuncCall {
     do_fcall_ip: usize,
     callee: Rc<Func>,
     callee_oa: Rc<OpArray>,
+    arg_ops: Vec<(usize, Operand)>,
+}
+
+struct PendingBuiltinCall {
+    init_ip: usize,
+    do_fcall_ip: usize,
+    kind: BuiltinIntrinsicKind,
+    is_ns: bool,
     arg_ops: Vec<(usize, Operand)>,
 }
 
@@ -981,9 +1196,15 @@ fn match_loop_calls(
     frame_slots: &[Zval],
     frame_scope: Option<ClassId>,
     functions: &HashMap<ZStr, Rc<Func>>,
-) -> Option<(Vec<RawInlinedMethod>, Vec<PendingFuncCall>)> {
+    builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
+) -> Option<(
+    Vec<RawInlinedMethod>,
+    Vec<PendingFuncCall>,
+    Vec<PendingBuiltinCall>,
+)> {
     let mut method_sites = Vec::new();
     let mut func_sites = Vec::new();
+    let mut builtin_sites = Vec::new();
     let has_call = reachable.iter().any(|&ip| {
         matches!(
             oa.ops[ip].code,
@@ -997,7 +1218,7 @@ fn match_loop_calls(
         )
     });
     if !has_call {
-        return Some((method_sites, func_sites));
+        return Some((method_sites, func_sites, builtin_sites));
     }
 
     enum PendingKind {
@@ -1011,6 +1232,10 @@ fn match_loop_calls(
         Helper {
             callee: Rc<Func>,
             callee_oa: Rc<OpArray>,
+        },
+        Builtin {
+            lcname: Vec<u8>,
+            is_ns: bool,
         },
     }
     struct Pending {
@@ -1103,13 +1328,26 @@ fn match_loop_calls(
                 });
             }
             Opcode::InitFcallByName | Opcode::InitNsFcallByName => {
-                let callee = resolve_named_func(oa, op, functions)?;
-                let callee_oa = check_inlineable_helper(&callee)?;
-                stack.push(Pending {
-                    init_ip: ip,
-                    kind: PendingKind::Helper { callee, callee_oa },
-                    args: Vec::new(),
-                });
+                if let Some(callee) = resolve_named_func(oa, op, functions)
+                    && matches!(callee.body, FuncBody::User(_))
+                {
+                    let callee_oa = check_inlineable_helper(&callee)?;
+                    stack.push(Pending {
+                        init_ip: ip,
+                        kind: PendingKind::Helper { callee, callee_oa },
+                        args: Vec::new(),
+                    });
+                } else if let Some((lcname, is_ns)) =
+                    resolve_builtin_name(oa, op, functions, builtin_fns)
+                {
+                    stack.push(Pending {
+                        init_ip: ip,
+                        kind: PendingKind::Builtin { lcname, is_ns },
+                        args: Vec::new(),
+                    });
+                } else {
+                    return None;
+                }
             }
             Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx => {
                 if !op.op2.is_unused() {
@@ -1156,6 +1394,17 @@ fn match_loop_calls(
                             arg_ops: p.args,
                         });
                     }
+                    PendingKind::Builtin { lcname, is_ns } => {
+                        let kind =
+                            BuiltinIntrinsicKind::from_name_and_arity(&lcname, p.args.len())?;
+                        builtin_sites.push(PendingBuiltinCall {
+                            init_ip: p.init_ip,
+                            do_fcall_ip: ip,
+                            kind,
+                            is_ns,
+                            arg_ops: p.args,
+                        });
+                    }
                 }
             }
             Opcode::Jmp | Opcode::JmpZ | Opcode::JmpNz | Opcode::JmpZEx | Opcode::JmpNzEx => {
@@ -1176,9 +1425,10 @@ fn match_loop_calls(
         method_sites
             .iter()
             .map(|s| (s.init_ip, s.do_fcall_ip))
-            .chain(func_sites.iter().map(|s| (s.init_ip, s.do_fcall_ip))),
+            .chain(func_sites.iter().map(|s| (s.init_ip, s.do_fcall_ip)))
+            .chain(builtin_sites.iter().map(|s| (s.init_ip, s.do_fcall_ip))),
     )?;
-    Some((method_sites, func_sites))
+    Some((method_sites, func_sites, builtin_sites))
 }
 
 fn match_func_calls(
@@ -1188,9 +1438,15 @@ fn match_func_calls(
     expected_self_arity: usize,
     allow_callee_inlining: bool,
     functions: &HashMap<ZStr, Rc<Func>>,
-) -> Option<(Vec<SelfCallSite>, Vec<PendingFuncCall>)> {
+    builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
+) -> Option<(
+    Vec<SelfCallSite>,
+    Vec<PendingFuncCall>,
+    Vec<PendingBuiltinCall>,
+)> {
     let mut self_sites = Vec::new();
     let mut helper_sites = Vec::new();
+    let mut builtin_sites = Vec::new();
 
     let has_any_call = reachable.iter().any(|&ip| {
         matches!(
@@ -1204,7 +1460,7 @@ fn match_func_calls(
         )
     });
     if !has_any_call {
-        return Some((self_sites, helper_sites));
+        return Some((self_sites, helper_sites, builtin_sites));
     }
 
     enum PendingKind {
@@ -1212,6 +1468,10 @@ fn match_func_calls(
         Helper {
             callee: Rc<Func>,
             callee_oa: Rc<OpArray>,
+        },
+        Builtin {
+            lcname: Vec<u8>,
+            is_ns: bool,
         },
     }
     struct Pending {
@@ -1235,6 +1495,14 @@ fn match_func_calls(
                     stack.push(Pending {
                         init_ip: ip,
                         kind: PendingKind::SelfCall,
+                        args: Vec::new(),
+                    });
+                } else if let Some((lcname, is_ns)) =
+                    resolve_builtin_name(oa, op, functions, builtin_fns)
+                {
+                    stack.push(Pending {
+                        init_ip: ip,
+                        kind: PendingKind::Builtin { lcname, is_ns },
                         args: Vec::new(),
                     });
                 } else if allow_callee_inlining {
@@ -1290,6 +1558,17 @@ fn match_func_calls(
                             arg_ops: p.args,
                         });
                     }
+                    PendingKind::Builtin { lcname, is_ns } => {
+                        let kind =
+                            BuiltinIntrinsicKind::from_name_and_arity(&lcname, p.args.len())?;
+                        builtin_sites.push(PendingBuiltinCall {
+                            init_ip: p.init_ip,
+                            do_fcall_ip: ip,
+                            kind,
+                            is_ns,
+                            arg_ops: p.args,
+                        });
+                    }
                 }
             }
             Opcode::Jmp
@@ -1315,9 +1594,10 @@ fn match_func_calls(
         self_sites
             .iter()
             .map(|s| (s.init_ip, s.do_fcall_ip))
-            .chain(helper_sites.iter().map(|s| (s.init_ip, s.do_fcall_ip))),
+            .chain(helper_sites.iter().map(|s| (s.init_ip, s.do_fcall_ip)))
+            .chain(builtin_sites.iter().map(|s| (s.init_ip, s.do_fcall_ip))),
     )?;
-    Some((self_sites, helper_sites))
+    Some((self_sites, helper_sites, builtin_sites))
 }
 
 fn verify_no_interior_jumps(
@@ -1549,8 +1829,11 @@ fn finalize_inlined_method(
     let declared_ret_mask = method.ret_type.as_ref().map(|t| t.mask);
     let empty_inlined_do = HashMap::new();
     let empty_func_do = HashMap::new();
+    let empty_builtin_do = HashMap::new();
     let empty_fns = HashMap::new();
+    let empty_bfns = HashMap::new();
     let mut unused_resolved = HashMap::new();
+    let mut unused_builtins = HashMap::new();
     let ctx = InferCtx {
         self_do_fcalls: None,
         self_ret_ty: None,
@@ -1560,9 +1843,19 @@ fn finalize_inlined_method(
         inlined_do_fcalls: &empty_inlined_do,
         pending_funcs: &[],
         func_do_fcalls: &empty_func_do,
+        pending_builtins: &[],
+        builtin_do_fcalls: &empty_builtin_do,
         functions: &empty_fns,
+        builtin_fns: &empty_bfns,
     };
-    infer_types_fixed_point(m_oa, &body_ips, &mut states, &ctx, &mut unused_resolved)?;
+    infer_types_fixed_point(
+        m_oa,
+        &body_ips,
+        &mut states,
+        &ctx,
+        &mut unused_resolved,
+        &mut unused_builtins,
+    )?;
 
     let ret_op = &m_oa.ops[*body_ips.last()?];
     let mut ret_widen_float = false;
@@ -1644,6 +1937,7 @@ fn param_type_accepts_exact(ty: &crate::types::TypeDecl, aty: ValTy) -> bool {
         ValTy::Scalar(ScalarTy::Float) => ty.mask & mask::DOUBLE != 0,
         ValTy::Scalar(ScalarTy::Bool) => ty.mask & mask::BOOL == mask::BOOL,
         ValTy::PackedArr(_) => ty.mask & mask::ARRAY != 0,
+        ValTy::Str => ty.mask & mask::STRING != 0,
         ValTy::Obj(_) | ValTy::FeIter(_) => false,
     }
 }
@@ -1714,7 +2008,8 @@ fn is_scalar_or_arr_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
         PreInc | PreDec | PostInc | PostDec => {
             matches!(op.op1, Operand::Cv(_)) && op.result != op.op1
         }
-        Count => op.ext == 0 && matches!(op.op1, Operand::Cv(_)),
+        Count => op.ext <= 1 && matches!(op.op1, Operand::Cv(_)),
+        TypeCheck => true,
         FetchDimR => matches!(op.op1, Operand::Cv(_)),
         AssignDim => {
             matches!(op.op1, Operand::Cv(_))
@@ -1833,7 +2128,7 @@ fn collect_op_reads(oa: &OpArray, ip: usize, op: &Op, out: &mut HashSet<u32>) {
             add(op.op1);
             add(op.op2);
         }
-        FeResetR | FeFetchR | FeFree | InitMethodCall | Count | FetchObjR | Return
+        FeResetR | FeFetchR | FeFree | InitMethodCall | Count | TypeCheck | FetchObjR | Return
         | VerifyReturnType | SendVal | SendVar | SendVarEx | JmpZ | JmpNz | JmpZEx | JmpNzEx
         | BwNot | BoolNot | Bool | Cast | QmAssign | CopyTmp => add(op.op1),
         _ => {
@@ -1877,16 +2172,18 @@ struct InferCtx<'a> {
     inlined_do_fcalls: &'a HashMap<usize, usize>,
     pending_funcs: &'a [PendingFuncCall],
     func_do_fcalls: &'a HashMap<usize, usize>,
+    pending_builtins: &'a [PendingBuiltinCall],
+    builtin_do_fcalls: &'a HashMap<usize, usize>,
     functions: &'a HashMap<ZStr, Rc<Func>>,
+    builtin_fns: &'a HashMap<Cow<'static, [u8]>, BuiltinFn>,
 }
 
 fn operand_ty(oa: &OpArray, o: Operand, states: &HashMap<u32, SlotState>) -> Option<ValTy> {
     match o {
-        Operand::Const(c) => oa
-            .literals
-            .get(c as usize)
-            .and_then(ScalarTy::from_zval)
-            .map(ValTy::Scalar),
+        Operand::Const(c) => match oa.literals.get(c as usize)? {
+            Zval::Str(_) => Some(ValTy::Str),
+            other => ScalarTy::from_zval(other).map(ValTy::Scalar),
+        },
         Operand::Cv(i) | Operand::Tmp(i) => match states.get(&i).copied() {
             Some(SlotState::Known(ty)) => Some(ty),
             _ => None,
@@ -1965,6 +2262,7 @@ fn infer_types_fixed_point(
     states: &mut HashMap<u32, SlotState>,
     ctx: &InferCtx<'_>,
     resolved_funcs: &mut HashMap<usize, InlinedFuncSite>,
+    resolved_builtins: &mut HashMap<usize, BuiltinIntrinsicSite>,
 ) -> Option<()> {
     use Opcode::*;
     for _iter in 0..64 {
@@ -2059,8 +2357,12 @@ fn infer_types_fixed_point(
                             false,
                             false,
                             ctx.functions,
+                            ctx.builtin_fns,
                         )?;
-                        if plan.uses_objects || !plan.fe_iters.is_empty() {
+                        if plan.uses_objects
+                            || !plan.fe_iters.is_empty()
+                            || !plan.builtin_intrinsics.is_empty()
+                        {
                             return None;
                         }
                         let rty = plan.ret_ty;
@@ -2081,6 +2383,42 @@ fn infer_types_fixed_point(
                         } else if !op.result.is_unused() {
                             return None;
                         }
+                        continue;
+                    }
+                    if let Some(&bidx) = ctx.builtin_do_fcalls.get(&ip) {
+                        let pb = &ctx.pending_builtins[bidx];
+                        if let Some(site) = resolved_builtins.get(&ip) {
+                            join_slot(states, op.result, ValTy::Scalar(site.ret_ty), &mut changed)?;
+                            continue;
+                        }
+                        let mut arg_val_tys = Vec::with_capacity(pb.arg_ops.len());
+                        let mut typed_args = Vec::with_capacity(pb.arg_ops.len());
+                        let mut ready = true;
+                        for &(send_ip, operand) in &pb.arg_ops {
+                            let Some(vt) = operand_ty(oa, operand, states) else {
+                                ready = false;
+                                break;
+                            };
+                            arg_val_tys.push(vt);
+                            typed_args.push((send_ip, operand, vt));
+                        }
+                        if !ready {
+                            unresolved = true;
+                            continue;
+                        }
+                        let ret_ty = pb.kind.infer_ret_ty(&arg_val_tys)?;
+                        resolved_builtins.insert(
+                            ip,
+                            BuiltinIntrinsicSite {
+                                init_ip: pb.init_ip,
+                                do_fcall_ip: ip,
+                                kind: pb.kind,
+                                arg_ops: typed_args,
+                                ret_ty,
+                                is_ns: pb.is_ns,
+                            },
+                        );
+                        join_slot(states, op.result, ValTy::Scalar(ret_ty), &mut changed)?;
                         continue;
                     }
                     return None;
@@ -2123,6 +2461,21 @@ fn infer_types_fixed_point(
                         states,
                         op.result,
                         ValTy::Scalar(ScalarTy::Int),
+                        &mut changed,
+                    )?;
+                }
+                TypeCheck => {
+                    let Some(vt) = operand_ty(oa, op.op1, states) else {
+                        unresolved = true;
+                        continue;
+                    };
+                    if matches!(vt, ValTy::FeIter(_)) {
+                        return None;
+                    }
+                    join_slot(
+                        states,
+                        op.result,
+                        ValTy::Scalar(ScalarTy::Bool),
                         &mut changed,
                     )?;
                 }

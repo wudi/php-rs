@@ -85,6 +85,10 @@ impl Vm {
         if should_compile {
             let _pause = crate::mem::pause();
             let frame_scope = self.frames[fi].scope.as_ref().map(|c| c.id);
+            let allow_persistent = self
+                .ini
+                .get(b"disable_functions".as_slice())
+                .is_none_or(|v| v.is_empty());
             let plan = super::analyze::analyze_loop(
                 oa,
                 header_ip,
@@ -93,10 +97,11 @@ impl Vm {
                 &self.frames[fi].iters,
                 frame_scope,
                 &self.functions,
+                &self.builtin_fns,
             );
             let res = plan.and_then(|p| {
                 self.ensure_jit_runtime()
-                    .and_then(|rt| rt.compile_or_get_loop(oa, oa_fp, &p))
+                    .and_then(|rt| rt.compile_or_get_loop(oa, oa_fp, &p, allow_persistent))
             });
 
             let mut jit = oa.jit.borrow_mut();
@@ -187,6 +192,12 @@ impl Vm {
                                 return false;
                             }
                             buf[idx] = (&**o as *const crate::object::ZObject) as usize as i64;
+                        }
+                        ValTy::Str => {
+                            let Zval::Str(s) = val else {
+                                return false;
+                            };
+                            buf[idx] = s.as_vec_ptr() as usize as i64;
                         }
                         ValTy::FeIter(_) => {}
                     }
@@ -362,16 +373,21 @@ impl Vm {
                     .functions
                     .get(&func.name.to_ascii_lowercase())
                     .is_some_and(|f| Rc::ptr_eq(f, func));
+            let allow_persistent = self
+                .ini
+                .get(b"disable_functions".as_slice())
+                .is_none_or(|v| v.is_empty());
             let plan = super::analyze::analyze_function(
                 oa,
                 func,
                 &arg_tys,
                 allow_self_call,
                 &self.functions,
+                &self.builtin_fns,
             );
             let res = plan.and_then(|p| {
                 self.ensure_jit_runtime()
-                    .and_then(|rt| rt.compile_or_get_function(oa, oa_fp, &p))
+                    .and_then(|rt| rt.compile_or_get_function(oa, oa_fp, &p, allow_persistent))
             });
 
             let mut jit = oa.jit.borrow_mut();
@@ -419,6 +435,12 @@ impl Vm {
                     if (cf.dense_arr_mask & (1u64 << i)) != 0 && !rc.is_dense_packed() {
                         return None;
                     }
+                }
+                ValTy::Str => {
+                    let Zval::Str(s) = a else {
+                        return None;
+                    };
+                    buf[i] = s.as_vec_ptr() as usize as i64;
                 }
                 ValTy::Obj(_) | ValTy::FeIter(_) => return None,
             }

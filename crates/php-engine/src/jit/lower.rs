@@ -15,11 +15,13 @@ use cranelift_module::{FuncId, Linkage, Module};
 
 use crate::compile::expr::{CAST_BOOL, CAST_DOUBLE, CAST_LONG};
 use crate::opcode::{Op, OpArray, Opcode, Operand};
+use crate::types::mask;
 use crate::vm::paths::opcode_from_ext;
 use crate::zval::Zval;
 
 use super::analyze::{
-    FuncPlan, InlinedFuncSite, InlinedMethodSite, LoopPlan, PropAccess, SelfCallSite, successors,
+    BuiltinIntrinsicKind, BuiltinIntrinsicSite, FuncPlan, InlinedFuncSite, InlinedMethodSite,
+    LoopPlan, PropAccess, SelfCallSite, successors,
 };
 use super::{
     CompiledFeIter, CompiledFunc, CompiledLoop, FuncEntryFn, JIT_POLL_INTERVAL, JitCtx, JitIterBuf,
@@ -51,7 +53,7 @@ fn cl_scalar_type(ty: ScalarTy) -> Type {
 fn cl_val_type(ty: ValTy, ptr_ty: Type) -> Type {
     match ty {
         ValTy::Scalar(s) => cl_scalar_type(s),
-        ValTy::PackedArr(_) | ValTy::Obj(_) => ptr_ty,
+        ValTy::PackedArr(_) | ValTy::Obj(_) | ValTy::Str => ptr_ty,
         ValTy::FeIter(_) => types::I64,
     }
 }
@@ -82,6 +84,13 @@ struct HelperRefs {
     obj_set_float: FuncRef,
     obj_set_bool: FuncRef,
     obj_add_int: FuncRef,
+    str_len: FuncRef,
+    str_ord: FuncRef,
+    fmod: FuncRef,
+    sin: FuncRef,
+    cos: FuncRef,
+    exp: FuncRef,
+    log: FuncRef,
 }
 
 impl HelperRefs {
@@ -166,6 +175,13 @@ impl HelperRefs {
                 &[ptr_ty, types::I32, types::I32, types::I64],
                 types::I32,
             )?,
+            str_len: decl("phprs_jit_str_len", &[ptr_ty], types::I64)?,
+            str_ord: decl("phprs_jit_str_ord", &[ptr_ty, ptr_ty], types::I64)?,
+            fmod: decl("phprs_jit_fmod", &[types::F64, types::F64], types::F64)?,
+            sin: decl("phprs_jit_sin", &[types::F64], types::F64)?,
+            cos: decl("phprs_jit_cos", &[types::F64], types::F64)?,
+            exp: decl("phprs_jit_exp", &[types::F64], types::F64)?,
+            log: decl("phprs_jit_log", &[types::F64], types::F64)?,
         })
     }
 }
@@ -321,6 +337,7 @@ pub fn compile_loop(
             prop_accesses: &plan.prop_accesses,
             inlined_methods: &plan.inlined_methods,
             inlined_funcs: &plan.inlined_funcs,
+            builtin_intrinsics: &plan.builtin_intrinsics,
             ret_ty: None,
             ret_widen_float: false,
             is_recursive: false,
@@ -494,6 +511,7 @@ fn compile_leaf_function(
             prop_accesses: &empty_props,
             inlined_methods: &[],
             inlined_funcs: &plan.inlined_funcs,
+            builtin_intrinsics: &plan.builtin_intrinsics,
             ret_ty: plan.ret_ty,
             ret_widen_float: plan.ret_widen_float,
             is_recursive: false,
@@ -658,6 +676,7 @@ fn compile_recursive_function(
             prop_accesses: &empty_props,
             inlined_methods: &[],
             inlined_funcs: &[],
+            builtin_intrinsics: &plan.builtin_intrinsics,
             ret_ty: plan.ret_ty,
             ret_widen_float: plan.ret_widen_float,
             is_recursive: true,
@@ -770,7 +789,7 @@ fn zero_val(b: &mut FunctionBuilder<'_>, ty: ValTy, ptr_ty: Type) -> Value {
         ValTy::Scalar(ScalarTy::Int) | ValTy::FeIter(_) => b.ins().iconst(types::I64, 0),
         ValTy::Scalar(ScalarTy::Float) => b.ins().f64const(0.0),
         ValTy::Scalar(ScalarTy::Bool) => b.ins().iconst(types::I8, 0),
-        ValTy::PackedArr(_) | ValTy::Obj(_) => b.ins().iconst(ptr_ty, 0),
+        ValTy::PackedArr(_) | ValTy::Obj(_) | ValTy::Str => b.ins().iconst(ptr_ty, 0),
     }
 }
 
@@ -787,7 +806,7 @@ fn decode_val(b: &mut FunctionBuilder<'_>, raw: Value, ty: ValTy, ptr_ty: Type) 
         ValTy::Scalar(ScalarTy::Int) | ValTy::FeIter(_) => raw,
         ValTy::Scalar(ScalarTy::Float) => b.ins().bitcast(types::F64, MemFlagsData::new(), raw),
         ValTy::Scalar(ScalarTy::Bool) => b.ins().ireduce(types::I8, raw),
-        ValTy::PackedArr(_) | ValTy::Obj(_) => {
+        ValTy::PackedArr(_) | ValTy::Obj(_) | ValTy::Str => {
             if ptr_ty == types::I64 {
                 raw
             } else {
@@ -855,6 +874,7 @@ struct Lowerer<'a, 'b> {
     prop_accesses: &'a HashMap<usize, PropAccess>,
     inlined_methods: &'a [InlinedMethodSite],
     inlined_funcs: &'a [InlinedFuncSite],
+    builtin_intrinsics: &'a [BuiltinIntrinsicSite],
     ret_ty: Option<ScalarTy>,
     ret_widen_float: bool,
     is_recursive: bool,
@@ -1793,6 +1813,173 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         Some(())
     }
 
+    /// Lower a Tier-4 native builtin call intrinsic directly to Cranelift IR
+    /// or a fast C-ABI math/string helper. Any deopt guard jumps to `site.init_ip`.
+    fn lower_builtin_intrinsic(
+        &mut self,
+        site: &BuiltinIntrinsicSite,
+        call_result: Operand,
+    ) -> Option<()> {
+        use BuiltinIntrinsicKind::*;
+        let deopt_ip = site.init_ip;
+
+        let res = match site.kind {
+            Abs => {
+                let (_, arg0, ty0) = site.arg_ops[0];
+                let (v, _) = self.read_scalar(arg0)?;
+                match ty0 {
+                    ValTy::Scalar(ScalarTy::Int) => {
+                        // In PHP 8.5, abs(PHP_INT_MIN) promotes to float; deopt to interpreter.
+                        let is_min = self.b.ins().icmp_imm_s(IntCC::Equal, v, i64::MIN);
+                        self.guard_zero(deopt_ip, is_min);
+                        let zero = self.b.ins().iconst(types::I64, 0);
+                        let neg = self.b.ins().isub(zero, v);
+                        let is_neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
+                        self.b.ins().select(is_neg, neg, v)
+                    }
+                    ValTy::Scalar(ScalarTy::Float) => self.b.ins().fabs(v),
+                    _ => return None,
+                }
+            }
+            Intdiv => {
+                let (_, arg0, _) = site.arg_ops[0];
+                let (_, arg1, _) = site.arg_ops[1];
+                let (a, _) = self.read_scalar(arg0)?;
+                let (b, _) = self.read_scalar(arg1)?;
+                let is_zero = self.b.ins().icmp_imm_s(IntCC::Equal, b, 0);
+                self.guard_zero(deopt_ip, is_zero);
+                let is_min = self.b.ins().icmp_imm_s(IntCC::Equal, a, i64::MIN);
+                let is_neg1 = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
+                let ovf = self.b.ins().band(is_min, is_neg1);
+                self.guard_zero(deopt_ip, ovf);
+                self.b.ins().sdiv(a, b)
+            }
+            Min | Max => {
+                let (_, arg0, ty0) = site.arg_ops[0];
+                let (_, arg1, _) = site.arg_ops[1];
+                let (a, _) = self.read_scalar(arg0)?;
+                let (b, _) = self.read_scalar(arg1)?;
+                match ty0 {
+                    ValTy::Scalar(ScalarTy::Int) => {
+                        let cc = if site.kind == Min {
+                            IntCC::SignedLessThanOrEqual
+                        } else {
+                            IntCC::SignedGreaterThanOrEqual
+                        };
+                        let cmp = self.b.ins().icmp(cc, a, b);
+                        self.b.ins().select(cmp, a, b)
+                    }
+                    ValTy::Scalar(ScalarTy::Float) => {
+                        let unord = self.b.ins().fcmp(FloatCC::Unordered, a, b);
+                        self.guard_zero(deopt_ip, unord);
+                        let cc = if site.kind == Min {
+                            FloatCC::LessThanOrEqual
+                        } else {
+                            FloatCC::GreaterThanOrEqual
+                        };
+                        let cmp = self.b.ins().fcmp(cc, a, b);
+                        self.b.ins().select(cmp, a, b)
+                    }
+                    _ => return None,
+                }
+            }
+            Sqrt | Floor | Ceil | Sin | Cos | Exp | Log => {
+                let (_, arg0, _) = site.arg_ops[0];
+                let (v, ty0) = self.read_scalar(arg0)?;
+                let f = self.as_f64(v, ty0);
+                match site.kind {
+                    Sqrt => self.b.ins().sqrt(f),
+                    Floor => self.b.ins().floor(f),
+                    Ceil => self.b.ins().ceil(f),
+                    Sin => {
+                        let c = self.b.ins().call(self.helpers.sin, &[f]);
+                        self.b.inst_results(c)[0]
+                    }
+                    Cos => {
+                        let c = self.b.ins().call(self.helpers.cos, &[f]);
+                        self.b.inst_results(c)[0]
+                    }
+                    Exp => {
+                        let c = self.b.ins().call(self.helpers.exp, &[f]);
+                        self.b.inst_results(c)[0]
+                    }
+                    Log => {
+                        let c = self.b.ins().call(self.helpers.log, &[f]);
+                        self.b.inst_results(c)[0]
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Fmod => {
+                let (_, arg0, _) = site.arg_ops[0];
+                let (_, arg1, _) = site.arg_ops[1];
+                let (a, ta) = self.read_scalar(arg0)?;
+                let (b, tb) = self.read_scalar(arg1)?;
+                let fa = self.as_f64(a, ta);
+                let fb = self.as_f64(b, tb);
+                let c = self.b.ins().call(self.helpers.fmod, &[fa, fb]);
+                self.b.inst_results(c)[0]
+            }
+            IsNan | IsFinite | IsInfinite => {
+                let (_, arg0, _) = site.arg_ops[0];
+                let (v, ty0) = self.read_scalar(arg0)?;
+                match ty0 {
+                    ScalarTy::Int => {
+                        let c = if site.kind == IsFinite { 1 } else { 0 };
+                        self.b.ins().iconst(types::I8, c)
+                    }
+                    ScalarTy::Float => match site.kind {
+                        IsNan => self.b.ins().fcmp(FloatCC::Unordered, v, v),
+                        IsFinite => {
+                            let av = self.b.ins().fabs(v);
+                            let inf = self.b.ins().f64const(f64::INFINITY);
+                            self.b.ins().fcmp(FloatCC::LessThan, av, inf)
+                        }
+                        IsInfinite => {
+                            let av = self.b.ins().fabs(v);
+                            let inf = self.b.ins().f64const(f64::INFINITY);
+                            self.b.ins().fcmp(FloatCC::Equal, av, inf)
+                        }
+                        _ => unreachable!(),
+                    },
+                    _ => return None,
+                }
+            }
+            Strlen | Ord => {
+                let (_, arg0, _) = site.arg_ops[0];
+                if let Operand::Const(c) = arg0
+                    && let Some(Zval::Str(s)) = self.oa.literals.get(c as usize)
+                {
+                    if site.kind == Strlen {
+                        self.b.ins().iconst(types::I64, s.len() as i64)
+                    } else if s.len() == 1 {
+                        self.b.ins().iconst(types::I64, s.as_bytes()[0] as i64)
+                    } else {
+                        // PHP 8.5 deprecates ord() on len != 1: reject literal folding.
+                        return None;
+                    }
+                } else {
+                    let (str_ptr, _) = self.read_val(arg0)?;
+                    if site.kind == Strlen {
+                        let call = self.b.ins().call(self.helpers.str_len, &[str_ptr]);
+                        self.b.inst_results(call)[0]
+                    } else {
+                        let call = self
+                            .b
+                            .ins()
+                            .call(self.helpers.str_ord, &[str_ptr, self.ctx_ptr]);
+                        let res = self.b.inst_results(call)[0];
+                        self.check_ctx_status(deopt_ip);
+                        res
+                    }
+                }
+            }
+        };
+
+        self.write_operand(call_result, res)?;
+        Some(())
+    }
+
     fn lower_blocks(&mut self, reachable: &[usize]) -> Option<()> {
         let self_call_by_do: HashMap<usize, &SelfCallSite> = self
             .self_calls
@@ -1809,6 +1996,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             .iter()
             .map(|f| (f.do_fcall_ip, f))
             .collect();
+        let builtin_by_do: HashMap<usize, &BuiltinIntrinsicSite> = self
+            .builtin_intrinsics
+            .iter()
+            .map(|bi| (bi.do_fcall_ip, bi))
+            .collect();
         let skip_ips: HashSet<usize> = self
             .self_calls
             .iter()
@@ -1820,6 +2012,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }))
             .chain(self.inlined_funcs.iter().flat_map(|f| {
                 std::iter::once(f.init_ip).chain(f.arg_ops.iter().map(|&(sip, _, _)| sip))
+            }))
+            .chain(self.builtin_intrinsics.iter().flat_map(|bi| {
+                std::iter::once(bi.init_ip).chain(bi.arg_ops.iter().map(|&(sip, _, _)| sip))
             }))
             .collect();
 
@@ -1854,6 +2049,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             }
             if let Some(site) = inlined_f_by_do.get(&ip) {
                 self.lower_inlined_func(site, op.result)?;
+                self.jump_to(ip, ip + 1)?;
+                continue;
+            }
+            if let Some(site) = builtin_by_do.get(&ip) {
+                self.lower_builtin_intrinsic(site, op.result)?;
                 self.jump_to(ip, ip + 1)?;
                 continue;
             }
@@ -1930,6 +2130,31 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let call = self.b.ins().call(self.helpers.arr_len, &[arr_ptr]);
                 let len = self.b.inst_results(call)[0];
                 self.write_operand(op.result, len)?;
+                Some(false)
+            }
+            TypeCheck => {
+                let ty = match op.op1 {
+                    Operand::Const(c) => match self.oa.literals.get(c as usize)? {
+                        Zval::Str(_) => ValTy::Str,
+                        other => ValTy::Scalar(ScalarTy::from_zval(other)?),
+                    },
+                    Operand::Cv(i) | Operand::Tmp(i) => {
+                        let idx = *self.slot_index.get(&i)?;
+                        self.slots[idx].1
+                    }
+                    _ => return None,
+                };
+                let matched = match ty {
+                    ValTy::Scalar(ScalarTy::Int) => (op.ext & mask::LONG) != 0,
+                    ValTy::Scalar(ScalarTy::Float) => (op.ext & mask::DOUBLE) != 0,
+                    ValTy::Scalar(ScalarTy::Bool) => (op.ext & mask::BOOL) != 0,
+                    ValTy::PackedArr(_) => (op.ext & mask::ARRAY) != 0,
+                    ValTy::Obj(_) => (op.ext & mask::OBJECT) != 0,
+                    ValTy::Str => (op.ext & mask::STRING) != 0,
+                    ValTy::FeIter(_) => return None,
+                };
+                let res = self.b.ins().iconst(types::I8, matched as i64);
+                self.write_operand(op.result, res)?;
                 Some(false)
             }
             FetchDimR => {
