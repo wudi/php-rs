@@ -531,7 +531,10 @@ fn collect_str_buf_slots(
 }
 
 impl<C> InlinedFuncSite<C> {
-    pub(super) fn try_map_code<D, E>(self, code: &mut impl FnMut(C) -> Result<D, E>) -> Result<InlinedFuncSite<D>, E> {
+    pub(super) fn try_map_code<D, E>(
+        self,
+        code: &mut impl FnMut(C) -> Result<D, E>,
+    ) -> Result<InlinedFuncSite<D>, E> {
         Ok(InlinedFuncSite {
             init_ip: self.init_ip,
             do_fcall_ip: self.do_fcall_ip,
@@ -545,7 +548,10 @@ impl<C> InlinedFuncSite<C> {
 }
 
 impl<C> InlinedMethodSite<C> {
-    pub(super) fn try_map_code<D, E>(self, code: &mut impl FnMut(C) -> Result<D, E>) -> Result<InlinedMethodSite<D>, E> {
+    pub(super) fn try_map_code<D, E>(
+        self,
+        code: &mut impl FnMut(C) -> Result<D, E>,
+    ) -> Result<InlinedMethodSite<D>, E> {
         Ok(InlinedMethodSite {
             init_ip: self.init_ip,
             do_fcall_ip: self.do_fcall_ip,
@@ -565,7 +571,10 @@ impl<C> InlinedMethodSite<C> {
 }
 
 impl<C> LoopPlan<C> {
-    pub(super) fn try_map_code<D, E>(self, code: &mut impl FnMut(C) -> Result<D, E>) -> Result<LoopPlan<D>, E> {
+    pub(super) fn try_map_code<D, E>(
+        self,
+        code: &mut impl FnMut(C) -> Result<D, E>,
+    ) -> Result<LoopPlan<D>, E> {
         Ok(LoopPlan {
             header_ip: self.header_ip,
             backedge_ip: self.backedge_ip,
@@ -599,7 +608,10 @@ impl<C> LoopPlan<C> {
 }
 
 impl<C> FuncPlan<C> {
-    pub(super) fn try_map_code<D, E>(self, code: &mut impl FnMut(C) -> Result<D, E>) -> Result<FuncPlan<D>, E> {
+    pub(super) fn try_map_code<D, E>(
+        self,
+        code: &mut impl FnMut(C) -> Result<D, E>,
+    ) -> Result<FuncPlan<D>, E> {
         Ok(FuncPlan {
             param_tys: self.param_tys,
             ret_ty: self.ret_ty,

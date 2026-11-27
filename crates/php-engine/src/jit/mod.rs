@@ -612,8 +612,8 @@ fn build_jit_module() -> Option<(JITModule, Context)> {
     Some((module, ctx))
 }
 
-/// Per-`Vm` Cranelift JIT module & compiler state (used for request-scoped
-/// object-specialized kernels and request-level statistics).
+/// Per-`Vm` local fallback compiler state and request-level statistics.
+/// Eligible scalar and class-indirected object kernels use the shared service.
 pub struct JitRuntime {
     pub vm_id: u64,
     module: Option<JITModule>,
@@ -1139,7 +1139,11 @@ fn persistent_compile_func(
         uses_string_owners: compiled.uses_string_owners,
         code_owner: SharedCodeOwner(generation.compiler.clone()),
     };
-    generation.funcs.write().unwrap_or_else(|e| e.into_inner()).insert(key, shared.clone());
+    generation
+        .funcs
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, shared.clone());
     record_shared_entry(&generation);
     Some((shared, false))
 }
@@ -1183,7 +1187,11 @@ fn persistent_compile_loop(
         uses_string_owners: compiled.uses_string_owners,
         code_owner: SharedCodeOwner(generation.compiler.clone()),
     };
-    generation.loops.write().unwrap_or_else(|e| e.into_inner()).insert(key, shared.clone());
+    generation
+        .loops
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, shared.clone());
     record_shared_entry(&generation);
     Some((shared, false))
 }

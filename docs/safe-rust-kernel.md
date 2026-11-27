@@ -4665,6 +4665,19 @@ pointer contracts remain unfinished. Before full gates complete, master advances
 to `1345157d`'s class-indirected shared object kernels; those changes require
 another integration. Earlier macOS hashes do not certify this new source.
 
+#### Class-indirected object code integration
+
+The next rebase includes `1345157d`. Class-slot arrays, this-class slots and
+inlined-method fingerprints are preserved by the recursive snapshot conversion.
+The shared cache now stores VM-independent code artifacts; each request binds
+its already validated plan to the native entry using its own ClassIds. The
+snapshot compiler performs no request-class lookup. Shared artifacts also retain
+the lowering-derived uses_string_owners flag, so rebinding cannot silently drop
+byte-access/writeback ownership or add tables to scalar-only inspection.
+The new shared-cache tests use Cargo's actual executable on both platforms.
+All-target engine checks and all 329 shadow tests pass after integration;
+full gates below must use newly built binaries for this source.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin
