@@ -3550,6 +3550,233 @@ input/string/object/frame producers, startup calibration, raw-next/Counting,
 owned Fiber state and the final narrow C/OS ABI audit/compiler enforcement
 remain required. No first-party unsafe is hidden in a dependency by this change.
 
+#### Parked generator frame checkpoint 47: plan
+
+Move parked generator frames and the recursive synthetic prev field from
+Box<Frame> to a pointer-sized safe owner, preserving Frame 304, Call 88 and
+GeneratorData 144 bytes (alignment 8 on the current 64-bit targets). The baseline
+layout was evaluated from checkpoint 46 crate metadata with rustc LLVM emission;
+standalone linkage is unnecessary and does not inherit Cargo's LTO setup.
+The owner holds a box containing an optional Frame followed by FixedHeader<304>.
+Only the fixed ticket is additional Rust metadata; the old 304-byte box request
+remains charged. Do not pause a frame's children or infer ownership after boxing.
+
+A fresh constructor receives the already assembled Frame before allocating its
+box, as Box::new does. For Clone, preallocate the empty header and close its
+physical-allocation marker before cloning the Frame into it: std Box allocates
+its destination before cloning the payload. This is required by gen_close,
+which clones the parked box, drops that clone before pending destructors, then
+takes and drops the original. Recursive prev clones need the same ordering.
+A private clone callback allows tests to observe the exact entry point against
+an independent transparent Frame clone probe inside a real std Box.
+
+Normal field drop releases the frame payload before its header ticket. The
+initial consuming into_frame prototype destructured and freed the box before
+returning its payload. Independent std Box traces disproved that lifetime:
+moving *boxed_frame retains the original box allocation until its variable's
+scope ends, including VM-stack growth and callbacks after the payload moves.
+The prototype's earlier release changed the complete accounting trace and was
+rejected. A take_frame operation instead moves the optional Frame out and keeps
+the empty box/ticket in the original variable until its original scope ends.
+The optional payload is private construction/transfer state; dereferencing an
+emptied owner is an internal error. No raw pointers or uninitialized data are
+needed. Clone panic drops the empty destination header after any partially built
+payload has unwound. Retain generator take/put-back,
+lift/unlift, yield/from, forced-close, GC, reflection and Fiber semantics.
+
+First prove layout, pointer/slot ownership, normal/panic clone allocation order,
+payload-drop callbacks, raw/paused/retired epochs and consuming unbox against
+real std Box, comparing both accounting lanes and complete traces. Add focused
+PHP generator lifecycle and resume benchmark cases, and prototype performance
+early against saved checkpoint 46 at the same path. Then run the established
+macOS/Linux differential, shadow, HTTP/native/reduced-provider, PHPT, finite
+limit, full CPU and complete memory gates. Parent frame/call vectors and Fiber
+ownership are separate subsequent work; this plan does not claim them migrated.
+
+The first implementation now uses OwnedFrame in GeneratorData.frame and Frame.prev.
+All five fresh boxing paths retain their original expression order; the forced
+close take/put-back path retains the same owner. Both stack transfers take the
+payload while retaining the emptied owner in its original lexical scope.
+gen_close still clones/drops its temporary before pending destructors and then
+takes/drops the original. Header field order drops payload before the fixed
+ticket. Each owner is one pointer; all parent layouts match the captured baseline.
+The physical box is 312 bytes; only the original 304-byte request is projected
+into PHP accounting. This is not a claim of identical physical allocation size.
+
+Six new tests bring the shadow engine suite to 298 passes. A transparent Frame
+clone probe in a real std Box records entry after destination allocation, before
+child cloning, then records child copy, successful/panicking return, temporary
+release, payload transfer and final release. Complete AccountingState and raw
+marker traces agree at every observation and across both independent pipelines.
+The rejected early-unbox prototype differs at the observation immediately after
+transfer; its source/log remain archived. Cleanup tests compare ordinary and
+transferred boxes through native payload reentry, nested parked frames and panic,
+with both raw kinds. Recursive prev clones have independent slot pointers and
+header tickets. Retired/excluded headers cannot debit a later request, while
+cloning creates a fresh current-request owner.
+
+The new permanent PHP case covers current/send/return, ReflectionGenerator,
+yield-from delegation, forced close, injected exception and Fiber suspension.
+Its checkpoint-46, release-candidate and pinned-reference merged output agree
+at 244 bytes, exit 0 on both tested platforms. A new
+resume benchmark and an eleventh memory probe cover repeated creation/parking/
+resume and 0/1/3/17/129 locals with Reflection snapshots. Eighteen finite-limit
+cases retain, delegate or promptly close generators with 128/3073/16385 locals.
+The following completed gates and paired measurements cover this implementation;
+overall kernel unsafe removal still requires the remaining producer and lifetime work.
+
+Validation completed for checkpoint 47:
+
+- macOS workspace: 968 passed, 2 ignored; shadow engine: 298 passed on both
+  platforms. Reduced-provider all-target checks and final formatting pass.
+- All 1,112 local differential cases pass. The 32 macOS focused cases match
+  pinned PHP exactly. Linux has 151 exact reference matches and the unchanged
+  strcmp baseline discrepancy among 152 focused cases.
+- Both platforms pass 239 cross-request HTTP responses and all 18 optimized
+  native ABI tests; Linux also enables shadow accounting. Compiled native
+  argument/Reflection callback fixtures pass on both platforms. macOS frame and
+  generator memory smoke comparisons and capture-only mail checks pass. No mail
+  was delivered.
+- Each platform compares 132 finite-limit cases with complete output and status
+  equal to checkpoint 46: 103 successful exits, 28 ordinary memory fatals and
+  one hard-limit exit. The 18 new generator cases contribute 12 successes and
+  six ordinary fatals, including retained, delegated and promptly closed frames.
+- All eight compilation logs are warning-free. The first default-feature
+  workspace run passed its tests but stopped the pipeline on an unused ZStr
+  import used only by shadow tests. Moving that import inside the shadow module
+  changes no production code; both 298 shadow tests and the complete workspace
+  gates were rerun. The initial warning log and stopped pipeline remain archived.
+
+Only three PHPT verdicts change: array_rand fails then passes, while
+attributes/deprecated/message_004 and non-rep-float-as-int-extra1 pass then fail.
+Three repetitions per binary show the same random element, a/b message and
+exponent differences on both implementations; no new deterministic difference
+was found. These are not compatibility gains or losses. All seven suites use
+the same harness and 9,136 cases per binary. Language results remain unchanged.
+
+The measured macOS release uses the same workspace build command as checkpoint
+46. A package-only build is retained separately and was not substituted for the
+matched comparison. Each canonical candidate is restored and hash-verified after
+the sequential CPU/memory runs; this pipeline runs no suite or build concurrently
+with those measurements.
+
+PHPT results (pass/fail/skip/stale):
+
+| Suite | Cases | Checkpoint 46 | Checkpoint 47 |
+|---|---|---|---|
+| array | 852 | 826/17/9/0 | 827/16/9/0 |
+| spl | 803 | 795/5/2/1 | 795/5/2/1 |
+| zend | 5436 | 5270/33/130/3 | 5268/35/130/3 |
+| strings | 756 | 692/9/55/0 | 692/9/55/0 |
+| reflection | 544 | 533/3/8/0 | 533/3/8/0 |
+| mbstring | 451 | 424/17/10/0 | 424/17/10/0 |
+| lang | 294 | 281/0/13/0 | 281/0/13/0 |
+
+Both platforms use two sequential CPU pairs at the same canonical executable
+path, best of five ns/iteration. Each cell gives the first and second pair.
+macOS atomically replaces the executable; Linux copies into the container
+canonical path. Both candidates are restored and hash-verified afterwards.
+
+| Benchmark | macOS 46 | macOS 47 | Linux 46 | Linux 47 |
+|---|---|---|---|---|
+| empty_loop | 16.61 / 16.58 | 16.47 / 16.56 | 19.90 / 18.43 | 17.39 / 17.90 |
+| func_call | 171.30 / 170.32 | 168.36 / 169.58 | 165.16 / 165.31 | 166.22 / 164.68 |
+| array_access | 55.89 / 57.12 | 58.16 / 55.97 | 58.95 / 58.79 | 58.15 / 57.34 |
+| array_write | 81.34 / 81.59 | 79.83 / 79.03 | 85.00 / 82.99 | 82.95 / 81.46 |
+| reference_array_write | 124.49 / 126.14 | 123.29 / 123.01 | 116.57 / 115.75 | 116.14 / 117.10 |
+| prop_access | 58.21 / 58.01 | 57.17 / 56.03 | 57.23 / 57.67 | 58.04 / 57.57 |
+| prop_write | 74.88 / 74.91 | 73.97 / 72.93 | 76.90 / 75.03 | 77.46 / 77.67 |
+| prop_dimension_write | 195.68 / 196.93 | 196.73 / 193.86 | 190.49 / 187.03 | 188.38 / 187.44 |
+| dynamic_prop_write | 103.73 / 105.07 | 104.10 / 103.03 | 98.77 / 96.81 | 97.84 / 98.43 |
+| gc_cycles | 2952.35 / 2974.80 | 2971.20 / 2991.75 | 2796.89 / 2754.01 | 2791.83 / 2791.90 |
+| array_gc_cycles | 1649.10 / 1662.30 | 1646.75 / 1656.55 | 1607.13 / 1587.82 | 1620.14 / 1626.97 |
+| fiber_switch | 635.06 / 642.41 | 629.13 / 633.30 | 634.10 / 621.87 | 638.78 / 636.19 |
+| string_bitwise | 430.13 / 427.67 | 415.30 / 422.97 | 364.91 / 359.43 | 363.93 / 363.49 |
+| integer_string | 87.26 / 90.00 | 89.14 / 89.90 | 79.03 / 77.60 | 77.74 / 77.89 |
+| array_hash_access | 55.13 / 55.79 | 56.31 / 55.04 | 62.25 / 56.09 | 57.43 / 54.75 |
+| array_hash_cow | 8081.60 / 8033.70 | 7699.10 / 7768.90 | 7925.84 / 7809.72 | 7884.60 / 7836.94 |
+| array_hash_create | 328.84 / 322.62 | 321.72 / 321.58 | 308.60 / 308.60 | 305.65 / 305.51 |
+| array_bucket_cow | 6507.60 / 6480.50 | 6232.40 / 6240.00 | 5535.31 / 5569.17 | 5573.50 / 5677.15 |
+| array_cursor_splice | 50912.90 / 50453.10 | 50292.90 / 50217.60 | 28035.88 / 27599.12 | 28744.33 / 28185.30 |
+| array_values_snapshot | 8090.90 / 8058.20 | 7759.50 / 7670.90 | 7687.48 / 7584.69 | 7689.36 / 7673.23 |
+| json_snapshot | 6402.60 / 6336.70 | 6143.30 / 6085.30 | 4852.26 / 4668.18 | 4846.03 / 4862.77 |
+| array_splice_replacement | 8574.00 / 8569.50 | 8387.00 / 8326.00 | 7144.85 / 6953.60 | 7088.04 / 7132.33 |
+| array_local_snapshots | 32962.50 / 33127.50 | 32630.00 / 32145.00 | 28438.01 / 28034.61 | 28270.51 / 28353.11 |
+| array_shuffle_snapshot | 2458.00 / 2425.00 | 2399.00 / 2401.00 | 2271.11 / 2234.99 | 2243.22 / 2247.34 |
+| bounded_trace_snapshot | 9472.00 / 9358.00 | 9306.00 / 9539.00 | 8546.32 / 8358.45 | 8472.57 / 8497.03 |
+| array_nested_map | 22889.00 / 22810.00 | 22428.00 / 22347.00 | 21988.36 / 21644.61 | 22065.28 / 22037.53 |
+| array_sort_snapshots | 46591.00 / 46123.00 | 45815.00 / 45200.00 | 42709.94 / 42082.90 | 42701.65 / 42730.44 |
+| array_set_snapshots | 349334.00 / 349578.00 | 348512.00 / 348348.00 | 263347.83 / 259403.61 | 263194.42 / 264644.49 |
+| array_multisort_snapshots | 18219.00 / 18131.00 | 17703.00 / 17667.00 | 17210.02 / 16938.02 | 17288.43 / 17371.47 |
+| argument_snapshot_format | 8221.50 / 8239.00 | 8206.00 / 8196.50 | 7066.08 / 6952.50 | 7063.08 / 7071.31 |
+| argument_variadic_copy | 2665.80 / 2684.70 | 2577.90 / 2580.30 | 2256.43 / 2237.94 | 2282.54 / 2284.29 |
+| argument_reflection_calls | 11072.00 / 11226.67 | 11133.33 / 10985.67 | 10041.01 / 9836.27 | 10117.46 / 10116.77 |
+| frame_slot_transfer | 267.80 / 269.70 | 264.10 / 265.00 | 248.93 / 243.64 | 248.57 / 251.57 |
+| generator_frame_transfer | 1361.40 / 1381.80 | 1362.20 / 1357.90 | 1271.55 / 1268.62 | 1279.05 / 1269.59 |
+
+Peak process RSS ranges across three runs per binary (bytes):
+
+| Probe | macOS 46 | macOS 47 | Linux 46 | Linux 47 |
+|---|---|---|---|---|
+| array | 42729472–42811392 | 42778624–42876928 | 51736576–51748864 | 51662848–51687424 |
+| deep | 49840128–49905664 | 49889280–49971200 | 58781696–58822656 | 58810368–58822656 |
+| hash_deep | 57917440–58064896 | 57950208–58081280 | 67604480–67620864 | 67596288–67698688 |
+| cursor | 82395136–82493440 | 82493440–82591744 | 77029376–77033472 | 76972032–76984320 |
+| snapshot | 26476544–26509312 | 26427392–26460160 | 42319872–42356736 | 42143744–42168320 |
+| callback | 26148864–26198016 | 26165248–26279936 | 42639360–42659840 | 42586112–42594304 |
+| nested | 30097408–30113792 | 30162944–30359552 | 41938944–41988096 | 41816064–41902080 |
+| argument | 31866880–32047104 | 31817728–31997952 | 44314624–45346816 | 45244416–45252608 |
+| callback_argument | 32620544–32669696 | 32587776–32718848 | 48132096–48250880 | 48046080–48111616 |
+| frame | 25559040–25608192 | 25608192–25690112 | 41013248–41062400 | 41025536–41066496 |
+| generator | 25968640–26017792 | 25886720–26099712 | 41766912–41787392 | 41791488–41840640 |
+
+All 132 complete PHP-memory outputs match checkpoint 46 (11 probes × 3 runs ×
+2 binaries × 2 platforms); all samples are checked, not only their first run.
+The ninth probe runs inside the compiled native fixture with 0/1/17/129/8193
+extra arguments. Its callback invokes ReflectionFunction::invoke and both
+ReflectionMethod positional interfaces, then clears the source array and
+collects cycles. Usage and peak readings are captured before, during and after
+these calls, plus result/release deltas. Each section resets its peak. The
+existing eight probes retain their previously corrected variadic reindexing.
+Excluded metadata and overlapping RSS samples do not establish process-memory
+bounds or zero ownership overhead.
+
+The tenth probe varies 0/1/3/17/129 local slots in generated functions and
+checks both direct calls and include/eval attachment. It records callee/include
+usage, peaks, result and final-release deltas after per-section peak reset.
+
+The eleventh probe follows creation, resume/send, Reflection trace, completion
+and release of generators with 0/1/3/17/129 locals, retaining all usage and peak
+samples.
+
+Saved/tested release SHA-256: macOS `357dd4c3e1f4c47be825ea05b770bf8b5073cd554af143fada05e87a67fea1b9`; Linux `a348da9b3518955b4f3882e1d3769147b4e8fdea6415e99adc72a4bb0de8dca5`.
+
+
+The new generator transfer benchmark changes by +0.1/-1.7% on macOS and
++0.6/+0.1% on Linux. Ordinary calls are 1.7/0.4% faster on macOS and vary
++0.6/-0.4% on Linux. Fiber switching is 0.9/1.4% faster on macOS and 0.7/2.3%
+slower on Linux; Linux cursor splice is 2.5/2.1% slower. Linux's empty-loop
+control moves from 19.90 to 17.39 ns in the first pair and 18.43 to 17.90 in
+the second, indicating substantial sample variation. Retain all controls,
+including the second-pair JSON and frame-slot slowdowns and mixed RSS ranges.
+These measurements neither attribute improvements to ownership nor establish
+general neutrality or recovery of checkpoint 46's material call-path cost.
+The extra eight bytes per box are real Rust metadata even where malloc size
+classes or process RSS ranges overlap.
+
+Logs, old/new binaries, failed early-unbox source/trace, repeated PHPT details,
+all CPU/RSS samples and finite-limit captures remain under
+`target/safe-kernel/stage47-*`. The isolated Docker container is removed after
+restoration/hash checks; Cargo and target cache volumes remain. This checkpoint
+owns parked/synthetic frame boxes, not the remaining Vm.frames/Frame.calls/Fiber
+vectors. Other legacy input/string/object/callback producers, startup calibration,
+explicit raw-marker consumption and Counting removal, owned Fiber VM/yielder
+state, and the final narrow C/OS ABI audit/compiler enforcement still gate the
+full goal. Production raw-marker inspection confirms two existing ByteBuffer
+producers and one legacy stream_get_contents Vec producer; explicit owners
+currently record raw kind while the global allocator still consumes the marker.
+Remaining legacy call snapshots also need their own source/retention proofs.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

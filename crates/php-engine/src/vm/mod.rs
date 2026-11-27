@@ -7,6 +7,7 @@ pub mod consteval;
 pub mod errors;
 pub mod execute;
 pub mod fmt;
+pub mod frame_owner;
 pub mod gc;
 pub mod generator;
 pub mod include;
@@ -208,7 +209,7 @@ pub struct Frame {
     /// `execute_data->prev_execute_data` of a synthetic frame: the caller the
     /// backtrace continues with (ReflectionGenerator splices a saved stack in
     /// after the current generator's frame).
-    pub prev: Option<Box<Frame>>,
+    pub prev: Option<frame_owner::OwnedFrame>,
     /// active `@` operators: (BEGIN_SILENCE op, saved error_reporting),
     /// like Zend's ZEND_LIVE_SILENCE live ranges
     pub silence: Vec<(u32, i64)>,
