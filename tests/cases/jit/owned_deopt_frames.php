@@ -70,3 +70,34 @@ $source = array_fill(0, 80, 1);
 $source[64] = PHP_INT_MAX;
 var_dump(owned_array_sum($source));
 var_dump(owned_array_write($source, 80), $source[0], $source[64]);
+
+function owned_foreach_sum(array $values) {
+    $sum = 0;
+    foreach ($values as $key => $value) {
+        $sum += $key + $value;
+    }
+    return $sum;
+}
+$mixed = array_fill(0, 80, 1);
+$mixed[64] = 2.5;
+var_dump(owned_foreach_sum($mixed));
+
+// These shapes must retain interpreter snapshot/COW semantics.
+function owned_foreach_snapshot(array $values): int {
+    $sum = 0;
+    foreach ($values as $value) {
+        $values[2] = 99;
+        $sum += $value;
+    }
+    return $sum;
+}
+function owned_array_alias(array $values): int {
+    $copy = $values;
+    $copy[0] = 99;
+    return $values[0];
+}
+var_dump(owned_foreach_snapshot([1, 2, 3, 4]));
+for ($warm = 0; $warm < 20; $warm++) {
+    $result = owned_array_alias([1, 2, 3]);
+}
+var_dump($result);

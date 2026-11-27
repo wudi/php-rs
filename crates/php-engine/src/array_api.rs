@@ -278,7 +278,7 @@ impl ZArray {
         result
     }
 
-    /// Copy a plain scalar without exporting a bucket borrow or PHP owner.
+    /// Dense packed iteration requires every used position to be live.
     #[cfg(feature = "jit")]
     pub(crate) fn is_dense_packed(&self) -> bool {
         self.body.borrow().is_dense_packed()
@@ -874,6 +874,7 @@ mod jit_tests {
             Zval::Bool(true),
         ]);
         assert_eq!(array.jit_packed_sample_scalar(), Some(ScalarTy::Int));
+        assert!(array.is_dense_packed());
         let old = array.get_int(0).unwrap();
         assert!(array.jit_packed_set_scalar(0, Zval::Long(2)));
         assert!(matches!(&*old, Zval::Long(1)));
@@ -885,6 +886,9 @@ mod jit_tests {
         assert!(array.jit_packed_get(2).is_none());
         assert_eq!(reference.refcount(), 2);
         drop(old);
+        array.remove(&Key::Int(1));
+        assert!(!array.is_dense_packed());
+        assert!(!array.jit_packed_set_scalar(1, Zval::Long(9)));
         array.remove(&Key::Int(4));
         assert!(!array.jit_packed_set_scalar(4, Zval::Bool(false)));
         assert!(array.jit_packed_get(4).is_none());

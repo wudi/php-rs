@@ -765,6 +765,7 @@ mod tests {
             for name in [
                 b"owned_array_sum".as_slice(),
                 b"owned_array_write".as_slice(),
+                b"owned_foreach_sum".as_slice(),
             ] {
                 let function = vm.functions.get(name).unwrap();
                 let FuncBody::User(ops) = &function.body else {
@@ -775,6 +776,16 @@ mod tests {
                     panic!("array regression must enter whole-function JIT: {name:?}");
                 };
                 assert!(matches!(compiled.param_tys[0], ValTy::PackedArr(_)));
+            }
+            for name in [
+                b"owned_foreach_snapshot".as_slice(),
+                b"owned_array_alias".as_slice(),
+            ] {
+                let function = vm.functions.get(name).unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected a user function");
+                };
+                assert!(matches!(ops.jit.borrow().func, FuncJitState::Unsupported));
             }
         }
         let stats = vm

@@ -4192,6 +4192,58 @@ unchecked accesses; it does not finish global allocator migration, call/frame
 control-buffer ownership, native-stack Fiber ownership, or the expanded JIT
 pointer/helper audit.
 
+#### Checkpoint 49 follow-up: Tier-3 iterator integration
+
+The final rebase found master `3ba1e1f7`, adding dense-packed foreach and scalar
+CFG inlining. This is another distinct baseline; the completed Tier-2 binaries
+and results above remain archived. Integration retains the new two-pass function
+entry guard: all scalar/packed/dense checks run before any array COW separation.
+Both array parameters and existing foreach snapshots publish addresses through
+ArrayHandle, and dense-table queries use the guarded ZArray interface.
+
+Native foreach does not yet establish a typed Rust snapshot owner at FeResetR.
+The analyzer therefore rejects writing the same array that a native FeResetR
+iterates, and rejects array-valued Assign aliases; these guards are preserved.
+They are not assumed away as part of the machine-code ABI exception. The new
+regression coverage verifies interpreter snapshot/COW semantics for both shapes,
+requires their function states to be Unsupported, and separately requires the
+mixed scalar foreach function to be compiled before testing exact-position
+deoptimization and iterator materialization. The scalar-table test now also
+checks rejection of an interior hole through the dense-array query.
+
+The new foreach and cross-function fixtures are included in repeated cache
+requests as well as native/interpreter/reference mode checks. Earlier Tier-1/2
+results are not presented as validation of this newer code.
+
+Tier-3 validation completes on macOS and Linux aarch64: all 311 shadow engine
+tests pass on both systems (optimized on Linux); macOS workspace tests pass
+986 with two ignored. Both reduced-provider checks and the six independent
+frame-owner tests pass, including the minimal runtime with JIT enabled. The
+fresh macOS release passes 1123 local differential cases, with zero failures or
+skips; both systems pass 260 cache responses, nine native/interpreter/reference
+JIT fixtures, and the 688-byte scalar-assignment probe. Linux also passes all
+33 focused cases in both JIT modes.
+
+The extended owner/foreach fixture matches all 241 bytes and exit code zero in
+direct three-way probes on both systems; it records 88 native function entries,
+six deoptimizations and 63 fallbacks. The dedicated packed-foreach fixture
+records four native function entries, three OSR entries and two deoptimizations.
+All nine final compiler/test logs have zero warnings/errors. Artifacts are
+independently hash-checked and the isolated Docker container is removed after
+the manual probes, retaining its named build caches.
+
+Tier-3 SHA-256 artifacts:
+
+- macOS release: `2e139d7295956b987998f8e066e62995c7540ca07238ede00a0ee452a0318368`.
+- minimal runtime: `5afaa4fbd6e909bf411f7e628aca4fdfff56e13fb959faf243c155efc4de1f24`.
+- Linux release: `43710b33d5324175a6e1fd424474a6b3ef96758142d04c464d641af80509c768`.
+
+The artifacts and logs use `target/safe-kernel/stage49-tier3-*`. No old finite
+memory-limit/PHPT/performance matrices are claimed for this baseline. Global
+Counting, other ordinary producers/control vectors, owned Fiber VM/yielder
+state and the expanded native-code pointer/helper audit still prevent claiming
+the overall goal complete.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin
