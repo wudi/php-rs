@@ -60,6 +60,15 @@ pub const FUNC_JIT_THRESHOLD: u32 = 16;
 /// Loop back-edge hits before a natural loop region triggers OSR compilation.
 pub const LOOP_OSR_THRESHOLD: u32 = 32;
 
+/// Maximum polymorphic `(this_class_id, param_tys)` specializations cached per `OpArray`.
+pub const MAX_FUNC_SPECIALIZATIONS: usize = 4;
+
+/// Minimum deopts before the deopt-rate circuit breaker can disable a JIT unit.
+pub const DEOPT_BREAKER_MIN_DEOPTS: u32 = 16;
+
+/// Deopt ratio denominator: disable when `deopts * DEOPT_BREAKER_RATIO > execs` (>12.5%).
+pub const DEOPT_BREAKER_RATIO: u32 = 8;
+
 /// Cap entries in the thread-persistent worker JIT cache.
 const MAX_PERSISTENT_CACHE_ENTRIES: usize = 512;
 
@@ -432,11 +441,16 @@ impl CompiledFunc {
     }
 }
 
-/// Cached function-level JIT state attached to an `OpArray`.
-#[derive(Default)]
-pub enum FuncJitState {
-    #[default]
-    Unprofiled,
+/// Cached function-level JIT specialization for one `(this_class_id, param_tys)` shape.
+pub struct FuncSpecEntry {
+    pub this_class_id: Option<u32>,
+    pub param_tys: smallvec::SmallVec<[ValTy; 8]>,
+    pub execs: u32,
+    pub deopts: u32,
+    pub state: FuncSpecState,
+}
+
+pub enum FuncSpecState {
     Compiled(Arc<CompiledFunc>),
     Unsupported,
 }
@@ -446,6 +460,8 @@ pub struct LoopCacheEntry {
     pub header_ip: u32,
     pub backedge_ip: u32,
     pub hits: u32,
+    pub execs: u32,
+    pub deopts: u32,
     pub state: LoopJitState,
 }
 
@@ -462,14 +478,15 @@ pub struct OpArrayJit {
     pub call_count: u32,
     pub has_backedge: Option<bool>,
     pub fingerprint: Option<u64>,
-    pub func: FuncJitState,
+    pub func_specs: Vec<FuncSpecEntry>,
     pub loops: Vec<LoopCacheEntry>,
 }
 
 impl Drop for OpArrayJit {
     fn drop(&mut self) {
         let _pause = crate::mem::pause();
-        self.func = FuncJitState::Unprofiled;
+        self.func_specs.clear();
+        self.func_specs.shrink_to_fit();
         self.loops.clear();
         self.loops.shrink_to_fit();
     }
@@ -480,6 +497,7 @@ impl std::fmt::Debug for OpArrayJit {
         f.debug_struct("OpArrayJit")
             .field("vm_id", &self.vm_id)
             .field("call_count", &self.call_count)
+            .field("func_specs", &self.func_specs.len())
             .field("loops", &self.loops.len())
             .finish()
     }
@@ -491,7 +509,7 @@ impl OpArrayJit {
         if self.vm_id != vm_id {
             self.vm_id = vm_id;
             self.call_count = 0;
-            self.func = FuncJitState::Unprofiled;
+            self.func_specs.clear();
             self.loops.clear();
         }
     }
@@ -875,7 +893,11 @@ fn hash_scalar_ty(s: ScalarTy, h: &mut Xxh3) {
     }
 }
 
-fn hash_prop_accesses(props: &HashMap<usize, analyze::PropAccess>, h: &mut Xxh3) {
+fn hash_prop_accesses(
+    props: &HashMap<usize, analyze::PropAccess>,
+    class_ids: &[u32],
+    h: &mut Xxh3,
+) {
     h.update(&(props.len() as u32).to_le_bytes());
     if props.is_empty() {
         return;
@@ -887,11 +909,11 @@ fn hash_prop_accesses(props: &HashMap<usize, analyze::PropAccess>, h: &mut Xxh3)
         h.update(&(ip as u32).to_le_bytes());
         h.update(&[acc.class_slot]);
         h.update(&acc.slot.to_le_bytes());
-        hash_scalar_ty(acc.ty, h);
+        hash_val_ty(acc.ty, class_ids, h);
     }
 }
 
-fn hash_inlined_methods(methods: &[analyze::InlinedMethodSite], h: &mut Xxh3) {
+fn hash_inlined_methods(methods: &[analyze::InlinedMethodSite], class_ids: &[u32], h: &mut Xxh3) {
     h.update(&(methods.len() as u32).to_le_bytes());
     for site in methods {
         h.update(&(site.init_ip as u32).to_le_bytes());
@@ -905,7 +927,7 @@ fn hash_inlined_methods(methods: &[analyze::InlinedMethodSite], h: &mut Xxh3) {
                 hash_scalar_ty(s, h);
             }
         }
-        hash_prop_accesses(&site.prop_accesses, h);
+        hash_prop_accesses(&site.prop_accesses, class_ids, h);
     }
 }
 
@@ -955,6 +977,12 @@ fn hash_inlined_funcs(funcs: &[analyze::InlinedFuncSite], class_ids: &[u32], h: 
             h.update(&s.to_le_bytes());
         }
         hash_assoc_accesses(&site.plan.assoc_accesses, class_ids, h);
+        if !site.plan.cold_deopts.is_empty() {
+            h.update(&(site.plan.cold_deopts.len() as u32).to_le_bytes());
+            for &cip in &site.plan.cold_deopts {
+                h.update(&(cip as u32).to_le_bytes());
+            }
+        }
         hash_inlined_funcs(&site.plan.inlined_funcs, class_ids, h);
     }
 }
@@ -994,7 +1022,13 @@ fn make_func_cache_key(oa_fp: u64, plan: &analyze::FuncPlan) -> PersistentKey {
     }
     hash_inlined_funcs(&plan.inlined_funcs, &plan.class_ids, &mut h);
     hash_assoc_accesses(&plan.assoc_accesses, &plan.class_ids, &mut h);
-    hash_prop_accesses(&plan.prop_accesses, &mut h);
+    hash_prop_accesses(&plan.prop_accesses, &plan.class_ids, &mut h);
+    if !plan.cold_deopts.is_empty() {
+        h.update(&(plan.cold_deopts.len() as u32).to_le_bytes());
+        for &cip in &plan.cold_deopts {
+            h.update(&(cip as u32).to_le_bytes());
+        }
+    }
     PersistentKey {
         oa_fp,
         entry_tag: 0,
@@ -1022,10 +1056,14 @@ fn make_loop_cache_key(oa_fp: u64, plan: &analyze::LoopPlan) -> PersistentKey {
         h.update(&php_slot.to_le_bytes());
         hash_val_ty(ty, &plan.class_ids, &mut h);
     }
+    h.update(&(plan.exits.len() as u32).to_le_bytes());
+    for &(eip, _) in &plan.exits {
+        h.update(&eip.to_le_bytes());
+    }
     hash_inlined_funcs(&plan.inlined_funcs, &plan.class_ids, &mut h);
     hash_assoc_accesses(&plan.assoc_accesses, &plan.class_ids, &mut h);
-    hash_prop_accesses(&plan.prop_accesses, &mut h);
-    hash_inlined_methods(&plan.inlined_methods, &mut h);
+    hash_prop_accesses(&plan.prop_accesses, &plan.class_ids, &mut h);
+    hash_inlined_methods(&plan.inlined_methods, &plan.class_ids, &mut h);
     let entry_tag = (1u64 << 63) | ((plan.header_ip as u64) << 31) | (plan.backedge_ip as u64);
     PersistentKey {
         oa_fp,

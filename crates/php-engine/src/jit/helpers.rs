@@ -171,6 +171,14 @@ pub fn register_symbols(builder: &mut JITBuilder) {
         "phprs_jit_arr_sum_float",
         phprs_jit_arr_sum_float as *const u8,
     );
+    // Tier-10 string object properties and framework-hot string intrinsics
+    builder.symbol("phprs_jit_obj_get_str", phprs_jit_obj_get_str as *const u8);
+    builder.symbol("phprs_jit_strspn", phprs_jit_strspn as *const u8);
+    builder.symbol("phprs_jit_strcspn", phprs_jit_strcspn as *const u8);
+    builder.symbol(
+        "phprs_jit_substr_count",
+        phprs_jit_substr_count as *const u8,
+    );
 }
 
 #[inline]
@@ -713,6 +721,124 @@ pub unsafe extern "C" fn phprs_jit_obj_get_bool(
         (*ctx).status = STATUS_DEOPT;
     }
     0
+}
+
+/// Read declared `ZObject` property slot expecting `Zval::Str`, returning its pinned buffer ptr.
+pub unsafe extern "C" fn phprs_jit_obj_get_str(
+    obj: *const ZObject,
+    class_id: u32,
+    slot: u32,
+    ctx: *mut JitCtx,
+) -> *const Vec<u8> {
+    // SAFETY: `obj` points to a live `ZObject` pinned in a VM frame slot.
+    let o = unsafe { &*obj };
+    if obj_slot_safe(o, class_id, slot)
+        && let Ok(props) = o.props.try_borrow()
+        && let Some(Zval::Str(s)) = props.get(slot as usize)
+    {
+        return s.as_vec_ptr();
+    }
+    // SAFETY: `ctx` is a valid stack-allocated `JitCtx`.
+    unsafe {
+        (*ctx).status = STATUS_DEOPT;
+    }
+    std::ptr::null()
+}
+
+/// `strspn(string $s, string $mask, int $offset = 0)` — Tier-10 native helper.
+pub unsafe extern "C" fn phprs_jit_strspn(
+    s: *const Vec<u8>,
+    mask: *const Vec<u8>,
+    offset: i64,
+) -> i64 {
+    // SAFETY: `s` and `mask` point to live pinned `ZStr` buffers.
+    let (bytes, mask_bytes) = unsafe { ((*s).as_slice(), (*mask).as_slice()) };
+    let len = bytes.len();
+    let start = if offset < 0 {
+        (len as i64).saturating_add(offset).max(0) as usize
+    } else if (offset as usize) >= len {
+        return 0;
+    } else {
+        offset as usize
+    };
+    let mut table = [false; 256];
+    for &b in mask_bytes {
+        table[b as usize] = true;
+    }
+    let mut n = 0usize;
+    for &b in &bytes[start..] {
+        if !table[b as usize] {
+            break;
+        }
+        n += 1;
+    }
+    n as i64
+}
+
+/// `strcspn(string $s, string $mask, int $offset = 0)` — Tier-10 native helper.
+pub unsafe extern "C" fn phprs_jit_strcspn(
+    s: *const Vec<u8>,
+    mask: *const Vec<u8>,
+    offset: i64,
+) -> i64 {
+    // SAFETY: `s` and `mask` point to live pinned `ZStr` buffers.
+    let (bytes, mask_bytes) = unsafe { ((*s).as_slice(), (*mask).as_slice()) };
+    let len = bytes.len();
+    let start = if offset < 0 {
+        (len as i64).saturating_add(offset).max(0) as usize
+    } else if (offset as usize) >= len {
+        return 0;
+    } else {
+        offset as usize
+    };
+    let mut table = [false; 256];
+    for &b in mask_bytes {
+        table[b as usize] = true;
+    }
+    let mut n = 0usize;
+    for &b in &bytes[start..] {
+        if table[b as usize] {
+            break;
+        }
+        n += 1;
+    }
+    n as i64
+}
+
+/// `substr_count(string $haystack, string $needle)` (deopts on empty needle for ValueError).
+pub unsafe extern "C" fn phprs_jit_substr_count(
+    hay: *const Vec<u8>,
+    needle: *const Vec<u8>,
+    ctx: *mut JitCtx,
+) -> i64 {
+    // SAFETY: `hay` and `needle` point to live pinned `ZStr` buffers.
+    let (h, n) = unsafe { ((*hay).as_slice(), (*needle).as_slice()) };
+    if n.is_empty() {
+        unsafe {
+            (*ctx).status = STATUS_DEOPT;
+        }
+        return 0;
+    }
+    if n.len() > h.len() {
+        return 0;
+    }
+    if n.len() == 1 {
+        let target = n[0];
+        return h.iter().filter(|&&b| b == target).count() as i64;
+    }
+    let mut count = 0i64;
+    let mut pos = 0usize;
+    let first = n[0];
+    let limit = h.len() - n.len();
+    while pos <= limit {
+        if h[pos] == first && h[pos..pos + n.len()] == *n {
+            count += 1;
+            pos += n.len();
+        } else {
+            pos += 1;
+        }
+    }
+    count
 }
 
 /// Write declared `ZObject` property slot with `Zval::Long(val)` (0 = ok, 1 = deopt).

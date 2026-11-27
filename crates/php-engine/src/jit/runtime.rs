@@ -12,8 +12,9 @@ use crate::vm::{Call, Frame, Vm, fflags};
 use crate::zval::{ZStr, Zval};
 
 use super::{
-    CompiledFunc, CompiledLoop, FUNC_JIT_THRESHOLD, FuncJitState, JitCtx, JitIterBuf, JitRuntime,
-    JitStrPool, LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS, STATUS_DEOPT,
+    CompiledFunc, CompiledLoop, DEOPT_BREAKER_MIN_DEOPTS, DEOPT_BREAKER_RATIO, FUNC_JIT_THRESHOLD,
+    FuncSpecEntry, FuncSpecState, JitCtx, JitIterBuf, JitRuntime, JitStrPool, LOOP_OSR_THRESHOLD,
+    LoopCacheEntry, LoopJitState, MAX_FUNC_SPECIALIZATIONS, MAX_JIT_SLOTS, STATUS_DEOPT,
     STATUS_FALLBACK_ENTRY, STATUS_OK, ValTy,
 };
 
@@ -58,7 +59,10 @@ impl Vm {
                 .find(|e| e.header_ip == header32 && e.backedge_ip == back32)
             {
                 match &entry.state {
-                    LoopJitState::Compiled(c) => compiled = Some(c.clone()),
+                    LoopJitState::Compiled(c) => {
+                        entry.execs = entry.execs.saturating_add(1);
+                        compiled = Some(c.clone());
+                    }
                     LoopJitState::Unsupported => return false,
                     LoopJitState::Profiling => {
                         entry.hits += 1;
@@ -76,6 +80,8 @@ impl Vm {
                     header_ip: header32,
                     backedge_ip: back32,
                     hits: 1,
+                    execs: 0,
+                    deopts: 0,
                     state: LoopJitState::Profiling,
                 });
                 return false;
@@ -114,6 +120,7 @@ impl Vm {
             {
                 match res {
                     Some(c) => {
+                        entry.execs = 1;
                         entry.state = LoopJitState::Compiled(c.clone());
                         compiled = Some(c);
                     }
@@ -367,12 +374,28 @@ impl Vm {
         }
         self.frames[fi].ip = target_ip;
 
-        // 6. Deliver timeout or async signal immediately if it triggered deopt.
+        // 6. Deliver timeout or async signal immediately if it triggered deopt;
+        //    otherwise feed the deopt-rate circuit breaker so hot pruned branches
+        //    stop paying frame-sync overhead.
         if ctx.status == STATUS_DEOPT {
             if self.timer.armed() && self.timer.expired() {
                 let _ = self.timer_tick();
             } else if crate::builtins::pcntl::interrupt_pending() {
                 crate::builtins::pcntl::dispatch_interrupt(self);
+            } else {
+                let mut jit = oa.jit.borrow_mut();
+                if let Some(entry) = jit
+                    .loops
+                    .iter_mut()
+                    .find(|e| e.header_ip == header32 && e.backedge_ip == back32)
+                {
+                    entry.deopts = entry.deopts.saturating_add(1);
+                    if entry.deopts >= DEOPT_BREAKER_MIN_DEOPTS
+                        && entry.deopts.saturating_mul(DEOPT_BREAKER_RATIO) > entry.execs
+                    {
+                        entry.state = LoopJitState::Unsupported;
+                    }
+                }
             }
         }
 
@@ -408,12 +431,14 @@ impl Vm {
                     | acc::VARIADIC
                     | acc::HAS_HOOKS)
                 != 0
-            || call.args.len() != func.params.len()
+            || call.args.len() < func.required as usize
+            || call.args.len() > func.params.len()
             || call.args.len() > 8
         {
             return None;
         }
 
+        let this_cid = call.this.as_ref().map(|o| o.ce().id);
         let mut arg_tys = SmallVec::<[ValTy; 8]>::new();
         for a in &call.args {
             let vt = ValTy::from_zval(a)?;
@@ -423,29 +448,38 @@ impl Vm {
             arg_tys.push(vt);
         }
 
-        // 1. Lookup or profile in per-OpArray cache.
+        // 1. Lookup or profile in per-OpArray polymorphic specialization cache.
         let mut compiled: Option<Arc<CompiledFunc>> = None;
         let mut should_compile = false;
         let mut oa_fp = 0u64;
         {
             let mut jit = oa.jit.borrow_mut();
             jit.ensure_vm(self.jit_vm_id);
-            match &jit.func {
-                FuncJitState::Compiled(c) => compiled = Some(c.clone()),
-                FuncJitState::Unsupported => return None,
-                FuncJitState::Unprofiled => {
-                    jit.call_count += 1;
-                    let threshold = if jit.op_array_has_backedge(oa) {
-                        1
-                    } else {
-                        FUNC_JIT_THRESHOLD
-                    };
-                    if jit.call_count >= threshold {
-                        should_compile = true;
-                        oa_fp = jit.fingerprint(oa);
-                    } else {
-                        return None;
+            if let Some(spec) = jit.func_specs.iter_mut().find(|s| {
+                s.this_class_id == this_cid && s.param_tys.as_slice() == arg_tys.as_slice()
+            }) {
+                match &spec.state {
+                    FuncSpecState::Compiled(c) => {
+                        spec.execs = spec.execs.saturating_add(1);
+                        compiled = Some(c.clone());
                     }
+                    FuncSpecState::Unsupported => return None,
+                }
+            } else {
+                if jit.func_specs.len() >= MAX_FUNC_SPECIALIZATIONS {
+                    return None;
+                }
+                jit.call_count = jit.call_count.saturating_add(1);
+                let threshold = if jit.op_array_has_backedge(oa) {
+                    1
+                } else {
+                    FUNC_JIT_THRESHOLD
+                };
+                if jit.call_count >= threshold {
+                    should_compile = true;
+                    oa_fp = jit.fingerprint(oa);
+                } else {
+                    return None;
                 }
             }
         }
@@ -480,15 +514,31 @@ impl Vm {
             });
 
             let mut jit = oa.jit.borrow_mut();
-            match res {
-                Some(c) => {
-                    jit.func = FuncJitState::Compiled(c.clone());
-                    compiled = Some(c);
+            if jit.func_specs.len() < MAX_FUNC_SPECIALIZATIONS {
+                match res {
+                    Some(c) => {
+                        jit.func_specs.push(FuncSpecEntry {
+                            this_class_id: this_cid,
+                            param_tys: arg_tys.clone(),
+                            execs: 1,
+                            deopts: 0,
+                            state: FuncSpecState::Compiled(c.clone()),
+                        });
+                        compiled = Some(c);
+                    }
+                    None => {
+                        jit.func_specs.push(FuncSpecEntry {
+                            this_class_id: this_cid,
+                            param_tys: arg_tys.clone(),
+                            execs: 0,
+                            deopts: 0,
+                            state: FuncSpecState::Unsupported,
+                        });
+                        return None;
+                    }
                 }
-                None => {
-                    jit.func = FuncJitState::Unsupported;
-                    return None;
-                }
+            } else {
+                compiled = res;
             }
         }
 
@@ -655,6 +705,22 @@ impl Vm {
             }
             STATUS_FALLBACK_ENTRY => None,
             STATUS_DEOPT => {
+                // Feed the per-specialization deopt-rate circuit breaker for non-timer/signal deopts.
+                if !(self.timer.armed() && self.timer.expired())
+                    && !crate::builtins::pcntl::interrupt_pending()
+                {
+                    let mut jit = oa.jit.borrow_mut();
+                    if let Some(spec) = jit.func_specs.iter_mut().find(|s| {
+                        s.this_class_id == this_cid && s.param_tys.as_slice() == arg_tys.as_slice()
+                    }) {
+                        spec.deopts = spec.deopts.saturating_add(1);
+                        if spec.deopts >= DEOPT_BREAKER_MIN_DEOPTS
+                            && spec.deopts.saturating_mul(DEOPT_BREAKER_RATIO) > spec.execs
+                        {
+                            spec.state = FuncSpecState::Unsupported;
+                        }
+                    }
+                }
                 let mut slots = std::mem::take(&mut call.args);
                 slots.resize_with(oa.num_slots as usize, || Zval::Undef);
                 let valid_mask = cf.valid_mask_for_ip(ctx.resume_ip);

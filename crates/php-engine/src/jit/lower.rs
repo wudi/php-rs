@@ -85,6 +85,7 @@ struct HelperRefs {
     obj_get_int: FuncRef,
     obj_get_float: FuncRef,
     obj_get_bool: FuncRef,
+    obj_get_str: FuncRef,
     obj_set_int: FuncRef,
     obj_set_float: FuncRef,
     obj_set_bool: FuncRef,
@@ -127,6 +128,9 @@ struct HelperRefs {
     arr_key_exists_int: FuncRef,
     arr_sum_int: FuncRef,
     arr_sum_float: FuncRef,
+    str_spn: FuncRef,
+    str_cspn: FuncRef,
+    substr_count: FuncRef,
 }
 
 impl HelperRefs {
@@ -190,6 +194,11 @@ impl HelperRefs {
                 "phprs_jit_obj_get_bool",
                 &[ptr_ty, types::I32, types::I32, ptr_ty],
                 types::I8,
+            )?,
+            obj_get_str: decl(
+                "phprs_jit_obj_get_str",
+                &[ptr_ty, types::I32, types::I32, ptr_ty],
+                ptr_ty,
             )?,
             obj_set_int: decl(
                 "phprs_jit_obj_set_int",
@@ -305,6 +314,21 @@ impl HelperRefs {
             )?,
             arr_sum_int: decl("phprs_jit_arr_sum_int", &[ptr_ty, ptr_ty], types::I64)?,
             arr_sum_float: decl("phprs_jit_arr_sum_float", &[ptr_ty, ptr_ty], types::F64)?,
+            str_spn: decl(
+                "phprs_jit_strspn",
+                &[ptr_ty, ptr_ty, types::I64],
+                types::I64,
+            )?,
+            str_cspn: decl(
+                "phprs_jit_strcspn",
+                &[ptr_ty, ptr_ty, types::I64],
+                types::I64,
+            )?,
+            substr_count: decl(
+                "phprs_jit_substr_count",
+                &[ptr_ty, ptr_ty, ptr_ty],
+                types::I64,
+            )?,
         })
     }
 }
@@ -467,6 +491,7 @@ pub fn compile_loop(
             builtin_intrinsics: &plan.builtin_intrinsics,
             ret_ty: None,
             ret_widen_float: false,
+            param_count: 0,
             is_recursive: false,
             deopt_override: None,
             return_join_block: None,
@@ -623,10 +648,15 @@ fn compile_leaf_function(
         b.def_var(countdown, init_cd);
 
         let ip_blocks = create_ip_blocks(&mut b, &plan.reachable);
-        let empty_exits = HashMap::new();
+        let mut deopt_blocks: Vec<(u32, Block)> = Vec::new();
+        let mut cold_exit_blocks: HashMap<u32, Block> = HashMap::new();
+        for &cold_ip in &plan.cold_deopts {
+            let blk = b.create_block();
+            deopt_blocks.push((cold_ip as u32, blk));
+            cold_exit_blocks.insert(cold_ip as u32, blk);
+        }
         b.ins().jump(ip_blocks[&0], &[]);
 
-        let mut deopt_blocks: Vec<(u32, Block)> = Vec::new();
         let mut lowerer = Lowerer {
             b: &mut b,
             oa,
@@ -641,7 +671,7 @@ fn compile_leaf_function(
             str_buf_offset: 0,
             callee_str_buf_base: plan.str_buf_slots.len(),
             ip_blocks: &ip_blocks,
-            exit_blocks: &empty_exits,
+            exit_blocks: &cold_exit_blocks,
             ctx_ptr,
             countdown: Some(countdown),
             self_ref: None,
@@ -653,6 +683,7 @@ fn compile_leaf_function(
             builtin_intrinsics: &plan.builtin_intrinsics,
             ret_ty: plan.ret_ty,
             ret_widen_float: plan.ret_widen_float,
+            param_count: plan.param_tys.len(),
             is_recursive: false,
             deopt_override: None,
             return_join_block: None,
@@ -833,6 +864,7 @@ fn compile_recursive_function(
             builtin_intrinsics: &plan.builtin_intrinsics,
             ret_ty: plan.ret_ty,
             ret_widen_float: plan.ret_widen_float,
+            param_count: plan.param_tys.len(),
             is_recursive: true,
             deopt_override: None,
             return_join_block: None,
@@ -1059,6 +1091,7 @@ struct Lowerer<'a, 'b> {
     builtin_intrinsics: &'a [BuiltinIntrinsicSite],
     ret_ty: Option<ValTy>,
     ret_widen_float: bool,
+    param_count: usize,
     is_recursive: bool,
     deopt_override: Option<usize>,
     return_join_block: Option<Block>,
@@ -1315,25 +1348,34 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         )
     }
 
-    fn emit_obj_get(&mut self, deopt_ip: usize, obj_ptr: Value, acc: PropAccess) -> Value {
+    fn emit_obj_get(&mut self, deopt_ip: usize, obj_ptr: Value, acc: PropAccess) -> Option<Value> {
         let fref = match acc.ty {
-            ScalarTy::Int => self.helpers.obj_get_int,
-            ScalarTy::Float => self.helpers.obj_get_float,
-            ScalarTy::Bool => self.helpers.obj_get_bool,
+            ValTy::Scalar(ScalarTy::Int) => self.helpers.obj_get_int,
+            ValTy::Scalar(ScalarTy::Float) => self.helpers.obj_get_float,
+            ValTy::Scalar(ScalarTy::Bool) => self.helpers.obj_get_bool,
+            ValTy::Str => self.helpers.obj_get_str,
+            _ => return None,
         };
         let cid = self.load_class_id(acc.class_slot);
         let slot = self.b.ins().iconst(types::I32, acc.slot as i64);
         let call = self.b.ins().call(fref, &[obj_ptr, cid, slot, self.ctx_ptr]);
         let val = self.b.inst_results(call)[0];
         self.check_ctx_status(deopt_ip);
-        val
+        Some(val)
     }
 
-    fn emit_obj_set(&mut self, deopt_ip: usize, obj_ptr: Value, acc: PropAccess, val: Value) {
+    fn emit_obj_set(
+        &mut self,
+        deopt_ip: usize,
+        obj_ptr: Value,
+        acc: PropAccess,
+        val: Value,
+    ) -> Option<()> {
         let fref = match acc.ty {
-            ScalarTy::Int => self.helpers.obj_set_int,
-            ScalarTy::Float => self.helpers.obj_set_float,
-            ScalarTy::Bool => self.helpers.obj_set_bool,
+            ValTy::Scalar(ScalarTy::Int) => self.helpers.obj_set_int,
+            ValTy::Scalar(ScalarTy::Float) => self.helpers.obj_set_float,
+            ValTy::Scalar(ScalarTy::Bool) => self.helpers.obj_set_bool,
+            _ => return None,
         };
         let cid = self.load_class_id(acc.class_slot);
         let slot = self.b.ins().iconst(types::I32, acc.slot as i64);
@@ -1341,6 +1383,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let rc = self.b.inst_results(call)[0];
         let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
         self.guard_zero(deopt_ip, failed);
+        Some(())
     }
 
     fn emit_obj_add_int(&mut self, deopt_ip: usize, obj_ptr: Value, acc: PropAccess, delta: Value) {
@@ -1765,7 +1808,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
         self.b.ins().jump(c_blocks[&0], &[]);
 
-        let empty_exits = HashMap::new();
+        let mut child_exits = HashMap::new();
+        for &cold_ip in &c_plan.cold_deopts {
+            let dblk = self.deopt_block(deopt_ip);
+            child_exits.insert(cold_ip as u32, dblk);
+        }
         let mut child = Lowerer {
             b: self.b,
             oa: c_oa,
@@ -1780,7 +1827,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             str_buf_offset: c_buf_base,
             callee_str_buf_base: c_buf_base + c_plan.str_buf_slots.len(),
             ip_blocks: &c_blocks,
-            exit_blocks: &empty_exits,
+            exit_blocks: &child_exits,
             ctx_ptr: self.ctx_ptr,
             countdown: None,
             self_ref: None,
@@ -1792,6 +1839,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             builtin_intrinsics: &c_plan.builtin_intrinsics,
             ret_ty: c_plan.ret_ty,
             ret_widen_float: c_plan.ret_widen_float,
+            param_count: c_plan.param_tys.len(),
             is_recursive: false,
             deopt_override: Some(deopt_ip),
             return_join_block: Some(join_blk),
@@ -1980,36 +2028,38 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
                 FetchObjR => {
                     let acc = *site.prop_accesses.get(&mip)?;
-                    let v = self.emit_obj_get(deopt_ip, obj_ptr, acc);
+                    let v = self.emit_obj_get(deopt_ip, obj_ptr, acc)?;
                     write_m(self, mop.result, v)?;
                 }
                 AssignObj => {
                     let acc = *site.prop_accesses.get(&mip)?;
                     let (v, _) = read_m(self, m_oa.ops[mip + 1].op1)?;
-                    self.emit_obj_set(deopt_ip, obj_ptr, acc, v);
+                    self.emit_obj_set(deopt_ip, obj_ptr, acc, v)?;
                 }
                 AssignObjOp => {
                     let acc = *site.prop_accesses.get(&mip)?;
+                    let acc_scalar = acc.ty.as_scalar()?;
                     let (rhs, rhs_ty) = read_m(self, m_oa.ops[mip + 1].op1)?;
                     let bin = opcode_from_ext(mop.ext);
-                    if bin == Add && acc.ty == ScalarTy::Int && rhs_ty == ScalarTy::Int {
+                    if bin == Add && acc_scalar == ScalarTy::Int && rhs_ty == ScalarTy::Int {
                         self.emit_obj_add_int(deopt_ip, obj_ptr, acc, rhs);
                     } else {
-                        let cur = self.emit_obj_get(deopt_ip, obj_ptr, acc);
+                        let cur = self.emit_obj_get(deopt_ip, obj_ptr, acc)?;
                         let (next, _) =
-                            self.lower_binary(deopt_ip, bin, cur, acc.ty, rhs, rhs_ty)?;
-                        self.emit_obj_set(deopt_ip, obj_ptr, acc, next);
+                            self.lower_binary(deopt_ip, bin, cur, acc_scalar, rhs, rhs_ty)?;
+                        self.emit_obj_set(deopt_ip, obj_ptr, acc, next)?;
                     }
                 }
                 PreIncObj | PostIncObj | PreDecObj | PostDecObj => {
                     let acc = *site.prop_accesses.get(&mip)?;
+                    let acc_scalar = acc.ty.as_scalar()?;
                     let inc = matches!(mop.code, PreIncObj | PostIncObj);
-                    if mop.result.is_unused() && acc.ty == ScalarTy::Int {
+                    if mop.result.is_unused() && acc_scalar == ScalarTy::Int {
                         let delta = self.b.ins().iconst(types::I64, if inc { 1 } else { -1 });
                         self.emit_obj_add_int(deopt_ip, obj_ptr, acc, delta);
                     } else {
-                        let cur = self.emit_obj_get(deopt_ip, obj_ptr, acc);
-                        let next = match acc.ty {
+                        let cur = self.emit_obj_get(deopt_ip, obj_ptr, acc)?;
+                        let next = match acc_scalar {
                             ScalarTy::Int => {
                                 let one = self.b.ins().iconst(types::I64, 1);
                                 let (r, of) = if inc {
@@ -2030,7 +2080,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                             }
                             ScalarTy::Bool => return None,
                         };
-                        self.emit_obj_set(deopt_ip, obj_ptr, acc, next);
+                        self.emit_obj_set(deopt_ip, obj_ptr, acc, next)?;
                         let res = if matches!(mop.code, PreIncObj | PreDecObj) {
                             next
                         } else {
@@ -2082,6 +2132,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     }
                     _ => None,
                 }
+            }
+            BuiltinArg::Prop {
+                prop_ip, obj_op, ..
+            } => {
+                let acc = *self.prop_accesses.get(&prop_ip)?;
+                let obj_ptr = self.read_obj_ptr(obj_op)?;
+                Some((self.emit_obj_get(deopt_ip, obj_ptr, acc)?, acc.ty))
             }
         }
     }
@@ -2297,6 +2354,39 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.check_ctx_status(deopt_ip);
                 res
             }
+            Strspn | Strcspn => {
+                let (_, arg0, _) = site.arg_ops[0];
+                let (_, arg1, _) = site.arg_ops[1];
+                let (p0, _) = self.read_builtin_arg(deopt_ip, arg0)?;
+                let (p1, _) = self.read_builtin_arg(deopt_ip, arg1)?;
+                let offset = if site.arg_ops.len() == 3 {
+                    let (_, arg2, _) = site.arg_ops[2];
+                    let (v, _) = self.read_builtin_scalar(deopt_ip, arg2)?;
+                    v
+                } else {
+                    self.b.ins().iconst(types::I64, 0)
+                };
+                let fref = if site.kind == Strspn {
+                    self.helpers.str_spn
+                } else {
+                    self.helpers.str_cspn
+                };
+                let call = self.b.ins().call(fref, &[p0, p1, offset]);
+                self.b.inst_results(call)[0]
+            }
+            SubstrCount => {
+                let (_, arg0, _) = site.arg_ops[0];
+                let (_, arg1, _) = site.arg_ops[1];
+                let (p0, _) = self.read_builtin_arg(deopt_ip, arg0)?;
+                let (p1, _) = self.read_builtin_arg(deopt_ip, arg1)?;
+                let call = self
+                    .b
+                    .ins()
+                    .call(self.helpers.substr_count, &[p0, p1, self.ctx_ptr]);
+                let res = self.b.inst_results(call)[0];
+                self.check_ctx_status(deopt_ip);
+                res
+            }
         };
 
         self.write_operand(call_result, res)?;
@@ -2341,12 +2431,20 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 ips.push(bi.init_ip);
                 for &(sip, arg, _) in &bi.arg_ops {
                     ips.push(sip);
-                    if let BuiltinArg::Dim {
-                        begin_ip, dim_ip, ..
-                    } = arg
-                    {
-                        ips.push(begin_ip);
-                        ips.push(dim_ip);
+                    match arg {
+                        BuiltinArg::Dim {
+                            begin_ip, dim_ip, ..
+                        } => {
+                            ips.push(begin_ip);
+                            ips.push(dim_ip);
+                        }
+                        BuiltinArg::Prop {
+                            begin_ip, prop_ip, ..
+                        } => {
+                            ips.push(begin_ip);
+                            ips.push(prop_ip);
+                        }
+                        BuiltinArg::Direct(_) => {}
                     }
                 }
                 ips
@@ -2407,7 +2505,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     fn lower_op(&mut self, ip: usize, op: &Op) -> Option<bool> {
         use Opcode::*;
         match op.code {
-            Nop | Free | OpData | Recv | RecvInit => Some(false),
+            Nop | Free | OpData | Recv => Some(false),
+            RecvInit => {
+                if let Operand::Cv(i) = op.result
+                    && (i as usize) >= self.param_count
+                {
+                    let (v, vt) = self.read_val(op.op2)?;
+                    self.write_val_cow(ip, op.result, v, vt)?;
+                }
+                Some(false)
+            }
             FeResetR => {
                 let Operand::Tmp(iter_slot) = op.result else {
                     return None;
@@ -2586,41 +2693,43 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             FetchObjR => {
                 let acc = *self.prop_accesses.get(&ip)?;
                 let obj_ptr = self.read_obj_ptr(op.op1)?;
-                let v = self.emit_obj_get(ip, obj_ptr, acc);
-                self.write_operand(op.result, v)?;
+                let v = self.emit_obj_get(ip, obj_ptr, acc)?;
+                self.write_val_cow(ip, op.result, v, acc.ty)?;
                 Some(false)
             }
             AssignObj => {
                 let acc = *self.prop_accesses.get(&ip)?;
                 let obj_ptr = self.read_obj_ptr(op.op1)?;
                 let (v, _) = self.read_scalar(self.oa.ops[ip + 1].op1)?;
-                self.emit_obj_set(ip, obj_ptr, acc, v);
+                self.emit_obj_set(ip, obj_ptr, acc, v)?;
                 Some(false)
             }
             AssignObjOp => {
                 let acc = *self.prop_accesses.get(&ip)?;
+                let acc_scalar = acc.ty.as_scalar()?;
                 let obj_ptr = self.read_obj_ptr(op.op1)?;
                 let (rhs, rhs_ty) = self.read_scalar(self.oa.ops[ip + 1].op1)?;
                 let bin = opcode_from_ext(op.ext);
-                if bin == Add && acc.ty == ScalarTy::Int && rhs_ty == ScalarTy::Int {
+                if bin == Add && acc_scalar == ScalarTy::Int && rhs_ty == ScalarTy::Int {
                     self.emit_obj_add_int(ip, obj_ptr, acc, rhs);
                 } else {
-                    let cur = self.emit_obj_get(ip, obj_ptr, acc);
-                    let (next, _) = self.lower_binary(ip, bin, cur, acc.ty, rhs, rhs_ty)?;
-                    self.emit_obj_set(ip, obj_ptr, acc, next);
+                    let cur = self.emit_obj_get(ip, obj_ptr, acc)?;
+                    let (next, _) = self.lower_binary(ip, bin, cur, acc_scalar, rhs, rhs_ty)?;
+                    self.emit_obj_set(ip, obj_ptr, acc, next)?;
                 }
                 Some(false)
             }
             PreIncObj | PostIncObj | PreDecObj | PostDecObj => {
                 let acc = *self.prop_accesses.get(&ip)?;
+                let acc_scalar = acc.ty.as_scalar()?;
                 let obj_ptr = self.read_obj_ptr(op.op1)?;
                 let inc = matches!(op.code, PreIncObj | PostIncObj);
-                if op.result.is_unused() && acc.ty == ScalarTy::Int {
+                if op.result.is_unused() && acc_scalar == ScalarTy::Int {
                     let delta = self.b.ins().iconst(types::I64, if inc { 1 } else { -1 });
                     self.emit_obj_add_int(ip, obj_ptr, acc, delta);
                 } else {
-                    let cur = self.emit_obj_get(ip, obj_ptr, acc);
-                    let next = match acc.ty {
+                    let cur = self.emit_obj_get(ip, obj_ptr, acc)?;
+                    let next = match acc_scalar {
                         ScalarTy::Int => {
                             let one = self.b.ins().iconst(types::I64, 1);
                             let (r, of) = if inc {
@@ -2641,7 +2750,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         }
                         ScalarTy::Bool => return None,
                     };
-                    self.emit_obj_set(ip, obj_ptr, acc, next);
+                    self.emit_obj_set(ip, obj_ptr, acc, next)?;
                     let res = if matches!(op.code, PreIncObj | PreDecObj) {
                         next
                     } else {
@@ -2652,11 +2761,20 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 Some(false)
             }
             Add | Sub | Mul | Div | Mod | Sl | Sr | BwAnd | BwOr | BwXor | IsIdentical
-            | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller | IsSmallerOrEqual | Spaceship => {
+            | IsNotIdentical | IsEqual | IsNotEqual | IsSmaller | IsSmallerOrEqual | Spaceship
+            | Case | CaseStrict => {
+                let eff_code = match op.code {
+                    CaseStrict => IsIdentical,
+                    Case => IsEqual,
+                    other => other,
+                };
                 let (a, av) = self.read_val(op.op1)?;
                 let (b, bv) = self.read_val(op.op2)?;
-                let r = if matches!(op.code, IsIdentical | IsNotIdentical)
-                    && (av == ValTy::Str || bv == ValTy::Str)
+                let r = if (matches!(eff_code, IsIdentical | IsNotIdentical)
+                    && (av == ValTy::Str || bv == ValTy::Str))
+                    || (matches!(eff_code, IsEqual | IsNotEqual)
+                        && av == ValTy::Str
+                        && bv == ValTy::Str)
                 {
                     let eq = if av == ValTy::Str && bv == ValTy::Str {
                         let call = self.b.ins().call(self.helpers.str_eq, &[a, b]);
@@ -2664,7 +2782,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     } else {
                         self.b.ins().iconst(types::I8, 0)
                     };
-                    if op.code == IsNotIdentical {
+                    if matches!(eff_code, IsNotIdentical | IsNotEqual) {
                         let one = self.b.ins().iconst(types::I8, 1);
                         self.b.ins().bxor(eq, one)
                     } else {
@@ -2672,7 +2790,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     }
                 } else {
                     let (aty, bty) = (av.as_scalar()?, bv.as_scalar()?);
-                    let (res, _) = self.lower_binary(ip, op.code, a, aty, b, bty)?;
+                    let (res, _) = self.lower_binary(ip, eff_code, a, aty, b, bty)?;
                     res
                 };
                 self.write_operand(op.result, r)?;
