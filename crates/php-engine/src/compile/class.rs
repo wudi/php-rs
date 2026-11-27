@@ -2556,9 +2556,18 @@ impl<'e> Compiler<'e> {
         // parentless class is in the class table before the file runs.
         // A missing parent stays `DECLARE_CLASS` so a preceding
         // `spl_autoload_register()` / `class_alias()` still runs first.
+        // A class or interface declaring its own `__toString()` implicitly
+        // implements `Stringable` (`ce->num_interfaces > 0`), which also
+        // disables early binding (traits cannot implement interfaces).
+        let has_implicit_stringable = c.kind != ClassKind::Trait
+            && decl
+                .methods
+                .iter()
+                .any(|m| m.name.as_bytes().eq_ignore_ascii_case(b"__tostring"));
         let can_early_bind = toplevel
             && interfaces.is_empty()
             && traits.is_empty()
+            && !has_implicit_stringable
             && c.kind != ClassKind::Enum
             && !self.is_eval
             && !self.has_deferred_hook_variance(&decl)
