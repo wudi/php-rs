@@ -59,6 +59,8 @@ pub struct ServeConfig {
     pub max_body: usize,
     pub max_requests: Option<u64>,
     pub health_path: Option<String>,
+    pub shared_store: bool,
+    pub shared_store_mb: usize,
     pub quiet: bool,
     pub ini: Vec<(String, String)>,
 }
@@ -78,6 +80,8 @@ impl Default for ServeConfig {
             max_body: DEFAULT_MAX_BODY_BYTES,
             max_requests: None,
             health_path: None,
+            shared_store: true,
+            shared_store_mb: 64,
             quiet: false,
             ini: Vec::new(),
         }
@@ -118,6 +122,8 @@ fn print_usage() {
                --max-body <bytes>         Max HTTP request body bytes (default: 16777216)\n  \
                --max-requests <N>         Gracefully exit after serving N requests\n  \
                --health <path>            Zero-VM JSON health/metrics endpoint (e.g. /__health)\n  \
+               --shared-store-mb <MB>     Cross-worker shared memory store limit in MiB (default: 64)\n  \
+               --no-shared-store          Disable cross-worker shared memory store (phprs_shared_*)\n  \
            -q, --quiet                    Disable per-request access logs\n  \
            -h, --help                     Show this help message"
     );
@@ -222,6 +228,22 @@ fn run_cli(args: &[String], ini: Vec<(String, String)>) -> ExitCode {
                 cfg.health_path = Some(next_val(&mut i, a)?);
                 Ok(())
             }
+            "--shared-store-mb" => {
+                let raw = next_val(&mut i, a)?;
+                let mb: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --shared-store-mb value: '{raw}'"))?;
+                if mb == 0 {
+                    return Err("--shared-store-mb must be >= 1".to_string());
+                }
+                cfg.shared_store = true;
+                cfg.shared_store_mb = mb;
+                Ok(())
+            }
+            "--no-shared-store" => {
+                cfg.shared_store = false;
+                Ok(())
+            }
             "-q" | "--quiet" => {
                 cfg.quiet = true;
                 Ok(())
@@ -254,6 +276,12 @@ fn run_cli(args: &[String], ini: Vec<(String, String)>) -> ExitCode {
     if let Err(err) = crate::configure_preload(preload_opt.as_deref(), preload_stats) {
         eprintln!("PHP Fatal error: {err}");
         return ExitCode::from(1);
+    }
+    if cfg.shared_store {
+        if let Err(err) = crate::configure_shared_store(true, Some(cfg.shared_store_mb)) {
+            eprintln!("PHP Fatal error: {err}");
+            return ExitCode::from(1);
+        }
     }
 
     if !cfg.docroot.is_dir() {
@@ -610,6 +638,7 @@ struct SharedState {
     ini: Vec<(String, String)>,
     keep_alive_timeout_secs: u64,
     health_path: Option<Vec<u8>>,
+    shared_store: Option<Arc<php_engine::shared_store::SharedStore>>,
     quiet: bool,
     started_at: Instant,
     workers: usize,
@@ -721,6 +750,18 @@ impl AppServer {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| r.clone())
         });
+        let shared_store = if cfg.shared_store {
+            Some(crate::shared_store().unwrap_or_else(|| {
+                Arc::new(php_engine::shared_store::SharedStore::new(
+                    php_engine::shared_store::SharedStoreConfig {
+                        max_bytes: cfg.shared_store_mb.saturating_mul(1024 * 1024),
+                        ..Default::default()
+                    },
+                ))
+            }))
+        } else {
+            None
+        };
         let shared = Arc::new(SharedState {
             host,
             port: local_addr.port(),
@@ -729,6 +770,7 @@ impl AppServer {
             ini: cfg.ini.clone(),
             keep_alive_timeout_secs: cfg.keep_alive_timeout.as_secs(),
             health_path: cfg.health_path.as_ref().map(|s| s.as_bytes().to_vec()),
+            shared_store,
             quiet: cfg.quiet,
             started_at: Instant::now(),
             workers: cfg.workers,
@@ -1168,13 +1210,24 @@ fn try_fast_path(
         if matches!(req.method.as_str(), "GET" | "HEAD")
             && req.vpath.as_deref() == Some(health.as_slice())
         {
+            let shared_json = match &shared.shared_store {
+                Some(store) => {
+                    let st = store.stats();
+                    format!(
+                        ",\"shared_store\":{{\"entries\":{},\"bytes\":{},\"hits\":{},\"misses\":{}}}",
+                        st.entries, st.bytes, st.hits, st.misses
+                    )
+                }
+                None => String::new(),
+            };
             let body = format!(
-                "{{\"status\":\"ok\",\"workers\":{},\"requests\":{},\"active_connections\":{},\"keep_alive_reuses\":{},\"uptime_ms\":{}}}",
+                "{{\"status\":\"ok\",\"workers\":{},\"requests\":{},\"active_connections\":{},\"keep_alive_reuses\":{},\"uptime_ms\":{}{}}}",
                 shared.workers,
                 shared.requests_served.load(Ordering::Relaxed),
                 active_conns,
                 shared.keep_alive_reuses.load(Ordering::Relaxed),
-                shared.started_at.elapsed().as_millis()
+                shared.started_at.elapsed().as_millis(),
+                shared_json
             );
             return Some(format_raw_response(
                 req.protocol,
@@ -1351,6 +1404,9 @@ fn build_request_vm(
     path_info: Option<&[u8]>,
 ) -> Vm {
     let mut vm = build_vm(shared.ini.clone(), "cli-server");
+    if let Some(store) = &shared.shared_store {
+        vm.set_shared_store(store.clone());
+    }
     if vm.ini_on(b"expose_php") {
         vm.headers.push(
             format!(

@@ -24,6 +24,7 @@ pub mod preload;
 pub mod ps_title;
 pub mod resource;
 pub mod sandbox;
+pub mod shared_store;
 mod source_cache;
 pub mod symbol_index;
 pub mod timer;

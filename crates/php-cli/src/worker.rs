@@ -169,6 +169,7 @@ pub(crate) fn build_vm_for(job: &Job, sapi: &'static str) -> php_engine::Vm {
     crate::load_ini(&mut vm);
     crate::load_symbol_index(&mut vm);
     crate::load_sandbox(&mut vm);
+    crate::load_shared_store(&mut vm);
     crate::apply_jit_config(&mut vm);
     vm.argv = job.argv.iter().map(|a| ZStr::from(a.as_str())).collect();
     // Zend applies ini values in registration order, not in `-d` order:

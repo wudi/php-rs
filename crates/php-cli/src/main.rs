@@ -68,6 +68,10 @@ fn main() -> ExitCode {
         eprintln!("PHP Fatal error: {error}");
         return ExitCode::from(1);
     }
+    if let Err(error) = php_cli::configure_shared_store(cli.shared_store, cli.shared_store_mb) {
+        eprintln!("PHP Fatal error: {error}");
+        return ExitCode::from(1);
+    }
     php_cli::configure_jit(cli.no_jit, cli.jit_stats);
     let startup_ini: Vec<_> = seq
         .iter()

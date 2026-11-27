@@ -512,6 +512,8 @@ pub struct Vm {
     pub prx_bundle: Option<std::sync::Arc<crate::bundle::PrxBundle>>,
     /// Optional package-level capability security sandbox policy.
     pub sandbox: Option<std::sync::Arc<crate::sandbox::SandboxPolicy>>,
+    /// Optional process-shared cross-worker native memory store (`phprs_shared_*`).
+    pub shared_store: Option<std::sync::Arc<crate::shared_store::SharedStore>>,
     /// Per-`FileId` state for `symbol_index`: 0 = unloaded, 1 = loading,
     /// 2 = loaded, 3 = failed.
     pub(crate) index_file_state: Vec<u8>,
@@ -611,7 +613,9 @@ impl crate::compile::CompileEnv for Env<'_> {
             || crate::builtins::classes::is_builtin_class(self.vm, lcname)
     }
     fn function_exists(&self, lcname: &[u8]) -> bool {
-        self.vm.functions.contains_key(lcname) || self.vm.builtin_fns.contains_key(lcname)
+        self.vm.functions.contains_key(lcname)
+            || self.vm.builtin_fns.contains_key(lcname)
+            || (self.vm.shared_store.is_some() && crate::shared_store::is_shared_fn(lcname))
     }
     fn function_is_builtin(&self, lcname: &[u8]) -> bool {
         // Dedicated opcodes implement bundled PHP semantics, not arbitrary
@@ -630,7 +634,10 @@ impl crate::compile::CompileEnv for Env<'_> {
                 f.body,
                 crate::func::FuncBody::Builtin(_) | crate::func::FuncBody::Native(_)
             ),
-            None => self.vm.builtin_fns.contains_key(lcname),
+            None => {
+                self.vm.builtin_fns.contains_key(lcname)
+                    || (self.vm.shared_store.is_some() && crate::shared_store::is_shared_fn(lcname))
+            }
         }
     }
     fn function_location(&self, lcname: &[u8]) -> Option<(ZStr, u32)> {
@@ -844,6 +851,7 @@ impl Vm {
             symbol_index: None,
             prx_bundle: None,
             sandbox: None,
+            shared_store: None,
             index_file_state: Vec::new(),
             index_eager_done: false,
             nested_ret: Zval::Null,
@@ -947,6 +955,10 @@ impl Vm {
         self.sandbox = Some(policy);
     }
 
+    pub fn set_shared_store(&mut self, store: std::sync::Arc<crate::shared_store::SharedStore>) {
+        self.shared_store = Some(store);
+    }
+
     /// Get this VM's state for a loaded module. The returned handle can be
     /// cloned before callback reentry; shutdown invalidates all retained values.
     pub fn extension_state(
@@ -991,6 +1003,13 @@ impl Vm {
             // first call does not show up in memory_get_usage()
             let _persistent = crate::mem::pause();
             let f = crate::builtins::stubs::make_builtin_func(self, key, handler);
+            self.functions.insert(ZStr::new(key.to_vec()), f.clone());
+            return Some(f);
+        }
+        if self.shared_store.is_some()
+            && let Some(f) = crate::shared_store::make_shared_func(key)
+        {
+            let _persistent = crate::mem::pause();
             self.functions.insert(ZStr::new(key.to_vec()), f.clone());
             return Some(f);
         }

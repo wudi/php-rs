@@ -23,6 +23,10 @@ static SYMBOL_INDEX: std::sync::OnceLock<std::sync::Arc<php_engine::symbol_index
 static SANDBOX_POLICY: std::sync::OnceLock<std::sync::Arc<php_engine::sandbox::SandboxPolicy>> =
     std::sync::OnceLock::new();
 
+// Process-wide cross-worker native shared memory store (`phprs_shared_*`).
+static SHARED_STORE: std::sync::OnceLock<std::sync::Arc<php_engine::shared_store::SharedStore>> =
+    std::sync::OnceLock::new();
+
 // Process-wide JIT override from CLI (`--no-jit`, `--jit-stats`).
 static JIT_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static JIT_STATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -109,6 +113,7 @@ pub(crate) fn prepare_preload(
         load_ini(&mut boot);
         load_symbol_index(&mut boot);
         load_sandbox(&mut boot);
+        load_shared_store(&mut boot);
         apply_jit_config(&mut boot);
         php_engine::builtins::errfuncs::startup_ini_finish(&mut boot);
         boot.capture_output();
@@ -219,6 +224,47 @@ pub(crate) fn load_sandbox(vm: &mut php_engine::Vm) {
     }
 }
 
+pub fn configure_shared_store(enabled: bool, max_mb: Option<usize>) -> Result<(), String> {
+    let env_enabled = std::env::var("PHPRS_SHARED_STORE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let env_mb = match std::env::var("PHPRS_SHARED_STORE_MB") {
+        Ok(raw) if !raw.is_empty() => {
+            let mb: usize = raw
+                .parse()
+                .map_err(|_| format!("invalid PHPRS_SHARED_STORE_MB value: '{raw}'"))?;
+            Some(mb)
+        }
+        _ => None,
+    };
+    let effective_mb = max_mb.or(env_mb);
+    if !enabled && !env_enabled && effective_mb.is_none() {
+        return Ok(());
+    }
+    let mb = effective_mb.unwrap_or(64);
+    if mb == 0 {
+        return Err("shared store memory limit (--shared-store-mb) must be >= 1 MiB".to_string());
+    }
+    let cfg = php_engine::shared_store::SharedStoreConfig {
+        max_bytes: mb.saturating_mul(1024 * 1024),
+        ..Default::default()
+    };
+    let _ = SHARED_STORE.set(std::sync::Arc::new(
+        php_engine::shared_store::SharedStore::new(cfg),
+    ));
+    Ok(())
+}
+
+pub fn shared_store() -> Option<std::sync::Arc<php_engine::shared_store::SharedStore>> {
+    SHARED_STORE.get().cloned()
+}
+
+pub(crate) fn load_shared_store(vm: &mut php_engine::Vm) {
+    if let Some(store) = SHARED_STORE.get() {
+        vm.set_shared_store(store.clone());
+    }
+}
+
 pub fn configure_symbol_index(explicit: Option<&str>) -> Result<(), String> {
     let path = match explicit {
         Some(p) if !p.is_empty() => p.to_string(),
@@ -316,6 +362,7 @@ pub fn build_vm(ini: &[(String, String)]) -> php_engine::Vm {
     load_ini(&mut vm);
     load_symbol_index(&mut vm);
     load_sandbox(&mut vm);
+    load_shared_store(&mut vm);
     apply_jit_config(&mut vm);
     // Zend applies ini values in registration order, not in `-d` order:
     // max_memory_limit is registered just before memory_limit and caps it,

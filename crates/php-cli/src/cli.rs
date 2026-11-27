@@ -175,6 +175,14 @@ pub struct Cli {
     #[arg(long = "policy", value_name = "file")]
     pub policy: Option<String>,
 
+    /// Enable process-shared cross-worker native memory store (phprs_shared_*)
+    #[arg(long = "shared-store", action = ArgAction::SetTrue)]
+    pub shared_store: bool,
+
+    /// Shared memory store budget in MiB (implies --shared-store, default: 64)
+    #[arg(long = "shared-store-mb", value_name = "MB")]
+    pub shared_store_mb: Option<usize>,
+
     /// Disable the built-in Cranelift Tier-1 native JIT compiler
     #[arg(long = "no-jit", action = ArgAction::SetTrue)]
     pub no_jit: bool,
