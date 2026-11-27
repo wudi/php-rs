@@ -5381,6 +5381,29 @@ and 284 HTTP comparisons.
 Linux passes the same five focused comparisons, exact heap trace and 284
 HTTP comparisons with the optimized build.
 
+Checkpoint 76 gives the main PHP serializer an owned byte buffer and gives
+its array snapshots explicit allocation owners. JSON and serialization share
+the same byte output operations. The public Rust sequence encoder and
+`ser_value` still accept a `Vec<u8>`. Snapshot growth, reference handling and
+callback order remain tied to the existing operations.
+
+In the no-allocator-hook experiment, a round trip through a 5000-integer
+array now differs by 48 live bytes and 68 peak bytes during serialization.
+The previous peak gap was 401252 bytes. The separate unserialize peak gap
+remains 147696 bytes. The ten finite memory comparisons match the reference
+again, and the normal allocation hook is registered in the working tree.
+
+The normal macOS heap trace matches the preceding build. All 12 focused
+cases match PHP in both modes, including references, binary data and a
+suspended serialization callback. The 169 pinned PHPT verdicts match exactly
+(168 passed, one skipped). Seven alternating trials of 1000 serializations
+of 4096 integers with JIT disabled move the median from 98.766 to 78.559 ms.
+macOS passes 350 heap-shadow tests, formatting, 1140 CLI differential cases
+and 284 HTTP comparisons.
+
+Linux passes the same 12 focused cases, exact normal heap trace and 284
+HTTP comparisons with the optimized build.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

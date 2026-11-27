@@ -180,6 +180,44 @@ impl ByteBuffer {
     }
 }
 
+/// Shared encoder operations for an owned PHP buffer and raw Rust Vec APIs.
+pub(crate) trait ByteOutput: Deref<Target = [u8]> {
+    fn push(&mut self, byte: u8);
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+    fn reserve(&mut self, additional: usize);
+    fn truncate(&mut self, len: usize);
+}
+
+impl ByteOutput for Vec<u8> {
+    fn push(&mut self, byte: u8) {
+        Vec::push(self, byte);
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Vec::extend_from_slice(self, bytes);
+    }
+    fn reserve(&mut self, additional: usize) {
+        Vec::reserve(self, additional);
+    }
+    fn truncate(&mut self, len: usize) {
+        Vec::truncate(self, len);
+    }
+}
+
+impl ByteOutput for ByteBuffer {
+    fn push(&mut self, byte: u8) {
+        ByteBuffer::push(self, byte);
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        ByteBuffer::extend_from_slice(self, bytes);
+    }
+    fn reserve(&mut self, additional: usize) {
+        ByteBuffer::reserve(self, additional);
+    }
+    fn truncate(&mut self, len: usize) {
+        ByteBuffer::truncate(self, len);
+    }
+}
+
 impl Drop for ByteBuffer {
     fn drop(&mut self) {
         let bytes = std::mem::take(&mut self.bytes);

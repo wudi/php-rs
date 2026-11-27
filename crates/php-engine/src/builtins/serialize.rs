@@ -10,6 +10,7 @@
 
 use crate::args::Arguments as CallArgs;
 use crate::array::{ArrayHandle, BoxArray};
+use crate::byte_buffer::{ByteBuffer, ByteOutput};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -97,7 +98,7 @@ pub fn is_serializable_impl(ce: &ClassEntry) -> bool {
 }
 
 /// `C:<len>:"<name>":<datalen>:{<payload>}` for a `ce->serialize` handler.
-fn ser_c_payload(buf: &mut Vec<u8>, name: &[u8], payload: &[u8]) {
+fn ser_c_payload(buf: &mut impl ByteOutput, name: &[u8], payload: &[u8]) {
     buf.extend_from_slice(b"C:");
     buf.extend_from_slice(itoa::Buffer::new().format(name.len()).as_bytes());
     buf.extend_from_slice(b":\"");
@@ -169,13 +170,13 @@ fn add_var_hash(st: &RefCell<SerState>, v: &Zval) -> i64 {
     0
 }
 
-fn ser_long(buf: &mut Vec<u8>, l: i64) {
+fn ser_long(buf: &mut impl ByteOutput, l: i64) {
     buf.extend_from_slice(b"i:");
     buf.extend_from_slice(itoa::Buffer::new().format(l).as_bytes());
     buf.push(b';');
 }
 
-fn ser_string(buf: &mut Vec<u8>, s: &[u8]) {
+fn ser_string(buf: &mut impl ByteOutput, s: &[u8]) {
     buf.extend_from_slice(b"s:");
     buf.extend_from_slice(itoa::Buffer::new().format(s.len()).as_bytes());
     buf.extend_from_slice(b":\"");
@@ -183,7 +184,7 @@ fn ser_string(buf: &mut Vec<u8>, s: &[u8]) {
     buf.extend_from_slice(b"\";");
 }
 
-fn ser_key(buf: &mut Vec<u8>, k: &Key) {
+fn ser_key(buf: &mut impl ByteOutput, k: &Key) {
     match k {
         Key::Int(i) => ser_long(buf, *i),
         Key::Str(s) => ser_string(buf, s),
@@ -191,7 +192,7 @@ fn ser_key(buf: &mut Vec<u8>, k: &Key) {
 }
 
 /// `php_var_serialize_class_name`; returns whether it is an incomplete class.
-fn ser_class_name(buf: &mut Vec<u8>, o: &ZObj) -> bool {
+fn ser_class_name(buf: &mut impl ByteOutput, o: &ZObj) -> bool {
     let (name, inc) = if is_incomplete(o.ce()) {
         (
             incomplete_class_name(o).unwrap_or_else(|| ZStr::from_slice(INCOMPLETE_CLASS)),
@@ -223,7 +224,7 @@ fn is_single_ref(v: &Zval) -> bool {
 
 fn ser_nested(
     vm: &mut Vm,
-    buf: &mut Vec<u8>,
+    buf: &mut impl ByteOutput,
     entries: &[(Key, Zval)],
     count: usize,
     mut incomplete: bool,
@@ -256,7 +257,7 @@ fn ser_nested(
     buf.push(b'}');
 }
 
-fn ser_intern(vm: &mut Vm, buf: &mut Vec<u8>, v: &Zval, st: &RefCell<SerState>) {
+fn ser_intern(vm: &mut Vm, buf: &mut impl ByteOutput, v: &Zval, st: &RefCell<SerState>) {
     if vm.exception.is_some() {
         return;
     }
@@ -295,10 +296,7 @@ fn ser_intern(vm: &mut Vm, buf: &mut Vec<u8>, v: &Zval, st: &RefCell<SerState>) 
         Zval::Str(s) => ser_string(buf, s),
         Zval::Arr(a) => {
             buf.extend_from_slice(b"a:");
-            let entries: Vec<(Key, Zval)> = a
-                .iter()
-                .map(|(k, v)| (k.clone(), elem(&v, is_single_ref(&v))))
-                .collect();
+            let entries = a.map_entries_owned(|k, v| (k.clone(), elem(v, is_single_ref(v))));
             ser_nested(vm, buf, &entries, a.len(), false, st, Some(a));
         }
         Zval::Obj(o) => ser_object(vm, buf, o, st),
@@ -308,7 +306,7 @@ fn ser_intern(vm: &mut Vm, buf: &mut Vec<u8>, v: &Zval, st: &RefCell<SerState>) 
     }
 }
 
-fn ser_object(vm: &mut Vm, buf: &mut Vec<u8>, o: &ZObj, st: &RefCell<SerState>) {
+fn ser_object(vm: &mut Vm, buf: &mut impl ByteOutput, o: &ZObj, st: &RefCell<SerState>) {
     let ce = o.ce().clone();
     if ce.flags & cflags::NOT_SERIALIZABLE != 0 {
         vm.throw_error(
@@ -684,13 +682,13 @@ impl SeqUnser {
 
 pub fn serialize_value(vm: &mut Vm, v: &Zval) -> Option<ZStr> {
     let st = ser_init(vm);
-    let mut buf = Vec::new();
+    let mut buf = ByteBuffer::new();
     ser_intern(vm, &mut buf, v, &st);
     ser_destroy(vm);
     if vm.exception.is_some() {
         return None;
     }
-    Some(ZStr::new(buf))
+    Some(ZStr::from_buffer(buf))
 }
 
 fn serialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
