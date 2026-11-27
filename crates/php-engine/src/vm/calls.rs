@@ -1799,7 +1799,7 @@ impl Vm {
                     .and_then(|f| f.oa.as_ref())
                     .is_some_and(|o| o.strict_types);
                 let args = std::mem::take(&mut call.args);
-                let mut f = Frame::new(func.clone(), None);
+                let mut f = Frame::with_buffers(func.clone(), None, Vec::new(), Vec::new());
                 f.flags |= fflags::INTERNAL;
                 if call.dynamic {
                     f.flags |= fflags::DYNAMIC;
@@ -2002,7 +2002,14 @@ impl Vm {
                 // `zend_vm_stack_free_args` runs before `OBJ_RELEASE(call->This)`
                 // (zend_vm_def.h:4145-4152), and Frame drops `this` before `args`
                 let mut call_args = std::mem::take(&mut self.frames[idx].args);
-                crate::vm::gc::suppress_roots(|| call_args.clear());
+                if call_args
+                    .iter()
+                    .any(|v| matches!(v, Zval::Arr(_) | Zval::Obj(_) | Zval::Ref(_)))
+                {
+                    crate::vm::gc::suppress_roots(|| call_args.clear());
+                } else {
+                    call_args.clear();
+                }
                 self.recycle_args(call_args);
                 self.frames.truncate(idx);
                 if let Some(o) = ctor {

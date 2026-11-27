@@ -947,8 +947,8 @@ fn append_i64_decimal(dst: &mut Vec<u8>, val: i64) {
 
 /// Fetch the stable `*mut Vec<u8>` pointer for owned buffer slot `buf_id` in `ctx.str_pool`.
 pub unsafe extern "C" fn phprs_jit_str_buf_ptr(buf_id: u32, ctx: *mut JitCtx) -> *mut Vec<u8> {
-    // SAFETY: `ctx.str_pool` points to a live `JitStrPool` with `buf_id < bufs.len()`.
-    unsafe { (*(*ctx).str_pool).buf_ptr(buf_id as usize) }
+    // SAFETY: `ctx.str_pool` points to a live `ScopedStrPool` with `buf_id < init_len`.
+    unsafe { super::JitStrPool::buf_ptr_raw((*ctx).str_pool, buf_id as usize) }
 }
 
 /// Overwrite `dst` with a copy of `src` (handles aliasing `dst == src`; returns 1 on OOM pending).

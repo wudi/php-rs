@@ -110,6 +110,40 @@ fn hash_bytes(b: &[u8]) -> u64 {
     fold_mul(h, 0xe703_7ed1_a0b4_28db)
 }
 
+/// Fast non-cryptographic hasher for internal VM/class/PCRE tables (replaces SipHash-1-3).
+#[derive(Default, Clone, Copy, Debug)]
+pub struct FastBuildHasher;
+
+pub struct FastHasher(u64);
+
+impl std::hash::BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastHasher(0x1319_8a2e_0370_7344)
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        fold_mul(self.0, 0xe703_7ed1_a0b4_28db)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = fold_mul(self.0 ^ hash_bytes(bytes), 0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = fold_mul(self.0 ^ (i as u64), 0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+pub type FastIndexMap<K, V> = indexmap::IndexMap<K, V, FastBuildHasher>;
+
 #[inline]
 fn hash_key(k: &Key) -> u64 {
     match k {

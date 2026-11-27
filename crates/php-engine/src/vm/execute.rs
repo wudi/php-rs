@@ -232,6 +232,10 @@ impl Vm {
 
     fn run_ops(&mut self, fi: usize, oa: &Rc<OpArray>) {
         let ops = &oa.ops;
+        // Hoist TLS address and interrupt flag pointer once per frame so the
+        // hot opcode loop never calls `_tlv_get_addr` per instruction.
+        let pending_cell = crate::mem::vm_pending_cell_ptr();
+        let pcntl_flag = crate::builtins::pcntl::interrupt_flag_ptr();
         // `ZEND_VM_LOOP_INTERRUPT_CHECK` for the execution timer: counting
         // down a local keeps the per-op cost to one predictable branch
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
@@ -239,37 +243,34 @@ impl Vm {
             let ip = self.frames[fi].ip as usize;
             let op = &ops[ip];
             // Usually the current location is just this op array and the
-            // previous ip. Save only exceptional overrides before dispatch;
-            // materialize the filename/line on the rare OOM path. Walking the
-            // frame stack and cloning a filename on every opcode is needless.
-            let location_override = if self.const_expr_loc.is_some()
-                || (self.main_finished && self.frames[fi].flags & fflags::MAIN != 0)
-            {
+            // previous ip. Only materialize the override on the ultra-rare
+            // const-expr or post-main path.
+            let has_override = self.const_expr_loc.is_some()
+                || (self.main_finished && self.frames[fi].flags & fflags::MAIN != 0);
+            let location_override = if has_override {
                 Some(self.current_location())
             } else {
                 None
             };
-            self.frames[fi].ip = ip as u32 + 1;
+            let next_seq_ip = ip as u32 + 1;
+            self.frames[fi].ip = next_seq_ip;
             // `ZEND_VM_FCALL_INTERRUPT_CHECK` / `ZEND_VM_ENTER_EX`: a PHP
             // call is the next safepoint for an OOM queued by an earlier op
             self.dispatch(fi, op, ip);
-            // the cli-server can run a second script in the same request, so
-            // the main frame is not necessarily frame 0
-            if self.main_finished
-                && self
-                    .frames
-                    .get(fi)
-                    .is_some_and(|f| f.flags & fflags::MAIN != 0)
+            // Fast exit check for frame push/pop or shutdown/main finish.
+            if self.frames.len() != fi + 1
+                || (self.main_finished
+                    && self
+                        .frames
+                        .get(fi)
+                        .is_some_and(|f| f.flags & fflags::MAIN != 0))
             {
                 return;
             }
-            if self.frames.len() != fi + 1 {
-                return;
-            }
-            // zval_ptr_dtor runs a destructor synchronously at the op that
-            // frees the zval, even with an exception pending (it is chained);
-            // ours is queued, so drain it before the pending check
-            if crate::object::dtors_pending() {
+            // Single L1 load covers both queued destructors and memory overflow.
+            // SAFETY: `pending_cell` points to this thread's `COUNTERS[VM_PENDING_I]`.
+            let pending = unsafe { (*pending_cell).get() };
+            if pending != 0 && pending & crate::mem::PENDING_DTORS != 0 {
                 self.run_dtors();
                 if self.exception.is_some()
                     || self.exiting
@@ -291,7 +292,7 @@ impl Vm {
             // `ZEND_VM_ENTER_EX`: the interrupt check runs after every opcode
             // handler; pcntl's dispatcher delivers what its C handler queued
             // (only asynchronous handling sets EG(vm_interrupt))
-            if crate::builtins::pcntl::interrupt_pending() {
+            if unsafe { (*pcntl_flag).load(std::sync::atomic::Ordering::Relaxed) } {
                 crate::builtins::pcntl::dispatch_interrupt(self);
                 if self.exception.is_some()
                     || self.exiting
@@ -301,7 +302,7 @@ impl Vm {
                     return;
                 }
             }
-            if crate::mem::overflow_pending() {
+            if unsafe { (*pending_cell).get() } & crate::mem::PENDING_OVERFLOW != 0 {
                 self.memory_overflow();
                 // Zend's hybrid VM has no interrupt check between ordinary
                 // opcodes: a VM allocation's OOM stays pending until a PHP
@@ -329,23 +330,24 @@ impl Vm {
                 };
                 self.queue_delayed_oom_at(before);
             }
+            let cur_ip = self.frames[fi].ip;
             // `ZEND_VM_SET_OPCODE`: every taken jump checks the interrupt,
             // so a queued OOM is reported before the jump's target runs. A
             // `JMP` to the very next opcode still goes through SET_OPCODE.
             if self.delayed_oom.is_some()
-                && (self.frames[fi].ip != ip as u32 + 1
-                    || matches!(op.code, Opcode::Jmp | Opcode::FastCall))
+                && (cur_ip != next_seq_ip || matches!(op.code, Opcode::Jmp | Opcode::FastCall))
             {
                 self.handle_delayed_oom();
                 return;
             }
-            // Tier-1 Cranelift OSR on taken loop back-edges.
+            // Tier-1 Cranelift OSR on taken loop back-edges: check `cur_ip <= ip`
+            // first so straight-line opcodes pay only one register compare.
             #[cfg(feature = "jit")]
-            if self.jit_enabled
-                && (self.frames[fi].ip as usize) <= ip
+            if cur_ip <= ip as u32
+                && self.jit_enabled
                 && self.frames[fi].flags & fflags::ATTACHED == 0
             {
-                let target_ip = self.frames[fi].ip as usize;
+                let target_ip = cur_ip as usize;
                 if self.try_jit_loop(fi, oa, target_ip, ip) {
                     if self.exception.is_some()
                         || self.exiting

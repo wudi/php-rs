@@ -37,6 +37,7 @@ thread_local! {
             Cell::new(0),         // HARD_TRIED_I
             Cell::new(REF_BASE),  // BASE_I
             Cell::new(CHUNK),     // BASE_REAL_I
+            Cell::new(0),         // VM_PENDING_I
         ]
     };
 }
@@ -79,7 +80,13 @@ const OVERFLOW_I: usize = 10;
 const HARD_TRIED_I: usize = 11;
 const BASE_I: usize = 12;
 const BASE_REAL_I: usize = 13;
-const N: usize = 14;
+const VM_PENDING_I: usize = 14;
+const N: usize = 15;
+
+/// Bitmask flags stored in `COUNTERS[VM_PENDING_I]` so `Vm::run_ops` checks
+/// both queued destructors and memory overflow with a single TLS load per op.
+pub const PENDING_DTORS: usize = 1 << 0;
+pub const PENDING_OVERFLOW: usize = 1 << 1;
 
 const PAGE: usize = 4096;
 const CHUNK: usize = 2 * 1024 * 1024;
@@ -266,6 +273,10 @@ fn record_overflow(tried: usize) {
     // the first failing request is the one Zend reports
     if OVERFLOW.load(Relaxed) == 0 {
         OVERFLOW.store(tried, Relaxed);
+        COUNTERS.with(|c| {
+            let cell = &c[VM_PENDING_I];
+            cell.set(cell.get() | PENDING_OVERFLOW);
+        });
     }
 }
 
@@ -615,12 +626,20 @@ pub fn reset_request() {
     OVERFLOW.store(0, Relaxed);
     HARD_TRIED.store(0, Relaxed);
     LIMIT.store(usize::MAX, Relaxed);
+    COUNTERS.with(|c| {
+        let cell = &c[VM_PENDING_I];
+        cell.set(cell.get() & !PENDING_OVERFLOW);
+    });
 }
 
 /// The size of the request that tripped the limit, once. The soft error is
 /// delayed until the VM leaves the script or starts another PHP call, so the
 /// later opcode that reports it uses the allocator's original location.
 pub fn take_overflow() -> Option<usize> {
+    COUNTERS.with(|c| {
+        let cell = &c[VM_PENDING_I];
+        cell.set(cell.get() & !PENDING_OVERFLOW);
+    });
     match OVERFLOW.swap(0, Relaxed) {
         0 => None,
         n => Some(n),
@@ -630,6 +649,30 @@ pub fn take_overflow() -> Option<usize> {
 #[inline(always)]
 pub fn overflow_pending() -> bool {
     OVERFLOW.load(Relaxed) != 0
+}
+
+#[inline(always)]
+pub fn vm_pending() -> usize {
+    COUNTERS.with(|c| c[VM_PENDING_I].get())
+}
+
+/// Raw pointer to the current thread's `VM_PENDING` cell so `Vm::run_ops` can
+/// hoist the TLS lookup (`_tlv_get_addr`) once per frame instead of per opcode.
+#[inline(always)]
+pub fn vm_pending_cell_ptr() -> *const Cell<usize> {
+    COUNTERS.with(|c| &c[VM_PENDING_I] as *const Cell<usize>)
+}
+
+#[inline]
+pub fn set_dtor_pending(pending: bool) {
+    let _ = COUNTERS.try_with(|c| {
+        let cell = &c[VM_PENDING_I];
+        if pending {
+            cell.set(cell.get() | PENDING_DTORS);
+        } else {
+            cell.set(cell.get() & !PENDING_DTORS);
+        }
+    });
 }
 
 /// The first soft trip, with the file/line and limit captured when it

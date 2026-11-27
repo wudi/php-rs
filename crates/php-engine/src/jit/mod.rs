@@ -245,21 +245,77 @@ impl Default for JitIterBuf {
 ///
 /// Buffer byte storage allocates on the active PHP request heap (outside `mem::pause()`)
 /// so string growth is accounted identically in `memory_get_usage()` and `memory_limit`.
+#[repr(transparent)]
 pub struct JitStrPool {
     pub bufs: [Vec<u8>; MAX_JIT_STR_BUFS],
 }
 
 impl JitStrPool {
-    #[inline]
-    pub fn new(_count: usize) -> Self {
+    #[inline(always)]
+    pub unsafe fn buf_ptr_raw(pool: *mut Self, id: usize) -> *mut Vec<u8> {
+        debug_assert!(id < MAX_JIT_STR_BUFS);
+        unsafe { (pool as *mut Vec<u8>).add(id) }
+    }
+}
+
+/// Stack-owned partial `JitStrPool` that initializes and drops ONLY the first
+/// `init_len` buffers (`0` bytes initialized/dropped when `total_str_bufs == 0`).
+pub struct ScopedStrPool {
+    pool: std::mem::MaybeUninit<JitStrPool>,
+    init_len: usize,
+}
+
+impl ScopedStrPool {
+    #[inline(always)]
+    pub fn new(count: usize) -> Self {
+        debug_assert!(count <= MAX_JIT_STR_BUFS);
+        let mut pool = std::mem::MaybeUninit::<JitStrPool>::uninit();
+        if count > 0 {
+            let base = pool.as_mut_ptr() as *mut Vec<u8>;
+            for i in 0..count {
+                // SAFETY: `count <= MAX_JIT_STR_BUFS` and `JitStrPool` is `#[repr(transparent)]`.
+                unsafe { base.add(i).write(Vec::new()) };
+            }
+        }
         Self {
-            bufs: [const { Vec::new() }; MAX_JIT_STR_BUFS],
+            pool,
+            init_len: count,
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    pub fn as_mut_ptr(&mut self) -> *mut JitStrPool {
+        if self.init_len == 0 {
+            std::ptr::null_mut()
+        } else {
+            self.pool.as_mut_ptr()
+        }
+    }
+
+    #[inline(always)]
+    pub fn buf_mut(&mut self, id: usize) -> &mut Vec<u8> {
+        debug_assert!(id < self.init_len);
+        // SAFETY: `0..self.init_len` were initialized in `new`.
+        unsafe { &mut *(self.pool.as_mut_ptr() as *mut Vec<u8>).add(id) }
+    }
+
+    #[inline(always)]
     pub fn buf_ptr(&mut self, id: usize) -> *mut Vec<u8> {
-        &mut self.bufs[id] as *mut Vec<u8>
+        debug_assert!(id < self.init_len);
+        unsafe { (self.pool.as_mut_ptr() as *mut Vec<u8>).add(id) }
+    }
+}
+
+impl Drop for ScopedStrPool {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.init_len > 0 {
+            let base = self.pool.as_mut_ptr() as *mut Vec<u8>;
+            for i in 0..self.init_len {
+                // SAFETY: `0..self.init_len` were initialized in `new`.
+                unsafe { std::ptr::drop_in_place(base.add(i)) };
+            }
+        }
     }
 }
 
@@ -379,6 +435,8 @@ pub struct CompiledLoop {
     pub _inlined_oas: Vec<Rc<OpArray>>,
     pub uses_objects: bool,
     pub entry_fn: LoopEntryFn,
+    /// Shared cross-request deopt-breaker flag for `PROCESS_JIT` entries.
+    pub(crate) deopt_blacklisted: Option<Arc<AtomicBool>>,
     /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
     pub(crate) _code_owner: Option<SharedCodeOwner>,
 }
@@ -425,6 +483,8 @@ pub struct CompiledFunc {
     pub _inlined_oas: Vec<Rc<OpArray>>,
     pub uses_objects: bool,
     pub entry_fn: FuncEntryFn,
+    /// Shared cross-request deopt-breaker flag for `PROCESS_JIT` entries.
+    pub(crate) deopt_blacklisted: Option<Arc<AtomicBool>>,
     /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
     pub(crate) _code_owner: Option<SharedCodeOwner>,
 }
@@ -682,10 +742,16 @@ impl JitRuntime {
         if allow_persistent && !plan.uses_ns_builtins && plan.class_ids.len() <= MAX_JIT_CLASSES {
             let key = make_func_cache_key(oa_fp, plan);
             if let Some(shared) = persistent_lookup_func(key) {
+                if shared.deopt_blacklisted.load(Ordering::Relaxed) {
+                    return None;
+                }
                 self.stats.cache_hits += 1;
                 return Some(bind_shared_func(shared, plan));
             }
             if let Some((shared, was_hit)) = persistent_compile_func(key, oa, plan) {
+                if shared.deopt_blacklisted.load(Ordering::Relaxed) {
+                    return None;
+                }
                 if was_hit {
                     self.stats.cache_hits += 1;
                 } else {
@@ -716,10 +782,16 @@ impl JitRuntime {
         if allow_persistent && !plan.uses_ns_builtins && plan.class_ids.len() <= MAX_JIT_CLASSES {
             let key = make_loop_cache_key(oa_fp, plan);
             if let Some(shared) = persistent_lookup_loop(key) {
+                if shared.deopt_blacklisted.load(Ordering::Relaxed) {
+                    return None;
+                }
                 self.stats.cache_hits += 1;
                 return Some(bind_shared_loop(shared, plan));
             }
             if let Some((shared, was_hit)) = persistent_compile_loop(key, oa, plan) {
+                if shared.deopt_blacklisted.load(Ordering::Relaxed) {
+                    return None;
+                }
                 if was_hit {
                     self.stats.cache_hits += 1;
                 } else {
@@ -820,6 +892,7 @@ struct SharedFuncCode {
     entry_fn: FuncEntryFn,
     is_recursive: bool,
     deopt_valid_masks: Vec<(u32, u64)>,
+    deopt_blacklisted: Arc<AtomicBool>,
     code_owner: SharedCodeOwner,
 }
 
@@ -829,6 +902,7 @@ struct SharedFuncCode {
 struct SharedLoopCode {
     entry_fn: LoopEntryFn,
     exit_valid_masks: Vec<(u32, u64)>,
+    deopt_blacklisted: Arc<AtomicBool>,
     code_owner: SharedCodeOwner,
 }
 
@@ -850,6 +924,7 @@ fn bind_shared_func(shared: SharedFuncCode, plan: &analyze::FuncPlan) -> Arc<Com
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         entry_fn: shared.entry_fn,
+        deopt_blacklisted: Some(shared.deopt_blacklisted),
         _code_owner: Some(shared.code_owner),
     })
 }
@@ -873,6 +948,7 @@ fn bind_shared_loop(shared: SharedLoopCode, plan: &analyze::LoopPlan) -> Arc<Com
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         entry_fn: shared.entry_fn,
+        deopt_blacklisted: Some(shared.deopt_blacklisted),
         _code_owner: Some(shared.code_owner),
     })
 }
@@ -1185,6 +1261,7 @@ fn persistent_compile_func(
         entry_fn: compiled.entry_fn,
         is_recursive: compiled.is_recursive,
         deopt_valid_masks: compiled.deopt_valid_masks,
+        deopt_blacklisted: Arc::new(AtomicBool::new(false)),
         code_owner: SharedCodeOwner(generation.compiler.clone()),
     };
     let mut map = generation.funcs.write().unwrap_or_else(|e| e.into_inner());
@@ -1237,6 +1314,7 @@ fn persistent_compile_loop(
     let shared = SharedLoopCode {
         entry_fn: compiled.entry_fn,
         exit_valid_masks: compiled.exit_valid_masks,
+        deopt_blacklisted: Arc::new(AtomicBool::new(false)),
         code_owner: SharedCodeOwner(generation.compiler.clone()),
     };
     let mut map = generation.loops.write().unwrap_or_else(|e| e.into_inner());

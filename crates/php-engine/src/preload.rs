@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
-use indexmap::IndexMap;
+use crate::array::FastIndexMap as IndexMap;
 
 use crate::class::{ClassConst, ClassEntry, ClassId, Magic, PropInfo};
 use crate::constexpr::CExpr;
@@ -399,7 +399,8 @@ impl Vm {
             let consts = if all_consts_shared {
                 PreloadConstsTable::AllShared(ce.consts.clone())
             } else {
-                let mut mixed = IndexMap::with_capacity(ce.consts.len());
+                let mut mixed =
+                    IndexMap::with_capacity_and_hasher(ce.consts.len(), Default::default());
                 for (k, cc) in &ce.consts {
                     let val = cc.value.borrow();
                     let item = if !val.is_undef() && is_pure_immutable(&val) {
@@ -571,7 +572,7 @@ impl Vm {
                         line_end: u.line_end,
                         builtin: None,
                         has_internal_handlers: u.has_internal_handlers,
-                        enum_cases: RefCell::new(IndexMap::new()),
+                        enum_cases: RefCell::new(IndexMap::default()),
                         backed_ok: Cell::new(false),
                     })
                 };
@@ -793,7 +794,8 @@ impl Vm {
                 (u.props.clone(), u.slots.clone())
             } else {
                 let mut prop_remap: HashMap<*const PropInfo, Rc<PropInfo>> = HashMap::new();
-                let mut props = IndexMap::with_capacity(u.props.len());
+                let mut props =
+                    IndexMap::with_capacity_and_hasher(u.props.len(), Default::default());
                 for (name, prop) in &u.props {
                     let needs_hook_remap = prop.hooks.iter().flatten().any(|h| func_has_statics(h));
                     let entry = if needs_hook_remap {
@@ -827,7 +829,8 @@ impl Vm {
             let consts = match &u.consts {
                 PreloadConstsTable::AllShared(m) => m.clone(),
                 PreloadConstsTable::Mixed(mixed) => {
-                    let mut out = IndexMap::with_capacity(mixed.len());
+                    let mut out =
+                        IndexMap::with_capacity_and_hasher(mixed.len(), Default::default());
                     for (name, c) in mixed {
                         let cc = match c {
                             PreloadClassConst::Shared(rc) => rc.clone(),
@@ -853,7 +856,8 @@ impl Vm {
             let (methods, magic) = if !u.has_method_statics {
                 (u.methods.clone(), u.magic.clone())
             } else {
-                let mut methods = IndexMap::with_capacity(u.methods.len());
+                let mut methods =
+                    IndexMap::with_capacity_and_hasher(u.methods.len(), Default::default());
                 for (name, f) in &u.methods {
                     methods.insert(name.clone(), hydrate_func(f, &mut func_remap));
                 }
@@ -907,7 +911,7 @@ impl Vm {
                 line_end: u.line_end,
                 builtin: None,
                 has_internal_handlers: u.has_internal_handlers,
-                enum_cases: RefCell::new(IndexMap::new()),
+                enum_cases: RefCell::new(IndexMap::default()),
                 backed_ok: Cell::new(false),
             });
 

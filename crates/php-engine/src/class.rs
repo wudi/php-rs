@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use indexmap::IndexMap;
+use crate::array::FastIndexMap as IndexMap;
 
 use crate::constexpr::CExpr;
 use crate::func::{AttrDecl, Func};
@@ -177,14 +177,14 @@ impl ClassEntry {
             extra_interface_names: Vec::new(),
             traits: Vec::new(),
             trait_aliases: Vec::new(),
-            consts: IndexMap::new(),
-            props: IndexMap::new(),
+            consts: IndexMap::default(),
+            props: IndexMap::default(),
             slots: Vec::new(),
             defaults: RefCell::new(Vec::new()),
             defaults_ready: Cell::new(true),
             statics: Vec::new(),
             statics_ready: Cell::new(true),
-            methods: IndexMap::new(),
+            methods: IndexMap::default(),
             magic: Magic::default(),
             enum_backing: 0,
             attrs: Vec::new(),
@@ -194,7 +194,7 @@ impl ClassEntry {
             line_end: 0,
             builtin: None,
             has_internal_handlers: false,
-            enum_cases: RefCell::new(IndexMap::new()),
+            enum_cases: RefCell::new(IndexMap::default()),
             backed_ok: Cell::new(false),
         }
     }

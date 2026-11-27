@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use indexmap::IndexMap;
+use crate::array::FastIndexMap as IndexMap;
 
 use super::{BuiltinClass, arg};
 use crate::class::{ClassEntry, ClassId, cflags, class_by_id};

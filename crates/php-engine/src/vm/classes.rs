@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use indexmap::IndexMap;
+use crate::array::FastIndexMap as IndexMap;
 
 use super::errors::set_ex_prop;
 use super::{E, Vm};
@@ -610,12 +610,12 @@ impl Vm {
             }
         }
         let mut b = Builder {
-            props: IndexMap::new(),
+            props: IndexMap::default(),
             slots: Vec::new(),
             defaults_n: 0,
             statics: Vec::new(),
-            consts: IndexMap::new(),
-            methods: IndexMap::new(),
+            consts: IndexMap::default(),
+            methods: IndexMap::default(),
             interfaces: Vec::new(),
         };
 
@@ -815,7 +815,7 @@ impl Vm {
         // with one the class already has must match it exactly, including the
         // default value. `origins` maps each inserted name to the class that
         // literally declared it, which is what the message names first.
-        let mut prop_origins: IndexMap<ZStr, u32> = IndexMap::new();
+        let mut prop_origins: IndexMap<ZStr, u32> = IndexMap::default();
         for p in &decl.props {
             prop_origins.insert(p.name.clone(), id);
         }
@@ -1518,7 +1518,7 @@ impl Vm {
         }
 
         // trait methods (before own methods so own methods win)
-        let mut trait_methods: IndexMap<ZStr, Rc<Func>> = IndexMap::new();
+        let mut trait_methods: IndexMap<ZStr, Rc<Func>> = IndexMap::default();
         if !traits.is_empty() {
             match self.collect_trait_methods(decl, &traits, id) {
                 Some(m) => trait_methods = m,
@@ -1527,7 +1527,7 @@ impl Vm {
         }
 
         // own methods
-        let mut own: IndexMap<ZStr, Rc<Func>> = IndexMap::new();
+        let mut own: IndexMap<ZStr, Rc<Func>> = IndexMap::default();
         for m in &decl.methods {
             let mut f = (**m).clone();
             f.scope = Some(id);
@@ -2183,7 +2183,7 @@ impl Vm {
                 || parent
                     .as_ref()
                     .is_some_and(|class| class.has_internal_handlers),
-            enum_cases: RefCell::new(IndexMap::new()),
+            enum_cases: RefCell::new(IndexMap::default()),
             backed_ok: Cell::new(false),
         });
         let _ = b.defaults_n;
@@ -2387,7 +2387,7 @@ impl Vm {
         traits: &[Rc<ClassEntry>],
         id: u32,
     ) -> Option<IndexMap<ZStr, Rc<Func>>> {
-        let mut out: IndexMap<ZStr, Rc<Func>> = IndexMap::new();
+        let mut out: IndexMap<ZStr, Rc<Func>> = IndexMap::default();
         // exclusions from insteadof
         let mut excluded: Vec<(u32, ZStr)> = Vec::new();
         for r in &decl.trait_rules {
@@ -3593,7 +3593,7 @@ impl Vm {
 /// Zend appends inherited members after the class's own, so a listing walks
 /// own entries first (in declaration order) then the inherited ones.
 fn own_first<T>(map: IndexMap<ZStr, T>, own: impl Fn(&T) -> bool) -> IndexMap<ZStr, T> {
-    let mut mine = IndexMap::with_capacity(map.len());
+    let mut mine = IndexMap::with_capacity_and_hasher(map.len(), Default::default());
     let mut rest = Vec::new();
     for (k, v) in map {
         if own(&v) {

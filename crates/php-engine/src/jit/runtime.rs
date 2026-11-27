@@ -13,9 +13,9 @@ use crate::zval::{ZStr, Zval};
 
 use super::{
     CompiledFunc, CompiledLoop, DEOPT_BREAKER_MIN_DEOPTS, DEOPT_BREAKER_RATIO, FUNC_JIT_THRESHOLD,
-    FuncSpecEntry, FuncSpecState, JitCtx, JitIterBuf, JitRuntime, JitStrPool, LOOP_OSR_THRESHOLD,
+    FuncSpecEntry, FuncSpecState, JitCtx, JitIterBuf, JitRuntime, LOOP_OSR_THRESHOLD,
     LoopCacheEntry, LoopJitState, MAX_FUNC_SPECIALIZATIONS, MAX_JIT_SLOTS, STATUS_DEOPT,
-    STATUS_FALLBACK_ENTRY, STATUS_OK, ValTy,
+    STATUS_FALLBACK_ENTRY, STATUS_OK, ScopedStrPool, ValTy,
 };
 
 /// Cap native recursive JIT call depth so deep/infinite recursion bails out
@@ -146,13 +146,10 @@ impl Vm {
             .this
             .as_ref()
             .map_or(std::ptr::null(), |o| &**o as *const crate::object::ZObject);
-        let mut buf = [0i64; MAX_JIT_SLOTS];
-        let mut str_pool = JitStrPool::new(cl.total_str_bufs);
-        let str_pool_ptr = if cl.total_str_bufs == 0 {
-            std::ptr::null_mut()
-        } else {
-            &mut str_pool as *mut JitStrPool
-        };
+        let mut buf = std::mem::MaybeUninit::<[i64; MAX_JIT_SLOTS]>::uninit();
+        let buf_ptr = buf.as_mut_ptr() as *mut i64;
+        let mut str_pool = ScopedStrPool::new(cl.total_str_bufs);
+        let str_pool_ptr = str_pool.as_mut_ptr();
         let mut ctx = JitCtx::new(
             crate::builtins::pcntl::interrupt_flag_ptr(),
             self.timer.expired_flag_ptr(),
@@ -202,7 +199,7 @@ impl Vm {
                             let Some(raw) = s.encode_zval(val) else {
                                 return false;
                             };
-                            buf[idx] = raw;
+                            unsafe { buf_ptr.add(idx).write(raw) };
                         }
                         ValTy::PackedArr(_) => {
                             let Zval::Arr(rc) = val else {
@@ -227,13 +224,17 @@ impl Vm {
                             if o.ce().id != expected_cid {
                                 return false;
                             }
-                            buf[idx] = (&**o as *const crate::object::ZObject) as usize as i64;
+                            unsafe {
+                                buf_ptr
+                                    .add(idx)
+                                    .write((&**o as *const crate::object::ZObject) as usize as i64)
+                            };
                         }
                         ValTy::Str => {
                             let Zval::Str(s) = val else {
                                 return false;
                             };
-                            buf[idx] = s.as_vec_ptr() as usize as i64;
+                            unsafe { buf_ptr.add(idx).write(s.as_vec_ptr() as usize as i64) };
                         }
                         ValTy::FeIter(_) => {}
                     }
@@ -253,10 +254,10 @@ impl Vm {
                     } else {
                         Rc::as_ptr(rc) as usize
                     };
-                    buf[idx] = ptr as i64;
+                    unsafe { buf_ptr.add(idx).write(ptr as i64) };
                 }
             }
-            // Seed exclusive mutable `JitStrPool` buffers for live-in `str_buf_slots` (zero-copy move when unique!).
+            // Seed exclusive mutable `ScopedStrPool` buffers for live-in `str_buf_slots` (zero-copy move when unique!).
             for (buf_id, &php_slot) in cl.str_buf_slots.iter().enumerate() {
                 if let Some(idx) = cl.slots.iter().position(|&(s, _)| s == php_slot)
                     && (cl.live_in_mask & (1u64 << idx)) != 0
@@ -274,16 +275,20 @@ impl Vm {
                         Zval::Str(s) => s.as_bytes().to_vec(),
                         _ => return false,
                     };
-                    str_pool.bufs[buf_id] = vec;
-                    buf[idx] = str_pool.buf_ptr(buf_id) as usize as i64;
+                    *str_pool.buf_mut(buf_id) = vec;
+                    unsafe {
+                        buf_ptr
+                            .add(idx)
+                            .write(str_pool.buf_ptr(buf_id) as usize as i64)
+                    };
                 }
             }
         }
 
         // 4. Execute native loop code.
-        // SAFETY: `buf` has space for `MAX_JIT_SLOTS` i64s; all pinned `ZArray`/`ZObject`/
+        // SAFETY: `buf_ptr` has space for `MAX_JIT_SLOTS` i64s; all pinned `ZArray`/`ZObject`/
         // `FeIter::Arr` handles remain live and immovable in `self.frames[fi]` across the call.
-        let target_ip = unsafe { (cl.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
+        let target_ip = unsafe { (cl.entry_fn)(buf_ptr, &mut ctx) };
 
         if let Some(rt) = self.jit_runtime.as_deref_mut() {
             rt.stats.loop_osr_entries += 1;
@@ -307,14 +312,14 @@ impl Vm {
             let mut moved_back: SmallVec<[usize; 4]> = SmallVec::new();
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
                 if (write_mask & (1u64 << idx)) != 0 && ty == ValTy::Str {
-                    let ptr = buf[idx] as usize as *const Vec<u8>;
+                    let ptr = unsafe { buf_ptr.add(idx).read() } as usize as *const Vec<u8>;
                     if !ptr.is_null() {
                         if let Some(buf_id) =
                             cl.str_buf_slots.iter().enumerate().find_map(|(bid, _)| {
                                 (str_pool.buf_ptr(bid) as *const Vec<u8> == ptr).then_some(bid)
                             })
                         {
-                            let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
+                            let owned = std::mem::take(str_pool.buf_mut(buf_id));
                             moved_back.push(buf_id);
                             str_writes.push((php_slot as usize, ZStr::new(owned)));
                         } else {
@@ -328,7 +333,7 @@ impl Vm {
             // Restore any live-in string slot moved into `str_pool` that wasn't part of `write_mask`.
             for &(_, php_slot, buf_id) in &moved_str_slots {
                 if !moved_back.contains(&buf_id) {
-                    let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
+                    let owned = std::mem::take(str_pool.buf_mut(buf_id));
                     str_writes.push((php_slot, ZStr::new(owned)));
                 }
             }
@@ -336,7 +341,8 @@ impl Vm {
                 if (write_mask & (1u64 << idx)) != 0
                     && let ValTy::Scalar(s) = ty
                 {
-                    frame.slots[php_slot as usize] = s.decode_zval(buf[idx]);
+                    frame.slots[php_slot as usize] =
+                        s.decode_zval(unsafe { buf_ptr.add(idx).read() });
                 }
             }
             for (php_slot, s) in str_writes {
@@ -394,6 +400,9 @@ impl Vm {
                         && entry.deopts.saturating_mul(DEOPT_BREAKER_RATIO) > entry.execs
                     {
                         entry.state = LoopJitState::Unsupported;
+                        if let Some(flag) = &cl.deopt_blacklisted {
+                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -561,11 +570,13 @@ impl Vm {
         }
 
         // 3. Pre-verify all entry invariants before any COW separation.
-        let mut buf = [0i64; MAX_JIT_SLOTS];
+        let mut buf = std::mem::MaybeUninit::<[i64; MAX_JIT_SLOTS]>::uninit();
+        let buf_ptr = buf.as_mut_ptr() as *mut i64;
         for (i, (a, &ty)) in call.args.iter().zip(cf.param_tys.iter()).enumerate() {
             match ty {
                 ValTy::Scalar(s) => {
-                    buf[i] = s.encode_zval(a)?;
+                    let raw = s.encode_zval(a)?;
+                    unsafe { buf_ptr.add(i).write(raw) };
                 }
                 ValTy::PackedArr(_) => {
                     let Zval::Arr(rc) = a else {
@@ -587,7 +598,7 @@ impl Vm {
                     let Zval::Str(s) = a else {
                         return None;
                     };
-                    buf[i] = s.as_vec_ptr() as usize as i64;
+                    unsafe { buf_ptr.add(i).write(s.as_vec_ptr() as usize as i64) };
                 }
                 ValTy::Obj(expected_cid) => {
                     let Zval::Obj(o) = a else {
@@ -596,7 +607,11 @@ impl Vm {
                     if o.ce().id != expected_cid {
                         return None;
                     }
-                    buf[i] = (&**o as *const crate::object::ZObject) as usize as i64;
+                    unsafe {
+                        buf_ptr
+                            .add(i)
+                            .write((&**o as *const crate::object::ZObject) as usize as i64)
+                    };
                 }
                 ValTy::FeIter(_) => return None,
             }
@@ -611,25 +626,25 @@ impl Vm {
                 } else {
                     Rc::as_ptr(rc) as usize
                 };
-                buf[i] = ptr as i64;
+                unsafe { buf_ptr.add(i).write(ptr as i64) };
             }
         }
 
         // 4. Execute native function.
-        let mut str_pool = JitStrPool::new(cf.total_str_bufs);
+        let mut str_pool = ScopedStrPool::new(cf.total_str_bufs);
         for (buf_id, &php_slot) in cf.str_buf_slots.iter().enumerate() {
             if (php_slot as usize) < cf.param_tys.len()
                 && let Zval::Str(s) = &call.args[php_slot as usize]
             {
-                str_pool.bufs[buf_id] = s.as_bytes().to_vec();
-                buf[php_slot as usize] = str_pool.buf_ptr(buf_id) as usize as i64;
+                *str_pool.buf_mut(buf_id) = s.as_bytes().to_vec();
+                unsafe {
+                    buf_ptr
+                        .add(php_slot as usize)
+                        .write(str_pool.buf_ptr(buf_id) as usize as i64)
+                };
             }
         }
-        let str_pool_ptr = if cf.total_str_bufs == 0 {
-            std::ptr::null_mut()
-        } else {
-            &mut str_pool as *mut JitStrPool
-        };
+        let str_pool_ptr = str_pool.as_mut_ptr();
         let this_ptr = call
             .this
             .as_ref()
@@ -645,9 +660,9 @@ impl Vm {
         );
         ctx.class_ids = cf.class_ids;
         ctx.inlined_literals = cf.inlined_literals;
-        // SAFETY: `buf` holds `MAX_JIT_SLOTS` i64s; `call.args` and `call.this` keep any pinned
+        // SAFETY: `buf_ptr` holds `MAX_JIT_SLOTS` i64s; `call.args` and `call.this` keep any pinned
         // `Rc<ZArray>`, `ZStr`, and `ZObject` handles alive and immovable across the native call.
-        let raw_ret = unsafe { (cf.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
+        let raw_ret = unsafe { (cf.entry_fn)(buf_ptr, &mut ctx) };
 
         if let Some(rt) = self.jit_runtime.as_deref_mut() {
             rt.stats.func_entries += 1;
@@ -671,7 +686,7 @@ impl Vm {
                                 (str_pool.buf_ptr(bid) as *const Vec<u8> == ptr).then_some(bid)
                             })
                         {
-                            let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
+                            let owned = std::mem::take(str_pool.buf_mut(buf_id));
                             Zval::Str(ZStr::new(owned))
                         } else {
                             // SAFETY: `ptr` points to a live `ZStr` in `call.args` or `oa.literals`
@@ -718,6 +733,9 @@ impl Vm {
                             && spec.deopts.saturating_mul(DEOPT_BREAKER_RATIO) > spec.execs
                         {
                             spec.state = FuncSpecState::Unsupported;
+                            if let Some(flag) = &cf.deopt_blacklisted {
+                                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -727,14 +745,14 @@ impl Vm {
                 let mut str_writes: SmallVec<[(usize, ZStr); 4]> = SmallVec::new();
                 for (idx, &(php_slot, ty)) in cf.slots.iter().enumerate() {
                     if (valid_mask & (1u64 << idx)) != 0 && ty == ValTy::Str {
-                        let ptr = buf[idx] as usize as *const Vec<u8>;
+                        let ptr = unsafe { buf_ptr.add(idx).read() } as usize as *const Vec<u8>;
                         if !ptr.is_null() {
                             if let Some(buf_id) =
                                 cf.str_buf_slots.iter().enumerate().find_map(|(bid, _)| {
                                     (str_pool.buf_ptr(bid) as *const Vec<u8> == ptr).then_some(bid)
                                 })
                             {
-                                let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
+                                let owned = std::mem::take(str_pool.buf_mut(buf_id));
                                 str_writes.push((php_slot as usize, ZStr::new(owned)));
                             } else {
                                 // SAFETY: `ptr` points to a live `ZStr` pinned in `slots` or `oa.literals`.
@@ -748,7 +766,8 @@ impl Vm {
                     if (valid_mask & (1u64 << idx)) != 0
                         && let ValTy::Scalar(s) = ty
                     {
-                        slots[php_slot as usize] = s.decode_zval(buf[idx]);
+                        slots[php_slot as usize] =
+                            s.decode_zval(unsafe { buf_ptr.add(idx).read() });
                     }
                 }
                 for (php_slot, s) in str_writes {

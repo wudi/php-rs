@@ -571,6 +571,7 @@ pub fn compile_loop(
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         entry_fn,
+        deopt_blacklisted: None,
         _code_owner: None,
     })
 }
@@ -737,6 +738,7 @@ fn compile_leaf_function(
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         entry_fn,
+        deopt_blacklisted: None,
         _code_owner: None,
     })
 }
@@ -956,6 +958,7 @@ fn compile_recursive_function(
         _inlined_oas: Vec::new(),
         uses_objects: false,
         entry_fn,
+        deopt_blacklisted: None,
         _code_owner: None,
     })
 }

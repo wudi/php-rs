@@ -4,11 +4,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use indexmap::IndexMap;
 use pcre2_sys::*;
 
 use super::{arg, has_arg};
-use crate::array::{Key, ZArray};
+use crate::array::{FastIndexMap, Key, ZArray};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -105,7 +104,7 @@ impl Pce {
 }
 
 struct Globals {
-    cache: IndexMap<Vec<u8>, Rc<Pce>>,
+    cache: FastIndexMap<Vec<u8>, Rc<Pce>>,
     cctx: *mut pcre2_compile_context_8,
     mctx: *mut pcre2_match_context_8,
     jit_stack: *mut pcre2_jit_stack_8,
@@ -130,7 +129,7 @@ fn with_g<R>(f: impl FnOnce(&mut Globals) -> R) -> R {
                 std::ptr::null_mut(),
             );
             Globals {
-                cache: IndexMap::new(),
+                cache: FastIndexMap::default(),
                 cctx,
                 mctx,
                 jit_stack,
