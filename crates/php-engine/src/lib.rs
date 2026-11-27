@@ -35,6 +35,7 @@ mod source_cache;
 pub mod symbol_index;
 pub mod timer;
 pub mod types;
+pub mod value_buffer;
 pub mod vm;
 pub mod zval;
 

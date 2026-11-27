@@ -1477,13 +1477,15 @@ impl Vm {
         if let Some(name) = call.magic_name.take() {
             // __call / __callStatic trampoline: the argument list keeps each
             // argument's reference (`ZVAL_COPY_VALUE` of the caller's args)
-            let mut arr = ZArray::from_list(std::mem::take(&mut call.args));
+            let mut arr = ZArray::from_owned_list(std::mem::take(&mut call.args).into_values());
             if let Some(named) = call.named.take() {
                 for (k, v) in named.iter() {
                     arr.set(k.clone(), v.clone());
                 }
             }
-            call.args = vec![Zval::Str(name), Zval::arr(arr)];
+            call.args = crate::value_buffer::ValueBuffer::with_capacity(2);
+            call.args.push(Zval::Str(name));
+            call.args.push(Zval::arr(arr));
         }
         let func = call.func.clone();
         if func.flags & (acc::DEPRECATED | acc::NODISCARD) != 0 {
@@ -1550,7 +1552,7 @@ impl Vm {
                     let mut slots = std::mem::take(&mut call.args);
                     let count = oa.num_slots as usize;
                     slots.reserve_exact(count.saturating_sub(slots.len()));
-                    slots.resize_with(count, || Zval::Undef);
+                    slots.resize_undef(count);
                     Frame::with_slots(func.clone(), Some(oa.clone()), slots)
                 } else {
                     let mut f = Frame::new(func.clone(), Some(oa.clone()));

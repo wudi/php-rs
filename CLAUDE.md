@@ -135,7 +135,15 @@ Cross-cutting details:
   also retain provenance. Legacy Vec inputs remain explicitly unowned until
   their producers migrate; no retrospective charge is inferred. Original
   argument-buffer capacity stays charged, while the extra Rust ownership
-  metadata is untracked. `Call.args` remains the Vec used to prepare a call.
+  metadata is untracked. `Call.args` and `Frame.slots` retain their original
+  24-byte field sizes through `ValueBuffer`: its optional boxed OwnedVec
+  descriptor is excluded Rust metadata, while payload capacity stays charged.
+  Empty buffers need no descriptor. Simple user calls move the same descriptor
+  and payload into frame slots; builtin arguments recover the payload owner
+  before slot projection. Cloning copies values into a fresh exact-sized buffer,
+  and consuming iteration retains the old capacity until physical release.
+  A per-thread cache retains at most 32 empty ownership descriptors after
+  payload release or transfer; it retains no PHP values, capacity or live lease.
   Native Context snapshots and Reflection positional invocations retain owned
   argument values through callbacks; the owned invocation bridge shares the
   legacy Vec entry point's preparation and source-buffer release order.

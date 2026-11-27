@@ -74,6 +74,12 @@ impl From<Vec<Zval>> for Arguments {
     }
 }
 
+impl From<crate::value_buffer::ValueBuffer> for Arguments {
+    fn from(values: crate::value_buffer::ValueBuffer) -> Self {
+        Self::from(values.into_values())
+    }
+}
+
 impl From<ArgumentValues> for Arguments {
     fn from(mut values: ArgumentValues) -> Self {
         if values.capacity() == 0 {

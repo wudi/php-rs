@@ -92,7 +92,7 @@ pub struct Call {
     pub this: Option<ZObj>,
     pub called_scope: Option<Rc<ClassEntry>>,
     pub closure: Option<ZObj>,
-    pub args: Vec<Zval>,
+    pub args: crate::value_buffer::ValueBuffer,
     /// named args not matching a parameter (collected by variadics)
     pub named: Option<BoxArray>,
     pub has_named: bool,
@@ -114,7 +114,7 @@ impl Call {
             this: None,
             called_scope: None,
             closure: None,
-            args: Vec::new(),
+            args: crate::value_buffer::ValueBuffer::new(),
             named: None,
             has_named: false,
             magic_name: None,
@@ -176,7 +176,7 @@ pub struct Frame {
     pub func: Rc<Func>,
     pub oa: Option<Rc<OpArray>>,
     pub ip: u32,
-    pub slots: Vec<Zval>,
+    pub slots: crate::value_buffer::ValueBuffer,
     pub this: Option<ZObj>,
     /// class scope for visibility checks (`EG(fake_scope)`/func scope)
     pub scope: Option<Rc<ClassEntry>>,
@@ -217,11 +217,15 @@ pub struct Frame {
 impl Frame {
     pub fn new(func: Rc<Func>, oa: Option<Rc<OpArray>>) -> Frame {
         let n = oa.as_ref().map(|o| o.num_slots as usize).unwrap_or(0);
-        Self::with_slots(func, oa, vec![Zval::Undef; n])
+        Self::with_slots(func, oa, crate::value_buffer::ValueBuffer::undef(n))
     }
 
     /// Construct a frame around already initialized, exclusively owned slots.
-    pub(crate) fn with_slots(func: Rc<Func>, oa: Option<Rc<OpArray>>, slots: Vec<Zval>) -> Frame {
+    pub(crate) fn with_slots(
+        func: Rc<Func>,
+        oa: Option<Rc<OpArray>>,
+        slots: crate::value_buffer::ValueBuffer,
+    ) -> Frame {
         debug_assert_eq!(slots.len(), oa.as_ref().map_or(0, |o| o.num_slots as usize));
         let scope = func.scope.map(crate::class::class_by_id);
         Frame {
@@ -3122,6 +3126,20 @@ pub(crate) fn strip_shebang(src: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             std::borrow::Cow::Owned(v)
         }
         None => std::borrow::Cow::Owned(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod buffer_layout_tests {
+    #[test]
+    fn legacy_call_and_frame_buffer_layouts() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<super::Call>(), 88);
+            assert_eq!(size_of::<super::Frame>(), 304);
+            assert_eq!(align_of::<super::Call>(), 8);
+            assert_eq!(align_of::<super::Frame>(), 8);
+        }
     }
 }
 

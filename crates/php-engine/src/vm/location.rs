@@ -850,8 +850,11 @@ mod tests {
         vm.frames = Vec::with_capacity(frames.capacity() + 32);
         vm.frames.extend(frames);
         let slots = std::mem::take(&mut vm.frames[0].slots);
-        vm.frames[0].slots = Vec::with_capacity(slots.capacity() + 1024);
-        vm.frames[0].slots.extend(slots);
+        vm.frames[0].slots =
+            crate::value_buffer::ValueBuffer::with_capacity(slots.capacity() + 1024);
+        for value in slots {
+            vm.frames[0].slots.push(value);
+        }
         vm.frames[0].slots.resize(1024, Zval::Undef);
         vm.frames.push(Frame::new(func.clone(), None));
         assert!(matches!(slot.snapshot(&vm), Zval::Long(1)));
