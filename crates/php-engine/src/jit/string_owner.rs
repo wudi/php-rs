@@ -13,7 +13,8 @@ use std::collections::HashMap;
 struct State {
     owners: Vec<ZStr>,
     identities: HashMap<(usize, bool, bool), i64>,
-    literals: Vec<i64>,
+    literals: Vec<Vec<i64>>,
+    active_literals: usize,
     buffers: [Option<ZStr>; super::MAX_JIT_STR_BUFS],
     buffer_count: usize,
     precision: i32,
@@ -66,26 +67,43 @@ impl Scope {
     pub(super) fn enter(literals: &[Zval]) -> Option<Self> {
         Self::enter_mutable(literals, 0, 14)
     }
+    #[cfg(test)]
     pub(super) fn enter_mutable(literals: &[Zval], count: usize, precision: i32) -> Option<Self> {
-        if count > super::MAX_JIT_STR_BUFS {
+        Self::enter_with_inlines(literals, &[], count, precision)
+    }
+    pub(super) fn enter_with_inlines(
+        literals: &[Zval],
+        inlined: &[std::rc::Rc<crate::opcode::OpArray>],
+        count: usize,
+        precision: i32,
+    ) -> Option<Self> {
+        if count > super::MAX_JIT_STR_BUFS || inlined.len() > super::MAX_JIT_INLINED_LITS {
             return None;
         }
         let mut state = {
             let _metadata = crate::mem::pause();
             State {
-                literals: vec![0; literals.len()],
+                literals: Vec::with_capacity(inlined.len() + 1),
                 buffer_count: count,
                 precision,
                 ..State::default()
             }
         };
-        // Admit all literals before native execution or array COW. Literal
-        // resolution then cannot discover an unsupported length mid-region.
-        for (index, value) in literals.iter().enumerate() {
-            if let Zval::Str(value) = value {
-                let mut pending = Some(value.clone());
-                state.literals[index] = state.pin(&mut pending)?;
+        // Admit caller and callee literal owners before any native mutation.
+        for values in
+            std::iter::once(literals).chain(inlined.iter().map(|oa| oa.literals.as_slice()))
+        {
+            let mut words = {
+                let _metadata = crate::mem::pause();
+                vec![0; values.len()]
+            };
+            for (index, value) in values.iter().enumerate() {
+                if let Zval::Str(value) = value {
+                    let mut pending = Some(value.clone());
+                    words[index] = state.pin(&mut pending)?;
+                }
             }
+            state.literals.push(words);
         }
         let mut pending = Some(state);
         let previous = {
@@ -139,13 +157,27 @@ pub(super) fn value(word: i64) -> Option<ZStr> {
 pub(super) fn literal(index: u32) -> Option<i64> {
     CURRENT
         .try_with(|cell| {
-            cell.try_borrow()
-                .ok()?
-                .as_ref()?
+            let current = cell.try_borrow().ok()?;
+            let state = current.as_ref()?;
+            state
                 .literals
+                .get(state.active_literals)?
                 .get(index as usize)
                 .copied()
                 .filter(|&word| word != 0)
+        })
+        .ok()
+        .flatten()
+}
+pub(super) fn switch_literals(table: u32) -> Option<()> {
+    CURRENT
+        .try_with(|cell| {
+            let mut current = cell.try_borrow_mut().ok()?;
+            let state = current.as_mut()?;
+            let table = table as usize;
+            state.literals.get(table)?;
+            state.active_literals = table;
+            Some(())
         })
         .ok()
         .flatten()
@@ -156,7 +188,10 @@ pub(super) fn with_literal<R>(index: u32, query: impl FnOnce(&[u8]) -> R) -> Opt
         .try_with(|cell| {
             let current = cell.try_borrow().ok()?;
             let state = current.as_ref()?;
-            let word = *state.literals.get(index as usize)?;
+            let word = *state
+                .literals
+                .get(state.active_literals)?
+                .get(index as usize)?;
             let value = state.value(word)?;
             Some(query.take().unwrap()(value.as_bytes()))
         })
@@ -230,52 +265,132 @@ pub(super) fn precision() -> Option<i32> {
         .ok()
         .flatten()
 }
-pub(super) fn write_bytes(dst: i64, bytes: &[u8], reset: bool) -> Option<()> {
-    CURRENT
+/// PHP assignment copies an owner, preserving flags until an actual mutation.
+pub(super) fn assign(dst: i64, src: i64) -> Option<()> {
+    let mut retired = None;
+    let result = CURRENT
         .try_with(|cell| {
-            let mut state = cell.try_borrow_mut().ok()?;
-            let state = state.as_mut()?;
+            let mut current = cell.try_borrow_mut().ok()?;
+            let state = current.as_mut()?;
             let index = state.buffer_index(dst)?;
-            let value = state.buffers[index].get_or_insert_with(|| ZStr::new(Vec::new()));
-            let buffer = value.make_mut();
-            if reset {
-                buffer.clear();
-            }
-            buffer.extend_from_slice(bytes);
+            let value = state.value(src)?.clone();
+            retired = state.buffers[index].replace(value);
             Some(())
         })
         .ok()
-        .flatten()
+        .flatten();
+    drop(retired);
+    result
+}
+fn buffer_for_write<'a>(
+    slot: &'a mut Option<ZStr>,
+    reset: bool,
+    retired: &mut Option<ZStr>,
+) -> &'a mut crate::byte_buffer::ByteBuffer {
+    // Rebuilding a shared temporary must not copy its discarded old payload.
+    if reset && slot.as_ref().is_some_and(|value| value.rc_count() > 1) {
+        *retired = slot.take();
+    }
+    let value = slot.get_or_insert_with(|| ZStr::new(Vec::new()));
+    let buffer = value.make_mut();
+    if reset {
+        buffer.clear();
+    }
+    buffer
+}
+pub(super) fn write_bytes(dst: i64, bytes: &[u8], reset: bool) -> Option<()> {
+    let mut retired = None;
+    let result = CURRENT
+        .try_with(|cell| {
+            let mut current = cell.try_borrow_mut().ok()?;
+            let state = current.as_mut()?;
+            let index = state.buffer_index(dst)?;
+            if !reset && bytes.is_empty() {
+                state.buffers[index].as_ref()?;
+                return Some(());
+            }
+            buffer_for_write(&mut state.buffers[index], reset, &mut retired)
+                .extend_from_slice(bytes);
+            Some(())
+        })
+        .ok()
+        .flatten();
+    drop(retired);
+    result
 }
 pub(super) fn write_string(dst: i64, src: i64, reset: bool) -> Option<()> {
-    CURRENT
+    let mut retired = None;
+    let result = CURRENT
         .try_with(|cell| {
-            let mut state = cell.try_borrow_mut().ok()?;
-            let state = state.as_mut()?;
+            let mut current = cell.try_borrow_mut().ok()?;
+            let state = current.as_mut()?;
             let index = state.buffer_index(dst)?;
             if dst == src {
                 let value = state.buffers[index].as_mut()?;
-                if !reset {
+                if !reset && !value.is_empty() {
                     value.make_mut().append_self();
                 }
             } else {
                 let source = state.value(src)?.clone();
-                let value = state.buffers[index].get_or_insert_with(|| ZStr::new(Vec::new()));
-                let buffer = value.make_mut();
-                if reset {
-                    buffer.clear();
+                if !reset && source.is_empty() {
+                    state.buffers[index].as_ref()?;
+                    return Some(());
                 }
-                buffer.extend_from_slice(source.as_bytes());
+                buffer_for_write(&mut state.buffers[index], reset, &mut retired)
+                    .extend_from_slice(source.as_bytes());
             }
             Some(())
         })
         .ok()
-        .flatten()
+        .flatten();
+    drop(retired);
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inlined_literal_tables_restore_without_transferring_php_owners() {
+        let _request = crate::RequestGuard::begin();
+        let caller = ZStr::from("root");
+        let callee = ZStr::from("leaf");
+        let code = {
+            let _metadata = crate::mem::pause();
+            std::rc::Rc::new(crate::opcode::OpArray {
+                literals: vec![Zval::Str(callee.clone())],
+                ..Default::default()
+            })
+        };
+        {
+            let _scope =
+                Scope::enter_with_inlines(&[Zval::Str(caller.clone())], &[code.clone()], 0, 14)
+                    .unwrap();
+            let root = literal(0).unwrap();
+            switch_literals(1).unwrap();
+            let leaf = literal(0).unwrap();
+            assert_ne!(root, leaf);
+            assert!(ZStr::ptr_eq(&value(leaf).unwrap(), &callee));
+            assert_eq!(switch_literals(2), None);
+            assert_eq!(literal(0), Some(leaf));
+            {
+                let _nested = Scope::enter(&[]).unwrap();
+                assert!(literal(0).is_none());
+            }
+            assert_eq!(literal(0), Some(leaf));
+            switch_literals(0).unwrap();
+            assert!(ZStr::ptr_eq(&value(literal(0).unwrap()).unwrap(), &caller));
+        }
+        assert_eq!(caller.rc_count(), 1);
+        drop(code);
+        assert_eq!(callee.rc_count(), 1);
+        #[cfg(feature = "heap-accounting-shadow")]
+        assert_eq!(
+            crate::mem::accounting_comparison().0,
+            crate::mem::accounting_comparison().1
+        );
+    }
 
     #[test]
     fn mutable_words_preserve_cow_self_append_and_payload_accounting() {

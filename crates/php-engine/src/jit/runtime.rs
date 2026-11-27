@@ -165,9 +165,10 @@ impl Vm {
             .as_ref()
             .map_or(std::ptr::null(), |o| &**o as *const crate::object::ZObject);
         let strings = if cl.uses_string_owners {
-            let Some(scope) = super::string_owner::Scope::enter_mutable(
+            let Some(scope) = super::string_owner::Scope::enter_with_inlines(
                 &oa.literals,
-                cl.str_buf_slots.len(),
+                &cl._inlined_oas,
+                cl.total_str_bufs,
                 self.precision,
             ) else {
                 return false;
@@ -184,7 +185,6 @@ impl Vm {
             0,
         );
         ctx.class_ids = cl.class_ids;
-        ctx.inlined_literals = cl.inlined_literals;
         let mut moved_str_slots: SmallVec<[(usize, usize, usize); 4]> = SmallVec::new();
         {
             let frame = &mut self.frames[fi];
@@ -563,9 +563,10 @@ impl Vm {
         }
 
         let strings = if cf.uses_string_owners {
-            Some(super::string_owner::Scope::enter_mutable(
+            Some(super::string_owner::Scope::enter_with_inlines(
                 &oa.literals,
-                cf.str_buf_slots.len(),
+                &cf._inlined_oas,
+                cf.total_str_bufs,
                 self.precision,
             )?)
         } else {
@@ -667,7 +668,6 @@ impl Vm {
             MAX_NATIVE_REC_DEPTH,
         );
         ctx.class_ids = cf.class_ids;
-        ctx.inlined_literals = cf.inlined_literals;
         // SAFETY: `buf` holds `MAX_JIT_SLOTS` i64s; `call.args` and `call.this`
         // retain the array, string and object owners through the native call.
         let raw_ret = unsafe { (cf.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
@@ -928,6 +928,51 @@ var_dump($sum);
                 let (owned, observed) = crate::mem::accounting_comparison();
                 assert_eq!(owned, observed);
             }
+        }
+    }
+
+    #[test]
+    fn inlined_helpers_use_current_mutable_words_and_request_literal_tables() {
+        for enabled in [false, true] {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(
+                vm.run_stdin_source(include_bytes!(
+                    "../../../../tests/cases/jit/owned_inlined_literals.php"
+                )),
+                0
+            );
+            assert_eq!(
+                vm.take_output(),
+                b"2144\nA-L|B-R:T;A-L|B-R:T;A-L|B-R:T;\n64\nstring(8) \"abcdefgh\" interned\nstring(8) \"ijklmnop\" interned\nqrstuvwx!\n",
+                "JIT: {enabled}"
+            );
+            if enabled {
+                let function = vm.functions.get(b"inline_pair".as_slice()).unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("user function");
+                };
+                let jit = ops.jit.borrow();
+                let FuncJitState::Compiled(compiled) = &jit.func else {
+                    panic!("native caller required");
+                };
+                assert!(compiled._inlined_oas.len() >= 2);
+                assert!(compiled.total_str_bufs > compiled.str_buf_slots.len());
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert!(
+                    stats.func_entries > 0 && stats.loop_osr_entries > 0,
+                    "{stats:?}"
+                );
+                assert_eq!(stats.deopts, 0, "{stats:?}");
+            }
+            drop(vm);
+            #[cfg(feature = "heap-accounting-shadow")]
+            assert_eq!(
+                crate::mem::accounting_comparison().0,
+                crate::mem::accounting_comparison().1
+            );
         }
     }
 

@@ -111,9 +111,14 @@ pub fn register_symbols(builder: &mut JITBuilder) {
         phprs_jit_assoc_set_bool as *const u8,
     );
     builder.symbol("phprs_jit_assoc_isset", phprs_jit_assoc_isset as *const u8);
+    builder.symbol(
+        "phprs_jit_literal_table",
+        phprs_jit_literal_table as *const u8,
+    );
     builder.symbol("phprs_jit_str_length", phprs_jit_str_length as *const u8);
     builder.symbol("phprs_jit_str_first", phprs_jit_str_first as *const u8);
     builder.symbol("phprs_jit_str_truthy", phprs_jit_str_truthy as *const u8);
+    builder.symbol("phprs_jit_str_assign", phprs_jit_str_assign as *const u8);
     // Tier-7 mutable string buffer, Concat, Rope, and (string) cast helpers
     builder.symbol(
         "phprs_jit_str_buf_word",
@@ -193,6 +198,9 @@ pub extern "C" fn phprs_jit_log(x: f64) -> f64 {
 }
 
 /// Resolve an admitted literal in the current execution's owned string table.
+pub extern "C" fn phprs_jit_literal_table(table: u32) -> u32 {
+    super::string_owner::switch_literals(table).is_none() as u32
+}
 pub extern "C" fn phprs_jit_lit_str_word(lit_idx: u32) -> i64 {
     super::string_owner::literal(lit_idx).unwrap_or(0)
 }
@@ -619,6 +627,12 @@ fn update_float(dst: i64, val: f64, reset: bool) -> u32 {
     };
     let formatted = crate::vm::fmt::format_double_prec(val, precision);
     update_bytes(dst, formatted.as_bytes(), reset)
+}
+pub extern "C" fn phprs_jit_str_assign(dst: i64, src: i64) -> u32 {
+    if crate::mem::overflow_pending() {
+        return 1;
+    }
+    super::string_owner::assign(dst, src).is_none() as u32
 }
 pub extern "C" fn phprs_jit_str_reset_str(dst: i64, src: i64) -> u32 {
     update_string(dst, src, true)

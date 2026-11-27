@@ -25,20 +25,17 @@ use super::analyze::{
 };
 use super::{
     CompiledFeIter, CompiledFunc, CompiledLoop, FuncEntryFn, JIT_POLL_INTERVAL, JitCtx, JitIterBuf,
-    LoopEntryFn, MAX_JIT_CLASSES, MAX_JIT_INLINED_LITS, STATUS_DEOPT, STATUS_FALLBACK_ENTRY,
-    STATUS_OK, ScalarTy, ValTy,
+    LoopEntryFn, MAX_JIT_CLASSES, STATUS_DEOPT, STATUS_FALLBACK_ENTRY, STATUS_OK, ScalarTy, ValTy,
 };
 
 const OFF_PCNTL_PTR: i32 = std::mem::offset_of!(JitCtx, pcntl_interrupt) as i32;
 const OFF_TIMER_PTR: i32 = std::mem::offset_of!(JitCtx, timer_expired) as i32;
-const OFF_LITERALS: i32 = std::mem::offset_of!(JitCtx, literals) as i32;
 const OFF_THIS_PTR: i32 = std::mem::offset_of!(JitCtx, this_ptr) as i32;
 const OFF_REC_LIMIT: i32 = std::mem::offset_of!(JitCtx, recursion_limit) as i32;
 const OFF_POLL_CD: i32 = std::mem::offset_of!(JitCtx, poll_countdown) as i32;
 const OFF_STATUS: i32 = std::mem::offset_of!(JitCtx, status) as i32;
 const OFF_RESUME_IP: i32 = std::mem::offset_of!(JitCtx, resume_ip) as i32;
 const OFF_CLASS_IDS: i32 = std::mem::offset_of!(JitCtx, class_ids) as i32;
-const OFF_INLINED_LITS: i32 = std::mem::offset_of!(JitCtx, inlined_literals) as i32;
 const OFF_ITERS_BASE: i32 = std::mem::offset_of!(JitCtx, iters) as i32;
 const ITER_STRIDE: i32 = std::mem::size_of::<JitIterBuf>() as i32;
 const ITER_OFF_ARR: i32 = std::mem::offset_of!(JitIterBuf, arr) as i32;
@@ -96,6 +93,7 @@ struct HelperRefs {
     exp: FuncRef,
     log: FuncRef,
     lit_str_word: FuncRef,
+    literal_table: FuncRef,
     str_eq: FuncRef,
     str_cmp: FuncRef,
     str_starts_with: FuncRef,
@@ -114,6 +112,7 @@ struct HelperRefs {
     str_first: FuncRef,
     str_truthy: FuncRef,
     str_reset_str: FuncRef,
+    str_assign: FuncRef,
     str_reset_int: FuncRef,
     str_reset_float: FuncRef,
     str_reset_bool: FuncRef,
@@ -269,6 +268,11 @@ impl HelperRefs {
                 types::I8,
             )?,
             str_buf_word: decl("phprs_jit_str_buf_word", &[types::I32], types::I64)?,
+            str_assign: decl(
+                "phprs_jit_str_assign",
+                &[types::I64, types::I64],
+                types::I32,
+            )?,
             str_reset_str: decl(
                 "phprs_jit_str_reset_str",
                 &[types::I64, types::I64],
@@ -309,6 +313,7 @@ impl HelperRefs {
                 &[types::I64, types::I8],
                 types::I32,
             )?,
+            literal_table: decl("phprs_jit_literal_table", &[types::I32], types::I32)?,
             str_length: decl("phprs_jit_str_length", &[types::I64], types::I64)?,
             str_first: decl("phprs_jit_str_first", &[types::I64], types::I64)?,
             str_truthy: decl("phprs_jit_str_truthy", &[types::I64], types::I8)?,
@@ -405,7 +410,7 @@ pub fn compile_loop(
         )
         .ok()?;
     let helpers = HelperRefs::declare(module, &mut ctx.func)?;
-    let mut uses_string_owners = !plan.str_buf_slots.is_empty();
+    let mut uses_string_owners = plan.total_str_bufs != 0 || !plan.inlined_oas.is_empty();
 
     let mut deopt_valid_masks: Vec<(u32, u64)> = plan.exits.clone();
     {
@@ -455,6 +460,7 @@ pub fn compile_loop(
             ptr_ty,
             helpers,
             string_owners: &mut uses_string_owners,
+            dynamic_strings: plan.total_str_bufs != 0,
             slots: &plan.slots,
             slot_index: &plan.slot_index,
             vars: &vars,
@@ -551,7 +557,6 @@ pub fn compile_loop(
         exit_valid_masks: deopt_valid_masks,
         this_class_id: plan.this_class_id,
         class_ids: plan.class_ids_array(),
-        inlined_literals: plan.inlined_literals_array(),
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         entry_fn,
@@ -598,7 +603,8 @@ fn compile_leaf_function(
         )
         .ok()?;
     let helpers = HelperRefs::declare(module, &mut ctx.func)?;
-    let mut uses_string_owners = !plan.str_buf_slots.is_empty() || plan.ret_ty == Some(ValTy::Str);
+    let mut uses_string_owners =
+        plan.total_str_bufs != 0 || !plan.inlined_oas.is_empty() || plan.ret_ty == Some(ValTy::Str);
 
     let mut deopt_valid_masks: Vec<(u32, u64)> = Vec::new();
     {
@@ -644,6 +650,7 @@ fn compile_leaf_function(
             ptr_ty,
             helpers,
             string_owners: &mut uses_string_owners,
+            dynamic_strings: plan.total_str_bufs != 0,
             slots: &plan.slots,
             slot_index: &plan.slot_index,
             vars: &vars,
@@ -714,7 +721,6 @@ fn compile_leaf_function(
         deopt_valid_masks,
         this_class_id: plan.this_class_id,
         class_ids: plan.class_ids_array(),
-        inlined_literals: plan.inlined_literals_array(),
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         entry_fn,
@@ -753,7 +759,8 @@ fn compile_recursive_function(
         )
         .ok()?;
     let helpers = HelperRefs::declare(module, &mut ctx.func)?;
-    let mut uses_string_owners = !plan.str_buf_slots.is_empty() || plan.ret_ty == Some(ValTy::Str);
+    let mut uses_string_owners =
+        plan.total_str_bufs != 0 || !plan.inlined_oas.is_empty() || plan.ret_ty == Some(ValTy::Str);
 
     {
         let self_ref = module.declare_func_in_func(inner_id, &mut ctx.func);
@@ -827,6 +834,7 @@ fn compile_recursive_function(
             ptr_ty,
             helpers,
             string_owners: &mut uses_string_owners,
+            dynamic_strings: plan.total_str_bufs != 0,
             slots: &plan.slots,
             slot_index: &plan.slot_index,
             vars: &vars,
@@ -935,7 +943,6 @@ fn compile_recursive_function(
         deopt_valid_masks: Vec::new(),
         this_class_id: None,
         class_ids: [0; MAX_JIT_CLASSES],
-        inlined_literals: [std::ptr::null(); MAX_JIT_INLINED_LITS],
         _inlined_oas: Vec::new(),
         uses_objects: false,
         entry_fn,
@@ -1055,6 +1062,7 @@ struct Lowerer<'a, 'b> {
     ptr_ty: Type,
     helpers: HelperRefs,
     string_owners: &'a mut bool,
+    dynamic_strings: bool,
     slots: &'a [(u32, ValTy)],
     slot_index: &'a HashMap<u32, usize>,
     vars: &'a [Variable],
@@ -1154,7 +1162,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         match ty {
             ValTy::Scalar(s) => Some(self.to_bool(deopt_ip, val, s)),
             ValTy::Str => {
-                if !self.str_buf_index.is_empty() {
+                if self.dynamic_strings {
                     let call = self.b.ins().call(self.helpers.str_truthy, &[val]);
                     let result = self.b.inst_results(call)[0];
                     let invalid = self.b.ins().icmp_imm_s(IntCC::Equal, result, 2);
@@ -1396,10 +1404,25 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    fn switch_literal_table(&mut self, deopt_ip: usize, table: u32) {
+        let table = self.b.ins().iconst(types::I32, i64::from(table));
+        let call = self.b.ins().call(self.helpers.literal_table, &[table]);
+        let status = self.b.inst_results(call)[0];
+        let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
+        self.guard_zero(deopt_ip, failed);
+    }
+
     fn emit_str_buf_word(&mut self, buf_id: usize) -> Value {
         let id = self.b.ins().iconst(types::I32, buf_id as i64);
         let call = self.b.ins().call(self.helpers.str_buf_word, &[id]);
         self.b.inst_results(call)[0]
+    }
+
+    fn emit_str_assign(&mut self, deopt_ip: usize, dst: Value, src: Value) {
+        let call = self.b.ins().call(self.helpers.str_assign, &[dst, src]);
+        let status = self.b.inst_results(call)[0];
+        let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
+        self.guard_zero(deopt_ip, failed);
     }
 
     fn emit_str_reset(&mut self, deopt_ip: usize, dst: Value, val: Value, ty: ValTy) -> Option<()> {
@@ -1449,7 +1472,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         Some(())
     }
 
-    /// Write a `ValTy::Str` or scalar into `dst_op`, cloning into `dst_op`'s own
+    /// Write a `ValTy::Str` or scalar into `dst_op`, cloning its owner into `dst_op`'s own
     /// execution-local buffer when `dst_op` is tracked in `str_buf_index` (preserving PHP COW).
     fn write_val_cow(
         &mut self,
@@ -1462,7 +1485,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             && let Some(buf_id) = self.str_buf_id(dst_op)
         {
             let dst = self.emit_str_buf_word(buf_id);
-            self.emit_str_reset(deopt_ip, dst, val, ValTy::Str)?;
+            self.emit_str_assign(deopt_ip, dst, val);
             return self.write_operand(dst_op, dst);
         }
         self.write_operand(dst_op, val)
@@ -1733,34 +1756,14 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             arg_vals.push((v, ty));
         }
 
-        // 2. Swap `ctx.literals` to the callee's literals slice if needed (`PROCESS_JIT`-safe).
-        let saved_lits = if let Some(lit_slot) = site.lit_slot {
-            let saved = self.b.ins().load(
-                self.ptr_ty,
-                MemFlagsData::trusted(),
-                self.ctx_ptr,
-                OFF_LITERALS,
-            );
-            let ptr_bytes = self.ptr_ty.bytes() as i32;
-            let callee_lits = self.b.ins().load(
-                self.ptr_ty,
-                MemFlagsData::trusted(),
-                self.ctx_ptr,
-                OFF_INLINED_LITS + (lit_slot as i32) * ptr_bytes,
-            );
-            self.b.ins().store(
-                MemFlagsData::trusted(),
-                callee_lits,
-                self.ctx_ptr,
-                OFF_LITERALS,
-            );
-            Some(saved)
-        } else {
-            None
-        };
+        // 2. Select the callee's checked, request-owned literal table.
+        if let Some(slot) = site.lit_slot {
+            *self.string_owners = true;
+            self.switch_literal_table(deopt_ip, u32::from(slot) + 1);
+        }
 
         // 3. Declare fresh SSA variables for the callee's slots and bind parameters
-        //    (cloning any mutable `ValTy::Str` param into its own callee `JitStrPool` slot).
+        //    (cloning any mutable `ValTy::Str` param into its own callee execution-local string buffers slot).
         let c_vars = declare_slot_vars(self.b, &c_plan.slots, self.ptr_ty);
         let c_buf_base = self.callee_str_buf_base;
         for (idx, &(php_slot, ty)) in c_plan.slots.iter().enumerate() {
@@ -1769,8 +1772,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 if ty == ValTy::Str
                     && let Some(&c_bid) = c_plan.str_buf_index.get(&php_slot)
                 {
-                    let dst = self.emit_str_buf_ptr(c_buf_base + c_bid);
-                    self.emit_str_reset(deopt_ip, dst, v, vty)?;
+                    let dst = self.emit_str_buf_word(c_buf_base + c_bid);
+                    if vty == ValTy::Str {
+                        self.emit_str_assign(deopt_ip, dst, v);
+                    } else {
+                        self.emit_str_reset(deopt_ip, dst, v, vty)?;
+                    }
                     self.b.def_var(c_vars[idx], dst);
                 } else {
                     self.b.def_var(c_vars[idx], v);
@@ -1794,6 +1801,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let mut child = Lowerer {
             b: self.b,
             oa: c_oa,
+            string_owners: self.string_owners,
+            dynamic_strings: self.dynamic_strings,
             ptr_ty: self.ptr_ty,
             helpers: self.helpers,
             slots: &c_plan.slots,
@@ -1824,12 +1833,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         };
         child.lower_blocks(&c_plan.reachable)?;
 
-        // 5. Restore caller's `ctx.literals` and write back return value (COW-safe for `ValTy::Str`).
+        // 5. Restore caller literals before copying the returned word into its own buffer.
         self.b.switch_to_block(join_blk);
-        if let Some(saved) = saved_lits {
-            self.b
-                .ins()
-                .store(MemFlagsData::trusted(), saved, self.ctx_ptr, OFF_LITERALS);
+        if site.lit_slot.is_some() {
+            self.switch_literal_table(deopt_ip, 0);
         }
         if let Some(rty) = c_plan.ret_ty {
             let rv = self.b.block_params(join_blk)[0];
@@ -2267,7 +2274,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     }
                 } else {
                     let (summary, _) = self.read_builtin_arg(deopt_ip, arg0)?;
-                    let len = if self.str_buf_index.is_empty() {
+                    let len = if !self.dynamic_strings {
                         let len = self
                             .b
                             .ins()
@@ -2291,7 +2298,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         // the call so the interpreter emits the exact warning.
                         let wrong_len = self.b.ins().icmp_imm_s(IntCC::NotEqual, len, 1);
                         self.guard_zero(deopt_ip, wrong_len);
-                        if self.str_buf_index.is_empty() {
+                        if !self.dynamic_strings {
                             self.b.ins().band_imm_u(summary, 255)
                         } else {
                             let call = self.b.ins().call(self.helpers.str_first, &[summary]);
@@ -2731,7 +2738,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let (a, av) = self.read_val(op.op1)?;
                 if op.ext == CAST_STRING {
                     let dst = self.emit_str_buf_word(self.str_buf_id(op.result)?);
-                    self.emit_str_reset(ip, dst, a, av)?;
+                    if av == ValTy::Str {
+                        self.emit_str_assign(ip, dst, a);
+                    } else {
+                        self.emit_str_reset(ip, dst, a, av)?;
+                    }
                     self.write_operand(op.result, dst)?;
                     return Some(false);
                 }

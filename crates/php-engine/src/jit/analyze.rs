@@ -239,7 +239,7 @@ pub struct InlinedFuncSite<C = Rc<OpArray>> {
     pub arg_ops: Vec<(usize, Operand, ValTy)>,
     pub callee_oa: C,
     pub callee_fp: u64,
-    /// Slot index into `JitCtx::inlined_literals` if the callee reads string/assoc literals.
+    /// Zero-based callee source index; its execution-local literal table is index + 1.
     pub lit_slot: Option<u8>,
     pub plan: Box<FuncPlan<C>>,
 }
@@ -282,7 +282,7 @@ pub struct LoopPlan<C = Rc<OpArray>> {
     pub str_buf_slots: Vec<u32>,
     /// Map from PHP slot index -> `0..str_buf_slots.len()`.
     pub str_buf_index: HashMap<u32, usize>,
-    /// Total `JitStrPool` buffers required (caller `str_buf_slots` + max inlined callee scratch).
+    /// Total execution-local string buffers required (caller `str_buf_slots` + max inlined callee scratch).
     pub total_str_bufs: usize,
     pub def_before: Vec<u64>,
     pub exits: Vec<(u32, u64)>,
@@ -308,7 +308,6 @@ impl<C> LoopPlan<C> {
         }
         arr
     }
-
 }
 
 /// Verified compilation plan for a whole PHP user function or instance method.
@@ -352,7 +351,6 @@ impl<C> FuncPlan<C> {
         }
         arr
     }
-
 }
 
 fn intern_class_id(class_ids: &mut Vec<u32>, cid: u32) -> Option<u8> {
@@ -397,7 +395,7 @@ fn assign_inlined_lit_slots(
 }
 
 /// True if an inlined callee reads any string literal or associative-array key
-/// from `ctx.literals` at runtime.
+/// from its execution-local literal table at runtime.
 fn callee_needs_literals(oa: &OpArray, plan: &FuncPlan) -> bool {
     if !plan.assoc_accesses.is_empty() {
         return true;
@@ -594,9 +592,21 @@ impl<C> LoopPlan<C> {
             exits: self.exits,
             prop_accesses: self.prop_accesses,
             assoc_accesses: self.assoc_accesses,
-            inlined_methods: self.inlined_methods.into_iter().map(|site| site.try_map_code(code)).collect::<Result<_, E>>()?,
-            inlined_funcs: self.inlined_funcs.into_iter().map(|site| site.try_map_code(code)).collect::<Result<_, E>>()?,
-            inlined_oas: self.inlined_oas.into_iter().map(&mut *code).collect::<Result<_, E>>()?,
+            inlined_methods: self
+                .inlined_methods
+                .into_iter()
+                .map(|site| site.try_map_code(code))
+                .collect::<Result<_, E>>()?,
+            inlined_funcs: self
+                .inlined_funcs
+                .into_iter()
+                .map(|site| site.try_map_code(code))
+                .collect::<Result<_, E>>()?,
+            inlined_oas: self
+                .inlined_oas
+                .into_iter()
+                .map(&mut *code)
+                .collect::<Result<_, E>>()?,
             builtin_intrinsics: self.builtin_intrinsics,
             this_class_id: self.this_class_id,
             this_class_slot: self.this_class_slot,
@@ -630,8 +640,16 @@ impl<C> FuncPlan<C> {
             prop_accesses: self.prop_accesses,
             assoc_accesses: self.assoc_accesses,
             self_calls: self.self_calls,
-            inlined_funcs: self.inlined_funcs.into_iter().map(|site| site.try_map_code(code)).collect::<Result<_, E>>()?,
-            inlined_oas: self.inlined_oas.into_iter().map(&mut *code).collect::<Result<_, E>>()?,
+            inlined_funcs: self
+                .inlined_funcs
+                .into_iter()
+                .map(|site| site.try_map_code(code))
+                .collect::<Result<_, E>>()?,
+            inlined_oas: self
+                .inlined_oas
+                .into_iter()
+                .map(&mut *code)
+                .collect::<Result<_, E>>()?,
             builtin_intrinsics: self.builtin_intrinsics,
             this_class_id: self.this_class_id,
             this_class_slot: self.this_class_slot,

@@ -4780,6 +4780,41 @@ no idle timing claim is made. Linux validation was stopped when master advanced
 to 9452d2f5 (Tier-8 helper inlining). That integration requires request-local
 callee literal ownership without moving PHP handles into the compiler thread.
 
+#### Tier-8 request-bound inlining without literal pointers
+
+The 9452d2f5 integration retains string/assoc/builtin helper inlining and up to 24
+mutable slots. Caller/callee literal sources enter checked execution-local tables;
+native helpers switch integer table IDs after evaluating caller arguments and
+restore the caller on normal join. No literal slice or container pointer enters
+the string ABI. A failed callee returns to the caller init opcode; partial scratch
+owners disappear before interpreter replay.
+
+CompiledFunc/CompiledLoop now parameterize their request source bindings. The
+compiler thread erases its reconstructed OpArray bindings before sending plain
+compiled metadata; shared artifacts bind current request Rc sources afterward.
+No manual Send/Sync is needed. Recursive snapshot conversion preserves source
+vectors, literal slots and total scratch layouts; both cache keys include the
+callee intrinsic descriptors as well as source/layout fingerprints.
+
+A read-only inlined helper may receive a mutable word from its caller. Child
+lowering therefore inherits the caller's dynamic string-query mode, rather than
+inferring it solely from its own scratch slots. New tests cover growing strings,
+two distinct callee literal tables, caller restoration, nested scope restoration,
+invalid table IDs, exact original handles and heap accounting. All-target checks
+and 335 shadow tests pass; full release/multi-worker/differential gates follow.
+
+A focused debug_zval_dump probe then exposed a real native-only metadata bug:
+the reference and interpreter print an interned returned literal, while the JIT
+printed refcount(2). Byte-copying every COW assignment discarded the original
+header flags. Checked assignment now clones the ZStr owner into an independent
+slot; callee parameter binding and no-op string casts use the same operation.
+Actual mutation still separates through make_mut. Rebuilding a shared temporary
+discards its obsolete payload instead of copying it before clearing, and retired
+owners release outside the state borrow. Empty appends remain no-ops. The literal
+probe and an unmodified early-return parameter now match in both modes; all 335
+shadow tests and all three shared-cache tests pass afterward (Tier-8: 3 compiles,
+96 hits, 0 deopts). The original failed probes remain in stage57-inlined-flags-*.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

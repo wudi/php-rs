@@ -263,8 +263,6 @@ pub struct JitCtx {
     /// keeping OOP machine code 100% `ClassId`-independent across requests and workers.
     pub class_ids: [u32; MAX_JIT_CLASSES],
     /// `OpArray::literals` pointers for inlined helpers (`0..MAX_JIT_INLINED_LITS`),
-    /// keeping inlined string/assoc-key machine code 100% `PROCESS_JIT`-safe across workers.
-    pub inlined_literals: [*const Zval; MAX_JIT_INLINED_LITS],
     /// Active packed `foreach` iterator states (`0..MAX_JIT_ITERS`).
     pub iters: [JitIterBuf; MAX_JIT_ITERS],
 }
@@ -286,7 +284,6 @@ impl JitCtx {
             status: STATUS_OK,
             resume_ip: 0,
             class_ids: [0; MAX_JIT_CLASSES],
-            inlined_literals: [std::ptr::null(); MAX_JIT_INLINED_LITS],
             iters: [JitIterBuf::default(); MAX_JIT_ITERS],
         }
     }
@@ -314,7 +311,7 @@ pub struct CompiledFeIter {
 
 /// A compiled OSR loop region.
 #[derive(Clone)]
-pub struct CompiledLoop {
+pub struct CompiledLoop<C = Rc<OpArray>> {
     pub header_ip: u32,
     pub backedge_ip: u32,
     /// `(php_slot_index, ValTy)` ordered to match `slots_buf`.
@@ -332,7 +329,7 @@ pub struct CompiledLoop {
     pub fe_iters: Vec<CompiledFeIter>,
     /// Sorted PHP slot indices backed by exclusive execution-local string buffers (`0..str_buf_slots.len()`).
     pub str_buf_slots: Vec<u32>,
-    /// Total `JitStrPool` buffers needed (caller `str_buf_slots` + max inlined callee scratch).
+    /// Total execution-local string buffers needed (caller `str_buf_slots` + max inlined callee scratch).
     pub total_str_bufs: usize,
     /// Per-target-ip bitmask of scalar slots valid to write back on exit/deopt.
     pub exit_valid_masks: Vec<(u32, u64)>,
@@ -340,15 +337,38 @@ pub struct CompiledLoop {
     pub this_class_id: Option<u32>,
     /// VM-local `ClassId` table copied into `JitCtx::class_ids` on loop entry.
     pub class_ids: [u32; MAX_JIT_CLASSES],
-    /// `OpArray::literals` table copied into `JitCtx::inlined_literals` on loop entry.
-    pub inlined_literals: [*const Zval; MAX_JIT_INLINED_LITS],
-    /// Pinned inlined callee `OpArray` handles keeping `inlined_literals` valid.
-    pub _inlined_oas: Vec<Rc<OpArray>>,
+    /// Request-local inlined literal sources; compiler replies erase these bindings.
+    pub _inlined_oas: Vec<C>,
     pub uses_objects: bool,
     pub uses_string_owners: bool,
     pub entry_fn: LoopEntryFn,
     /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
     pub(crate) _code_owner: Option<SharedCodeOwner>,
+}
+
+impl<C> CompiledLoop<C> {
+    fn without_inlined_oas(self) -> CompiledLoop<()> {
+        CompiledLoop {
+            header_ip: self.header_ip,
+            backedge_ip: self.backedge_ip,
+            slots: self.slots,
+            live_in_mask: self.live_in_mask,
+            written_mask: self.written_mask,
+            arr_write_mask: self.arr_write_mask,
+            dense_arr_mask: self.dense_arr_mask,
+            fe_iters: self.fe_iters,
+            str_buf_slots: self.str_buf_slots,
+            total_str_bufs: self.total_str_bufs,
+            exit_valid_masks: self.exit_valid_masks,
+            this_class_id: self.this_class_id,
+            class_ids: self.class_ids,
+            _inlined_oas: self._inlined_oas.into_iter().map(|_| ()).collect(),
+            uses_objects: self.uses_objects,
+            uses_string_owners: self.uses_string_owners,
+            entry_fn: self.entry_fn,
+            _code_owner: self._code_owner,
+        }
+    }
 }
 
 impl CompiledLoop {
@@ -365,7 +385,7 @@ impl CompiledLoop {
 
 /// A compiled user function.
 #[derive(Clone)]
-pub struct CompiledFunc {
+pub struct CompiledFunc<C = Rc<OpArray>> {
     pub param_tys: Vec<ValTy>,
     pub ret_ty: Option<ValTy>,
     pub is_recursive: bool,
@@ -379,7 +399,7 @@ pub struct CompiledFunc {
     pub fe_iters: Vec<CompiledFeIter>,
     /// Sorted PHP slot indices backed by exclusive execution-local string buffers (`0..str_buf_slots.len()`).
     pub str_buf_slots: Vec<u32>,
-    /// Total `JitStrPool` buffers needed (caller `str_buf_slots` + max inlined callee scratch).
+    /// Total execution-local string buffers needed (caller `str_buf_slots` + max inlined callee scratch).
     pub total_str_bufs: usize,
     /// Per-deopt-ip bitmask of scalar slots valid to write back into a materialized frame.
     pub deopt_valid_masks: Vec<(u32, u64)>,
@@ -387,15 +407,37 @@ pub struct CompiledFunc {
     pub this_class_id: Option<u32>,
     /// VM-local `ClassId` table copied into `JitCtx::class_ids` on function entry.
     pub class_ids: [u32; MAX_JIT_CLASSES],
-    /// `OpArray::literals` table copied into `JitCtx::inlined_literals` on function entry.
-    pub inlined_literals: [*const Zval; MAX_JIT_INLINED_LITS],
-    /// Pinned inlined callee `OpArray` handles keeping `inlined_literals` valid.
-    pub _inlined_oas: Vec<Rc<OpArray>>,
+    /// Request-local inlined literal sources; compiler replies erase these bindings.
+    pub _inlined_oas: Vec<C>,
     pub uses_objects: bool,
     pub uses_string_owners: bool,
     pub entry_fn: FuncEntryFn,
     /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
     pub(crate) _code_owner: Option<SharedCodeOwner>,
+}
+
+impl<C> CompiledFunc<C> {
+    fn without_inlined_oas(self) -> CompiledFunc<()> {
+        CompiledFunc {
+            param_tys: self.param_tys,
+            ret_ty: self.ret_ty,
+            is_recursive: self.is_recursive,
+            slots: self.slots,
+            arr_write_mask: self.arr_write_mask,
+            dense_arr_mask: self.dense_arr_mask,
+            fe_iters: self.fe_iters,
+            str_buf_slots: self.str_buf_slots,
+            total_str_bufs: self.total_str_bufs,
+            deopt_valid_masks: self.deopt_valid_masks,
+            this_class_id: self.this_class_id,
+            class_ids: self.class_ids,
+            _inlined_oas: self._inlined_oas.into_iter().map(|_| ()).collect(),
+            uses_objects: self.uses_objects,
+            uses_string_owners: self.uses_string_owners,
+            entry_fn: self.entry_fn,
+            _code_owner: self._code_owner,
+        }
+    }
 }
 
 impl CompiledFunc {
@@ -788,7 +830,6 @@ fn bind_shared_func(shared: SharedFuncCode, plan: &analyze::FuncPlan) -> Arc<Com
         deopt_valid_masks: shared.deopt_valid_masks,
         this_class_id: plan.this_class_id,
         class_ids: plan.class_ids_array(),
-        inlined_literals: plan.inlined_literals_array(),
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         uses_string_owners: shared.uses_string_owners,
@@ -812,7 +853,6 @@ fn bind_shared_loop(shared: SharedLoopCode, plan: &analyze::LoopPlan) -> Arc<Com
         exit_valid_masks: shared.exit_valid_masks,
         this_class_id: plan.this_class_id,
         class_ids: plan.class_ids_array(),
-        inlined_literals: plan.inlined_literals_array(),
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         uses_string_owners: shared.uses_string_owners,

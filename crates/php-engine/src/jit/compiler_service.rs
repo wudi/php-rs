@@ -135,12 +135,12 @@ enum Job {
     Function(
         CodeSnapshot,
         FuncPlan<CodeSnapshot>,
-        Sender<Option<CompiledFunc>>,
+        Sender<Option<CompiledFunc<()>>>,
     ),
     Loop(
         CodeSnapshot,
         LoopPlan<CodeSnapshot>,
-        Sender<Option<CompiledLoop>>,
+        Sender<Option<CompiledLoop<()>>>,
     ),
 }
 
@@ -172,7 +172,7 @@ impl CompilerState {
         &mut self,
         code: CodeSnapshot,
         plan: FuncPlan<CodeSnapshot>,
-    ) -> Option<CompiledFunc> {
+    ) -> Option<CompiledFunc<()>> {
         self.guarded(|state| {
             let oa = code.into_local();
             let plan = plan
@@ -188,10 +188,15 @@ impl CompilerState {
                 &plan,
                 id,
             )
+            .map(|compiled| compiled.without_inlined_oas())
         })
     }
 
-    fn region(&mut self, code: CodeSnapshot, plan: LoopPlan<CodeSnapshot>) -> Option<CompiledLoop> {
+    fn region(
+        &mut self,
+        code: CodeSnapshot,
+        plan: LoopPlan<CodeSnapshot>,
+    ) -> Option<CompiledLoop<()>> {
         self.guarded(|state| {
             let oa = code.into_local();
             let plan = plan
@@ -207,6 +212,7 @@ impl CompilerState {
                 &plan,
                 id,
             )
+            .map(|compiled| compiled.without_inlined_oas())
         })
     }
 }
@@ -283,7 +289,7 @@ impl CompilerService {
             && result.recv().ok() == Some(true)
     }
 
-    pub(super) fn function(&self, oa: &OpArray, plan: &FuncPlan) -> Option<CompiledFunc> {
+    pub(super) fn function(&self, oa: &OpArray, plan: &FuncPlan) -> Option<CompiledFunc<()>> {
         if self.process_id != std::process::id() {
             return None;
         }
@@ -303,7 +309,7 @@ impl CompilerService {
         result.recv().ok().flatten()
     }
 
-    pub(super) fn region(&self, oa: &OpArray, plan: &LoopPlan) -> Option<CompiledLoop> {
+    pub(super) fn region(&self, oa: &OpArray, plan: &LoopPlan) -> Option<CompiledLoop<()>> {
         if self.process_id != std::process::id() {
             return None;
         }
