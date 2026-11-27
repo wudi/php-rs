@@ -4933,6 +4933,36 @@ zero deopts. These local measurements show a material native property cost.
 The benchmark does not isolate object lookup from changes to interrupt polling.
 The release binary is restored and its hash verified after measurement.
 
+#### Owned symbol index and bundle images
+
+Checkpoint 60 removes the mapped backing pointer, raw slice construction and
+handwritten Send/Sync from the symbol index. The index and bundle now forbid
+unsafe code. Loading creates one immutable process snapshot. Within a bundle,
+the embedded index and assets borrow ranges of the same owned bytes. For an
+embedded executable, the loader reads the trailer and then just the payload
+from the existing file descriptor. Ordinary executable startup still reads
+only the trailer for detection. Checksum and format validation still apply
+before publishing a new image. An opened index remains usable after the source
+file is truncated. File snapshot allocations are excluded from the PHP heap,
+as the former OS mapping was.
+
+The change exchanges file-backed pages for private process storage. Within one
+process, workers share the same snapshot. In nine alternating macOS runs per
+version, each artifact was about 16 MiB. CLI launch medians changed from 32.75
+to 32.98 ms for the index and 28.19 to 28.96 ms for a standalone archive. Peak
+RSS medians increased by 144 KiB and 320 KiB respectively. Both PHP-visible
+heap tuples were identical to checkpoint 59, including a 2 MiB real peak.
+These single-process measurements do not measure aggregate proportional memory
+use across separate processes. Full samples are in `target/safe-kernel/stage60-open-perf.log`.
+
+macOS passes 339 heap-shadow tests, 1033 workspace tests (two ignored), seven
+optimized CLI tests covering the index, bundle and reload, all 1135 CLI
+differential cases, 284 warm HTTP responses and all 19 JIT fixtures in both
+modes. The minimal runtime and reduced feature checks are warning-free, as is
+the optimized CLI build. Linux passes 339 optimized heap-shadow tests, six
+optimized index, reload and bundle tests, and 284 warm HTTP responses. The
+Linux release build has zero warnings.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

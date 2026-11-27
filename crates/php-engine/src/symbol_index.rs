@@ -1,10 +1,12 @@
 //! Native runtime binary symbol index (`.phprs-idx` v2).
 //!
 //! Replaces PHP-land Composer `ClassLoader` callbacks and eager `autoload.files`
-//! with a read-only `mmap`'d binary table mapping classes, interfaces, traits,
+//! with an owned read-only binary table mapping classes, interfaces, traits,
 //! enums, functions, and constants directly to canonicalized file entries,
 //! lock-free per-file compiled templates (`OnceLock<Arc<CompiledEntry>>`), and
 //! optional AOT-precompiled bytecode blobs for zero-source-I/O cold startup.
+
+#![forbid(unsafe_code)]
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -266,80 +268,8 @@ impl ParsedHeader {
     }
 }
 
-pub(crate) enum Backing {
-    #[cfg(unix)]
-    Mmap {
-        ptr: *const u8,
-        len: usize,
-    },
-    Owned(Vec<u8>),
-}
-
-// SAFETY: `Backing::Mmap` points to an immutable `PROT_READ | MAP_PRIVATE`
-// mapping whose lifetime is tied exclusively to `Backing`'s `Drop`.
-unsafe impl Send for Backing {}
-unsafe impl Sync for Backing {}
-
-impl Backing {
-    pub(crate) fn mmap_file(path: &Path) -> Result<Arc<Self>, IndexError> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let file = std::fs::File::open(path)?;
-            let len = usize::try_from(file.metadata()?.len())
-                .map_err(|_| IndexError::Format("file exceeds addressable memory"))?;
-            if len == 0 {
-                return Ok(Arc::new(Self::Owned(Vec::new())));
-            }
-            let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ,
-                    libc::MAP_PRIVATE,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            if ptr == libc::MAP_FAILED {
-                return Err(IndexError::Io(std::io::Error::last_os_error()));
-            }
-            Ok(Arc::new(Self::Mmap {
-                ptr: ptr as *const u8,
-                len,
-            }))
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(Arc::new(Self::Owned(std::fs::read(path)?)))
-        }
-    }
-
-    #[inline]
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        match self {
-            #[cfg(unix)]
-            Self::Mmap { ptr, len } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
-            Self::Owned(v) => v.as_slice(),
-        }
-    }
-}
-
-impl Drop for Backing {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Self::Mmap { ptr, len } = *self {
-            if len > 0 {
-                unsafe {
-                    libc::munmap(ptr as *mut libc::c_void, len);
-                }
-            }
-        }
-    }
-}
-
 struct IndexStorage {
-    backing: Arc<Backing>,
+    backing: Arc<Vec<u8>>,
     start: usize,
     len: usize,
 }
@@ -351,7 +281,7 @@ impl IndexStorage {
     }
 }
 
-/// Process-wide, thread-safe, zero-copy symbol index and lock-free template cache.
+/// Process-wide symbol index with shared image bytes and a lock-free template cache.
 pub struct SymbolIndex {
     storage: IndexStorage,
     header: ParsedHeader,
@@ -362,24 +292,28 @@ pub struct SymbolIndex {
 }
 
 impl SymbolIndex {
-    /// Open and `mmap` (read-only) a `.phprs-idx` file from disk.
+    /// Read a `.phprs-idx` file into a process-owned snapshot.
     pub fn open(path: &Path) -> Result<Arc<Self>, IndexError> {
-        let backing = Backing::mmap_file(path)?;
-        let len = backing.as_slice().len();
+        let bytes = {
+            // Index image bytes are process storage, outside the PHP heap.
+            let _metadata = crate::mem::pause();
+            std::fs::read(path)?
+        };
+        let len = bytes.len();
         if len < HEADER_SIZE {
             return Err(IndexError::Format("file smaller than header"));
         }
         Self::from_storage(IndexStorage {
-            backing,
+            backing: Arc::new(bytes),
             start: 0,
             len,
         })
     }
 
     /// Zero-copy slice constructor used by `PrxBundle` to mount an embedded
-    /// `.phprs-idx` v2 section straight from the bundle's shared `mmap`.
+    /// `.phprs-idx` v2 section straight from the bundle's shared bytes.
     pub(crate) fn from_backing_slice(
-        backing: Arc<Backing>,
+        backing: Arc<Vec<u8>>,
         start: usize,
         len: usize,
     ) -> Result<Arc<Self>, IndexError> {
@@ -398,7 +332,7 @@ impl SymbolIndex {
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Arc<Self>, IndexError> {
         let len = bytes.len();
         Self::from_storage(IndexStorage {
-            backing: Arc::new(Backing::Owned(bytes)),
+            backing: Arc::new(bytes),
             start: 0,
             len,
         })
@@ -629,7 +563,7 @@ impl SymbolIndex {
     }
 
     /// Return the cached compiled template for `file_id`, lazily decoding an
-    /// AOT-precompiled blob from the `mmap`'d `.phprs-idx` image on first use.
+    /// AOT-precompiled blob from the owned `.phprs-idx` image on first use.
     pub(crate) fn load_or_decode_template(&self, file_id: u32) -> Option<&Arc<CompiledEntry>> {
         let slot = self.templates.get(file_id as usize)?;
         if let Some(entry) = slot.get() {
@@ -1112,7 +1046,7 @@ class Greeter {
     }
 
     #[test]
-    fn open_mmap_roundtrip() {
+    fn open_snapshot_survives_file_replacement() {
         let mut builder = SymbolIndexBuilder::new();
         let f0 = builder.add_file(b"A.php".to_vec(), 42, 7, 0);
         builder.add_class(b"A", SymbolKind::Class, f0);
@@ -1122,6 +1056,7 @@ class Greeter {
             std::env::temp_dir().join(format!("php-rs-symidx-test-{}.idx", std::process::id()));
         std::fs::write(&path, &bytes).unwrap();
         let index = SymbolIndex::open(&path).unwrap();
+        std::fs::write(&path, b"").unwrap();
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(index.lookup_class(b"a"), Some(f0));

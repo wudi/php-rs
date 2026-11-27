@@ -32,7 +32,7 @@
 |     - ini_defaults                                                   |
 |     - assets_toc: [(rel_path, off, len)]                             |
 |   Section 2: Entrypoint 原始源码（AOT 不可用/ABI 变更时的回退源）       |
-|   Section 3: 完整 .phprs-idx v2 镜像（共享同一 mmap 零拷贝挂载！）      |
+|   Section 3: 完整 .phprs-idx v2 镜像（共享同一归档的字节缓冲）      |
 |   Section 4: Static Assets Blob（配置、JSON、模板、非索引 PHP 文件）   |
 +----------------------------------------------------------------------+ EOF - 32
 | 固定 32 字节 Trailer (PRXFOOT1)                                       |
@@ -44,7 +44,7 @@
 ### 2. 核心设计原理
 
 #### (1) 共享 `Arc<Backing>` 零拷贝切片
-`PrxBundle` 将可执行文件（或 `.prx`）以只读 `PROT_READ | MAP_PRIVATE` 方式 `mmap` 一次，底层持有 `Arc<Backing>`。挂载内嵌的 `.phprs-idx` v2 时直接调用 `SymbolIndex::from_backing_slice(backing, payload_start + index_off, index_len)`，**与主包共享同一内核内存映射，0 字节内存复制**，OS 按需缺页将真正执行到的字节码页拉入物理内存。
+`PrxBundle` 在进程内持有一份归档字节。它检查可执行文件末尾的 trailer 后，仅从同一个文件读取 PHP 归档段。挂载内嵌的 `.phprs-idx` v2 时，通过 `SymbolIndex::from_backing_slice` 共享这一缓冲区，索引和资产无需再次拷贝。读取的归档字节不计入 PHP 请求堆。
 
 #### (2) 无构建机路径泄漏：虚拟根路径与只读 `prx://` 虚拟文件系统
 - 构建期所有 AOT 预编译文件（含入口脚本与全部依赖类）均以 `prx://app/<rel_path>` 作为编译文件名传入，彻底杜绝构建机本地绝对路径（如 `/Users/ci/work/...`）泄漏进产物。

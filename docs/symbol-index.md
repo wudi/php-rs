@@ -1,6 +1,6 @@
 # Native Binary Symbol Index (`.phprs-idx` v2)
 
-`php-rs` 内置了一套不依赖 Composer PHP 运行时机制的**原生二进制符号索引与 AOT 字节码自动加载方案**。它将类、接口、Trait、枚举、函数和常量的符号解析与加载直接下沉到 `php-engine` 运行时内部，通过只读 `mmap`、无锁进程级模板缓存和可选的 AOT 预编译字节码，彻底消除传统 Composer 自动加载的 PHP 栈帧、文件元数据风暴以及 `autoload.files` 急切加载开销。
+`php-rs` 内置了一套不依赖 Composer PHP 运行时机制的**原生二进制符号索引与 AOT 字节码自动加载方案**。它将类、接口、Trait、枚举、函数和常量的符号解析与加载直接下沉到 `php-engine` 运行时内部，通过进程持有的只读索引、无锁进程级模板缓存和可选的 AOT 预编译字节码，彻底消除传统 Composer 自动加载的 PHP 栈帧、文件元数据风暴以及 `autoload.files` 急切加载开销。
 
 ---
 
@@ -8,10 +8,10 @@
 
 | 痛点 | 传统 PHP + Composer 机制 | `.phprs-idx` v2 原生方案 |
 |---|---|---|
-| **用户态回调栈帧** | 每次类 miss 退出 VM → 调 `spl_autoload_register` → `ClassLoader::loadClass` → `findFile` → 隔离闭包 → `include`（每类 4~5 个 PHP 帧） | VM 内核在 `find_class`/`find_function`/`lookup_constant` 直接查只读 `mmap` 表，纯声明文件 **0 PHP 帧**完成注册 |
+| **用户态回调栈帧** | 每次类 miss 退出 VM → 调 `spl_autoload_register` → `ClassLoader::loadClass` → `findFile` → 隔离闭包 → `include`（每类 4~5 个 PHP 帧） | VM 内核在 `find_class`/`find_function`/`lookup_constant` 直接查只读索引表，纯声明文件 **0 PHP 帧**完成注册 |
 | **函数与常量无法按需加载** | PHP 无原生函数/常量 autoload，迫使 Composer 用 `autoload_files.php` 在每个请求启动时把全部 helper/polyfill 文件无条件 `require` 一遍 | 三张开放寻址表统一索引 **Class / Function / Constant**，helper 文件完全按需懒加载；仅纯副作用文件标记 `eager` |
-| **每请求重复建表与磁盘 I/O** | `-o -a` 会在每个请求把数千条 `autoload_static.php` 字符串数组实例化到 PHP 堆；每次 `include` 还伴随 `stat`/`realpath`/`read` | 单文件只读 `mmap` 跨进程/线程共享，0 PHP 堆分配；热请求命中 `OnceLock` **0 次磁盘 syscall** |
-| **冷启动重复解析编译** | 即使索引命中，新进程仍需逐个读取 `.php` 源码 → 词法分析 → LR(1) 语法分析 → AST 编译 | `--precompile` 将冻结字节码模板内嵌进 `.phprs-idx` v2，冷启动直接从 `mmap` 按需解码字节码，**0 `.php` 源码读取** |
+| **每请求重复建表与磁盘 I/O** | `-o -a` 会在每个请求把数千条 `autoload_static.php` 字符串数组实例化到 PHP 堆；每次 `include` 还伴随 `stat`/`realpath`/`read` | 进程内线程共享一份索引字节，载入的字节不计入 PHP 堆；热请求命中 `OnceLock` **0 次磁盘 syscall** |
+| **冷启动重复解析编译** | 即使索引命中，新进程仍需逐个读取 `.php` 源码 → 词法分析 → LR(1) 语法分析 → AST 编译 | `--precompile` 将冻结字节码模板内嵌进 `.phprs-idx` v2，冷启动直接从索引字节按需解码字节码，**0 `.php` 源码读取** |
 
 ---
 
@@ -20,7 +20,7 @@
 ```mermaid
 flowchart TD
     A["VM 符号查找 miss<br/>find_class / find_function / lookup_constant"] --> B["栈上零分配规约 Key<br/>(Class/Func: ASCII 小写; Const: NS 小写 + 短名原样)"]
-    B --> C["mmap 只读开放寻址表 O(1) 探测<br/>(xxh3_64 高 32 位 tag 先过滤，未命中不读 StringPool 页)"]
+    B --> C["只读开放寻址表 O(1) 探测<br/>(xxh3_64 高 32 位 tag 先过滤，未命中不读 StringPool 页)"]
     C -- miss --> D["回退用户注册的 spl_autoload_register<br/>(保持 100% 兼容扩展性)"]
     C -- hit: FileId --> E["检查 Vm.index_file_state[FileId]<br/>(防重复加载与递归循环)"]
     E --> F{"OnceLock&lt;Arc&lt;CompiledEntry&gt;&gt;<br/>或内嵌 AOT 字节码可用?"}
@@ -76,8 +76,8 @@ flowchart TD
 
 **关键微架构设计**：
 - **16B 槽位 + 32 位指纹过滤**：每条 64B CPU Cache Line 容纳 4 个 `SymbolSlot`。探测时先比对 `slot.hash_tag == tag && slot.name_len == key.len()`，**未命中时根本不触碰 `StringPool` 内存页**（碰撞概率 $2^{-32}$），负载因子控制在 $\le 0.55$。
-- **零 `unsafe` 结构体强转**：除 Unix `libc::mmap`/`munmap` 外，全部表项按显式小端字节解码，杜绝未对齐访问 UB；打开索引时一次性校验 `checksum`、全部节边界、所有路径与模板切片范围。
-- **跨进程共享页缓存**：`SymbolIndex::open()` 使用 `PROT_READ | MAP_PRIVATE` 映射，多进程/多 Worker 共享同一份只读 OS Page Cache。
+- **零 `unsafe` 结构体强转**：全部表项按显式小端字节解码，杜绝未对齐访问 UB；打开索引时一次性校验 `checksum`、全部节边界、所有路径与模板切片范围。
+- **进程持有索引快照**：`SymbolIndex::open()` 读取一次索引文件。同一进程的 worker 共享同一份快照，独立进程各自保留一份。以下历史基准使用当时的 mmap 版本。
 
 ### 2. PHP 大小写语义 100% 保真
 
@@ -186,7 +186,7 @@ php-rs --index app.idx --workers 4 --run job1.php job2.php job3.php
 # 4) 内置 HTTP 服务器
 php-rs --index app.idx -S 127.0.0.1:8080 -t public
 
-# 5) php-fpm（通过环境变量注入，进程启动时 mmap 一次并共享给全部 FPM worker）
+# 5) php-fpm（通过环境变量注入，进程启动时读取一次并共享给全部 FPM worker）
 PHPRS_SYMBOL_INDEX=/srv/my-app/app.idx php-fpm -y php-fpm.conf -F
 ```
 

@@ -7,13 +7,15 @@
 //!    INI defaults, and static asset TOC).
 //! 2. Entrypoint source fallback (used if AOT bytecode is absent or ABI changed).
 //! 3. An embedded `.phprs-idx` v2 binary symbol index + AOT bytecode templates,
-//!    mounted zero-copy directly from the same `mmap`.
+//!    mounted directly from the shared payload bytes.
 //! 4. Static assets blob (config files, JSON, templates, non-indexed PHP files)
 //!    exposed read-only through the built-in `prx://` stream/fs hooks.
 //!
 //! When appended to a `php-rs` runtime executable with a 4 KiB-aligned payload
 //! and a 32-byte `PRXFOOT1` trailer at EOF, the binary auto-detects itself and
 //! executes the bundled PHP application with zero external source files.
+
+#![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -27,7 +29,7 @@ use xxhash_rust::xxh3::Xxh3;
 use crate::builtins::fs::StatBuf;
 use crate::compiled_cache::CompiledEntry;
 use crate::sandbox::SandboxPolicy;
-use crate::symbol_index::{Backing, IndexError, SymbolIndex, current_abi_hash};
+use crate::symbol_index::{IndexError, SymbolIndex, current_abi_hash};
 
 pub const PRX_MAGIC: [u8; 8] = *b"PHPRSBUN";
 pub const PRX_VERSION: u32 = 2;
@@ -159,11 +161,9 @@ fn check_slice(total: usize, off: u32, len: u32) -> Result<(), BundleError> {
     Ok(())
 }
 
-/// A validated, read-only, thread-safe `.prx` bundle backed by an `mmap` (or memory buffer).
+/// A validated, read-only, thread-safe `.prx` bundle with shared payload bytes.
 pub struct PrxBundle {
-    backing: Arc<Backing>,
-    payload_start: usize,
-    payload_len: usize,
+    backing: Arc<Vec<u8>>,
     embedded: bool,
     version: u32,
     entry_src_off: u32,
@@ -180,11 +180,13 @@ pub struct PrxBundle {
 }
 
 impl PrxBundle {
-    /// Open a standalone `.prx` file via read-only `mmap`.
+    /// Read a standalone `.prx` file into a process-owned snapshot.
     pub fn open_prx(path: &Path) -> Result<Arc<Self>, BundleError> {
-        let backing = Backing::mmap_file(path)?;
-        let len = backing.as_slice().len();
-        Self::parse_from_backing(backing, 0, len, false)
+        let bytes = {
+            let _metadata = crate::mem::pause();
+            std::fs::read(path)?
+        };
+        Self::from_bytes(bytes)
     }
 
     /// Inspect `exe_path` for an appended `PRXFOOT1` trailer.
@@ -213,11 +215,24 @@ impl PrxBundle {
                 "trailer payload out of executable bounds",
             ));
         }
-        drop(file);
-
-        let backing = Backing::mmap_file(exe_path)?;
-        let bundle =
-            Self::parse_from_backing(backing, payload_offset as usize, payload_len as usize, true)?;
+        let len = usize::try_from(payload_len)
+            .map_err(|_| BundleError::Format("payload exceeds addressable memory"))?;
+        // Snapshot just the PHP payload from the same file used to read the
+        // trailer. The executable prefix is never copied into the heap.
+        file.seek(SeekFrom::Start(payload_offset))?;
+        let bytes = {
+            let _metadata = crate::mem::pause();
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(len)
+                .map_err(std::io::Error::other)?;
+            file.take(payload_len).read_to_end(&mut bytes)?;
+            bytes
+        };
+        if bytes.len() != len {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        let bundle = Self::parse_from_backing(Arc::new(bytes), true)?;
         let header_checksum = read_u64_le(bundle.payload(), CHECKSUM_OFFSET);
         if header_checksum != trailer_checksum {
             return Err(BundleError::Format("trailer checksum mismatch"));
@@ -235,25 +250,15 @@ impl PrxBundle {
 
     /// Parse a `.prx` payload directly from an in-memory buffer.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Arc<Self>, BundleError> {
-        let len = bytes.len();
-        Self::parse_from_backing(Arc::new(Backing::Owned(bytes)), 0, len, false)
+        Self::parse_from_backing(Arc::new(bytes), false)
     }
 
-    fn parse_from_backing(
-        backing: Arc<Backing>,
-        payload_start: usize,
-        payload_len: usize,
-        embedded: bool,
-    ) -> Result<Arc<Self>, BundleError> {
-        let full = backing.as_slice();
-        if payload_start
-            .checked_add(payload_len)
-            .is_none_or(|end| end > full.len())
-            || payload_len < PRX_HEADER_SIZE
-        {
+    fn parse_from_backing(backing: Arc<Vec<u8>>, embedded: bool) -> Result<Arc<Self>, BundleError> {
+        let payload = backing.as_slice();
+        let payload_len = payload.len();
+        if payload_len < PRX_HEADER_SIZE {
             return Err(BundleError::Format("payload smaller than header"));
         }
-        let payload = &full[payload_start..payload_start + payload_len];
         if payload[0..8] != PRX_MAGIC {
             return Err(BundleError::Format("bad bundle magic"));
         }
@@ -300,7 +305,7 @@ impl PrxBundle {
         let symbol_index = if index_len > 0 {
             Some(SymbolIndex::from_backing_slice(
                 backing.clone(),
-                payload_start + index_off as usize,
+                index_off as usize,
                 index_len as usize,
             )?)
         } else {
@@ -324,8 +329,6 @@ impl PrxBundle {
 
         Ok(Arc::new(Self {
             backing,
-            payload_start,
-            payload_len,
             embedded,
             version,
             entry_src_off,
@@ -344,7 +347,7 @@ impl PrxBundle {
 
     #[inline]
     fn payload(&self) -> &[u8] {
-        &self.backing.as_slice()[self.payload_start..self.payload_start + self.payload_len]
+        self.backing.as_slice()
     }
 
     pub fn symbol_index(&self) -> Option<&Arc<SymbolIndex>> {
@@ -501,7 +504,7 @@ impl PrxBundle {
             asset_count: self.manifest.assets.len(),
             assets_bytes: self.assets_len,
             index_bytes: self.index_len,
-            payload_bytes: self.payload_len,
+            payload_bytes: self.backing.len(),
             embedded: self.embedded,
         }
     }
