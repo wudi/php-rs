@@ -25,6 +25,13 @@ struct SourceCache {
     max_entries: usize,
 }
 
+fn retained_bytes(program: &Program) -> usize {
+    // Charge the immutable root and its shared-owner bookkeeping in the
+    // same units as the tree. The cache entry and key are charged separately.
+    let shared_root = std::mem::size_of::<Program>() + 2 * std::mem::size_of::<usize>() + 16;
+    shared_root.saturating_add(php_ast::retained_program_bytes(program))
+}
+
 impl SourceCache {
     fn new(max_bytes: usize, max_entries: usize) -> Self {
         Self {
@@ -43,18 +50,17 @@ impl SourceCache {
             entry.used = self.clock;
             return Ok(entry.program.clone());
         }
-        let (parsed, retained) =
-            crate::mem::measure_untracked(|| php_parser::parse_with(src, short_tags).map(Arc::new));
-        let program = parsed?;
-        let bytes =
-            retained + src.len() + std::mem::size_of::<Entry>() + std::mem::size_of::<Vec<u8>>();
+        let program = Arc::new(php_parser::parse_with(src, short_tags)?);
+        let bytes = retained_bytes(&program)
+            .saturating_add(src.len())
+            .saturating_add(std::mem::size_of::<Entry>() + std::mem::size_of::<Vec<u8>>());
         // Bound retained AST allocations as well as source bytes. Oversize
         // scripts execute normally without evicting the working set; the
         // entry cap separately bounds hash-table bookkeeping.
         if bytes > self.max_bytes || self.max_entries == 0 {
             return Ok(program);
         }
-        while self.bytes + bytes > self.max_bytes
+        while self.bytes > self.max_bytes - bytes
             || self.modes.iter().map(HashMap::len).sum::<usize>() >= self.max_entries
         {
             let (mode, source) = self
@@ -158,6 +164,52 @@ mod tests {
             &cache.parse(b"<?php echo 1;", true).unwrap()
         ));
     }
+
+    #[test]
+    fn retained_tree_charge_matches_the_allocation_observer() {
+        let fixtures: &[&[u8]] = &[
+            b"",
+            include_bytes!("../../../tests/cases/php_src_lang/fiber_resume_state.php"),
+            include_bytes!("../../../tests/cases/xmlreader/fiber_stream_callbacks.php"),
+            br#"<?php
+                namespace Demo;
+                use Library\{One, Two as Alias};
+                /** Class documentation. */
+                #[One([1, 'two'])]
+                class Example implements One, Alias {
+                    use Left, Right {
+                        Left::run insteadof Right;
+                        Right::run as private other;
+                    }
+                    public string $value {
+                        get => "value";
+                    }
+                    public function method((One&Alias)|null $input = null): string {
+                        try {
+                            $arrow = fn($key) => match ($key) {
+                                1, 2 => "a {$key}",
+                                default => "other",
+                            };
+                            return $arrow(1);
+                        } catch (\Exception|\Error $e) {
+                            return $e->getMessage();
+                        } finally {
+                            echo "done";
+                        }
+                    }
+                }
+            "#,
+        ];
+        for src in fixtures {
+            // Initialize any parser globals outside the measured interval.
+            let _ = php_parser::parse_with(src, false).unwrap();
+            let (program, observed) = crate::mem::measure_untracked(|| {
+                Arc::new(php_parser::parse_with(src, false).unwrap())
+            });
+            assert_eq!(retained_bytes(&program), observed);
+        }
+    }
+
     #[test]
     fn immutable_syntax_is_shared_across_worker_threads() {
         let a = std::thread::spawn(|| parse(b"<?php echo 'shared AST';", true).unwrap());

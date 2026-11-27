@@ -195,6 +195,22 @@ pub(crate) fn locale_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Initialize process-wide LC_CTYPE once, serialized with other libc locale
+/// operations. Zend resets this category during process startup.
+pub(crate) fn initialize_ctype() {
+    static INITIALIZED: std::sync::Once = std::sync::Once::new();
+    INITIALIZED.call_once(|| {
+        let _guard = locale_lock();
+        // SAFETY: setlocale reads these NUL-terminated literals and its
+        // returned process-global pointer is inspected only for nullness.
+        unsafe {
+            if libc::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr()).is_null() {
+                libc::setlocale(libc::LC_CTYPE, c"C".as_ptr());
+            }
+        }
+    });
+}
+
 fn try_setlocale(vm: &mut Vm, cat: libc::c_int, loc: &[u8]) -> Option<Vec<u8>> {
     let query = loc == b"0";
     // string.c:4905: only an over-long name warns; every candidate is tried

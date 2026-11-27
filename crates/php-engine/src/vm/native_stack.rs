@@ -2,6 +2,7 @@
 
 /// Returns the high address and usable size of a downward-growing stack.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)] // pthread stack queries.
 pub(super) fn bounds() -> Option<(usize, usize)> {
     let thread = unsafe { libc::pthread_self() };
     let top = unsafe { libc::pthread_get_stackaddr_np(thread) } as usize;
@@ -10,6 +11,7 @@ pub(super) fn bounds() -> Option<(usize, usize)> {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)] // Linux thread identity and pthread stack queries.
 pub(super) fn bounds() -> Option<(usize, usize)> {
     if unsafe { libc::c_long::from(libc::getpid()) == libc::syscall(libc::SYS_gettid) } {
         // The main thread's stack can grow. Like Zend, use the current
@@ -40,15 +42,7 @@ pub(super) fn bounds() -> Option<(usize, usize)> {
 fn main_thread_bounds() -> Option<(usize, usize)> {
     use std::io::BufRead;
 
-    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
-    if unsafe { libc::getrlimit(libc::RLIMIT_STACK, limit.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    let limit = unsafe { limit.assume_init() }.rlim_cur;
-    if limit == libc::RLIM_INFINITY {
-        return None;
-    }
-    let size = usize::try_from(limit).ok()?;
+    let size = stack_limit()?;
     let position = super::stack_position();
     let file = std::fs::File::open("/proc/self/maps").ok()?;
     let mut previous_end = 0;
@@ -67,6 +61,20 @@ fn main_thread_bounds() -> Option<(usize, usize)> {
         line.clear();
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)] // The OS initializes rlimit on a successful query.
+fn stack_limit() -> Option<usize> {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    if unsafe { libc::getrlimit(libc::RLIMIT_STACK, limit.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let limit = unsafe { limit.assume_init() }.rlim_cur;
+    if limit == libc::RLIM_INFINITY {
+        return None;
+    }
+    usize::try_from(limit).ok()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

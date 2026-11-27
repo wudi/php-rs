@@ -5203,6 +5203,29 @@ from 796.10 to 789.53 ns (−0.8%). The four control medians varied by up to 2.9
 On Linux the optimized release passes the targeted Fiber, ZIP, XMLReader and
 XSL cases in both modes, 26 native-extension tests and 284 HTTP comparisons.
 
+Checkpoint 69 enforces `deny(unsafe_code)` throughout the VM. Its local
+exceptions cover the OS stack-bound queries and stdout descriptor probe.
+The process-wide CTYPE initialization uses the locale adapter's lock, and
+Linux mapping-file parsing remains under the VM lint.
+
+The syntax cache derives its retained storage charge from the AST's owned
+vector capacities and boxed nodes. It preserves the cache budget's existing
+per-allocation overhead and shared root charge. Recursive AST edges are
+walked on an explicit work stack, and parse temporaries never contribute to
+the retained charge. The new regressions compare against the legacy allocator
+on representative parsed trees and exercise a 20,000-level expression with
+spare byte capacity. Compiled-template retention still uses the allocator
+observer.
+
+macOS passes 1040 workspace tests (two ignored), 346 heap-shadow tests,
+1140 CLI differential cases and 284 HTTP comparisons. The reduced feature
+check and the focused interpreter and JIT comparisons also pass.
+In seven alternating loopback trials of 50 distinct closure-heavy scripts,
+with JIT disabled, median per-request batch time was 2.671 → 2.407 ms on the
+cold pass and 1.355 → 1.341 ms on the warm pass.
+Linux passes the optimized deep-AST test, 346 heap-shadow tests, the same
+35 focused comparisons in both CLI modes, and 284 HTTP comparisons.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

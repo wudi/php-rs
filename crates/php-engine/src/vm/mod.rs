@@ -1,5 +1,7 @@
 //! The executor (`zend_execute.c` / `zend_vm_def.h`).
 
+#![deny(unsafe_code)]
+
 pub mod call_buffer;
 pub mod calls;
 pub mod classes;
@@ -1058,15 +1060,7 @@ impl Vm<'_> {
                 fiber: None,
             }
         };
-        // zend_reset_lc_ctype_locale(): process-global, so once per process,
-        // not once per Vm. macOS's setlocale mutates shared libc state and
-        // concurrent calls corrupt the heap (worker pool: SIGABRT).
-        static CTYPE_LOCALE: std::sync::Once = std::sync::Once::new();
-        CTYPE_LOCALE.call_once(|| unsafe {
-            if libc::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr()).is_null() {
-                libc::setlocale(libc::LC_CTYPE, c"C".as_ptr());
-            }
-        });
+        crate::builtins::locale::initialize_ctype();
         vm.cwd = std::env::current_dir()
             .map(|p| ZStr::from(p.to_string_lossy().into_owned()))
             .unwrap_or_default();

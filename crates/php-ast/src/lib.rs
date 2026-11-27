@@ -2,9 +2,11 @@
 //! one generic node so later stages get exhaustive matching.
 
 mod expr;
+mod retained;
 mod stmt;
 
 pub use expr::*;
+pub use retained::retained_program_bytes;
 pub use stmt::*;
 
 /// A byte range in the source. `Span::default()` (0, 0) means "synthetic":
