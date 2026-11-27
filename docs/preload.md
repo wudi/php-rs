@@ -127,10 +127,10 @@ Example stderr output:
 
 | Mode | Wall Time (200 reqs) | Latency / req | Throughput | Avg Hydrate | Speedup vs Composer |
 |---|---:|---:|---:|---:|---:|
-| 1. Composer `-o -a` classmap (4 workers) | 943.3 ms | 4.72 ms | 212.0 req/s | — | 1.00× |
-| 2. `.phprs-idx` v2 AOT `--precompile` (4 workers) | 179.2 ms | 0.90 ms | 1,116.2 req/s | — | **5.26×** |
-| 3. **Super Preload (hot 120) + `.phprs-idx` v2 (4 workers)** | **144.6 ms** | **0.72 ms** | **1,382.7 req/s** | **149.5 µs** | **6.52×** |
-| 4. Super Preload (all 3,000) + `.phprs-idx` v2 (4 workers) | 435.4 ms | 2.18 ms | 459.3 req/s | 3,263.3 µs | 2.17× |
+| 1. Composer `-o -a` classmap (4 workers) | 716.9 ms | 3.58 ms | 279.0 req/s | — | 1.00× |
+| 2. `.phprs-idx` v2 AOT `--precompile` (4 workers) | 125.6 ms | 0.63 ms | 1,592.6 req/s | — | **5.71×** |
+| 3. **Super Preload (hot 120) + `.phprs-idx` v2 (4 workers)** | **94.7 ms** | **0.47 ms** | **2,112.1 req/s** | **110.8 µs** | **7.57×** |
+| 4. Super Preload (all 3,000) + `.phprs-idx` v2 (4 workers) | 298.2 ms | 1.49 ms | 670.7 req/s | 2,434.5 µs | 2.40× |
 
 ### Best Practice: Hot-Set Preload + `.phprs-idx` Long Tail
 

@@ -668,8 +668,13 @@ fn get_defined_constants(vm: &mut Vm, a: &mut [Zval]) -> Zval {
     // categories come out in registration order, "Core" first.
     let mut modules: Vec<(&'static str, crate::array::ZArray)> =
         vec![("Core", crate::array::ZArray::new())];
-    for k in &vm.constant_order {
-        if let Some(c) = vm.constants.get(k) {
+    for k in vm
+        .builtin_constants
+        .order
+        .iter()
+        .chain(vm.constant_order.iter())
+    {
+        if let Some(c) = vm.get_constant_entry(k) {
             // the hashtable key lowercases a namespaced name; the arrays
             // report `zend_constant.name`, which keeps its spelling
             all.set(crate::array::Key::Str(c.name.clone()), c.value.clone());

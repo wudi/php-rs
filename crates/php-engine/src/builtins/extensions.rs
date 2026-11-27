@@ -497,15 +497,16 @@ fn install_core(vm: &mut Vm) {
     // the cli-server and FPM SAPIs add their own functions
     // (server_additional_functions; the FastCGI build registers the same set)
     if matches!(vm.sapi_name, "cli-server" | "fpm-fcgi") {
-        vm.builtin_fns.insert(
+        let fns = std::rc::Rc::make_mut(&mut vm.builtin_fns);
+        fns.insert(
             b"apache_request_headers".as_slice().into(),
             super::errfuncs::apache_request_headers,
         );
-        vm.builtin_fns.insert(
+        fns.insert(
             b"getallheaders".as_slice().into(),
             super::errfuncs::apache_request_headers,
         );
-        vm.builtin_fns.insert(
+        fns.insert(
             b"apache_response_headers".as_slice().into(),
             super::errfuncs::apache_response_headers,
         );
@@ -513,11 +514,12 @@ fn install_core(vm: &mut Vm) {
     // FPM's own two: `fpm_main.c`'s additional_functions registers these and
     // `apache_request_headers` (which is the same function as getallheaders)
     if vm.sapi_name == "fpm-fcgi" {
-        vm.builtin_fns.insert(
+        let fns = std::rc::Rc::make_mut(&mut vm.builtin_fns);
+        fns.insert(
             b"fastcgi_finish_request".as_slice().into(),
             super::errfuncs::fastcgi_finish_request,
         );
-        vm.builtin_fns.insert(
+        fns.insert(
             b"fpm_get_status".as_slice().into(),
             super::errfuncs::fpm_get_status,
         );
@@ -1213,20 +1215,164 @@ impl ExtensionRegistry {
     }
 
     pub fn install(&self, vm: &mut Vm) -> Result<(), RegistryError> {
-        let wrappers = std::mem::take(&mut vm.ext.wrappers);
-        vm.ext.wrappers = wrappers
-            .into_iter()
-            .filter(|name| {
-                super::streams::wrapper_available(vm, std::str::from_utf8(name.as_bytes()).unwrap())
-            })
+        // Fast path: for pure-builtin registries (every standard CLI / serve /
+        // FPM / php-runtime configuration), reuse the thread-local startup
+        // template of ~1,500 builtin functions and ~2,500 pure-value constants
+        // via O(1) `Rc::clone`, running only the tiny per-request state hooks.
+        if self
+            .definitions
+            .iter()
+            .all(|m| m.builtin && m.ini.is_empty())
+        {
+            return self.install_cached(vm);
+        }
+        self.install_uncached(vm)
+    }
+
+    fn install_cached(&self, vm: &mut Vm) -> Result<(), RegistryError> {
+        let key = (self as *const ExtensionRegistry as usize, vm.sapi_name);
+        let cached = STARTUP_TEMPLATES.with(|cell| {
+            cell.borrow()
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, tpl)| tpl.clone())
+        });
+        let tpl = if let Some(tpl) = cached {
+            tpl
+        } else {
+            let built = self.build_startup_template(vm);
+            STARTUP_TEMPLATES.with(|cell| {
+                let mut list = cell.borrow_mut();
+                if list.len() >= 8 {
+                    let _pause = crate::mem::pause();
+                    list.remove(0);
+                }
+                list.push((key, built.clone()));
+            });
+            built
+        };
+
+        let inner = tpl.inner.as_deref().expect("live startup template");
+        vm.ext.wrappers = inner.wrappers.clone();
+        vm.builtin_fns = inner.builtin_fns.clone();
+        vm.builtin_constants = inner.builtin_constants.clone();
+
+        // Lightweight per-request state hooks (STDIN/STDOUT/STDERR resources,
+        // zlib/session/phar defaults).
+        if inner.has_standard {
+            super::streams::register_stdio(vm);
+        }
+        #[cfg(feature = "ext-zlib")]
+        if inner.has_zlib {
+            super::zlib::register(vm);
+        }
+        if inner.has_session {
+            super::session::register(vm);
+        }
+        if inner.has_phar {
+            super::phar::register(vm);
+        }
+        Ok(())
+    }
+
+    /// Build a reusable thread-local `StartupTemplate` under `mem::pause()` so
+    /// cached tables never perturb per-request PHP heap accounting.
+    fn build_startup_template(&self, vm: &mut Vm) -> std::rc::Rc<CachedStartupTemplate> {
+        let _pause = crate::mem::pause();
+        let wrappers: Vec<crate::zval::ZStr> = super::streams::BUILTIN_WRAPPERS
+            .iter()
+            .filter(|name| super::streams::wrapper_available(vm, name))
+            .map(|w| crate::zval::ZStr::from(*w))
             .collect();
+        vm.ext.wrappers = wrappers.clone();
+
+        let mut fns_map = std::collections::HashMap::with_capacity(self.functions.len() + 8);
         for function in &self.functions {
             let name = if function.name.bytes().any(|byte| byte.is_ascii_uppercase()) {
                 std::borrow::Cow::Owned(function.name.to_ascii_lowercase().into_bytes())
             } else {
                 std::borrow::Cow::Borrowed(function.name.as_bytes())
             };
-            vm.builtin_fns.insert(name, function.handler);
+            fns_map.insert(name, function.handler);
+        }
+        vm.builtin_fns = std::rc::Rc::new(fns_map);
+
+        let mut has_standard = false;
+        #[cfg(feature = "ext-zlib")]
+        let mut has_zlib = false;
+        let mut has_session = false;
+        let mut has_phar = false;
+
+        for &index in &self.install_order {
+            let def = &self.definitions[index];
+            match def.name {
+                "standard" => {
+                    has_standard = true;
+                    // Record STDIN/STDOUT/STDERR in exact registration order so
+                    // `get_defined_constants()` preserves byte-identical order.
+                    for name in ["STDIN", "STDOUT", "STDERR"] {
+                        vm.constant_order.push(crate::zval::ZStr::from(name));
+                    }
+                    continue;
+                }
+                #[cfg(feature = "ext-zlib")]
+                "zlib" => {
+                    has_zlib = true;
+                    continue;
+                }
+                "session" => {
+                    has_session = true;
+                    continue;
+                }
+                "Phar" => {
+                    has_phar = true;
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some(install) = def.install {
+                install(vm);
+            }
+        }
+
+        let builtin_fns = std::mem::take(&mut vm.builtin_fns);
+        let const_map = std::mem::take(&mut vm.constants);
+        let const_order = std::mem::take(&mut vm.constant_order);
+        let builtin_constants = std::rc::Rc::new(crate::vm::BuiltinConstants {
+            map: const_map,
+            order: const_order,
+            has_stdio: has_standard,
+        });
+
+        std::rc::Rc::new(CachedStartupTemplate {
+            inner: Some(Box::new(StartupTemplateInner {
+                builtin_fns,
+                builtin_constants,
+                wrappers,
+                has_standard,
+                #[cfg(feature = "ext-zlib")]
+                has_zlib,
+                has_session,
+                has_phar,
+            })),
+        })
+    }
+
+    fn install_uncached(&self, vm: &mut Vm) -> Result<(), RegistryError> {
+        vm.ext.wrappers = super::streams::BUILTIN_WRAPPERS
+            .iter()
+            .filter(|name| super::streams::wrapper_available(vm, name))
+            .map(|w| crate::zval::ZStr::from(*w))
+            .collect();
+        let fns = std::rc::Rc::make_mut(&mut vm.builtin_fns);
+        fns.reserve(self.functions.len() + 8);
+        for function in &self.functions {
+            let name = if function.name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(function.name.to_ascii_lowercase().into_bytes())
+            } else {
+                std::borrow::Cow::Borrowed(function.name.as_bytes())
+            };
+            fns.insert(name, function.handler);
         }
         // These install VM-local constants and native hooks. Their historical
         // order is explicit; it is not the order of PHP's module name listing.
@@ -1355,6 +1501,38 @@ impl ExtensionRegistry {
             }
         }
     }
+}
+
+struct StartupTemplateInner {
+    builtin_fns: std::rc::Rc<
+        std::collections::HashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>,
+    >,
+    builtin_constants: std::rc::Rc<crate::vm::BuiltinConstants>,
+    wrappers: Vec<crate::zval::ZStr>,
+    has_standard: bool,
+    #[cfg(feature = "ext-zlib")]
+    has_zlib: bool,
+    has_session: bool,
+    has_phar: bool,
+}
+
+/// Wrapper ensuring symmetric `crate::mem::pause()` when thread-local templates
+/// are dropped on worker thread exit.
+struct CachedStartupTemplate {
+    inner: Option<Box<StartupTemplateInner>>,
+}
+
+impl Drop for CachedStartupTemplate {
+    fn drop(&mut self) {
+        let _pause = crate::mem::pause();
+        self.inner.take();
+    }
+}
+
+thread_local! {
+    static STARTUP_TEMPLATES: std::cell::RefCell<
+        Vec<((usize, &'static str), std::rc::Rc<CachedStartupTemplate>)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 static REGISTRY: LazyLock<Arc<ExtensionRegistry>> = LazyLock::new(|| {

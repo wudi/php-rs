@@ -422,10 +422,8 @@ impl Default for ExtState {
             sockets_last_error: 0,
             posix_last_error: 0,
             pcntl: Default::default(),
-            wrappers: streams::BUILTIN_WRAPPERS
-                .iter()
-                .map(|w| ZStr::from(*w))
-                .collect(),
+            // Populated by `ExtensionRegistry::install` (from StartupTemplate on cache hit).
+            wrappers: Vec::new(),
             user_wrappers: Vec::new(),
             in_user_include: false,
             have_called_openlog: false,

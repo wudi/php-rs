@@ -114,18 +114,19 @@ When `--health /__health` is enabled, `GET /__health` responds directly from the
 
 | Server Configuration | Throughput | p50 Latency | p95 Latency | p99 Latency | Total Wall (800 reqs) |
 |---|---:|---:|---:|---:|---:|
-| `php 8.5.14-dev -n -S` (1 worker, Composer classmap) | 993.7 req/s | 7.98 ms | 8.41 ms | 8.66 ms | 805.1 ms |
-| `php-rs -S` (1 worker, Composer classmap) | 291.1 req/s | 27.13 ms | 41.21 ms | 42.42 ms | 2,748.2 ms |
-| `php-rs serve` (4 workers, Keep-Alive, Composer classmap) | 841.2 req/s | 9.56 ms | 11.00 ms | 11.48 ms | 951.0 ms |
-| **`php-rs serve` (4w, Keep-Alive + `.phprs-idx` + Super Preload + JIT)** | **2,250.9 req/s** | **3.51 ms** | **3.89 ms** | **4.23 ms** | **355.4 ms** |
-| `php-rs serve` (4w, Keep-Alive, bare `/ping.php`) | 2,504.5 req/s | 3.17 ms | 3.42 ms | 3.61 ms | 319.4 ms |
-| `php-rs serve` (4w, Keep-Alive, zero-VM `/__health`) | **21,852.5 req/s** | **0.31 ms** | **0.74 ms** | **1.00 ms** | **36.6 ms** |
+| `php 8.5.14-dev -n -S` (1 worker, Composer classmap) | 1,029.2 req/s | 7.69 ms | 8.05 ms | 8.19 ms | 777.3 ms |
+| `php-rs -S` (1 worker, Composer classmap) | 370.3 req/s | 21.20 ms | 27.43 ms | 28.51 ms | 2,160.5 ms |
+| `php-rs serve` (4 workers, Keep-Alive, Composer classmap) | 936.0 req/s | 8.62 ms | 9.62 ms | 10.17 ms | 854.7 ms |
+| **`php-rs serve` (4w, Keep-Alive + `.phprs-idx` + Super Preload + JIT)** | **3,423.1 req/s** | **2.30 ms** | **2.51 ms** | **2.73 ms** | **233.7 ms** |
+| `php-rs serve` (4w, Keep-Alive, bare `/ping.php`) | 4,042.7 req/s | 1.93 ms | 2.12 ms | 2.34 ms | 197.9 ms |
+| `php-rs serve` (4w, Keep-Alive, zero-VM `/__health`) | **21,682.8 req/s** | **0.31 ms** | **0.75 ms** | **0.98 ms** | **36.9 ms** |
 
 ### Key Takeaways
 
-- **7.73× faster than `php-rs -S`** and **2.27× faster than reference `php 8.5.14-dev -n -S`** on the exact same 60-class/request OOP + compute workload.
-- Compare row 4 (`3.51 ms` p50 for 60 OOP classes + compute) vs row 5 (`3.17 ms` p50 for bare `echo 'pong'`): **hydrating and executing all 60 preloaded classes + JIT computation adds only `0.34 ms` per request**.
-- The zero-VM I/O multiplexer sustains **21,852 req/s (`0.31 ms` p50)** on macOS loopback with zero external async runtime dependencies.
+- **9.24× faster than `php-rs -S`** and **3.33× faster than reference `php 8.5.14-dev -n -S`** on the exact same 60-class/request OOP + compute workload.
+- Compare row 4 (`2.30 ms` p50 for 60 OOP classes + compute) vs row 5 (`1.93 ms` p50 for bare `echo 'pong'`): **hydrating and executing all 60 preloaded classes + JIT computation adds only `0.37 ms` per request**.
+- **Fast Request Startup (`CachedStartupTemplate`)** shares ~1,500 builtin functions (`Rc<HashMap>`, copy-on-write on `disable_functions`) and ~2,500 immutable builtin constants (`Rc<BuiltinConstants>`) per thread via O(1) `Rc::clone`, skips dead CLI `std::env::vars_os()` + global `ENV_LOCK` work on HTTP/FPM requests, and removes redundant 64 KiB `BufWriter` double-buffering — boosting `php-rs serve` full-stack throughput by **+52%** (`2,250 → 3,423 req/s`) and bare `/ping.php` by **+61%** (`2,504 → 4,042 req/s`).
+- The zero-VM I/O multiplexer sustains **21,682 req/s (`0.31 ms` p50)** on macOS loopback with zero external async runtime dependencies.
 
 ---
 

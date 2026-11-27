@@ -64,7 +64,7 @@ impl Vm {
     /// Collect this request's output in memory instead of writing stdout.
     /// Used by worker threads, which run several Vms in one process.
     pub fn capture_output(&mut self) {
-        self.out = std::io::BufWriter::new(Out::Capture(Vec::new()));
+        self.out = std::io::BufWriter::with_capacity(0, Out::Capture(Vec::with_capacity(1024)));
     }
 
     /// Route this thread's stderr writes into a buffer instead of the process

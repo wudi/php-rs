@@ -1243,7 +1243,7 @@ pub fn startup_ini_parsed(vm: &mut Vm, name: &str, value: &str) {
                     );
                     continue;
                 }
-                vm.builtin_fns.remove(lc.as_bytes());
+                std::rc::Rc::make_mut(&mut vm.builtin_fns).remove(lc.as_bytes());
             }
             vm.ini.insert(ZStr::from(name), ZStr::from(value));
         }

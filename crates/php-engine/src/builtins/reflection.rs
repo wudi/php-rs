@@ -6602,7 +6602,7 @@ fn rconst_construct(vm: &mut Vm, args: &mut [Zval]) -> Zval {
         }
         None => ZStr::from_slice(src),
     };
-    let Some(c) = vm.constants.get(&key).cloned() else {
+    let Some(c) = vm.get_constant_entry(&key).cloned() else {
         if super::constants::lazy_constant(vm, &name).is_none() {
             vm.throw_error(
                 "ReflectionException",
@@ -6625,9 +6625,9 @@ fn rconst_entry(vm: &Vm) -> Option<crate::vm::Constant> {
         Some(p) => {
             let mut k = name[..p].to_ascii_lowercase();
             k.extend_from_slice(&name[p..]);
-            vm.constants.get(k.as_slice()).cloned()
+            vm.get_constant_entry(k.as_slice()).cloned()
         }
-        None => vm.constants.get(&name).cloned(),
+        None => vm.get_constant_entry(&name).cloned(),
     }
 }
 fn rconst_get_value(vm: &mut Vm, _: &mut [Zval]) -> Zval {

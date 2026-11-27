@@ -278,6 +278,17 @@ pub struct Constant {
     pub attrs: Vec<crate::func::AttrDecl>,
 }
 
+/// Immutable, thread-shared table of pure-value builtin constants built once
+/// per `(ExtensionRegistry, sapi)` on each thread. Request-scoped resource
+/// constants (`STDIN`/`STDOUT`/`STDERR`) live in `Vm::constants` while their
+/// original registration positions stay recorded in `order`.
+#[derive(Default)]
+pub struct BuiltinConstants {
+    pub map: HashMap<ZStr, Constant>,
+    pub order: Vec<ZStr>,
+    pub has_stdio: bool,
+}
+
 /// Output buffer level (`ob_start`).
 pub struct ObBuffer {
     pub data: Vec<u8>,
@@ -359,6 +370,9 @@ pub struct Vm {
     /// fatal (`During inheritance of %s with variance dependencies`).
     pub unlinked_uses: std::collections::HashSet<crate::class::ClassId>,
     pub class_order: Vec<ZStr>,
+    /// Shared immutable builtin constants (pure scalars/strings, O(1) Rc clone per request).
+    pub builtin_constants: Rc<BuiltinConstants>,
+    /// Per-request mutable/user constants (plus `STDIN`/`STDOUT`/`STDERR` resources).
     pub constants: HashMap<ZStr, Constant>,
     pub constant_order: Vec<ZStr>,
     /// evaluating a builtin class's constant AST: constant fetches are silent
@@ -523,8 +537,8 @@ pub struct Vm {
     /// the typed property an `ASSIGN_REF` target resolved to
     /// (`zend_assign_to_property_reference`'s prop_info)
     pub ref_prop: Option<Rc<crate::class::PropInfo>>,
-    /// lowercase builtin function name -> handler
-    pub builtin_fns: HashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>,
+    /// lowercase builtin function name -> handler (shared Rc, COW on `disable_functions`)
+    pub builtin_fns: Rc<HashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>>,
     pub cwd: ZStr,
     /// `PG(open_basedir)` as the checks see it: the expanded form
     /// `OnUpdateBaseDir` stored, or None when the ini entry is authoritative
@@ -761,6 +775,7 @@ impl Vm {
             unresolved_variance: std::collections::HashSet::new(),
             unlinked_uses: std::collections::HashSet::new(),
             class_order: Vec::new(),
+            builtin_constants: Rc::new(BuiltinConstants::default()),
             constants: HashMap::new(),
             constant_order: Vec::new(),
             const_eval_silent: false,
@@ -778,7 +793,7 @@ impl Vm {
             ob_running: false,
             ob_handler_frame: None,
             ob_produced_output: false,
-            out: std::io::BufWriter::with_capacity(1 << 16, output::Out::Stdout(std::io::stdout())),
+            out: std::io::BufWriter::with_capacity(8192, output::Out::Stdout(std::io::stdout())),
             headers_sent: false,
             sapi_finished: false,
             sapi_finished_output: None,
@@ -840,7 +855,7 @@ impl Vm {
             last_fatal_trace: None,
             error_throw: None,
             ref_prop: None,
-            builtin_fns: HashMap::new(),
+            builtin_fns: Rc::new(HashMap::new()),
             cwd: ZStr::empty(),
             open_basedir_expanded: None,
             argv: Vec::new(),
@@ -1116,16 +1131,24 @@ impl Vm {
         let _ = self.invoke_call(call, vec![Zval::Str(ZStr::from_slice(name))]);
     }
 
+    /// Look up a constant entry by canonical key across request-local and shared
+    /// builtin constant tables (`self.constants` takes precedence for `SID` etc.).
+    #[inline]
+    pub fn get_constant_entry(&self, key: &[u8]) -> Option<&Constant> {
+        self.constants
+            .get(key)
+            .or_else(|| self.builtin_constants.map.get(key))
+    }
+
     /// `zend_deprecated_constant` at the current location.
     pub fn deprecated_constant(&mut self, name: &[u8]) {
         let entry = self
-            .constants
-            .get(name)
+            .get_constant_entry(name)
             .or_else(|| {
                 name.iter().rposition(|&c| c == b'\\').and_then(|p| {
                     let mut k = name[..p].to_ascii_lowercase();
                     k.extend_from_slice(&name[p..]);
-                    self.constants.get(k.as_slice())
+                    self.get_constant_entry(k.as_slice())
                 })
             })
             .cloned();
@@ -1182,18 +1205,18 @@ impl Vm {
     /// registration (compile-time substitution only sees defined constants).
     fn find_constant_entry(&self, name: &[u8]) -> Option<&Constant> {
         let name = name.strip_prefix(b"\\").unwrap_or(name);
-        if let Some(c) = self.constants.get(name) {
+        if let Some(c) = self.get_constant_entry(name) {
             return Some(c);
         }
         let p = name.iter().rposition(|&c| c == b'\\')?;
         let mut k = name[..p].to_ascii_lowercase();
         k.extend_from_slice(&name[p..]);
-        self.constants.get(k.as_slice())
+        self.get_constant_entry(k.as_slice())
     }
 
     pub fn lookup_constant(&mut self, name: &[u8], silent: bool) -> Option<Zval> {
         let name = name.strip_prefix(b"\\").unwrap_or(name);
-        if let Some(c) = self.constants.get(name) {
+        if let Some(c) = self.get_constant_entry(name) {
             let v = c.value.clone();
             if !silent && !self.const_eval_silent {
                 self.deprecated_constant(name);
@@ -1204,7 +1227,7 @@ impl Vm {
         if let Some(p) = name.iter().rposition(|&c| c == b'\\') {
             let mut k = name[..p].to_ascii_lowercase();
             k.extend_from_slice(&name[p..]);
-            if let Some(c) = self.constants.get(k.as_slice()) {
+            if let Some(c) = self.get_constant_entry(k.as_slice()) {
                 let v = c.value.clone();
                 if !silent && !self.const_eval_silent {
                     self.deprecated_constant(&k);
@@ -1223,7 +1246,7 @@ impl Vm {
                 if self.exception.is_some() || self.bailout {
                     return None;
                 }
-                if let Some(c) = self.constants.get(canon.as_ref()) {
+                if let Some(c) = self.get_constant_entry(canon.as_ref()) {
                     let v = c.value.clone();
                     if !silent && !self.const_eval_silent {
                         self.deprecated_constant(&canon);
@@ -1256,11 +1279,17 @@ impl Vm {
             }
             None => name.clone(),
         };
-        if self.constants.contains_key(&key) {
+        if self.constants.contains_key(&key) || self.builtin_constants.map.contains_key(&key) {
             return false;
         }
         let filename = (!internal).then(|| self.current_location().0);
-        self.constant_order.push(key.clone());
+        // STDIN/STDOUT/STDERR already occupy their original registration slot in
+        // `builtin_constants.order` when hydrated from a startup template.
+        let in_template_order = self.builtin_constants.has_stdio
+            && matches!(key.as_bytes(), b"STDIN" | b"STDOUT" | b"STDERR");
+        if !in_template_order {
+            self.constant_order.push(key.clone());
+        }
         self.constants.insert(
             key,
             Constant {
@@ -2099,6 +2128,14 @@ impl Vm {
             .map(|v| v.to_vec())
             .unwrap_or_else(|| b"EGPCS".to_vec());
         let has = |c: u8| order.iter().any(|x| x.to_ascii_uppercase() == c);
+        // HTTP / FPM SAPIs supply $_SERVER, $_GET, $_POST, $_COOKIE directly via
+        // `server_request` and do not seed $_SERVER from CLI `std::env::vars_os()`.
+        // Returning early here avoids acquiring the global ENV_LOCK and reading
+        // the entire OS environment on every HTTP/FPM request.
+        if let Some(req) = self.server_request.clone() {
+            self.init_request_superglobals(has(b'S'), has(b'G'), has(b'P'), has(b'C'), req);
+            return;
+        }
         let mut env = ZArray::new();
         if has(b'E') {
             // same lock as getenv/putenv: `set_var` may not race `vars_os`
@@ -2162,10 +2199,6 @@ impl Vm {
         }
         // $_ENV and $_REQUEST are auto_globals_jit: created at the first
         // compiled reference (activate_auto_global), not here
-        if let Some(req) = self.server_request.clone() {
-            self.init_request_superglobals(has(b'S'), has(b'G'), has(b'P'), has(b'C'), req);
-            return;
-        }
         self.request_user_agent = if has(b'S') {
             server.get_str(b"HTTP_USER_AGENT").and_then(|v| match v {
                 Zval::Str(s) => Some(s.clone()),
