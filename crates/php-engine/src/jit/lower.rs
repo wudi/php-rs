@@ -96,9 +96,8 @@ struct HelperRefs {
     cos: FuncRef,
     exp: FuncRef,
     log: FuncRef,
-    lit_str_ptr: FuncRef,
+    lit_str_word: FuncRef,
     str_eq: FuncRef,
-    str_truthy: FuncRef,
     str_cmp: FuncRef,
     str_starts_with: FuncRef,
     str_ends_with: FuncRef,
@@ -224,13 +223,24 @@ impl HelperRefs {
             cos: decl("phprs_jit_cos", &[types::F64], types::F64)?,
             exp: decl("phprs_jit_exp", &[types::F64], types::F64)?,
             log: decl("phprs_jit_log", &[types::F64], types::F64)?,
-            lit_str_ptr: decl("phprs_jit_lit_str_ptr", &[types::I32, ptr_ty], ptr_ty)?,
-            str_eq: decl("phprs_jit_str_eq", &[ptr_ty, ptr_ty], types::I8)?,
-            str_truthy: decl("phprs_jit_str_truthy", &[ptr_ty], types::I8)?,
-            str_cmp: decl("phprs_jit_str_cmp", &[ptr_ty, ptr_ty], types::I64)?,
-            str_starts_with: decl("phprs_jit_str_starts_with", &[ptr_ty, ptr_ty], types::I8)?,
-            str_ends_with: decl("phprs_jit_str_ends_with", &[ptr_ty, ptr_ty], types::I8)?,
-            str_contains: decl("phprs_jit_str_contains", &[ptr_ty, ptr_ty], types::I8)?,
+            lit_str_word: decl("phprs_jit_lit_str_word", &[types::I32], types::I64)?,
+            str_eq: decl("phprs_jit_str_eq", &[types::I64, types::I64], types::I8)?,
+            str_cmp: decl("phprs_jit_str_cmp", &[types::I64, types::I64], types::I64)?,
+            str_starts_with: decl(
+                "phprs_jit_str_starts_with",
+                &[types::I64, types::I64],
+                types::I8,
+            )?,
+            str_ends_with: decl(
+                "phprs_jit_str_ends_with",
+                &[types::I64, types::I64],
+                types::I8,
+            )?,
+            str_contains: decl(
+                "phprs_jit_str_contains",
+                &[types::I64, types::I64],
+                types::I8,
+            )?,
             assoc_get_int: decl(
                 "phprs_jit_assoc_get_int",
                 &[ptr_ty, types::I32, types::I64, ptr_ty],
@@ -249,7 +259,7 @@ impl HelperRefs {
             assoc_get_str: decl(
                 "phprs_jit_assoc_get_str",
                 &[ptr_ty, types::I32, types::I64, ptr_ty],
-                ptr_ty,
+                types::I64,
             )?,
             assoc_set_int: decl(
                 "phprs_jit_assoc_set_int",
@@ -419,6 +429,7 @@ pub fn compile_loop(
         )
         .ok()?;
     let helpers = HelperRefs::declare(module, &mut ctx.func)?;
+    let mut uses_string_owners = false;
 
     let mut deopt_valid_masks: Vec<(u32, u64)> = plan.exits.clone();
     {
@@ -467,6 +478,7 @@ pub fn compile_loop(
             oa,
             ptr_ty,
             helpers,
+            string_owners: &mut uses_string_owners,
             slots: &plan.slots,
             slot_index: &plan.slot_index,
             vars: &vars,
@@ -570,6 +582,7 @@ pub fn compile_loop(
         entry_fn,
         deopt_blacklisted: None,
         _code_owner: None,
+        uses_string_owners,
     })
 }
 
@@ -611,6 +624,7 @@ fn compile_leaf_function(
         )
         .ok()?;
     let helpers = HelperRefs::declare(module, &mut ctx.func)?;
+    let mut uses_string_owners = false;
 
     let mut deopt_valid_masks: Vec<(u32, u64)> = Vec::new();
     {
@@ -660,6 +674,7 @@ fn compile_leaf_function(
             oa,
             ptr_ty,
             helpers,
+            string_owners: &mut uses_string_owners,
             slots: &plan.slots,
             slot_index: &plan.slot_index,
             vars: &vars,
@@ -737,6 +752,7 @@ fn compile_leaf_function(
         entry_fn,
         deopt_blacklisted: None,
         _code_owner: None,
+        uses_string_owners,
     })
 }
 
@@ -770,6 +786,7 @@ fn compile_recursive_function(
         )
         .ok()?;
     let helpers = HelperRefs::declare(module, &mut ctx.func)?;
+    let mut uses_string_owners = false;
 
     {
         let self_ref = module.declare_func_in_func(inner_id, &mut ctx.func);
@@ -842,6 +859,7 @@ fn compile_recursive_function(
             oa,
             ptr_ty,
             helpers,
+            string_owners: &mut uses_string_owners,
             slots: &plan.slots,
             slot_index: &plan.slot_index,
             vars: &vars,
@@ -957,6 +975,7 @@ fn compile_recursive_function(
         entry_fn,
         deopt_blacklisted: None,
         _code_owner: None,
+        uses_string_owners,
     })
 }
 
@@ -986,9 +1005,7 @@ fn zero_val(b: &mut FunctionBuilder<'_>, ty: ValTy, ptr_ty: Type) -> Value {
         }
         ValTy::Scalar(ScalarTy::Float) => b.ins().f64const(0.0),
         ValTy::Scalar(ScalarTy::Bool) => b.ins().iconst(types::I8, 0),
-        ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_) => {
-            b.ins().iconst(ptr_ty, 0)
-        }
+        ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_) => b.ins().iconst(ptr_ty, 0),
     }
 }
 
@@ -1072,6 +1089,7 @@ struct Lowerer<'a, 'b> {
     oa: &'a OpArray,
     ptr_ty: Type,
     helpers: HelperRefs,
+    string_owners: &'a mut bool,
     slots: &'a [(u32, ValTy)],
     slot_index: &'a HashMap<u32, usize>,
     vars: &'a [Variable],
@@ -1134,11 +1152,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     ValTy::Scalar(ScalarTy::Bool),
                 )),
                 Zval::Str(_) => {
+                    *self.string_owners = true;
                     let lit_idx = self.b.ins().iconst(types::I32, c as i64);
-                    let call = self
-                        .b
-                        .ins()
-                        .call(self.helpers.lit_str_ptr, &[lit_idx, self.ctx_ptr]);
+                    let call = self.b.ins().call(self.helpers.lit_str_word, &[lit_idx]);
                     Some((self.b.inst_results(call)[0], ValTy::Str))
                 }
                 _ => None,
@@ -1174,8 +1190,22 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         match ty {
             ValTy::Scalar(s) => Some(self.to_bool(deopt_ip, val, s)),
             ValTy::Str => {
-                let call = self.b.ins().call(self.helpers.str_truthy, &[val]);
-                Some(self.b.inst_results(call)[0])
+                let invalid = self.b.ins().icmp_imm_s(IntCC::Equal, val, 0);
+                self.guard_zero(deopt_ip, invalid);
+                let shifted = self
+                    .b
+                    .ins()
+                    .ushr_imm_s(val, super::string_summary::LENGTH_SHIFT);
+                let len = self
+                    .b
+                    .ins()
+                    .band_imm_u(shifted, super::string_summary::LENGTH_MASK as i64);
+                let nonempty = self.b.ins().icmp_imm_s(IntCC::NotEqual, len, 0);
+                let multiple = self.b.ins().icmp_imm_s(IntCC::NotEqual, len, 1);
+                let first = self.b.ins().band_imm_u(val, 255);
+                let not_zero = self.b.ins().icmp_imm_s(IntCC::NotEqual, first, b'0' as i64);
+                let truthy = self.b.ins().bor(multiple, not_zero);
+                Some(self.b.ins().band(nonempty, truthy))
             }
             _ => None,
         }
@@ -1195,6 +1225,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         match o {
             Operand::Cv(i) | Operand::Tmp(i) => {
                 let idx = *self.slot_index.get(&i)?;
+                // A changed string slot must be recoverable at every exit.
+                // Read-only metadata inspection alone needs no owner table.
+                if self.slots[idx].1 == ValTy::Str {
+                    *self.string_owners = true;
+                }
                 self.b.def_var(self.vars[idx], val);
                 Some(())
             }
@@ -1299,6 +1334,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         arr_ptr: Value,
         acc: AssocAccess,
     ) -> Option<Value> {
+        *self.string_owners = true;
         let fref = match acc.ty {
             ValTy::Scalar(ScalarTy::Int) => self.helpers.assoc_get_int,
             ValTy::Scalar(ScalarTy::Float) => self.helpers.assoc_get_float,
@@ -1325,6 +1361,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         val: Value,
         elem_ty: ScalarTy,
     ) {
+        *self.string_owners = true;
         let fref = match elem_ty {
             ScalarTy::Int => self.helpers.assoc_set_int,
             ScalarTy::Float => self.helpers.assoc_set_float,
@@ -2305,6 +2342,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         .b
                         .ins()
                         .ushr_imm_s(summary, super::string_summary::LENGTH_SHIFT);
+                    let len = self
+                        .b
+                        .ins()
+                        .band_imm_u(len, super::string_summary::LENGTH_MASK as i64);
                     if site.kind == Strlen {
                         len
                     } else {
@@ -2317,6 +2358,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 }
             }
             StrStartsWith | StrEndsWith | StrContains | Strcmp => {
+                *self.string_owners = true;
                 let (_, arg0, _) = site.arg_ops[0];
                 let (_, arg1, _) = site.arg_ops[1];
                 let (p0, _) = self.read_builtin_arg(deopt_ip, arg0)?;
@@ -2329,7 +2371,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     _ => unreachable!(),
                 };
                 let call = self.b.ins().call(fref, &[p0, p1]);
-                self.b.inst_results(call)[0]
+                let result = self.b.inst_results(call)[0];
+                let invalid = if site.kind == Strcmp {
+                    self.b.ins().icmp_imm_s(IntCC::Equal, result, i64::MIN)
+                } else {
+                    self.b
+                        .ins()
+                        .icmp_imm_s(IntCC::UnsignedGreaterThan, result, 1)
+                };
+                self.guard_zero(deopt_ip, invalid);
+                result
             }
             ArrayKeyExists => {
                 let (_, arg0, ty0) = site.arg_ops[0];
@@ -2603,6 +2654,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 Some(false)
             }
             IssetIsEmptyDimObj => {
+                *self.string_owners = true;
                 let (arr_ptr, arr_ty) = self.read_val(op.op1)?;
                 if arr_ty != ValTy::AssocArr {
                     return None;
@@ -2780,8 +2832,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         && bv == ValTy::Str)
                 {
                     let eq = if av == ValTy::Str && bv == ValTy::Str {
+                        *self.string_owners = true;
                         let call = self.b.ins().call(self.helpers.str_eq, &[a, b]);
-                        self.b.inst_results(call)[0]
+                        let result = self.b.inst_results(call)[0];
+                        let invalid =
+                            self.b
+                                .ins()
+                                .icmp_imm_s(IntCC::UnsignedGreaterThan, result, 1);
+                        self.guard_zero(ip, invalid);
+                        result
                     } else {
                         self.b.ins().iconst(types::I8, 0)
                     };

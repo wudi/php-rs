@@ -64,9 +64,11 @@ pub fn register_symbols(builder: &mut JITBuilder) {
     builder.symbol("phprs_jit_exp", phprs_jit_exp as *const u8);
     builder.symbol("phprs_jit_log", phprs_jit_log as *const u8);
     // Tier-5 string & associative array literal-key helpers
-    builder.symbol("phprs_jit_lit_str_ptr", phprs_jit_lit_str_ptr as *const u8);
+    builder.symbol(
+        "phprs_jit_lit_str_word",
+        phprs_jit_lit_str_word as *const u8,
+    );
     builder.symbol("phprs_jit_str_eq", phprs_jit_str_eq as *const u8);
-    builder.symbol("phprs_jit_str_truthy", phprs_jit_str_truthy as *const u8);
     builder.symbol("phprs_jit_str_cmp", phprs_jit_str_cmp as *const u8);
     builder.symbol(
         "phprs_jit_str_starts_with",
@@ -220,221 +222,150 @@ pub extern "C" fn phprs_jit_log(x: f64) -> f64 {
     x.ln()
 }
 
-/// Resolve a compile-time `Zval::Str` literal from `ctx.literals[lit_idx]` to its
-/// pinned `*const Vec<u8>` buffer (safe across process-wide `PROCESS_JIT` caches).
-pub unsafe extern "C" fn phprs_jit_lit_str_ptr(lit_idx: u32, ctx: *const JitCtx) -> *const Vec<u8> {
-    // SAFETY: `ctx.literals` points to the active `OpArray::literals` slice and
-    // the analyzer verified `literals[lit_idx]` is `Zval::Str`.
-    let lit = unsafe { &*(*ctx).literals.add(lit_idx as usize) };
-    match lit {
-        Zval::Str(s) => s.as_vec_ptr(),
-        _ => std::ptr::null(),
-    }
+/// Resolve an admitted literal in the current execution's owned string table.
+pub extern "C" fn phprs_jit_lit_str_word(lit_idx: u32) -> i64 {
+    super::string_owner::literal(lit_idx).unwrap_or(0)
+}
+pub extern "C" fn phprs_jit_str_eq(a: i64, b: i64) -> u8 {
+    super::string_owner::with_pair(a, b, |a, b| (a == b) as u8).unwrap_or(2)
+}
+pub extern "C" fn phprs_jit_str_cmp(a: i64, b: i64) -> i64 {
+    super::string_owner::with_pair(a, b, |a, b| {
+        crate::builtins::string::bin_ncmp(a, b, usize::MAX)
+    })
+    .unwrap_or(i64::MIN)
+}
+pub extern "C" fn phprs_jit_str_starts_with(a: i64, b: i64) -> u8 {
+    super::string_owner::with_pair(a, b, |a, b| a.starts_with(b) as u8).unwrap_or(2)
+}
+pub extern "C" fn phprs_jit_str_ends_with(a: i64, b: i64) -> u8 {
+    super::string_owner::with_pair(a, b, |a, b| a.ends_with(b) as u8).unwrap_or(2)
+}
+pub extern "C" fn phprs_jit_str_contains(a: i64, b: i64) -> u8 {
+    super::string_owner::with_pair(a, b, |a, b| memchr::memmem::find(a, b).is_some() as u8)
+        .unwrap_or(2)
 }
 
-/// Exact byte equality (`$a === $b`) for two pinned `ZStr` buffers.
-pub unsafe extern "C" fn phprs_jit_str_eq(a: *const Vec<u8>, b: *const Vec<u8>) -> u8 {
-    if std::ptr::eq(a, b) {
-        return 1;
-    }
-    // SAFETY: both pointers come from live `ZStr` buffers pinned across the JIT call.
-    let (sa, sb) = unsafe { (&*a, &*b) };
-    (sa.as_slice() == sb.as_slice()) as u8
-}
-
-/// PHP string truthiness (`(bool)$s` / `if ($s)`): falsy iff `""` or `"0"`.
-pub unsafe extern "C" fn phprs_jit_str_truthy(s: *const Vec<u8>) -> u8 {
-    // SAFETY: `s` points to a live `ZStr` buffer pinned across the JIT call.
-    let bytes = unsafe { (*s).as_slice() };
-    (!bytes.is_empty() && bytes != b"0") as u8
-}
-
-/// `strcmp($a, $b)` matching Zend's `zend_binary_strcmp` (`memcmp` + three-way length).
-pub unsafe extern "C" fn phprs_jit_str_cmp(a: *const Vec<u8>, b: *const Vec<u8>) -> i64 {
-    if std::ptr::eq(a, b) {
-        return 0;
-    }
-    // SAFETY: both pointers come from live `ZStr` buffers pinned across the JIT call.
-    let (sa, sb) = unsafe { ((*a).as_slice(), (*b).as_slice()) };
-    let common = sa.len().min(sb.len());
-    let ret = unsafe {
-        libc::memcmp(
-            sa.as_ptr() as *const libc::c_void,
-            sb.as_ptr() as *const libc::c_void,
-            common,
-        )
-    };
-    if ret != 0 {
-        return ret as i64;
-    }
-    (sa.len() > sb.len()) as i64 - (sa.len() < sb.len()) as i64
-}
-
-/// `str_starts_with($haystack, $needle)`.
-pub unsafe extern "C" fn phprs_jit_str_starts_with(h: *const Vec<u8>, n: *const Vec<u8>) -> u8 {
-    // SAFETY: both pointers come from live `ZStr` buffers pinned across the JIT call.
-    let (hs, ns) = unsafe { ((*h).as_slice(), (*n).as_slice()) };
-    hs.starts_with(ns) as u8
-}
-
-/// `str_ends_with($haystack, $needle)`.
-pub unsafe extern "C" fn phprs_jit_str_ends_with(h: *const Vec<u8>, n: *const Vec<u8>) -> u8 {
-    // SAFETY: both pointers come from live `ZStr` buffers pinned across the JIT call.
-    let (hs, ns) = unsafe { ((*h).as_slice(), (*n).as_slice()) };
-    hs.ends_with(ns) as u8
-}
-
-/// `str_contains($haystack, $needle)` (SIMD-accelerated via `memchr::memmem`).
-pub unsafe extern "C" fn phprs_jit_str_contains(h: *const Vec<u8>, n: *const Vec<u8>) -> u8 {
-    // SAFETY: both pointers come from live `ZStr` buffers pinned across the JIT call.
-    let (hs, ns) = unsafe { ((*h).as_slice(), (*n).as_slice()) };
-    (ns.is_empty() || memchr::memmem::find(hs, ns).is_some()) as u8
-}
-
-#[inline]
-unsafe fn lit_key_bytes<'a>(ctx: *const JitCtx, lit_idx: u32) -> &'a [u8] {
-    // SAFETY: `ctx.literals` points to the active `OpArray::literals` slice and
-    // the analyzer verified `literals[lit_idx]` is a non-numeric `Zval::Str`.
-    match unsafe { &*(*ctx).literals.add(lit_idx as usize) } {
-        Zval::Str(s) => s.as_bytes(),
-        _ => &[],
-    }
-}
-
-/// Read associative `$arr['key']` expecting `Zval::Long`.
+// Array/context pointers retain their existing native ABI contract. Keys and
+// returned strings now use checked owners; no Rust container pointer escapes.
 pub unsafe extern "C" fn phprs_jit_assoc_get_int(
     arr: *const ZArray,
-    lit_idx: u32,
-    key_hash: u64,
+    lit: u32,
+    hash: u64,
     ctx: *mut JitCtx,
 ) -> i64 {
-    let key = unsafe { lit_key_bytes(ctx, lit_idx) };
-    if let Some(Zval::Long(n)) = unsafe { (*arr).jit_get_str_hashed(key, key_hash) } {
-        return *n;
+    let value = super::string_owner::with_literal(lit, |key| unsafe {
+        (*arr).jit_get_str_hashed(key, hash)
+    })
+    .flatten();
+    if let Some(Zval::Long(n)) = value {
+        return n;
     }
     unsafe {
         (*ctx).status = STATUS_DEOPT;
     }
     0
 }
-
-/// Read associative `$arr['key']` expecting `Zval::Double`.
 pub unsafe extern "C" fn phprs_jit_assoc_get_float(
     arr: *const ZArray,
-    lit_idx: u32,
-    key_hash: u64,
+    lit: u32,
+    hash: u64,
     ctx: *mut JitCtx,
 ) -> f64 {
-    let key = unsafe { lit_key_bytes(ctx, lit_idx) };
-    if let Some(Zval::Double(d)) = unsafe { (*arr).jit_get_str_hashed(key, key_hash) } {
-        return *d;
+    let value = super::string_owner::with_literal(lit, |key| unsafe {
+        (*arr).jit_get_str_hashed(key, hash)
+    })
+    .flatten();
+    if let Some(Zval::Double(n)) = value {
+        return n;
     }
     unsafe {
         (*ctx).status = STATUS_DEOPT;
     }
     0.0
 }
-
-/// Read associative `$arr['key']` expecting `Zval::Bool`.
 pub unsafe extern "C" fn phprs_jit_assoc_get_bool(
     arr: *const ZArray,
-    lit_idx: u32,
-    key_hash: u64,
+    lit: u32,
+    hash: u64,
     ctx: *mut JitCtx,
 ) -> u8 {
-    let key = unsafe { lit_key_bytes(ctx, lit_idx) };
-    if let Some(Zval::Bool(b)) = unsafe { (*arr).jit_get_str_hashed(key, key_hash) } {
-        return *b as u8;
+    let value = super::string_owner::with_literal(lit, |key| unsafe {
+        (*arr).jit_get_str_hashed(key, hash)
+    })
+    .flatten();
+    if let Some(Zval::Bool(n)) = value {
+        return n as u8;
     }
     unsafe {
         (*ctx).status = STATUS_DEOPT;
     }
     0
 }
-
-/// Read associative `$arr['key']` expecting `Zval::Str` (returns pinned `*const Vec<u8>`).
 pub unsafe extern "C" fn phprs_jit_assoc_get_str(
     arr: *const ZArray,
-    lit_idx: u32,
-    key_hash: u64,
+    lit: u32,
+    hash: u64,
     ctx: *mut JitCtx,
-) -> *const Vec<u8> {
-    let key = unsafe { lit_key_bytes(ctx, lit_idx) };
-    if let Some(Zval::Str(s)) = unsafe { (*arr).jit_get_str_hashed(key, key_hash) } {
-        return s.as_vec_ptr();
+) -> i64 {
+    let value = super::string_owner::with_literal(lit, |key| unsafe {
+        (*arr).jit_get_str_hashed(key, hash)
+    })
+    .flatten();
+    if let Some(Zval::Str(s)) = value
+        && let Some(word) = super::string_owner::pin(s)
+    {
+        return word;
     }
     unsafe {
         (*ctx).status = STATUS_DEOPT;
     }
-    std::ptr::null()
+    0
 }
-
-/// Overwrite existing associative `$arr['key'] = Long(val)` in place (0 = ok, 1 = deopt).
 pub unsafe extern "C" fn phprs_jit_assoc_set_int(
     arr: *mut ZArray,
-    lit_idx: u32,
-    key_hash: u64,
+    lit: u32,
+    hash: u64,
     val: i64,
-    ctx: *const JitCtx,
+    _ctx: *const JitCtx,
 ) -> u32 {
-    let key = unsafe { lit_key_bytes(ctx, lit_idx) };
-    if let Some(slot) = unsafe { (*arr).jit_get_str_hashed_mut(key, key_hash) }
-        && is_plain_overwritable(slot)
-    {
-        *slot = Zval::Long(val);
-        return 0;
-    }
-    1
+    let ok = super::string_owner::with_literal(lit, |key| unsafe {
+        (*arr).jit_assoc_set_scalar(key, hash, Zval::Long(val))
+    });
+    u32::from(ok != Some(true))
 }
-
-/// Overwrite existing associative `$arr['key'] = Double(val)` in place (0 = ok, 1 = deopt).
 pub unsafe extern "C" fn phprs_jit_assoc_set_float(
     arr: *mut ZArray,
-    lit_idx: u32,
-    key_hash: u64,
+    lit: u32,
+    hash: u64,
     val: f64,
-    ctx: *const JitCtx,
+    _ctx: *const JitCtx,
 ) -> u32 {
-    let key = unsafe { lit_key_bytes(ctx, lit_idx) };
-    if let Some(slot) = unsafe { (*arr).jit_get_str_hashed_mut(key, key_hash) }
-        && is_plain_overwritable(slot)
-    {
-        *slot = Zval::Double(val);
-        return 0;
-    }
-    1
+    let ok = super::string_owner::with_literal(lit, |key| unsafe {
+        (*arr).jit_assoc_set_scalar(key, hash, Zval::Double(val))
+    });
+    u32::from(ok != Some(true))
 }
-
-/// Overwrite existing associative `$arr['key'] = Bool(val)` in place (0 = ok, 1 = deopt).
 pub unsafe extern "C" fn phprs_jit_assoc_set_bool(
     arr: *mut ZArray,
-    lit_idx: u32,
-    key_hash: u64,
+    lit: u32,
+    hash: u64,
     val: u8,
-    ctx: *const JitCtx,
+    _ctx: *const JitCtx,
 ) -> u32 {
-    let key = unsafe { lit_key_bytes(ctx, lit_idx) };
-    if let Some(slot) = unsafe { (*arr).jit_get_str_hashed_mut(key, key_hash) }
-        && is_plain_overwritable(slot)
-    {
-        *slot = Zval::Bool(val != 0);
-        return 0;
-    }
-    1
+    let ok = super::string_owner::with_literal(lit, |key| unsafe {
+        (*arr).jit_assoc_set_scalar(key, hash, Zval::Bool(val != 0))
+    });
+    u32::from(ok != Some(true))
 }
-
-/// `isset($arr['key'])` for associative arrays with compile-time precomputed key hash.
 pub unsafe extern "C" fn phprs_jit_assoc_isset(
     arr: *const ZArray,
-    lit_idx: u32,
-    key_hash: u64,
-    ctx: *const JitCtx,
+    lit: u32,
+    hash: u64,
+    _ctx: *const JitCtx,
 ) -> u8 {
-    let key = unsafe { lit_key_bytes(ctx, lit_idx) };
-    match unsafe { (*arr).jit_get_str_hashed(key, key_hash) } {
-        Some(v) => !matches!(v.deref(), Zval::Null | Zval::Undef) as u8,
-        None => 0,
-    }
+    super::string_owner::with_literal(lit, |key| unsafe { (*arr).jit_assoc_isset(key, hash) })
+        .unwrap_or(false) as u8
 }
 
 /// Read packed `$arr[$idx]` expecting `Zval::Long`. On miss, sets `ctx.status = STATUS_DEOPT`.

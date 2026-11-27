@@ -1290,7 +1290,7 @@ fn strrev(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// `zend_binary_strncmp`: `memcmp` over the common prefix, so the sign *and
 /// magnitude* match the C library's, then a three-way length compare —
 /// strcmp() (not `<=>`) returns this unnormalized.
-fn bin_ncmp(a: &[u8], b: &[u8], n: usize) -> i64 {
+pub(crate) fn bin_ncmp(a: &[u8], b: &[u8], n: usize) -> i64 {
     let common = n.min(a.len()).min(b.len());
     let ret = unsafe {
         libc::memcmp(

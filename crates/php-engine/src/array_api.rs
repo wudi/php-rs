@@ -284,6 +284,57 @@ impl ZArray {
         self.body.borrow().is_dense_packed()
     }
 
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_hash_bytes(key: &[u8]) -> u64 {
+        ArrayBody::jit_hash_bytes(key)
+    }
+
+    /// Return an owned value; no hash-table or slot borrow crosses a helper.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_get_str_hashed(&self, key: &[u8], hash: u64) -> Option<Zval> {
+        let body = self.body.borrow();
+        let position = body.jit_str_pos(key, hash)?;
+        match &*body.data[position].val {
+            value @ (Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Str(_)) => {
+                Some(value.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Inspect presence without manufacturing PHP owners or GC roots.
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_assoc_isset(&self, key: &[u8], hash: u64) -> bool {
+        let body = self.body.borrow();
+        let Some(position) = body.jit_str_pos(key, hash) else {
+            return false;
+        };
+        match &*body.data[position].val {
+            Zval::Ref(reference) => !reference.borrow().is_null(),
+            value => !value.is_null(),
+        }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_assoc_set_scalar(&self, key: &[u8], hash: u64, value: Zval) -> bool {
+        if !matches!(value, Zval::Long(_) | Zval::Double(_) | Zval::Bool(_)) {
+            return false;
+        }
+        let mut body = self.body.borrow_mut();
+        let Some(position) = body.jit_str_pos(key, hash) else {
+            return false;
+        };
+        let bucket = &mut body.data[position];
+        if !matches!(
+            &*bucket.val,
+            Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) | Zval::Null
+        ) {
+            return false;
+        }
+        *bucket.val.exclusive_mut() = value;
+        true
+    }
+
     /// Copy a plain scalar without exporting a bucket borrow or PHP owner.
     #[cfg(feature = "jit")]
     pub(crate) fn jit_packed_get(&self, idx: usize) -> Option<Zval> {
@@ -861,6 +912,49 @@ mod jit_tests {
     use super::*;
     use crate::jit::ScalarTy;
     use crate::zval::ZRef;
+
+    #[test]
+    fn associative_scalar_updates_preserve_read_versions_and_owned_strings() {
+        let _request = crate::RequestGuard::begin();
+        let text = crate::zval::ZStr::from("retained payload");
+        let reference = ZRef::new(Zval::Long(7));
+        let array = ZArray::from_entries(vec![
+            (Key::Str("number".into()), Zval::Long(1)),
+            (Key::Str("text".into()), Zval::Str(text.clone())),
+            (Key::Str("reference".into()), Zval::Ref(reference.clone())),
+        ]);
+        let hash = ZArray::jit_hash_bytes;
+        let old = array.get_str(b"number").unwrap();
+        assert!(array.jit_assoc_set_scalar(b"number", hash(b"number"), Zval::Long(2)));
+        assert!(matches!(&*old, Zval::Long(1)));
+        assert!(matches!(
+            array.jit_get_str_hashed(b"number", hash(b"number")),
+            Some(Zval::Long(2))
+        ));
+        let owned = array.jit_get_str_hashed(b"text", hash(b"text")).unwrap();
+        let Zval::Str(owned) = owned else {
+            panic!("string owner expected")
+        };
+        assert!(crate::zval::ZStr::ptr_eq(&owned, &text));
+        assert!(!array.jit_assoc_set_scalar(b"text", hash(b"text"), Zval::Long(3)));
+        assert!(!array.jit_assoc_set_scalar(b"reference", hash(b"reference"), Zval::Long(3)));
+        assert!(!array.jit_assoc_set_scalar(b"missing", hash(b"missing"), Zval::Long(3)));
+        assert!(!array.jit_assoc_set_scalar(b"number", hash(b"number"), Zval::Str(text.clone())));
+        array.set_hash_reset(true);
+        assert!(array.jit_get_str_hashed(b"text", hash(b"text")).is_none());
+        assert!(!array.jit_assoc_set_scalar(b"number", hash(b"number"), Zval::Long(3)));
+        assert_eq!(owned.as_bytes(), text.as_bytes());
+        array.set_hash_reset(false);
+        assert!(array.jit_assoc_isset(b"reference", hash(b"reference")));
+        assert!(
+            array
+                .jit_get_str_hashed(b"reference", hash(b"reference"))
+                .is_none()
+        );
+        drop(reference.set(Zval::Null));
+        assert!(!array.jit_assoc_isset(b"reference", hash(b"reference")));
+        assert_eq!(reference.refcount(), 2);
+    }
 
     #[test]
     fn packed_scalar_updates_preserve_reads_and_reject_non_plain_slots() {

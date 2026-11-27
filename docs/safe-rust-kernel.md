@@ -4494,6 +4494,99 @@ Linux `6788539307822d6169a436e719a4ce57781065ae8e6b45db774cd240ba2146d4`.
 These `stage51-final-*` results precede the subsequent Tier-5 rebase and do not
 certify its new source. The overall unsafe-removal objective remains unfinished.
 
+#### Tier-5 strings through execution-local owners
+
+The next rebase onto `baa4918a` adds associative literal-key helpers, full string
+comparisons/predicates and string-slot writeback. The earlier Tier-4 scalar
+summary cannot represent full bytes. Restoring its removed Vec-pointer API
+would expose the opaque string storage again. Native I64 words retain a 32-bit
+length and unsigned first byte. Regions needing byte access or string writeback
+add a 24-bit scoped owner index; read-only inspection uses a nonzero metadata
+marker without creating an owner table. Zero is invalid even for an empty string. Lengths above 4 GiB minus one and exhausted
+owner indices conservatively reject native entry or deopt. These are native
+optimization limits, not PHP string limits.
+
+`jit::string_owner` forbids unsafe code and retains original `ZStr` handles for
+one execution scope. It deduplicates by buffer identity and per-view UTF8 and
+interned flags; an address is only a key, never reconstructed into ownership.
+Checked lookups validate both index and copied inspection metadata. Full byte
+queries borrow the table briefly, while `strlen`, one-byte `ord` and truthiness
+continue to use integer metadata. `strcmp` reuses the existing genuine C memcmp
+adapter so platform return magnitudes are preserved. No new C shim is added.
+
+Literal indices resolve through the active OpArray's eagerly admitted owners;
+compiled metadata retains neither literal addresses nor request-local words.
+JitCtx's literal pointer is removed. Only regions that read full bytes, write string slots, or use associative keys
+install a scope. Read-only strlen/ord/truth/type queries avoid it as well as
+scalar-only regions. Lowering marks every string-slot write and full-byte helper;
+metadata-only exits explicitly skip owner lookup/writeback, including deopt. Scoped
+restoration handles nested execution and unwind. Native exits clone original
+handles for string writeback, preserving identity and flags without copying
+payload bytes. The scope retires before PHP interrupt dispatch, argument
+cleanup, or interpreted resumption. Descriptor allocations alone are paused;
+PHP cloning and final owner release remain outside those pauses and table
+mutation borrows.
+
+Associative reads now return owned plain scalar/string values through the safe
+array facade. Mismatched objects/references are rejected without cloning them;
+isset uses a short read query, including a short reference borrow, without
+manufacturing PHP owners or GC roots. Scalar writes use ValueSlot's exclusive
+replacement, preserving existing immutable ArrayRead versions. String,
+reference and object old values remain ineligible for native replacement.
+The prehashed lookup continues to honor hash-reset misses and numeric-key
+rejection. Existing native array/context pointer contracts remain unfinished;
+they are not classified as external C/OS exceptions by this checkpoint.
+
+Tests add owner deduplication, identity/flags, malformed words, nested literal
+restoration on unwind, release at scope exit, and associative read-version and
+reference/null checks. A differential fixture exercises binary string helpers,
+several live string CVs, native string parameters and caller-side COW. The
+cross-request corpus now includes both string fixtures and the Tier-5 fixture.
+The first release build exposed a test-only decoding helper's dead-code warning;
+the helper is now test-only and the first warning log is retained.
+
+The first integrated owner implementation passes 327 shadow tests, 1010 macOS
+workspace tests (two ignored), 1128 local differential cases (zero failures or
+skips), 269 cached HTTP responses, thirteen JIT fixtures in both modes and the
+reduced/runtime/optimized CLI gates. The first workspace run timed out waiting
+for two FPM sockets; standalone tests, direct startup and a full workspace rerun
+all pass without a source change. No FPM startup fix is claimed. A temporary
+resume script also stopped before cache testing due to an undefined binary-path
+variable; cache and mode checks subsequently completed. These initial results
+use `stage51-tier5-*` and precede the following performance correction.
+
+Nine samples per variant/mode, alternated over three rounds at the same
+executable path, compare with checkpoint 51. Native short-string length calls
+measure median 115.99 to 249.765 ns (2.15x); interpreter string calls change
+392.985 to 398.855 ns. Native nested calls change 453.91 to 474.89 ns. These are
+integrated comparisons across the Tier-5 rebase, not isolated owner-table costs.
+The string slowdown motivates retaining the scalar-only inspection path above.
+Native tests now assert that read-only string functions compile without owners,
+while dynamic byte comparisons/predicates and string copies require owners.
+The corrected source passes 328 shadow tests, 1011 macOS workspace tests (two
+ignored), the same reduced/runtime/optimized CLI gates, all 1128 differential
+cases, 269 cached responses and thirteen native/interpreted/reference fixtures.
+Its release SHA-256 is
+`daad22b5fb22fb67c00df4a95a47515dc4a5750b72ed8699c1beee135b8cfb63`.
+
+Fresh alternating samples compare native string inspection at median 117.18 to
+123.635 ns, with best samples 115.575 to 116.14 ns. The earlier 2.15x cost is
+removed, but the median still increases 5.5%; there is no neutrality claim.
+Native nested calls remain 452.26 to 470.31 ns (about 4% slower), while
+interpreter leaf calls are 179.147 to 178.976 ns, nested calls 1648.95 to
+1666.49 ns and string calls 388.275 to 398.825 ns. Tiny native leaf best samples
+are 1.215 versus 1.211 ns; their medians are too noisy for a general bound.
+
+Three alternating memory samples per variant/mode preserve the probe's modeled
+usage/peak/real-peak tuple `489676:489936:2097152`. Interpreter RSS ranges are
+24969216–25198592 bytes before and 24887296–25067520 after; native ranges are
+27164672–27623424 before and 26935296–27099136 after. These finite probe samples
+are not a universal memory bound. Logs, samples and binaries use
+`stage51-tier5-fast-*`. A Linux build was stopped deliberately before completion
+when master advanced to `f28c1bf9`'s HTTP pool; these macOS results precede that
+next rebase and do not certify its integrated source. No Linux result for this
+Tier-5 source is claimed yet.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

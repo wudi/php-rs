@@ -139,6 +139,14 @@ impl Vm {
             .this
             .as_ref()
             .map_or(std::ptr::null(), |o| &**o as *const crate::object::ZObject);
+        let strings = if cl.uses_string_owners {
+            let Some(scope) = super::string_owner::Scope::enter(&oa.literals) else {
+                return false;
+            };
+            Some(scope)
+        } else {
+            None
+        };
         let mut buf = [0i64; MAX_JIT_SLOTS];
         let mut str_pool = JitStrPool::new(cl.total_str_bufs);
         let str_pool_ptr = if cl.total_str_bufs == 0 {
@@ -149,7 +157,6 @@ impl Vm {
         let mut ctx = JitCtx::new(
             crate::builtins::pcntl::interrupt_flag_ptr(),
             self.timer.expired_flag_ptr(),
-            oa.literals.as_ptr(),
             this_ptr,
             str_pool_ptr,
             self.precision,
@@ -226,7 +233,9 @@ impl Vm {
                             let Zval::Str(s) = val else {
                                 return false;
                             };
-                            let Some(summary) = super::string_summary::encode(s.as_bytes()) else {
+                            let Some(summary) =
+                                super::string_owner::entry_word(s, cl.uses_string_owners)
+                            else {
                                 return false;
                             };
                             buf[idx] = summary;
@@ -299,27 +308,18 @@ impl Vm {
         };
         {
             let frame = &mut self.frames[fi];
-            // Materialize any written `ValTy::Str` buffers BEFORE mutating `frame.slots`
-            // so aliasing read-only string pointers stay valid throughout the copy.
+            // Recover owned handles before replacing slots. No string payload
+            // is copied and aliases retain their original header/flags.
             let mut str_writes: SmallVec<[(usize, ZStr); 4]> = SmallVec::new();
             let mut moved_back: SmallVec<[usize; 4]> = SmallVec::new();
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
-                if (write_mask & (1u64 << idx)) != 0 && ty == ValTy::Str {
-                    let ptr = buf[idx] as usize as *const Vec<u8>;
-                    if !ptr.is_null() {
-                        if let Some(buf_id) =
-                            cl.str_buf_slots.iter().enumerate().find_map(|(bid, _)| {
-                                (str_pool.buf_ptr(bid) as *const Vec<u8> == ptr).then_some(bid)
-                            })
-                        {
-                            let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
-                            moved_back.push(buf_id);
-                            str_writes.push((php_slot as usize, ZStr::new(owned)));
-                        } else {
-                            // SAFETY: `ptr` points to a live `ZStr` pinned in `frame.slots` or `oa.literals`.
-                            let bytes = unsafe { &*ptr };
-                            str_writes.push((php_slot as usize, ZStr::from_slice(bytes)));
+                if cl.uses_string_owners && (write_mask & (1u64 << idx)) != 0 && ty == ValTy::Str {
+                    if let Some(value) = super::string_owner::value(buf[idx]) {
+                        if str_writes.len() == str_writes.capacity() {
+                            let _metadata = crate::mem::pause();
+                            str_writes.reserve(1);
                         }
+                        str_writes.push((php_slot as usize, value));
                     }
                 }
             }
@@ -370,6 +370,7 @@ impl Vm {
                 }
             }
         }
+        drop(strings);
         self.frames[fi].ip = target_ip;
 
         // 6. Deliver timeout or async signal immediately if it triggered deopt.
@@ -515,6 +516,11 @@ impl Vm {
             }
         }
 
+        let strings = if cf.uses_string_owners {
+            Some(super::string_owner::Scope::enter(&oa.literals)?)
+        } else {
+            None
+        };
         // 3. Pre-verify all entry invariants before any COW separation.
         let mut buf = [0i64; MAX_JIT_SLOTS];
         for (i, (a, &ty)) in call.args.iter().zip(cf.param_tys.iter()).enumerate() {
@@ -542,7 +548,7 @@ impl Vm {
                     let Zval::Str(s) = a else {
                         return None;
                     };
-                    buf[i] = super::string_summary::encode(s.as_bytes())?;
+                    buf[i] = super::string_owner::entry_word(s, cf.uses_string_owners)?;
                 }
                 ValTy::Obj(expected_cid) => {
                     let Zval::Obj(o) = a else {
@@ -592,7 +598,6 @@ impl Vm {
         let mut ctx = JitCtx::new(
             crate::builtins::pcntl::interrupt_flag_ptr(),
             self.timer.expired_flag_ptr(),
-            oa.literals.as_ptr(),
             this_ptr,
             str_pool_ptr,
             self.precision,
@@ -637,6 +642,7 @@ impl Vm {
                     }
                     Some(_) | None => Zval::Null,
                 };
+                drop(strings);
                 call.args.resize_undef(0);
                 call.this = None;
                 if self.timer.armed() && self.timer.expired() {
@@ -658,28 +664,26 @@ impl Vm {
                     Some(None)
                 }
             }
-            STATUS_FALLBACK_ENTRY => None,
+            STATUS_FALLBACK_ENTRY => {
+                drop(strings);
+                None
+            }
             STATUS_DEOPT => {
                 let mut slots = std::mem::take(&mut call.args);
                 slots.resize_undef(oa.num_slots as usize);
                 let valid_mask = cf.valid_mask_for_ip(ctx.resume_ip);
                 let mut str_writes: SmallVec<[(usize, ZStr); 4]> = SmallVec::new();
                 for (idx, &(php_slot, ty)) in cf.slots.iter().enumerate() {
-                    if (valid_mask & (1u64 << idx)) != 0 && ty == ValTy::Str {
-                        let ptr = buf[idx] as usize as *const Vec<u8>;
-                        if !ptr.is_null() {
-                            if let Some(buf_id) =
-                                cf.str_buf_slots.iter().enumerate().find_map(|(bid, _)| {
-                                    (str_pool.buf_ptr(bid) as *const Vec<u8> == ptr).then_some(bid)
-                                })
-                            {
-                                let owned = std::mem::take(&mut str_pool.bufs[buf_id]);
-                                str_writes.push((php_slot as usize, ZStr::new(owned)));
-                            } else {
-                                // SAFETY: `ptr` points to a live `ZStr` pinned in `slots` or `oa.literals`.
-                                let bytes = unsafe { &*ptr };
-                                str_writes.push((php_slot as usize, ZStr::from_slice(bytes)));
+                    if cf.uses_string_owners
+                        && (valid_mask & (1u64 << idx)) != 0
+                        && ty == ValTy::Str
+                    {
+                        if let Some(value) = super::string_owner::value(buf[idx]) {
+                            if str_writes.len() == str_writes.capacity() {
+                                let _metadata = crate::mem::pause();
+                                str_writes.reserve(1);
                             }
+                            str_writes.push((php_slot as usize, value));
                         }
                     }
                 }
@@ -693,6 +697,7 @@ impl Vm {
                 for (php_slot, s) in str_writes {
                     slots[php_slot] = Zval::Str(s);
                 }
+                drop(strings);
                 let mut f = Frame::with_slots(func.clone(), Some(oa.clone()), slots);
                 // Reconstruct any active `foreach` iterators on the materialized frame.
                 for (iid, fi_meta) in cf.fe_iters.iter().enumerate() {
@@ -822,6 +827,53 @@ mod tests {
     }
 
     #[test]
+    fn native_string_byte_queries_and_writes_require_scoped_owners() {
+        const SOURCE: &[u8] = br#"<?php
+function owner_equal(string $a, string $b): bool { return $a === $b; }
+function owner_predicate(string $a, string $b): bool {
+    return str_starts_with($a, $b) && str_ends_with($a, $b) && str_contains($a, $b);
+}
+function owner_copy(string $a): int { $b = $a; return strlen($b); }
+$sum = 0;
+for ($i = 0; $i < 80; $i++) {
+    $sum += owner_equal('abc', 'abd');
+    $sum += owner_equal('abc', 'abc');
+    $sum += owner_predicate('abc', 'abc');
+    $sum += owner_copy('abc');
+}
+var_dump($sum);
+"#;
+        for enabled in [false, true] {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(SOURCE), 0);
+            assert_eq!(vm.take_output(), b"int(400)\n");
+            if enabled {
+                for name in [b"owner_equal".as_slice(), b"owner_predicate", b"owner_copy"] {
+                    let function = vm.functions.get(name).unwrap();
+                    let FuncBody::User(ops) = &function.body else {
+                        panic!("user function")
+                    };
+                    let jit = ops.jit.borrow();
+                    let FuncJitState::Compiled(compiled) = &jit.func else {
+                        panic!("native string path required: {name:?}");
+                    };
+                    assert!(compiled.uses_string_owners, "{name:?}");
+                }
+                assert!(vm.jit_runtime.as_ref().unwrap().stats.func_entries > 0);
+            }
+            drop(vm);
+            #[cfg(feature = "heap-accounting-shadow")]
+            {
+                let (owned, observed) = crate::mem::accounting_comparison();
+                assert_eq!(owned, observed);
+            }
+        }
+    }
+
+    #[test]
     fn native_string_summaries_cover_binary_osr_and_deopt_without_owner_views() {
         fn run_strings(enabled: bool) -> (Vec<u8>, JitStats) {
             let _request = RequestGuard::begin();
@@ -848,6 +900,10 @@ mod tests {
                         panic!("string inspection must enter whole-function JIT: {name:?}");
                     };
                     assert_eq!(compiled.param_tys[0], ValTy::Str);
+                    assert!(
+                        !compiled.uses_string_owners,
+                        "read-only summaries need no owners"
+                    );
                 }
             }
             let stats = vm

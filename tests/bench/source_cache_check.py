@@ -98,6 +98,8 @@ CORPUS = (
     'functions/owned_generator_frames.php',
     'streams/owned_get_contents.php',
     'jit/owned_deopt_frames.php',
+    'jit/owned_string_inspection.php', 'jit/tier5_strings_assoc.php',
+    'jit/owned_string_words.php',
     'jit/packed_arrays.php', 'jit/typed_objects_and_methods.php',
     'jit/packed_foreach.php', 'jit/cross_func_inlining.php',
     'operators/checked_scalar_assign.php',

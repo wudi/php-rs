@@ -19,6 +19,7 @@ pub mod analyze;
 pub mod helpers;
 pub mod lower;
 pub mod runtime;
+mod string_owner;
 mod string_summary;
 
 use std::collections::HashMap;
@@ -171,7 +172,7 @@ pub enum ValTy {
     Obj(u32),
     /// Dense packed `foreach` iterator backed by `JitCtx::iters[iter_id]`.
     FeIter(ScalarTy),
-    /// Copied length and first byte for read-only string inspection; no owner pointer.
+    /// Copied inspection metadata; byte access/writeback adds a scoped owner index.
     Str,
 }
 
@@ -269,8 +270,6 @@ pub struct JitCtx {
     pub pcntl_interrupt: *const AtomicBool,
     /// Pointer to `timer` expired atomic bool (or static `false` if unarmed).
     pub timer_expired: *const AtomicBool,
-    /// Pointer to the active `OpArray::literals` slice for PROCESS_JIT-safe literal access.
-    pub literals: *const Zval,
     /// Pointer to the active instance `$this` (`*const ZObject`) for standalone method JIT (null for free functions/loops).
     pub this_ptr: *const crate::object::ZObject,
     /// Pointer to stack-owned `JitStrPool` for Tier-7 mutable string buffers (null when unused).
@@ -300,7 +299,6 @@ impl JitCtx {
     pub fn new(
         pcntl_interrupt: *const AtomicBool,
         timer_expired: *const AtomicBool,
-        literals: *const Zval,
         this_ptr: *const crate::object::ZObject,
         str_pool: *mut JitStrPool,
         precision: i32,
@@ -309,7 +307,6 @@ impl JitCtx {
         Self {
             pcntl_interrupt,
             timer_expired,
-            literals,
             this_ptr,
             str_pool,
             precision,
@@ -377,6 +374,7 @@ pub struct CompiledLoop {
     /// Pinned inlined callee `OpArray` handles keeping `inlined_literals` valid.
     pub _inlined_oas: Vec<Rc<OpArray>>,
     pub uses_objects: bool,
+    pub uses_string_owners: bool,
     pub entry_fn: LoopEntryFn,
     /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
     pub(crate) _code_owner: Option<SharedCodeOwner>,
@@ -423,6 +421,7 @@ pub struct CompiledFunc {
     /// Pinned inlined callee `OpArray` handles keeping `inlined_literals` valid.
     pub _inlined_oas: Vec<Rc<OpArray>>,
     pub uses_objects: bool,
+    pub uses_string_owners: bool,
     pub entry_fn: FuncEntryFn,
     /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
     pub(crate) _code_owner: Option<SharedCodeOwner>,

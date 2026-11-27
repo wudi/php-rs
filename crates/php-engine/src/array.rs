@@ -677,38 +677,21 @@ impl ArrayBody {
         hash_bytes(k)
     }
 
-    /// Fast associative-array lookup using a compile-time precomputed key hash.
+    /// Resolve a literal-key position without exporting a value borrow.
     #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn jit_get_str_hashed(&self, k: &[u8], h: u64) -> Option<&Zval> {
-        if self.hash_reset.get() {
+    fn jit_str_pos(&self, key: &[u8], hash: u64) -> Option<usize> {
+        if self.storage_flags.get() & 1 != 0 {
             return None;
         }
-        let ix = self.index.as_ref()?;
         let data = &self.data;
-        ix.find(
-            h,
-            |&p| matches!(&data[p as usize].key, Key::Str(s) if s.as_bytes() == k),
-        )
-        .map(|&p| &data[p as usize].val)
-    }
-
-    /// Fast mutable associative-array lookup using a compile-time precomputed key hash.
-    #[cfg(feature = "jit")]
-    #[inline]
-    pub(crate) fn jit_get_str_hashed_mut(&mut self, k: &[u8], h: u64) -> Option<&mut Zval> {
-        if self.hash_reset.get() {
-            return None;
-        }
-        let ix = self.index.as_ref()?;
-        let data = &self.data;
-        let pos = ix
+        self.index
+            .as_ref()?
             .find(
-                h,
-                |&p| matches!(&data[p as usize].key, Key::Str(s) if s.as_bytes() == k),
+                hash,
+                |&p| matches!(&*data[p as usize].key, Key::Str(s) if s.as_bytes() == key),
             )
-            .copied()? as usize;
-        Some(&mut self.data[pos].val)
+            .copied()
+            .map(|p| p as usize)
     }
 
     /// True when the array is packed with no tombstone holes (`data[0..len]` maps keys `0..len`).
