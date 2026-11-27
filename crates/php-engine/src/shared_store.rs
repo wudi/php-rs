@@ -389,7 +389,7 @@ impl SharedStore {
         if add_entries > 0 {
             let res = self
                 .entries
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                     let next = cur.checked_add(add_entries)?;
                     (next <= self.config.max_entries).then_some(next)
                 });
@@ -400,7 +400,7 @@ impl SharedStore {
         if add_bytes > 0 {
             let res = self
                 .bytes
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                     let next = cur.checked_add(add_bytes)?;
                     (next <= self.config.max_bytes).then_some(next)
                 });

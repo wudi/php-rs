@@ -17,7 +17,6 @@
 
 pub mod analyze;
 pub mod helpers;
-pub mod hybrid;
 pub mod lower;
 pub mod runtime;
 mod string_summary;
@@ -44,7 +43,7 @@ pub const MAX_JIT_ITERS: usize = 4;
 pub const MAX_JIT_CLASSES: usize = 8;
 
 /// Maximum number of mutable string buffer slots owned by `JitStrPool` in a single JIT unit.
-pub const MAX_JIT_STR_BUFS: usize = 32;
+pub const MAX_JIT_STR_BUFS: usize = 24;
 
 /// Maximum number of distinct inlined helper `OpArray::literals` slices bound per JIT unit.
 pub const MAX_JIT_INLINED_LITS: usize = 8;
@@ -62,17 +61,8 @@ pub const FUNC_JIT_THRESHOLD: u32 = 16;
 /// Loop back-edge hits before a natural loop region triggers OSR compilation.
 pub const LOOP_OSR_THRESHOLD: u32 = 32;
 
-/// Maximum polymorphic `(this_class_id, param_tys)` specializations cached per `OpArray`.
-pub const MAX_FUNC_SPECIALIZATIONS: usize = 4;
-
-/// Minimum deopts before the deopt-rate circuit breaker can disable a JIT unit.
-pub const DEOPT_BREAKER_MIN_DEOPTS: u32 = 16;
-
-/// Deopt ratio denominator: disable when `deopts * DEOPT_BREAKER_RATIO > execs` (>12.5%).
-pub const DEOPT_BREAKER_RATIO: u32 = 8;
-
 /// Cap entries in the thread-persistent worker JIT cache.
-const MAX_PERSISTENT_CACHE_ENTRIES: usize = 2048;
+const MAX_PERSISTENT_CACHE_ENTRIES: usize = 512;
 
 /// Normal completion of a JIT function or OSR loop exit.
 pub const STATUS_OK: u32 = 0;
@@ -84,33 +74,11 @@ pub const STATUS_DEOPT: u32 = 1;
 pub const STATUS_FALLBACK_ENTRY: u32 = 2;
 
 static NEXT_VM_ID: AtomicU64 = AtomicU64::new(1);
-static PROCESS_JIT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static GLOBAL_JIT_COMPILES: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_JIT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_JIT_EXECS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_JIT_DEOPTS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_JIT_SHARED_ENTRIES: AtomicUsize = AtomicUsize::new(0);
-static GLOBAL_HYBRID_ENTRIES: AtomicUsize = AtomicUsize::new(0);
-
-#[inline]
-pub fn current_process_jit_gen() -> u64 {
-    PROCESS_JIT_GENERATION.load(Ordering::Relaxed)
-}
-
-#[inline]
-pub fn has_shared_hybrids() -> bool {
-    GLOBAL_HYBRID_ENTRIES.load(Ordering::Relaxed) > 0
-}
-
-#[inline]
-pub fn record_hybrid_execs(n: u64) {
-    GLOBAL_JIT_EXECS.fetch_add(n, Ordering::Relaxed);
-}
-
-#[inline]
-pub fn record_hybrid_cache_hit() {
-    GLOBAL_JIT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-}
 
 /// Process-wide aggregate JIT metrics (updated once per VM teardown with zero
 /// hot-loop overhead; exposed via `php-rs serve --metrics`).
@@ -140,11 +108,16 @@ pub fn global_stats() -> GlobalJitStats {
 /// old `JITModule`'s executable memory mapped until all in-flight calls finish.
 pub fn clear_process_jit_cache() {
     let _pause = crate::mem::pause();
-    let mut guard = PROCESS_JIT.write().unwrap_or_else(|e| e.into_inner());
-    guard.take();
-    PROCESS_JIT_GENERATION.fetch_add(1, Ordering::Relaxed);
-    GLOBAL_JIT_SHARED_ENTRIES.store(0, Ordering::Relaxed);
-    GLOBAL_HYBRID_ENTRIES.store(0, Ordering::Relaxed);
+    // Retire backend/cache metadata outside the global lookup lock. The
+    // default SystemMemoryProvider retains mappings on Drop; reclamation must
+    // still honor every executing entrypoint before any free_memory call.
+    let retired = {
+        let mut guard = PROCESS_JIT.write().unwrap_or_else(|e| e.into_inner());
+        let retired = guard.take();
+        GLOBAL_JIT_SHARED_ENTRIES.store(0, Ordering::Relaxed);
+        retired
+    };
+    drop(retired);
 }
 
 /// Unboxed scalar type tracked by the JIT.
@@ -271,77 +244,21 @@ impl Default for JitIterBuf {
 ///
 /// Buffer byte storage allocates on the active PHP request heap (outside `mem::pause()`)
 /// so string growth is accounted identically in `memory_get_usage()` and `memory_limit`.
-#[repr(transparent)]
 pub struct JitStrPool {
     pub bufs: [Vec<u8>; MAX_JIT_STR_BUFS],
 }
 
 impl JitStrPool {
-    #[inline(always)]
-    pub unsafe fn buf_ptr_raw(pool: *mut Self, id: usize) -> *mut Vec<u8> {
-        debug_assert!(id < MAX_JIT_STR_BUFS);
-        unsafe { (pool as *mut Vec<u8>).add(id) }
-    }
-}
-
-/// Stack-owned partial `JitStrPool` that initializes and drops ONLY the first
-/// `init_len` buffers (`0` bytes initialized/dropped when `total_str_bufs == 0`).
-pub struct ScopedStrPool {
-    pool: std::mem::MaybeUninit<JitStrPool>,
-    init_len: usize,
-}
-
-impl ScopedStrPool {
-    #[inline(always)]
-    pub fn new(count: usize) -> Self {
-        debug_assert!(count <= MAX_JIT_STR_BUFS);
-        let mut pool = std::mem::MaybeUninit::<JitStrPool>::uninit();
-        if count > 0 {
-            let base = pool.as_mut_ptr() as *mut Vec<u8>;
-            for i in 0..count {
-                // SAFETY: `count <= MAX_JIT_STR_BUFS` and `JitStrPool` is `#[repr(transparent)]`.
-                unsafe { base.add(i).write(Vec::new()) };
-            }
-        }
+    #[inline]
+    pub fn new(_count: usize) -> Self {
         Self {
-            pool,
-            init_len: count,
+            bufs: [const { Vec::new() }; MAX_JIT_STR_BUFS],
         }
     }
 
-    #[inline(always)]
-    pub fn as_mut_ptr(&mut self) -> *mut JitStrPool {
-        if self.init_len == 0 {
-            std::ptr::null_mut()
-        } else {
-            self.pool.as_mut_ptr()
-        }
-    }
-
-    #[inline(always)]
-    pub fn buf_mut(&mut self, id: usize) -> &mut Vec<u8> {
-        debug_assert!(id < self.init_len);
-        // SAFETY: `0..self.init_len` were initialized in `new`.
-        unsafe { &mut *(self.pool.as_mut_ptr() as *mut Vec<u8>).add(id) }
-    }
-
-    #[inline(always)]
+    #[inline]
     pub fn buf_ptr(&mut self, id: usize) -> *mut Vec<u8> {
-        debug_assert!(id < self.init_len);
-        unsafe { (self.pool.as_mut_ptr() as *mut Vec<u8>).add(id) }
-    }
-}
-
-impl Drop for ScopedStrPool {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if self.init_len > 0 {
-            let base = self.pool.as_mut_ptr() as *mut Vec<u8>;
-            for i in 0..self.init_len {
-                // SAFETY: `0..self.init_len` were initialized in `new`.
-                unsafe { std::ptr::drop_in_place(base.add(i)) };
-            }
-        }
+        &mut self.bufs[id] as *mut Vec<u8>
     }
 }
 
@@ -461,8 +378,6 @@ pub struct CompiledLoop {
     pub _inlined_oas: Vec<Rc<OpArray>>,
     pub uses_objects: bool,
     pub entry_fn: LoopEntryFn,
-    /// Shared cross-request deopt-breaker flag for `PROCESS_JIT` entries.
-    pub(crate) deopt_blacklisted: Option<Arc<AtomicBool>>,
     /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
     pub(crate) _code_owner: Option<SharedCodeOwner>,
 }
@@ -509,8 +424,6 @@ pub struct CompiledFunc {
     pub _inlined_oas: Vec<Rc<OpArray>>,
     pub uses_objects: bool,
     pub entry_fn: FuncEntryFn,
-    /// Shared cross-request deopt-breaker flag for `PROCESS_JIT` entries.
-    pub(crate) deopt_blacklisted: Option<Arc<AtomicBool>>,
     /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
     pub(crate) _code_owner: Option<SharedCodeOwner>,
 }
@@ -527,16 +440,11 @@ impl CompiledFunc {
     }
 }
 
-/// Cached function-level JIT specialization for one `(this_class_id, param_tys)` shape.
-pub struct FuncSpecEntry {
-    pub this_class_id: Option<u32>,
-    pub param_tys: smallvec::SmallVec<[ValTy; 8]>,
-    pub execs: u32,
-    pub deopts: u32,
-    pub state: FuncSpecState,
-}
-
-pub enum FuncSpecState {
+/// Cached function-level JIT state attached to an `OpArray`.
+#[derive(Default)]
+pub enum FuncJitState {
+    #[default]
+    Unprofiled,
     Compiled(Arc<CompiledFunc>),
     Unsupported,
 }
@@ -546,8 +454,6 @@ pub struct LoopCacheEntry {
     pub header_ip: u32,
     pub backedge_ip: u32,
     pub hits: u32,
-    pub execs: u32,
-    pub deopts: u32,
     pub state: LoopJitState,
 }
 
@@ -557,42 +463,23 @@ pub enum LoopJitState {
     Unsupported,
 }
 
-/// Cached Tier-11 Hybrid JIT state attached to an `OpArray`.
-#[derive(Default)]
-pub enum HybridJitState {
-    #[default]
-    Unprofiled,
-    Compiled(Arc<hybrid::CompiledHybrid>),
-    Unsupported,
-}
-
 /// Per-`OpArray` JIT metadata, scoped to one `Vm` instance via `vm_id`.
-///
-/// VM-independent Tier-11 Hybrid state (`hybrid_hits`, `tier1_succeeded`, and
-/// `PROCESS_JIT`-backed `CompiledHybrid` handles stamped with `gen_id`) persists
-/// across requests on preloaded `OpArray`s so multi-request servers accumulate
-/// hotness and reuse native code without recompiling or re-looking up.
 #[derive(Default)]
 pub struct OpArrayJit {
     pub vm_id: u64,
     pub call_count: u32,
-    pub hybrid_hits: u32,
-    pub tier1_succeeded: bool,
     pub has_backedge: Option<bool>,
     pub fingerprint: Option<u64>,
-    pub func_specs: Vec<FuncSpecEntry>,
+    pub func: FuncJitState,
     pub loops: Vec<LoopCacheEntry>,
-    pub hybrid: HybridJitState,
 }
 
 impl Drop for OpArrayJit {
     fn drop(&mut self) {
         let _pause = crate::mem::pause();
-        self.func_specs.clear();
-        self.func_specs.shrink_to_fit();
+        self.func = FuncJitState::Unprofiled;
         self.loops.clear();
         self.loops.shrink_to_fit();
-        self.hybrid = HybridJitState::Unprofiled;
     }
 }
 
@@ -601,9 +488,6 @@ impl std::fmt::Debug for OpArrayJit {
         f.debug_struct("OpArrayJit")
             .field("vm_id", &self.vm_id)
             .field("call_count", &self.call_count)
-            .field("hybrid_hits", &self.hybrid_hits)
-            .field("tier1_succeeded", &self.tier1_succeeded)
-            .field("func_specs", &self.func_specs.len())
             .field("loops", &self.loops.len())
             .finish()
     }
@@ -615,16 +499,8 @@ impl OpArrayJit {
         if self.vm_id != vm_id {
             self.vm_id = vm_id;
             self.call_count = 0;
-            self.func_specs.clear();
+            self.func = FuncJitState::Unprofiled;
             self.loops.clear();
-            match &self.hybrid {
-                HybridJitState::Compiled(c)
-                    if c.gen_id != 0 && c.gen_id == current_process_jit_gen() => {}
-                HybridJitState::Unsupported => {}
-                _ => {
-                    self.hybrid = HybridJitState::Unprofiled;
-                }
-            }
         }
     }
 
@@ -714,18 +590,16 @@ pub fn compute_op_array_fingerprint(oa: &OpArray) -> u64 {
 pub struct JitStats {
     pub funcs_compiled: u64,
     pub loops_compiled: u64,
-    pub hybrid_compiled: u64,
     pub cache_hits: u64,
     pub func_entries: u64,
     pub loop_osr_entries: u64,
-    pub hybrid_entries: u64,
     pub deopts: u64,
     pub fallbacks: u64,
 }
 
-fn build_jit_module(opt_level: &str) -> Option<(JITModule, Context)> {
+fn build_jit_module() -> Option<(JITModule, Context)> {
     let mut flag_builder = settings::builder();
-    flag_builder.set("opt_level", opt_level).ok()?;
+    flag_builder.set("opt_level", "speed").ok()?;
     flag_builder.set("use_colocated_libcalls", "false").ok()?;
     let isa_builder = cranelift_native::builder().ok()?;
     let isa = isa_builder
@@ -745,9 +619,6 @@ pub struct JitRuntime {
     module: Option<JITModule>,
     ctx: Option<Context>,
     fb_ctx: Option<FunctionBuilderContext>,
-    hybrid_module: Option<JITModule>,
-    hybrid_ctx: Option<Context>,
-    hybrid_fb_ctx: Option<FunctionBuilderContext>,
     next_id: u64,
     pub stats: JitStats,
     pub print_stats: bool,
@@ -764,9 +635,6 @@ impl JitRuntime {
             module: None,
             ctx: None,
             fb_ctx: None,
-            hybrid_module: None,
-            hybrid_ctx: None,
-            hybrid_fb_ctx: None,
             next_id: 0,
             stats: JitStats::default(),
             print_stats,
@@ -777,7 +645,7 @@ impl JitRuntime {
         &mut self,
     ) -> Option<(&mut JITModule, &mut Context, &mut FunctionBuilderContext)> {
         if self.module.is_none() {
-            let (module, ctx) = build_jit_module("speed")?;
+            let (module, ctx) = build_jit_module()?;
             self.module = Some(module);
             self.ctx = Some(ctx);
             self.fb_ctx = Some(FunctionBuilderContext::new());
@@ -786,22 +654,6 @@ impl JitRuntime {
             self.module.as_mut()?,
             self.ctx.as_mut()?,
             self.fb_ctx.as_mut()?,
-        ))
-    }
-
-    fn ensure_local_hybrid_module(
-        &mut self,
-    ) -> Option<(&mut JITModule, &mut Context, &mut FunctionBuilderContext)> {
-        if self.hybrid_module.is_none() {
-            let (module, ctx) = build_jit_module("none")?;
-            self.hybrid_module = Some(module);
-            self.hybrid_ctx = Some(ctx);
-            self.hybrid_fb_ctx = Some(FunctionBuilderContext::new());
-        }
-        Some((
-            self.hybrid_module.as_mut()?,
-            self.hybrid_ctx.as_mut()?,
-            self.hybrid_fb_ctx.as_mut()?,
         ))
     }
 
@@ -820,16 +672,10 @@ impl JitRuntime {
         if allow_persistent && !plan.uses_ns_builtins && plan.class_ids.len() <= MAX_JIT_CLASSES {
             let key = make_func_cache_key(oa_fp, plan);
             if let Some(shared) = persistent_lookup_func(key) {
-                if shared.deopt_blacklisted.load(Ordering::Relaxed) {
-                    return None;
-                }
                 self.stats.cache_hits += 1;
                 return Some(bind_shared_func(shared, plan));
             }
             if let Some((shared, was_hit)) = persistent_compile_func(key, oa, plan) {
-                if shared.deopt_blacklisted.load(Ordering::Relaxed) {
-                    return None;
-                }
                 if was_hit {
                     self.stats.cache_hits += 1;
                 } else {
@@ -860,16 +706,10 @@ impl JitRuntime {
         if allow_persistent && !plan.uses_ns_builtins && plan.class_ids.len() <= MAX_JIT_CLASSES {
             let key = make_loop_cache_key(oa_fp, plan);
             if let Some(shared) = persistent_lookup_loop(key) {
-                if shared.deopt_blacklisted.load(Ordering::Relaxed) {
-                    return None;
-                }
                 self.stats.cache_hits += 1;
                 return Some(bind_shared_loop(shared, plan));
             }
             if let Some((shared, was_hit)) = persistent_compile_loop(key, oa, plan) {
-                if shared.deopt_blacklisted.load(Ordering::Relaxed) {
-                    return None;
-                }
                 if was_hit {
                     self.stats.cache_hits += 1;
                 } else {
@@ -885,54 +725,6 @@ impl JitRuntime {
         self.stats.loops_compiled += 1;
         Some(compiled)
     }
-
-    /// Compile or fetch a VM-independent Tier-11 Hybrid native function from `PROCESS_JIT`.
-    pub fn compile_or_get_hybrid(
-        &mut self,
-        oa: &OpArray,
-        oa_fp: u64,
-    ) -> Option<Arc<hybrid::CompiledHybrid>> {
-        let _pause = crate::mem::pause();
-        if let Some(shared) = persistent_lookup_hybrid(oa_fp) {
-            self.stats.cache_hits += 1;
-            return Some(Arc::new(hybrid::CompiledHybrid {
-                entry_fn: shared.entry_fn,
-                gen_id: shared.gen_id,
-                _code_owner: Some(shared.code_owner),
-            }));
-        }
-        if let Some((shared, was_hit)) = persistent_compile_hybrid(oa_fp, oa) {
-            if was_hit {
-                self.stats.cache_hits += 1;
-            } else {
-                self.stats.hybrid_compiled += 1;
-            }
-            return Some(Arc::new(hybrid::CompiledHybrid {
-                entry_fn: shared.entry_fn,
-                gen_id: shared.gen_id,
-                _code_owner: Some(shared.code_owner),
-            }));
-        }
-        let id = self.next_id;
-        self.next_id += 1;
-        let (module, ctx, fb_ctx) = self.ensure_local_hybrid_module()?;
-        let compiled = Arc::new(hybrid::compile_hybrid_op_array(
-            module, ctx, fb_ctx, oa, id,
-        )?);
-        self.stats.hybrid_compiled += 1;
-        Some(compiled)
-    }
-}
-
-/// Fast lock-free-on-empty lookup of an already-compiled Tier-11 Hybrid artifact
-/// in `PROCESS_JIT` without constructing a per-VM `JitRuntime`.
-pub fn lookup_shared_hybrid(oa_fp: u64) -> Option<Arc<hybrid::CompiledHybrid>> {
-    let shared = persistent_lookup_hybrid(oa_fp)?;
-    Some(Arc::new(hybrid::CompiledHybrid {
-        entry_fn: shared.entry_fn,
-        gen_id: shared.gen_id,
-        _code_owner: Some(shared.code_owner),
-    }))
 }
 
 impl Drop for JitRuntime {
@@ -941,26 +733,21 @@ impl Drop for JitRuntime {
         if self.print_stats
             && (self.stats.funcs_compiled > 0
                 || self.stats.loops_compiled > 0
-                || self.stats.hybrid_compiled > 0
                 || self.stats.cache_hits > 0)
         {
             eprintln!(
-                "[php-rs jit] funcs_compiled={} loops_compiled={} hybrid_compiled={} cache_hits={} func_entries={} loop_osr_entries={} hybrid_entries={} deopts={} fallbacks={}",
+                "[php-rs jit] funcs_compiled={} loops_compiled={} cache_hits={} func_entries={} loop_osr_entries={} deopts={} fallbacks={}",
                 self.stats.funcs_compiled,
                 self.stats.loops_compiled,
-                self.stats.hybrid_compiled,
                 self.stats.cache_hits,
                 self.stats.func_entries,
                 self.stats.loop_osr_entries,
-                self.stats.hybrid_entries,
                 self.stats.deopts,
                 self.stats.fallbacks,
             );
         }
-        let compiles =
-            self.stats.funcs_compiled + self.stats.loops_compiled + self.stats.hybrid_compiled;
-        let execs =
-            self.stats.func_entries + self.stats.loop_osr_entries + self.stats.hybrid_entries;
+        let compiles = self.stats.funcs_compiled + self.stats.loops_compiled;
+        let execs = self.stats.func_entries + self.stats.loop_osr_entries;
         if compiles > 0 {
             GLOBAL_JIT_COMPILES.fetch_add(compiles, Ordering::Relaxed);
         }
@@ -973,9 +760,6 @@ impl Drop for JitRuntime {
         if self.stats.deopts > 0 {
             GLOBAL_JIT_DEOPTS.fetch_add(self.stats.deopts, Ordering::Relaxed);
         }
-        self.hybrid_fb_ctx.take();
-        self.hybrid_ctx.take();
-        self.hybrid_module.take();
         self.fb_ctx.take();
         self.ctx.take();
         self.module.take();
@@ -1013,7 +797,7 @@ impl Drop for SendCompilerState {
 /// entries so the backing `JITModule` cannot be unmapped while any worker thread
 /// still holds or executes a function pointer from it.
 #[derive(Clone)]
-pub(crate) struct SharedCodeOwner(#[allow(dead_code)] Arc<Mutex<Option<SendCompilerState>>>);
+pub(crate) struct SharedCodeOwner(#[allow(dead_code)] Arc<Mutex<SendCompilerState>>);
 
 // SAFETY: `SharedCodeOwner` only holds an `Arc<Mutex<SendCompilerState>>` for
 // lifetime pinning of finalized read+execute JIT memory pages.
@@ -1026,7 +810,6 @@ struct SharedFuncCode {
     entry_fn: FuncEntryFn,
     is_recursive: bool,
     deopt_valid_masks: Vec<(u32, u64)>,
-    deopt_blacklisted: Arc<AtomicBool>,
     code_owner: SharedCodeOwner,
 }
 
@@ -1036,7 +819,6 @@ struct SharedFuncCode {
 struct SharedLoopCode {
     entry_fn: LoopEntryFn,
     exit_valid_masks: Vec<(u32, u64)>,
-    deopt_blacklisted: Arc<AtomicBool>,
     code_owner: SharedCodeOwner,
 }
 
@@ -1058,7 +840,6 @@ fn bind_shared_func(shared: SharedFuncCode, plan: &analyze::FuncPlan) -> Arc<Com
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         entry_fn: shared.entry_fn,
-        deopt_blacklisted: Some(shared.deopt_blacklisted),
         _code_owner: Some(shared.code_owner),
     })
 }
@@ -1082,27 +863,14 @@ fn bind_shared_loop(shared: SharedLoopCode, plan: &analyze::LoopPlan) -> Arc<Com
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         entry_fn: shared.entry_fn,
-        deopt_blacklisted: Some(shared.deopt_blacklisted),
         _code_owner: Some(shared.code_owner),
     })
 }
 
-#[derive(Clone)]
-struct SharedHybridCode {
-    entry_fn: hybrid::HybridEntryFn,
-    gen_id: u64,
-    code_owner: SharedCodeOwner,
-}
-
 struct ProcessJitGen {
-    gen_id: u64,
-    /// Lazily-initialized optimizing (`opt_level = "speed"`) compiler for Tier-1..10 unboxed kernels.
-    compiler: Arc<Mutex<Option<SendCompilerState>>>,
-    /// Lazily-initialized fast-baseline (`opt_level = "none"`) compiler for Tier-11 Hybrid functions.
-    hybrid_compiler: Arc<Mutex<Option<SendCompilerState>>>,
+    compiler: Arc<Mutex<SendCompilerState>>,
     funcs: RwLock<HashMap<PersistentKey, SharedFuncCode>>,
     loops: RwLock<HashMap<PersistentKey, SharedLoopCode>>,
-    hybrids: RwLock<HashMap<u64, SharedHybridCode>>,
 }
 
 static PROCESS_JIT: RwLock<Option<Arc<ProcessJitGen>>> = RwLock::new(None);
@@ -1115,11 +883,7 @@ fn hash_scalar_ty(s: ScalarTy, h: &mut Xxh3) {
     }
 }
 
-fn hash_prop_accesses(
-    props: &HashMap<usize, analyze::PropAccess>,
-    class_ids: &[u32],
-    h: &mut Xxh3,
-) {
+fn hash_prop_accesses(props: &HashMap<usize, analyze::PropAccess>, h: &mut Xxh3) {
     h.update(&(props.len() as u32).to_le_bytes());
     if props.is_empty() {
         return;
@@ -1131,11 +895,11 @@ fn hash_prop_accesses(
         h.update(&(ip as u32).to_le_bytes());
         h.update(&[acc.class_slot]);
         h.update(&acc.slot.to_le_bytes());
-        hash_val_ty(acc.ty, class_ids, h);
+        hash_scalar_ty(acc.ty, h);
     }
 }
 
-fn hash_inlined_methods(methods: &[analyze::InlinedMethodSite], class_ids: &[u32], h: &mut Xxh3) {
+fn hash_inlined_methods(methods: &[analyze::InlinedMethodSite], h: &mut Xxh3) {
     h.update(&(methods.len() as u32).to_le_bytes());
     for site in methods {
         h.update(&(site.init_ip as u32).to_le_bytes());
@@ -1149,7 +913,7 @@ fn hash_inlined_methods(methods: &[analyze::InlinedMethodSite], class_ids: &[u32
                 hash_scalar_ty(s, h);
             }
         }
-        hash_prop_accesses(&site.prop_accesses, class_ids, h);
+        hash_prop_accesses(&site.prop_accesses, h);
     }
 }
 
@@ -1193,19 +957,11 @@ fn hash_inlined_funcs(funcs: &[analyze::InlinedFuncSite], class_ids: &[u32], h: 
                 hash_val_ty(vt, class_ids, h);
             }
         }
-        h.update(&(site.plan.total_str_bufs as u32).to_le_bytes());
         h.update(&(site.plan.str_buf_slots.len() as u32).to_le_bytes());
         for &s in &site.plan.str_buf_slots {
             h.update(&s.to_le_bytes());
         }
         hash_assoc_accesses(&site.plan.assoc_accesses, class_ids, h);
-        if !site.plan.cold_deopts.is_empty() {
-            h.update(&(site.plan.cold_deopts.len() as u32).to_le_bytes());
-            for &cip in &site.plan.cold_deopts {
-                h.update(&(cip as u32).to_le_bytes());
-            }
-        }
-        hash_inlined_funcs(&site.plan.inlined_funcs, class_ids, h);
     }
 }
 
@@ -1244,13 +1000,7 @@ fn make_func_cache_key(oa_fp: u64, plan: &analyze::FuncPlan) -> PersistentKey {
     }
     hash_inlined_funcs(&plan.inlined_funcs, &plan.class_ids, &mut h);
     hash_assoc_accesses(&plan.assoc_accesses, &plan.class_ids, &mut h);
-    hash_prop_accesses(&plan.prop_accesses, &plan.class_ids, &mut h);
-    if !plan.cold_deopts.is_empty() {
-        h.update(&(plan.cold_deopts.len() as u32).to_le_bytes());
-        for &cip in &plan.cold_deopts {
-            h.update(&(cip as u32).to_le_bytes());
-        }
-    }
+    hash_prop_accesses(&plan.prop_accesses, &mut h);
     PersistentKey {
         oa_fp,
         entry_tag: 0,
@@ -1278,14 +1028,10 @@ fn make_loop_cache_key(oa_fp: u64, plan: &analyze::LoopPlan) -> PersistentKey {
         h.update(&php_slot.to_le_bytes());
         hash_val_ty(ty, &plan.class_ids, &mut h);
     }
-    h.update(&(plan.exits.len() as u32).to_le_bytes());
-    for &(eip, _) in &plan.exits {
-        h.update(&eip.to_le_bytes());
-    }
     hash_inlined_funcs(&plan.inlined_funcs, &plan.class_ids, &mut h);
     hash_assoc_accesses(&plan.assoc_accesses, &plan.class_ids, &mut h);
-    hash_prop_accesses(&plan.prop_accesses, &plan.class_ids, &mut h);
-    hash_inlined_methods(&plan.inlined_methods, &plan.class_ids, &mut h);
+    hash_prop_accesses(&plan.prop_accesses, &mut h);
+    hash_inlined_methods(&plan.inlined_methods, &mut h);
     let entry_tag = (1u64 << 63) | ((plan.header_ip as u64) << 31) | (plan.backedge_ip as u64);
     PersistentKey {
         oa_fp,
@@ -1328,32 +1074,19 @@ fn get_or_init_process_jit() -> Option<Arc<ProcessJitGen>> {
     if let Some(g) = guard.as_ref() {
         return Some(g.clone());
     }
+    let (module, ctx) = build_jit_module()?;
     let generation = Arc::new(ProcessJitGen {
-        gen_id: current_process_jit_gen(),
-        compiler: Arc::new(Mutex::new(None)),
-        hybrid_compiler: Arc::new(Mutex::new(None)),
-        funcs: RwLock::new(HashMap::new()),
-        loops: RwLock::new(HashMap::new()),
-        hybrids: RwLock::new(HashMap::new()),
-    });
-    *guard = Some(generation.clone());
-    Some(generation)
-}
-
-fn ensure_compiler_state<'a>(
-    slot: &'a mut Option<SendCompilerState>,
-    opt_level: &str,
-) -> Option<&'a mut SendCompilerState> {
-    if slot.is_none() {
-        let (module, ctx) = build_jit_module(opt_level)?;
-        *slot = Some(SendCompilerState {
+        compiler: Arc::new(Mutex::new(SendCompilerState {
             module,
             ctx,
             fb_ctx: FunctionBuilderContext::new(),
             next_id: 0,
-        });
-    }
-    slot.as_mut()
+        })),
+        funcs: RwLock::new(HashMap::new()),
+        loops: RwLock::new(HashMap::new()),
+    });
+    *guard = Some(generation.clone());
+    Some(generation)
 }
 
 fn persistent_lookup_func(key: PersistentKey) -> Option<SharedFuncCode> {
@@ -1407,7 +1140,6 @@ fn persistent_compile_func(
     if total >= MAX_PERSISTENT_CACHE_ENTRIES {
         return None;
     }
-    let comp = ensure_compiler_state(&mut comp, "speed")?;
     let id = comp.next_id;
     comp.next_id += 1;
     let SendCompilerState {
@@ -1415,13 +1147,12 @@ fn persistent_compile_func(
         ctx,
         fb_ctx,
         ..
-    } = comp;
+    } = &mut *comp;
     let compiled = lower::compile_function(module, ctx, fb_ctx, oa, plan, id)?;
     let shared = SharedFuncCode {
         entry_fn: compiled.entry_fn,
         is_recursive: compiled.is_recursive,
         deopt_valid_masks: compiled.deopt_valid_masks,
-        deopt_blacklisted: Arc::new(AtomicBool::new(false)),
         code_owner: SharedCodeOwner(generation.compiler.clone()),
     };
     let mut map = generation.funcs.write().unwrap_or_else(|e| e.into_inner());
@@ -1462,7 +1193,6 @@ fn persistent_compile_loop(
     if total >= MAX_PERSISTENT_CACHE_ENTRIES {
         return None;
     }
-    let comp = ensure_compiler_state(&mut comp, "speed")?;
     let id = comp.next_id;
     comp.next_id += 1;
     let SendCompilerState {
@@ -1470,84 +1200,16 @@ fn persistent_compile_loop(
         ctx,
         fb_ctx,
         ..
-    } = comp;
+    } = &mut *comp;
     let compiled = lower::compile_loop(module, ctx, fb_ctx, oa, plan, id)?;
     let shared = SharedLoopCode {
         entry_fn: compiled.entry_fn,
         exit_valid_masks: compiled.exit_valid_masks,
-        deopt_blacklisted: Arc::new(AtomicBool::new(false)),
         code_owner: SharedCodeOwner(generation.compiler.clone()),
     };
     let mut map = generation.loops.write().unwrap_or_else(|e| e.into_inner());
     map.insert(key, shared.clone());
     GLOBAL_JIT_SHARED_ENTRIES.fetch_add(1, Ordering::Relaxed);
-    Some((shared, false))
-}
-
-fn persistent_lookup_hybrid(oa_fp: u64) -> Option<SharedHybridCode> {
-    let generation = {
-        let guard = PROCESS_JIT.read().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref()?.clone()
-    };
-    let map = generation.hybrids.read().unwrap_or_else(|e| e.into_inner());
-    map.get(&oa_fp).cloned()
-}
-
-fn persistent_compile_hybrid(oa_fp: u64, oa: &OpArray) -> Option<(SharedHybridCode, bool)> {
-    let generation = get_or_init_process_jit()?;
-    let mut comp = generation
-        .hybrid_compiler
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(hit) = generation
-        .hybrids
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&oa_fp)
-        .cloned()
-    {
-        return Some((hit, true));
-    }
-    let total = generation
-        .funcs
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .len()
-        + generation
-            .loops
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
-        + generation
-            .hybrids
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .len();
-    if total >= MAX_PERSISTENT_CACHE_ENTRIES {
-        return None;
-    }
-    let comp = ensure_compiler_state(&mut comp, "none")?;
-    let id = comp.next_id;
-    comp.next_id += 1;
-    let SendCompilerState {
-        module,
-        ctx,
-        fb_ctx,
-        ..
-    } = comp;
-    let compiled = hybrid::compile_hybrid_op_array(module, ctx, fb_ctx, oa, id)?;
-    let shared = SharedHybridCode {
-        entry_fn: compiled.entry_fn,
-        gen_id: generation.gen_id,
-        code_owner: SharedCodeOwner(generation.hybrid_compiler.clone()),
-    };
-    let mut map = generation
-        .hybrids
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
-    map.insert(oa_fp, shared.clone());
-    GLOBAL_JIT_SHARED_ENTRIES.fetch_add(1, Ordering::Relaxed);
-    GLOBAL_HYBRID_ENTRIES.fetch_add(1, Ordering::Relaxed);
     Some((shared, false))
 }
 

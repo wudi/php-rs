@@ -876,4 +876,76 @@ mod tests {
         assert!(enabled.loop_osr_entries > 0, "{enabled:?}");
         assert!(enabled.deopts > 0, "{enabled:?}");
     }
+
+    #[test]
+    fn clearing_worker_lookup_keeps_existing_native_entrypoints_callable() {
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = {
+            let _metadata = crate::mem::pause();
+            let dir = std::env::temp_dir().join(format!(
+                "php-rs-jit-clear-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(
+                dir.join("warm.php"),
+                br#"<?php
+function reload_code_owner($x) { return $x + 1; }
+for ($i = 0; $i < 40; $i++) { reload_code_owner($i); }
+"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("reuse.php"),
+                br#"<?php echo reload_code_owner(9), "\n";"#,
+            )
+            .unwrap();
+            Fixture(dir)
+        };
+        let _request = RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.jit_enabled = true;
+        vm.capture_output();
+        assert_eq!(
+            vm.run_main_in_request(fixture.0.join("warm.php").to_str().unwrap()),
+            0
+        );
+        let function = vm
+            .functions
+            .get(b"reload_code_owner".as_slice())
+            .unwrap()
+            .clone();
+        let FuncBody::User(ops) = &function.body else {
+            panic!("expected user code")
+        };
+        let compiled = match &ops.jit.borrow().func {
+            FuncJitState::Compiled(compiled) => compiled.clone(),
+            _ => panic!("regression must retain a compiled entrypoint"),
+        };
+        let before = vm.jit_runtime.as_ref().unwrap().stats.func_entries;
+        assert!(before > 0);
+        crate::jit::clear_thread_jit_cache();
+        assert_eq!(
+            vm.run_main_in_request(fixture.0.join("reuse.php").to_str().unwrap()),
+            0
+        );
+        assert_eq!(vm.take_output(), b"10\n");
+        assert!(vm.jit_runtime.as_ref().unwrap().stats.func_entries > before);
+        let jit = ops.jit.borrow();
+        let FuncJitState::Compiled(current) = &jit.func else {
+            panic!("expected cached entrypoint")
+        };
+        assert!(std::rc::Rc::ptr_eq(&compiled, current));
+        drop(jit);
+        vm.shutdown();
+    }
 }

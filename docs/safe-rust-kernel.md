@@ -4407,6 +4407,93 @@ runtime `75fa59443409918262af45814eabf7ec9e7e1b07b124317ed037668e96dd7169`,
 Linux `5a766ba61752a1231ebed1d8c02d03082d1cbdc3750e6845f0872849f38f9c80`.
 No full PHPT, finite-limit matrix or isolated performance comparison is claimed.
 
+#### Pending-call control buffers (checkpoint 51)
+
+`Frame.calls` now owns its payload through `CallBuffer<Call>`. Its 24-byte
+envelope keeps `Call` at 88 bytes and `Frame` at 304 bytes. Capacity growth,
+pop and ordinary clear retain std Vec behavior. Clone allocates the exact
+outer capacity before cloning arguments or named-argument arrays; the first
+physical allocation marker has ended before any child clone can allocate.
+The module forbids unsafe code and exposes only slice borrows, never a Vec.
+
+The first uncached descriptor prototype measured about 7–8% higher nested-call
+cost. A Call-specific thread cache now retains at most 32 empty ownership
+descriptors. Payload values, capacity and allocation leases are released before
+the descriptor returns, including during unwind. Safe typed acquire/release
+callbacks occupy the envelope's other two words; there is no erased cache or
+pointer registry. Only metadata allocation and TLS initialization are paused.
+The independent real-Vec oracle covers allocating child clone, panic, clear,
+move, raw/excluded allocation kinds, and both cached/uncached policies. Other
+checks cover cache bounds, an already borrowed pool, and payload panic before
+metadata return.
+
+The new call-control differential case exercises generator/Fiber argument
+suspension, Reflection snapshots, exceptions and abandoned generators. It
+exposed an existing unfinished-call cleanup ordering error in the pre-migration
+binary: arguments were released outermost first. The pinned reference's
+`cleanup_unfinished_calls` follows `EX(call)->prev_execute_data`. Exception
+cleanup and generator cleanup now pop innermost first, including the no-finally
+generator close path. Ordinary container clear still preserves Vec semantics.
+One initial pre-migration run timed out; subsequent exploration ran it 100 times
+successfully and found no stable timeout reproduction. No timeout fix is claimed.
+
+This checkpoint rebases onto `bfac3419`'s SharedStore and then `36b563c1`'s serve
+reload/metrics/drain support. Shared-store handlers now use `Arguments` rather
+than mutable slices; array conversion borrows `ArrayRead` and obtains cycle
+identity through `ArrayHandle`. The module forbids unsafe code. Shared-store
+and reload integration tests use Cargo's actual binary. Store-owned Arc data
+remains excluded from request accounting; request hydration stays outside pause.
+
+Reload cache retirement now drops compiler metadata outside the TLS RefCell
+borrow. An audit hypothesis that JITModule drop invalidates old entrypoints was
+not supported by the actual dependency: Cranelift 0.138's default
+SystemMemoryProvider deliberately retains executable mappings on drop, and this
+engine never calls `free_memory`. A regression requires the same compiled Rc
+and actual native execution after lookup-cache clearing within one request.
+Its first attempt incorrectly reused a shutdown execution entry point; the
+retained failure was corrected to use two scripts within the same live request.
+Executable-memory ownership/reclamation and the remaining native ABI boundaries
+are still unfinished work; the dependency's retained code is not an unsafe-free
+kernel proof.
+
+Before the final compatibility gates, same-executable-path samples alternate
+three baseline/candidate rounds with three samples each and verify restoration
+by hash. The integrated cached candidate versus the pre-migration `bfac3419`
+binary measures interpreter leaf-call median 175.519 to 179.241 ns and nested
+median 1576.45 to 1654.37 ns; default-JIT nested median 429.48 to 453.53 ns.
+Nested best samples remain about 5% slower as well. These are integrated samples
+across the reload rebase, not an isolated cache-only comparison or a performance
+neutrality claim. The residual cost is retained as a limitation while owner
+accounting and the transitional allocator still coexist. Prior uncached logs,
+raw samples and binaries remain under `target/safe-kernel/stage51-*`.
+
+The `36b563c1` checkpoint passes 324 shadow tests on macOS and Linux aarch64,
+1007 macOS workspace tests (two ignored), reduced-provider checks, six
+frame-owner tests, minimal runtime/JIT checks, and optimized shared-store
+(three), reload (two), preload (four) and serve (two) integration tests on both
+platforms. All 1126 local differential cases pass with zero failures/skips;
+both systems match 260 cached responses and eleven JIT fixtures. Linux's 108
+focused cases pass in both modes. Direct manual call-control output matches
+259 bytes, including the corrected abandoned-generator cleanup, on both systems
+and both JIT modes.
+
+Linux Rust 1.100 initially warned that two new SharedStore `fetch_update` calls
+were renamed `try_update`. The first log is retained; both names were updated
+without changing ordering, closures or rollback. The rebuilt macOS release is
+byte-identical to the binary used for the full compatibility run. Fresh runtime
+compilation, both affected macOS store tests and all Linux gates also pass.
+The final post-check exits successfully with twenty warning/error-free compiler
+logs, matching saved/canonical/container hashes, and direct owner, preload,
+raw-buffer, math-domain and call-control comparisons. No full PHPT, finite-limit
+matrix or general performance-neutrality result is claimed.
+
+Checkpoint SHA-256: macOS
+`b78b39905fae656c518da7d611c701560b669404951d5006720d39af1fb647fc`,
+runtime `4dde9c2c7b0c44e67d95fed48e8cd6b0288b5eacf3f8e3fe0ed4cc689347e840`,
+Linux `6788539307822d6169a436e719a4ce57781065ae8e6b45db774cd240ba2146d4`.
+These `stage51-final-*` results precede the subsequent Tier-5 rebase and do not
+certify its new source. The overall unsafe-removal objective remains unfinished.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

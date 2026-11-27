@@ -144,6 +144,12 @@ Cross-cutting details:
   and consuming iteration retains the old capacity until physical release.
   A per-thread cache retains at most 32 empty ownership descriptors after
   payload release or transfer; it retains no PHP values, capacity or live lease.
+  `Frame.calls` uses a 24-byte `CallBuffer<Call>` around an owned payload.
+  Its safe typed metadata policy occupies the remaining two words; the Call-only
+  thread cache retains at most 32 empty descriptors after payload release,
+  including unwind cleanup. Clone allocates the outer capacity before cloning
+  arguments. Exceptional and abandoned-generator cleanup pops pending calls
+  inside out, while ordinary clear preserves Vec capacity and drop order.
   Parked generator and recursive synthetic frames use pointer-sized OwnedFrame
   handles. Their fixed header ticket preserves the original 304-byte request;
   clone allocates the destination before cloning children. Moving a frame to
