@@ -16,7 +16,8 @@ for ($i = 0; $i < 80; $i++) $pair = inline_pair(3, $r);
 echo $sum, "\n", $pair, "\n", strlen($s), "\n";
 function inline_literal_flag(): string { return "abcdefgh"; }
 for ($i = 0; $i < 80; $i++) $flagged = inline_literal_flag();
-debug_zval_dump($flagged);
+// The CLI reference interns these literals; HTTP reports SAPI-specific refcounts.
+if (PHP_SAPI === 'cli') debug_zval_dump($flagged);
 function inline_conditional_copy(string $s, bool $change): string {
     if ($change) $s .= '!';
     return $s;
@@ -25,5 +26,5 @@ for ($i = 0; $i < 80; $i++) {
     $unchanged = inline_conditional_copy('ijklmnop', false);
     $changed = inline_conditional_copy('qrstuvwx', true);
 }
-debug_zval_dump($unchanged);
+if (PHP_SAPI === 'cli') debug_zval_dump($unchanged);
 echo $changed, "\n";

@@ -4815,6 +4815,20 @@ probe and an unmodified early-return parameter now match in both modes; all 335
 shadow tests and all three shared-cache tests pass afterward (Tier-8: 3 compiles,
 96 hits, 0 deopts). The original failed probes remain in stage57-inlined-flags-*.
 
+Tier-8 macOS release/workspace checks pass: 335 shadow tests, 1029 workspace
+tests (2 ignored), reduced/frame checks and all seven release CLI groups, plus
+1134 CLI differential cases. The HTTP corpus initially exposed a diagnostic
+scope difference: the CLI reference reports interned function literals while
+PHP's HTTP SAPI reports refcount(3). The fixture now limits those metadata dumps
+to PHP_SAPI=cli while retaining content/COW/table checks in HTTP. The focused
+runtime test, 281 cross-request responses and all 18 JIT fixtures in both modes
+then pass on the unchanged production binary. The original HTTP failure is
+retained as stage57-http-flags-before.log; this is not a general HTTP reflection
+parity claim. Saved CLI SHA-256:
+d58fa0b920c8d18619f56950f092890646ad8dbf2f36830674bf8b7223300bf6.
+Before fresh Linux/performance verification, master advances to b610cc44's PDO
+pool management APIs, requiring their owned-argument/array adaptation.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin
