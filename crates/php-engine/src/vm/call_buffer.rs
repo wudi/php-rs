@@ -1,4 +1,4 @@
-//! Pending-call control payloads with the original inline Vec field size.
+//! Frame control payloads with the original inline Vec field size.
 
 #![forbid(unsafe_code)]
 
@@ -80,14 +80,17 @@ impl<T> Drop for Return<T> {
 }
 
 #[repr(C)]
-pub struct CallBuffer<T> {
+pub struct FrameControlBuffer<T> {
     values: Option<Box<OwnedVec<T>>>,
     // Safe, typed metadata policy callbacks occupy the original Vec's tail.
     acquire: fn() -> Box<OwnedVec<T>>,
     release: fn(Box<OwnedVec<T>>),
 }
 
-impl<T> CallBuffer<T> {
+/// The existing name for the pending-call specialization.
+pub type CallBuffer<T> = FrameControlBuffer<T>;
+
+impl<T> FrameControlBuffer<T> {
     pub const fn new() -> Self {
         Self::with_policy(uncached::<T>, drop)
     }
@@ -116,18 +119,29 @@ impl<T> CallBuffer<T> {
     pub fn pop(&mut self) -> Option<T> {
         self.values.as_mut().and_then(|values| values.pop())
     }
+    pub fn remove(&mut self, index: usize) -> T {
+        self.values
+            .as_mut()
+            .expect("remove from an empty buffer")
+            .remove(index)
+    }
+    pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        if let Some(values) = self.values.as_mut() {
+            values.retain(keep);
+        }
+    }
     pub fn clear(&mut self) {
         if let Some(values) = self.values.as_mut() {
             values.truncate(0);
         }
     }
 }
-impl CallBuffer<super::Call> {
+impl FrameControlBuffer<super::Call> {
     pub const fn pooled() -> Self {
         Self::with_policy(acquire_calls, release_calls)
     }
 }
-impl<T> Drop for CallBuffer<T> {
+impl<T> Drop for FrameControlBuffer<T> {
     fn drop(&mut self) {
         if let Some(mut descriptor) = self.values.take() {
             let values = std::mem::take(descriptor.as_mut());
@@ -141,37 +155,37 @@ impl<T> Drop for CallBuffer<T> {
         }
     }
 }
-impl<T> Default for CallBuffer<T> {
+impl<T> Default for FrameControlBuffer<T> {
     fn default() -> Self {
         Self::new()
     }
 }
-impl<T: Clone> Clone for CallBuffer<T> {
+impl<T: Clone> Clone for FrameControlBuffer<T> {
     fn clone(&self) -> Self {
         // Preallocate the exact outer payload before any child clone runs.
         // from_exact_iter ends its first-allocation marker before callbacks.
         self.from_values(OwnedVec::from_exact_iter(self.iter().cloned()))
     }
 }
-impl<T> Deref for CallBuffer<T> {
+impl<T> Deref for FrameControlBuffer<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
         self.values.as_deref().map_or(&[], |values| values)
     }
 }
-impl<T> DerefMut for CallBuffer<T> {
+impl<T> DerefMut for FrameControlBuffer<T> {
     fn deref_mut(&mut self) -> &mut [T] {
         self.values.as_deref_mut().map_or(&mut [], |values| values)
     }
 }
-impl<'a, T> IntoIterator for &'a CallBuffer<T> {
+impl<'a, T> IntoIterator for &'a FrameControlBuffer<T> {
     type Item = &'a T;
     type IntoIter = std::slice::Iter<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
-impl<'a, T> IntoIterator for &'a mut CallBuffer<T> {
+impl<'a, T> IntoIterator for &'a mut FrameControlBuffer<T> {
     type Item = &'a mut T;
     type IntoIter = std::slice::IterMut<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
@@ -186,19 +200,19 @@ mod tests {
     #[test]
     fn envelope_preserves_the_legacy_vec_field_layout() {
         assert_eq!(
-            size_of::<CallBuffer<super::super::Call>>(),
+            size_of::<FrameControlBuffer<super::super::Call>>(),
             size_of::<Vec<super::super::Call>>()
         );
         assert_eq!(
-            align_of::<CallBuffer<super::super::Call>>(),
+            align_of::<FrameControlBuffer<super::super::Call>>(),
             align_of::<Vec<super::super::Call>>()
         );
-        assert_eq!(CallBuffer::<u8>::new().capacity(), 0);
+        assert_eq!(FrameControlBuffer::<u8>::new().capacity(), 0);
     }
 
     #[test]
     fn retired_control_payload_cannot_debit_a_new_request() {
-        let mut calls = CallBuffer::new();
+        let mut calls = FrameControlBuffer::new();
         calls.push(1u64);
         crate::mem::reset_request();
         crate::mem::calibrate();
@@ -233,7 +247,7 @@ mod tests {
         crate::mem::calibrate();
         let live = crate::mem::usage_now();
         RELEASED.with(|flag| flag.set(false));
-        let mut values = CallBuffer::with_policy(uncached, release);
+        let mut values = FrameControlBuffer::with_policy(uncached, release);
         values.push(Payload(17));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(values)));
         assert!(result.is_err());
@@ -316,7 +330,7 @@ mod tests {
                 self.clear();
             }
         }
-        impl Buffer for CallBuffer<Probe> {
+        impl Buffer for FrameControlBuffer<Probe> {
             fn capacity(&self) -> usize {
                 self.capacity()
             }
@@ -341,10 +355,13 @@ mod tests {
             recycle(&PROBE_CACHE, Some(values));
         }
         #[derive(Clone)]
-        struct Pooled(CallBuffer<Probe>);
+        struct Pooled(FrameControlBuffer<Probe>);
         impl Default for Pooled {
             fn default() -> Self {
-                Self(CallBuffer::with_policy(acquire_probes, release_probes))
+                Self(FrameControlBuffer::with_policy(
+                    acquire_probes,
+                    release_probes,
+                ))
             }
         }
         impl Buffer for Pooled {
@@ -452,7 +469,7 @@ mod tests {
                     for panic in [false, true] {
                         for empty in [false, true] {
                             assert_eq!(
-                                trace::<CallBuffer<Probe>>(raw, excluded, panic, empty),
+                                trace::<FrameControlBuffer<Probe>>(raw, excluded, panic, empty),
                                 trace::<Vec<Probe>>(raw, excluded, panic, empty)
                             );
                             assert_eq!(

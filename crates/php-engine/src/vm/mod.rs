@@ -204,7 +204,7 @@ pub struct Frame {
     pub closure: Option<ZObj>,
     pub generator: Option<std::rc::Weak<crate::object::ZObject>>,
     /// foreach iterators by TMP slot
-    pub iters: Vec<(u32, iter::FeIter)>,
+    pub iters: call_buffer::FrameControlBuffer<(u32, iter::FeIter)>,
     pub named_extra: Option<BoxArray>,
     /// line of the op that called into this frame (for internal frames)
     pub call_line: u32,
@@ -217,7 +217,7 @@ pub struct Frame {
     pub prev: Option<frame_owner::OwnedFrame>,
     /// active `@` operators: (BEGIN_SILENCE op, saved error_reporting),
     /// like Zend's ZEND_LIVE_SILENCE live ranges
-    pub silence: Vec<(u32, i64)>,
+    pub silence: call_buffer::FrameControlBuffer<(u32, i64)>,
 }
 
 impl Frame {
@@ -243,7 +243,7 @@ impl Frame {
             scope,
             called_scope: None,
             calls: call_buffer::CallBuffer::pooled(),
-            silence: Vec::new(),
+            silence: call_buffer::FrameControlBuffer::new(),
             args: Arguments::new(),
             num_args: 0,
             ret_op: Operand::Unused,
@@ -254,7 +254,7 @@ impl Frame {
             closure: None,
             generator: None,
             prev: None,
-            iters: Vec::new(),
+            iters: call_buffer::FrameControlBuffer::new(),
             named_extra: None,
             call_line: 0,
             ctor_this: None,

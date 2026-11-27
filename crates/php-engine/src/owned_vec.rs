@@ -124,6 +124,9 @@ impl<T> OwnedVec<T> {
     pub(crate) fn pop(&mut self) -> Option<T> {
         self.values.pop()
     }
+    pub(crate) fn remove(&mut self, index: usize) -> T {
+        self.values.remove(index)
+    }
     pub(crate) fn truncate(&mut self, len: usize) {
         // Capacity and provenance do not change. Callers must release other
         // storage borrows before truncating payloads that can reenter them.

@@ -4963,6 +4963,44 @@ the optimized CLI build. Linux passes 339 optimized heap-shadow tests, six
 optimized index, reload and bundle tests, and 284 warm HTTP responses. The
 Linux release build has zero warnings.
 
+#### Owned foreach and error-silence buffers
+
+Checkpoint 61 moves the frame's foreach iterator list and error-silence stack
+from allocator-observed Vec storage to the same typed capacity owner already
+used for pending calls. The 304-byte frame and each element's stride stay the
+same. Each buffer allocates its descriptor only on first use, and only its
+payload capacity counts toward the PHP heap. Frame clone reserves its own
+capacity before cloning child values.
+
+Iterator removal moves the owner to its caller without dropping it. Retain
+preserves the existing removal order and retains capacity. The JIT's
+remove/restore sequence, generator and Fiber frame transfers, GC iterator
+tracing, and error reporting restoration all use the same operations as
+before. The new frame test checks clone, parking, removal, retain, stack pop,
+final release, and equality between the ownership and allocator counters.
+
+The outer VM stack and Fiber's parked frame stacks still use allocator-observed
+capacity. Their split, append, parking, and suspended snapshot paths are a
+separate migration. Independent owner tracking must follow both allocations
+when a frame stack splits. The iteration payloads inside the transferred
+frames keep their current tickets.
+
+macOS passes 340 heap-shadow tests, 1034 workspace tests (two ignored), all
+1135 CLI differential cases, 284 warm HTTP responses, 19 JIT fixtures in both
+modes and 15 focused foreach/generator/Fiber fixtures in both modes. The
+optimized CLI, minimal runtime and reduced feature checks have zero warnings.
+Linux passes 340 optimized heap-shadow tests, 284 warm HTTP responses, all
+19 JIT fixtures and the same 15 focused fixtures in both modes. The Linux
+release build has zero warnings.
+
+Nine alternating rounds on macOS, using the same executable path in
+interpreter mode, measured median ns per iteration of 82.23 → 80.28 for long
+foreach, 627.23 → 625.29 for Fiber switches, 1366.9 → 1365.9 for generator frame
+transfer, and 177.61 → 175.27 for scalar calls. The short foreach call, which
+allocates an iterator buffer in each call frame, rose from 349.66 to 374.33 ns
+(+7.1%). No general performance claim is made from these probes. Raw
+samples are in `target/safe-kernel/stage61-perf.log`.
+
 ### 6. Remove cross-stack VM/yielder pointers
 
 Native-stack suspension currently retains Rust call chains, including builtin

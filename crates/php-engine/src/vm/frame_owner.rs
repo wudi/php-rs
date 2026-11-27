@@ -157,6 +157,61 @@ mod tests {
     }
 
     #[test]
+    fn active_iterators_and_silence_keep_their_capacity_across_frame_parking() {
+        use crate::array::{ArrayHandle, ZArray};
+        use crate::vm::iter::FeIter;
+
+        let mut frame = empty_frame();
+        mem::reset_request();
+        mem::calibrate();
+        let base = mem::usage_now();
+        let array = ArrayHandle::new(ZArray::new());
+
+        for slot in 0..17 {
+            frame.iters.push((
+                slot,
+                FeIter::Arr {
+                    arr: array.clone(),
+                    pos: slot as usize,
+                },
+            ));
+            frame.silence.push((slot, 1));
+        }
+        assert_eq!(ArrayHandle::strong_count(&array), 18);
+        let capacity = frame.iters.capacity();
+        let silence_capacity = frame.silence.capacity();
+        equal();
+
+        let mut parked = OwnedFrame::new(frame);
+        let clone = parked.clone();
+        assert_eq!(clone.iters.capacity(), 17);
+        assert_eq!(clone.silence.capacity(), 17);
+        assert_eq!(ArrayHandle::strong_count(&array), 35);
+        equal();
+        drop(clone);
+
+        let mut frame = parked.take_frame();
+        drop(parked);
+        let (slot, iterator) = frame.iters.remove(8);
+        assert_eq!(slot, 8);
+        assert!(matches!(&iterator, FeIter::Arr { pos: 8, .. }));
+        assert_eq!(ArrayHandle::strong_count(&array), 18);
+        drop(iterator);
+        frame.iters.retain(|(slot, _)| *slot == 10);
+        assert_eq!(ArrayHandle::strong_count(&array), 2);
+        assert_eq!(frame.iters.capacity(), capacity);
+        assert_eq!(frame.silence.pop(), Some((16, 1)));
+        assert_eq!(frame.silence.capacity(), silence_capacity);
+        equal();
+
+        drop(frame);
+        assert_eq!(ArrayHandle::strong_count(&array), 1);
+        drop(array);
+        assert_eq!(mem::usage_now(), base);
+        equal();
+    }
+
+    #[test]
     fn retired_and_excluded_headers_do_not_debit_the_current_request() {
         let frame = empty_frame();
         mem::reset_request();
