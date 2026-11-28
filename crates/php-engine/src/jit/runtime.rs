@@ -942,8 +942,7 @@ mod tests {
 
     #[test]
     fn integer_loop_uses_checked_code_for_exit_and_overflow() {
-        let source = include_bytes!("../../../../tests/cases/jit/owned_integer_osr.php");
-        let execute = |enabled| {
+        let execute = |source: &[u8], enabled| {
             let _request = RequestGuard::begin();
             let mut vm = Vm::new();
             vm.jit_enabled = enabled;
@@ -969,6 +968,71 @@ mod tests {
                 assert_eq!(stats.func_entries, 0);
                 assert_eq!(stats.loop_osr_entries, 2);
                 assert_eq!(stats.deopts, 1);
+            }
+            vm.take_output()
+        };
+        let sources: &[&[u8]] = &[
+            include_bytes!("../../../../tests/cases/jit/owned_integer_osr.php"),
+            include_bytes!("../../../../tests/cases/jit/checked_integer_cv_loop.php"),
+        ];
+        for source in sources {
+            assert_eq!(execute(source, true), execute(source, false));
+        }
+    }
+
+    #[test]
+    fn integer_counted_loop_prefers_the_local_counter() {
+        let source = br#"<?php
+            function counted(int $limit) {
+                $start = hrtime(true);
+                for ($index = 0; $index < $limit; $index++) {}
+                printf("%d\n", $index);
+            }
+            counted(10000);"#;
+        let _request = RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.jit_enabled = true;
+        vm.capture_output();
+        assert_eq!(vm.run_stdin_source(source), 0);
+        assert_eq!(vm.take_output(), b"10000\n");
+        let function = vm.functions.get(b"counted".as_slice()).unwrap();
+        let FuncBody::User(ops) = &function.body else {
+            panic!("expected user opcodes");
+        };
+        let state = ops.jit.borrow();
+        let [entry] = state.loops.as_slice() else {
+            panic!("expected one OSR site");
+        };
+        let LoopJitState::Compiled(code) = &entry.state else {
+            panic!("integer counter did not compile");
+        };
+        let crate::jit::LoopEntry::Integer(code) = &code.entry else {
+            panic!("expected the checked integer loop");
+        };
+        assert!(code.uses_counter());
+        assert_eq!(vm.jit_runtime.as_ref().unwrap().stats.loop_osr_entries, 1);
+    }
+
+    #[test]
+    fn integer_bitwise_leaf_uses_safe_code() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_integer_bitwise.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let function = vm.functions.get(b"owned_bitwise".as_slice()).unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let FuncJitState::Compiled(code) = &state.func else {
+                    panic!("bitwise leaf did not compile");
+                };
+                assert!(matches!(&code.entry, super::FunctionEntry::IntegerLeaf(_)));
+                assert!(vm.jit_runtime.as_ref().unwrap().stats.func_entries > 1);
             }
             vm.take_output()
         };
@@ -1328,7 +1392,7 @@ var_dump($sum);
             std::fs::write(
                 dir.join("warm.php"),
                 br#"<?php
-function reload_code_owner($x) { return $x ^ 3; }
+function reload_code_owner($x) { return $x << 1; }
 for ($i = 0; $i < 40; $i++) { reload_code_owner($i); }
 "#,
             )
@@ -1373,7 +1437,7 @@ for ($i = 0; $i < 40; $i++) { reload_code_owner($i); }
             vm.run_main_in_request(fixture.0.join("reuse.php").to_str().unwrap()),
             0
         );
-        assert_eq!(vm.take_output(), b"10\n");
+        assert_eq!(vm.take_output(), b"18\n");
         assert!(vm.jit_runtime.as_ref().unwrap().stats.func_entries > before);
         let jit = ops.jit.borrow();
         let FuncJitState::Compiled(current) = &jit.func else {

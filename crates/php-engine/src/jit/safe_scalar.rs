@@ -9,6 +9,7 @@ use super::{
     analyze::{FuncPlan, LoopPlan},
 };
 use crate::opcode::{OpArray, Opcode, Operand};
+use crate::vm::paths::opcode_from_ext;
 use crate::zval::Zval;
 
 const INTEGER: ValTy = ValTy::Scalar(ScalarTy::Int);
@@ -61,14 +62,36 @@ enum Arithmetic {
     Add,
     Subtract,
     Multiply,
+    BitAnd,
+    BitOr,
+    BitXor,
 }
 
 impl Arithmetic {
+    fn from_opcode(opcode: Opcode) -> Option<Self> {
+        match opcode {
+            Opcode::Add => Some(Self::Add),
+            Opcode::Sub => Some(Self::Subtract),
+            Opcode::Mul => Some(Self::Multiply),
+            Opcode::BwAnd => Some(Self::BitAnd),
+            Opcode::BwOr => Some(Self::BitOr),
+            Opcode::BwXor => Some(Self::BitXor),
+            _ => None,
+        }
+    }
+
+    fn can_overflow(self) -> bool {
+        matches!(self, Self::Add | Self::Subtract | Self::Multiply)
+    }
+
     fn apply(self, left: i64, right: i64) -> Option<i64> {
         match self {
             Self::Add => left.checked_add(right),
             Self::Subtract => left.checked_sub(right),
             Self::Multiply => left.checked_mul(right),
+            Self::BitAnd => Some(left & right),
+            Self::BitOr => Some(left | right),
+            Self::BitXor => Some(left ^ right),
         }
     }
 }
@@ -106,6 +129,14 @@ enum Step {
         right: Word,
         resume_ip: u32,
     },
+    Update {
+        target: usize,
+        result: Option<usize>,
+        result_is_old: bool,
+        operator: Arithmetic,
+        right: Word,
+        resume_ip: u32,
+    },
     Compare {
         target: usize,
         condition: Comparison,
@@ -114,22 +145,67 @@ enum Step {
     },
 }
 
+impl Step {
+    fn overflow_ip(&self) -> Option<u32> {
+        match *self {
+            Self::Calculate {
+                operator,
+                resume_ip,
+                ..
+            }
+            | Self::Update {
+                operator,
+                resume_ip,
+                ..
+            } => operator.can_overflow().then_some(resume_ip),
+            _ => None,
+        }
+    }
+}
+
 fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
     let read = |operand| Word::from_operand(oa, slots, operand, INTEGER);
     let mut steps = Vec::with_capacity(ips.len());
     for &ip in ips {
         let op = oa.ops.get(ip)?;
+        let result = || {
+            if op.result.is_unused() {
+                Some(None)
+            } else {
+                Some(Some(slots.find(op.result, INTEGER)?))
+            }
+        };
         let step = match op.code {
             Opcode::Nop | Opcode::Free | Opcode::Recv | Opcode::RecvInit => continue,
             Opcode::Assign => Step::Assign {
                 target: slots.find(op.op1, INTEGER)?,
-                result: if op.result.is_unused() {
-                    None
-                } else {
-                    Some(slots.find(op.result, INTEGER)?)
-                },
+                result: result()?,
                 source: read(op.op2)?,
             },
+            Opcode::AssignOp if matches!(op.op1, Operand::Cv(_)) => Step::Update {
+                target: slots.find(op.op1, INTEGER)?,
+                result: result()?,
+                result_is_old: false,
+                operator: Arithmetic::from_opcode(opcode_from_ext(op.ext))?,
+                right: read(op.op2)?,
+                resume_ip: u32::try_from(ip).ok()?,
+            },
+            Opcode::PreInc | Opcode::PreDec | Opcode::PostInc | Opcode::PostDec
+                if matches!(op.op1, Operand::Cv(_)) && op.result != op.op1 =>
+            {
+                Step::Update {
+                    target: slots.find(op.op1, INTEGER)?,
+                    result: result()?,
+                    result_is_old: matches!(op.code, Opcode::PostInc | Opcode::PostDec),
+                    operator: if matches!(op.code, Opcode::PreInc | Opcode::PostInc) {
+                        Arithmetic::Add
+                    } else {
+                        Arithmetic::Subtract
+                    },
+                    right: Word::Literal(1),
+                    resume_ip: u32::try_from(ip).ok()?,
+                }
+            }
             Opcode::IsEqual | Opcode::IsNotEqual | Opcode::IsSmaller | Opcode::IsSmallerOrEqual => {
                 let condition = match op.code {
                     Opcode::IsEqual => Comparison::Equal,
@@ -146,12 +222,7 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                 }
             }
             code => {
-                let operator = match code {
-                    Opcode::Add => Arithmetic::Add,
-                    Opcode::Sub => Arithmetic::Subtract,
-                    Opcode::Mul => Arithmetic::Multiply,
-                    _ => return None,
-                };
+                let operator = Arithmetic::from_opcode(code)?;
                 Step::Calculate {
                     target: slots.find(op.result, INTEGER)?,
                     operator,
@@ -283,15 +354,12 @@ impl Function {
     pub(super) fn deopt_masks(&self, plan: &FuncPlan) -> Vec<(u32, u64)> {
         let mut masks = Vec::new();
         let mut collect = |steps: &[Step]| {
-            masks.extend(steps.iter().filter_map(|step| {
-                match *step {
-                    Step::Calculate { resume_ip, .. } => plan
-                        .def_before
-                        .get(resume_ip as usize)
-                        .map(|&mask| (resume_ip, mask)),
-                    _ => None,
-                }
-            }));
+            masks.extend(
+                steps
+                    .iter()
+                    .filter_map(Step::overflow_ip)
+                    .filter_map(|ip| plan.def_before.get(ip as usize).map(|&mask| (ip, mask))),
+            );
         };
         match &self.body {
             Body::Straight(path) => collect(&path.steps),
@@ -356,6 +424,21 @@ fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<(), u32
                     .ok_or(resume_ip)?;
                 slots[target] = value;
             }
+            Step::Update {
+                target,
+                result,
+                result_is_old,
+                operator,
+                right,
+                resume_ip,
+            } => {
+                let old = slots[target];
+                let value = operator.apply(old, right.read(slots)).ok_or(resume_ip)?;
+                slots[target] = value;
+                if let Some(result) = result {
+                    slots[result] = if result_is_old { old } else { value };
+                }
+            }
             Step::Compare {
                 target,
                 condition,
@@ -374,19 +457,185 @@ pub(super) struct Loop {
     steps: Vec<Step>,
     condition: Word,
     accumulation: Option<AccumulatorLoop>,
+    counter: Option<CounterLoop>,
     header_ip: u32,
     exit_ip: u32,
 }
 
 struct UpdateSlots {
     value: usize,
-    temporary: usize,
+    temporary: Option<usize>,
 }
 
 impl UpdateSlots {
     fn store(&self, slots: &mut [i64; MAX_JIT_SLOTS], value: i64) {
-        slots[self.temporary] = value;
+        if let Some(temporary) = self.temporary {
+            slots[temporary] = value;
+        }
         slots[self.value] = value;
+    }
+}
+
+struct AddAssignment {
+    output: UpdateSlots,
+    left: Word,
+    right: Word,
+    ip: u32,
+}
+
+impl AddAssignment {
+    fn take(steps: &[Step]) -> Option<(Self, &[Step])> {
+        match steps {
+            [
+                Step::Update {
+                    target,
+                    result: None,
+                    operator: Arithmetic::Add,
+                    right,
+                    resume_ip,
+                    ..
+                },
+                rest @ ..,
+            ] => Some((
+                Self {
+                    output: UpdateSlots {
+                        value: *target,
+                        temporary: None,
+                    },
+                    left: Word::Slot(*target),
+                    right: *right,
+                    ip: *resume_ip,
+                },
+                rest,
+            )),
+            [
+                Step::Calculate {
+                    target: temporary,
+                    operator: Arithmetic::Add,
+                    left,
+                    right,
+                    resume_ip,
+                },
+                Step::Assign {
+                    target,
+                    result: None,
+                    source: Word::Slot(source),
+                },
+                rest @ ..,
+            ] if temporary == source => Some((
+                Self {
+                    output: UpdateSlots {
+                        value: *target,
+                        temporary: Some(*temporary),
+                    },
+                    left: *left,
+                    right: *right,
+                    ip: *resume_ip,
+                },
+                rest,
+            )),
+            _ => None,
+        }
+    }
+}
+
+fn stable_slot_writes(written: &[Option<usize>], limit: Word) -> bool {
+    !written
+        .iter()
+        .enumerate()
+        .any(|(offset, slot)| slot.is_some() && written[..offset].contains(slot))
+        && !matches!(limit, Word::Slot(slot) if written.contains(&Some(slot)))
+}
+
+#[inline]
+fn poll_taken_edge(countdown: &mut i64, interrupted: &mut impl FnMut() -> bool) -> bool {
+    *countdown -= 1;
+    if *countdown != 0 {
+        return false;
+    }
+    *countdown = JIT_POLL_INTERVAL;
+    interrupted()
+}
+
+/// A positive counter and its backward comparison can stay in Rust locals.
+struct CounterLoop {
+    index: UpdateSlots,
+    increment: i64,
+    limit: Word,
+    comparison: usize,
+    overflow_ip: u32,
+}
+
+impl CounterLoop {
+    fn compile(steps: &[Step], condition: Word) -> Option<Self> {
+        let (index, rest) = AddAssignment::take(steps)?;
+        let (Word::Slot(input), Word::Literal(increment)) = (index.left, index.right) else {
+            return None;
+        };
+        let [
+            Step::Compare {
+                target: comparison,
+                condition: Comparison::Less,
+                left: Word::Slot(checked_index),
+                right: limit,
+            },
+        ] = rest
+        else {
+            return None;
+        };
+        let value = index.output.value;
+        if !matches!(condition, Word::Slot(slot) if slot == *comparison)
+            || input != value
+            || *checked_index != value
+            || increment <= 0
+            || !stable_slot_writes(
+                &[Some(value), index.output.temporary, Some(*comparison)],
+                *limit,
+            )
+        {
+            return None;
+        }
+        Some(Self {
+            index: index.output,
+            increment,
+            limit: *limit,
+            comparison: *comparison,
+            overflow_ip: index.ip,
+        })
+    }
+
+    fn write_back(&self, slots: &mut [i64; MAX_JIT_SLOTS], value: i64, taken: bool) {
+        self.index.store(slots, value);
+        slots[self.comparison] = i64::from(taken);
+    }
+
+    fn execute(
+        &self,
+        slots: &mut [i64; MAX_JIT_SLOTS],
+        header: u32,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> Result<(), u32> {
+        let initial = slots[self.index.value];
+        let mut value = initial;
+        let limit = self.limit.read(slots);
+        let mut countdown = JIT_POLL_INTERVAL;
+        loop {
+            let Some(next) = value.checked_add(self.increment) else {
+                if value != initial {
+                    self.write_back(slots, value, true);
+                }
+                return Err(self.overflow_ip);
+            };
+            value = next;
+            if value >= limit {
+                self.write_back(slots, value, false);
+                return Ok(());
+            }
+            if poll_taken_edge(&mut countdown, &mut interrupted) {
+                self.write_back(slots, value, true);
+                return Err(header);
+            }
+        }
     }
 }
 
@@ -405,72 +654,52 @@ struct AccumulatorLoop {
 
 impl AccumulatorLoop {
     fn compile(steps: &[Step], condition: Word) -> Option<Self> {
+        let (sum, rest) = AddAssignment::take(steps)?;
+        let (index, rest) = AddAssignment::take(rest)?;
+        let (Word::Slot(sum_left), Word::Slot(sum_right)) = (sum.left, sum.right) else {
+            return None;
+        };
+        let (Word::Slot(index_left), Word::Literal(increment)) = (index.left, index.right) else {
+            return None;
+        };
         let [
-            Step::Calculate {
-                target: sum_tmp,
-                operator: Arithmetic::Add,
-                left: Word::Slot(sum_left),
-                right: Word::Slot(sum_right),
-                resume_ip: sum_ip,
-            },
-            Step::Assign {
-                target: sum,
-                result: None,
-                source: Word::Slot(sum_source),
-            },
-            Step::Calculate {
-                target: index_tmp,
-                operator: Arithmetic::Add,
-                left: Word::Slot(index_left),
-                right: Word::Literal(increment),
-                resume_ip: index_ip,
-            },
-            Step::Assign {
-                target: index,
-                result: None,
-                source: Word::Slot(index_source),
-            },
             Step::Compare {
                 target: comparison,
                 condition: Comparison::Less,
                 left: Word::Slot(checked_index),
                 right: limit,
             },
-        ] = steps
+        ] = rest
         else {
             return None;
         };
+        let sum_slot = sum.output.value;
+        let index_slot = index.output.value;
         if !matches!(condition, Word::Slot(slot) if slot == *comparison)
-            || sum_source != sum_tmp
-            || index_source != index_tmp
-            || index_left != index
-            || checked_index != index
-            || *increment <= 0
-            || !((sum_left == sum && sum_right == index) || (sum_left == index && sum_right == sum))
+            || index_left != index_slot
+            || *checked_index != index_slot
+            || increment <= 0
+            || !((sum_left == sum_slot && sum_right == index_slot)
+                || (sum_left == index_slot && sum_right == sum_slot))
         {
             return None;
         }
-        let written = [*sum, *index, *sum_tmp, *index_tmp, *comparison];
-        if written
-            .iter()
-            .enumerate()
-            .any(|(offset, slot)| written[..offset].contains(slot))
-            || matches!(limit, Word::Slot(slot) if written.contains(slot))
-        {
+        let written = [
+            Some(sum_slot),
+            Some(index_slot),
+            sum.output.temporary,
+            index.output.temporary,
+            Some(*comparison),
+        ];
+        if !stable_slot_writes(&written, *limit) {
             return None;
         }
         Some(Self {
-            sum: UpdateSlots {
-                value: *sum,
-                temporary: *sum_tmp,
-            },
-            index: UpdateSlots {
-                value: *index,
-                temporary: *index_tmp,
-            },
-            sum_ip: *sum_ip,
-            index_ip: *index_ip,
-            increment: *increment,
+            sum: sum.output,
+            index: index.output,
+            sum_ip: sum.ip,
+            index_ip: index.ip,
+            increment,
             limit: *limit,
             comparison: *comparison,
         })
@@ -514,13 +743,9 @@ impl AccumulatorLoop {
                 return Ok(());
             }
             completed = true;
-            countdown -= 1;
-            if countdown == 0 {
-                if interrupted() {
-                    self.write_back(slots, sum, index, true);
-                    return Err(header);
-                }
-                countdown = JIT_POLL_INTERVAL;
+            if poll_taken_edge(&mut countdown, &mut interrupted) {
+                self.write_back(slots, sum, index, true);
+                return Err(header);
             }
         }
     }
@@ -563,6 +788,7 @@ impl Loop {
         let condition = Word::from_operand(oa, slots, branch.op1, BOOLEAN)?;
         Some(Self {
             accumulation: AccumulatorLoop::compile(&steps, condition),
+            counter: CounterLoop::compile(&steps, condition),
             steps,
             condition,
             header_ip,
@@ -575,11 +801,16 @@ impl Loop {
         self.accumulation.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn uses_counter(&self) -> bool {
+        self.counter.is_some()
+    }
+
     pub(super) fn exit_masks(&self, plan: &LoopPlan) -> Option<Vec<(u32, u64)>> {
         let mut masks = plan.exits.clone();
         masks.push((self.header_ip, *plan.def_before.first()?));
         for step in &self.steps {
-            if let Step::Calculate { resume_ip, .. } = *step
+            if let Some(resume_ip) = step.overflow_ip()
                 && resume_ip != self.header_ip
             {
                 let mask = *plan.def_before.get((resume_ip - self.header_ip) as usize)?;
@@ -599,18 +830,19 @@ impl Loop {
                 .execute(slots, self.header_ip, interrupted)
                 .map(|()| self.exit_ip);
         }
+        if let Some(counter) = &self.counter {
+            return counter
+                .execute(slots, self.header_ip, interrupted)
+                .map(|()| self.exit_ip);
+        }
         let mut countdown = JIT_POLL_INTERVAL;
         loop {
             run_steps(&self.steps, slots)?;
             if self.condition.read(slots) == 0 {
                 return Ok(self.exit_ip);
             }
-            countdown -= 1;
-            if countdown == 0 {
-                if interrupted() {
-                    return Err(self.header_ip);
-                }
-                countdown = JIT_POLL_INTERVAL;
+            if poll_taken_edge(&mut countdown, &mut interrupted) {
+                return Err(self.header_ip);
             }
         }
     }
@@ -619,6 +851,97 @@ impl Loop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_counter_keeps_stepwise_slots_on_normal_overflow_and_poll_exits() {
+        let compare = Step::Compare {
+            target: 2,
+            condition: Comparison::Less,
+            left: Word::Slot(0),
+            right: Word::Slot(3),
+        };
+        let cases = [
+            vec![
+                Step::Update {
+                    target: 0,
+                    result: None,
+                    result_is_old: false,
+                    operator: Arithmetic::Add,
+                    right: Word::Literal(2),
+                    resume_ip: 8,
+                },
+                compare,
+            ],
+            vec![
+                Step::Calculate {
+                    target: 1,
+                    operator: Arithmetic::Add,
+                    left: Word::Slot(0),
+                    right: Word::Literal(2),
+                    resume_ip: 8,
+                },
+                Step::Assign {
+                    target: 0,
+                    result: None,
+                    source: Word::Slot(1),
+                },
+                compare,
+            ],
+        ];
+        let condition = Word::Slot(2);
+        for steps in cases {
+            let mut code = Loop {
+                steps,
+                condition,
+                accumulation: None,
+                counter: None,
+                header_ip: 7,
+                exit_ip: 13,
+            };
+            for (start, limit, expected) in [
+                (0, 7, Ok(13)),
+                (i64::MAX, i64::MAX, Err(8)),
+                (i64::MAX - 3, i64::MAX, Err(8)),
+                (0, 1_000_000, Err(7)),
+            ] {
+                let mut stepwise = [31; MAX_JIT_SLOTS];
+                stepwise[0] = start;
+                stepwise[3] = limit;
+                let mut fast = stepwise;
+                code.counter = None;
+                assert_eq!(code.execute(&mut stepwise, || true), expected);
+                code.counter = Some(CounterLoop::compile(&code.steps, condition).unwrap());
+                assert_eq!(code.execute(&mut fast, || true), expected);
+                assert_eq!(fast, stepwise);
+            }
+        }
+    }
+
+    #[test]
+    fn integer_updates_preserve_result_order_and_leave_both_slots_on_overflow() {
+        for (operator, old, rhs, post, expected) in [
+            (Arithmetic::Add, 5, 1, true, Some((6, 5))),
+            (Arithmetic::Subtract, 6, 1, false, Some((5, 5))),
+            (Arithmetic::Multiply, 5, 2, false, Some((10, 10))),
+            (Arithmetic::Add, i64::MAX, 1, true, None),
+            (Arithmetic::Subtract, i64::MIN, 1, false, None),
+            (Arithmetic::Multiply, i64::MAX, 2, false, None),
+        ] {
+            let step = Step::Update {
+                target: 0,
+                result: Some(1),
+                result_is_old: post,
+                operator,
+                right: Word::Literal(rhs),
+                resume_ip: 7,
+            };
+            let mut slots = [31; MAX_JIT_SLOTS];
+            slots[0] = old;
+            let result = run_steps(&[step], &mut slots);
+            assert_eq!(result, expected.map(|_| ()).ok_or(7));
+            assert_eq!((slots[0], slots[1]), expected.unwrap_or((old, 31)));
+        }
+    }
 
     #[test]
     fn integer_loop_local_updates_match_stepwise_slots_on_every_exit() {
@@ -659,6 +982,7 @@ mod tests {
             steps,
             condition,
             accumulation: None,
+            counter: None,
             header_ip: 7,
             exit_ip: 13,
         };
@@ -695,6 +1019,7 @@ mod tests {
             }],
             condition: Word::Slot(1),
             accumulation: None,
+            counter: None,
             header_ip: 7,
             exit_ip: 9,
         };
