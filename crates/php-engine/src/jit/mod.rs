@@ -17,6 +17,7 @@
 
 pub mod analyze;
 pub mod helpers;
+pub mod hybrid;
 pub mod lower;
 pub mod runtime;
 
@@ -531,15 +532,26 @@ pub enum LoopJitState {
     Unsupported,
 }
 
+/// Cached Tier-11 Hybrid JIT state attached to an `OpArray`.
+#[derive(Default)]
+pub enum HybridJitState {
+    #[default]
+    Unprofiled,
+    Compiled(Arc<hybrid::CompiledHybrid>),
+    Unsupported,
+}
+
 /// Per-`OpArray` JIT metadata, scoped to one `Vm` instance via `vm_id`.
 #[derive(Default)]
 pub struct OpArrayJit {
     pub vm_id: u64,
     pub call_count: u32,
+    pub hybrid_hits: u32,
     pub has_backedge: Option<bool>,
     pub fingerprint: Option<u64>,
     pub func_specs: Vec<FuncSpecEntry>,
     pub loops: Vec<LoopCacheEntry>,
+    pub hybrid: HybridJitState,
 }
 
 impl Drop for OpArrayJit {
@@ -549,6 +561,7 @@ impl Drop for OpArrayJit {
         self.func_specs.shrink_to_fit();
         self.loops.clear();
         self.loops.shrink_to_fit();
+        self.hybrid = HybridJitState::Unprofiled;
     }
 }
 
@@ -557,6 +570,7 @@ impl std::fmt::Debug for OpArrayJit {
         f.debug_struct("OpArrayJit")
             .field("vm_id", &self.vm_id)
             .field("call_count", &self.call_count)
+            .field("hybrid_hits", &self.hybrid_hits)
             .field("func_specs", &self.func_specs.len())
             .field("loops", &self.loops.len())
             .finish()
@@ -569,8 +583,10 @@ impl OpArrayJit {
         if self.vm_id != vm_id {
             self.vm_id = vm_id;
             self.call_count = 0;
+            self.hybrid_hits = 0;
             self.func_specs.clear();
             self.loops.clear();
+            self.hybrid = HybridJitState::Unprofiled;
         }
     }
 
@@ -660,9 +676,11 @@ pub fn compute_op_array_fingerprint(oa: &OpArray) -> u64 {
 pub struct JitStats {
     pub funcs_compiled: u64,
     pub loops_compiled: u64,
+    pub hybrid_compiled: u64,
     pub cache_hits: u64,
     pub func_entries: u64,
     pub loop_osr_entries: u64,
+    pub hybrid_entries: u64,
     pub deopts: u64,
     pub fallbacks: u64,
 }
@@ -807,6 +825,41 @@ impl JitRuntime {
         self.stats.loops_compiled += 1;
         Some(compiled)
     }
+
+    /// Compile or fetch a VM-independent Tier-11 Hybrid native function from `PROCESS_JIT`.
+    pub fn compile_or_get_hybrid(
+        &mut self,
+        oa: &OpArray,
+        oa_fp: u64,
+    ) -> Option<Arc<hybrid::CompiledHybrid>> {
+        let _pause = crate::mem::pause();
+        if let Some(shared) = persistent_lookup_hybrid(oa_fp) {
+            self.stats.cache_hits += 1;
+            return Some(Arc::new(hybrid::CompiledHybrid {
+                entry_fn: shared.entry_fn,
+                _code_owner: Some(shared.code_owner),
+            }));
+        }
+        if let Some((shared, was_hit)) = persistent_compile_hybrid(oa_fp, oa) {
+            if was_hit {
+                self.stats.cache_hits += 1;
+            } else {
+                self.stats.hybrid_compiled += 1;
+            }
+            return Some(Arc::new(hybrid::CompiledHybrid {
+                entry_fn: shared.entry_fn,
+                _code_owner: Some(shared.code_owner),
+            }));
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let (module, ctx, fb_ctx) = self.ensure_local_module()?;
+        let compiled = Arc::new(hybrid::compile_hybrid_op_array(
+            module, ctx, fb_ctx, oa, id,
+        )?);
+        self.stats.hybrid_compiled += 1;
+        Some(compiled)
+    }
 }
 
 impl Drop for JitRuntime {
@@ -815,21 +868,26 @@ impl Drop for JitRuntime {
         if self.print_stats
             && (self.stats.funcs_compiled > 0
                 || self.stats.loops_compiled > 0
+                || self.stats.hybrid_compiled > 0
                 || self.stats.cache_hits > 0)
         {
             eprintln!(
-                "[php-rs jit] funcs_compiled={} loops_compiled={} cache_hits={} func_entries={} loop_osr_entries={} deopts={} fallbacks={}",
+                "[php-rs jit] funcs_compiled={} loops_compiled={} hybrid_compiled={} cache_hits={} func_entries={} loop_osr_entries={} hybrid_entries={} deopts={} fallbacks={}",
                 self.stats.funcs_compiled,
                 self.stats.loops_compiled,
+                self.stats.hybrid_compiled,
                 self.stats.cache_hits,
                 self.stats.func_entries,
                 self.stats.loop_osr_entries,
+                self.stats.hybrid_entries,
                 self.stats.deopts,
                 self.stats.fallbacks,
             );
         }
-        let compiles = self.stats.funcs_compiled + self.stats.loops_compiled;
-        let execs = self.stats.func_entries + self.stats.loop_osr_entries;
+        let compiles =
+            self.stats.funcs_compiled + self.stats.loops_compiled + self.stats.hybrid_compiled;
+        let execs =
+            self.stats.func_entries + self.stats.loop_osr_entries + self.stats.hybrid_entries;
         if compiles > 0 {
             GLOBAL_JIT_COMPILES.fetch_add(compiles, Ordering::Relaxed);
         }
@@ -953,10 +1011,17 @@ fn bind_shared_loop(shared: SharedLoopCode, plan: &analyze::LoopPlan) -> Arc<Com
     })
 }
 
+#[derive(Clone)]
+struct SharedHybridCode {
+    entry_fn: hybrid::HybridEntryFn,
+    code_owner: SharedCodeOwner,
+}
+
 struct ProcessJitGen {
     compiler: Arc<Mutex<SendCompilerState>>,
     funcs: RwLock<HashMap<PersistentKey, SharedFuncCode>>,
     loops: RwLock<HashMap<PersistentKey, SharedLoopCode>>,
+    hybrids: RwLock<HashMap<u64, SharedHybridCode>>,
 }
 
 static PROCESS_JIT: RwLock<Option<Arc<ProcessJitGen>>> = RwLock::new(None);
@@ -1192,6 +1257,7 @@ fn get_or_init_process_jit() -> Option<Arc<ProcessJitGen>> {
         })),
         funcs: RwLock::new(HashMap::new()),
         loops: RwLock::new(HashMap::new()),
+        hybrids: RwLock::new(HashMap::new()),
     });
     *guard = Some(generation.clone());
     Some(generation)
@@ -1319,6 +1385,70 @@ fn persistent_compile_loop(
     };
     let mut map = generation.loops.write().unwrap_or_else(|e| e.into_inner());
     map.insert(key, shared.clone());
+    GLOBAL_JIT_SHARED_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    Some((shared, false))
+}
+
+fn persistent_lookup_hybrid(oa_fp: u64) -> Option<SharedHybridCode> {
+    let generation = {
+        let guard = PROCESS_JIT.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref()?.clone()
+    };
+    let map = generation.hybrids.read().unwrap_or_else(|e| e.into_inner());
+    map.get(&oa_fp).cloned()
+}
+
+fn persistent_compile_hybrid(oa_fp: u64, oa: &OpArray) -> Option<(SharedHybridCode, bool)> {
+    let generation = get_or_init_process_jit()?;
+    let mut comp = generation
+        .compiler
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = generation
+        .hybrids
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&oa_fp)
+        .cloned()
+    {
+        return Some((hit, true));
+    }
+    let total = generation
+        .funcs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+        + generation
+            .loops
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+        + generation
+            .hybrids
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+    if total >= MAX_PERSISTENT_CACHE_ENTRIES {
+        return None;
+    }
+    let id = comp.next_id;
+    comp.next_id += 1;
+    let SendCompilerState {
+        module,
+        ctx,
+        fb_ctx,
+        ..
+    } = &mut *comp;
+    let compiled = hybrid::compile_hybrid_op_array(module, ctx, fb_ctx, oa, id)?;
+    let shared = SharedHybridCode {
+        entry_fn: compiled.entry_fn,
+        code_owner: SharedCodeOwner(generation.compiler.clone()),
+    };
+    let mut map = generation
+        .hybrids
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    map.insert(oa_fp, shared.clone());
     GLOBAL_JIT_SHARED_ENTRIES.fetch_add(1, Ordering::Relaxed);
     Some((shared, false))
 }

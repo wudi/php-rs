@@ -1,0 +1,1894 @@
+//! Cranelift Tier-11 Hybrid JIT (`ValTy::Any` boxed `Zval` slots + inline
+//! native fast paths + direct C-ABI VM callouts).
+//!
+//! Compiles arbitrary non-generator PHP `OpArray`s that fall outside the
+//! specialized unboxed Tier-1..10 JIT (mixed types, `null`, polymorphic OOP,
+//! associative `foreach`, `preg_match`, `InitArray`, `New`, arbitrary calls).
+//!
+//! Operates directly on the live `Frame::slots` (`*mut Zval`, 16-byte
+//! `#[repr(C, u8)]` layout: `u8` tag at `+0`, 8-byte payload at `+8`):
+//! - Zero entry/exit marshaling and zero deoptimization frame reconstruction.
+//! - Multi-entry `br_table` prologue allows O(1) native resume after `DoFcall`,
+//!   `Catch`, `FastRet`, or OSR loop back-edge handoff.
+//! - 100% VM-independent machine code (depends only on `OpArray` bytecode
+//!   fingerprint `oa_fp`), shared across all worker threads via `PROCESS_JIT`.
+
+use cranelift_codegen::Context;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{
+    AbiParam, Block, FuncRef, InstBuilder, JumpTableData, MemFlagsData, Type, Value, types,
+};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{Linkage, Module};
+
+use crate::opcode::{Op, OpArray, Opcode, Operand};
+use crate::types::mask;
+use crate::vm::Vm;
+use crate::zval::{Zval, ztag};
+
+use super::SharedCodeOwner;
+
+/// Minimum and maximum opcode lengths eligible for Tier-11 Hybrid compilation.
+pub const HYBRID_MIN_OPS: usize = 6;
+pub const HYBRID_MAX_OPS: usize = 256;
+
+/// Call count before a loop-free `OpArray` compiles in Tier-11 Hybrid mode.
+pub const HYBRID_JIT_THRESHOLD: u32 = 256;
+/// Call count before a loop-bearing `OpArray` compiles in Tier-11 Hybrid mode.
+pub const HYBRID_LOOP_FUNC_THRESHOLD: u32 = 32;
+
+/// Profitability heuristic: only compile an `OpArray` in Tier-11 Hybrid mode
+/// when a substantial fraction of its opcodes lower to native inline IR rather
+/// than pure C-ABI glue callouts.
+pub fn is_hybrid_profitable(oa: &OpArray) -> bool {
+    let n = oa.ops.len();
+    if oa.is_generator || n < HYBRID_MIN_OPS || n > HYBRID_MAX_OPS {
+        return false;
+    }
+    let mut inline_ops = 0usize;
+    for op in &oa.ops {
+        use Opcode::*;
+        if matches!(
+            op.code,
+            Nop | OpData
+                | Jmp
+                | JmpZ
+                | JmpNz
+                | JmpZEx
+                | JmpNzEx
+                | Bool
+                | BoolNot
+                | Free
+                | Assign
+                | AssignOp
+                | QmAssign
+                | Coalesce
+                | PreInc
+                | PreDec
+                | PostInc
+                | PostDec
+                | Add
+                | Sub
+                | Mul
+                | Mod
+                | BwAnd
+                | BwOr
+                | BwXor
+                | IsIdentical
+                | IsNotIdentical
+                | IsEqual
+                | IsNotEqual
+                | IsSmaller
+                | IsSmallerOrEqual
+                | Spaceship
+                | Case
+                | CaseStrict
+                | IssetIsEmptyCv
+                | TypeCheck
+        ) {
+            inline_ops += 1;
+        }
+    }
+    inline_ops >= 4 && inline_ops * 100 >= n * 35
+}
+
+/// Status returned by hybrid C-ABI callout helpers.
+const HYB_CONTINUE: u32 = 0;
+const HYB_EXIT: u32 = 1;
+const HYB_JUMP: u32 = 2;
+
+/// Native entry signature for a Tier-11 Hybrid compiled `OpArray`:
+/// `(vm, fi, slots_ptr, lits_ptr, oa_ptr, entry_ip) -> u32`.
+pub type HybridEntryFn =
+    unsafe extern "C" fn(*mut Vm, usize, *mut Zval, *const Zval, *const OpArray, u32) -> u32;
+
+/// Compiled Tier-11 Hybrid artifact (100% VM-independent and `PROCESS_JIT`-shareable).
+#[derive(Clone)]
+pub struct CompiledHybrid {
+    pub entry_fn: HybridEntryFn,
+    pub(crate) _code_owner: Option<SharedCodeOwner>,
+}
+
+/// Register all Tier-11 Hybrid C-ABI helper symbols on a `JITBuilder`.
+pub fn register_symbols(builder: &mut JITBuilder) {
+    builder.symbol("phprs_hyb_exec_op", phprs_hyb_exec_op as *const u8);
+    builder.symbol("phprs_hyb_send_val", phprs_hyb_send_val as *const u8);
+    builder.symbol("phprs_hyb_do_fcall", phprs_hyb_do_fcall as *const u8);
+    builder.symbol("phprs_hyb_recv", phprs_hyb_recv as *const u8);
+    builder.symbol("phprs_hyb_return", phprs_hyb_return as *const u8);
+    builder.symbol("phprs_hyb_verify_ret", phprs_hyb_verify_ret as *const u8);
+    builder.symbol(
+        "phprs_hyb_free_str_slot",
+        phprs_hyb_free_str_slot as *const u8,
+    );
+    builder.symbol("phprs_hyb_free_slot", phprs_hyb_free_slot as *const u8);
+    builder.symbol(
+        "phprs_hyb_poll_backedge",
+        phprs_hyb_poll_backedge as *const u8,
+    );
+    builder.symbol("phprs_hyb_get_ip", phprs_hyb_get_ip as *const u8);
+}
+
+// ---- C-ABI VM Callout Helpers ------------------------------------------------------------------
+
+/// Shared post-dispatch safepoint check matching `Vm::run_ops` semantics exactly.
+#[inline(always)]
+unsafe fn post_op_check(vm: &mut Vm, fi: usize, oa: &OpArray, op: &Op, ip: usize) -> u32 {
+    if vm.frames.len() != fi + 1 {
+        return HYB_EXIT;
+    }
+    let pending = unsafe { (*vm.pending_cell).get() };
+    if pending != 0 && pending & crate::mem::PENDING_DTORS != 0 {
+        vm.run_dtors();
+        if vm.exception.is_some() || vm.exiting || vm.bailout || vm.frames.len() != fi + 1 {
+            return HYB_EXIT;
+        }
+    }
+    if vm.exception.is_some() {
+        if op.code == Opcode::Catch && op.ext & 1 == 0 {
+            return HYB_CONTINUE;
+        }
+        return HYB_EXIT;
+    }
+    if vm.exiting || vm.bailout {
+        return HYB_EXIT;
+    }
+    if crate::builtins::pcntl::interrupt_pending() {
+        crate::builtins::pcntl::dispatch_interrupt(vm);
+        if vm.exception.is_some() || vm.exiting || vm.bailout || vm.frames.len() != fi + 1 {
+            return HYB_EXIT;
+        }
+    }
+    if unsafe { (*vm.pending_cell).get() } & crate::mem::PENDING_OVERFLOW != 0 {
+        vm.memory_overflow();
+        let before = if matches!(
+            op.code,
+            Opcode::AssignDim
+                | Opcode::AssignDimOp
+                | Opcode::Clone
+                | Opcode::DoFcall
+                | Opcode::New
+                | Opcode::AssignOp
+        ) {
+            (oa.filename.clone(), op.line)
+        } else {
+            let line = oa
+                .ops
+                .get(ip.saturating_sub(1))
+                .map_or(oa.line_start, |previous| previous.line);
+            (oa.filename.clone(), line)
+        };
+        vm.queue_delayed_oom_at(before);
+    }
+    let next_seq = ip as u32 + 1;
+    let cur_ip = vm.frames[fi].ip;
+    if vm.delayed_oom.is_some()
+        && (cur_ip != next_seq || matches!(op.code, Opcode::Jmp | Opcode::FastCall))
+    {
+        vm.handle_delayed_oom();
+        return HYB_EXIT;
+    }
+    if cur_ip != next_seq {
+        HYB_JUMP
+    } else {
+        HYB_CONTINUE
+    }
+}
+
+/// Universal C-ABI callout executing any single PHP opcode with full `run_ops` semantics.
+pub unsafe extern "C" fn phprs_hyb_exec_op(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    oa_ptr: *const OpArray,
+    ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    let oa = unsafe { &*oa_ptr };
+    let ip_u = ip as usize;
+    let op = unsafe { oa.ops.get_unchecked(ip_u) };
+    vm.frames[fi].ip = ip + 1;
+    vm.dispatch(fi, op, ip_u);
+    unsafe { post_op_check(vm, fi, oa, op, ip_u) }
+}
+
+/// Specialized C-ABI callout for `SendVal` / `SendVarEx` (bypasses `Vm::dispatch`).
+pub unsafe extern "C" fn phprs_hyb_send_val(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    oa_ptr: *const OpArray,
+    ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    let oa = unsafe { &*oa_ptr };
+    let ip_u = ip as usize;
+    let op = unsafe { oa.ops.get_unchecked(ip_u) };
+    vm.frames[fi].ip = ip + 1;
+    if !vm.try_send_value(fi, op) {
+        vm.op_send(fi, op);
+    }
+    if vm.exception.is_none()
+        && !vm.exiting
+        && !vm.bailout
+        && vm.frames.len() == fi + 1
+        && unsafe { (*vm.pending_cell).get() } == 0
+        && !crate::builtins::pcntl::interrupt_pending()
+    {
+        return HYB_CONTINUE;
+    }
+    unsafe { post_op_check(vm, fi, oa, op, ip_u) }
+}
+
+/// Specialized C-ABI callout for `DoFcall` (bypasses `Vm::dispatch`).
+pub unsafe extern "C" fn phprs_hyb_do_fcall(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    oa_ptr: *const OpArray,
+    ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    let oa = unsafe { &*oa_ptr };
+    let ip_u = ip as usize;
+    let op = unsafe { oa.ops.get_unchecked(ip_u) };
+    vm.frames[fi].ip = ip + 1;
+    vm.op_do_fcall(fi, op);
+    if vm.frames.len() != fi + 1 {
+        return HYB_EXIT;
+    }
+    unsafe { post_op_check(vm, fi, oa, op, ip_u) }
+}
+
+/// Specialized C-ABI callout for `Recv` / `RecvInit` / `RecvVariadic`.
+pub unsafe extern "C" fn phprs_hyb_recv(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    oa_ptr: *const OpArray,
+    ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    let oa = unsafe { &*oa_ptr };
+    let ip_u = ip as usize;
+    let op = unsafe { oa.ops.get_unchecked(ip_u) };
+    vm.frames[fi].ip = ip + 1;
+    vm.op_recv(fi, op);
+    if vm.exception.is_none()
+        && !vm.exiting
+        && !vm.bailout
+        && vm.frames.len() == fi + 1
+        && unsafe { (*vm.pending_cell).get() } == 0
+        && !crate::builtins::pcntl::interrupt_pending()
+    {
+        return HYB_CONTINUE;
+    }
+    unsafe { post_op_check(vm, fi, oa, op, ip_u) }
+}
+
+/// Specialized C-ABI callout for `VerifyReturnType`.
+pub unsafe extern "C" fn phprs_hyb_verify_ret(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    oa_ptr: *const OpArray,
+    ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    let oa = unsafe { &*oa_ptr };
+    let ip_u = ip as usize;
+    let op = unsafe { oa.ops.get_unchecked(ip_u) };
+    vm.frames[fi].ip = ip + 1;
+    vm.op_verify_return_type(fi, op);
+    if vm.exception.is_none()
+        && !vm.exiting
+        && !vm.bailout
+        && vm.frames.len() == fi + 1
+        && unsafe { (*vm.pending_cell).get() } == 0
+        && !crate::builtins::pcntl::interrupt_pending()
+    {
+        return HYB_CONTINUE;
+    }
+    unsafe { post_op_check(vm, fi, oa, op, ip_u) }
+}
+
+/// Specialized C-ABI callout for `Return` / `ReturnByRef`. Always exits frame.
+pub unsafe extern "C" fn phprs_hyb_return(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    oa_ptr: *const OpArray,
+    ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    let oa = unsafe { &*oa_ptr };
+    let ip_u = ip as usize;
+    let op = unsafe { oa.ops.get_unchecked(ip_u) };
+    vm.frames[fi].ip = ip + 1;
+    vm.op_return(fi, op);
+    HYB_EXIT
+}
+
+/// Fast drop for a `Zval::Str` slot (cannot queue destructors or throw).
+pub unsafe extern "C" fn phprs_hyb_free_str_slot(slots_ptr: *mut Zval, slot_idx: u32) {
+    // SAFETY: `slots_ptr` points to live `Frame::slots` and `slot_idx < oa.num_slots`.
+    unsafe {
+        let slot = slots_ptr.add(slot_idx as usize);
+        let old = std::ptr::replace(slot, Zval::Undef);
+        drop(old);
+    }
+}
+
+/// Drop a refcounted `Zval` slot (`Arr`/`Obj`/`Ref`/`Resource`) and drain any queued dtors.
+pub unsafe extern "C" fn phprs_hyb_free_slot(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    slots_ptr: *mut Zval,
+    slot_idx: u32,
+    next_ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    vm.frames[fi].ip = next_ip;
+    unsafe {
+        let slot = slots_ptr.add(slot_idx as usize);
+        let old = std::ptr::replace(slot, Zval::Undef);
+        drop(old);
+    }
+    if unsafe { (*vm.pending_cell).get() } & crate::mem::PENDING_DTORS != 0 {
+        vm.run_dtors();
+        if vm.exception.is_some() || vm.exiting || vm.bailout || vm.frames.len() != fi + 1 {
+            return HYB_EXIT;
+        }
+    }
+    HYB_CONTINUE
+}
+
+/// Back-edge timer + async signal poll.
+pub unsafe extern "C" fn phprs_hyb_poll_backedge(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    target_ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    vm.frames[fi].ip = target_ip;
+    if crate::builtins::pcntl::interrupt_pending() {
+        crate::builtins::pcntl::dispatch_interrupt(vm);
+        if vm.exception.is_some() || vm.exiting || vm.bailout || vm.frames.len() != fi + 1 {
+            return HYB_EXIT;
+        }
+    }
+    if !vm.timer_tick() {
+        return HYB_EXIT;
+    }
+    HYB_CONTINUE
+}
+
+/// Fetch `vm.frames[fi].ip` after a dynamic-target jump (`FastRet`, `Catch`, etc.).
+pub unsafe extern "C" fn phprs_hyb_get_ip(vm_ptr: *mut Vm, fi: usize) -> u32 {
+    unsafe { (&*vm_ptr).frames[fi].ip }
+}
+
+// ---- Cranelift Tier-11 Hybrid Lowerer ----------------------------------------------------------
+
+struct HybridHelpers {
+    exec_op: FuncRef,
+    send_val: FuncRef,
+    do_fcall: FuncRef,
+    recv: FuncRef,
+    ret: FuncRef,
+    verify_ret: FuncRef,
+    free_str_slot: FuncRef,
+    free_slot: FuncRef,
+    poll_backedge: FuncRef,
+    get_ip: FuncRef,
+    str_eq: FuncRef,
+}
+
+impl HybridHelpers {
+    fn declare(module: &mut JITModule, func: &mut cranelift_codegen::ir::Function) -> Option<Self> {
+        let ptr_ty = module.target_config().pointer_type();
+        let mut decl = |name: &str, params: &[Type], ret: Option<Type>| -> Option<FuncRef> {
+            let mut sig = module.make_signature();
+            for &p in params {
+                sig.params.push(AbiParam::new(p));
+            }
+            if let Some(r) = ret {
+                sig.returns.push(AbiParam::new(r));
+            }
+            let fid = module.declare_function(name, Linkage::Import, &sig).ok()?;
+            Some(module.declare_func_in_func(fid, func))
+        };
+        let op_sig = [ptr_ty, ptr_ty, ptr_ty, types::I32];
+        Some(Self {
+            exec_op: decl("phprs_hyb_exec_op", &op_sig, Some(types::I32))?,
+            send_val: decl("phprs_hyb_send_val", &op_sig, Some(types::I32))?,
+            do_fcall: decl("phprs_hyb_do_fcall", &op_sig, Some(types::I32))?,
+            recv: decl("phprs_hyb_recv", &op_sig, Some(types::I32))?,
+            ret: decl("phprs_hyb_return", &op_sig, Some(types::I32))?,
+            verify_ret: decl("phprs_hyb_verify_ret", &op_sig, Some(types::I32))?,
+            free_str_slot: decl("phprs_hyb_free_str_slot", &[ptr_ty, types::I32], None)?,
+            free_slot: decl(
+                "phprs_hyb_free_slot",
+                &[ptr_ty, ptr_ty, ptr_ty, types::I32, types::I32],
+                Some(types::I32),
+            )?,
+            poll_backedge: decl(
+                "phprs_hyb_poll_backedge",
+                &[ptr_ty, ptr_ty, types::I32],
+                Some(types::I32),
+            )?,
+            get_ip: decl("phprs_hyb_get_ip", &[ptr_ty, ptr_ty], Some(types::I32))?,
+            str_eq: decl("phprs_jit_str_eq", &[ptr_ty, ptr_ty], Some(types::I8))?,
+        })
+    }
+}
+
+/// Compile an `OpArray` into a multi-entry Tier-11 Hybrid native function.
+pub fn compile_hybrid_op_array(
+    module: &mut JITModule,
+    ctx: &mut Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    oa: &OpArray,
+    unique_id: u64,
+) -> Option<CompiledHybrid> {
+    let n_ops = oa.ops.len();
+    if oa.is_generator || n_ops < HYBRID_MIN_OPS || n_ops > HYBRID_MAX_OPS {
+        return None;
+    }
+
+    let ptr_ty = module.target_config().pointer_type();
+    module.clear_context(ctx);
+    ctx.func.signature.params.push(AbiParam::new(ptr_ty)); // vm
+    ctx.func.signature.params.push(AbiParam::new(ptr_ty)); // fi (usize)
+    ctx.func.signature.params.push(AbiParam::new(ptr_ty)); // slots_ptr
+    ctx.func.signature.params.push(AbiParam::new(ptr_ty)); // lits_ptr
+    ctx.func.signature.params.push(AbiParam::new(ptr_ty)); // oa_ptr
+    ctx.func.signature.params.push(AbiParam::new(types::I32)); // entry_ip
+    ctx.func.signature.returns.push(AbiParam::new(types::I32));
+
+    let func_id = module
+        .declare_function(
+            &format!("phprs_hyb_{unique_id}"),
+            Linkage::Local,
+            &ctx.func.signature,
+        )
+        .ok()?;
+    let helpers = HybridHelpers::declare(module, &mut ctx.func)?;
+
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+
+        let params = b.block_params(entry);
+        let vm_ptr = params[0];
+        let fi_val = params[1];
+        let slots_ptr = params[2];
+        let lits_ptr = params[3];
+        let oa_ptr = params[4];
+        let entry_ip = params[5];
+
+        let countdown = b.declare_var(types::I64);
+        let init_cd = b
+            .ins()
+            .iconst(types::I64, crate::timer::POLL_INTERVAL as i64);
+        b.def_var(countdown, init_cd);
+
+        let ip_blocks: Vec<Block> = (0..n_ops).map(|_| b.create_block()).collect();
+        let exit_block = b.create_block();
+        let dispatch_block = b.create_block();
+        b.append_block_param(dispatch_block, types::I32);
+
+        // Jump straight to `dispatch_block(entry_ip)`.
+        b.ins().jump(dispatch_block, &[entry_ip.into()]);
+
+        // Central O(1) `br_table` dispatcher for entry_ip and dynamic intra-frame jumps.
+        b.switch_to_block(dispatch_block);
+        let disp_ip = b.block_params(dispatch_block)[0];
+        let jt_targets: Vec<_> = ip_blocks
+            .iter()
+            .map(|&blk| b.func.dfg.block_call(blk, &[]))
+            .collect();
+        let default_call = b.func.dfg.block_call(exit_block, &[]);
+        let jt = b.create_jump_table(JumpTableData::new(default_call, &jt_targets));
+        b.ins().br_table(disp_ip, jt);
+
+        // Exit block: return 0 to `Vm::run_ops`.
+        b.switch_to_block(exit_block);
+        let zero_ret = b.ins().iconst(types::I32, 0);
+        b.ins().return_(&[zero_ret]);
+
+        let mut lowerer = HybridLowerer {
+            b: &mut b,
+            oa,
+            vm_ptr,
+            fi_val,
+            slots_ptr,
+            lits_ptr,
+            oa_ptr,
+            countdown,
+            ip_blocks: &ip_blocks,
+            exit_block,
+            dispatch_block,
+            helpers,
+        };
+
+        for ip in 0..n_ops {
+            lowerer.lower_ip(ip);
+        }
+
+        b.seal_all_blocks();
+        b.finalize(module.target_config());
+    }
+
+    module.define_function(func_id, ctx).ok()?;
+    module.clear_context(ctx);
+    module.finalize_definitions().ok()?;
+    let code_ptr = module.get_finalized_function(func_id);
+    // SAFETY: finalized signature matches `HybridEntryFn`.
+    let entry_fn: HybridEntryFn = unsafe { std::mem::transmute(code_ptr) };
+    Some(CompiledHybrid {
+        entry_fn,
+        _code_owner: None,
+    })
+}
+
+struct HybridLowerer<'a, 'b> {
+    b: &'a mut FunctionBuilder<'b>,
+    oa: &'a OpArray,
+    vm_ptr: Value,
+    fi_val: Value,
+    slots_ptr: Value,
+    lits_ptr: Value,
+    oa_ptr: Value,
+    countdown: Variable,
+    ip_blocks: &'a [Block],
+    exit_block: Block,
+    dispatch_block: Block,
+    helpers: HybridHelpers,
+}
+
+impl<'a, 'b> HybridLowerer<'a, 'b> {
+    #[inline]
+    fn slot_tag_off(slot: u32) -> i32 {
+        (slot as i32) * 16
+    }
+
+    #[inline]
+    fn slot_pay_off(slot: u32) -> i32 {
+        (slot as i32) * 16 + 8
+    }
+
+    #[inline]
+    fn load_slot_tag(&mut self, slot: u32) -> Value {
+        self.b.ins().load(
+            types::I8,
+            MemFlagsData::trusted(),
+            self.slots_ptr,
+            Self::slot_tag_off(slot),
+        )
+    }
+
+    #[inline]
+    fn load_slot_bool(&mut self, slot: u32) -> Value {
+        self.b.ins().load(
+            types::I8,
+            MemFlagsData::trusted(),
+            self.slots_ptr,
+            Self::slot_pay_off(slot),
+        )
+    }
+
+    #[inline]
+    fn load_slot_pay(&mut self, slot: u32) -> Value {
+        self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.slots_ptr,
+            Self::slot_pay_off(slot),
+        )
+    }
+
+    #[inline]
+    fn store_slot_tag(&mut self, slot: u32, tag: Value) {
+        self.b.ins().store(
+            MemFlagsData::trusted(),
+            tag,
+            self.slots_ptr,
+            Self::slot_tag_off(slot),
+        );
+    }
+
+    #[inline]
+    fn store_slot_pay(&mut self, slot: u32, pay: Value) {
+        self.b.ins().store(
+            MemFlagsData::trusted(),
+            pay,
+            self.slots_ptr,
+            Self::slot_pay_off(slot),
+        );
+    }
+
+    #[inline]
+    fn store_slot_bool(&mut self, slot: u32, bval_i8: Value) {
+        let tag = self.b.ins().iconst(types::I8, ztag::BOOL as i64);
+        let pay = self.b.ins().uextend(types::I64, bval_i8);
+        self.store_slot_tag(slot, tag);
+        self.store_slot_pay(slot, pay);
+    }
+
+    #[inline]
+    fn store_slot_long(&mut self, slot: u32, n: Value) {
+        let tag = self.b.ins().iconst(types::I8, ztag::LONG as i64);
+        self.store_slot_tag(slot, tag);
+        self.store_slot_pay(slot, n);
+    }
+
+    #[inline]
+    fn clear_tmp_if_tmp(&mut self, o: Operand) {
+        if let Operand::Tmp(t) = o {
+            let undef = self.b.ins().iconst(types::I8, ztag::UNDEF as i64);
+            self.store_slot_tag(t, undef);
+        }
+    }
+
+    #[inline]
+    fn jump_next(&mut self, ip: usize) {
+        let next = ip + 1;
+        if next < self.ip_blocks.len() {
+            self.b.ins().jump(self.ip_blocks[next], &[]);
+        } else {
+            self.b.ins().jump(self.exit_block, &[]);
+        }
+    }
+
+    /// Jump to `target_ip`, inserting a batched back-edge poll when `target_ip <= ip`.
+    fn jump_to(&mut self, ip: usize, target_ip: usize) {
+        if target_ip >= self.ip_blocks.len() {
+            self.b.ins().jump(self.exit_block, &[]);
+            return;
+        }
+        if target_ip <= ip {
+            let cd = self.b.use_var(self.countdown);
+            let next_cd = self.b.ins().iadd_imm_s(cd, -1);
+            self.b.def_var(self.countdown, next_cd);
+            let expired = self.b.ins().icmp_imm_s(IntCC::Equal, next_cd, 0);
+            let poll_blk = self.b.create_block();
+            self.b
+                .ins()
+                .brif(expired, poll_blk, &[], self.ip_blocks[target_ip], &[]);
+            self.b.switch_to_block(poll_blk);
+            let reset = self
+                .b
+                .ins()
+                .iconst(types::I64, crate::timer::POLL_INTERVAL as i64);
+            self.b.def_var(self.countdown, reset);
+            let tip = self.b.ins().iconst(types::I32, target_ip as i64);
+            let call = self
+                .b
+                .ins()
+                .call(self.helpers.poll_backedge, &[self.vm_ptr, self.fi_val, tip]);
+            let st = self.b.inst_results(call)[0];
+            let ok = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, st, HYB_CONTINUE as i64);
+            self.b
+                .ins()
+                .brif(ok, self.ip_blocks[target_ip], &[], self.exit_block, &[]);
+        } else {
+            self.b.ins().jump(self.ip_blocks[target_ip], &[]);
+        }
+    }
+
+    /// Emit a C-ABI helper callout (`exec_op` or specialized helper) and route its status.
+    fn emit_callout(&mut self, ip: usize, helper: FuncRef, static_jmp: Option<usize>) {
+        let ip_val = self.b.ins().iconst(types::I32, ip as i64);
+        let call = self
+            .b
+            .ins()
+            .call(helper, &[self.vm_ptr, self.fi_val, self.oa_ptr, ip_val]);
+        let st = self.b.inst_results(call)[0];
+        let is_cont = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, st, HYB_CONTINUE as i64);
+        let next_blk = if ip + 1 < self.ip_blocks.len() {
+            self.ip_blocks[ip + 1]
+        } else {
+            self.exit_block
+        };
+        let non_cont = self.b.create_block();
+        self.b.ins().brif(is_cont, next_blk, &[], non_cont, &[]);
+        self.b.switch_to_block(non_cont);
+        let is_jmp = self.b.ins().icmp_imm_s(IntCC::Equal, st, HYB_JUMP as i64);
+        let jmp_blk = self.b.create_block();
+        self.b
+            .ins()
+            .brif(is_jmp, jmp_blk, &[], self.exit_block, &[]);
+        self.b.switch_to_block(jmp_blk);
+        if let Some(target) = static_jmp {
+            self.jump_to(ip, target);
+        } else {
+            let gc = self
+                .b
+                .ins()
+                .call(self.helpers.get_ip, &[self.vm_ptr, self.fi_val]);
+            let new_ip = self.b.inst_results(gc)[0];
+            self.b.ins().jump(self.dispatch_block, &[new_ip.into()]);
+        }
+    }
+
+    /// Guard that `dst` (if `Cv` or `Tmp`) currently holds a non-refcounted, non-Ref value (`tag <= DOUBLE`).
+    fn guard_dst_plain(&mut self, dst: Operand, slow_blk: Block) {
+        if let Operand::Cv(s) | Operand::Tmp(s) = dst {
+            let tag = self.load_slot_tag(s);
+            let plain =
+                self.b
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, tag, ztag::DOUBLE as i64);
+            let cont = self.b.create_block();
+            self.b.ins().brif(plain, cont, &[], slow_blk, &[]);
+            self.b.switch_to_block(cont);
+        }
+    }
+
+    /// Try to emit a fast-path load of a plain integer operand into an `i64`.
+    /// Branches to `slow_blk` if the runtime tag is not `TAG_LONG`.
+    fn load_long_or_slow(&mut self, o: Operand, slow_blk: Block) -> Option<Value> {
+        match o {
+            Operand::Const(c) => match self.oa.literals.get(c as usize) {
+                Some(Zval::Long(n)) => Some(self.b.ins().iconst(types::I64, *n)),
+                _ => None,
+            },
+            Operand::Cv(s) | Operand::Tmp(s) => {
+                let tag = self.load_slot_tag(s);
+                let is_long = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, tag, ztag::LONG as i64);
+                let cont = self.b.create_block();
+                self.b.ins().brif(is_long, cont, &[], slow_blk, &[]);
+                self.b.switch_to_block(cont);
+                Some(self.load_slot_pay(s))
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_ip(&mut self, ip: usize) {
+        self.b.switch_to_block(self.ip_blocks[ip]);
+        let op = &self.oa.ops[ip];
+        use Opcode::*;
+
+        match op.code {
+            Nop | OpData | CheckFuncArg | CheckUndefArgs => {
+                self.jump_next(ip);
+            }
+            Jmp => {
+                self.jump_to(ip, op.jmp as usize);
+            }
+            JmpZ | JmpNz => {
+                let nz = op.code == JmpNz;
+                if let Operand::Cv(s) | Operand::Tmp(s) = op.op1 {
+                    let slow = self.b.create_block();
+                    let tag = self.load_slot_tag(s);
+                    let is_bool = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, tag, ztag::BOOL as i64);
+                    let b_blk = self.b.create_block();
+                    let not_bool = self.b.create_block();
+                    self.b.ins().brif(is_bool, b_blk, &[], not_bool, &[]);
+
+                    // Fast Bool path (load only byte +8; bytes +9..+15 are padding!)
+                    self.b.switch_to_block(b_blk);
+                    let bpay = self.load_slot_bool(s);
+                    self.clear_tmp_if_tmp(op.op1);
+                    let bcond = if nz {
+                        self.b.ins().icmp_imm_s(IntCC::NotEqual, bpay, 0)
+                    } else {
+                        self.b.ins().icmp_imm_s(IntCC::Equal, bpay, 0)
+                    };
+                    let taken_blk = self.b.create_block();
+                    let fall_blk = self.b.create_block();
+                    self.b.ins().brif(bcond, taken_blk, &[], fall_blk, &[]);
+
+                    // Check Long or Null
+                    self.b.switch_to_block(not_bool);
+                    let is_long = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, tag, ztag::LONG as i64);
+                    let l_blk = self.b.create_block();
+                    let not_long = self.b.create_block();
+                    self.b.ins().brif(is_long, l_blk, &[], not_long, &[]);
+
+                    self.b.switch_to_block(l_blk);
+                    let lpay = self.load_slot_pay(s);
+                    self.clear_tmp_if_tmp(op.op1);
+                    let lcond = if nz {
+                        self.b.ins().icmp_imm_s(IntCC::NotEqual, lpay, 0)
+                    } else {
+                        self.b.ins().icmp_imm_s(IntCC::Equal, lpay, 0)
+                    };
+                    self.b.ins().brif(lcond, taken_blk, &[], fall_blk, &[]);
+
+                    self.b.switch_to_block(not_long);
+                    let is_null = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, tag, ztag::NULL as i64);
+                    let n_blk = self.b.create_block();
+                    self.b.ins().brif(is_null, n_blk, &[], slow, &[]);
+
+                    self.b.switch_to_block(n_blk);
+                    self.clear_tmp_if_tmp(op.op1);
+                    if nz {
+                        self.b.ins().jump(fall_blk, &[]);
+                    } else {
+                        self.b.ins().jump(taken_blk, &[]);
+                    }
+
+                    self.b.switch_to_block(taken_blk);
+                    self.jump_to(ip, op.jmp as usize);
+
+                    self.b.switch_to_block(fall_blk);
+                    self.jump_next(ip);
+
+                    self.b.switch_to_block(slow);
+                    self.emit_callout(ip, self.helpers.exec_op, Some(op.jmp as usize));
+                } else {
+                    self.emit_callout(ip, self.helpers.exec_op, Some(op.jmp as usize));
+                }
+            }
+            JmpZEx | JmpNzEx => {
+                let nz = op.code == JmpNzEx;
+                if let (Operand::Cv(s) | Operand::Tmp(s), Operand::Cv(d) | Operand::Tmp(d)) =
+                    (op.op1, op.result)
+                {
+                    let slow = self.b.create_block();
+                    self.guard_dst_plain(op.result, slow);
+                    let tag = self.load_slot_tag(s);
+                    let is_bool = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, tag, ztag::BOOL as i64);
+                    let b_blk = self.b.create_block();
+                    let not_bool = self.b.create_block();
+                    self.b.ins().brif(is_bool, b_blk, &[], not_bool, &[]);
+
+                    let done_blk = self.b.create_block();
+                    self.b.append_block_param(done_blk, types::I8);
+
+                    self.b.switch_to_block(b_blk);
+                    let bpay = self.load_slot_bool(s);
+                    let btrue = self.b.ins().icmp_imm_s(IntCC::NotEqual, bpay, 0);
+                    self.b.ins().jump(done_blk, &[btrue.into()]);
+
+                    self.b.switch_to_block(not_bool);
+                    let is_long = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, tag, ztag::LONG as i64);
+                    let l_blk = self.b.create_block();
+                    let not_long = self.b.create_block();
+                    self.b.ins().brif(is_long, l_blk, &[], not_long, &[]);
+
+                    self.b.switch_to_block(l_blk);
+                    let lpay = self.load_slot_pay(s);
+                    let ltrue = self.b.ins().icmp_imm_s(IntCC::NotEqual, lpay, 0);
+                    self.b.ins().jump(done_blk, &[ltrue.into()]);
+
+                    self.b.switch_to_block(not_long);
+                    let is_null = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, tag, ztag::NULL as i64);
+                    let n_blk = self.b.create_block();
+                    self.b.ins().brif(is_null, n_blk, &[], slow, &[]);
+
+                    self.b.switch_to_block(n_blk);
+                    let z0 = self.b.ins().iconst(types::I8, 0);
+                    self.b.ins().jump(done_blk, &[z0.into()]);
+
+                    self.b.switch_to_block(done_blk);
+                    let t = self.b.block_params(done_blk)[0];
+                    self.clear_tmp_if_tmp(op.op1);
+                    self.store_slot_bool(d, t);
+                    let take = if nz {
+                        self.b.ins().icmp_imm_s(IntCC::NotEqual, t, 0)
+                    } else {
+                        self.b.ins().icmp_imm_s(IntCC::Equal, t, 0)
+                    };
+                    let taken_blk = self.b.create_block();
+                    let fall_blk = self.b.create_block();
+                    self.b.ins().brif(take, taken_blk, &[], fall_blk, &[]);
+                    self.b.switch_to_block(taken_blk);
+                    self.jump_to(ip, op.jmp as usize);
+                    self.b.switch_to_block(fall_blk);
+                    self.jump_next(ip);
+
+                    self.b.switch_to_block(slow);
+                    self.emit_callout(ip, self.helpers.exec_op, Some(op.jmp as usize));
+                } else {
+                    self.emit_callout(ip, self.helpers.exec_op, Some(op.jmp as usize));
+                }
+            }
+            Bool | BoolNot => {
+                let invert = op.code == BoolNot;
+                if let (Operand::Cv(s) | Operand::Tmp(s), Operand::Cv(d) | Operand::Tmp(d)) =
+                    (op.op1, op.result)
+                {
+                    let slow = self.b.create_block();
+                    self.guard_dst_plain(op.result, slow);
+                    let tag = self.load_slot_tag(s);
+                    let is_bool = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, tag, ztag::BOOL as i64);
+                    let b_blk = self.b.create_block();
+                    let not_bool = self.b.create_block();
+                    self.b.ins().brif(is_bool, b_blk, &[], not_bool, &[]);
+
+                    let done_blk = self.b.create_block();
+                    self.b.append_block_param(done_blk, types::I8);
+
+                    self.b.switch_to_block(b_blk);
+                    let bpay = self.load_slot_bool(s);
+                    let res = if invert {
+                        self.b.ins().icmp_imm_s(IntCC::Equal, bpay, 0)
+                    } else {
+                        self.b.ins().icmp_imm_s(IntCC::NotEqual, bpay, 0)
+                    };
+                    self.b.ins().jump(done_blk, &[res.into()]);
+
+                    self.b.switch_to_block(not_bool);
+                    let is_long = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, tag, ztag::LONG as i64);
+                    let l_blk = self.b.create_block();
+                    let not_long = self.b.create_block();
+                    self.b.ins().brif(is_long, l_blk, &[], not_long, &[]);
+
+                    self.b.switch_to_block(l_blk);
+                    let lpay = self.load_slot_pay(s);
+                    let res = if invert {
+                        self.b.ins().icmp_imm_s(IntCC::Equal, lpay, 0)
+                    } else {
+                        self.b.ins().icmp_imm_s(IntCC::NotEqual, lpay, 0)
+                    };
+                    self.b.ins().jump(done_blk, &[res.into()]);
+
+                    self.b.switch_to_block(not_long);
+                    let is_null = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, tag, ztag::NULL as i64);
+                    let n_blk = self.b.create_block();
+                    self.b.ins().brif(is_null, n_blk, &[], slow, &[]);
+
+                    self.b.switch_to_block(n_blk);
+                    let nv = self.b.ins().iconst(types::I8, invert as i64);
+                    self.b.ins().jump(done_blk, &[nv.into()]);
+
+                    self.b.switch_to_block(done_blk);
+                    let r = self.b.block_params(done_blk)[0];
+                    self.clear_tmp_if_tmp(op.op1);
+                    self.store_slot_bool(d, r);
+                    self.jump_next(ip);
+
+                    self.b.switch_to_block(slow);
+                    self.emit_callout(ip, self.helpers.exec_op, None);
+                } else {
+                    self.emit_callout(ip, self.helpers.exec_op, None);
+                }
+            }
+            Free => {
+                if let Operand::Tmp(s) = op.op1 {
+                    let tag = self.load_slot_tag(s);
+                    let plain = self.b.ins().icmp_imm_s(
+                        IntCC::UnsignedLessThanOrEqual,
+                        tag,
+                        ztag::DOUBLE as i64,
+                    );
+                    let plain_blk = self.b.create_block();
+                    let rc_blk = self.b.create_block();
+                    self.b.ins().brif(plain, plain_blk, &[], rc_blk, &[]);
+
+                    self.b.switch_to_block(plain_blk);
+                    let undef = self.b.ins().iconst(types::I8, ztag::UNDEF as i64);
+                    self.store_slot_tag(s, undef);
+                    self.jump_next(ip);
+
+                    self.b.switch_to_block(rc_blk);
+                    let is_str = self.b.ins().icmp_imm_s(IntCC::Equal, tag, ztag::STR as i64);
+                    let str_blk = self.b.create_block();
+                    let obj_blk = self.b.create_block();
+                    self.b.ins().brif(is_str, str_blk, &[], obj_blk, &[]);
+
+                    self.b.switch_to_block(str_blk);
+                    let s_val = self.b.ins().iconst(types::I32, s as i64);
+                    self.b
+                        .ins()
+                        .call(self.helpers.free_str_slot, &[self.slots_ptr, s_val]);
+                    self.jump_next(ip);
+
+                    self.b.switch_to_block(obj_blk);
+                    let s_val2 = self.b.ins().iconst(types::I32, s as i64);
+                    let next_ip = self.b.ins().iconst(types::I32, (ip + 1) as i64);
+                    let call = self.b.ins().call(
+                        self.helpers.free_slot,
+                        &[self.vm_ptr, self.fi_val, self.slots_ptr, s_val2, next_ip],
+                    );
+                    let st = self.b.inst_results(call)[0];
+                    let ok = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, st, HYB_CONTINUE as i64);
+                    let next_blk = if ip + 1 < self.ip_blocks.len() {
+                        self.ip_blocks[ip + 1]
+                    } else {
+                        self.exit_block
+                    };
+                    self.b.ins().brif(ok, next_blk, &[], self.exit_block, &[]);
+                } else {
+                    self.jump_next(ip);
+                }
+            }
+            Assign => {
+                if op.result.is_unused()
+                    && op.op2 != Operand::Path
+                    && let Operand::Cv(dst) = op.op1
+                {
+                    let slow = self.b.create_block();
+                    // Guard target slot is plain (not Ref and not refcounted needing Drop).
+                    self.guard_dst_plain(op.op1, slow);
+                    let handled = match op.op2 {
+                        Operand::Const(c) => match self.oa.literals.get(c as usize) {
+                            Some(Zval::Null) => {
+                                let t = self.b.ins().iconst(types::I8, ztag::NULL as i64);
+                                self.store_slot_tag(dst, t);
+                                true
+                            }
+                            Some(Zval::Bool(bv)) => {
+                                let b8 = self.b.ins().iconst(types::I8, *bv as i64);
+                                self.store_slot_bool(dst, b8);
+                                true
+                            }
+                            Some(Zval::Long(n)) => {
+                                let v = self.b.ins().iconst(types::I64, *n);
+                                self.store_slot_long(dst, v);
+                                true
+                            }
+                            Some(Zval::Double(d)) => {
+                                let t = self.b.ins().iconst(types::I8, ztag::DOUBLE as i64);
+                                let p = self.b.ins().iconst(types::I64, d.to_bits() as i64);
+                                self.store_slot_tag(dst, t);
+                                self.store_slot_pay(dst, p);
+                                true
+                            }
+                            _ => false,
+                        },
+                        Operand::Tmp(src) => {
+                            // Zero-refcount 16-byte move for ANY non-Undef, non-Ref Tmp!
+                            let st = self.load_slot_tag(src);
+                            let not_undef =
+                                self.b
+                                    .ins()
+                                    .icmp_imm_s(IntCC::NotEqual, st, ztag::UNDEF as i64);
+                            let not_ref =
+                                self.b
+                                    .ins()
+                                    .icmp_imm_s(IntCC::NotEqual, st, ztag::REF as i64);
+                            let ok = self.b.ins().band(not_undef, not_ref);
+                            let move_blk = self.b.create_block();
+                            self.b.ins().brif(ok, move_blk, &[], slow, &[]);
+                            self.b.switch_to_block(move_blk);
+                            let sp = self.load_slot_pay(src);
+                            self.store_slot_tag(dst, st);
+                            self.store_slot_pay(dst, sp);
+                            let undef = self.b.ins().iconst(types::I8, ztag::UNDEF as i64);
+                            self.store_slot_tag(src, undef);
+                            true
+                        }
+                        Operand::Cv(src) => {
+                            let st = self.load_slot_tag(src);
+                            let ge_null = self.b.ins().icmp_imm_s(
+                                IntCC::UnsignedGreaterThanOrEqual,
+                                st,
+                                ztag::NULL as i64,
+                            );
+                            let le_dbl = self.b.ins().icmp_imm_s(
+                                IntCC::UnsignedLessThanOrEqual,
+                                st,
+                                ztag::DOUBLE as i64,
+                            );
+                            let ok = self.b.ins().band(ge_null, le_dbl);
+                            let copy_blk = self.b.create_block();
+                            self.b.ins().brif(ok, copy_blk, &[], slow, &[]);
+                            self.b.switch_to_block(copy_blk);
+                            let sp = self.load_slot_pay(src);
+                            self.store_slot_tag(dst, st);
+                            self.store_slot_pay(dst, sp);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if handled {
+                        self.jump_next(ip);
+                        self.b.switch_to_block(slow);
+                        self.emit_callout(ip, self.helpers.exec_op, None);
+                    } else {
+                        self.b.ins().jump(slow, &[]);
+                        self.b.switch_to_block(slow);
+                        self.emit_callout(ip, self.helpers.exec_op, None);
+                    }
+                } else {
+                    self.emit_callout(ip, self.helpers.exec_op, None);
+                }
+            }
+            AssignOp => {
+                if op.result.is_unused()
+                    && let Operand::Cv(dst) = op.op1
+                    && matches!(
+                        crate::vm::paths::opcode_from_ext(op.ext),
+                        Add | Sub | Mul | BwAnd | BwOr | BwXor
+                    )
+                {
+                    let slow = self.b.create_block();
+                    let dtag = self.load_slot_tag(dst);
+                    let dst_long = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, dtag, ztag::LONG as i64);
+                    let c1 = self.b.create_block();
+                    self.b.ins().brif(dst_long, c1, &[], slow, &[]);
+                    self.b.switch_to_block(c1);
+                    if let Some(rhs) = self.load_long_or_slow(op.op2, slow) {
+                        let lhs = self.load_slot_pay(dst);
+                        let res = match crate::vm::paths::opcode_from_ext(op.ext) {
+                            Add => {
+                                let (r, of) = self.b.ins().sadd_overflow(lhs, rhs);
+                                let ok_blk = self.b.create_block();
+                                self.b.ins().brif(of, slow, &[], ok_blk, &[]);
+                                self.b.switch_to_block(ok_blk);
+                                r
+                            }
+                            Sub => {
+                                let (r, of) = self.b.ins().ssub_overflow(lhs, rhs);
+                                let ok_blk = self.b.create_block();
+                                self.b.ins().brif(of, slow, &[], ok_blk, &[]);
+                                self.b.switch_to_block(ok_blk);
+                                r
+                            }
+                            Mul => {
+                                let (r, of) = self.b.ins().smul_overflow(lhs, rhs);
+                                let ok_blk = self.b.create_block();
+                                self.b.ins().brif(of, slow, &[], ok_blk, &[]);
+                                self.b.switch_to_block(ok_blk);
+                                r
+                            }
+                            BwAnd => self.b.ins().band(lhs, rhs),
+                            BwOr => self.b.ins().bor(lhs, rhs),
+                            BwXor => self.b.ins().bxor(lhs, rhs),
+                            _ => unreachable!(),
+                        };
+                        self.clear_tmp_if_tmp(op.op2);
+                        self.store_slot_pay(dst, res);
+                        self.jump_next(ip);
+                        self.b.switch_to_block(slow);
+                        self.emit_callout(ip, self.helpers.exec_op, None);
+                    } else {
+                        self.b.ins().jump(slow, &[]);
+                        self.b.switch_to_block(slow);
+                        self.emit_callout(ip, self.helpers.exec_op, None);
+                    }
+                } else {
+                    self.emit_callout(ip, self.helpers.exec_op, None);
+                }
+            }
+            PreInc | PreDec | PostInc | PostDec => {
+                if let Operand::Cv(s) = op.op1
+                    && op.result != op.op1
+                {
+                    let slow = self.b.create_block();
+                    self.guard_dst_plain(op.result, slow);
+                    let tag = self.load_slot_tag(s);
+                    let is_long = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, tag, ztag::LONG as i64);
+                    let c1 = self.b.create_block();
+                    self.b.ins().brif(is_long, c1, &[], slow, &[]);
+                    self.b.switch_to_block(c1);
+                    let old = self.load_slot_pay(s);
+                    let one = self.b.ins().iconst(types::I64, 1);
+                    let (new, of) = if matches!(op.code, PreInc | PostInc) {
+                        self.b.ins().sadd_overflow(old, one)
+                    } else {
+                        self.b.ins().ssub_overflow(old, one)
+                    };
+                    let ok_blk = self.b.create_block();
+                    self.b.ins().brif(of, slow, &[], ok_blk, &[]);
+                    self.b.switch_to_block(ok_blk);
+                    self.store_slot_pay(s, new);
+                    if let Operand::Cv(d) | Operand::Tmp(d) = op.result {
+                        let out = if matches!(op.code, PreInc | PreDec) {
+                            new
+                        } else {
+                            old
+                        };
+                        self.store_slot_long(d, out);
+                    }
+                    self.jump_next(ip);
+
+                    self.b.switch_to_block(slow);
+                    self.emit_callout(ip, self.helpers.exec_op, None);
+                } else {
+                    self.emit_callout(ip, self.helpers.exec_op, None);
+                }
+            }
+            QmAssign => {
+                if let Operand::Cv(dst) | Operand::Tmp(dst) = op.result {
+                    let slow = self.b.create_block();
+                    self.guard_dst_plain(op.result, slow);
+                    let handled = match op.op1 {
+                        Operand::Const(c) => match self.oa.literals.get(c as usize) {
+                            Some(Zval::Null) => {
+                                let t = self.b.ins().iconst(types::I8, ztag::NULL as i64);
+                                self.store_slot_tag(dst, t);
+                                true
+                            }
+                            Some(Zval::Bool(bv)) => {
+                                let b8 = self.b.ins().iconst(types::I8, *bv as i64);
+                                self.store_slot_bool(dst, b8);
+                                true
+                            }
+                            Some(Zval::Long(n)) => {
+                                let v = self.b.ins().iconst(types::I64, *n);
+                                self.store_slot_long(dst, v);
+                                true
+                            }
+                            Some(Zval::Double(d)) => {
+                                let t = self.b.ins().iconst(types::I8, ztag::DOUBLE as i64);
+                                let p = self.b.ins().iconst(types::I64, d.to_bits() as i64);
+                                self.store_slot_tag(dst, t);
+                                self.store_slot_pay(dst, p);
+                                true
+                            }
+                            _ => false,
+                        },
+                        Operand::Tmp(src) => {
+                            let st = self.load_slot_tag(src);
+                            let not_undef =
+                                self.b
+                                    .ins()
+                                    .icmp_imm_s(IntCC::NotEqual, st, ztag::UNDEF as i64);
+                            let not_ref =
+                                self.b
+                                    .ins()
+                                    .icmp_imm_s(IntCC::NotEqual, st, ztag::REF as i64);
+                            let ok = self.b.ins().band(not_undef, not_ref);
+                            let move_blk = self.b.create_block();
+                            self.b.ins().brif(ok, move_blk, &[], slow, &[]);
+                            self.b.switch_to_block(move_blk);
+                            let sp = self.load_slot_pay(src);
+                            self.store_slot_tag(dst, st);
+                            self.store_slot_pay(dst, sp);
+                            if src != dst {
+                                let undef = self.b.ins().iconst(types::I8, ztag::UNDEF as i64);
+                                self.store_slot_tag(src, undef);
+                            }
+                            true
+                        }
+                        Operand::Cv(src) => {
+                            let st = self.load_slot_tag(src);
+                            let ge_null = self.b.ins().icmp_imm_s(
+                                IntCC::UnsignedGreaterThanOrEqual,
+                                st,
+                                ztag::NULL as i64,
+                            );
+                            let le_dbl = self.b.ins().icmp_imm_s(
+                                IntCC::UnsignedLessThanOrEqual,
+                                st,
+                                ztag::DOUBLE as i64,
+                            );
+                            let ok = self.b.ins().band(ge_null, le_dbl);
+                            let copy_blk = self.b.create_block();
+                            self.b.ins().brif(ok, copy_blk, &[], slow, &[]);
+                            self.b.switch_to_block(copy_blk);
+                            let sp = self.load_slot_pay(src);
+                            self.store_slot_tag(dst, st);
+                            self.store_slot_pay(dst, sp);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if handled {
+                        self.jump_next(ip);
+                        self.b.switch_to_block(slow);
+                        self.emit_callout(ip, self.helpers.exec_op, None);
+                    } else {
+                        self.b.ins().jump(slow, &[]);
+                        self.b.switch_to_block(slow);
+                        self.emit_callout(ip, self.helpers.exec_op, None);
+                    }
+                } else {
+                    self.emit_callout(ip, self.helpers.exec_op, None);
+                }
+            }
+            Add | Sub | Mul | Mod | BwAnd | BwOr | BwXor | IsEqual | IsNotEqual | IsSmaller
+            | IsSmallerOrEqual | Spaceship => {
+                if let Operand::Cv(dst) | Operand::Tmp(dst) = op.result {
+                    let slow = self.b.create_block();
+                    self.guard_dst_plain(op.result, slow);
+                    if let (Some(lhs), Some(rhs)) = (
+                        self.load_long_or_slow(op.op1, slow),
+                        self.load_long_or_slow(op.op2, slow),
+                    ) {
+                        match op.code {
+                            Add | Sub | Mul => {
+                                let (r, of) = match op.code {
+                                    Add => self.b.ins().sadd_overflow(lhs, rhs),
+                                    Sub => self.b.ins().ssub_overflow(lhs, rhs),
+                                    Mul => self.b.ins().smul_overflow(lhs, rhs),
+                                    _ => unreachable!(),
+                                };
+                                let ok_blk = self.b.create_block();
+                                self.b.ins().brif(of, slow, &[], ok_blk, &[]);
+                                self.b.switch_to_block(ok_blk);
+                                self.clear_tmp_if_tmp(op.op1);
+                                self.clear_tmp_if_tmp(op.op2);
+                                self.store_slot_long(dst, r);
+                            }
+                            Mod => {
+                                let is_zero = self.b.ins().icmp_imm_s(IntCC::Equal, rhs, 0);
+                                let is_neg1 = self.b.ins().icmp_imm_s(IntCC::Equal, rhs, -1);
+                                let is_min = self.b.ins().icmp_imm_s(IntCC::Equal, lhs, i64::MIN);
+                                let min_ov = self.b.ins().band(is_neg1, is_min);
+                                let bad = self.b.ins().bor(is_zero, min_ov);
+                                let ok_blk = self.b.create_block();
+                                self.b.ins().brif(bad, slow, &[], ok_blk, &[]);
+                                self.b.switch_to_block(ok_blk);
+                                let r = self.b.ins().srem(lhs, rhs);
+                                self.clear_tmp_if_tmp(op.op1);
+                                self.clear_tmp_if_tmp(op.op2);
+                                self.store_slot_long(dst, r);
+                            }
+                            BwAnd | BwOr | BwXor => {
+                                let r = match op.code {
+                                    BwAnd => self.b.ins().band(lhs, rhs),
+                                    BwOr => self.b.ins().bor(lhs, rhs),
+                                    BwXor => self.b.ins().bxor(lhs, rhs),
+                                    _ => unreachable!(),
+                                };
+                                self.clear_tmp_if_tmp(op.op1);
+                                self.clear_tmp_if_tmp(op.op2);
+                                self.store_slot_long(dst, r);
+                            }
+                            IsEqual | IsNotEqual | IsSmaller | IsSmallerOrEqual => {
+                                let cc = match op.code {
+                                    IsEqual => IntCC::Equal,
+                                    IsNotEqual => IntCC::NotEqual,
+                                    IsSmaller => IntCC::SignedLessThan,
+                                    IsSmallerOrEqual => IntCC::SignedLessThanOrEqual,
+                                    _ => unreachable!(),
+                                };
+                                let b8 = self.b.ins().icmp(cc, lhs, rhs);
+                                self.clear_tmp_if_tmp(op.op1);
+                                self.clear_tmp_if_tmp(op.op2);
+                                self.store_slot_bool(dst, b8);
+                            }
+                            Spaceship => {
+                                let gt = self.b.ins().icmp(IntCC::SignedGreaterThan, lhs, rhs);
+                                let lt = self.b.ins().icmp(IntCC::SignedLessThan, lhs, rhs);
+                                let gt64 = self.b.ins().uextend(types::I64, gt);
+                                let lt64 = self.b.ins().uextend(types::I64, lt);
+                                let r = self.b.ins().isub(gt64, lt64);
+                                self.clear_tmp_if_tmp(op.op1);
+                                self.clear_tmp_if_tmp(op.op2);
+                                self.store_slot_long(dst, r);
+                            }
+                            _ => unreachable!(),
+                        }
+                        self.jump_next(ip);
+                        self.b.switch_to_block(slow);
+                        self.emit_callout(ip, self.helpers.exec_op, None);
+                    } else {
+                        self.b.ins().jump(slow, &[]);
+                        self.b.switch_to_block(slow);
+                        self.emit_callout(ip, self.helpers.exec_op, None);
+                    }
+                } else {
+                    self.emit_callout(ip, self.helpers.exec_op, None);
+                }
+            }
+            IsIdentical | IsNotIdentical | CaseStrict => {
+                self.lower_is_identical(ip, op);
+            }
+            Case => {
+                // `switch ($x) { case 'word': ... }`: for non-numeric string literal
+                // cases against a string, loose `==` equals `===` in PHP 8.
+                if super::analyze::is_non_numeric_str_lit(self.oa, op.op2) {
+                    self.lower_is_identical(ip, op);
+                } else {
+                    self.emit_callout(ip, self.helpers.exec_op, None);
+                }
+            }
+            IssetIsEmptyCv => {
+                if let (Operand::Cv(s), Operand::Cv(d) | Operand::Tmp(d)) = (op.op1, op.result) {
+                    let is_empty = (op.ext & 1) != 0;
+                    let slow = self.b.create_block();
+                    self.guard_dst_plain(op.result, slow);
+                    let tag = self.load_slot_tag(s);
+                    let is_ref = self.b.ins().icmp_imm_s(IntCC::Equal, tag, ztag::REF as i64);
+                    let non_ref = self.b.create_block();
+                    self.b.ins().brif(is_ref, slow, &[], non_ref, &[]);
+                    self.b.switch_to_block(non_ref);
+                    if !is_empty {
+                        // `isset($cv)`: true iff tag >= BOOL (i.e. not Undef, not Null).
+                        let r = self.b.ins().icmp_imm_s(
+                            IntCC::UnsignedGreaterThanOrEqual,
+                            tag,
+                            ztag::BOOL as i64,
+                        );
+                        self.store_slot_bool(d, r);
+                        self.jump_next(ip);
+                    } else {
+                        // `empty($cv)`: fast path for Undef/Null/Bool/Long.
+                        let le_null = self.b.ins().icmp_imm_s(
+                            IntCC::UnsignedLessThanOrEqual,
+                            tag,
+                            ztag::NULL as i64,
+                        );
+                        let empty_true = self.b.create_block();
+                        let check_bl = self.b.create_block();
+                        self.b.ins().brif(le_null, empty_true, &[], check_bl, &[]);
+
+                        self.b.switch_to_block(empty_true);
+                        let t1 = self.b.ins().iconst(types::I8, 1);
+                        self.store_slot_bool(d, t1);
+                        self.jump_next(ip);
+
+                        self.b.switch_to_block(check_bl);
+                        let is_bool = self
+                            .b
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, tag, ztag::BOOL as i64);
+                        let b_blk = self.b.create_block();
+                        let chk_l = self.b.create_block();
+                        self.b.ins().brif(is_bool, b_blk, &[], chk_l, &[]);
+
+                        self.b.switch_to_block(b_blk);
+                        let bp = self.load_slot_bool(s);
+                        let bz = self.b.ins().icmp_imm_s(IntCC::Equal, bp, 0);
+                        self.store_slot_bool(d, bz);
+                        self.jump_next(ip);
+
+                        self.b.switch_to_block(chk_l);
+                        let is_long = self
+                            .b
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, tag, ztag::LONG as i64);
+                        let bl_blk = self.b.create_block();
+                        self.b.ins().brif(is_long, bl_blk, &[], slow, &[]);
+
+                        self.b.switch_to_block(bl_blk);
+                        let pay = self.load_slot_pay(s);
+                        let is_z = self.b.ins().icmp_imm_s(IntCC::Equal, pay, 0);
+                        self.store_slot_bool(d, is_z);
+                        self.jump_next(ip);
+                    }
+                    self.b.switch_to_block(slow);
+                    self.emit_callout(ip, self.helpers.exec_op, None);
+                } else {
+                    self.emit_callout(ip, self.helpers.exec_op, None);
+                }
+            }
+            TypeCheck => {
+                let m = op.ext;
+                let single_tag = if m == mask::NULL {
+                    Some(ztag::NULL)
+                } else if m == mask::BOOL {
+                    Some(ztag::BOOL)
+                } else if m == mask::LONG {
+                    Some(ztag::LONG)
+                } else if m == mask::DOUBLE {
+                    Some(ztag::DOUBLE)
+                } else if m == mask::STRING {
+                    Some(ztag::STR)
+                } else if m == mask::ARRAY {
+                    Some(ztag::ARR)
+                } else if m == mask::OBJECT {
+                    Some(ztag::OBJ)
+                } else {
+                    None
+                };
+                if let (Some(want), Operand::Cv(s), Operand::Cv(d) | Operand::Tmp(d)) =
+                    (single_tag, op.op1, op.result)
+                {
+                    let slow = self.b.create_block();
+                    self.guard_dst_plain(op.result, slow);
+                    let tag = self.load_slot_tag(s);
+                    let not_undef =
+                        self.b
+                            .ins()
+                            .icmp_imm_s(IntCC::NotEqual, tag, ztag::UNDEF as i64);
+                    let not_ref = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::NotEqual, tag, ztag::REF as i64);
+                    let ok = self.b.ins().band(not_undef, not_ref);
+                    let fast = self.b.create_block();
+                    self.b.ins().brif(ok, fast, &[], slow, &[]);
+                    self.b.switch_to_block(fast);
+                    let matched = self.b.ins().icmp_imm_s(IntCC::Equal, tag, want as i64);
+                    self.store_slot_bool(d, matched);
+                    self.jump_next(ip);
+
+                    self.b.switch_to_block(slow);
+                    self.emit_callout(ip, self.helpers.exec_op, None);
+                } else {
+                    self.emit_callout(ip, self.helpers.exec_op, None);
+                }
+            }
+            SendVal | SendVarEx => {
+                self.emit_callout(ip, self.helpers.send_val, None);
+            }
+            DoFcall => {
+                self.emit_callout(ip, self.helpers.do_fcall, None);
+            }
+            Recv | RecvInit | RecvVariadic => {
+                self.emit_callout(ip, self.helpers.recv, None);
+            }
+            VerifyReturnType => {
+                self.emit_callout(ip, self.helpers.verify_ret, None);
+            }
+            Return | ReturnByRef => {
+                let ip_val = self.b.ins().iconst(types::I32, ip as i64);
+                let _ = self.b.ins().call(
+                    self.helpers.ret,
+                    &[self.vm_ptr, self.fi_val, self.oa_ptr, ip_val],
+                );
+                self.b.ins().jump(self.exit_block, &[]);
+            }
+            Coalesce => {
+                if let (Operand::Cv(s) | Operand::Tmp(s), Operand::Cv(d) | Operand::Tmp(d)) =
+                    (op.op1, op.result)
+                {
+                    let slow = self.b.create_block();
+                    self.guard_dst_plain(op.result, slow);
+                    let tag = self.load_slot_tag(s);
+                    // Undef or Null -> fall through to RHS without jumping.
+                    let is_nullish = self.b.ins().icmp_imm_s(
+                        IntCC::UnsignedLessThanOrEqual,
+                        tag,
+                        ztag::NULL as i64,
+                    );
+                    let null_blk = self.b.create_block();
+                    let non_null_blk = self.b.create_block();
+                    self.b
+                        .ins()
+                        .brif(is_nullish, null_blk, &[], non_null_blk, &[]);
+
+                    self.b.switch_to_block(null_blk);
+                    self.clear_tmp_if_tmp(op.op1);
+                    self.jump_next(ip);
+
+                    self.b.switch_to_block(non_null_blk);
+                    let ok = if matches!(op.op1, Operand::Tmp(_)) {
+                        // Any non-Ref Tmp can be moved zero-copy to `dst`!
+                        self.b
+                            .ins()
+                            .icmp_imm_s(IntCC::NotEqual, tag, ztag::REF as i64)
+                    } else {
+                        // Plain scalar Cv (Bool/Long/Double) copies directly with zero Rc touch.
+                        self.b.ins().icmp_imm_s(
+                            IntCC::UnsignedLessThanOrEqual,
+                            tag,
+                            ztag::DOUBLE as i64,
+                        )
+                    };
+                    let take_blk = self.b.create_block();
+                    self.b.ins().brif(ok, take_blk, &[], slow, &[]);
+                    self.b.switch_to_block(take_blk);
+                    let pay = self.load_slot_pay(s);
+                    self.store_slot_tag(d, tag);
+                    self.store_slot_pay(d, pay);
+                    if let Operand::Tmp(ts) = op.op1
+                        && ts != d
+                    {
+                        let undef = self.b.ins().iconst(types::I8, ztag::UNDEF as i64);
+                        self.store_slot_tag(ts, undef);
+                    }
+                    self.jump_to(ip, op.jmp as usize);
+
+                    self.b.switch_to_block(slow);
+                    self.emit_callout(ip, self.helpers.exec_op, Some(op.jmp as usize));
+                } else {
+                    self.emit_callout(ip, self.helpers.exec_op, Some(op.jmp as usize));
+                }
+            }
+            FeResetR | FeResetRw | FeFetchR | FeFetchRw | JmpSet | JmpNull | FastCall => {
+                self.emit_callout(ip, self.helpers.exec_op, Some(op.jmp as usize));
+            }
+            _ => {
+                self.emit_callout(ip, self.helpers.exec_op, None);
+            }
+        }
+    }
+
+    fn lower_is_identical(&mut self, ip: usize, op: &Op) {
+        let (Operand::Cv(dst) | Operand::Tmp(dst)) = op.result else {
+            self.emit_callout(ip, self.helpers.exec_op, None);
+            return;
+        };
+        let is_not = op.code == Opcode::IsNotIdentical;
+        let slow = self.b.create_block();
+        self.guard_dst_plain(op.result, slow);
+
+        // Load `(tag, pay)` for an operand; branches to `slow` if Undef/Ref or non-plain Tmp.
+        let load_operand =
+            |this: &mut Self, o: Operand, slow_blk: Block| -> Option<(Value, Value)> {
+                match o {
+                    Operand::Const(c) => match this.oa.literals.get(c as usize)? {
+                        Zval::Null => Some((
+                            this.b.ins().iconst(types::I8, ztag::NULL as i64),
+                            this.b.ins().iconst(types::I64, 0),
+                        )),
+                        Zval::Bool(bv) => Some((
+                            this.b.ins().iconst(types::I8, ztag::BOOL as i64),
+                            this.b.ins().iconst(types::I64, *bv as i64),
+                        )),
+                        Zval::Long(n) => Some((
+                            this.b.ins().iconst(types::I8, ztag::LONG as i64),
+                            this.b.ins().iconst(types::I64, *n),
+                        )),
+                        Zval::Double(d) => Some((
+                            this.b.ins().iconst(types::I8, ztag::DOUBLE as i64),
+                            this.b.ins().iconst(types::I64, d.to_bits() as i64),
+                        )),
+                        Zval::Str(_) => {
+                            let off = (c as i32) * 16 + 8;
+                            let tag = this.b.ins().iconst(types::I8, ztag::STR as i64);
+                            let pay = this.b.ins().load(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                this.lits_ptr,
+                                off,
+                            );
+                            Some((tag, pay))
+                        }
+                        _ => None,
+                    },
+                    Operand::Cv(s) => {
+                        let tag = this.load_slot_tag(s);
+                        let not_undef =
+                            this.b
+                                .ins()
+                                .icmp_imm_s(IntCC::NotEqual, tag, ztag::UNDEF as i64);
+                        let not_ref =
+                            this.b
+                                .ins()
+                                .icmp_imm_s(IntCC::NotEqual, tag, ztag::REF as i64);
+                        let ok = this.b.ins().band(not_undef, not_ref);
+                        let c = this.b.create_block();
+                        this.b.ins().brif(ok, c, &[], slow_blk, &[]);
+                        this.b.switch_to_block(c);
+                        let pay = this.load_slot_pay(s);
+                        Some((tag, pay))
+                    }
+                    Operand::Tmp(s) => {
+                        let tag = this.load_slot_tag(s);
+                        let ge_null = this.b.ins().icmp_imm_s(
+                            IntCC::UnsignedGreaterThanOrEqual,
+                            tag,
+                            ztag::NULL as i64,
+                        );
+                        let le_dbl = this.b.ins().icmp_imm_s(
+                            IntCC::UnsignedLessThanOrEqual,
+                            tag,
+                            ztag::DOUBLE as i64,
+                        );
+                        let ok = this.b.ins().band(ge_null, le_dbl);
+                        let c = this.b.create_block();
+                        this.b.ins().brif(ok, c, &[], slow_blk, &[]);
+                        this.b.switch_to_block(c);
+                        let pay = this.load_slot_pay(s);
+                        Some((tag, pay))
+                    }
+                    _ => None,
+                }
+            };
+
+        let Some((t1, p1)) = load_operand(self, op.op1, slow) else {
+            self.b.ins().jump(slow, &[]);
+            self.b.switch_to_block(slow);
+            self.emit_callout(ip, self.helpers.exec_op, None);
+            return;
+        };
+        let Some((t2, p2)) = load_operand(self, op.op2, slow) else {
+            self.b.ins().jump(slow, &[]);
+            self.b.switch_to_block(slow);
+            self.emit_callout(ip, self.helpers.exec_op, None);
+            return;
+        };
+
+        let done_blk = self.b.create_block();
+        self.b.append_block_param(done_blk, types::I8);
+
+        let same_tag = self.b.ins().icmp(IntCC::Equal, t1, t2);
+        let same_blk = self.b.create_block();
+        let diff_blk = self.b.create_block();
+        self.b.ins().brif(same_tag, same_blk, &[], diff_blk, &[]);
+
+        // Different tags: never identical for `===`/`!==`/`match`; for loose
+        // `switch` `Case`, fall back to VM (e.g. `true == 'word'`, `Stringable`).
+        self.b.switch_to_block(diff_blk);
+        if op.code == Opcode::Case {
+            self.b.ins().jump(slow, &[]);
+        } else {
+            let z0 = self.b.ins().iconst(types::I8, 0);
+            self.b.ins().jump(done_blk, &[z0.into()]);
+        }
+
+        // Same tag: handle Null, Bool, Long, Obj, Double, Str; fallback for Arr/Resource.
+        self.b.switch_to_block(same_blk);
+        let is_null = self.b.ins().icmp_imm_s(IntCC::Equal, t1, ztag::NULL as i64);
+        let null_blk = self.b.create_block();
+        let chk_int_obj = self.b.create_block();
+        self.b.ins().brif(is_null, null_blk, &[], chk_int_obj, &[]);
+
+        self.b.switch_to_block(null_blk);
+        let z1 = self.b.ins().iconst(types::I8, 1);
+        self.b.ins().jump(done_blk, &[z1.into()]);
+
+        self.b.switch_to_block(chk_int_obj);
+        let is_bool = self.b.ins().icmp_imm_s(IntCC::Equal, t1, ztag::BOOL as i64);
+        let bool_blk = self.b.create_block();
+        let chk_lo = self.b.create_block();
+        self.b.ins().brif(is_bool, bool_blk, &[], chk_lo, &[]);
+
+        self.b.switch_to_block(bool_blk);
+        let b1 = self.b.ins().band_imm_s(p1, 0xff);
+        let b2 = self.b.ins().band_imm_s(p2, 0xff);
+        let beq = self.b.ins().icmp(IntCC::Equal, b1, b2);
+        self.b.ins().jump(done_blk, &[beq.into()]);
+
+        self.b.switch_to_block(chk_lo);
+        let is_long = self.b.ins().icmp_imm_s(IntCC::Equal, t1, ztag::LONG as i64);
+        let is_obj = self.b.ins().icmp_imm_s(IntCC::Equal, t1, ztag::OBJ as i64);
+        let fast_eq = self.b.ins().bor(is_long, is_obj);
+        let eq_blk = self.b.create_block();
+        let chk_str = self.b.create_block();
+        self.b.ins().brif(fast_eq, eq_blk, &[], chk_str, &[]);
+
+        self.b.switch_to_block(eq_blk);
+        let eq = self.b.ins().icmp(IntCC::Equal, p1, p2);
+        self.b.ins().jump(done_blk, &[eq.into()]);
+
+        self.b.switch_to_block(chk_str);
+        let is_str = self.b.ins().icmp_imm_s(IntCC::Equal, t1, ztag::STR as i64);
+        let str_blk = self.b.create_block();
+        let chk_dbl = self.b.create_block();
+        self.b.ins().brif(is_str, str_blk, &[], chk_dbl, &[]);
+
+        self.b.switch_to_block(str_blk);
+        let mask_ptr = self.b.ins().iconst(types::I64, !3i64);
+        let s1 = self.b.ins().band(p1, mask_ptr);
+        let s2 = self.b.ins().band(p2, mask_ptr);
+        let ptr_same = self.b.ins().icmp(IntCC::Equal, s1, s2);
+        let str_eq_true = self.b.create_block();
+        let str_eq_call = self.b.create_block();
+        self.b
+            .ins()
+            .brif(ptr_same, str_eq_true, &[], str_eq_call, &[]);
+
+        self.b.switch_to_block(str_eq_true);
+        let o1 = self.b.ins().iconst(types::I8, 1);
+        self.b.ins().jump(done_blk, &[o1.into()]);
+
+        self.b.switch_to_block(str_eq_call);
+        let call = self.b.ins().call(self.helpers.str_eq, &[s1, s2]);
+        let seq = self.b.inst_results(call)[0];
+        self.b.ins().jump(done_blk, &[seq.into()]);
+
+        self.b.switch_to_block(chk_dbl);
+        let is_dbl = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, t1, ztag::DOUBLE as i64);
+        let dbl_blk = self.b.create_block();
+        self.b.ins().brif(is_dbl, dbl_blk, &[], slow, &[]);
+
+        self.b.switch_to_block(dbl_blk);
+        let f1 = self.b.ins().bitcast(types::F64, MemFlagsData::new(), p1);
+        let f2 = self.b.ins().bitcast(types::F64, MemFlagsData::new(), p2);
+        let feq = self.b.ins().fcmp(FloatCC::Equal, f1, f2);
+        self.b.ins().jump(done_blk, &[feq.into()]);
+
+        self.b.switch_to_block(done_blk);
+        let same = self.b.block_params(done_blk)[0];
+        let res = if is_not {
+            let one = self.b.ins().iconst(types::I8, 1);
+            self.b.ins().bxor(same, one)
+        } else {
+            same
+        };
+        // `Case`/`CaseStrict` keep their switch/match scrutinee (`op.op1`) alive for subsequent arms.
+        if !matches!(op.code, Opcode::Case | Opcode::CaseStrict) {
+            self.clear_tmp_if_tmp(op.op1);
+        }
+        self.clear_tmp_if_tmp(op.op2);
+        self.store_slot_bool(dst, res);
+        self.jump_next(ip);
+
+        self.b.switch_to_block(slow);
+        self.emit_callout(ip, self.helpers.exec_op, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::zval::{ZStr, Zval, ztag};
+
+    #[test]
+    fn zval_repr_c_layout_matches_hybrid_jit_assumptions() {
+        assert_eq!(std::mem::size_of::<Zval>(), 16);
+        assert_eq!(std::mem::align_of::<Zval>(), 8);
+
+        let inspect = |v: &Zval| -> (u8, u64) {
+            let p = v as *const Zval as *const u8;
+            unsafe {
+                let tag = *p;
+                let pay = *(p.add(8) as *const u64);
+                (tag, pay)
+            }
+        };
+
+        assert_eq!(inspect(&Zval::Undef).0, ztag::UNDEF);
+        assert_eq!(inspect(&Zval::Null).0, ztag::NULL);
+
+        let b_true = Zval::Bool(true);
+        let (bt, bp) = inspect(&b_true);
+        assert_eq!(bt, ztag::BOOL);
+        assert_eq!(bp & 0xff, 1);
+
+        let b_false = Zval::Bool(false);
+        let (ft, fp) = inspect(&b_false);
+        assert_eq!(ft, ztag::BOOL);
+        assert_eq!(fp & 0xff, 0);
+
+        let l = Zval::Long(0x1122_3344_5566_7788_i64);
+        assert_eq!(inspect(&l), (ztag::LONG, 0x1122_3344_5566_7788_u64));
+
+        let d = Zval::Double(3.5);
+        assert_eq!(inspect(&d), (ztag::DOUBLE, 3.5_f64.to_bits()));
+
+        let s = ZStr::from_slice(b"hello");
+        let expected_ptr = s.as_vec_ptr() as usize as u64;
+        let zv_s = Zval::Str(s);
+        let (st, sp) = inspect(&zv_s);
+        assert_eq!(st, ztag::STR);
+        assert_eq!(sp & !3u64, expected_ptr);
+    }
+}

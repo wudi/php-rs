@@ -13,9 +13,13 @@ use crate::zval::{ZStr, Zval};
 
 use super::{
     CompiledFunc, CompiledLoop, DEOPT_BREAKER_MIN_DEOPTS, DEOPT_BREAKER_RATIO, FUNC_JIT_THRESHOLD,
-    FuncSpecEntry, FuncSpecState, JitCtx, JitIterBuf, JitRuntime, LOOP_OSR_THRESHOLD,
-    LoopCacheEntry, LoopJitState, MAX_FUNC_SPECIALIZATIONS, MAX_JIT_SLOTS, STATUS_DEOPT,
-    STATUS_FALLBACK_ENTRY, STATUS_OK, ScopedStrPool, ValTy,
+    FuncSpecEntry, FuncSpecState, HybridJitState, JitCtx, JitIterBuf, JitRuntime,
+    LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_FUNC_SPECIALIZATIONS, MAX_JIT_SLOTS,
+    STATUS_DEOPT, STATUS_FALLBACK_ENTRY, STATUS_OK, ScopedStrPool, ValTy,
+    hybrid::{
+        HYBRID_JIT_THRESHOLD, HYBRID_LOOP_FUNC_THRESHOLD, HYBRID_MAX_OPS, HYBRID_MIN_OPS,
+        HybridEntryFn, is_hybrid_profitable,
+    },
 };
 
 /// Cap native recursive JIT call depth so deep/infinite recursion bails out
@@ -33,6 +37,96 @@ impl Vm {
             self.jit_runtime = Some(Box::new(rt));
         }
         self.jit_runtime.as_deref_mut()
+    }
+
+    /// Attempt Tier-11 Hybrid JIT execution for a non-generator frame in `Vm::run_ops`.
+    /// Returns `true` if Hybrid JIT ran the frame until an exit/push/return/exception.
+    pub(crate) fn try_jit_hybrid(
+        &mut self,
+        fi: usize,
+        oa: &Rc<OpArray>,
+        force_compile: bool,
+    ) -> bool {
+        if oa.is_generator
+            || oa.ops.len() < HYBRID_MIN_OPS
+            || oa.ops.len() > HYBRID_MAX_OPS
+            || self.const_expr_loc.is_some()
+            || self.main_finished
+            || self.delayed_oom.is_some()
+            || self.frames[fi].flags & (fflags::MAIN | fflags::ATTACHED) != 0
+        {
+            return false;
+        }
+
+        let mut entry_fn: Option<HybridEntryFn> = None;
+        let mut should_compile = false;
+        let mut oa_fp = 0u64;
+        {
+            let mut jit = oa.jit.borrow_mut();
+            jit.ensure_vm(self.jit_vm_id);
+            match &jit.hybrid {
+                HybridJitState::Compiled(c) => entry_fn = Some(c.entry_fn),
+                HybridJitState::Unsupported => return false,
+                HybridJitState::Unprofiled => {
+                    let has_loop = jit.op_array_has_backedge(oa);
+                    let threshold = if has_loop {
+                        HYBRID_LOOP_FUNC_THRESHOLD
+                    } else {
+                        HYBRID_JIT_THRESHOLD
+                    };
+                    if force_compile || {
+                        jit.hybrid_hits = jit.hybrid_hits.saturating_add(1);
+                        jit.hybrid_hits >= threshold
+                    } {
+                        if !is_hybrid_profitable(oa) {
+                            jit.hybrid = HybridJitState::Unsupported;
+                            return false;
+                        }
+                        should_compile = true;
+                        oa_fp = jit.fingerprint(oa);
+                    } else {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        if should_compile {
+            let _pause = crate::mem::pause();
+            let res = self
+                .ensure_jit_runtime()
+                .and_then(|rt| rt.compile_or_get_hybrid(oa, oa_fp));
+            let mut jit = oa.jit.borrow_mut();
+            match res {
+                Some(c) => {
+                    entry_fn = Some(c.entry_fn);
+                    jit.hybrid = HybridJitState::Compiled(c);
+                }
+                None => {
+                    jit.hybrid = HybridJitState::Unsupported;
+                    return false;
+                }
+            }
+        }
+
+        let Some(f) = entry_fn else {
+            return false;
+        };
+        if let Some(rt) = self.jit_runtime.as_deref_mut() {
+            rt.stats.hybrid_entries += 1;
+        }
+        let entry_ip = self.frames[fi].ip;
+        let slots_ptr = self.frames[fi].slots.as_mut_ptr();
+        let lits_ptr = oa.literals.as_ptr();
+        let oa_ptr: *const OpArray = &**oa;
+        let vm_ptr: *mut Vm = self;
+        // SAFETY: `slots_ptr` points to `Frame::slots` whose Vec allocation is fixed-size
+        // (`oa.num_slots`) and never reallocates while frame `fi` is live; `oa` is pinned
+        // by our caller `run_ops`, keeping `oa.jit` (and `f`'s code owner) alive across the call.
+        unsafe {
+            f(vm_ptr, fi, slots_ptr, lits_ptr, oa_ptr, entry_ip);
+        }
+        true
     }
 
     /// Attempt Loop-Region OSR on a taken backward jump (`backedge_ip -> header_ip`).
@@ -126,7 +220,8 @@ impl Vm {
                     }
                     None => {
                         entry.state = LoopJitState::Unsupported;
-                        return false;
+                        drop(jit);
+                        return self.try_jit_hybrid(fi, oa, true);
                     }
                 }
             }

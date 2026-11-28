@@ -641,6 +641,9 @@ pub struct Vm {
     /// buffers to eliminate per-call `malloc`/`realloc`/`free` churn.
     pub(crate) zval_buf_pool: Vec<Vec<Zval>>,
     pub(crate) call_vec_pool: Vec<Vec<Call>>,
+    /// Cached raw pointer to this thread's `mem::COUNTERS[VM_PENDING_I]` cell
+    /// so hot VM / Hybrid JIT helpers check dtors+overflow with zero TLS lookups.
+    pub(crate) pending_cell: *const std::cell::Cell<usize>,
 }
 
 pub(crate) struct Env<'a> {
@@ -952,6 +955,7 @@ impl Vm {
             jit_runtime: None,
             zval_buf_pool: (0..32).map(|_| Vec::with_capacity(16)).collect(),
             call_vec_pool: (0..16).map(|_| Vec::with_capacity(4)).collect(),
+            pending_cell: crate::mem::vm_pending_cell_ptr(),
         };
         // zend_reset_lc_ctype_locale(): process-global, so once per process,
         // not once per Vm. macOS's setlocale mutates shared libc state and

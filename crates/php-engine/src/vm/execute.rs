@@ -218,6 +218,11 @@ impl Vm {
     }
 
     fn run_ops(&mut self, fi: usize, oa: &Rc<OpArray>) {
+        // Tier-11 Hybrid JIT: enter native multi-entry code directly for hot mixed/OOP frames.
+        #[cfg(feature = "jit")]
+        if self.jit_enabled && self.try_jit_hybrid(fi, oa, false) {
+            return;
+        }
         let ops = &oa.ops;
         // Hoist TLS address and interrupt flag pointer once per frame so the
         // hot opcode loop never calls `_tlv_get_addr` per instruction.
@@ -674,7 +679,7 @@ impl Vm {
     // ---- dispatch ---------------------------------------------------------------------------------
 
     #[inline(always)]
-    fn dispatch(&mut self, fi: usize, op: &Op, ip: usize) {
+    pub(crate) fn dispatch(&mut self, fi: usize, op: &Op, ip: usize) {
         use Opcode::*;
         match op.code {
             Nop => {}

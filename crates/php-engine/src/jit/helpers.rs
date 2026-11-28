@@ -179,6 +179,8 @@ pub fn register_symbols(builder: &mut JITBuilder) {
         "phprs_jit_substr_count",
         phprs_jit_substr_count as *const u8,
     );
+    // Tier-11 Hybrid JIT VM callouts
+    super::hybrid::register_symbols(builder);
 }
 
 #[inline]

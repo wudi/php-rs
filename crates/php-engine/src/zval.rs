@@ -352,21 +352,38 @@ impl ZRef {
     }
 }
 
+/// Explicit discriminant byte tags for `#[repr(C, u8)] enum Zval`, read
+/// directly by the Cranelift Tier-11 Hybrid JIT at byte offset 0 of each slot
+/// (with payload at byte offset 8, total size 16 bytes).
+pub mod ztag {
+    pub const UNDEF: u8 = 0;
+    pub const NULL: u8 = 1;
+    pub const BOOL: u8 = 2;
+    pub const LONG: u8 = 3;
+    pub const DOUBLE: u8 = 4;
+    pub const STR: u8 = 5;
+    pub const ARR: u8 = 6;
+    pub const OBJ: u8 = 7;
+    pub const REF: u8 = 8;
+    pub const RESOURCE: u8 = 9;
+}
+
 /// The PHP value (`zval`). `Undef` marks unset CVs, holes and uninitialized
 /// typed properties, exactly like `IS_UNDEF`.
+#[repr(C, u8)]
 #[derive(Clone, Default)]
 pub enum Zval {
     #[default]
-    Undef,
-    Null,
-    Bool(bool),
-    Long(i64),
-    Double(f64),
-    Str(ZStr),
-    Arr(Rc<ZArray>),
-    Obj(ZObj),
-    Ref(ZRef),
-    Resource(Rc<Resource>),
+    Undef = ztag::UNDEF,
+    Null = ztag::NULL,
+    Bool(bool) = ztag::BOOL,
+    Long(i64) = ztag::LONG,
+    Double(f64) = ztag::DOUBLE,
+    Str(ZStr) = ztag::STR,
+    Arr(Rc<ZArray>) = ztag::ARR,
+    Obj(ZObj) = ztag::OBJ,
+    Ref(ZRef) = ztag::REF,
+    Resource(Rc<Resource>) = ztag::RESOURCE,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -374,6 +391,7 @@ const _: () = {
     assert!(std::mem::size_of::<ZStr>() == 8);
     assert!(std::mem::size_of::<Option<ZStr>>() == 8);
     assert!(std::mem::size_of::<Zval>() == 16);
+    assert!(std::mem::align_of::<Zval>() == 8);
 };
 
 /// `IS_*` type codes, for `zend_get_type_by_const` style dispatch.
