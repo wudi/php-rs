@@ -3,6 +3,8 @@
 //! defaults, static initializers, attribute arguments. Names are resolved
 //! at compile time; evaluation happens in `vm::consteval`.
 
+#![forbid(unsafe_code)]
+
 use std::rc::Rc;
 
 use php_ast::{BinOp, CastKind};

@@ -1,6 +1,8 @@
 //! Functions (`zend_function`): user op arrays and builtin handlers, with
 //! their arginfo.
 
+#![forbid(unsafe_code)]
+
 use crate::args::Arguments as CallArgs;
 use std::rc::Rc;
 

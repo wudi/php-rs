@@ -1,5 +1,7 @@
 //! Opcodes and op arrays (`zend_vm_opcodes.h`, `zend_compile.h`).
 
+#![forbid(unsafe_code)]
+
 use std::rc::Rc;
 
 use crate::constexpr::CExpr;

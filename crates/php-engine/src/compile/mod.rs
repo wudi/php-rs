@@ -5,6 +5,8 @@
 //! container fetch ops (`PathBegin`/`PathDim`/`PathObj`) and the final
 //! write op.
 
+#![forbid(unsafe_code)]
+
 mod cexpr;
 mod class;
 pub mod export;

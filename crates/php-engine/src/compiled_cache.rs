@@ -6,6 +6,8 @@
 //! Unsupported environments/values and anonymous-class RTD allocation use the
 //! original compiler. Source reads and encoding diagnostics happen before here.
 
+#![forbid(unsafe_code)]
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
