@@ -1,4 +1,4 @@
-//! Checked execution for straight-line compiled integer PHP functions.
+//! Checked execution for compiled integer PHP leaf functions.
 
 #![forbid(unsafe_code)]
 
@@ -7,6 +7,7 @@ use crate::opcode::{OpArray, Opcode, Operand};
 use crate::zval::Zval;
 
 const INTEGER: ValTy = ValTy::Scalar(ScalarTy::Int);
+const BOOLEAN: ValTy = ValTy::Scalar(ScalarTy::Bool);
 
 #[derive(Clone, Copy)]
 enum Word {
@@ -15,13 +16,14 @@ enum Word {
 }
 
 impl Word {
-    fn from_operand(oa: &OpArray, plan: &FuncPlan, operand: Operand) -> Option<Self> {
+    fn from_operand(oa: &OpArray, plan: &FuncPlan, operand: Operand, ty: ValTy) -> Option<Self> {
         match operand {
-            Operand::Const(index) => match oa.literals.get(index as usize)? {
-                Zval::Long(value) => Some(Self::Literal(*value)),
+            Operand::Const(index) => match (oa.literals.get(index as usize)?, ty) {
+                (Zval::Long(value), INTEGER) => Some(Self::Literal(*value)),
+                (Zval::Bool(value), BOOLEAN) => Some(Self::Literal(i64::from(*value))),
                 _ => None,
             },
-            _ => Some(Self::Slot(slot(plan, operand)?)),
+            _ => Some(Self::Slot(slot(plan, operand, ty)?)),
         }
     }
 
@@ -33,12 +35,12 @@ impl Word {
     }
 }
 
-fn slot(plan: &FuncPlan, operand: Operand) -> Option<usize> {
+fn slot(plan: &FuncPlan, operand: Operand, ty: ValTy) -> Option<usize> {
     let (Operand::Cv(php_slot) | Operand::Tmp(php_slot)) = operand else {
         return None;
     };
     let &index = plan.slot_index.get(&php_slot)?;
-    (index < MAX_JIT_SLOTS && plan.slots.get(index) == Some(&(php_slot, INTEGER))).then_some(index)
+    (index < MAX_JIT_SLOTS && plan.slots.get(index) == Some(&(php_slot, ty))).then_some(index)
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +61,25 @@ impl Arithmetic {
 }
 
 #[derive(Clone, Copy)]
+enum Comparison {
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+}
+
+impl Comparison {
+    fn apply(self, left: i64, right: i64) -> bool {
+        match self {
+            Self::Equal => left == right,
+            Self::NotEqual => left != right,
+            Self::Less => left < right,
+            Self::LessOrEqual => left <= right,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Step {
     Assign {
         target: usize,
@@ -72,20 +93,118 @@ enum Step {
         right: Word,
         resume_ip: u32,
     },
+    Compare {
+        target: usize,
+        condition: Comparison,
+        left: Word,
+        right: Word,
+    },
 }
 
-pub(super) struct Function {
+fn steps(oa: &OpArray, plan: &FuncPlan, ips: &[usize]) -> Option<Vec<Step>> {
+    let read = |operand| Word::from_operand(oa, plan, operand, INTEGER);
+    let mut steps = Vec::with_capacity(ips.len());
+    for &ip in ips {
+        let op = oa.ops.get(ip)?;
+        let step = match op.code {
+            Opcode::Nop | Opcode::Free | Opcode::Recv | Opcode::RecvInit => continue,
+            Opcode::Assign => Step::Assign {
+                target: slot(plan, op.op1, INTEGER)?,
+                result: if op.result.is_unused() {
+                    None
+                } else {
+                    Some(slot(plan, op.result, INTEGER)?)
+                },
+                source: read(op.op2)?,
+            },
+            Opcode::IsEqual | Opcode::IsNotEqual | Opcode::IsSmaller | Opcode::IsSmallerOrEqual => {
+                let condition = match op.code {
+                    Opcode::IsEqual => Comparison::Equal,
+                    Opcode::IsNotEqual => Comparison::NotEqual,
+                    Opcode::IsSmaller => Comparison::Less,
+                    Opcode::IsSmallerOrEqual => Comparison::LessOrEqual,
+                    _ => return None,
+                };
+                Step::Compare {
+                    target: slot(plan, op.result, BOOLEAN)?,
+                    condition,
+                    left: read(op.op1)?,
+                    right: read(op.op2)?,
+                }
+            }
+            code => {
+                let operator = match code {
+                    Opcode::Add => Arithmetic::Add,
+                    Opcode::Sub => Arithmetic::Subtract,
+                    Opcode::Mul => Arithmetic::Multiply,
+                    _ => return None,
+                };
+                Step::Calculate {
+                    target: slot(plan, op.result, INTEGER)?,
+                    operator,
+                    left: read(op.op1)?,
+                    right: read(op.op2)?,
+                    resume_ip: u32::try_from(ip).ok()?,
+                }
+            }
+        };
+        steps.push(step);
+    }
+    Some(steps)
+}
+
+struct ReturnPath {
     steps: Vec<Step>,
     result: Word,
 }
 
+impl ReturnPath {
+    fn compile(oa: &OpArray, plan: &FuncPlan, ips: &[usize]) -> Option<Self> {
+        let (&return_ip, body) = ips.split_last()?;
+        let &first = ips.first()?;
+        if !ips.iter().copied().eq(first..=return_ip) {
+            return None;
+        }
+        let ret = oa.ops.get(return_ip)?;
+        if ret.code != Opcode::Return {
+            return None;
+        }
+        Some(Self {
+            steps: steps(oa, plan, body)?,
+            result: Word::from_operand(oa, plan, ret.op1, INTEGER)?,
+        })
+    }
+
+    fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<i64, u32> {
+        run_steps(&self.steps, slots)?;
+        Ok(self.result.read(slots))
+    }
+}
+
+enum Body {
+    Straight(ReturnPath),
+    Split {
+        prefix: Vec<Step>,
+        condition: Word,
+        when_zero: ReturnPath,
+        otherwise: ReturnPath,
+    },
+}
+
+pub(super) struct Function {
+    body: Body,
+}
+
 impl Function {
     pub(super) fn compile(oa: &OpArray, plan: &FuncPlan) -> Option<Self> {
-        // This first backend has no references, other value types, calls or
-        // branches. The analyzer still supplies argument guards and writeback.
+        // Boolean temporaries can hold comparison results. Input and output
+        // are still integers and this backend does not enter another call.
         if plan.ret_ty != Some(INTEGER)
             || plan.ret_widen_float
-            || plan.slots.iter().any(|&(_, ty)| ty != INTEGER)
+            || plan
+                .slots
+                .iter()
+                .any(|&(_, ty)| !matches!(ty, INTEGER | BOOLEAN))
             || !plan.param_tys.iter().enumerate().all(|(index, &ty)| {
                 ty == INTEGER && plan.slots.get(index) == Some(&(index as u32, INTEGER))
             })
@@ -100,94 +219,135 @@ impl Function {
         {
             return None;
         }
-
-        let (&return_ip, body) = plan.reachable.split_last()?;
-        if !plan.reachable.iter().copied().eq(0..=return_ip) {
+        let reachable = &plan.reachable;
+        if reachable.first() != Some(&0) {
             return None;
         }
-        let ret = oa.ops.get(return_ip)?;
-        if ret.code != Opcode::Return {
-            return None;
-        }
-        let read = |operand| Word::from_operand(oa, plan, operand);
-        let result = read(ret.op1)?;
-        let mut steps = Vec::with_capacity(body.len());
-        for &ip in body {
+        let branch = reachable.iter().enumerate().find_map(|(index, &ip)| {
             let op = oa.ops.get(ip)?;
-            let step = match op.code {
-                Opcode::Nop | Opcode::Free | Opcode::Recv | Opcode::RecvInit => continue,
-                Opcode::Assign => Step::Assign {
-                    target: slot(plan, op.op1)?,
-                    result: if op.result.is_unused() {
-                        None
-                    } else {
-                        Some(slot(plan, op.result)?)
-                    },
-                    source: read(op.op2)?,
-                },
-                code => {
-                    let operator = match code {
-                        Opcode::Add => Arithmetic::Add,
-                        Opcode::Sub => Arithmetic::Subtract,
-                        Opcode::Mul => Arithmetic::Multiply,
-                        _ => return None,
-                    };
-                    Step::Calculate {
-                        target: slot(plan, op.result)?,
-                        operator,
-                        left: read(op.op1)?,
-                        right: read(op.op2)?,
-                        resume_ip: u32::try_from(ip).ok()?,
-                    }
-                }
-            };
-            steps.push(step);
+            matches!(op.code, Opcode::JmpZ | Opcode::JmpNz).then_some((index, ip, op))
+        });
+        let Some((branch_index, branch_ip, branch)) = branch else {
+            return Some(Self {
+                body: Body::Straight(ReturnPath::compile(oa, plan, reachable)?),
+            });
+        };
+        // Admit one forward branch whose two linear paths both return. The
+        // unreachable instructions between them do not enter either path.
+        if !reachable[..branch_index].iter().copied().eq(0..branch_ip)
+            || reachable.get(branch_index + 1) != Some(&(branch_ip + 1))
+        {
+            return None;
         }
-        Some(Self { steps, result })
+        let target_index = reachable.binary_search(&(branch.jmp as usize)).ok()?;
+        if target_index <= branch_index + 1 {
+            return None;
+        }
+        let prefix = steps(oa, plan, &reachable[..branch_index])?;
+        let fallthrough =
+            ReturnPath::compile(oa, plan, &reachable[branch_index + 1..target_index])?;
+        let target = ReturnPath::compile(oa, plan, &reachable[target_index..])?;
+        let (when_zero, otherwise) = if branch.code == Opcode::JmpZ {
+            (target, fallthrough)
+        } else {
+            (fallthrough, target)
+        };
+        let condition = Word::from_operand(oa, plan, branch.op1, BOOLEAN)?;
+        Some(Self {
+            body: Body::Split {
+                prefix,
+                condition,
+                when_zero,
+                otherwise,
+            },
+        })
     }
 
     pub(super) fn deopt_masks(&self, plan: &FuncPlan) -> Vec<(u32, u64)> {
-        self.steps
-            .iter()
-            .filter_map(|step| match *step {
-                Step::Calculate { resume_ip, .. } => plan
-                    .def_before
-                    .get(resume_ip as usize)
-                    .map(|&mask| (resume_ip, mask)),
-                Step::Assign { .. } => None,
-            })
-            .collect()
+        let mut masks = Vec::new();
+        let mut collect = |steps: &[Step]| {
+            masks.extend(steps.iter().filter_map(|step| {
+                match *step {
+                    Step::Calculate { resume_ip, .. } => plan
+                        .def_before
+                        .get(resume_ip as usize)
+                        .map(|&mask| (resume_ip, mask)),
+                    _ => None,
+                }
+            }));
+        };
+        match &self.body {
+            Body::Straight(path) => collect(&path.steps),
+            Body::Split {
+                prefix,
+                when_zero,
+                otherwise,
+                ..
+            } => {
+                collect(prefix);
+                collect(&when_zero.steps);
+                collect(&otherwise.steps);
+            }
+        }
+        masks
     }
 
     pub(super) fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<i64, u32> {
-        for &step in &self.steps {
-            match step {
-                Step::Assign {
-                    target,
-                    result,
-                    source,
-                } => {
-                    let value = source.read(slots);
-                    slots[target] = value;
-                    if let Some(result) = result {
-                        slots[result] = value;
-                    }
-                }
-                Step::Calculate {
-                    target,
-                    operator,
-                    left,
-                    right,
-                    resume_ip,
-                } => {
-                    // A failed guard leaves the destination undisturbed.
-                    let value = operator
-                        .apply(left.read(slots), right.read(slots))
-                        .ok_or(resume_ip)?;
-                    slots[target] = value;
+        match &self.body {
+            Body::Straight(path) => path.execute(slots),
+            Body::Split {
+                prefix,
+                condition,
+                when_zero,
+                otherwise,
+            } => {
+                run_steps(prefix, slots)?;
+                if condition.read(slots) == 0 {
+                    when_zero.execute(slots)
+                } else {
+                    otherwise.execute(slots)
                 }
             }
         }
-        Ok(self.result.read(slots))
     }
+}
+
+fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<(), u32> {
+    for &step in steps {
+        match step {
+            Step::Assign {
+                target,
+                result,
+                source,
+            } => {
+                let value = source.read(slots);
+                slots[target] = value;
+                if let Some(result) = result {
+                    slots[result] = value;
+                }
+            }
+            Step::Calculate {
+                target,
+                operator,
+                left,
+                right,
+                resume_ip,
+            } => {
+                // A failed guard leaves the destination undisturbed.
+                let value = operator
+                    .apply(left.read(slots), right.read(slots))
+                    .ok_or(resume_ip)?;
+                slots[target] = value;
+            }
+            Step::Compare {
+                target,
+                condition,
+                left,
+                right,
+            } => {
+                slots[target] = i64::from(condition.apply(left.read(slots), right.read(slots)));
+            }
+        }
+    }
+    Ok(())
 }

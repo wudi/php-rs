@@ -5445,6 +5445,37 @@ and 284 HTTP comparisons.
 Linux passes the 12 focused comparisons in both modes, the exact heap trace,
 the optimized identity-set growth test and 284 HTTP comparisons.
 
+The isolated macOS no-hook build passes 1137 of 1140 local CLI comparisons
+and all 284 HTTP comparisons. The three CLI mismatches are
+`dom/replaced_tree_is_freed.php` (the wrapper drop is absent from the
+reported release delta), `output/rewrite_var_memory.php` (the 60 MiB URL
+encoding request no longer triggers the reference fatal), and
+`php_src_lang/standard_8514_shutdown_oom.php` (the subprocess reaches the
+harness deadline). The latter subprocess was stopped after the timeout.
+The normal build passes all three. Global allocator interception remains
+enabled in the normal build while these allocation paths are migrated.
+
+Checkpoint 79 extends the checked integer leaf executor to one forward
+conditional jump with two returning paths. Signed integer comparisons produce
+Boolean slots. The executor chooses a single path, and checked overflow
+resumes at the original arithmetic opcode with the analyzer's existing
+writeback mask. The runtime test verifies the checked artifact directly and
+exercises overflow in both arms before another successful call.
+
+In seven alternating macOS trials of 300000 warmed calls, the branch
+sample takes 68.090 ms in the prior native backend, 69.971 ms in the
+checked executor (+2.8%), and 91.215 ms in the interpreter. The existing
+straight-line sample takes 71.759 → 72.693 ms (+1.3%). Each compiled sample
+records 300009 function entries with no loop OSR or deoptimization.
+
+macOS passes 26 focused cases in both modes, 352 heap-shadow tests,
+1046 workspace tests (two ignored), the reduced build, all 1141 CLI
+differential cases and 284 HTTP comparisons. The branch-specific process
+cache test compares 34 responses to PHP, verifies 32 hits across four
+workers and confirms recompilation after reload.
+The optimized Linux build also passes all 26 focused cases in both modes,
+352 heap-shadow tests, the four-worker cache test and 284 HTTP comparisons.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

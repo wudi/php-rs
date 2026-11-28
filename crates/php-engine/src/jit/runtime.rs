@@ -924,6 +924,34 @@ mod tests {
     }
 
     #[test]
+    fn integer_leaf_executes_forward_choice_and_deopts_after_it() {
+        let source = include_bytes!("../../../../tests/cases/jit/owned_integer_branch.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let function = vm.functions.get(b"split_path".as_slice()).unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let FuncJitState::Compiled(code) = &state.func else {
+                    panic!("branching leaf did not compile");
+                };
+                assert!(matches!(&code.entry, super::FunctionEntry::IntegerLeaf(_)));
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert!(stats.func_entries > 2);
+                assert_eq!(stats.deopts, 2);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn integer_leaf_uses_safe_code_and_restores_locals_after_overflow() {
         let source = br"<?php
             function arithmetic_leaf($a, $b, $c) {
