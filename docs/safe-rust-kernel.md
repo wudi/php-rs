@@ -5848,6 +5848,23 @@ changes. The remaining difference in that diagnostic probe is 108,856
 bytes. Record broad suite comparisons separately before changing the
 production allocator.
 
+The pinned PHPT replay covers 9,439 cases in each build. Counts below
+are in passed, failed, skipped, stale order.
+
+| Suite | Ordinary | Explicit owners |
+| --- | --- | --- |
+| Zend | 5,271 / 31 / 130 / 0 | 5,271 / 31 / 130 / 0 |
+| Standard | 3,278 / 109 / 520 / 5 | 3,283 / 104 / 520 / 5 |
+| Output | 75 / 0 / 20 / 0 | 75 / 0 / 20 / 0 |
+
+Recursive Fiber OOM, string explosion OOM and unpack OOM match in the
+hook-free replay. Two alternating reruns of both builds at one executable
+path match PHP's output and exit 255 for the cyclic-object shutdown OOM
+(`bug76846`). Serial reruns of pipe selection (`bug64770`), readlink and touch
+match under both builds. The other verdict changes involve the random
+constant, float conversion input, array sampling and string shuffling.
+This replay leaves existing reference mismatches and skips in place.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
