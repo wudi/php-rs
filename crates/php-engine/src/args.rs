@@ -70,7 +70,7 @@ impl From<Vec<Zval>> for Arguments {
     fn from(values: Vec<Zval>) -> Self {
         // Only legacy callers enter here. This does not adopt or charge their
         // pre-existing allocation; migrate producers to ArgumentValues.
-        Self::from(ArgumentValues::legacy_arguments(values))
+        Self::from(ArgumentValues::from_legacy_vec(values))
     }
 }
 

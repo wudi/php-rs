@@ -5729,7 +5729,32 @@ the reference byte for byte. The old symbol index works through source
 fallback, including eight preloaded requests. A new index executes its
 precompiled template with the indexed source removed. The macOS build passes
 358 heap-shadow tests, all seven symbol-index and preload integration tests,
-29 two-mode JIT comparisons, and 34 cross-process JIT-cache comparisons.
+29 two-mode JIT comparisons, 34 cross-process JIT-cache comparisons, all
+1,143 local CLI cases, and 284 cross-request HTTP comparisons.
+
+With allocator interception disabled, the live heap grows by an additional
+512 modeled bytes per class in the same cohort. Each class retains two method
+opcode arrays. The original hard-limit fixture now reaches the 10 MiB soft
+limit and exits 255 in that build. The reference reaches the 20 MiB hard
+limit and exits 137, so compilation still needs more explicit accounting
+before interception can be removed.
+
+Checkpoint 91 keeps the opcode and literal buffers under explicit ownership
+from compiler emission through execution and cached template instantiation.
+The frozen template and the JIT worker snapshot keep their plain vectors.
+The ordinary build preserves the earlier class cohort's live and peak
+readings and matches the reference compilation hard-limit diagnostic and
+exit 137. All 358 heap-shadow tests pass, including the reduced-provider
+check of the original opcode-array charge.
+
+SimpleXML now holds namespace argument strings through the libxml2 call and
+immediately releases them. With an explicit empty namespace URI, the new
+child stays unbound and records the undeclaration, matching PHP. The focused
+case matches the reference serialization and returned views. In a repeated
+creation probe, the previous build retained 147,456 bytes over the last
+3,072 calls. The new build and the reference both retained zero bytes.
+All 166 pinned SimpleXML verdicts are identical to the previous build
+(162 passed, two failed and two skipped).
 
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned

@@ -16,6 +16,7 @@ use cranelift_jit::JITModule;
 use super::analyze::{FuncPlan, LoopPlan};
 use super::{CompiledFunc, CompiledLoop, build_jit_module, lower};
 use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand};
+use crate::owned_vec::OwnedVec;
 use crate::zval::{StringHandle, ZStr, Zval};
 
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -79,7 +80,7 @@ impl CodeSnapshot {
         }
         *remaining = remaining.checked_sub(bytes)?;
         Some(Self {
-            ops: oa.ops.clone(),
+            ops: oa.ops.to_vec(),
             literals: oa
                 .literals
                 .iter()
@@ -106,11 +107,11 @@ impl CodeSnapshot {
 
     fn into_local(self) -> OpArrayRef {
         OpArrayRef::new(OpArray {
-            ops: self.ops,
-            literals: self
-                .literals
-                .into_iter()
-                .map(|value| match value {
+            // The snapshot crosses threads as plain Rust storage. Its
+            // opcode buffer keeps that provenance when moved into this view.
+            ops: OwnedVec::from_legacy_vec(self.ops),
+            literals: OwnedVec::from_exact_iter(self.literals.into_iter().map(
+                |value| match value {
                     Literal::Unused | Literal::Undef => Zval::Undef,
                     Literal::Null => Zval::Null,
                     Literal::Long(n) => Zval::Long(n),
@@ -121,8 +122,8 @@ impl CodeSnapshot {
                         utf8,
                         interned,
                     )),
-                })
-                .collect(),
+                },
+            )),
             ..OpArray::default()
         })
     }

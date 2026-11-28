@@ -17,6 +17,7 @@ use crate::array::{Key, ZArray};
 use crate::constexpr::{CArrayItem, CClass, CExpr, NameAttr};
 use crate::func::{AttrDecl, Func, FuncBody, ParamInfo};
 use crate::opcode::{NewLive, Op, OpArray, OpArrayRef, StaticVarDecl, TryCatch};
+use crate::owned_vec::OwnedVec;
 use crate::types::{TypeClass, TypeDecl};
 use crate::vm::closure::Statics;
 use crate::zval::{StringHandle, StringTable, ZStr, Zval};
@@ -582,7 +583,7 @@ impl Freeze {
         }
         let ptr = begin_node!(self, code, o);
         let value = Code {
-            ops: o.ops.clone(),
+            ops: o.ops.to_vec(),
             literals: o
                 .literals
                 .iter()
@@ -967,8 +968,8 @@ impl Thaw<'_> {
         }
         let o = &self.template.code[id];
         let out = OpArrayRef::new(OpArray {
-            ops: o.ops.clone(),
-            literals: o.literals.iter().map(|v| self.value(v)).collect(),
+            ops: OwnedVec::from_exact_iter(o.ops.iter().cloned()),
+            literals: OwnedVec::from_exact_iter(o.literals.iter().map(|v| self.value(v))),
             vars: self.strings(&o.vars),
             num_slots: o.num_slots,
             filename: self.string(o.filename),

@@ -23,6 +23,7 @@ use php_ast::{ClassKind, Name, NameKind, Program};
 use crate::constexpr::CExpr;
 use crate::func::{AttrDecl, Func};
 use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand, TryCatch};
+use crate::owned_vec::OwnedVec;
 use crate::types::TypeDecl;
 use crate::zval::{ZStr, Zval};
 
@@ -242,8 +243,8 @@ pub(crate) struct ClassCtx {
 /// Per-function compilation state (`CG(context)` + active op array).
 pub(crate) struct FnCtx {
     pub kind: FnKind,
-    pub ops: Vec<Op>,
-    pub literals: Vec<Zval>,
+    pub ops: OwnedVec<Op>,
+    pub literals: OwnedVec<Zval>,
     pub lit_map: HashMap<LitKey, u32>,
     pub vars: Vec<ZStr>,
     pub var_map: HashMap<ZStr, u32>,
@@ -304,8 +305,8 @@ impl FnCtx {
     pub fn new(kind: FnKind, fn_name: ZStr, line: u32) -> FnCtx {
         FnCtx {
             kind,
-            ops: Vec::new(),
-            literals: Vec::new(),
+            ops: OwnedVec::new(),
+            literals: OwnedVec::new(),
             lit_map: HashMap::new(),
             vars: Vec::new(),
             var_map: HashMap::new(),

@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use crate::constexpr::CExpr;
 use crate::heap_allocation::FixedHeader;
+use crate::owned_vec::OwnedVec;
 use crate::zval::{ZStr, Zval};
 
 /// An instruction operand. `Tmp` indexes the frame slot array directly
@@ -360,8 +361,8 @@ pub struct StaticVarDecl {
 /// Compiled code for a function, method, closure or file.
 #[derive(Debug, Default)]
 pub struct OpArray {
-    pub ops: Vec<Op>,
-    pub literals: Vec<Zval>,
+    pub ops: OwnedVec<Op>,
+    pub literals: OwnedVec<Zval>,
     pub vars: Vec<ZStr>,
     pub num_slots: u32,
     pub filename: ZStr,
@@ -400,10 +401,18 @@ pub struct OpArray {
     pub jit: std::cell::RefCell<crate::jit::OpArrayJit>,
 }
 
-// Rc allocates its strong and weak counters before the inline payload.
+// Rc allocates its counters before the payload. Charge its original request
+// without the two inline buffer leases, whose allocations are charged separately.
 const OP_ARRAY_REQUEST: usize = {
+    use std::alloc::Layout;
     let header = std::alloc::Layout::new::<[usize; 2]>();
-    let payload = std::alloc::Layout::new::<OpArray>();
+    let current = Layout::new::<OpArray>();
+    let lease_bytes = (size_of::<OwnedVec<Op>>() - size_of::<Vec<Op>>())
+        + (size_of::<OwnedVec<Zval>>() - size_of::<Vec<Zval>>());
+    assert!(lease_bytes.is_multiple_of(current.align()));
+    let Ok(payload) = Layout::from_size_align(current.size() - lease_bytes, current.align()) else {
+        panic!("OpArray payload layout overflow");
+    };
     let Ok((layout, _)) = header.extend(payload) else {
         panic!("OpArray allocation layout overflow");
     };
@@ -570,9 +579,8 @@ mod tests {
         mem::reset_request();
         mem::calibrate();
         let empty = mem::usage_now();
-        let payload = OpArray::default();
         let before = mem::usage_now();
-        let legacy = Rc::new(payload);
+        let legacy = std::hint::black_box(vec![0u8; OP_ARRAY_REQUEST]);
         let charge = mem::usage_now() - before;
         assert!(charge > 0);
         drop(legacy);

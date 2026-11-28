@@ -35,6 +35,14 @@ impl<T> OwnedVec<T> {
             allocation: BufferAllocation::legacy(),
         }
     }
+    /// Preserve the provenance and capacity of a buffer produced outside
+    /// explicit request accounting. This does not claim an existing pointer.
+    pub(crate) fn from_legacy_vec(values: Vec<T>) -> Self {
+        Self {
+            values,
+            allocation: BufferAllocation::legacy(),
+        }
+    }
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         let mut values = Self::new();
         values.reserve_exact(capacity);
@@ -245,16 +253,6 @@ impl OwnedVec<crate::zval::Zval> {
             values.resize_with(len, || crate::zval::Zval::Undef)
         });
     }
-
-    /// Transitional argument inputs predate explicit ownership. Keep their
-    /// provenance unknown and their physical Counting tag unchanged; never
-    /// synthesize a charge or treat an existing buffer as a fresh allocation.
-    pub(crate) fn legacy_arguments(values: Vec<crate::zval::Zval>) -> Self {
-        Self {
-            values,
-            allocation: BufferAllocation::legacy(),
-        }
-    }
 }
 
 // Cursor positions are trivial copies. Keep these methods narrow: a generic
@@ -334,6 +332,11 @@ impl<T, const N: usize> From<[T; N]> for OwnedVec<T> {
 impl<T> Default for OwnedVec<T> {
     fn default() -> Self {
         Self::new()
+    }
+}
+impl<T: std::fmt::Debug> std::fmt::Debug for OwnedVec<T> {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.values.fmt(fmt)
     }
 }
 impl<T> Deref for OwnedVec<T> {

@@ -90,9 +90,7 @@ impl Scope {
             }
         };
         // Admit caller and callee literal owners before any native mutation.
-        for values in
-            std::iter::once(literals).chain(inlined.iter().map(|oa| oa.literals.as_slice()))
-        {
+        for values in std::iter::once(literals).chain(inlined.iter().map(|oa| &*oa.literals)) {
             let mut words = {
                 let _metadata = crate::mem::pause();
                 vec![0; values.len()]
@@ -359,7 +357,7 @@ mod tests {
         let code = {
             let _metadata = crate::mem::pause();
             crate::opcode::OpArrayRef::new(crate::opcode::OpArray {
-                literals: vec![Zval::Str(callee.clone())],
+                literals: [Zval::Str(callee.clone())].into(),
                 ..Default::default()
             })
         };
