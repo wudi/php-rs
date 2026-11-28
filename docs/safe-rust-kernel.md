@@ -1,7 +1,7 @@
 # Safe Rust kernel migration
 
-The migration branch uses checked Rust for interpreter and compiled hot paths.
-Final Linux verification and integration with master are in progress.
+The migration is complete on the branch rebased onto master `3408712d`.
+The interpreter and compiled hot paths use checked Rust.
 
 ## Objective and scope
 
@@ -43,6 +43,42 @@ even if an established coroutine backend remains a dependency.
 6. Report remaining exception sites and their ABI justification. Report measured
    performance and memory changes, including an empty opcode loop, calls,
    property/array writes, GC churn, and fiber switches. Do not assume costs.
+
+## Final rebase results
+
+The tested source is `7a37b2ae`. The AST, lexer, parser, checked executor,
+and core runtime ownership modules enforce the unsafe-code lint. PDO
+implementation errors receive an explicit VM borrow, including through driver
+helpers. The regression case covers a warning handler that reenters PDO and
+suspends and resumes a Fiber, followed by the exception path.
+
+Remaining production unsafe operations implement external C and OS interfaces,
+including native extension loading, foreign handles and buffers, callback
+context, process controls, and descriptor calls. The physical allocator observer
+is compiled only for tests. The checked executor shares owned plans and has no
+Cranelift dependency.
+
+The macOS release matches all 1,178 local CLI cases against PHP 8.5.14-dev
+at `50207d1f5ad`. On both macOS and Linux, 62 focused cases match in both
+execution modes, two pinned PHPT cases pass, and 284 reused-worker HTTP
+responses match. Each platform passes 391 optimized heap-accounting tests
+and 21 integration tests covering shared compilation, native extensions,
+PDO pooling, preloading, and the symbol index. The release builds and macOS
+reduced-provider check emit no warnings.
+
+The full Zend suite reports 5,270 passed, 32 failed, and 130 skipped before
+and after the rebase. Repeated checks isolate the four verdict changes to
+three cases with random outputs and the allocation-sensitive shutdown OOM
+case `bug76846.phpt`, which matches after the rebase. PDO, PDO SQLite,
+PDO DB-Library, and PDO MySQL have identical per-test verdicts before and
+after removing the diagnostic pointer. Together they report 372 passed,
+5 failed, and 51 skipped. The MySQL comparison uses the local test database.
+
+Seven interleaved macOS samples with matching reference checksums give
+medians of 5.592 ms with the earlier native backend, 6.131 ms with the
+rebased checked executor, and 256.656 ms with the interpreter for the
+five-million-iteration branching loop. The corresponding Fibonacci(24)
+medians are 0.319 ms, 5.216 ms, and 34.791 ms.
 
 ## Starting evidence
 
