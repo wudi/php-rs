@@ -167,15 +167,14 @@ pub(super) fn literal(index: u32) -> Option<i64> {
         .ok()
         .flatten()
 }
-pub(super) fn switch_literals(table: u32) -> Option<()> {
+pub(super) fn switch_literals(table: u32) -> Option<u32> {
     CURRENT
         .try_with(|cell| {
             let mut current = cell.try_borrow_mut().ok()?;
             let state = current.as_mut()?;
             let table = table as usize;
             state.literals.get(table)?;
-            state.active_literals = table;
-            Some(())
+            Some(std::mem::replace(&mut state.active_literals, table) as u32)
         })
         .ok()
         .flatten()

@@ -376,6 +376,29 @@ impl ZArray {
     }
 
     #[cfg(feature = "jit")]
+    fn jit_packed_push_key(body: &ArrayBody) -> Option<i64> {
+        let key = body.next_index();
+        (body.is_dense_packed()
+            && usize::try_from(key).ok() == Some(body.data.len())
+            && key < i64::MAX)
+            .then_some(key)
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_can_push_packed(&self) -> bool {
+        Self::jit_packed_push_key(&self.body.borrow()).is_some()
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_push_packed(&self, value: Zval) -> bool {
+        let mut body = self.body.borrow_mut();
+        let Some(key) = Self::jit_packed_push_key(&body) else {
+            return false;
+        };
+        body.lookup_or_insert(Key::Int(key), value).1
+    }
+
+    #[cfg(feature = "jit")]
     pub(crate) fn jit_packed_sample_scalar(&self) -> Option<crate::jit::ScalarTy> {
         let body = self.body.borrow();
         if body.index.is_some() || body.n_live == 0 {

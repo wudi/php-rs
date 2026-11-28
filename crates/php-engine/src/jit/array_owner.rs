@@ -107,6 +107,12 @@ pub(super) fn packed_set(word: i64, index: i64, value: Zval) -> bool {
         |array| array.jit_packed_set_scalar(index, value),
     )
 }
+pub(super) fn packed_push(word: i64, value: Zval) -> bool {
+    !crate::mem::overflow_pending()
+        && update(word, ZArray::jit_can_push_packed, |array| {
+            array.jit_push_packed(value)
+        })
+}
 pub(super) fn assoc_set(word: i64, key: &[u8], hash: u64, value: Zval) -> bool {
     update(
         word,

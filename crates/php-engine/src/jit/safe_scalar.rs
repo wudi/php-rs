@@ -714,7 +714,6 @@ impl InlineCall {
         if plan.uses_objects
             || plan.this_class_id.is_some()
             || !plan.fe_iters.is_empty()
-            || !plan.inlined_funcs.is_empty()
             || !plan.self_calls.is_empty()
             || plan.arr_write_mask != 0
         {
@@ -725,7 +724,9 @@ impl InlineCall {
             .iter()
             .map(|&(_, operand, ty)| Word::from_operand(oa, slots, operand, ty))
             .collect::<Option<Vec<_>>>()?;
-        let offset = slots.str_buf_index.len();
+        let offset = slots
+            .str_buf_offset
+            .checked_add(slots.str_buf_index.len())?;
         let parameters = plan
             .param_tys
             .iter()
@@ -929,12 +930,13 @@ impl InlineCall {
                 for &target in parameters {
                     target.copy(local[target.slot], &mut local)?;
                 }
-                if let Some(table) = literals {
-                    string_owner::switch_literals(*table)?;
-                }
+                let previous_literals = match literals {
+                    Some(table) => Some(string_owner::switch_literals(*table)?),
+                    None => None,
+                };
                 let result = code.execute(&mut local, ctx, || false).ok();
-                if literals.is_some() {
-                    string_owner::switch_literals(0)?;
+                if let Some(table) = previous_literals {
+                    string_owner::switch_literals(table)?;
                 }
                 result
             }
@@ -1247,6 +1249,12 @@ enum Step {
         hash: u64,
         resume_ip: u32,
     },
+    PushPacked {
+        array: Word,
+        element: ScalarTy,
+        value: Word,
+        resume_ip: u32,
+    },
     WriteArray {
         array: Word,
         key: ArrayKey,
@@ -1302,6 +1310,7 @@ impl Step {
             | Self::ReadArray { resume_ip, .. }
             | Self::ReadStringArray { resume_ip, .. }
             | Self::IssetArray { resume_ip, .. }
+            | Self::PushPacked { resume_ip, .. }
             | Self::WriteArray { resume_ip, .. }
             | Self::ReadProperty { resume_ip, .. }
             | Self::WriteProperty { resume_ip, .. }
@@ -1621,6 +1630,22 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     target,
                     result: None,
                     source,
+                }
+            }
+            Opcode::AssignDim
+                if op.op2.is_unused()
+                    && op.result.is_unused()
+                    && matches!(op.op1, Operand::Cv(_)) =>
+            {
+                let (array, ValTy::PackedArr(element)) = read(op.op1)? else {
+                    return None;
+                };
+                let data = paired_data(oa, &mut ips, ip)?;
+                Step::PushPacked {
+                    array,
+                    element,
+                    value: Word::from_operand(oa, slots, data, ValTy::Scalar(element))?,
+                    resume_ip: u32::try_from(ip).ok()?,
                 }
             }
             Opcode::AssignDim | Opcode::AssignDimOp
@@ -3040,6 +3065,17 @@ fn run_steps(
                     return Err(resume_ip);
                 }
                 slots[target] = i64::from(value);
+            }
+            Step::PushPacked {
+                array,
+                element,
+                value,
+                resume_ip,
+            } => {
+                let value = element.decode_zval(value.read(slots));
+                if !array_owner::packed_push(array.read(slots), value) {
+                    return Err(resume_ip);
+                }
             }
             Step::WriteArray {
                 array,
