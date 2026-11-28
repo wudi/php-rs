@@ -1,5 +1,5 @@
-//! `memory_limit` enforcement: allocation owners and a transitional counting
-//! allocator feed a model of Zend's memory manager (`Zend/zend_alloc.c`).
+//! `memory_limit` enforcement: allocation owners feed a model of Zend's
+//! memory manager (`Zend/zend_alloc.c`).
 //!
 //! Zend compares the limit against `real_size`: whole 2 MB chunks backing small
 //! and large runs, plus page-aligned mappings for huge requests. The counters
@@ -7,14 +7,22 @@
 //! and the fatal error's "(tried to allocate N bytes)" land in the reference's
 //! units.
 
+#![deny(unsafe_code)]
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod allocation_observer;
 mod heap_model;
+#[cfg(test)]
+pub(crate) use allocation_observer::{measure_untracked, raw_next};
+#[cfg(test)]
+use allocation_observer::{observe_header, observe_owner};
 use heap_model::*;
-#[cfg(feature = "heap-accounting-shadow")]
+#[cfg(all(test, feature = "heap-accounting-shadow"))]
 mod heap_shadow;
-#[cfg(feature = "heap-accounting-shadow")]
+#[cfg(all(test, feature = "heap-accounting-shadow"))]
 pub use heap_shadow::{AccountingState, accounting_comparison};
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::OnceLock;
 
@@ -41,6 +49,7 @@ fn read_model<R>(operation: impl FnOnce(&Model) -> R) -> R {
 // The OS page-size query is a genuine external ABI operation; the model itself
 // only receives the cached scalar result (16 KiB on Apple Silicon, 4 KiB here
 // on Linux).
+#[allow(unsafe_code)]
 pub(crate) fn real_page() -> usize {
     static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
     *PAGE_SIZE.get_or_init(|| {
@@ -76,39 +85,39 @@ pub fn overflow_pending() -> bool {
 /// Request-hook allocations to preserve while excluding compiler setup.
 pub(crate) struct UsageSnapshot {
     values: [usize; 4],
-    #[cfg(feature = "heap-accounting-shadow")]
+    #[cfg(all(test, feature = "heap-accounting-shadow"))]
     observed: [usize; 4],
 }
 pub(crate) fn snapshot_usage() -> UsageSnapshot {
     UsageSnapshot {
         values: read_model(Model::usage_values),
-        #[cfg(feature = "heap-accounting-shadow")]
+        #[cfg(all(test, feature = "heap-accounting-shadow"))]
         observed: heap_shadow::run(|model| model.usage_values()),
     }
 }
 pub(crate) fn calibrate_preserving(live: UsageSnapshot) {
-    #[cfg(feature = "heap-accounting-shadow")]
+    #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(|model| model.calibrate_preserving_model(live.observed));
     with_model(|model| model.calibrate_preserving_model(live.values));
 }
 /// Exclude interpreter startup bookkeeping from the PHP heap model.
 pub fn calibrate() {
-    #[cfg(feature = "heap-accounting-shadow")]
+    #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(Model::calibrate_model);
     with_model(Model::calibrate_model);
 }
 pub fn reset_peak() {
-    #[cfg(feature = "heap-accounting-shadow")]
+    #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(Model::reset_peak_model);
     with_model(Model::reset_peak_model);
 }
 pub fn note_alloc(n: usize) {
-    #[cfg(feature = "heap-accounting-shadow")]
+    #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(|model| model.note_alloc_kind(n, false, 0.into()));
     with_model(|model| model.note_alloc_kind(n, false, 0.into()));
 }
 pub fn note_free(n: usize) {
-    #[cfg(feature = "heap-accounting-shadow")]
+    #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(|model| model.note_free_kind(n, false, 0.into()));
     with_model(|model| model.note_free_kind(n, false, 0.into()));
 }
@@ -146,13 +155,13 @@ pub fn demand_infallible(request: usize) -> bool {
     demand_impl(request, true)
 }
 fn demand_impl(request: usize, infallible: bool) -> bool {
-    #[cfg(feature = "heap-accounting-shadow")]
+    #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(|model| model.demand_model(request, infallible));
     with_model(|model| model.demand_model(request, infallible))
 }
 /// A raw emalloc preflight excludes zend_string overhead.
 pub fn demand_raw(request: usize) -> bool {
-    #[cfg(feature = "heap-accounting-shadow")]
+    #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(|model| model.demand_raw_model(request));
     with_model(|model| model.demand_raw_model(request))
 }
@@ -165,20 +174,20 @@ pub fn demand_string(request: usize) -> bool {
 }
 /// Lowering the limit below the live real heap fails.
 pub fn set_limit(value: usize) -> bool {
-    #[cfg(feature = "heap-accounting-shadow")]
+    #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(|model| model.set_limit_model(value));
     with_model(|model| model.set_limit_model(value))
 }
 /// Start a fresh per-worker request heap and retire the previous owner epoch.
 pub fn reset_request() {
     crate::heap_allocation::reset_request();
-    #[cfg(feature = "heap-accounting-shadow")]
+    #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(Model::reset_request_model);
     with_model(Model::reset_request_model);
 }
 /// Consume the first soft trip, leaving any delayed VM diagnostic to its caller.
 pub fn take_overflow() -> Option<usize> {
-    #[cfg(feature = "heap-accounting-shadow")]
+    #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(Model::take_overflow);
     with_model(Model::take_overflow)
 }
@@ -199,15 +208,14 @@ pub(crate) fn accounting_paused() -> bool {
 }
 pub(crate) fn next_is_raw() -> bool {
     #[cfg(test)]
-    return RAW_NEXT.with(Cell::get);
+    return allocation_observer::next_is_raw();
     #[cfg(not(test))]
     false
 }
 
 pub(crate) struct OwnedAllocationScope {
-    previous: Option<bool>,
-    #[cfg(feature = "heap-accounting-shadow")]
-    observed_request: usize,
+    #[cfg(test)]
+    _observation: allocation_observer::Observation,
 }
 
 pub(crate) fn owned_allocation_scope(owned: bool) -> OwnedAllocationScope {
@@ -215,60 +223,26 @@ pub(crate) fn owned_allocation_scope(owned: bool) -> OwnedAllocationScope {
 }
 
 pub(crate) fn owned_allocation_kind_scope(owned: bool, raw: bool) -> OwnedAllocationScope {
+    #[cfg(not(test))]
+    let _ = (owned, raw);
     OwnedAllocationScope {
-        previous: OWNED_NEXT.with(|next| next.replace(owned.then_some(raw))),
-        #[cfg(feature = "heap-accounting-shadow")]
-        observed_request: OBSERVED_REQUEST.with(|next| next.replace(0)),
+        #[cfg(test)]
+        _observation: observe_owner(owned, raw),
     }
 }
 
-// Layout-only Rust metadata must not change the legacy shadow's PHP request.
-// The physical allocation still supplies its kind and lifetime independently.
 pub(crate) fn owned_string_header_scope(owned: bool) -> OwnedAllocationScope {
     owned_header_scope(owned, crate::heap_allocation::STRING_HEADER_REQUEST)
 }
 
+// The observer measures the PHP request independently of Rust-only metadata.
 pub(crate) fn owned_header_scope(owned: bool, request: usize) -> OwnedAllocationScope {
     let scope = owned_allocation_scope(owned);
-    #[cfg(feature = "heap-accounting-shadow")]
-    OBSERVED_REQUEST.with(|next| next.set(request));
-    #[cfg(not(feature = "heap-accounting-shadow"))]
+    #[cfg(test)]
+    observe_header(request);
+    #[cfg(not(test))]
     let _ = request;
     scope
-}
-
-impl Drop for OwnedAllocationScope {
-    fn drop(&mut self) {
-        OWNED_NEXT.with(|next| next.set(self.previous));
-        #[cfg(feature = "heap-accounting-shadow")]
-        OBSERVED_REQUEST.with(|next| next.set(self.observed_request));
-    }
-}
-
-fn allocation_tag() -> usize {
-    if paused() {
-        return TAG_NONE;
-    }
-    // The owner supplies production allocation kind. The ambient marker is
-    // retained only for tests that compare owners against ordinary std types.
-    #[cfg(test)]
-    let raw = take_raw();
-    #[cfg(not(test))]
-    let raw = false;
-    let owned = OWNED_NEXT.with(|next| next.replace(None));
-    let kind = if owned.unwrap_or(raw) {
-        TAG_RAW
-    } else {
-        TAG_STRING
-    };
-    let tag = if owned.is_some() {
-        kind | TAG_OWNED
-    } else {
-        kind
-    };
-    #[cfg(feature = "heap-accounting-shadow")]
-    let tag = tag | (OBSERVED_REQUEST.with(|next| next.replace(0)) << 3);
-    tag
 }
 
 /// The first soft trip, with the file/line and limit captured when it
@@ -286,7 +260,7 @@ impl crate::vm::Vm<'_> {
     /// `zend_mm_hard_limit_error`: fprintf(stderr) then _exit(137), with no
     /// error handling, trace or shutdown. Output already written stays.
     pub fn memory_overflow(&mut self) {
-        #[cfg(feature = "heap-accounting-shadow")]
+        #[cfg(all(test, feature = "heap-accounting-shadow"))]
         heap_shadow::run(Model::take_hard);
         let tried = with_model(Model::take_hard);
         if tried == 0 {
@@ -385,15 +359,6 @@ impl crate::vm::Vm<'_> {
 thread_local! {
     /// Depth of the `pause` guards on this thread.
     static PAUSED: Cell<u32> = const { Cell::new(0) };
-    /// Test oracle for retained host allocations.
-    #[cfg(test)]
-    static UNTRACKED_MEASURE: Cell<Option<isize>> = const { Cell::new(None) };
-    /// The next allocation is a raw `emalloc` block.
-    #[cfg(test)]
-    static RAW_NEXT: Cell<bool> = const { Cell::new(false) };
-    static OWNED_NEXT: Cell<Option<bool>> = const { Cell::new(None) };
-    #[cfg(feature = "heap-accounting-shadow")]
-    static OBSERVED_REQUEST: Cell<usize> = const { Cell::new(0) };
     static INFALLIBLE: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -409,34 +374,6 @@ pub struct Infallible;
 impl Drop for Infallible {
     fn drop(&mut self) {
         INFALLIBLE.with(|depth| depth.set(depth.get() - 1));
-    }
-}
-
-/// Charge the next allocation on this thread as a raw `emalloc` block (an
-/// output buffer), which carries no `zend_string` header.
-#[cfg(test)]
-pub(crate) fn raw_next() {
-    RAW_NEXT.with(|f| f.set(true));
-}
-
-#[inline]
-#[cfg(test)]
-fn take_raw() -> bool {
-    RAW_NEXT.with(|f| f.replace(false))
-}
-
-/// What the word before the payload records: how to charge the block.
-const TAG_NONE: usize = 0;
-const TAG_STRING: usize = 1;
-const TAG_RAW: usize = 2;
-/// Its PHP lifetime belongs to an explicit owner, not this Rust allocation.
-const TAG_OWNED: usize = 4;
-
-#[cfg(feature = "heap-accounting-shadow")]
-fn observed_request(tag: usize, physical: usize) -> usize {
-    match tag >> 3 {
-        0 => physical,
-        request => request,
     }
 }
 
@@ -463,191 +400,9 @@ fn paused() -> bool {
     PAUSED.with(|p| p.get() != 0)
 }
 
-/// Measure a newly built, self-contained allocation tree outside the PHP
-/// heap. The closure must not free allocations owned before it was called.
-/// Temporary allocations cancel out, leaving the retained storage charge.
-#[cfg(test)]
-pub(crate) fn measure_untracked<T>(build: impl FnOnce() -> T) -> (T, usize) {
-    struct Restore(Option<isize>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            UNTRACKED_MEASURE.with(|m| m.set(self.0));
-        }
-    }
-    let _pause = pause();
-    let _restore = Restore(UNTRACKED_MEASURE.with(|m| m.replace(Some(0))));
-    let result = build();
-    let bytes = UNTRACKED_MEASURE.with(|m| m.get().unwrap_or(0).max(0) as usize);
-    (result, bytes)
-}
-
-#[cfg(test)]
-#[inline]
-fn measure_untracked_delta(delta: isize) {
-    UNTRACKED_MEASURE.with(|m| {
-        if let Some(bytes) = m.get() {
-            m.set(Some(bytes.saturating_add(delta)));
-        }
-    });
-}
-
-/// Offset from an allocation's base to the pointer handed out: the tracked
-/// flag lives in the first word. One alignment unit keeps `l.align()`.
-#[inline]
-fn header(align: usize) -> usize {
-    align.max(16)
-}
-
-/// Observe unmigrated allocations; explicit owners account migrated families.
-pub struct Counting;
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let h = header(l.align());
-        let layout = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
-        let p = unsafe { System.alloc(layout) };
-        if p.is_null() {
-            return p;
-        }
-        let tag = allocation_tag();
-        unsafe { (p as *mut usize).write(tag) };
-        #[cfg(test)]
-        if tag == TAG_NONE {
-            measure_untracked_delta(layout.size() as isize);
-        }
-        if tag != TAG_NONE && tag & TAG_OWNED == 0 {
-            note_alloc_kind(l.size(), tag == TAG_RAW, p as usize + h);
-        }
-        #[cfg(feature = "heap-accounting-shadow")]
-        if tag != TAG_NONE {
-            heap_shadow::run(|model| {
-                model.note_alloc_kind(
-                    observed_request(tag, l.size()),
-                    tag & 3 == TAG_RAW,
-                    (p as usize + h).into(),
-                )
-            });
-        }
-        unsafe { p.add(h) }
-    }
-
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        let h = header(l.align());
-        let layout = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
-        let p = unsafe { System.alloc_zeroed(layout) };
-        if p.is_null() {
-            return p;
-        }
-        let tag = allocation_tag();
-        unsafe { (p as *mut usize).write(tag) };
-        #[cfg(test)]
-        if tag == TAG_NONE {
-            measure_untracked_delta(layout.size() as isize);
-        }
-        if tag != TAG_NONE && tag & TAG_OWNED == 0 {
-            note_alloc_kind(l.size(), tag == TAG_RAW, p as usize + h);
-        }
-        #[cfg(feature = "heap-accounting-shadow")]
-        if tag != TAG_NONE {
-            heap_shadow::run(|model| {
-                model.note_alloc_kind(
-                    observed_request(tag, l.size()),
-                    tag & 3 == TAG_RAW,
-                    (p as usize + h).into(),
-                )
-            });
-        }
-        unsafe { p.add(h) }
-    }
-
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        let h = header(l.align());
-        let base = unsafe { p.sub(h) };
-        let tag = unsafe { (base as *const usize).read() };
-        let layout = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
-        unsafe { System.dealloc(base, layout) };
-        #[cfg(test)]
-        if tag == TAG_NONE {
-            measure_untracked_delta(-(layout.size() as isize));
-        }
-        if tag != TAG_NONE && tag & TAG_OWNED == 0 {
-            note_free_kind(l.size(), tag == TAG_RAW, p as usize);
-        }
-        #[cfg(feature = "heap-accounting-shadow")]
-        if tag != TAG_NONE {
-            heap_shadow::run(|model| {
-                model.note_free_kind(
-                    observed_request(tag, l.size()),
-                    tag & 3 == TAG_RAW,
-                    (p as usize).into(),
-                )
-            });
-        }
-    }
-
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
-        let h = header(l.align());
-        let base = unsafe { p.sub(h) };
-        let tag = unsafe { (base as *const usize).read() };
-        let old = unsafe { Layout::from_size_align_unchecked(l.size().max(1) + h, h) };
-        let layout = unsafe { Layout::from_size_align_unchecked(new_size.max(1) + h, h) };
-        let q = unsafe { System.alloc(layout) };
-        if q.is_null() {
-            return q;
-        }
-        unsafe { std::ptr::copy_nonoverlapping(p, q.add(h), l.size().min(new_size)) };
-        unsafe { System.dealloc(base, old) };
-        if tag != TAG_NONE && tag & TAG_OWNED == 0 {
-            note_reallocation(
-                p as usize,
-                l.size(),
-                q as usize + h,
-                new_size,
-                tag == TAG_RAW,
-            );
-        }
-        #[cfg(feature = "heap-accounting-shadow")]
-        if tag != TAG_NONE {
-            heap_shadow::run(|model| {
-                model.note_reallocation(
-                    (p as usize).into(),
-                    observed_request(tag, l.size()),
-                    (q as usize + h).into(),
-                    observed_request(tag, new_size),
-                    tag & 3 == TAG_RAW,
-                )
-            });
-        }
-        #[cfg(test)]
-        if tag == TAG_NONE {
-            measure_untracked_delta(layout.size() as isize - old.size() as isize);
-        }
-        unsafe { (q as *mut usize).write(tag) };
-        unsafe { q.add(h) }
-    }
-}
-
-#[global_allocator]
-static ALLOC: Counting = Counting;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn untracked_measure_counts_retained_allocations_not_temporaries() {
-        let (retained, bytes) = measure_untracked(|| {
-            let mut temporary = vec![0u8; 8192];
-            temporary.resize(16384, 1);
-            std::hint::black_box(&temporary);
-            let retained = vec![1u8; 64];
-            drop(temporary);
-            retained
-        });
-        assert_eq!(bytes, retained.capacity() + header(1));
-        assert!(UNTRACKED_MEASURE.with(|m| m.get().is_none()));
-        drop(retained);
-    }
 
     #[test]
     fn request_sizes_match_zend() {
