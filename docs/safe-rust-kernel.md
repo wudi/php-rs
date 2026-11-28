@@ -5650,6 +5650,20 @@ for the previous native loop, 32.032 ms for the checked loop and 234.634 ms
 for interpretation. The extra dispatch cost in the checked loop remains a
 performance target.
 
+Checkpoint 86 recognizes a checked accumulation loop with a positive constant
+index step, a loop-invariant bound and distinct slots. It holds the accumulator
+and index as Rust locals, then restores every value and temporary needed on
+normal exit, overflow or interrupt. If the index addition fails after the sum
+addition succeeds, only the already-executed part of that iteration is
+committed. A slot-by-slot test checks normal exit, both overflows in the
+first and later iterations, and interruption against the stepwise runner.
+All 29 focused PHP fixtures and 34 shared-cache responses match the reference
+on macOS. Seven interleaved samples of the same accumulation loop give
+medians of 4.336 ms native, 32.678 ms stepwise checked, 2.567 ms using local
+values and 243.170 ms interpreted. Other checked loops retain the stepwise
+executor. All 356 macOS heap-shadow tests and 1,143 local differential cases
+pass.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

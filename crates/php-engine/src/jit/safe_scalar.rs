@@ -373,8 +373,157 @@ fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<(), u32
 pub(super) struct Loop {
     steps: Vec<Step>,
     condition: Word,
+    accumulation: Option<AccumulatorLoop>,
     header_ip: u32,
     exit_ip: u32,
+}
+
+struct UpdateSlots {
+    value: usize,
+    temporary: usize,
+}
+
+impl UpdateSlots {
+    fn store(&self, slots: &mut [i64; MAX_JIT_SLOTS], value: i64) {
+        slots[self.temporary] = value;
+        slots[self.value] = value;
+    }
+}
+
+/// An induction variable advancing by a positive constant and an accumulator
+/// adding its previous value each iteration. Independent slots allow both
+/// values to stay local until a normal exit, overflow or interrupt.
+struct AccumulatorLoop {
+    sum: UpdateSlots,
+    index: UpdateSlots,
+    sum_ip: u32,
+    index_ip: u32,
+    increment: i64,
+    limit: Word,
+    comparison: usize,
+}
+
+impl AccumulatorLoop {
+    fn compile(steps: &[Step], condition: Word) -> Option<Self> {
+        let [
+            Step::Calculate {
+                target: sum_tmp,
+                operator: Arithmetic::Add,
+                left: Word::Slot(sum_left),
+                right: Word::Slot(sum_right),
+                resume_ip: sum_ip,
+            },
+            Step::Assign {
+                target: sum,
+                result: None,
+                source: Word::Slot(sum_source),
+            },
+            Step::Calculate {
+                target: index_tmp,
+                operator: Arithmetic::Add,
+                left: Word::Slot(index_left),
+                right: Word::Literal(increment),
+                resume_ip: index_ip,
+            },
+            Step::Assign {
+                target: index,
+                result: None,
+                source: Word::Slot(index_source),
+            },
+            Step::Compare {
+                target: comparison,
+                condition: Comparison::Less,
+                left: Word::Slot(checked_index),
+                right: limit,
+            },
+        ] = steps
+        else {
+            return None;
+        };
+        if !matches!(condition, Word::Slot(slot) if slot == *comparison)
+            || sum_source != sum_tmp
+            || index_source != index_tmp
+            || index_left != index
+            || checked_index != index
+            || *increment <= 0
+            || !((sum_left == sum && sum_right == index) || (sum_left == index && sum_right == sum))
+        {
+            return None;
+        }
+        let written = [*sum, *index, *sum_tmp, *index_tmp, *comparison];
+        if written
+            .iter()
+            .enumerate()
+            .any(|(offset, slot)| written[..offset].contains(slot))
+            || matches!(limit, Word::Slot(slot) if written.contains(slot))
+        {
+            return None;
+        }
+        Some(Self {
+            sum: UpdateSlots {
+                value: *sum,
+                temporary: *sum_tmp,
+            },
+            index: UpdateSlots {
+                value: *index,
+                temporary: *index_tmp,
+            },
+            sum_ip: *sum_ip,
+            index_ip: *index_ip,
+            increment: *increment,
+            limit: *limit,
+            comparison: *comparison,
+        })
+    }
+
+    fn write_back(&self, slots: &mut [i64; MAX_JIT_SLOTS], sum: i64, index: i64, taken: bool) {
+        self.sum.store(slots, sum);
+        self.index.store(slots, index);
+        slots[self.comparison] = i64::from(taken);
+    }
+
+    fn execute(
+        &self,
+        slots: &mut [i64; MAX_JIT_SLOTS],
+        header: u32,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> Result<(), u32> {
+        let mut sum = slots[self.sum.value];
+        let mut index = slots[self.index.value];
+        let limit = self.limit.read(slots);
+        let mut completed = false;
+        let mut countdown = JIT_POLL_INTERVAL;
+        loop {
+            let Some(next_sum) = sum.checked_add(index) else {
+                if completed {
+                    self.write_back(slots, sum, index, true);
+                }
+                return Err(self.sum_ip);
+            };
+            let Some(next_index) = index.checked_add(self.increment) else {
+                if completed {
+                    self.write_back(slots, sum, index, true);
+                }
+                self.sum.store(slots, next_sum);
+                return Err(self.index_ip);
+            };
+            sum = next_sum;
+            index = next_index;
+            if index >= limit {
+                self.write_back(slots, sum, index, false);
+                return Ok(());
+            }
+            completed = true;
+            countdown -= 1;
+            if countdown == 0 {
+                if interrupted() {
+                    self.write_back(slots, sum, index, true);
+                    return Err(header);
+                }
+                countdown = JIT_POLL_INTERVAL;
+            }
+        }
+    }
 }
 
 impl Loop {
@@ -410,12 +559,20 @@ impl Loop {
             index: &plan.slot_index,
         };
         let (_, body) = plan.reachable.split_last()?;
+        let steps = steps(oa, slots, body)?;
+        let condition = Word::from_operand(oa, slots, branch.op1, BOOLEAN)?;
         Some(Self {
-            steps: steps(oa, slots, body)?,
-            condition: Word::from_operand(oa, slots, branch.op1, BOOLEAN)?,
+            accumulation: AccumulatorLoop::compile(&steps, condition),
+            steps,
+            condition,
             header_ip,
             exit_ip,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses_accumulation(&self) -> bool {
+        self.accumulation.is_some()
     }
 
     pub(super) fn exit_masks(&self, plan: &LoopPlan) -> Option<Vec<(u32, u64)>> {
@@ -437,6 +594,11 @@ impl Loop {
         slots: &mut [i64; MAX_JIT_SLOTS],
         mut interrupted: impl FnMut() -> bool,
     ) -> Result<u32, u32> {
+        if let Some(accumulation) = &self.accumulation {
+            return accumulation
+                .execute(slots, self.header_ip, interrupted)
+                .map(|()| self.exit_ip);
+        }
         let mut countdown = JIT_POLL_INTERVAL;
         loop {
             run_steps(&self.steps, slots)?;
@@ -459,6 +621,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn integer_loop_local_updates_match_stepwise_slots_on_every_exit() {
+        let steps = vec![
+            Step::Calculate {
+                target: 2,
+                operator: Arithmetic::Add,
+                left: Word::Slot(0),
+                right: Word::Slot(1),
+                resume_ip: 7,
+            },
+            Step::Assign {
+                target: 0,
+                result: None,
+                source: Word::Slot(2),
+            },
+            Step::Calculate {
+                target: 3,
+                operator: Arithmetic::Add,
+                left: Word::Slot(1),
+                right: Word::Literal(2),
+                resume_ip: 9,
+            },
+            Step::Assign {
+                target: 1,
+                result: None,
+                source: Word::Slot(3),
+            },
+            Step::Compare {
+                target: 4,
+                condition: Comparison::Less,
+                left: Word::Slot(1),
+                right: Word::Slot(5),
+            },
+        ];
+        let condition = Word::Slot(4);
+        let mut code = Loop {
+            steps,
+            condition,
+            accumulation: None,
+            header_ip: 7,
+            exit_ip: 13,
+        };
+        for (sum, index, limit, expected) in [
+            (10, 0, 5, Ok(13)),
+            (i64::MAX, 1, 10, Err(7)),
+            (i64::MAX - 3, 1, 10, Err(7)),
+            (i64::MIN, i64::MAX, i64::MAX, Err(9)),
+            (i64::MIN, i64::MAX - 3, i64::MAX, Err(9)),
+            (0, 0, 1_000_000, Err(7)),
+        ] {
+            let mut stepwise = [17; MAX_JIT_SLOTS];
+            stepwise[0] = sum;
+            stepwise[1] = index;
+            stepwise[5] = limit;
+            let mut fast = stepwise;
+            code.accumulation = None;
+            assert_eq!(code.execute(&mut stepwise, || true), expected);
+            code.accumulation = Some(AccumulatorLoop::compile(&code.steps, condition).unwrap());
+            assert_eq!(code.execute(&mut fast, || true), expected);
+            assert_eq!(fast, stepwise);
+        }
+    }
+
+    #[test]
     fn integer_loop_polls_only_taken_edges_and_resumes_at_the_header() {
         let code = Loop {
             steps: vec![Step::Calculate {
@@ -469,6 +694,7 @@ mod tests {
                 resume_ip: 7,
             }],
             condition: Word::Slot(1),
+            accumulation: None,
             header_ip: 7,
             exit_ip: 9,
         };

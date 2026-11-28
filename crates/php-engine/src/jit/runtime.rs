@@ -961,7 +961,10 @@ mod tests {
                 let LoopJitState::Compiled(code) = &entry.state else {
                     panic!("integer loop did not compile");
                 };
-                assert!(matches!(&code.entry, crate::jit::LoopEntry::Integer(_)));
+                let crate::jit::LoopEntry::Integer(code) = &code.entry else {
+                    panic!("expected the checked integer loop");
+                };
+                assert!(code.uses_accumulation());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.func_entries, 0);
                 assert_eq!(stats.loop_osr_entries, 2);
