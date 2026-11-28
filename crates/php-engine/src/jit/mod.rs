@@ -818,7 +818,7 @@ struct SharedFuncCode {
 fn compile_scalar_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<SharedFuncCode> {
     let code = safe_scalar::Function::compile(oa, plan)?;
     let deopt_valid_masks = code.deopt_masks(plan);
-    let uses_string_owners = code.uses_string_owners();
+    let uses_string_owners = code.uses_string_owners() || !plan.assoc_accesses.is_empty();
     Some(SharedFuncCode {
         entry: FunctionEntry::ScalarLeaf(Arc::new(code)),
         is_recursive: false,
@@ -843,7 +843,7 @@ fn compile_scalar_loop(oa: &OpArray, plan: &analyze::LoopPlan) -> Option<SharedL
     Some(SharedLoopCode {
         exit_valid_masks: code.exit_masks(plan)?,
         entry: LoopEntry::Scalar(Arc::new(code)),
-        uses_string_owners: false,
+        uses_string_owners: !plan.assoc_accesses.is_empty(),
         code_owner: None,
     })
 }

@@ -6,8 +6,10 @@ use std::collections::HashMap;
 
 use super::{
     JIT_POLL_INTERVAL, MAX_JIT_SLOTS, ScalarTy, ValTy,
-    analyze::{BuiltinArg, BuiltinIntrinsicKind, BuiltinIntrinsicSite, FuncPlan, LoopPlan},
-    array_owner, safe_string,
+    analyze::{
+        AssocAccess, BuiltinArg, BuiltinIntrinsicKind, BuiltinIntrinsicSite, FuncPlan, LoopPlan,
+    },
+    array_owner, safe_string, string_owner,
 };
 use crate::compile::expr::CAST_DOUBLE;
 use crate::opcode::{OpArray, Opcode, Operand};
@@ -52,6 +54,7 @@ struct Slots<'a> {
     types: &'a [(u32, ValTy)],
     index: &'a HashMap<u32, usize>,
     builtins: &'a [BuiltinIntrinsicSite],
+    assoc_accesses: &'a HashMap<usize, AssocAccess>,
 }
 
 impl Slots<'_> {
@@ -301,6 +304,70 @@ impl NumericBuiltin {
 }
 
 #[derive(Clone, Copy)]
+enum ArrayKey {
+    Index(Word),
+    Literal { index: u32, hash: u64 },
+}
+
+impl ArrayKey {
+    fn read(self, array: i64, slots: &[i64; MAX_JIT_SLOTS], element: ScalarTy) -> Option<i64> {
+        let value = match self {
+            Self::Index(index) => {
+                let index = usize::try_from(index.read(slots)).ok()?;
+                array_owner::with(array, |owner| owner.jit_packed_get(index)).flatten()
+            }
+            Self::Literal { index, hash } => string_owner::with_literal(index, |key| {
+                array_owner::with(array, |owner| owner.jit_get_str_hashed(key, hash)).flatten()
+            })
+            .flatten(),
+        }?;
+        element.encode_zval(&value)
+    }
+
+    fn write(self, array: i64, slots: &[i64; MAX_JIT_SLOTS], value: crate::zval::Zval) -> bool {
+        match self {
+            Self::Index(index) => array_owner::packed_set(array, index.read(slots), value),
+            Self::Literal { index, hash } => {
+                string_owner::with_literal(index, |key| {
+                    array_owner::assoc_set(array, key, hash, value)
+                }) == Some(true)
+            }
+        }
+    }
+}
+
+fn array_access(
+    oa: &OpArray,
+    slots: Slots<'_>,
+    ip: usize,
+    base: Operand,
+    offset: Operand,
+) -> Option<(Word, ArrayKey, ScalarTy)> {
+    let (array, ty) = Word::typed(oa, slots, base)?;
+    let (key, element) = match ty {
+        ValTy::PackedArr(element) => (
+            ArrayKey::Index(Word::from_operand(oa, slots, offset, INTEGER)?),
+            element,
+        ),
+        ValTy::AssocArr => {
+            let access = slots.assoc_accesses.get(&ip)?;
+            if offset != Operand::Const(access.lit_idx) {
+                return None;
+            }
+            (
+                ArrayKey::Literal {
+                    index: access.lit_idx,
+                    hash: access.key_hash,
+                },
+                access.ty.as_scalar()?,
+            )
+        }
+        _ => return None,
+    };
+    Some((array, key, element))
+}
+
+#[derive(Clone, Copy)]
 enum Step {
     Assign {
         target: usize,
@@ -348,16 +415,16 @@ enum Step {
         array: Word,
         resume_ip: u32,
     },
-    ReadPackedArray {
+    ReadArray {
         target: usize,
         array: Word,
-        index: Word,
+        key: ArrayKey,
         element: ScalarTy,
         resume_ip: u32,
     },
-    WritePackedArray {
+    WriteArray {
         array: Word,
-        index: Word,
+        key: ArrayKey,
         element: ScalarTy,
         rhs: Word,
         operation: Option<Arithmetic>,
@@ -384,8 +451,8 @@ impl Step {
                 ..
             } => function.can_deopt().then_some(resume_ip),
             Self::CountArray { resume_ip, .. }
-            | Self::ReadPackedArray { resume_ip, .. }
-            | Self::WritePackedArray { resume_ip, .. } => Some(resume_ip),
+            | Self::ReadArray { resume_ip, .. }
+            | Self::WriteArray { resume_ip, .. } => Some(resume_ip),
             _ => None,
         }
     }
@@ -511,9 +578,7 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
             Opcode::AssignDim | Opcode::AssignDimOp
                 if op.result.is_unused() && matches!(op.op1, Operand::Cv(_)) =>
             {
-                let (array, ValTy::PackedArr(element)) = read(op.op1)? else {
-                    return None;
-                };
+                let (array, key, element) = array_access(oa, slots, ip, op.op1, op.op2)?;
                 let data_ip = ip.checked_add(1)?;
                 let data = oa.ops.get(data_ip)?;
                 if data.code != Opcode::OpData || ips.next() != Some(data_ip) {
@@ -530,9 +595,9 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                 } else {
                     None
                 };
-                Step::WritePackedArray {
+                Step::WriteArray {
                     array,
-                    index: Word::from_operand(oa, slots, op.op2, INTEGER)?,
+                    key,
                     element,
                     rhs: Word::from_operand(oa, slots, data.op1, ty)?,
                     operation,
@@ -551,13 +616,11 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                 }
             }
             Opcode::FetchDimR if matches!(op.op1, Operand::Cv(_)) => {
-                let (array, ValTy::PackedArr(element)) = read(op.op1)? else {
-                    return None;
-                };
-                Step::ReadPackedArray {
+                let (array, key, element) = array_access(oa, slots, ip, op.op1, op.op2)?;
+                Step::ReadArray {
                     target: slots.find(op.result, ValTy::Scalar(element))?,
                     array,
-                    index: Word::from_operand(oa, slots, op.op2, INTEGER)?,
+                    key,
                     element,
                     resume_ip: u32::try_from(ip).ok()?,
                 }
@@ -929,6 +992,7 @@ impl Function {
             types: &plan.slots,
             index: &plan.slot_index,
             builtins: &plan.builtin_intrinsics,
+            assoc_accesses: &plan.assoc_accesses,
         };
         let reachable = &plan.reachable;
         if reachable.first() != Some(&0) {
@@ -1094,12 +1158,6 @@ impl Function {
     }
 }
 
-fn read_packed_scalar(array: i64, index: i64, element: ScalarTy) -> Option<i64> {
-    let index = usize::try_from(index).ok()?;
-    let value = array_owner::with(array, |array| array.jit_packed_get(index))??;
-    element.encode_zval(&value)
-}
-
 fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<(), u32> {
     for &step in steps {
         match step {
@@ -1179,35 +1237,35 @@ fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<(), u32
                 slots[target] = array_owner::with(array.read(slots), |array| array.len() as i64)
                     .ok_or(resume_ip)?;
             }
-            Step::ReadPackedArray {
+            Step::ReadArray {
                 target,
                 array,
-                index,
+                key,
                 element,
                 resume_ip,
             } => {
-                slots[target] = read_packed_scalar(array.read(slots), index.read(slots), element)
+                slots[target] = key
+                    .read(array.read(slots), slots, element)
                     .ok_or(resume_ip)?;
             }
-            Step::WritePackedArray {
+            Step::WriteArray {
                 array,
-                index,
+                key,
                 element,
                 rhs,
                 operation,
                 resume_ip,
             } => {
                 let array = array.read(slots);
-                let index = index.read(slots);
                 let rhs = rhs.read(slots);
                 let value = if let Some(operation) = operation {
-                    let old = read_packed_scalar(array, index, element).ok_or(resume_ip)?;
+                    let old = key.read(array, slots, element).ok_or(resume_ip)?;
                     operation.apply(old, rhs).ok_or(resume_ip)?
                 } else {
                     rhs
                 };
                 if crate::mem::overflow_pending()
-                    || !array_owner::packed_set(array, index, element.decode_zval(value))
+                    || !key.write(array, slots, element.decode_zval(value))
                 {
                     return Err(resume_ip);
                 }
@@ -1758,6 +1816,7 @@ impl Loop {
             types: &plan.slots,
             index: &plan.slot_index,
             builtins: &plan.builtin_intrinsics,
+            assoc_accesses: &plan.assoc_accesses,
         };
         let body = LinearLoop::compile(oa, plan, slots)
             .map(LoopBody::Linear)
