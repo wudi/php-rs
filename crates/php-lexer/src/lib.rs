@@ -4,6 +4,8 @@
 //! up in exactly one token (whitespace and comments included) and tokens are
 //! byte spans, so string values are decoded by the parser, not here.
 
+#![forbid(unsafe_code)]
+
 mod token;
 
 pub use token::{Token, TokenKind};

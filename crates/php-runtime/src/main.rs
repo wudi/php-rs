@@ -5,6 +5,8 @@
 //! optional C-library extensions (unless opted in via Cargo features) so
 //! `php-rs build --bundle --minimal` emits compact, low-dependency binaries.
 
+#![forbid(unsafe_code)]
+
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::ExitCode;

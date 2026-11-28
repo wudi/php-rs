@@ -3,6 +3,8 @@
 //! `Zend/zend_language_parser.y` with actions stripped). The generic parse
 //! tree is then converted into a `php_ast` program in `tree.rs`.
 
+#![forbid(unsafe_code)]
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;

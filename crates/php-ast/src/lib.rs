@@ -1,6 +1,8 @@
 //! PHP 8.5 AST. Shapes follow `Zend/zend_ast.h`, but use typed enums instead of
 //! one generic node so later stages get exhaustive matching.
 
+#![forbid(unsafe_code)]
+
 mod expr;
 pub mod retained;
 mod stmt;
