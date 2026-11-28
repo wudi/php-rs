@@ -5,11 +5,12 @@
 use std::collections::HashMap;
 
 use super::{
-    JIT_POLL_INTERVAL, MAX_JIT_SLOTS, ScalarTy, ValTy,
+    JIT_POLL_INTERVAL, JitCtx, MAX_JIT_SLOTS, ScalarTy, ValTy,
     analyze::{
         AssocAccess, BuiltinArg, BuiltinIntrinsicKind, BuiltinIntrinsicSite, FuncPlan, LoopPlan,
+        PropAccess,
     },
-    array_owner, safe_string, string_owner,
+    array_owner, helpers, safe_string, string_owner,
 };
 use crate::compile::expr::CAST_DOUBLE;
 use crate::opcode::{OpArray, Opcode, Operand};
@@ -55,6 +56,7 @@ struct Slots<'a> {
     index: &'a HashMap<u32, usize>,
     builtins: &'a [BuiltinIntrinsicSite],
     assoc_accesses: &'a HashMap<usize, AssocAccess>,
+    prop_accesses: &'a HashMap<usize, PropAccess>,
 }
 
 impl Slots<'_> {
@@ -368,6 +370,88 @@ fn array_access(
 }
 
 #[derive(Clone, Copy)]
+enum Receiver {
+    This,
+    Local(Word),
+}
+
+#[derive(Clone, Copy)]
+struct Property {
+    receiver: Receiver,
+    class_slot: u8,
+    slot: u32,
+    ty: ScalarTy,
+}
+
+impl Property {
+    fn compile(oa: &OpArray, slots: Slots<'_>, ip: usize, operand: Operand) -> Option<Self> {
+        let access = slots.prop_accesses.get(&ip)?;
+        let receiver = if operand.is_unused() {
+            Receiver::This
+        } else if matches!(operand, Operand::Cv(_)) {
+            let (word, ValTy::Obj(_)) = Word::typed(oa, slots, operand)? else {
+                return None;
+            };
+            Receiver::Local(word)
+        } else {
+            return None;
+        };
+        Some(Self {
+            receiver,
+            class_slot: access.class_slot,
+            slot: access.slot,
+            ty: access.ty,
+        })
+    }
+
+    fn receiver(self, slots: &[i64; MAX_JIT_SLOTS], ctx: &JitCtx) -> i64 {
+        match self.receiver {
+            Receiver::This => ctx.this_word,
+            Receiver::Local(word) => word.read(slots),
+        }
+    }
+
+    fn read(self, slots: &[i64; MAX_JIT_SLOTS], ctx: &JitCtx) -> Option<i64> {
+        let word = self.receiver(slots, ctx);
+        let class = *ctx.class_ids.get(usize::from(self.class_slot))?;
+        let value = match self.ty {
+            ScalarTy::Int => helpers::phprs_jit_obj_get_int(word, class, self.slot),
+            ScalarTy::Float => {
+                helpers::phprs_jit_obj_get_float(word, class, self.slot).to_bits() as i64
+            }
+            ScalarTy::Bool => i64::from(helpers::phprs_jit_obj_get_bool(word, class, self.slot)),
+        };
+        (helpers::phprs_jit_object_failed() == 0).then_some(value)
+    }
+
+    fn write(self, slots: &[i64; MAX_JIT_SLOTS], ctx: &JitCtx, value: i64) -> bool {
+        let word = self.receiver(slots, ctx);
+        let Some(&class) = ctx.class_ids.get(usize::from(self.class_slot)) else {
+            return false;
+        };
+        let failed = match self.ty {
+            ScalarTy::Int => helpers::phprs_jit_obj_set_int(word, class, self.slot, value),
+            ScalarTy::Float => helpers::phprs_jit_obj_set_float(
+                word,
+                class,
+                self.slot,
+                f64::from_bits(value as u64),
+            ),
+            ScalarTy::Bool => {
+                helpers::phprs_jit_obj_set_bool(word, class, self.slot, u8::from(value != 0))
+            }
+        };
+        failed == 0
+    }
+}
+
+fn paired_data(oa: &OpArray, ips: &mut impl Iterator<Item = usize>, ip: usize) -> Option<Operand> {
+    let data_ip = ip.checked_add(1)?;
+    let data = oa.ops.get(data_ip)?;
+    (data.code == Opcode::OpData && ips.next() == Some(data_ip)).then_some(data.op1)
+}
+
+#[derive(Clone, Copy)]
 enum Step {
     Assign {
         target: usize,
@@ -430,6 +514,18 @@ enum Step {
         operation: Option<Arithmetic>,
         resume_ip: u32,
     },
+    ReadProperty {
+        target: usize,
+        property: Property,
+        resume_ip: u32,
+    },
+    WriteProperty {
+        property: Property,
+        rhs: Word,
+        operation: Option<Arithmetic>,
+        result: Option<(usize, bool)>,
+        resume_ip: u32,
+    },
 }
 
 impl Step {
@@ -452,7 +548,9 @@ impl Step {
             } => function.can_deopt().then_some(resume_ip),
             Self::CountArray { resume_ip, .. }
             | Self::ReadArray { resume_ip, .. }
-            | Self::WriteArray { resume_ip, .. } => Some(resume_ip),
+            | Self::WriteArray { resume_ip, .. }
+            | Self::ReadProperty { resume_ip, .. }
+            | Self::WriteProperty { resume_ip, .. } => Some(resume_ip),
             _ => None,
         }
     }
@@ -579,11 +677,7 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                 if op.result.is_unused() && matches!(op.op1, Operand::Cv(_)) =>
             {
                 let (array, key, element) = array_access(oa, slots, ip, op.op1, op.op2)?;
-                let data_ip = ip.checked_add(1)?;
-                let data = oa.ops.get(data_ip)?;
-                if data.code != Opcode::OpData || ips.next() != Some(data_ip) {
-                    return None;
-                }
+                let data = paired_data(oa, &mut ips, ip)?;
                 let ty = ValTy::Scalar(element);
                 let operation = if op.code == Opcode::AssignDimOp {
                     Some(Arithmetic::from_opcode(
@@ -599,8 +693,61 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     array,
                     key,
                     element,
-                    rhs: Word::from_operand(oa, slots, data.op1, ty)?,
+                    rhs: Word::from_operand(oa, slots, data, ty)?,
                     operation,
+                    resume_ip: u32::try_from(ip).ok()?,
+                }
+            }
+            Opcode::FetchObjR => {
+                let property = Property::compile(oa, slots, ip, op.op1)?;
+                Step::ReadProperty {
+                    target: slots.find(op.result, ValTy::Scalar(property.ty))?,
+                    property,
+                    resume_ip: u32::try_from(ip).ok()?,
+                }
+            }
+            Opcode::AssignObj | Opcode::AssignObjOp if op.result.is_unused() => {
+                let property = Property::compile(oa, slots, ip, op.op1)?;
+                let (rhs, rhs_ty) = read(paired_data(oa, &mut ips, ip)?)?;
+                let ty = ValTy::Scalar(property.ty);
+                let operation = if op.code == Opcode::AssignObjOp {
+                    Some(Arithmetic::from_opcode(
+                        opcode_from_ext(op.ext),
+                        ty,
+                        rhs_ty,
+                        ty,
+                    )?)
+                } else if rhs_ty == ty {
+                    None
+                } else {
+                    return None;
+                };
+                Step::WriteProperty {
+                    property,
+                    rhs,
+                    operation,
+                    result: None,
+                    resume_ip: u32::try_from(ip).ok()?,
+                }
+            }
+            Opcode::PreIncObj | Opcode::PreDecObj | Opcode::PostIncObj | Opcode::PostDecObj => {
+                let property = Property::compile(oa, slots, ip, op.op1)?;
+                let ty = ValTy::Scalar(property.ty);
+                let opcode = if matches!(op.code, Opcode::PreIncObj | Opcode::PostIncObj) {
+                    Opcode::Add
+                } else {
+                    Opcode::Sub
+                };
+                let returns_old = matches!(op.code, Opcode::PostIncObj | Opcode::PostDecObj);
+                Step::WriteProperty {
+                    property,
+                    rhs: Word::Literal(if ty == FLOAT {
+                        1.0f64.to_bits() as i64
+                    } else {
+                        1
+                    }),
+                    operation: Some(Arithmetic::from_opcode(opcode, ty, ty, ty)?),
+                    result: result(ty)?.map(|target| (target, returns_old)),
                     resume_ip: u32::try_from(ip).ok()?,
                 }
             }
@@ -692,8 +839,8 @@ impl ReturnPath {
         })
     }
 
-    fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<i64, u32> {
-        run_steps(&self.steps, slots)?;
+    fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS], ctx: &JitCtx) -> Result<i64, u32> {
+        run_steps(&self.steps, slots, ctx)?;
         Ok(self.result.read(slots))
     }
 }
@@ -849,6 +996,7 @@ impl BlockFunction {
     fn execute(
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
+        ctx: &JitCtx,
         mut interrupted: impl FnMut() -> bool,
     ) -> Result<BlockResult, u32> {
         if let Some(accumulator) = self.branch_accumulator.as_deref() {
@@ -858,16 +1006,16 @@ impl BlockFunction {
             let BlockExit::Return(result) = exit.exit else {
                 unreachable!("validated accumulator return");
             };
-            run_steps(&entry.steps, slots)?;
+            run_steps(&entry.steps, slots, ctx)?;
             accumulator.execute(slots, interrupted)?;
-            run_steps(&exit.steps, slots)?;
+            run_steps(&exit.steps, slots, ctx)?;
             return Ok(BlockResult::Returned(result.read(slots)));
         }
         let mut current = 0;
         let mut countdown = JIT_POLL_INTERVAL;
         loop {
             let block = &self.blocks[current];
-            run_steps(&block.steps, slots)?;
+            run_steps(&block.steps, slots, ctx)?;
             let next = match block.exit {
                 BlockExit::Return(word) => return Ok(BlockResult::Returned(word.read(slots))),
                 BlockExit::Jump(target) => target,
@@ -941,16 +1089,17 @@ impl CountedFunction {
     fn execute(
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
+        ctx: &JitCtx,
         interrupted: impl FnMut() -> bool,
     ) -> Result<i64, u32> {
-        run_steps(&self.prefix, slots)?;
-        run_steps(std::slice::from_ref(&self.initial_check), slots)?;
+        run_steps(&self.prefix, slots, ctx)?;
+        run_steps(std::slice::from_ref(&self.initial_check), slots, ctx)?;
         if slots[self.counter.comparison] != 0 {
             // The initial comparison already took the first backward edge.
             self.counter
                 .execute(slots, self.header_ip, JIT_POLL_INTERVAL - 1, interrupted)?;
         }
-        self.suffix.execute(slots)
+        self.suffix.execute(slots, ctx)
     }
 }
 
@@ -970,7 +1119,7 @@ impl Function {
             || !ret_ty.is_scalar()
             || !plan.slots.iter().all(|&(slot, ty)| {
                 ty.is_scalar()
-                    || matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr)
+                    || matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_))
                         && plan.param_tys.get(slot as usize) == Some(&ty)
             })
             || !plan
@@ -982,8 +1131,6 @@ impl Function {
             || !plan.inlined_funcs.is_empty()
             || !plan.inlined_oas.is_empty()
             || !plan.fe_iters.is_empty()
-            || plan.this_class_id.is_some()
-            || plan.uses_objects
             || plan.total_str_bufs != 0
         {
             return None;
@@ -993,6 +1140,7 @@ impl Function {
             index: &plan.slot_index,
             builtins: &plan.builtin_intrinsics,
             assoc_accesses: &plan.assoc_accesses,
+            prop_accesses: &plan.prop_accesses,
         };
         let reachable = &plan.reachable;
         if reachable.first() != Some(&0) {
@@ -1131,25 +1279,26 @@ impl Function {
     pub(super) fn execute(
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
+        ctx: &JitCtx,
         interrupted: impl FnMut() -> bool,
     ) -> Result<i64, u32> {
         match &self.body {
-            Body::Straight(path) => path.execute(slots),
+            Body::Straight(path) => path.execute(slots, ctx),
             Body::Split {
                 prefix,
                 condition,
                 when_zero,
                 otherwise,
             } => {
-                run_steps(prefix, slots)?;
+                run_steps(prefix, slots, ctx)?;
                 if condition.read(slots) == 0 {
-                    when_zero.execute(slots)
+                    when_zero.execute(slots, ctx)
                 } else {
-                    otherwise.execute(slots)
+                    otherwise.execute(slots, ctx)
                 }
             }
-            Body::Counted(counted) => counted.execute(slots, interrupted),
-            Body::Blocks(graph) => match graph.execute(slots, interrupted)? {
+            Body::Counted(counted) => counted.execute(slots, ctx, interrupted),
+            Body::Blocks(graph) => match graph.execute(slots, ctx, interrupted)? {
                 BlockResult::Returned(result) => Ok(result),
                 BlockResult::Exited(_) => unreachable!("function graph has no OSR exit"),
             },
@@ -1158,7 +1307,7 @@ impl Function {
     }
 }
 
-fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<(), u32> {
+fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS], ctx: &JitCtx) -> Result<(), u32> {
     for &step in steps {
         match step {
             Step::Assign {
@@ -1268,6 +1417,34 @@ fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<(), u32
                     || !key.write(array, slots, element.decode_zval(value))
                 {
                     return Err(resume_ip);
+                }
+            }
+            Step::ReadProperty {
+                target,
+                property,
+                resume_ip,
+            } => {
+                slots[target] = property.read(slots, ctx).ok_or(resume_ip)?;
+            }
+            Step::WriteProperty {
+                property,
+                rhs,
+                operation,
+                result,
+                resume_ip,
+            } => {
+                let rhs = rhs.read(slots);
+                let (old, value) = if let Some(operation) = operation {
+                    let old = property.read(slots, ctx).ok_or(resume_ip)?;
+                    (old, operation.apply(old, rhs).ok_or(resume_ip)?)
+                } else {
+                    (rhs, rhs)
+                };
+                if !property.write(slots, ctx, value) {
+                    return Err(resume_ip);
+                }
+                if let Some((target, returns_old)) = result {
+                    slots[target] = if returns_old { old } else { value };
                 }
             }
         }
@@ -1795,7 +1972,7 @@ impl Loop {
         if plan.reachable.first() != Some(&plan.header_ip)
             || !plan.slots.iter().enumerate().all(|(index, &(_, ty))| {
                 ty.is_scalar()
-                    || matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr)
+                    || matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_))
                         && plan.live_in_mask & (1 << index) != 0
             })
             || plan
@@ -1806,8 +1983,6 @@ impl Loop {
             || !plan.inlined_funcs.is_empty()
             || !plan.inlined_methods.is_empty()
             || !plan.inlined_oas.is_empty()
-            || plan.this_class_id.is_some()
-            || plan.uses_objects
             || plan.total_str_bufs != 0
         {
             return None;
@@ -1817,6 +1992,7 @@ impl Loop {
             index: &plan.slot_index,
             builtins: &plan.builtin_intrinsics,
             assoc_accesses: &plan.assoc_accesses,
+            prop_accesses: &plan.prop_accesses,
         };
         let body = LinearLoop::compile(oa, plan, slots)
             .map(LoopBody::Linear)
@@ -1878,11 +2054,12 @@ impl Loop {
     pub(super) fn execute(
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
+        ctx: &JitCtx,
         interrupted: impl FnMut() -> bool,
     ) -> Result<u32, u32> {
         match &self.body {
-            LoopBody::Linear(body) => body.execute(slots, interrupted),
-            LoopBody::Blocks(body) => match body.execute(slots, interrupted)? {
+            LoopBody::Linear(body) => body.execute(slots, ctx, interrupted),
+            LoopBody::Blocks(body) => match body.execute(slots, ctx, interrupted)? {
                 BlockResult::Exited(ip) => Ok(ip),
                 BlockResult::Returned(_) => unreachable!("OSR graph has no PHP return"),
             },
@@ -1926,6 +2103,7 @@ impl LinearLoop {
     pub(super) fn execute(
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
+        ctx: &JitCtx,
         mut interrupted: impl FnMut() -> bool,
     ) -> Result<u32, u32> {
         if let Some(accumulation) = &self.accumulation {
@@ -1940,7 +2118,7 @@ impl LinearLoop {
         }
         let mut countdown = JIT_POLL_INTERVAL;
         loop {
-            run_steps(&self.steps, slots)?;
+            run_steps(&self.steps, slots, ctx)?;
             if self.condition.read(slots) == 0 {
                 return Ok(self.exit_ip);
             }
@@ -1982,7 +2160,10 @@ mod tests {
             },
         };
         let mut slots = [0; MAX_JIT_SLOTS];
-        assert_eq!(counter.execute(&mut slots, || true), Err(3));
+        assert_eq!(
+            counter.execute(&mut slots, &JitCtx::new(0, 0), || true),
+            Err(3)
+        );
         assert_eq!(slots[0], JIT_POLL_INTERVAL - 1);
         assert_eq!(slots[1], 1);
     }
@@ -2044,9 +2225,15 @@ mod tests {
                 stepwise[3] = limit;
                 let mut fast = stepwise;
                 code.counter = None;
-                assert_eq!(code.execute(&mut stepwise, || true), expected);
+                assert_eq!(
+                    code.execute(&mut stepwise, &JitCtx::new(0, 0), || true),
+                    expected
+                );
                 code.counter = Some(CounterLoop::compile(&code.steps, condition).unwrap());
-                assert_eq!(code.execute(&mut fast, || true), expected);
+                assert_eq!(
+                    code.execute(&mut fast, &JitCtx::new(0, 0), || true),
+                    expected
+                );
                 assert_eq!(fast, stepwise);
             }
         }
@@ -2072,7 +2259,7 @@ mod tests {
             };
             let mut slots = [31; MAX_JIT_SLOTS];
             slots[0] = old;
-            let result = run_steps(&[step], &mut slots);
+            let result = run_steps(&[step], &mut slots, &JitCtx::new(0, 0));
             assert_eq!(result, expected.map(|_| ()).ok_or(7));
             assert_eq!((slots[0], slots[1]), expected.unwrap_or((old, 31)));
         }
@@ -2135,9 +2322,15 @@ mod tests {
             stepwise[5] = limit;
             let mut fast = stepwise;
             code.accumulation = None;
-            assert_eq!(code.execute(&mut stepwise, || true), expected);
+            assert_eq!(
+                code.execute(&mut stepwise, &JitCtx::new(0, 0), || true),
+                expected
+            );
             code.accumulation = Some(AccumulatorLoop::compile(&code.steps, condition).unwrap());
-            assert_eq!(code.execute(&mut fast, || true), expected);
+            assert_eq!(
+                code.execute(&mut fast, &JitCtx::new(0, 0), || true),
+                expected
+            );
             assert_eq!(fast, stepwise);
         }
     }
@@ -2159,12 +2352,15 @@ mod tests {
             exit_ip: 9,
         };
         let mut slots = [0; MAX_JIT_SLOTS];
-        assert_eq!(code.execute(&mut slots, || panic!("untaken edge")), Ok(9));
+        assert_eq!(
+            code.execute(&mut slots, &JitCtx::new(0, 0), || panic!("untaken edge")),
+            Ok(9)
+        );
         assert_eq!(slots[0], 1);
         slots[1] = 1;
         let mut polls = 0;
         assert_eq!(
-            code.execute(&mut slots, || {
+            code.execute(&mut slots, &JitCtx::new(0, 0), || {
                 polls += 1;
                 polls == 2
             }),

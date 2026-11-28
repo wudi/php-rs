@@ -358,7 +358,7 @@ impl Vm<'_> {
                 unsafe { entry(buf.as_mut_ptr(), &mut ctx) }
             }
             super::LoopEntry::Scalar(code) => {
-                let ip = match code.execute(&mut buf, || {
+                let ip = match code.execute(&mut buf, &ctx, || {
                     super::helpers::phprs_jit_interrupt_requested() != 0
                 }) {
                     Ok(target) => target,
@@ -718,7 +718,7 @@ impl Vm<'_> {
                 unsafe { entry(buf.as_mut_ptr(), &mut ctx) }
             }
             FunctionEntry::ScalarLeaf(function) => {
-                match function.execute(&mut buf, || {
+                match function.execute(&mut buf, &ctx, || {
                     super::helpers::phprs_jit_interrupt_requested() != 0
                 }) {
                     Ok(value) => value,
@@ -1079,7 +1079,7 @@ mod tests {
                 slots[0] = 10_000;
                 let mut polls = 0;
                 let resume = code
-                    .execute(&mut slots, || {
+                    .execute(&mut slots, &super::JitCtx::new(0, 0), || {
                         polls += 1;
                         true
                     })
@@ -1375,6 +1375,76 @@ mod tests {
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 1);
                 assert_eq!(stats.deopts, 3);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
+    fn checked_declared_properties_use_request_class_bindings_and_restore_aliases() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_declared_properties.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let check = |function: &crate::func::FuncRef| {
+                    let FuncBody::User(ops) = &function.body else {
+                        panic!("expected user opcodes");
+                    };
+                    let state = ops.jit.borrow();
+                    let FuncJitState::Compiled(compiled) = &state.func else {
+                        panic!("declared property function did not compile");
+                    };
+                    assert!(matches!(
+                        &compiled.entry,
+                        super::FunctionEntry::ScalarLeaf(_)
+                    ));
+                    assert!(compiled.uses_objects);
+                };
+                check(
+                    vm.functions
+                        .get(b"checked_counter_store".as_slice())
+                        .unwrap(),
+                );
+                check(
+                    vm.functions
+                        .get(b"checked_counter_read".as_slice())
+                        .unwrap(),
+                );
+                let class = vm
+                    .classes
+                    .get(b"checkedpropertycounter".as_slice())
+                    .unwrap();
+                check(class.find_method(b"add").unwrap());
+                check(class.find_method(b"read").unwrap());
+                check(class.find_method(b"postincrement").unwrap());
+                check(class.find_method(b"predecrement").unwrap());
+
+                let function = vm
+                    .functions
+                    .get(b"checked_counter_loop".as_slice())
+                    .unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let [entry] = state.loops.as_slice() else {
+                    panic!("expected one loop site");
+                };
+                let LoopJitState::Compiled(compiled) = &entry.state else {
+                    panic!("declared property OSR did not compile");
+                };
+                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
+                    panic!("expected checked property OSR");
+                };
+                assert!(compiled.uses_objects && code.uses_blocks());
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert_eq!(stats.loop_osr_entries, 1);
+                assert_eq!(stats.deopts, 2);
             }
             vm.take_output()
         };
