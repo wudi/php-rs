@@ -10,12 +10,13 @@
 
 use crate::array::BoxArray;
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::array::Key;
 use crate::class::ClassEntry;
+use crate::heap_allocation::FixedHeader;
 use crate::read_pin::ReadPin;
 use crate::vm::Vm;
 use crate::zval::{ZRef, ZStr, Zval};
@@ -180,6 +181,62 @@ pub enum Extra {
     Native(Box<dyn NativeData>),
 }
 
+const OBJECT_REQUEST: usize = 216;
+
+struct WeakObjectData {
+    // Release the physical weak handle before retiring the request charge.
+    object: Weak<ZObject>,
+    _allocation: FixedHeader<OBJECT_REQUEST>,
+}
+
+/// A weak object handle that carries the accounting for a retained Rc header.
+#[derive(Clone)]
+pub struct WeakZObj(Rc<WeakObjectData>);
+
+impl WeakZObj {
+    pub fn new() -> Self {
+        let _metadata = crate::mem::pause();
+        Self(Rc::new(WeakObjectData {
+            object: Weak::new(),
+            _allocation: FixedHeader::unowned(),
+        }))
+    }
+
+    pub(crate) fn from_rc(object: &Rc<ZObject>) -> Self {
+        let shared = object.weak.get_or_init(|| {
+            let allocation = object.allocation.replace(FixedHeader::unowned());
+            let _metadata = crate::mem::pause();
+            Rc::new(WeakObjectData {
+                object: Rc::downgrade(object),
+                _allocation: allocation,
+            })
+        });
+        Self(shared.clone())
+    }
+
+    pub fn upgrade(&self) -> Option<Rc<ZObject>> {
+        self.0.object.upgrade()
+    }
+
+    pub fn as_ptr(&self) -> *const ZObject {
+        self.0.object.as_ptr()
+    }
+
+    pub fn strong_count(&self) -> usize {
+        self.0.object.strong_count()
+    }
+
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        std::ptr::eq(a.as_ptr(), b.as_ptr())
+    }
+}
+
+impl Default for WeakZObj {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct ZObject {
     pub(crate) handle: u32,
     pub ce: Rc<ClassEntry>,
@@ -200,7 +257,23 @@ pub struct ZObject {
     pub pos: Cell<u32>,
     /// 1-based slot in the GC root buffer, 0 when not buffered
     pub gc_idx: Cell<u32>,
+    // A weak observer moves the inline charge into a shared descriptor.
+    // Keep both carriers after the payload fields so cleanup runs first.
+    allocation: Cell<FixedHeader<OBJECT_REQUEST>>,
+    weak: OnceCell<Rc<WeakObjectData>>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(
+        size_of::<ZObject>() + 2 * size_of::<usize>()
+            == OBJECT_REQUEST
+                + size_of::<Cell<FixedHeader<OBJECT_REQUEST>>>()
+                + size_of::<OnceCell<Rc<WeakObjectData>>>()
+    );
+    assert!(size_of::<WeakZObj>() == size_of::<Weak<ZObject>>());
+    assert!(size_of::<Option<WeakZObj>>() == size_of::<WeakZObj>());
+};
 
 // `EG_FLAGS_OBJECT_STORE_NO_REUSE`: during `zend_objects_store_call_destructors`
 // a freed handle is NOT put back on the free list, so an object a destructor
@@ -279,8 +352,8 @@ impl ObjectIdentity {
 }
 
 struct Store {
-    // Additional Rust identity metadata is uncharged; keep the original PHP
-    // object-store allocation and ZObject layout unchanged.
+    // Additional identity metadata is uncharged. The store's bootstrap weak
+    // handle is removed by ZObject::drop before the rest of the payload drops.
     serials: Vec<u64>,
     objects: Vec<Option<Weak<ZObject>>>,
     free: Vec<u32>,
@@ -465,6 +538,8 @@ impl Drop for ZObject {
 impl ZObj {
     pub fn new(ce: Rc<ClassEntry>, props: Vec<Zval>, extra: Extra) -> ZObj {
         let n = props.len();
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
         let obj = Rc::new_cyclic(|weak: &Weak<ZObject>| {
             let handle = STORE.with(|s| {
                 let mut s = s.borrow_mut();
@@ -498,6 +573,8 @@ impl ZObj {
                 prop_order: RefCell::new(None),
                 pos: Cell::new(0),
                 gc_idx: Cell::new(0),
+                allocation: Cell::new(allocation),
+                weak: OnceCell::new(),
             }
         });
         Self::from_rc(obj)
@@ -518,8 +595,8 @@ impl ZObj {
     pub fn ptr_eq(a: &ZObj, b: &ZObj) -> bool {
         Rc::ptr_eq(&a.0, &b.0)
     }
-    pub fn downgrade(&self) -> Weak<ZObject> {
-        Rc::downgrade(&self.0)
+    pub fn downgrade(&self) -> WeakZObj {
+        WeakZObj::from_rc(&self.0)
     }
     pub fn from_rc(rc: Rc<ZObject>) -> ZObj {
         Self(rc)
@@ -816,6 +893,33 @@ mod tests {
             Vec::new(),
             Extra::None,
         )
+    }
+
+    #[cfg(feature = "heap-accounting-shadow")]
+    #[test]
+    fn object_charge_lasts_until_its_final_weak_header() {
+        use crate::mem;
+        let _request = crate::RequestGuard::begin();
+        let ce = crate::class::class_by_id(crate::class::reserve_class_id(&ZStr::from("test")));
+        let make = || ZObj::new(ce.clone(), Vec::new(), Extra::None);
+        drop(make()); // reserve the object store and free-list slots
+        mem::calibrate();
+        let object = make();
+        let weak = object.downgrade();
+        let other = object.downgrade();
+        assert!(WeakZObj::ptr_eq(&weak, &other));
+        let (live, observed_live) = mem::accounting_comparison();
+        assert_eq!(live.usage, observed_live.usage);
+        drop(object);
+        assert!(weak.upgrade().is_none());
+        drop(other);
+        let (dead, observed_weak) = mem::accounting_comparison();
+        assert_eq!(live.usage, dead.usage);
+        assert_eq!(observed_live.usage, observed_weak.usage);
+        drop(weak);
+        let (owned_end, observed_end) = mem::accounting_comparison();
+        assert!(dead.usage > owned_end.usage);
+        assert_eq!(owned_end.usage, observed_end.usage);
     }
 
     #[test]

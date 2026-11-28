@@ -207,7 +207,7 @@ pub struct Frame {
     /// CVs, then symbols created later (`$GLOBALS` insertion order).
     sym_before_cvs: usize,
     pub closure: Option<ZObj>,
-    pub generator: Option<std::rc::Weak<crate::object::ZObject>>,
+    pub generator: Option<crate::object::WeakZObj>,
     /// foreach iterators by TMP slot
     pub iters: call_buffer::FrameControlBuffer<(u32, iter::FeIter)>,
     pub named_extra: Option<BoxArray>,

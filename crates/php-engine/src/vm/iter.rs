@@ -84,7 +84,7 @@ pub enum FeIter {
         tracked: Option<ZRef>,
         /// the object the entries were built from (the proxy, not the real
         /// instance); weak so it does not outlive the loop's own reference
-        src: std::rc::Weak<crate::object::ZObject>,
+        src: crate::object::WeakZObj,
     },
     /// SplDoublyLinkedList's native iterator (own cursor)
     Dll {

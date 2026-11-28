@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use crate::object::ZObject;
+use crate::object::WeakZObj;
 use crate::zval::Zval;
 
 pub struct WeakMapData {
@@ -15,7 +15,7 @@ pub struct WeakMapData {
 }
 
 pub(super) struct WeakMapBody {
-    pub(super) entries: Vec<(Weak<ZObject>, Zval)>,
+    pub(super) entries: Vec<(WeakZObj, Zval)>,
     // Dense Rust rows retain their original charged allocation. Native bucket
     // offsets remain separate, including holes until Zend would compact them.
     // Empty positions means every row already has its dense native offset.
@@ -27,7 +27,7 @@ pub(super) struct WeakMapBody {
 }
 
 impl WeakMapData {
-    pub(super) fn from_entries(entries: Vec<(Weak<ZObject>, Zval)>) -> Self {
+    pub(super) fn from_entries(entries: Vec<(WeakZObj, Zval)>) -> Self {
         let used = entries.len();
         // zend_weakmap_clone_obj copies entries into a newly initialized hash,
         // rather than copying the source's spare capacity or deleted buckets.
@@ -76,7 +76,7 @@ impl WeakMapBody {
         value
     }
 
-    pub(super) fn push(&mut self, key: Weak<ZObject>, value: Zval) {
+    pub(super) fn push(&mut self, key: WeakZObj, value: Zval) {
         if self.used == self.capacity {
             // zend_hash_do_fresize: enough holes compact in the same buffer;
             // otherwise a distinct doubled buffer is allocated, then rehashed.
@@ -180,15 +180,15 @@ mod tests {
     #[test]
     fn native_payload_and_entry_buffer_layouts_are_unchanged() {
         assert_eq!(std::mem::size_of::<WeakMapData>(), 24);
-        assert_eq!(std::mem::size_of::<(Weak<ZObject>, Zval)>(), 24);
+        assert_eq!(std::mem::size_of::<(WeakZObj, Zval)>(), 24);
         assert_eq!(std::mem::size_of::<WeakMapEntryToken>(), 24);
     }
 
     #[test]
     fn locations_follow_native_offsets_across_rust_buffer_moves_and_holes() {
         let data = WeakMapData::from_entries(vec![
-            (Weak::new(), Zval::Long(1)),
-            (Weak::new(), Zval::Long(2)),
+            (WeakZObj::new(), Zval::Long(1)),
+            (WeakZObj::new(), Zval::Long(2)),
         ]);
         let first = data.body.borrow_mut().location(0);
         let second = data.body.borrow_mut().location(1);
@@ -197,7 +197,7 @@ mod tests {
         drop(data.body.borrow_mut().remove(0));
         assert!(first.query(Zval::clone).is_none());
         assert!(matches!(second.query(Zval::clone), Some(Zval::Long(2))));
-        data.body.borrow_mut().push(Weak::new(), Zval::Long(3));
+        data.body.borrow_mut().push(WeakZObj::new(), Zval::Long(3));
         let third = data.body.borrow_mut().location(1);
         assert!(first.query(Zval::clone).is_none());
         assert!(matches!(third.query(Zval::clone), Some(Zval::Long(3))));
@@ -212,25 +212,25 @@ mod tests {
     #[test]
     fn native_offset_reuse_and_compaction_preserve_tokens_but_growth_retires_them() {
         let data =
-            WeakMapData::from_entries((0..8).map(|i| (Weak::new(), Zval::Long(i))).collect());
+            WeakMapData::from_entries((0..8).map(|i| (WeakZObj::new(), Zval::Long(i))).collect());
         let first = data.body.borrow().location(0);
         let last = data.body.borrow().location(7);
         drop(data.body.borrow_mut().remove(0));
         drop(data.body.borrow_mut().remove(0));
         assert!(first.query(Zval::clone).is_none());
-        data.body.borrow_mut().push(Weak::new(), Zval::Long(8));
+        data.body.borrow_mut().push(WeakZObj::new(), Zval::Long(8));
         assert!(matches!(first.query(Zval::clone), Some(Zval::Long(2))));
         assert!(last.query(Zval::clone).is_none());
-        data.body.borrow_mut().push(Weak::new(), Zval::Long(9));
+        data.body.borrow_mut().push(WeakZObj::new(), Zval::Long(9));
         assert!(matches!(last.query(Zval::clone), Some(Zval::Long(9))));
-        data.body.borrow_mut().push(Weak::new(), Zval::Long(10));
+        data.body.borrow_mut().push(WeakZObj::new(), Zval::Long(10));
         assert!(first.query(Zval::clone).is_none());
         assert!(last.query(Zval::clone).is_none());
 
-        let data = WeakMapData::from_entries(vec![(Weak::new(), Zval::Long(1))]);
+        let data = WeakMapData::from_entries(vec![(WeakZObj::new(), Zval::Long(1))]);
         let token = data.body.borrow().location(0);
         drop(data.body.borrow_mut().remove(0));
-        data.body.borrow_mut().push(Weak::new(), Zval::Long(2));
+        data.body.borrow_mut().push(WeakZObj::new(), Zval::Long(2));
         assert!(matches!(token.query(Zval::clone), Some(Zval::Long(2))));
     }
 
@@ -238,7 +238,7 @@ mod tests {
     fn descriptors_do_not_retain_charged_values_or_buffers() {
         crate::mem::calibrate();
         let before = crate::mem::usage_now();
-        let data = WeakMapData::from_entries(vec![(Weak::new(), Zval::str(vec![b'x'; 8192]))]);
+        let data = WeakMapData::from_entries(vec![(WeakZObj::new(), Zval::str(vec![b'x'; 8192]))]);
         let charged = crate::mem::usage_now();
         let token = data.body.borrow_mut().location(0);
         assert_eq!(crate::mem::usage_now(), charged);
@@ -273,7 +273,7 @@ mod tests {
             }
         }
         let _request = crate::RequestGuard::begin();
-        let data = WeakMapData::from_entries(vec![(Weak::new(), Zval::Null)]);
+        let data = WeakMapData::from_entries(vec![(WeakZObj::new(), Zval::Null)]);
         let token = data.body.borrow_mut().location(0);
         let seen = Rc::new(Cell::new(0));
         let object = ZObj::new(

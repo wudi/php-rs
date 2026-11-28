@@ -4,13 +4,13 @@
 
 use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
 use crate::func::{BuiltinFn, acc};
-use crate::object::{Extra, ZObj};
+use crate::object::{Extra, WeakZObj, ZObj};
 use crate::vm::Vm;
 use crate::vm::objects::unmangle;
 use crate::zval::{ZRef, ZStr, Zval};
@@ -49,12 +49,12 @@ pub static STDCLASS: BuiltinClass = BuiltinClass::new("stdclass", &[]);
 
 // ---- Zend/zend_weakrefs.c -------------------------------------------------------------------
 
-/// A `Weak<ZObject>` in the object's native slot; `get()` upgrades it.
-struct WeakRefData(Weak<crate::object::ZObject>);
+/// A `WeakZObj` in the object's native slot; `get()` upgrades it.
+struct WeakRefData(WeakZObj);
 
 thread_local! {
     /// live WeakReferences (`EG(weakrefs)`), one per referent
-    static WEAKREFS: std::cell::RefCell<Vec<Weak<crate::object::ZObject>>> =
+    static WEAKREFS: std::cell::RefCell<Vec<WeakZObj>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -71,7 +71,7 @@ fn weakref_create(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             let z = ZObj::from_rc(rc);
             let hit = z
                 .native::<WeakRefData, bool>(|d| {
-                    d.0.strong_count() > 0 && Weak::ptr_eq(&d.0, &weak)
+                    d.0.strong_count() > 0 && WeakZObj::ptr_eq(&d.0, &weak)
                 })
                 .unwrap_or(false);
             if hit {
@@ -102,9 +102,7 @@ fn weakref_get(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = vm.this() else {
         return Zval::Null;
     };
-    let Some(w) =
-        o.native::<WeakRefData, Option<Weak<crate::object::ZObject>>>(|d| Some(d.0.clone()))
-    else {
+    let Some(w) = o.native::<WeakRefData, Option<WeakZObj>>(|d| Some(d.0.clone())) else {
         return Zval::Null;
     };
     let Some(w) = w else { return Zval::Null };
@@ -118,7 +116,7 @@ fn weakref_get(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 /// referent is alive.
 pub fn debug_props_weakref(o: &ZObj) -> ZArray {
     let mut a = ZArray::new();
-    let w = o.native::<WeakRefData, Option<Weak<crate::object::ZObject>>>(|d| Some(d.0.clone()));
+    let w = o.native::<WeakRefData, Option<WeakZObj>>(|d| Some(d.0.clone()));
     let v = match w.flatten().and_then(|w| w.upgrade()) {
         Some(rc) => Zval::Obj(crate::object::ZObj::from_rc(rc)),
         None => Zval::Null,
@@ -134,7 +132,7 @@ pub static WEAK_REFERENCE: BuiltinClass = BuiltinClass {
         ("get", weakref_get),
         ("__construct", weakref_ctor),
     ],
-    create: Some(|_, _| Extra::Native(Box::new(WeakRefData(Weak::new())))),
+    create: Some(|_, _| Extra::Native(Box::new(WeakRefData(WeakZObj::new())))),
     no_new: false,
     no_clone: false,
     inherit_to_implementors: false,
@@ -156,7 +154,7 @@ pub use super::weakmap_storage::WeakMapData;
 
 thread_local! {
     /// live WeakMaps, so the collector can find the entries of a key
-    static WEAKMAPS: std::cell::RefCell<Vec<Weak<crate::object::ZObject>>> =
+    static WEAKMAPS: std::cell::RefCell<Vec<WeakZObj>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 

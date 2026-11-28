@@ -35,10 +35,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_int;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use crate::heap_allocation::FixedHeader;
-use crate::object::ZObj;
+use crate::object::{WeakZObj, ZObj};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 use node::class_for_node_in_doc;
@@ -429,7 +429,7 @@ thread_local! {
     /// the map only has to translate that back to the object. A node that is
     /// freed is purged by `forget_freed_node`, which libxml2 calls before the
     /// freed memory is reusable.
-    static OBJECT_CACHE: RefCell<HashMap<usize, Weak<crate::object::ZObject>>> =
+    static OBJECT_CACHE: RefCell<HashMap<usize, WeakZObj>> =
         RefCell::new(HashMap::new());
 }
 

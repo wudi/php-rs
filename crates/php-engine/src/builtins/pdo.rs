@@ -11,13 +11,13 @@ use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
 use crate::func::BuiltinFn;
-use crate::object::{Extra, ZObj};
+use crate::object::{Extra, WeakZObj, ZObj};
 use crate::vm::Vm;
 use crate::vm::errors::{EX_CODE, set_ex_prop};
 use crate::zval::{ZStr, Zval};
@@ -401,9 +401,9 @@ pub struct Stmt {
     /// the current row, for `get_col` (FETCH_LAZY/PDORow and bound columns)
     pub current: RefCell<Option<Vec<Zval>>>,
     /// `stmt->lazy_object_ref`
-    pub lazy_row: RefCell<Option<Weak<crate::object::ZObject>>>,
+    pub lazy_row: RefCell<Option<WeakZObj>>,
     /// the statement object itself (the PDORow's back pointer)
-    pub stmt_obj: RefCell<Option<Weak<crate::object::ZObject>>>,
+    pub stmt_obj: RefCell<Option<WeakZObj>>,
     /// `stmt->database_object_handle`: keeps the PDO object alive
     pub db_obj: RefCell<Option<ZObj>>,
     pub in_fetch: Cell<bool>,
@@ -3015,7 +3015,7 @@ fn lazy_row(vm: &mut Vm, st: &Rc<Stmt>) -> Zval {
         .lazy_row
         .borrow()
         .as_ref()
-        .and_then(Weak::upgrade)
+        .and_then(WeakZObj::upgrade)
         .map(ZObj::from_rc);
     if let Some(o) = existing {
         return Zval::Obj(o);

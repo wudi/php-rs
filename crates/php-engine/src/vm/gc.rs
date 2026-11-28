@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use crate::array::ZArray;
-use crate::object::{Extra, ZObj, ZObject, oflags};
+use crate::object::{Extra, WeakZObj, ZObj, ZObject, oflags};
 use crate::vm::Vm;
 use crate::zval::{Reference, ZRef, Zval};
 
@@ -71,7 +71,7 @@ thread_local! {
 /// `None` is an unused slot (`GC_UNUSED`): removal leaves a hole, it does not
 /// swap the last entry in, because `gc_compact` walks holes from both ends.
 enum Root {
-    Obj(Weak<ZObject>),
+    Obj(WeakZObj),
     Ref(Weak<Reference>),
 }
 
@@ -164,7 +164,7 @@ pub fn possible_root(o: &Rc<ZObject>) {
         defer_overflow(Overflow::Obj(ZObj::from_rc(o.clone())));
         return;
     }
-    let idx = push_root(Root::Obj(Rc::downgrade(o)));
+    let idx = push_root(Root::Obj(WeakZObj::from_rc(o)));
     o.gc_idx.set(idx);
 }
 
@@ -387,7 +387,7 @@ struct Node {
 
 #[derive(Clone)]
 enum WeakNode {
-    Obj(Weak<ZObject>),
+    Obj(WeakZObj),
     Arr(WeakArray),
     Ref(Weak<Reference>),
 }
@@ -442,7 +442,7 @@ impl Graph {
     }
 
     fn object(&self, value: &Rc<ZObject>) -> Key {
-        self.remember(WeakNode::Obj(Rc::downgrade(value)))
+        self.remember(WeakNode::Obj(WeakZObj::from_rc(value)))
     }
 
     fn array(&self, value: &ArrayHandle) -> Key {
@@ -1203,7 +1203,7 @@ impl Vm<'_> {
         if held_objs.iter().any(|o| needs_dtor(o.inner())) {
             // objects with destructors (and what they reference) survive this
             // run; they are possible roots of the rerun
-            let dtor_objs: Vec<Weak<ZObject>> = held_objs
+            let dtor_objs: Vec<WeakZObj> = held_objs
                 .iter()
                 .filter(|o| needs_dtor(o.inner()))
                 .map(|o| o.downgrade())

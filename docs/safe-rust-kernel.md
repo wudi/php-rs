@@ -5505,6 +5505,48 @@ deadline before the second. Source and normal executable are restored after
 the experiment. The remaining object and closure allocations are still
 needed to remove interception from production.
 
+Checkpoint 81 assigns the original 216-byte object-header request to each
+Rust object owner. The first weak observer moves the charge into a shared
+descriptor while keeping strong references and optional weak handles
+pointer-sized. The final weak handle releases the physical header before
+retiring the charge. The descriptor itself is Rust bookkeeping. The
+original design that retired at the end of the strong payload lifetime
+failed the existing reference and cycle accounting comparison. The shared
+design passes that comparison and all 353 macOS heap-shadow tests, including
+a dedicated final-weak release test.
+The ordinary optimized macOS build retains the exact DOM and shutdown heap
+traces and reports the two reference shutdown OOM fatals with exit status 255.
+With interception disabled, the three previously failing cases now match
+their PHP verdicts. The DOM release probe reports a positive 236-byte delta,
+and shutdown reports both fatals with exit status 255. The sampled queue
+of 25000 callbacks accounts for 9887936 live bytes, compared with
+15618816 in the ordinary build. The regular source and executable are restored
+after this comparison.
+The isolated no-hook executable matches all 1141 local CLI cases and 284
+HTTP responses. This comparison leaves the ordinary registration enabled.
+
+Across seven alternating macOS trials with JIT disabled, 150000 simple
+object lifetimes take 17.123 → 18.086 ms (+5.6%). A separate sequence of
+30000 object lifetimes with weak-reference creation and reads takes
+31.127 → 33.426 ms (+7.4%).
+
+The normal macOS build passes 1046 workspace tests (two ignored), the reduced
+configuration, all 1141 local CLI comparisons and 284 HTTP comparisons.
+1476 of 1478 selected GC, weak-reference, generator, closure, DOM and PDO PHPT
+verdicts match the preceding build. The two initial DOM differences pass and
+intermittently exit with signal 5 on both builds in alternating reruns.
+Linux passes 15 focused comparisons in both modes, the exact DOM and shutdown
+heap traces, both shutdown fatals, 353 optimized shadow tests and 284 HTTP
+comparisons.
+
+The follow-up closure probe separates 25000 ordinary objects, empty closures
+and closures with one captured value. Beyond the ordinary-object difference,
+an empty closure loses 208 modeled bytes with interception disabled. Its old
+64-byte payload, 208-byte shared function allocation and 48-byte static table
+account for 48, 120 and 40 modeled bytes, respectively. One 16-byte capture
+slot adds 24 modeled bytes. These measurements identify the next owners to
+migrate before changing the normal allocator registration.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

@@ -48,9 +48,9 @@ pub struct GeneratorData {
     /// returned normally (getReturn allowed)
     pub returned: bool,
     /// the generator that `yield from`ed into this one (`node.parent`)
-    pub parent: Option<std::rc::Weak<crate::object::ZObject>>,
+    pub parent: Option<crate::object::WeakZObj>,
     /// the generator this one delegates to (`node.child`)
-    pub child: Option<std::rc::Weak<crate::object::ZObject>>,
+    pub child: Option<crate::object::WeakZObj>,
     /// ZEND_GENERATOR_FORCED_CLOSE: running finally blocks from the dtor
     pub forced_close: bool,
     /// exception injected by `Generator::throw` into this generator
