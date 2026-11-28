@@ -685,9 +685,9 @@ pub struct JitStats {
     pub fallbacks: u64,
 }
 
-fn build_jit_module() -> Option<(JITModule, Context)> {
+fn build_jit_module(opt_level: &str) -> Option<(JITModule, Context)> {
     let mut flag_builder = settings::builder();
-    flag_builder.set("opt_level", "speed").ok()?;
+    flag_builder.set("opt_level", opt_level).ok()?;
     flag_builder.set("use_colocated_libcalls", "false").ok()?;
     let isa_builder = cranelift_native::builder().ok()?;
     let isa = isa_builder
@@ -707,6 +707,9 @@ pub struct JitRuntime {
     module: Option<JITModule>,
     ctx: Option<Context>,
     fb_ctx: Option<FunctionBuilderContext>,
+    hybrid_module: Option<JITModule>,
+    hybrid_ctx: Option<Context>,
+    hybrid_fb_ctx: Option<FunctionBuilderContext>,
     next_id: u64,
     pub stats: JitStats,
     pub print_stats: bool,
@@ -723,6 +726,9 @@ impl JitRuntime {
             module: None,
             ctx: None,
             fb_ctx: None,
+            hybrid_module: None,
+            hybrid_ctx: None,
+            hybrid_fb_ctx: None,
             next_id: 0,
             stats: JitStats::default(),
             print_stats,
@@ -733,7 +739,7 @@ impl JitRuntime {
         &mut self,
     ) -> Option<(&mut JITModule, &mut Context, &mut FunctionBuilderContext)> {
         if self.module.is_none() {
-            let (module, ctx) = build_jit_module()?;
+            let (module, ctx) = build_jit_module("speed")?;
             self.module = Some(module);
             self.ctx = Some(ctx);
             self.fb_ctx = Some(FunctionBuilderContext::new());
@@ -742,6 +748,22 @@ impl JitRuntime {
             self.module.as_mut()?,
             self.ctx.as_mut()?,
             self.fb_ctx.as_mut()?,
+        ))
+    }
+
+    fn ensure_local_hybrid_module(
+        &mut self,
+    ) -> Option<(&mut JITModule, &mut Context, &mut FunctionBuilderContext)> {
+        if self.hybrid_module.is_none() {
+            let (module, ctx) = build_jit_module("none")?;
+            self.hybrid_module = Some(module);
+            self.hybrid_ctx = Some(ctx);
+            self.hybrid_fb_ctx = Some(FunctionBuilderContext::new());
+        }
+        Some((
+            self.hybrid_module.as_mut()?,
+            self.hybrid_ctx.as_mut()?,
+            self.hybrid_fb_ctx.as_mut()?,
         ))
     }
 
@@ -853,7 +875,7 @@ impl JitRuntime {
         }
         let id = self.next_id;
         self.next_id += 1;
-        let (module, ctx, fb_ctx) = self.ensure_local_module()?;
+        let (module, ctx, fb_ctx) = self.ensure_local_hybrid_module()?;
         let compiled = Arc::new(hybrid::compile_hybrid_op_array(
             module, ctx, fb_ctx, oa, id,
         )?);
@@ -900,6 +922,9 @@ impl Drop for JitRuntime {
         if self.stats.deopts > 0 {
             GLOBAL_JIT_DEOPTS.fetch_add(self.stats.deopts, Ordering::Relaxed);
         }
+        self.hybrid_fb_ctx.take();
+        self.hybrid_ctx.take();
+        self.hybrid_module.take();
         self.fb_ctx.take();
         self.ctx.take();
         self.module.take();
@@ -1018,7 +1043,10 @@ struct SharedHybridCode {
 }
 
 struct ProcessJitGen {
+    /// Optimizing (`opt_level = "speed"`) compiler for Tier-1..10 unboxed kernels.
     compiler: Arc<Mutex<SendCompilerState>>,
+    /// Fast-baseline (`opt_level = "none"`) compiler for Tier-11 Hybrid functions (~6-8x faster compile).
+    hybrid_compiler: Arc<Mutex<SendCompilerState>>,
     funcs: RwLock<HashMap<PersistentKey, SharedFuncCode>>,
     loops: RwLock<HashMap<PersistentKey, SharedLoopCode>>,
     hybrids: RwLock<HashMap<u64, SharedHybridCode>>,
@@ -1247,11 +1275,18 @@ fn get_or_init_process_jit() -> Option<Arc<ProcessJitGen>> {
     if let Some(g) = guard.as_ref() {
         return Some(g.clone());
     }
-    let (module, ctx) = build_jit_module()?;
+    let (module, ctx) = build_jit_module("speed")?;
+    let (h_module, h_ctx) = build_jit_module("none")?;
     let generation = Arc::new(ProcessJitGen {
         compiler: Arc::new(Mutex::new(SendCompilerState {
             module,
             ctx,
+            fb_ctx: FunctionBuilderContext::new(),
+            next_id: 0,
+        })),
+        hybrid_compiler: Arc::new(Mutex::new(SendCompilerState {
+            module: h_module,
+            ctx: h_ctx,
             fb_ctx: FunctionBuilderContext::new(),
             next_id: 0,
         })),
@@ -1401,7 +1436,7 @@ fn persistent_lookup_hybrid(oa_fp: u64) -> Option<SharedHybridCode> {
 fn persistent_compile_hybrid(oa_fp: u64, oa: &OpArray) -> Option<(SharedHybridCode, bool)> {
     let generation = get_or_init_process_jit()?;
     let mut comp = generation
-        .compiler
+        .hybrid_compiler
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = generation
@@ -1442,7 +1477,7 @@ fn persistent_compile_hybrid(oa_fp: u64, oa: &OpArray) -> Option<(SharedHybridCo
     let compiled = hybrid::compile_hybrid_op_array(module, ctx, fb_ctx, oa, id)?;
     let shared = SharedHybridCode {
         entry_fn: compiled.entry_fn,
-        code_owner: SharedCodeOwner(generation.compiler.clone()),
+        code_owner: SharedCodeOwner(generation.hybrid_compiler.clone()),
     };
     let mut map = generation
         .hybrids
