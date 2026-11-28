@@ -17,6 +17,7 @@ use crate::class::cflags;
 use crate::constexpr::CExpr;
 use crate::func::{AttrDecl, Func, FuncBody, FuncRef, ParamInfo, acc};
 use crate::opcode::{OpArrayRef, Opcode, Operand};
+use crate::owned_vec::OwnedVec;
 use crate::types::{TypeClass, TypeDecl, mask};
 use crate::zval::{ZStr, Zval};
 
@@ -2719,14 +2720,14 @@ impl<'e> Compiler<'e> {
         decl_line: u32,
     ) -> CResult<(
         Vec<ConstDecl>,
-        Vec<PropDecl>,
+        OwnedVec<PropDecl>,
         Vec<FuncRef>,
         Vec<CaseDecl>,
         Vec<ZStr>,
         Vec<TraitRule>,
     )> {
         let mut consts: Vec<ConstDecl> = Vec::new();
-        let mut props: Vec<PropDecl> = Vec::new();
+        let mut props: OwnedVec<PropDecl> = OwnedVec::new();
         let mut methods: Vec<FuncRef> = Vec::new();
         let mut cases: Vec<CaseDecl> = Vec::new();
         let mut traits: Vec<ZStr> = Vec::new();

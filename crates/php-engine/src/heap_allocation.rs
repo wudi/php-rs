@@ -240,6 +240,20 @@ pub(crate) const fn legacy_rc_request(payload: std::alloc::Layout) -> usize {
     allocation.pad_to_align().size()
 }
 
+/// Exclude inline lease metadata from the original payload request.
+pub(crate) const fn legacy_rc_request_without_metadata(
+    payload: std::alloc::Layout,
+    metadata_bytes: usize,
+) -> usize {
+    assert!(metadata_bytes.is_multiple_of(payload.align()));
+    let Ok(legacy) =
+        std::alloc::Layout::from_size_align(payload.size() - metadata_bytes, payload.align())
+    else {
+        panic!("Shared payload layout overflow");
+    };
+    legacy_rc_request(legacy)
+}
+
 /// A fixed small header, separate from the replaceable PHP payload it owns.
 pub(crate) struct FixedHeader<const REQUEST: usize>(BufferAllocation);
 

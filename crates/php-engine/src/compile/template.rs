@@ -1054,23 +1054,19 @@ impl Thaw<'_> {
                     line: p.line,
                 })
                 .collect(),
-            props: c
-                .props
-                .iter()
-                .map(|p| PropDecl {
-                    name: self.string(p.name),
-                    flags: p.flags,
-                    ty: self.optional_type(&p.ty),
-                    default: self.optional_expr(&p.default),
-                    hooks: [
-                        p.hooks[0].map(|i| self.function(i)),
-                        p.hooks[1].map(|i| self.function(i)),
-                    ],
-                    attrs: self.attrs(&p.attrs),
-                    doc: self.optional_string(p.doc),
-                    line: p.line,
-                })
-                .collect(),
+            props: OwnedVec::from_exact_iter(c.props.iter().map(|p| PropDecl {
+                name: self.string(p.name),
+                flags: p.flags,
+                ty: self.optional_type(&p.ty),
+                default: self.optional_expr(&p.default),
+                hooks: [
+                    p.hooks[0].map(|i| self.function(i)),
+                    p.hooks[1].map(|i| self.function(i)),
+                ],
+                attrs: self.attrs(&p.attrs),
+                doc: self.optional_string(p.doc),
+                line: p.line,
+            })),
             methods: c.methods.iter().map(|&i| self.function(i)).collect(),
             cases: c
                 .cases

@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::constexpr::CExpr;
 use crate::func::FuncRef;
-use crate::heap_allocation::{FixedHeader, legacy_rc_request};
+use crate::heap_allocation::{FixedHeader, legacy_rc_request_without_metadata};
 use crate::owned_vec::OwnedVec;
 use crate::zval::{ZStr, Zval};
 
@@ -405,15 +405,9 @@ pub struct OpArray {
 // Rc allocates its counters before the payload. Charge its original request
 // without the two inline buffer leases, whose allocations are charged separately.
 const OP_ARRAY_REQUEST: usize = {
-    use std::alloc::Layout;
-    let current = Layout::new::<OpArray>();
     let lease_bytes = (size_of::<OwnedVec<Op>>() - size_of::<Vec<Op>>())
         + (size_of::<OwnedVec<Zval>>() - size_of::<Vec<Zval>>());
-    assert!(lease_bytes.is_multiple_of(current.align()));
-    let Ok(payload) = Layout::from_size_align(current.size() - lease_bytes, current.align()) else {
-        panic!("OpArray payload layout overflow");
-    };
-    legacy_rc_request(payload)
+    legacy_rc_request_without_metadata(std::alloc::Layout::new::<OpArray>(), lease_bytes)
 };
 
 struct SharedOpArray {

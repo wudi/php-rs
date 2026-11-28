@@ -22,7 +22,7 @@ use php_ast::{ClassKind, Name, NameKind, Program};
 
 use crate::constexpr::CExpr;
 use crate::func::{AttrDecl, FuncRef};
-use crate::heap_allocation::{FixedHeader, legacy_rc_request};
+use crate::heap_allocation::{FixedHeader, legacy_rc_request_without_metadata};
 use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand, TryCatch};
 use crate::owned_vec::OwnedVec;
 use crate::types::TypeDecl;
@@ -95,7 +95,7 @@ pub struct ClassDecl {
     pub traits: Vec<ZStr>,
     pub trait_rules: Vec<TraitRule>,
     pub consts: Vec<ConstDecl>,
-    pub props: Vec<PropDecl>,
+    pub props: OwnedVec<PropDecl>,
     pub methods: Vec<FuncRef>,
     pub cases: Vec<CaseDecl>,
     pub enum_backing: u32,
@@ -106,7 +106,10 @@ pub struct ClassDecl {
     pub line_end: u32,
 }
 
-const CLASS_DECL_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<ClassDecl>());
+const CLASS_DECL_REQUEST: usize = legacy_rc_request_without_metadata(
+    std::alloc::Layout::new::<ClassDecl>(),
+    size_of::<OwnedVec<PropDecl>>() - size_of::<Vec<PropDecl>>(),
+);
 
 struct SharedClassDecl {
     decl: ClassDecl,
@@ -185,6 +188,12 @@ pub struct PropDecl {
     pub attrs: Vec<AttrDecl>,
     pub doc: Option<ZStr>,
     pub line: u32,
+}
+
+impl Clone for OwnedVec<PropDecl> {
+    fn clone(&self) -> Self {
+        Self::from_exact_iter(self.iter().cloned())
+    }
 }
 
 #[derive(Debug, Clone)]
