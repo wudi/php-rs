@@ -5961,6 +5961,20 @@ cases, and all three multi-worker cache integrations pass. The separate
 branching OSR timer enters the compiled loop once and deoptimizes once,
 then matches the reference diagnostic and exit 255.
 
+Checkpoints 104–106 use checked object words with the class table bound
+for the current request. Declared reads and updates cover both an object
+parameter and the current receiver. Tests verify reference fallback,
+before/after increment values and a typed property overflow. The checked
+foreach path can take an existing snapshot at OSR or create and release
+its own snapshot within a function. A failed element guard leaves the
+cursor at that element. A test with aliased inputs verifies copy-on-write
+while the snapshot remains live.
+
+macOS and Linux pass 380 optimized heap-shadow tests, 45 both-mode JIT
+comparisons and 284 warm HTTP comparisons. macOS passes 1,160 CLI cases
+and the three multi-worker cache tests. Linux passes both OOM pins and
+the native extension, symbol index and preload tests.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
