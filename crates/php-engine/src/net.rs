@@ -573,15 +573,21 @@ pub fn tcp_connect_async(host: &[u8], port: u16) -> Result<TcpStream, (i32, Stri
     let Some(addr) = resolve(host, port).into_iter().next() else {
         return Err((0, resolve_error(host)));
     };
-    let sa = sockaddr_of(&addr);
-    let fd = unsafe { libc::socket(sa.0 as i32, libc::SOCK_STREAM, libc::IPPROTO_TCP) };
+    let family = if addr.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
+    let address = SocketAddress::ip(&addr);
+    let (address_ptr, len) = address.raw_parts();
+    let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, libc::IPPROTO_TCP) };
     if fd < 0 {
         let c = io::Error::last_os_error().raw_os_error().unwrap_or(0);
         return Err((c, err_text(c)));
     }
     // the socket must be non-blocking before connect for EINPROGRESS
     unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
-    let rc = unsafe { libc::connect(fd, sa.1.as_ptr().cast(), sa.2) };
+    let rc = unsafe { libc::connect(fd, address_ptr, len) };
     if rc != 0 {
         let e = io::Error::last_os_error();
         let c = e.raw_os_error().unwrap_or(0);
@@ -599,33 +605,51 @@ pub fn tcp_connect_async(host: &[u8], port: u16) -> Result<TcpStream, (i32, Stri
     })
 }
 
-/// The `(family, sockaddr storage, len)` a libc call wants.
-fn sockaddr_of(a: &SocketAddr) -> (u8, [u8; 128], libc::socklen_t) {
-    let mut buf = [0u8; 128];
-    match a {
-        SocketAddr::V4(v4) => {
-            let sin = unsafe { &mut *buf.as_mut_ptr().cast::<libc::sockaddr_in>() };
-            sin.sin_family = libc::AF_INET as libc::sa_family_t;
-            sin.sin_port = v4.port().to_be();
-            sin.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
-            (
-                libc::AF_INET as u8,
-                buf,
-                std::mem::size_of::<libc::sockaddr_in>() as _,
-            )
+/// Unix addresses use the same storage size as the stream send target.
+#[repr(C)]
+struct UnixSocketAddress {
+    address: libc::sockaddr_un,
+    padding: [u8; std::mem::size_of::<libc::sockaddr_storage>()
+        - std::mem::size_of::<libc::sockaddr_un>()],
+}
+
+/// Keep the C address in its aligned structure until the socket call.
+enum SocketAddress {
+    V4(libc::sockaddr_in),
+    V6(libc::sockaddr_in6),
+    Unix(UnixSocketAddress, libc::socklen_t),
+}
+
+impl SocketAddress {
+    fn ip(addr: &SocketAddr) -> Self {
+        match addr {
+            SocketAddr::V4(addr) => Self::V4(crate::builtins::sockext::sockaddr_in(
+                addr.ip().octets(),
+                addr.port(),
+            )),
+            SocketAddr::V6(addr) => {
+                let mut address = crate::builtins::sockext::sockaddr_in6(
+                    addr.ip().octets(),
+                    addr.port(),
+                    addr.scope_id(),
+                );
+                address.sin6_flowinfo = addr.flowinfo();
+                Self::V6(address)
+            }
         }
-        SocketAddr::V6(v6) => {
-            let sin = unsafe { &mut *buf.as_mut_ptr().cast::<libc::sockaddr_in6>() };
-            sin.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sin.sin6_port = v6.port().to_be();
-            sin.sin6_addr.s6_addr = v6.ip().octets();
-            sin.sin6_flowinfo = v6.flowinfo();
-            sin.sin6_scope_id = v6.scope_id();
-            (
-                libc::AF_INET6 as u8,
-                buf,
-                std::mem::size_of::<libc::sockaddr_in6>() as _,
-            )
+    }
+
+    fn raw_parts(&self) -> (*const libc::sockaddr, libc::socklen_t) {
+        match self {
+            Self::V4(addr) => (
+                std::ptr::from_ref(addr).cast(),
+                std::mem::size_of_val(addr) as _,
+            ),
+            Self::V6(addr) => (
+                std::ptr::from_ref(addr).cast(),
+                std::mem::size_of_val(addr) as _,
+            ),
+            Self::Unix(addr, len) => (std::ptr::from_ref(addr).cast(), *len),
         }
     }
 }
@@ -1108,20 +1132,27 @@ impl NetSocket {
         let (host, port) = parse_host_port(addr, false).map_err(|_| libc::EINVAL)?;
         let fd = self.sock.fd();
         // Some(_) is the sendto(2) target; None means a connected send(2)
-        let target: Option<([u8; 128], libc::socklen_t)> = match &mut self.sock {
+        let target = match &mut self.sock {
             Sock::Udp(_) => {
                 let a = resolve(&host, port)
                     .into_iter()
                     .next()
                     .ok_or(libc::EHOSTUNREACH)?;
-                let (_, buf, len) = sockaddr_of(&a);
-                Some((buf, len))
+                Some(SocketAddress::ip(&a))
             }
             Sock::UnixDgram(_) => {
-                let (sa, len) = crate::builtins::sockext::sockaddr_un(&host);
-                let mut buf = [0u8; 128];
-                unsafe { std::ptr::write(buf.as_mut_ptr().cast::<libc::sockaddr_un>(), sa) };
-                Some((buf, len))
+                let base = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+                if host.len() > std::mem::size_of::<UnixSocketAddress>() - base {
+                    return Err(libc::EINVAL);
+                }
+                let (address, len) = crate::builtins::sockext::sockaddr_un(&host);
+                Some(SocketAddress::Unix(
+                    UnixSocketAddress {
+                        address,
+                        padding: [0; _],
+                    },
+                    len,
+                ))
             }
             Sock::None | Sock::ListenerTcp(_) | Sock::ListenerUnix(_) => return Err(libc::EBADF),
             #[cfg(feature = "native-openssl")]
@@ -1135,14 +1166,10 @@ impl NetSocket {
         loop {
             let rc = unsafe {
                 match &target {
-                    Some((buf, len)) => libc::sendto(
-                        fd,
-                        data.as_ptr().cast(),
-                        data.len(),
-                        0,
-                        buf.as_ptr().cast(),
-                        *len,
-                    ),
+                    Some(address) => {
+                        let (address, len) = address.raw_parts();
+                        libc::sendto(fd, data.as_ptr().cast(), data.len(), 0, address, len)
+                    }
                     None => libc::send(fd, data.as_ptr().cast(), data.len(), 0),
                 }
             };

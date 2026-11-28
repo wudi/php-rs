@@ -464,26 +464,38 @@ fn add4_to_if_index(vm: &mut Vm, addr: u32) -> Option<u32> {
     None
 }
 
-fn sockaddr_in(addr: [u8; 4], port: u16) -> libc::sockaddr_in {
-    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    sa.sin_family = libc::AF_INET as libc::sa_family_t;
-    sa.sin_port = port.to_be();
-    sa.sin_addr.s_addr = u32::from_ne_bytes(addr);
-    sa
+pub(crate) fn sockaddr_in(addr: [u8; 4], port: u16) -> libc::sockaddr_in {
+    libc::sockaddr_in {
+        #[cfg(target_vendor = "apple")]
+        sin_len: 0,
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(addr),
+        },
+        sin_zero: [0; 8],
+    }
 }
 
-fn sockaddr_in6(addr: [u8; 16], port: u16, scope: u32) -> libc::sockaddr_in6 {
-    let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-    sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-    sa.sin6_port = port.to_be();
-    sa.sin6_addr.s6_addr = addr;
-    sa.sin6_scope_id = scope;
-    sa
+pub(crate) fn sockaddr_in6(addr: [u8; 16], port: u16, scope: u32) -> libc::sockaddr_in6 {
+    libc::sockaddr_in6 {
+        #[cfg(target_vendor = "apple")]
+        sin6_len: 0,
+        sin6_family: libc::AF_INET6 as libc::sa_family_t,
+        sin6_port: port.to_be(),
+        sin6_flowinfo: 0,
+        sin6_addr: libc::in6_addr { s6_addr: addr },
+        sin6_scope_id: scope,
+    }
 }
 
 pub(crate) fn sockaddr_un(path: &[u8]) -> (libc::sockaddr_un, libc::socklen_t) {
-    let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let mut sa = libc::sockaddr_un {
+        #[cfg(target_vendor = "apple")]
+        sun_len: 0,
+        sun_family: libc::AF_UNIX as libc::sa_family_t,
+        sun_path: [0; sun_path_limit()],
+    };
     let n = path.len().min(sa.sun_path.len() - 1);
     for (i, &b) in path[..n].iter().enumerate() {
         sa.sun_path[i] = b as libc::c_char;
@@ -495,7 +507,7 @@ pub(crate) fn sockaddr_un(path: &[u8]) -> (libc::sockaddr_un, libc::socklen_t) {
 
 /// `sizeof(sockaddr_un.sun_path)`: the AF_UNIX path limit php reports (104 on
 /// macOS, 108 on Linux).
-fn sun_path_limit() -> usize {
+const fn sun_path_limit() -> usize {
     std::mem::size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path)
 }
 
