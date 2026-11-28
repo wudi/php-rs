@@ -18,7 +18,7 @@ use rand_xoshiro::Xoshiro256StarStar;
 use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::array::{ArraySnapshot, Key, ZArray};
 use crate::class::ClassEntry;
-use crate::func::{BuiltinFn, Func};
+use crate::func::{BuiltinFn, FuncRef};
 use crate::object::{Extra, SLOT_RO_INIT, SLOT_UNSET, ZObj};
 use crate::vm::Vm;
 use crate::vm::ops::{to_double, to_long};
@@ -1645,7 +1645,7 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
 /// The `generate` method of a userland engine class, resolved the way
 /// `randomizer_common_init` does (`function_table["generate"]`).
 #[allow(dead_code)]
-fn user_generate(o: &ZObj) -> Option<Rc<Func>> {
+fn user_generate(o: &ZObj) -> Option<FuncRef> {
     o.ce().find_method(b"generate").cloned()
 }
 

@@ -1,8 +1,6 @@
 //! Builtin declarations from php-src stubs, materialized lazily.
 
-use std::rc::Rc;
-
-use crate::func::{BuiltinFn, Func, FuncBody, acc};
+use crate::func::{BuiltinFn, Func, FuncBody, FuncRef, acc};
 use crate::vm::Vm;
 use crate::zval::ZStr;
 
@@ -114,14 +112,14 @@ pub(crate) fn expand_stub_type(t: &mut crate::types::TypeDecl) {
         )));
 }
 
-pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<Func> {
+pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> FuncRef {
     // `function exit` / `function die` is not a legal declaration (`exit` is
     // T_EXIT, not T_STRING), so the stub cannot be parsed. The signature is
     // `string|int $status = 0`.
     if matches!(lcname, b"exit" | b"die") {
         let mut p = crate::func::ParamInfo::new("status");
         p.default = Some(crate::constexpr::CExpr::Lit(crate::zval::Zval::Long(0)));
-        return Rc::new(Func {
+        return FuncRef::new(Func {
             name: ZStr::from_slice(lcname),
             scope: None,
             flags: acc::USER_ARG_INFO,
@@ -148,7 +146,7 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<F
             .and_then(|definition| definition.native)
         {
             if let Some(binding) = module.binding(None, definition.name) {
-                Rc::make_mut(&mut function).body = FuncBody::Native(binding);
+                FuncRef::make_mut(&mut function).body = FuncBody::Native(binding);
             }
         }
         return function;
@@ -211,7 +209,7 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<F
                                     f.flags |= acc::FRAMELESS;
                                 }
                             }
-                            return Rc::new(f);
+                            return FuncRef::new(f);
                         }
                         if debug {
                             eprintln!(
@@ -237,7 +235,7 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Rc<F
         }
     }
     // no stub: accept anything
-    Rc::new(Func {
+    FuncRef::new(Func {
         name: ZStr::from_slice(lcname),
         scope: None,
         flags: acc::USER_ARG_INFO | acc::VARIADIC,

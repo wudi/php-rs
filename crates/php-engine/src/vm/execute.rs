@@ -1820,8 +1820,8 @@ impl Vm<'_> {
         true
     }
 
-    pub(crate) fn dummy_func(&self) -> Rc<crate::func::Func> {
-        Rc::new(crate::func::Func {
+    pub(crate) fn dummy_func(&self) -> crate::func::FuncRef {
+        crate::func::FuncRef::new(crate::func::Func {
             name: ZStr::empty(),
             scope: None,
             flags: 0,

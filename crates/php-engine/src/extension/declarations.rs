@@ -1,8 +1,7 @@
 //! Immutable native declarations. No PHP values are shared between requests.
-use std::rc::Rc;
 
 use crate::compile::ClassDeclRef;
-use crate::func::{BuiltinFn, Func, FuncBody};
+use crate::func::{BuiltinFn, FuncBody, FuncRef};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -95,7 +94,7 @@ pub(crate) fn compile_class(definition: ClassDefinition) -> Result<ClassDeclRef,
         }
     }
     for method in &mut class.methods {
-        let method = Rc::make_mut(method);
+        let method = FuncRef::make_mut(method);
         if !method.is_abstract() {
             let Some((_, handler)) = handlers
                 .iter()
@@ -231,7 +230,7 @@ pub(crate) fn constant_key(name: &[u8]) -> Vec<u8> {
     }
 }
 
-pub(crate) fn compile_function(definition: FunctionDefinition) -> Result<Rc<Func>, String> {
+pub(crate) fn compile_function(definition: FunctionDefinition) -> Result<FuncRef, String> {
     use php_ast::StmtKind;
     fn only_declarations(statements: &[php_ast::Stmt]) -> bool {
         statements.iter().all(|statement| match &statement.kind {
@@ -278,7 +277,7 @@ pub(crate) fn compile_function(definition: FunctionDefinition) -> Result<Rc<Func
     if let Some(ty) = &mut function.ret_type {
         crate::builtins::stubs::expand_stub_type(ty);
     }
-    Ok(Rc::new(function))
+    Ok(FuncRef::new(function))
 }
 
 #[derive(Default)]

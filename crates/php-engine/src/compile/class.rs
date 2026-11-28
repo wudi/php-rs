@@ -1,7 +1,5 @@
 //! Functions, closures, parameters/types, and class declarations.
 
-use std::rc::Rc;
-
 use php_ast::{
     ArrowFn, Attribute, ClassDecl as AstClass, ClassKind, Closure, Expr, ExprKind, FuncDecl,
     HookBody, Member, Method, ModifierError, Modifiers, NameKind, Param, PropertyHook, Stmt,
@@ -17,7 +15,7 @@ use super::{
 use crate::builtins::reflection::{target, target_names};
 use crate::class::cflags;
 use crate::constexpr::CExpr;
-use crate::func::{AttrDecl, Func, FuncBody, ParamInfo, acc};
+use crate::func::{AttrDecl, Func, FuncBody, FuncRef, ParamInfo, acc};
 use crate::opcode::{OpArrayRef, Opcode, Operand};
 use crate::types::{TypeClass, TypeDecl, mask};
 use crate::zval::{ZStr, Zval};
@@ -1406,7 +1404,7 @@ impl<'e> Compiler<'e> {
         d: &FuncDecl,
         line: u32,
         _toplevel: bool,
-    ) -> CResult<Rc<Func>> {
+    ) -> CResult<FuncRef> {
         let name = self.join_ns_pub(&d.name);
         let lc = d.name.to_ascii_lowercase();
         let full_lc = name.to_ascii_lowercase();
@@ -1456,7 +1454,7 @@ impl<'e> Compiler<'e> {
             f.flags |= attrs_flags(&attrs);
             f.attrs = attrs;
             self.check_nodiscard_return(&f, false)?;
-            Ok(Rc::new(f))
+            Ok(FuncRef::new(f))
         });
         self.class_ctx = saved_classes;
         self.cur_parent_name = saved_parent;
@@ -1563,7 +1561,7 @@ impl<'e> Compiler<'e> {
         self.check_nodiscard_return(&f, false)?;
         let fidx = {
             let fc = self.cur();
-            fc.funcs.push(Rc::new(f));
+            fc.funcs.push(FuncRef::new(f));
             (fc.funcs.len() - 1) as u32
         };
         let t = self.new_tmp();
@@ -1625,7 +1623,7 @@ impl<'e> Compiler<'e> {
         self.check_nodiscard_return(&f, false)?;
         let fidx = {
             let fc = self.cur();
-            fc.funcs.push(Rc::new(f));
+            fc.funcs.push(FuncRef::new(f));
             (fc.funcs.len() - 1) as u32
         };
         let t = self.new_tmp();
@@ -1657,7 +1655,7 @@ impl<'e> Compiler<'e> {
         class: &AstClass,
         cname: &ZStr,
         promoted: &mut Vec<PropDecl>,
-    ) -> CResult<Rc<Func>> {
+    ) -> CResult<FuncRef> {
         let line = m.line;
         self.line = line;
         check_modifiers(&m.modifiers)?;
@@ -1807,7 +1805,7 @@ impl<'e> Compiler<'e> {
         let line = m.line;
         self.check_magic_method(&lc, &f, &disp, line)?;
         self.check_nodiscard_return(&f, true)?;
-        Ok(Rc::new(f))
+        Ok(FuncRef::new(f))
     }
 
     /// `zend_compile_func_decl` after the body: a void/never return type leaves
@@ -2026,8 +2024,8 @@ impl<'e> Compiler<'e> {
         line: u32,
         prop_flags: u32,
         is_interface: bool,
-    ) -> CResult<[Option<Rc<Func>>; 2]> {
-        let mut out: [Option<Rc<Func>>; 2] = [None, None];
+    ) -> CResult<[Option<FuncRef>; 2]> {
+        let mut out: [Option<FuncRef>; 2] = [None, None];
         let saved_prop = self.cur_hook_prop.replace(prop.clone());
         // `zend_compile_property_hooks`' own checks run before the hook loop
         if prop_flags & acc::READONLY != 0 {
@@ -2292,7 +2290,7 @@ impl<'e> Compiler<'e> {
             f.hook = Some((prop.clone(), is_set));
             f.attrs = self.compile_attrs(&h.attrs, target::METHOD, h.line)?;
             f.flags |= attrs_flags(&f.attrs) & (acc::OVERRIDE | acc::DEPRECATED);
-            out[is_set as usize] = Some(Rc::new(f));
+            out[is_set as usize] = Some(FuncRef::new(f));
         }
         self.cur_hook_prop = saved_prop;
         Ok(out)
@@ -2722,14 +2720,14 @@ impl<'e> Compiler<'e> {
     ) -> CResult<(
         Vec<ConstDecl>,
         Vec<PropDecl>,
-        Vec<Rc<Func>>,
+        Vec<FuncRef>,
         Vec<CaseDecl>,
         Vec<ZStr>,
         Vec<TraitRule>,
     )> {
         let mut consts: Vec<ConstDecl> = Vec::new();
         let mut props: Vec<PropDecl> = Vec::new();
-        let mut methods: Vec<Rc<Func>> = Vec::new();
+        let mut methods: Vec<FuncRef> = Vec::new();
         let mut cases: Vec<CaseDecl> = Vec::new();
         let mut traits: Vec<ZStr> = Vec::new();
         let mut rules: Vec<TraitRule> = Vec::new();

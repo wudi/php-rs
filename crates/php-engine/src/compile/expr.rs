@@ -5,11 +5,9 @@ use php_ast::{
     IncludeKind, MagicConst, MemberName, Name, NameKind, UnaryOp,
 };
 
-use std::rc::Rc;
-
 use super::{CResult, Compiler, FnKind, err};
 use crate::array::{Key, ZArray};
-use crate::func::Func;
+use crate::func::{Func, FuncRef};
 use crate::opcode::{Op, Opcode, Operand, PARENT_HOOK, fetch_class, path_base};
 use crate::zval::{ZStr, Zval};
 
@@ -2967,7 +2965,7 @@ impl<'e> Compiler<'e> {
 
     /// A function already early-bound in this compilation, so its signature is
     /// known while its call is compiled.
-    fn declared_func_for(&self, name: &Name) -> Option<&Rc<Func>> {
+    fn declared_func_for(&self, name: &Name) -> Option<&FuncRef> {
         let (primary, fallback) = self.resolve_function_name(name);
         if fallback.is_some() {
             return None;

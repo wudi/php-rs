@@ -398,7 +398,7 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: ArgumentValues, gc_dtor: 
             let r = if gc_dtor {
                 // `gc_destructor_fiber`'s own frame sits above the fiber
                 // entry, so destructor backtraces show it
-                let mut dtor = Frame::new(Rc::new(gc_dtor_func()), None);
+                let mut dtor = Frame::new(crate::func::FuncRef::new(gc_dtor_func()), None);
                 dtor.flags |= fflags::INTERNAL;
                 vm.frames.push(dtor);
                 gc_dtor_run(vm, yielder);
@@ -745,7 +745,7 @@ fn new_gc_dtor(vm: &mut Vm) -> ZObj {
         panic!("missing builtin class Fiber");
     };
     let o = vm.instantiate_raw(&ce);
-    let call = Call::new(Rc::new(gc_dtor_func()));
+    let call = Call::new(crate::func::FuncRef::new(gc_dtor_func()));
     let _ = start_with(vm, &o, call, ArgumentValues::new(), true);
     o
 }

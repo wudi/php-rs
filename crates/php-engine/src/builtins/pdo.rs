@@ -16,7 +16,7 @@ use std::rc::Rc;
 use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
-use crate::func::BuiltinFn;
+use crate::func::{BuiltinFn, FuncRef};
 use crate::object::{Extra, WeakZObj, ZObj};
 use crate::vm::Vm;
 use crate::vm::errors::{EX_CODE, set_ex_prop};
@@ -1819,12 +1819,7 @@ fn stmt_construct(vm: &mut Vm, st: &ZObj, s: &Rc<Stmt>, ctor_args: Option<&Zval>
     }
 }
 
-fn call_fetch_constructor(
-    vm: &mut Vm,
-    obj: &ZObj,
-    ctor: Rc<crate::func::Func>,
-    args: Option<Zval>,
-) {
+fn call_fetch_constructor(vm: &mut Vm, obj: &ZObj, ctor: FuncRef, args: Option<Zval>) {
     let args = match args.map(|a| a.deref()) {
         Some(Zval::Arr(a)) => a,
         _ => ArrayHandle::new(ZArray::new()),
@@ -4674,12 +4669,12 @@ fn driver_method_names(driver: &str) -> &'static [&'static [u8]] {
 thread_local! {
     /// Those methods' arginfo, lifted from the PDO stub at class load because
     /// php's copies are built-in functions created per handle.
-    static DRIVER_METHODS: RefCell<Vec<Rc<crate::func::Func>>> = RefCell::new(Vec::new());
+    static DRIVER_METHODS: RefCell<Vec<FuncRef>> = RefCell::new(Vec::new());
 }
 
 /// Split the driver-specific methods out of the `PDO` class table (they are
 /// only reachable through `get_method` on a connected object).
-pub fn split_instance_methods(lc: &[u8], methods: &mut Vec<Rc<crate::func::Func>>) {
+pub fn split_instance_methods(lc: &[u8], methods: &mut Vec<FuncRef>) {
     if lc != b"pdo" {
         return;
     }
@@ -4699,7 +4694,7 @@ pub fn split_instance_methods(lc: &[u8], methods: &mut Vec<Rc<crate::func::Func>
 
 /// `dbh_method_get`: the driver methods of this connection, if the object has
 /// one and the driver owns `name`.
-pub fn driver_method(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Rc<crate::func::Func>> {
+pub fn driver_method(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<FuncRef> {
     let db = o.native::<DbObj, _>(|d| d.d.clone())?;
     let driver = db.driver()?;
     let lc = name.to_ascii_lowercase();
@@ -4716,7 +4711,7 @@ pub fn driver_method(vm: &mut Vm, o: &ZObj, name: &[u8]) -> Option<Rc<crate::fun
             .iter_mut()
             .find(|f| f.name.as_bytes().eq_ignore_ascii_case(name))?;
         if let Some(pdo) = pdo {
-            Rc::make_mut(f).scope = Some(pdo.id);
+            FuncRef::make_mut(f).scope = Some(pdo.id);
         }
         Some(f.clone())
     })

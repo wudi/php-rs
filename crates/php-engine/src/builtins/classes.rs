@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::{BuiltinClass, stubs};
 use crate::array::ZArray;
 use crate::class::{ClassEntry, cflags};
-use crate::func::BuiltinFn;
+use crate::func::{BuiltinFn, FuncRef};
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::ops::Num;
@@ -430,7 +430,7 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
                 if let Some(binding) =
                     module.binding(Some(definition.handlers.name), &method.name.c_str())
                 {
-                    Rc::make_mut(method).body = crate::func::FuncBody::Native(binding);
+                    FuncRef::make_mut(method).body = crate::func::FuncBody::Native(binding);
                 }
             }
         }
@@ -504,7 +504,7 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     resolve_cvalues(&mut d);
     let builtin = find_builtin(lc);
     // bind native method bodies
-    let methods: Vec<Rc<crate::func::Func>> = d
+    let methods: Vec<FuncRef> = d
         .methods
         .iter()
         .map(|m| {
@@ -554,7 +554,7 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
             }
             f.line_start = 0;
             f.line_end = 0;
-            Rc::new(f)
+            FuncRef::new(f)
         })
         .collect();
     d.methods = methods;
@@ -563,7 +563,7 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     // gen_stub stores only `@genstubs-expose-comment-block` docblocks
     d.doc = d.doc.take().filter(|d| exposed_doc(d));
     for m in &mut d.methods {
-        let m = Rc::make_mut(m);
+        let m = FuncRef::make_mut(m);
         m.doc = m.doc.take().filter(|d| exposed_doc(d));
     }
     for p in &mut d.props {
@@ -597,7 +597,7 @@ fn is_reflection_class(ce: &crate::class::ClassEntry) -> bool {
 
 /// `zend_closure_get_method`: a closure object answers `__invoke` from its
 /// own function, which the class table does not contain.
-pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Rc<crate::func::Func>> {
+pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<FuncRef> {
     if o.ce().lcname.as_bytes() == b"closure" && name.as_bytes().eq_ignore_ascii_case(b"__invoke") {
         return super::reflection::closure_invoke_func(o);
     }

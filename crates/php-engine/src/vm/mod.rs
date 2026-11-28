@@ -34,7 +34,7 @@ use std::rc::Rc;
 use crate::args::Arguments;
 use crate::array::ZArray;
 use crate::class::ClassEntry;
-use crate::func::{Func, FuncBody};
+use crate::func::{Func, FuncBody, FuncRef};
 use crate::object::ZObj;
 use crate::opcode::{OpArrayRef, Operand};
 use crate::value_buffer::ValueBuffer;
@@ -95,7 +95,7 @@ pub mod fflags {
 /// A call being prepared by INIT_* and SEND_* ops.
 #[derive(Clone)]
 pub struct Call {
-    pub func: Rc<Func>,
+    pub func: FuncRef,
     pub this: Option<ZObj>,
     pub called_scope: Option<Rc<ClassEntry>>,
     pub closure: Option<ZObj>,
@@ -115,7 +115,7 @@ pub struct Call {
 }
 
 impl Call {
-    pub fn new(func: Rc<Func>) -> Call {
+    pub fn new(func: FuncRef) -> Call {
         Call {
             func,
             this: None,
@@ -184,7 +184,7 @@ fn lowercase_lookup_name<'a>(name: &[u8], buffer: &'a mut [u8]) -> std::borrow::
 /// its foreach iterators keep the objects but drop their store handles.
 #[derive(Clone)]
 pub struct Frame {
-    pub func: Rc<Func>,
+    pub func: FuncRef,
     pub oa: Option<OpArrayRef>,
     pub ip: u32,
     pub slots: crate::value_buffer::ValueBuffer,
@@ -226,14 +226,14 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn new(func: Rc<Func>, oa: Option<OpArrayRef>) -> Frame {
+    pub fn new(func: FuncRef, oa: Option<OpArrayRef>) -> Frame {
         let n = oa.as_ref().map(|o| o.num_slots as usize).unwrap_or(0);
         Self::with_slots(func, oa, crate::value_buffer::ValueBuffer::undef(n))
     }
 
     /// Construct a frame around already initialized, exclusively owned slots.
     pub(crate) fn with_slots(
-        func: Rc<Func>,
+        func: FuncRef,
         oa: Option<OpArrayRef>,
         slots: crate::value_buffer::ValueBuffer,
     ) -> Frame {
@@ -394,7 +394,7 @@ pub struct VmState {
     pub(crate) request_identity: u64,
     pub(crate) abandoning: bool,
     pub frames: FrameStack,
-    pub functions: HashMap<ZStr, Rc<Func>>,
+    pub functions: HashMap<ZStr, FuncRef>,
     pub(crate) preload_request: Option<Box<crate::preload::RequestState>>,
     /// user functions in declaration order (get_defined_functions)
     pub user_function_order: Vec<ZStr>,
@@ -1149,7 +1149,7 @@ impl Vm<'_> {
     // ---- lookup -------------------------------------------------------------------------
 
     /// Find a function by name (case-insensitive), materializing builtins.
-    pub fn find_function(&mut self, name: &[u8]) -> Option<Rc<Func>> {
+    pub fn find_function(&mut self, name: &[u8]) -> Option<FuncRef> {
         let name = name.strip_prefix(b"\\").unwrap_or(name);
         // most names are already lowercase: look them up without allocating
         let lc;
@@ -1890,7 +1890,7 @@ impl Vm<'_> {
             Some(oa) => {
                 let carried = self.frame_symbols(0);
                 self.frames.clear();
-                let main = Rc::new(Func {
+                let main = FuncRef::new(Func {
                     name: ZStr::empty(),
                     scope: None,
                     flags: 0,
@@ -2135,7 +2135,7 @@ impl Vm<'_> {
                 // frame with the compiled script's CV layout.
                 let carried = self.frame_symbols(0);
                 self.frames.clear();
-                let main = Rc::new(Func {
+                let main = FuncRef::new(Func {
                     name: ZStr::empty(),
                     scope: None,
                     flags: 0,
@@ -3097,7 +3097,7 @@ impl Vm<'_> {
         }
     }
 
-    pub fn call_destructor(&mut self, o: &ZObj, d: &Rc<Func>) {
+    pub fn call_destructor(&mut self, o: &ZObj, d: &FuncRef) {
         if self.bailout || self.abandoning {
             return;
         }

@@ -3,10 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::rc::Rc;
+
 use crate::args::Arguments as CallArgs;
 
 use crate::class::ClassId;
 use crate::constexpr::CExpr;
+use crate::heap_allocation::{FixedHeader, legacy_rc_request};
 use crate::opcode::OpArrayRef;
 use crate::types::TypeDecl;
 use crate::vm::Vm;
@@ -168,6 +171,127 @@ pub struct Func {
     pub hook: Option<(ZStr, bool)>,
     /// static variable storage (shared by inherited copies, fresh for trait copies)
     pub statics: crate::vm::closure::Statics,
+}
+
+const FUNC_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<Func>());
+
+struct SharedFunc {
+    func: Func,
+    _allocation: FixedHeader<FUNC_REQUEST>,
+}
+
+/// Shared function metadata with a request charge attached to its owner.
+#[derive(Clone)]
+#[repr(transparent)]
+pub struct FuncRef(Rc<SharedFunc>);
+
+impl FuncRef {
+    pub fn new(func: Func) -> Self {
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
+        Self(Rc::new(SharedFunc {
+            func,
+            _allocation: allocation,
+        }))
+    }
+
+    pub(crate) fn make_mut(this: &mut Self) -> &mut Func {
+        if Rc::get_mut(&mut this.0).is_none() {
+            *this = Self::new((**this).clone());
+        }
+        &mut Rc::get_mut(&mut this.0)
+            .expect("unique function after copying")
+            .func
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const Func {
+        std::ptr::from_ref(&self.0.func)
+    }
+
+    pub(crate) fn ptr_eq(left: &Self, right: &Self) -> bool {
+        Rc::ptr_eq(&left.0, &right.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn downgrade(&self) -> WeakFuncRef {
+        WeakFuncRef(Rc::downgrade(&self.0))
+    }
+}
+
+impl std::ops::Deref for FuncRef {
+    type Target = Func;
+
+    fn deref(&self) -> &Func {
+        &self.0.func
+    }
+}
+
+impl AsRef<Func> for FuncRef {
+    fn as_ref(&self) -> &Func {
+        self
+    }
+}
+
+impl std::fmt::Debug for FuncRef {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_ref(), fmt)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct WeakFuncRef(std::rc::Weak<SharedFunc>);
+
+#[cfg(test)]
+impl WeakFuncRef {
+    pub(crate) fn upgrade(&self) -> Option<FuncRef> {
+        self.0.upgrade().map(FuncRef)
+    }
+}
+
+#[cfg(all(test, feature = "heap-accounting-shadow"))]
+mod ownership_tests {
+    use super::*;
+    use crate::mem;
+
+    #[test]
+    fn editing_a_shared_function_keeps_the_existing_owner_alive() {
+        mem::reset_request();
+        mem::calibrate();
+        let empty = mem::usage_now();
+        let func = Func {
+            name: ZStr::from_slice(b"example"),
+            scope: None,
+            flags: 0,
+            params: Vec::new(),
+            required: 0,
+            ret_type: None,
+            body: FuncBody::None,
+            attrs: Vec::new(),
+            doc: None,
+            line_start: 0,
+            line_end: 0,
+            trait_scope: None,
+            hook: None,
+            statics: Default::default(),
+        };
+        let before = mem::usage_now();
+        let mut edited = FuncRef::new(func);
+        let charge = mem::usage_now() - before;
+        assert!(charge > 0);
+        let original = edited.clone();
+        assert!(FuncRef::ptr_eq(&original, &edited));
+        FuncRef::make_mut(&mut edited).flags = acc::STATIC;
+        assert!(!FuncRef::ptr_eq(&original, &edited));
+        assert_eq!(original.flags, 0);
+        assert_eq!(edited.flags, acc::STATIC);
+        assert_eq!(mem::usage_now() - before, 2 * charge);
+        drop(edited);
+        assert_eq!(mem::usage_now() - before, charge);
+        drop(original);
+        assert_eq!(mem::usage_now(), empty);
+        let (owned, observed) = mem::accounting_comparison();
+        assert_eq!(owned, observed);
+    }
 }
 
 impl Func {

@@ -21,7 +21,7 @@ use std::rc::Rc;
 use php_ast::{ClassKind, Name, NameKind, Program};
 
 use crate::constexpr::CExpr;
-use crate::func::{AttrDecl, Func};
+use crate::func::{AttrDecl, FuncRef};
 use crate::heap_allocation::{FixedHeader, legacy_rc_request};
 use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand, TryCatch};
 use crate::owned_vec::OwnedVec;
@@ -96,7 +96,7 @@ pub struct ClassDecl {
     pub trait_rules: Vec<TraitRule>,
     pub consts: Vec<ConstDecl>,
     pub props: Vec<PropDecl>,
-    pub methods: Vec<Rc<Func>>,
+    pub methods: Vec<FuncRef>,
     pub cases: Vec<CaseDecl>,
     pub enum_backing: u32,
     pub attrs: Vec<AttrDecl>,
@@ -181,7 +181,7 @@ pub struct PropDecl {
     pub flags: u32,
     pub ty: Option<TypeDecl>,
     pub default: Option<CExpr>,
-    pub hooks: [Option<Rc<Func>>; 2],
+    pub hooks: [Option<FuncRef>; 2],
     pub attrs: Vec<AttrDecl>,
     pub doc: Option<ZStr>,
     pub line: u32,
@@ -200,7 +200,7 @@ pub struct CaseDecl {
 pub struct CompiledFile {
     pub main: OpArrayRef,
     /// top-level functions declared before execution (early binding)
-    pub functions: Vec<Rc<Func>>,
+    pub functions: Vec<FuncRef>,
     /// top-level classes declared before execution
     pub classes: Vec<ClassDeclRef>,
 }
@@ -310,7 +310,7 @@ pub(crate) struct FnCtx {
     /// `#[...]` of top-level `const` declarations, indexed by the same `ext`
     /// as their `cexprs` entry
     pub const_attrs: Vec<Vec<crate::func::AttrDecl>>,
-    pub funcs: Vec<Rc<Func>>,
+    pub funcs: Vec<FuncRef>,
     pub classes: Vec<ClassDeclRef>,
     pub is_generator: bool,
     pub returns_ref: bool,
@@ -398,7 +398,7 @@ pub struct Compiler<'e> {
     pub(crate) class_ctx: Vec<ClassCtx>,
     pub(crate) line: u32,
     pub(crate) strict_types: bool,
-    pub(crate) hoisted_fns: Vec<Rc<Func>>,
+    pub(crate) hoisted_fns: Vec<FuncRef>,
     pub(crate) hoisted_classes: Vec<ClassDeclRef>,
     /// lowercase names of classes early-bound in this compilation
     pub(crate) bound_classes: Vec<Vec<u8>>,

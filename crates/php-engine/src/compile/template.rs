@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::{CaseDecl, ClassDecl, ClassDeclRef, CompiledFile, ConstDecl, PropDecl, TraitRule};
 use crate::array::{Key, ZArray};
 use crate::constexpr::{CArrayItem, CClass, CExpr, NameAttr};
-use crate::func::{AttrDecl, Func, FuncBody, ParamInfo};
+use crate::func::{AttrDecl, Func, FuncBody, FuncRef, ParamInfo};
 use crate::opcode::{NewLive, Op, OpArray, OpArrayRef, StaticVarDecl, TryCatch};
 use crate::owned_vec::OwnedVec;
 use crate::types::{TypeClass, TypeDecl};
@@ -528,7 +528,7 @@ impl Freeze {
             })
             .collect()
     }
-    fn function(&mut self, f: &Rc<Func>) -> Option<Id> {
+    fn function(&mut self, f: &FuncRef) -> Option<Id> {
         if f.scope.is_some() || f.trait_scope.is_some() || !f.statics.borrow().is_empty() {
             return None;
         }
@@ -745,12 +745,12 @@ impl Freeze {
 struct Thaw<'a> {
     bindings: &'a [ZStr],
     static_storage: Vec<Statics>,
-    callable_caches: Vec<Rc<std::cell::RefCell<Option<Rc<Func>>>>>,
+    callable_caches: Vec<Rc<std::cell::RefCell<Option<FuncRef>>>>,
     template: &'a Template,
     strings: StringTable,
     arrays: Vec<Option<ArrayHandle>>,
     code: Vec<Option<OpArrayRef>>,
-    functions: Vec<Option<Rc<Func>>>,
+    functions: Vec<Option<FuncRef>>,
     classes: Vec<Option<ClassDeclRef>>,
 }
 
@@ -922,12 +922,12 @@ impl Thaw<'_> {
             })
             .collect()
     }
-    fn function(&mut self, id: Id) -> Rc<Func> {
+    fn function(&mut self, id: Id) -> FuncRef {
         if let Some(f) = &self.functions[id] {
             return f.clone();
         }
         let f = &self.template.functions[id];
-        let out = Rc::new(Func {
+        let out = FuncRef::new(Func {
             name: self.string(f.name),
             scope: None,
             flags: f.flags,
@@ -1129,8 +1129,11 @@ mod tests {
         let template = Template::freeze(&original, &[]).unwrap();
         let a = template.instantiate(&[]);
         let b = template.instantiate(&[]);
-        assert!(Rc::ptr_eq(&a.functions[0], a.main.funcs.last().unwrap()));
-        assert!(!Rc::ptr_eq(&a.functions[0], &b.functions[0]));
+        assert!(FuncRef::ptr_eq(
+            &a.functions[0],
+            a.main.funcs.last().unwrap()
+        ));
+        assert!(!FuncRef::ptr_eq(&a.functions[0], &b.functions[0]));
         assert!(!ZStr::ptr_eq(&a.main.filename, &b.main.filename));
         a.functions[0].statics.borrow_mut().push(Zval::Long(99));
         assert!(b.functions[0].statics.borrow().is_empty());

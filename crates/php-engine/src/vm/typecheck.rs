@@ -8,7 +8,7 @@ use super::Vm;
 use super::fflags;
 use super::ops::{Num, NumInfo, fits_long, is_numeric_str};
 use crate::class::{ClassEntry, PropInfo};
-use crate::func::Func;
+use crate::func::{Func, FuncRef};
 use crate::types::{TypeClass, TypeDecl, mask};
 use crate::zval::{ZRef, ZStr, Zval};
 
@@ -53,7 +53,7 @@ pub(crate) struct TypeCtx {
     pub called: Option<Rc<ClassEntry>>,
     pub strict: bool,
     /// internal function arg: (arg number, param name, function)
-    pub internal: Option<(usize, ZStr, std::rc::Rc<crate::func::Func>)>,
+    pub internal: Option<(usize, ZStr, crate::func::FuncRef)>,
     /// the declared arginfo type, when a ZPP override replaced it: the null
     /// deprecation still names the declaration ("array|string")
     pub declared: Option<String>,
@@ -370,7 +370,7 @@ impl Vm<'_> {
         t: &TypeDecl,
         strict: bool,
         internal: bool,
-        func: &Rc<Func>,
+        func: &FuncRef,
         argno: usize,
         declared: Option<String>,
     ) -> Option<Zval> {
@@ -450,7 +450,7 @@ impl Vm<'_> {
     pub(crate) fn coerce_user_arg(
         &mut self,
         fi: usize,
-        func: &Rc<Func>,
+        func: &FuncRef,
         i: usize,
         t: &TypeDecl,
         v: Zval,
@@ -502,7 +502,7 @@ impl Vm<'_> {
     pub(crate) fn coerce_return(
         &mut self,
         fi: usize,
-        func: &Rc<Func>,
+        func: &FuncRef,
         t: &TypeDecl,
         v: Zval,
         strict: bool,

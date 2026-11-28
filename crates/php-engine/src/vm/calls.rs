@@ -14,7 +14,7 @@ use crate::class::ClassEntry;
 use crate::compile::expr::{
     SEND_ARGS, SEND_FROM_CALL, SEND_TEMP_WRITE, SEND_THIS, SEND_USER, SEND_VAL_EX,
 };
-use crate::func::{Func, FuncBody, acc};
+use crate::func::{Func, FuncBody, FuncRef, acc};
 use crate::object::ZObj;
 use crate::opcode::{Op, Opcode, Operand, fetch_class};
 use crate::zval::{ZRef, ZStr, Zval};
@@ -35,8 +35,8 @@ fn param_suffix(func: &Func, arg_num: usize) -> String {
 /// `zend_pass_function`: the dummy callee of `new` on a class with no
 /// constructor. Positional arguments are accepted and discarded; a named
 /// argument is "Unknown named parameter".
-fn pass_func() -> Rc<Func> {
-    Rc::new(Func {
+fn pass_func() -> FuncRef {
+    FuncRef::new(Func {
         name: ZStr::empty(),
         scope: None,
         flags: acc::USER_ARG_INFO,
@@ -1803,7 +1803,7 @@ impl Vm<'_> {
     /// `zend_verify_constructor`'s promoted-parameter assignments for an
     /// internal constructor (whose body lives in Rust, so it never ran the
     /// compiled `$this->prop = $param` sequence).
-    fn assign_promoted_params(&mut self, o: &ZObj, f: &Rc<Func>, args: &[Zval]) {
+    fn assign_promoted_params(&mut self, o: &ZObj, f: &FuncRef, args: &[Zval]) {
         for (i, p) in f.params.iter().enumerate() {
             if p.promoted == 0 {
                 continue;
@@ -1847,7 +1847,7 @@ impl Vm<'_> {
     /// #[\Deprecated] and #[\NoDiscard] handling at call time.
     pub(crate) fn function_attribute_diagnostics(
         &mut self,
-        func: &Rc<Func>,
+        func: &FuncRef,
         unused: bool,
         magic_name: Option<&ZStr>,
     ) {
@@ -2012,7 +2012,7 @@ impl Vm<'_> {
     /// Coerces the args of frame `idx` in place (no per-call clone).
     fn prepare_builtin_args(
         &mut self,
-        func: &Rc<Func>,
+        func: &FuncRef,
         idx: usize,
         named: Option<&ZArray>,
         strict: bool,
@@ -2399,7 +2399,7 @@ impl Vm<'_> {
     fn verify_recv(
         &mut self,
         fi: usize,
-        func: &Rc<Func>,
+        func: &FuncRef,
         i: usize,
         t: &crate::types::TypeDecl,
         strict: bool,
@@ -2796,14 +2796,14 @@ impl Vm<'_> {
     }
 
     /// Call a method function on an object (destructors, magic methods).
-    pub fn call_method_func(&mut self, o: ZObj, f: Rc<Func>, args: Vec<Zval>) -> Option<Zval> {
+    pub fn call_method_func(&mut self, o: ZObj, f: FuncRef, args: Vec<Zval>) -> Option<Zval> {
         self.call_method_func_args(o, f, args)
     }
 
     pub(crate) fn call_method_func_values(
         &mut self,
         o: ZObj,
-        f: Rc<Func>,
+        f: FuncRef,
         args: ArgumentValues,
     ) -> Option<Zval> {
         self.call_method_func_args(o, f, args)
@@ -2812,7 +2812,7 @@ impl Vm<'_> {
     fn call_method_func_args(
         &mut self,
         o: ZObj,
-        f: Rc<Func>,
+        f: FuncRef,
         args: impl IntoIterator<Item = Zval>,
     ) -> Option<Zval> {
         let mut call = Call::new(f.clone());
@@ -2824,7 +2824,7 @@ impl Vm<'_> {
     }
 
     /// `call_method_func` when the argument list has string keys.
-    pub fn call_method_func_named(&mut self, o: ZObj, f: Rc<Func>, args: &ZArray) -> Option<Zval> {
+    pub fn call_method_func_named(&mut self, o: ZObj, f: FuncRef, args: &ZArray) -> Option<Zval> {
         let mut call = Call::new(f.clone());
         call.called_scope = Some(o.ce().clone());
         if !f.is_static() || crate::builtins::ffi::wants_this(&f) {

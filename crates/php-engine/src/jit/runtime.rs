@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use smallvec::SmallVec;
 
-use crate::func::{Func, acc};
+use crate::func::{FuncRef, acc};
 use crate::opcode::{OpArrayRef, Operand};
 use crate::vm::iter::FeIter;
 use crate::vm::{Call, Frame, Vm, fflags};
@@ -481,7 +481,7 @@ impl Vm<'_> {
         ret: Operand,
         unused: bool,
         nested: bool,
-        func: &Rc<Func>,
+        func: &FuncRef,
         oa: &OpArrayRef,
         call: &mut Call,
     ) -> Option<Option<Zval>> {
@@ -553,7 +553,7 @@ impl Vm<'_> {
                 && self
                     .functions
                     .get(&func.name.to_ascii_lowercase())
-                    .is_some_and(|f| Rc::ptr_eq(f, func));
+                    .is_some_and(|f| FuncRef::ptr_eq(f, func));
             let allow_persistent = self
                 .ini
                 .get(b"disable_functions".as_slice())
@@ -599,7 +599,7 @@ impl Vm<'_> {
                 && self
                     .functions
                     .get(&func.name.to_ascii_lowercase())
-                    .is_some_and(|f| Rc::ptr_eq(f, func));
+                    .is_some_and(|f| FuncRef::ptr_eq(f, func));
             if !still_self {
                 return None;
             }

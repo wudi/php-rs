@@ -13,7 +13,7 @@ use crate::class::{
 };
 use crate::compile::{ClassDecl, TraitRule};
 use crate::constexpr::{CClass, CExpr};
-use crate::func::{Func, FuncBody, acc};
+use crate::func::{Func, FuncBody, FuncRef, acc};
 use crate::zval::{ZStr, Zval};
 
 pub fn valid_class_name(name: &[u8]) -> bool {
@@ -67,7 +67,7 @@ struct Builder {
     defaults_n: usize,
     statics: Vec<Rc<RefCell<Zval>>>,
     consts: IndexMap<ZStr, Rc<ClassConst>>,
-    methods: IndexMap<ZStr, Rc<Func>>,
+    methods: IndexMap<ZStr, FuncRef>,
     interfaces: Vec<Rc<ClassEntry>>,
 }
 
@@ -98,7 +98,7 @@ impl Vm<'_> {
         self.link_error(msg, decl);
     }
 
-    pub fn declare_function(&mut self, f: Rc<Func>) {
+    pub fn declare_function(&mut self, f: FuncRef) {
         let f = if let Some(state) = &self.preload_request {
             state.declared_function(f)
         } else {
@@ -1129,7 +1129,7 @@ impl Vm<'_> {
                         {
                             let mut nf = (**ch).clone();
                             nf.flags &= !acc::OVERRIDE;
-                            hooks[i] = Some(Rc::new(nf));
+                            hooks[i] = Some(FuncRef::new(nf));
                         }
                         let Some(ph) = parent_h else { continue };
                         let Some(ch) = hooks[i].clone() else {
@@ -1149,7 +1149,7 @@ impl Vm<'_> {
                         if ph.flags & acc::PRIVATE != 0 {
                             let mut nf = (*ch).clone();
                             nf.flags |= acc::CHANGED;
-                            hooks[i] = Some(Rc::new(nf));
+                            hooks[i] = Some(FuncRef::new(nf));
                             continue;
                         }
                         if ph.flags & acc::FINAL != 0 {
@@ -1176,7 +1176,7 @@ impl Vm<'_> {
                         if ph.flags & (acc::PRIVATE | acc::CHANGED) != 0 {
                             nf.flags |= acc::CHANGED;
                         }
-                        hooks[i] = Some(Rc::new(nf));
+                        hooks[i] = Some(FuncRef::new(nf));
                     }
                 }
             }
@@ -1266,14 +1266,14 @@ impl Vm<'_> {
                     let mut nf = (**h).clone();
                     nf.scope = Some(id);
                     nf.trait_scope = Some(tid);
-                    *h = Rc::new(nf);
+                    *h = FuncRef::new(nf);
                 } else if h
                     .scope
                     .is_some_and(|s| crate::class::class_by_id(s).flags & cflags::TRAIT != 0)
                 {
                     let mut nf = (**h).clone();
                     nf.scope = Some(id);
-                    *h = Rc::new(nf);
+                    *h = FuncRef::new(nf);
                 }
             }
             let info = Rc::new(PropInfo {
@@ -1523,7 +1523,7 @@ impl Vm<'_> {
         }
 
         // trait methods (before own methods so own methods win)
-        let mut trait_methods: IndexMap<ZStr, Rc<Func>> = IndexMap::default();
+        let mut trait_methods: IndexMap<ZStr, FuncRef> = IndexMap::default();
         if !traits.is_empty() {
             match self.collect_trait_methods(decl, &traits, id) {
                 Some(m) => trait_methods = m,
@@ -1532,11 +1532,11 @@ impl Vm<'_> {
         }
 
         // own methods
-        let mut own: IndexMap<ZStr, Rc<Func>> = IndexMap::default();
+        let mut own: IndexMap<ZStr, FuncRef> = IndexMap::default();
         for m in &decl.methods {
             let mut f = (**m).clone();
             f.scope = Some(id);
-            own.insert(m.name.to_ascii_lowercase(), Rc::new(f));
+            own.insert(m.name.to_ascii_lowercase(), FuncRef::new(f));
         }
         // A trait's abstract method is a requirement: the method that ends up
         // in the class must satisfy it (`zend_add_trait_method`). This runs
@@ -1600,7 +1600,7 @@ impl Vm<'_> {
                     f2.flags |= acc::CHANGED;
                     // an override takes its declaration slot, not the inherited one
                     b.methods.shift_remove(&lc);
-                    b.methods.insert(lc, Rc::new(f2));
+                    b.methods.insert(lc, FuncRef::new(f2));
                     continue;
                 }
             }
@@ -1862,7 +1862,7 @@ impl Vm<'_> {
                                     }
                                     let mut nf = (*ph).clone();
                                     nf.scope = Some(id);
-                                    ch.hooks[i] = Some(Rc::new(nf));
+                                    ch.hooks[i] = Some(FuncRef::new(nf));
                                 }
                                 Some(cch) => {
                                     if ph.flags & acc::FINAL != 0 {
@@ -1882,7 +1882,7 @@ impl Vm<'_> {
                                     if cf.flags & acc::OVERRIDE != 0 && prop_has_hook_op(&pi, i) {
                                         cf.flags &= !acc::OVERRIDE;
                                     }
-                                    let cf = Rc::new(cf);
+                                    let cf = FuncRef::new(cf);
                                     if !self.check_method_inheritance(
                                         &cf, cf.scope, &ph, ph.scope, &name, decl, id, true,
                                     ) {
@@ -1954,7 +1954,7 @@ impl Vm<'_> {
         // required ones (scope still pointing at the trait) reach this point.
         if decl.kind == php_ast::ClassKind::Class {
             let is_explicit_abstract = flags & cflags::ABSTRACT != 0;
-            let mut abstract_methods: Vec<Rc<Func>> = b
+            let mut abstract_methods: Vec<FuncRef> = b
                 .methods
                 .values()
                 .filter(|m| {
@@ -1974,7 +1974,7 @@ impl Vm<'_> {
                             }) {
                                 nf.scope = Some(id);
                             }
-                            abstract_methods.push(Rc::new(nf));
+                            abstract_methods.push(FuncRef::new(nf));
                         }
                     }
                 }
@@ -2089,7 +2089,7 @@ impl Vm<'_> {
         // entries are appended after the class's own. An internal class
         // declares its constants after `zend_do_inheritance`, so its inherited
         // entries keep the earlier slot instead.
-        b.methods = own_first(b.methods, |f: &Rc<Func>| f.scope == Some(id));
+        b.methods = own_first(b.methods, |f: &FuncRef| f.scope == Some(id));
         if decl.flags & cflags::INTERNAL == 0 {
             b.consts = own_first(b.consts, |c: &Rc<ClassConst>| c.ce == id);
         }
@@ -2391,8 +2391,8 @@ impl Vm<'_> {
         decl: &ClassDecl,
         traits: &[Rc<ClassEntry>],
         id: u32,
-    ) -> Option<IndexMap<ZStr, Rc<Func>>> {
-        let mut out: IndexMap<ZStr, Rc<Func>> = IndexMap::default();
+    ) -> Option<IndexMap<ZStr, FuncRef>> {
+        let mut out: IndexMap<ZStr, FuncRef> = IndexMap::default();
         // exclusions from insteadof
         let mut excluded: Vec<(u32, ZStr)> = Vec::new();
         for r in &decl.trait_rules {
@@ -2529,7 +2529,7 @@ impl Vm<'_> {
                                     return None;
                                 }
                             }
-                            out.insert(alc, Rc::new(nf));
+                            out.insert(alc, FuncRef::new(nf));
                         }
                     }
                 }
@@ -2612,7 +2612,7 @@ impl Vm<'_> {
                         continue;
                     }
                 }
-                out.insert(lc.clone(), Rc::new(nf));
+                out.insert(lc.clone(), FuncRef::new(nf));
             }
         }
         // aliases referring to missing methods
@@ -2745,7 +2745,7 @@ impl Vm<'_> {
     fn verify_property_set_type(
         &mut self,
         pi: &PropInfo,
-        child_hooks: &[Option<Rc<Func>>; 2],
+        child_hooks: &[Option<FuncRef>; 2],
         child_ty: &Option<crate::types::TypeDecl>,
         child_class: &ZStr,
         prop: &ZStr,
@@ -2808,9 +2808,9 @@ impl Vm<'_> {
     /// `self.linking` can miss when the check runs after a nested link).
     fn check_method_inheritance(
         &mut self,
-        child: &Rc<Func>,
+        child: &FuncRef,
         child_scope: Option<u32>,
-        parent: &Rc<Func>,
+        parent: &FuncRef,
         parent_scope: Option<u32>,
         cname: &ZStr,
         decl: &ClassDecl,
@@ -3366,9 +3366,9 @@ impl Vm<'_> {
 /// (`variance_obligation`, zend_inheritance.c:3110).
 pub enum VarianceObligation {
     Compatibility {
-        child: Rc<Func>,
+        child: FuncRef,
         child_scope: Option<u32>,
-        parent: Rc<Func>,
+        parent: FuncRef,
         parent_scope: Option<u32>,
     },
     /// Parent/interface is still nearly-linked; finish it before us
@@ -3523,9 +3523,9 @@ impl Vm<'_> {
 
     fn check_deferred_compatibility(
         &mut self,
-        child: &Rc<Func>,
+        child: &FuncRef,
         child_scope: Option<u32>,
-        parent: &Rc<Func>,
+        parent: &FuncRef,
         parent_scope: Option<u32>,
         ce: &Rc<ClassEntry>,
     ) -> bool {
@@ -3690,20 +3690,20 @@ fn prop_has_hook_op(info: &crate::class::PropInfo, hook: usize) -> bool {
     property_has_operation(info.flags, hook) || info.hooks[hook].is_some()
 }
 
-fn rebind_hooks(h: &[Option<Rc<Func>>; 2], id: u32) -> [Option<Rc<Func>>; 2] {
-    let r = |f: &Option<Rc<Func>>| {
+fn rebind_hooks(h: &[Option<FuncRef>; 2], id: u32) -> [Option<FuncRef>; 2] {
+    let r = |f: &Option<FuncRef>| {
         f.as_ref().map(|f| {
             let mut nf = (**f).clone();
             if nf.scope.is_none() {
                 nf.scope = Some(id);
             }
-            Rc::new(nf)
+            FuncRef::new(nf)
         })
     };
     [r(&h[0]), r(&h[1])]
 }
 
-pub(crate) fn build_magic(methods: &IndexMap<ZStr, Rc<Func>>) -> Magic {
+pub(crate) fn build_magic(methods: &IndexMap<ZStr, FuncRef>) -> Magic {
     let get = |n: &[u8]| {
         methods
             .get(n)

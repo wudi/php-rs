@@ -496,9 +496,9 @@ fn compatible(real: &ZObj, lazy: &ZObj) -> bool {
         return false;
     }
     // `ce->destructor == real->destructor && ce->clone == real->clone`
-    let same = |a: &Option<Rc<crate::func::Func>>, b: &Option<Rc<crate::func::Func>>| match (a, b) {
+    let same = |a: &Option<crate::func::FuncRef>, b: &Option<crate::func::FuncRef>| match (a, b) {
         (None, None) => true,
-        (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+        (Some(x), Some(y)) => crate::func::FuncRef::ptr_eq(x, y),
         _ => false,
     };
     same(&lce.magic.dtor, &rce.magic.dtor) && same(&lce.magic.clone, &rce.magic.clone)

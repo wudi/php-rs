@@ -81,7 +81,7 @@ pub enum CExpr {
     },
     Cast(CastKind, Box<CExpr>),
     /// a static closure (`static fn() => ...` in a constant expression)
-    Closure(Rc<crate::func::Func>),
+    Closure(crate::func::FuncRef),
     /// `strlen(...)` / `A::m(...)` first-class callable
     FuncRef {
         name: ZStr,
@@ -92,7 +92,7 @@ pub enum CExpr {
         /// `zend_ast_fcc.fptr`: Zend resolves the function once per AST node
         /// and keeps it, so a name that falls back to global today stays
         /// global after the namespace gains its own function
-        cache: Rc<std::cell::RefCell<Option<Rc<crate::func::Func>>>>,
+        cache: Rc<std::cell::RefCell<Option<crate::func::FuncRef>>>,
     },
     StaticMethodRef {
         class: CClass,

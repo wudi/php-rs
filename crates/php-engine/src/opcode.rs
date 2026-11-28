@@ -5,6 +5,7 @@
 use std::rc::Rc;
 
 use crate::constexpr::CExpr;
+use crate::func::FuncRef;
 use crate::heap_allocation::{FixedHeader, legacy_rc_request};
 use crate::owned_vec::OwnedVec;
 use crate::zval::{ZStr, Zval};
@@ -375,7 +376,7 @@ pub struct OpArray {
     /// `#[...]` of a top-level `const` declaration, indexed like `cexprs`
     pub const_attrs: Vec<Vec<crate::func::AttrDecl>>,
     /// nested declarations referenced by Declare* ops
-    pub funcs: Vec<Rc<crate::func::Func>>,
+    pub funcs: Vec<FuncRef>,
     pub classes: Vec<crate::compile::ClassDeclRef>,
     pub strict_types: bool,
     pub is_generator: bool,
@@ -385,9 +386,9 @@ pub struct OpArray {
     /// global symbol table on function entry
     pub auto_globals: Vec<u32>,
     /// `ZEND_INIT_FCALL` runtime cache, per op index
-    pub fn_cache: Vec<std::cell::RefCell<Option<Rc<crate::func::Func>>>>,
+    pub fn_cache: Vec<std::cell::RefCell<Option<FuncRef>>>,
     /// Set whenever any slot in `fn_cache` becomes populated so shared preloaded
-    /// `OpArray`s can clear stale request-scoped `Rc<Func>` entries in O(1) when untouched.
+    /// `OpArray`s can clear stale request-scoped `FuncRef` entries in O(1) when untouched.
     pub fn_cache_dirty: std::cell::Cell<bool>,
     /// The op that last writes each TMP slot. Zend's `live_range` is derived
     /// from the last write the same way.
@@ -482,13 +483,13 @@ impl OpArray {
     /// The cached function of `INIT_FCALL` op `i` (`ZEND_INIT_FCALL`'s
     /// `RUN_TIME_CACHE`).
     #[inline]
-    pub fn cached_function(&self, i: usize) -> Option<Rc<crate::func::Func>> {
+    pub fn cached_function(&self, i: usize) -> Option<FuncRef> {
         self.fn_cache[i].borrow().clone()
     }
 
     /// Clear any cached `INIT_FCALL` targets if this `OpArray` was executed since
     /// the last request boundary. Used by Super Preload hydration so shared
-    /// `OpArrayRef`s never leak a previous request's `Rc<Func>` (or its statics).
+    /// `OpArrayRef`s never leak a previous request's `FuncRef` (or its statics).
     #[inline]
     pub fn clear_fn_cache_if_dirty(&self) {
         if self.fn_cache_dirty.replace(false) {

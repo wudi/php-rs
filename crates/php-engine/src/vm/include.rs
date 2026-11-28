@@ -1,10 +1,8 @@
 //! Compiling source and include/require/eval (`zend_include_or_eval`).
 
-use std::rc::Rc;
-
 use super::{E, Frame, Vm, fflags};
 use crate::builtins::{mb_tables, mbstring};
-use crate::func::{Func, FuncBody};
+use crate::func::{Func, FuncBody, FuncRef};
 use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
 
@@ -1621,7 +1619,7 @@ impl Vm<'_> {
     /// Execute an indexed file with top-level statements in an isolated frame
     /// (without attaching/ref-wrapping the caller's local variables).
     fn exec_isolated_file(&mut self, oa: OpArrayRef) {
-        let main = Rc::new(Func {
+        let main = FuncRef::new(Func {
             name: ZStr::empty(),
             scope: None,
             flags: 0,
@@ -1674,7 +1672,7 @@ impl Vm<'_> {
     ) -> Option<Zval> {
         let oa = self.compile_source(src, fname, is_eval)?;
         // run the included code sharing the includer's variables
-        let main = Rc::new(Func {
+        let main = FuncRef::new(Func {
             name: ZStr::empty(),
             scope: self.frames[fi].func.scope,
             flags: 0,
@@ -1806,7 +1804,7 @@ impl Vm<'_> {
             .expect("the empty shell scope compiles");
         let globals = self.frame_symbols(0);
         self.frames.clear();
-        let main = Rc::new(Func {
+        let main = FuncRef::new(Func {
             name: ZStr::empty(),
             scope: None,
             flags: 0,
@@ -1849,7 +1847,7 @@ impl Vm<'_> {
         let Some(oa) = self.compile_source(&src, filename, true) else {
             return;
         };
-        let main = Rc::new(Func {
+        let main = FuncRef::new(Func {
             name: ZStr::empty(),
             scope: None,
             flags: 0,

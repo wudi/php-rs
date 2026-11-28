@@ -1464,7 +1464,7 @@ fn spl_object_hash(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
 /// gone (`zend_is_callable_ex` uses the first parent user frame).
 #[derive(Clone)]
 pub struct Autoloader {
-    pub func: Rc<crate::func::Func>,
+    pub func: crate::func::FuncRef,
     pub this: Option<ZObj>,
     pub called_scope: Option<Rc<ClassEntry>>,
     pub closure: Option<ZObj>,
@@ -1495,7 +1495,7 @@ impl Autoloader {
         }
         match (&self.magic_name, &other.magic_name) {
             (Some(a), Some(b)) => a == b,
-            (None, None) => Rc::ptr_eq(&self.func, &other.func),
+            (None, None) => crate::func::FuncRef::ptr_eq(&self.func, &other.func),
             _ => false,
         }
     }

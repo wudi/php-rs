@@ -25,7 +25,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,7 +35,7 @@ use tokio::sync::Semaphore;
 
 use crate::array::{Key, ZArray};
 use crate::constexpr::CExpr;
-use crate::func::{BuiltinFn, Func, FuncBody, ParamInfo, acc};
+use crate::func::{BuiltinFn, Func, FuncBody, FuncRef, ParamInfo, acc};
 use crate::types::{TypeDecl, mask};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -938,14 +937,14 @@ fn build_func(
     required: u32,
     ret_type: Option<TypeDecl>,
     handler: BuiltinFn,
-) -> Rc<Func> {
+) -> FuncRef {
     let flags = acc::USER_ARG_INFO
         | if ret_type.is_some() {
             acc::HAS_RETURN_TYPE
         } else {
             0
         };
-    Rc::new(Func {
+    FuncRef::new(Func {
         name: ZStr::from_slice(name),
         scope: None,
         flags,
@@ -964,7 +963,7 @@ fn build_func(
 }
 
 /// Materialize a `phprs_http_*` `Func` with full parameter names, types, and defaults.
-pub fn make_http_pool_func(lcname: &[u8]) -> Option<Rc<Func>> {
+pub fn make_http_pool_func(lcname: &[u8]) -> Option<FuncRef> {
     let str_t = Some(TypeDecl::simple(mask::STRING));
     let arr_t = Some(TypeDecl::simple(mask::ARRAY));
     let int_t = Some(TypeDecl::simple(mask::LONG));

@@ -1791,7 +1791,7 @@ pub(crate) fn forward(
     vm: &mut Vm,
     o: &ZObj,
     name: &[u8],
-) -> Option<(ZObj, Rc<crate::func::Func>, bool)> {
+) -> Option<(ZObj, crate::func::FuncRef, bool)> {
     let lc = name.to_ascii_lowercase();
     let inner = if is_dit(o) {
         with_dit(o, |d| inner_of(d)).flatten()?.0

@@ -6,11 +6,10 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::rc::Rc;
 
 use crate::class::ClassId;
 use crate::compile::expr::{CAST_BOOL, CAST_DOUBLE, CAST_LONG, CAST_STRING};
-use crate::func::{BuiltinFn, Func, FuncBody, acc};
+use crate::func::{BuiltinFn, Func, FuncBody, FuncRef, acc};
 use crate::object::{ZObj, oflags};
 use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand};
 use crate::types::mask;
@@ -692,8 +691,8 @@ fn resolve_prop_access(
 fn resolve_named_func(
     oa: &OpArray,
     op: &Op,
-    functions: &HashMap<ZStr, Rc<Func>>,
-) -> Option<Rc<Func>> {
+    functions: &HashMap<ZStr, FuncRef>,
+) -> Option<FuncRef> {
     let Operand::Const(c) = op.op2 else {
         return None;
     };
@@ -716,7 +715,7 @@ fn resolve_named_func(
 fn resolve_builtin_name(
     oa: &OpArray,
     op: &Op,
-    functions: &HashMap<ZStr, Rc<Func>>,
+    functions: &HashMap<ZStr, FuncRef>,
     builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<(Vec<u8>, bool)> {
     let is_non_builtin_override = |lc: &ZStr| {
@@ -783,7 +782,7 @@ pub fn analyze_loop(
     frame_iters: &[(u32, FeIter)],
     frame_this: Option<&ZObj>,
     frame_scope: Option<ClassId>,
-    functions: &HashMap<ZStr, Rc<Func>>,
+    functions: &HashMap<ZStr, FuncRef>,
     builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<LoopPlan> {
     if header_ip > backedge_ip || backedge_ip >= oa.ops.len() {
@@ -1277,7 +1276,7 @@ pub fn analyze_function(
     arg_tys: &[ValTy],
     arg_vals: &[Zval],
     allow_self_call: bool,
-    functions: &HashMap<ZStr, Rc<Func>>,
+    functions: &HashMap<ZStr, FuncRef>,
     builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<FuncPlan> {
     analyze_function_impl(
@@ -1302,7 +1301,7 @@ fn analyze_function_impl(
     arg_vals: Option<&[Zval]>,
     allow_self_call: bool,
     allow_callee_inlining: bool,
-    functions: &HashMap<ZStr, Rc<Func>>,
+    functions: &HashMap<ZStr, FuncRef>,
     builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<FuncPlan> {
     if oa.ops.is_empty() || oa.ops.len() > 512 {
@@ -1838,7 +1837,7 @@ struct RawInlinedMethod {
     do_fcall_ip: usize,
     obj_op: Operand,
     obj: ZObj,
-    method: Rc<Func>,
+    method: FuncRef,
     m_oa: OpArrayRef,
     arg_ops: Vec<(usize, Operand)>,
     declared_ret_ty: Option<ScalarTy>,
@@ -1847,7 +1846,7 @@ struct RawInlinedMethod {
 struct PendingFuncCall {
     init_ip: usize,
     do_fcall_ip: usize,
-    callee: Rc<Func>,
+    callee: FuncRef,
     callee_oa: OpArrayRef,
     arg_ops: Vec<(usize, Operand)>,
 }
@@ -1919,7 +1918,7 @@ fn match_loop_calls(
     reachable: &[usize],
     frame_slots: &[Zval],
     frame_scope: Option<ClassId>,
-    functions: &HashMap<ZStr, Rc<Func>>,
+    functions: &HashMap<ZStr, FuncRef>,
     builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<(
     Vec<RawInlinedMethod>,
@@ -1949,12 +1948,12 @@ fn match_loop_calls(
         Method {
             obj_op: Operand,
             obj: ZObj,
-            method: Rc<Func>,
+            method: FuncRef,
             m_oa: OpArrayRef,
             declared_ret_ty: Option<ScalarTy>,
         },
         Helper {
-            callee: Rc<Func>,
+            callee: FuncRef,
             callee_oa: OpArrayRef,
         },
         Builtin {
@@ -2184,7 +2183,7 @@ fn match_func_calls(
     self_lcname: Option<&[u8]>,
     expected_self_arity: usize,
     allow_callee_inlining: bool,
-    functions: &HashMap<ZStr, Rc<Func>>,
+    functions: &HashMap<ZStr, FuncRef>,
     builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<(
     Vec<SelfCallSite>,
@@ -2213,7 +2212,7 @@ fn match_func_calls(
     enum PendingKind {
         SelfCall,
         Helper {
-            callee: Rc<Func>,
+            callee: FuncRef,
             callee_oa: OpArrayRef,
         },
         Builtin {
@@ -2998,7 +2997,7 @@ struct InferCtx<'a> {
     func_do_fcalls: &'a HashMap<usize, usize>,
     pending_builtins: &'a [PendingBuiltinCall],
     builtin_do_fcalls: &'a HashMap<usize, usize>,
-    functions: &'a HashMap<ZStr, Rc<Func>>,
+    functions: &'a HashMap<ZStr, FuncRef>,
     builtin_fns: &'a HashMap<Cow<'static, [u8]>, BuiltinFn>,
 }
 

@@ -374,10 +374,9 @@ mod tests {
         fn payload_cleanup_reentry_and_panic_keep_the_original_box_lifetime() {
             use crate::args::Arguments;
             use crate::object::{Extra, NativeData, ZObj};
-            use std::rc::Rc;
 
             struct Probe {
-                func: Rc<crate::func::Func>,
+                func: crate::func::FuncRef,
                 args: Arguments,
                 panic: bool,
             }

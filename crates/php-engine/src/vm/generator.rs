@@ -3,7 +3,6 @@
 //! until the next YIELD (which moves the frame back) or the end.
 
 use crate::array::ArrayHandle;
-use std::rc::Rc;
 
 use super::frame_owner::OwnedFrame;
 use super::{Frame, Vm, fflags};
@@ -31,7 +30,7 @@ pub struct GeneratorData {
     pub frame: Option<OwnedFrame>,
     /// `zend_generator->func`: survives the frame so
     /// `ReflectionGenerator::getFunction` works after termination
-    pub func: Option<Rc<crate::func::Func>>,
+    pub func: Option<crate::func::FuncRef>,
     pub state: GenState,
     pub value: Zval,
     pub key: Zval,
@@ -416,7 +415,7 @@ impl Vm<'_> {
     }
 
     /// The generator function and its bound `$this` (ReflectionGenerator).
-    pub fn gen_func(o: &ZObj) -> Option<Rc<crate::func::Func>> {
+    pub fn gen_func(o: &ZObj) -> Option<crate::func::FuncRef> {
         with_gen(o, |g| g.func.clone()).flatten()
     }
 

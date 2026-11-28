@@ -40,14 +40,14 @@ use crate::class::{ClassConst, ClassEntry, ClassId, Magic, PropInfo};
 
 /// Request-owned mutable function instances; shared code never owns their state.
 pub(crate) struct RequestState {
-    functions: HashMap<*const Func, Rc<Func>>,
+    functions: HashMap<*const Func, FuncRef>,
     op_arrays: Vec<OpArrayRef>,
 }
 
 impl RequestState {
-    pub(crate) fn declared_function(&self, function: Rc<Func>) -> Rc<Func> {
+    pub(crate) fn declared_function(&self, function: FuncRef) -> FuncRef {
         self.functions
-            .get(&Rc::as_ptr(&function))
+            .get(&function.as_ptr())
             .cloned()
             .unwrap_or(function)
     }
@@ -70,8 +70,8 @@ mod ownership_tests {
     fn shared_code_releases_cached_request_functions_before_vm_retirement() {
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
-        let function = Rc::new((*vm.dummy_func()).clone());
-        let weak = Rc::downgrade(&function);
+        let function = FuncRef::new((*vm.dummy_func()).clone());
+        let weak = function.downgrade();
         let mut ops = OpArray::default();
         ops.fn_cache = vec![RefCell::new(Some(function.clone()))];
         ops.fn_cache_dirty.set(true);
@@ -91,7 +91,7 @@ mod ownership_tests {
     }
 }
 use crate::constexpr::CExpr;
-use crate::func::Func;
+use crate::func::{Func, FuncRef};
 use crate::opcode::{OpArray, OpArrayRef};
 use crate::vm::{Constant, Vm};
 use crate::zval::{ZStr, Zval};
@@ -158,7 +158,7 @@ struct PreloadedUserClass {
     /// Per static slot: `Some(parent_idx)` if shared with `parent.statics[parent_idx]`,
     /// or `None` if this class owns a fresh static cell.
     static_sources: Vec<Option<usize>>,
-    methods: IndexMap<ZStr, Rc<Func>>,
+    methods: IndexMap<ZStr, FuncRef>,
     magic: Magic,
     enum_backing: u32,
     attrs: Vec<crate::func::AttrDecl>,
@@ -187,7 +187,7 @@ struct PreloadInner {
     /// Preserves both canonical names and `class_alias()` entries in declaration order.
     class_entries: Vec<(ZStr, ClassId)>,
     /// User functions added during preload: `(lcname, func)`.
-    functions: Vec<(ZStr, Rc<Func>)>,
+    functions: Vec<(ZStr, FuncRef)>,
     /// Pure-immutable user constants added during preload: `(key, constant)`.
     constants: Vec<(ZStr, Constant)>,
     /// Pre-included file paths in declaration order (so `require_once` skips them).
@@ -203,7 +203,7 @@ struct PreloadInner {
 
 /// Thread-local pre-linked runtime snapshot.
 ///
-/// `!Send` by design (holds `Rc<Func>`, `OpArrayRef`, `ZStr`, `Zval`), matching
+/// `!Send` by design (holds `FuncRef`, `OpArrayRef`, `ZStr`, `Zval`), matching
 /// `Vm`'s thread-per-worker architecture. Wrap creation and drop in `mem::pause()`
 /// so snapshot bookkeeping never perturbs request PHP heap counters.
 pub struct PreloadSnapshot {
@@ -299,23 +299,23 @@ fn collect_op_arrays(
 /// Remap a `Func` if it has `static` variables, preserving shared identity
 /// (`Rc::ptr_eq`) for inherited methods within the same request while ensuring
 /// a fresh static table per request.
-fn hydrate_func(f: &Rc<Func>, remap: &mut HashMap<*const Func, Rc<Func>>) -> Rc<Func> {
+fn hydrate_func(f: &FuncRef, remap: &mut HashMap<*const Func, FuncRef>) -> FuncRef {
     if !func_has_statics(f) {
         return f.clone();
     }
-    let key = Rc::as_ptr(f);
+    let key = f.as_ptr();
     if let Some(existing) = remap.get(&key) {
         return existing.clone();
     }
     let mut cloned = (**f).clone();
     cloned.statics = Default::default();
-    let fresh = Rc::new(cloned);
+    let fresh = FuncRef::new(cloned);
     remap.insert(key, fresh.clone());
     fresh
 }
 
-fn hydrate_magic(m: &Magic, remap: &mut HashMap<*const Func, Rc<Func>>) -> Magic {
-    let mut map_opt = |opt: &Option<Rc<Func>>| opt.as_ref().map(|f| hydrate_func(f, remap));
+fn hydrate_magic(m: &Magic, remap: &mut HashMap<*const Func, FuncRef>) -> Magic {
+    let mut map_opt = |opt: &Option<FuncRef>| opt.as_ref().map(|f| hydrate_func(f, remap));
     Magic {
         ctor: map_opt(&m.ctor),
         dtor: map_opt(&m.dtor),
@@ -817,7 +817,7 @@ impl Vm<'_> {
 
         // 2. Pass 2: materialize user ClassEntrys in precomputed topological order.
         //    Every dependency is guaranteed to be registered in the class arena already!
-        let mut func_remap: HashMap<*const Func, Rc<Func>> = if inner.any_func_statics {
+        let mut func_remap: HashMap<*const Func, FuncRef> = if inner.any_func_statics {
             HashMap::with_capacity(8)
         } else {
             HashMap::new()

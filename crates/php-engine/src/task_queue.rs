@@ -22,7 +22,6 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,7 +30,7 @@ use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::builtins::{arg, has_arg};
 use crate::constexpr::CExpr;
-use crate::func::{BuiltinFn, Func, FuncBody, ParamInfo, acc};
+use crate::func::{BuiltinFn, Func, FuncBody, FuncRef, ParamInfo, acc};
 use crate::shared_store::SharedVal;
 use crate::types::{TypeDecl, mask};
 use crate::vm::Vm;
@@ -1093,14 +1092,14 @@ fn build_func(
     required: u32,
     ret_type: Option<TypeDecl>,
     handler: BuiltinFn,
-) -> Rc<Func> {
+) -> FuncRef {
     let flags = acc::USER_ARG_INFO
         | if ret_type.is_some() {
             acc::HAS_RETURN_TYPE
         } else {
             0
         };
-    Rc::new(Func {
+    FuncRef::new(Func {
         name: ZStr::from_slice(name),
         scope: None,
         flags,
@@ -1119,7 +1118,7 @@ fn build_func(
 }
 
 /// Materialize one of the `phprs_task_*` builtin `Func` descriptors.
-pub fn make_task_func(lcname: &[u8]) -> Option<Rc<Func>> {
+pub fn make_task_func(lcname: &[u8]) -> Option<FuncRef> {
     match lcname {
         b"phprs_task_dispatch" => Some(build_func(
             b"phprs_task_dispatch",

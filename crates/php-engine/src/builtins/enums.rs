@@ -8,7 +8,7 @@ use crate::array::FastIndexMap as IndexMap;
 
 use super::{BuiltinClass, arg};
 use crate::class::{ClassEntry, ClassId, cflags, class_by_id};
-use crate::func::{Func, FuncBody, ParamInfo, acc};
+use crate::func::{Func, FuncBody, FuncRef, ParamInfo, acc};
 use crate::object::{Extra, ZObj, oflags};
 use crate::types::{TypeDecl, mask};
 use crate::vm::Vm;
@@ -268,9 +268,9 @@ fn mk(
     h: crate::func::BuiltinFn,
     params: Vec<ParamInfo>,
     ret: TypeDecl,
-) -> Rc<Func> {
+) -> FuncRef {
     let required = params.len() as u32;
-    Rc::new(Func {
+    FuncRef::new(Func {
         name: ZStr::from(name),
         scope: Some(id),
         flags: acc::PUBLIC | acc::STATIC | acc::HAS_RETURN_TYPE,
@@ -290,17 +290,17 @@ fn mk(
 
 pub fn add_enum_methods(
     vm: &mut Vm,
-    methods: &mut IndexMap<ZStr, Rc<Func>>,
+    methods: &mut IndexMap<ZStr, FuncRef>,
     id: ClassId,
     backed: bool,
     decl: &crate::compile::ClassDecl,
 ) -> bool {
     let cn = decl.name.to_string_lossy();
     let insert = |vm: &mut Vm,
-                  methods: &mut IndexMap<ZStr, Rc<Func>>,
+                  methods: &mut IndexMap<ZStr, FuncRef>,
                   key: &str,
                   display: &str,
-                  f: Rc<Func>|
+                  f: FuncRef|
      -> bool {
         let k = ZStr::from(key);
         if let Some(existing) = methods.get(&k) {

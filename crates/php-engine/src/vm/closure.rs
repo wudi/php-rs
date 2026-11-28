@@ -13,7 +13,7 @@ use crate::compile::expr::{BIND_IMPLICIT, BIND_REF};
 use crate::compile::stmt::{
     STATIC_ASSIGN_INIT, STATIC_BIND_IMPLICIT, STATIC_BIND_REF, STATIC_IDX_MASK, STATIC_INIT_OR_JMP,
 };
-use crate::func::{Func, FuncBody, ParamInfo, acc};
+use crate::func::{Func, FuncBody, FuncRef, ParamInfo, acc};
 use crate::heap_allocation::FixedHeader;
 use crate::object::{Extra, ZObj};
 use crate::opcode::{Op, Operand};
@@ -81,7 +81,7 @@ impl Deref for Statics {
 }
 
 pub struct ClosureData {
-    pub func: Rc<Func>,
+    pub func: FuncRef,
     pub this: Option<ZObj>,
     pub scope: Option<Rc<ClassEntry>>,
     pub called_scope: Option<Rc<ClassEntry>>,
@@ -156,7 +156,7 @@ impl Vm<'_> {
             f.flags |= acc::FAKE_CLOSURE;
         }
         let data = ClosureData {
-            func: Rc::new(f),
+            func: FuncRef::new(f),
             ..data
         };
         ZObj::new(ce, Vec::new(), Extra::Closure(ClosurePayload::boxed(data)))
@@ -192,7 +192,7 @@ impl Vm<'_> {
     }
 
     /// DECLARE_LAMBDA_FUNCTION.
-    pub(crate) fn create_closure_from_decl(&mut self, fi: usize, f: Rc<Func>) -> ZObj {
+    pub(crate) fn create_closure_from_decl(&mut self, fi: usize, f: FuncRef) -> ZObj {
         let fr = &self.frames[fi];
         let is_static = f.flags & acc::STATIC_CLOSURE != 0;
         let this = if is_static { None } else { fr.this.clone() };
@@ -212,7 +212,7 @@ impl Vm<'_> {
         }
         let statics = self.initial_statics(&nf, false);
         self.new_closure(ClosureData {
-            func: Rc::new(nf),
+            func: FuncRef::new(nf),
             this,
             scope,
             called_scope: called,
@@ -226,7 +226,7 @@ impl Vm<'_> {
     /// A static closure from a constant expression.
     pub(crate) fn create_closure_static(
         &mut self,
-        f: Rc<Func>,
+        f: FuncRef,
         scope: Option<Rc<ClassEntry>>,
     ) -> ZObj {
         let mut nf = (*f).clone();
@@ -236,7 +236,7 @@ impl Vm<'_> {
         }
         let statics = self.initial_statics(&nf, false);
         self.new_closure(ClosureData {
-            func: Rc::new(nf),
+            func: FuncRef::new(nf),
             this: None,
             scope: scope.clone(),
             called_scope: scope,
@@ -250,7 +250,7 @@ impl Vm<'_> {
     /// `zend_create_fake_closure`: a closure bound to `scope`/`called`.
     pub fn make_fake_closure(
         &mut self,
-        f: Rc<Func>,
+        f: FuncRef,
         scope: Option<Rc<ClassEntry>>,
         called: Option<Rc<ClassEntry>>,
         this: Option<ZObj>,
@@ -321,11 +321,11 @@ impl Vm<'_> {
     /// `$arguments` wrapper named after the requested method
     /// (zend_closures.c:876).
     fn magic_trampoline_func(
-        f: &Rc<Func>,
+        f: &FuncRef,
         name: &ZStr,
         has_this: bool,
         keep_variadic: bool,
-    ) -> Rc<Func> {
+    ) -> FuncRef {
         // `trampoline_arg_info`: one variadic `$arguments` of type mixed
         let mut p = ParamInfo::new("arguments");
         p.variadic = true;
@@ -345,7 +345,7 @@ impl Vm<'_> {
         if !has_this && f.is_static() {
             flags |= acc::STATIC;
         }
-        Rc::new(Func {
+        FuncRef::new(Func {
             name: name.clone(),
             scope: f.scope,
             flags,

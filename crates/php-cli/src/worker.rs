@@ -211,7 +211,7 @@ pub(crate) fn build_vm_for(job: &Job, sapi: &'static str) -> php_engine::Vm<'sta
 //   * `ZStr(Rc<Vec<u8>>)`                    — zval.rs
 //   * `ZArray` (holds `Zval`s), `Reference` (RefCell<Zval>), `ZRef`
 //   * `ZObject` (RefCell props/dyn_props/extra/guards/slot_flags, Cell flags)
-//   * `Resource` (RefCell<ResourceKind>), `Rc<Func>` (`RefCell<Vec<Zval>>`
+//   * `Resource` (RefCell<ResourceKind>), `FuncRef` (`RefCell<Vec<Zval>>`
 //     statics), `Rc<ClassEntry>` (RefCell defaults, Cell statics_ready, ...)
 //   * `OpArray` (`RefCell` fn_cache, literals of `Zval`)
 //   * every `Vm` field built from those: frames, functions, classes,

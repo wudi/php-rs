@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::class::{ClassConst, ClassEntry, PropInfo, cflags};
-use crate::func::{AttrDecl, Func, FuncBody, acc};
+use crate::func::{AttrDecl, Func, FuncBody, FuncRef, acc};
 use crate::object::{Extra, ZObj};
 use crate::types::{TypeClass, TypeDecl, mask};
 use crate::vm::{Call, Vm};
@@ -85,7 +85,7 @@ fn zend_flags(f: u32) -> u32 {
 #[derive(Default)]
 struct Data {
     class: Option<Rc<ClassEntry>>,
-    func: Option<Rc<Func>>,
+    func: Option<FuncRef>,
     param: Option<usize>,
     prop: Option<Rc<PropInfo>>,
     /// class constant reflection target
@@ -138,7 +138,7 @@ fn data<T>(o: &ZObj, f: impl FnOnce(&mut Data) -> T) -> T {
 fn get_class(o: &ZObj) -> Option<Rc<ClassEntry>> {
     data(o, |d| d.class.clone())
 }
-fn get_func(o: &ZObj) -> Option<Rc<Func>> {
+fn get_func(o: &ZObj) -> Option<FuncRef> {
     data(o, |d| d.func.clone())
 }
 fn get_param(o: &ZObj) -> Option<usize> {
@@ -167,14 +167,14 @@ fn set_ident(o: &ZObj, name: ZStr, class: Option<ZStr>) {
         set_slot(o, 1, Zval::Str(c));
     }
 }
-fn method(ce: &ClassEntry, name: &[u8]) -> Option<Rc<Func>> {
+fn method(ce: &ClassEntry, name: &[u8]) -> Option<FuncRef> {
     ce.methods
         .get(&ZStr::from_slice(name).to_ascii_lowercase())
         .cloned()
 }
 /// `zend_get_closure_invoke_method`: an internal `__invoke` carrying the
 /// closure's own signatures. Not an entry in `Closure`'s method table.
-pub(crate) fn closure_invoke_func(o: &ZObj) -> Option<Rc<Func>> {
+pub(crate) fn closure_invoke_func(o: &ZObj) -> Option<FuncRef> {
     let f = Vm::closure_data(o, |d| d.func.clone())?;
     let ce = o.ce().clone();
     let mut inv = (*f).clone();
@@ -192,12 +192,12 @@ pub(crate) fn closure_invoke_func(o: &ZObj) -> Option<Rc<Func>> {
     // the real signature lives on the closure object; the wrapper only stays
     // `__call`-trampoline variadic when its body is an internal handler that
     // Zend's `zend_get_closure_invoke_method` would take over
-    Some(Rc::new(inv))
+    Some(FuncRef::new(inv))
 }
 /// `zend_get_closure_invoke_method` on an uninitialized closure: an internal
 /// `__invoke` with no parameters and no module.
-fn empty_closure_invoke(ce: &Rc<ClassEntry>) -> Rc<Func> {
-    Rc::new(Func {
+fn empty_closure_invoke(ce: &Rc<ClassEntry>) -> FuncRef {
+    FuncRef::new(Func {
         name: ZStr::from_slice(b"__invoke"),
         scope: Some(ce.id),
         flags: acc::PUBLIC | acc::USER_ARG_INFO,
@@ -215,7 +215,7 @@ fn empty_closure_invoke(ce: &Rc<ClassEntry>) -> Rc<Func> {
     })
 }
 /// `ce->get_method()`, including the closure `__invoke` trampoline.
-fn lookup_method(ce: &Rc<ClassEntry>, name: &[u8], obj: Option<&ZObj>) -> Option<Rc<Func>> {
+fn lookup_method(ce: &Rc<ClassEntry>, name: &[u8], obj: Option<&ZObj>) -> Option<FuncRef> {
     if let Some(f) = method(ce, name) {
         return Some(f);
     }
@@ -250,7 +250,7 @@ fn class_object(vm: &mut Vm, ce: Rc<ClassEntry>) -> Zval {
     Zval::Obj(o)
 }
 /// `reflection_method_factory`.
-fn method_object(vm: &mut Vm, ce: Rc<ClassEntry>, f: Rc<Func>) -> Zval {
+fn method_object(vm: &mut Vm, ce: Rc<ClassEntry>, f: FuncRef) -> Zval {
     let Some(o) = reflection_object(vm, b"reflectionmethod") else {
         return Zval::Null;
     };
@@ -280,7 +280,7 @@ fn property_object(vm: &mut Vm, ce: Rc<ClassEntry>, key: ZStr, p: Option<Rc<Prop
     Zval::Obj(o)
 }
 /// `reflection_parameter_factory`.
-fn parameter_object(vm: &mut Vm, f: Rc<Func>, i: usize, object: Option<&ZObj>) -> Zval {
+fn parameter_object(vm: &mut Vm, f: FuncRef, i: usize, object: Option<&ZObj>) -> Zval {
     let Some(o) = reflection_object(vm, b"reflectionparameter") else {
         return Zval::Null;
     };
@@ -618,7 +618,7 @@ fn rc_get_methods(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // `_addmethod`: internal functions come from the hash in insertion order,
     // user functions are listed own-first, then each ancestor's
     let internal = ce.flags & cflags::INTERNAL != 0;
-    let mut methods: Vec<Rc<Func>> = ce.methods.values().cloned().collect();
+    let mut methods: Vec<FuncRef> = ce.methods.values().cloned().collect();
     if !internal {
         methods.sort_by_key(|f| f.scope != Some(ce.id));
     }
@@ -4485,7 +4485,7 @@ pub(crate) fn prototype_class(f: &Func) -> Option<Rc<ClassEntry>> {
 /// Zend tests `proto->common.fn_flags & ZEND_ACC_ABSTRACT`, i.e. the *method*,
 /// not whether its declaring class is abstract: an abstract class may declare
 /// a concrete constructor, which is still skipped by the constructor checks.
-pub(crate) fn prototype_method(f: &Func) -> Option<Rc<Func>> {
+pub(crate) fn prototype_method(f: &Func) -> Option<FuncRef> {
     let ce = prototype_class(f)?;
     method(&ce, f.name.to_ascii_lowercase().as_bytes())
 }

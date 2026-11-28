@@ -10,7 +10,7 @@ use super::Vm;
 use super::paths::{FetchMode, Keep, Loc};
 use crate::array::{Key, ZArray};
 use crate::class::{ClassEntry, PropInfo, cflags};
-use crate::func::{Func, acc};
+use crate::func::{Func, FuncRef, acc};
 use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj};
 use crate::zval::{ZRef, ZStr, Zval};
 
@@ -427,7 +427,7 @@ impl Vm<'_> {
     fn call_magic(
         &mut self,
         o: &ZObj,
-        f: &Rc<Func>,
+        f: &FuncRef,
         name: &ZStr,
         kind: u8,
         args: Vec<Zval>,
@@ -2758,7 +2758,7 @@ impl Vm<'_> {
         self.check_abstract(f)
     }
 
-    fn check_abstract(&mut self, f: Rc<Func>) -> MethodLookup {
+    fn check_abstract(&mut self, f: FuncRef) -> MethodLookup {
         if f.is_abstract() {
             return MethodLookup::Abstract(f);
         }
@@ -3553,12 +3553,12 @@ impl Vm<'_> {
 }
 
 pub(crate) enum MethodLookup {
-    Found(Rc<Func>),
+    Found(FuncRef),
     /// `__call` trampoline
-    Magic(Rc<Func>),
+    Magic(FuncRef),
     NotFound,
-    Inaccessible(Rc<Func>),
-    Abstract(Rc<Func>),
+    Inaccessible(FuncRef),
+    Abstract(FuncRef),
 }
 
 /// Mangled property name: "\0Class\0name" (private), "\0*\0name" (protected).

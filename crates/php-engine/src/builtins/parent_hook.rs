@@ -2,9 +2,8 @@
 //! `parent::$prop::get()/set()` when the parent property has no hook.
 
 use crate::args::Arguments as CallArgs;
-use std::rc::Rc;
 
-use crate::func::{Func, FuncBody, ParamInfo, acc};
+use crate::func::{Func, FuncBody, FuncRef, ParamInfo, acc};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -12,7 +11,7 @@ use super::arg;
 
 /// The internal trampoline for `$prop::get`/`$prop::set`. The property name is
 /// the function's own name ("$prop::get"), so no extra state is needed.
-pub fn trampoline_func(scope: crate::class::ClassId, prop: &ZStr, is_set: bool) -> Rc<Func> {
+pub fn trampoline_func(scope: crate::class::ClassId, prop: &ZStr, is_set: bool) -> FuncRef {
     let name = ZStr::from(format!(
         "${}::{}",
         prop.to_string_lossy(),
@@ -23,7 +22,7 @@ pub fn trampoline_func(scope: crate::class::ClassId, prop: &ZStr, is_set: bool) 
     } else {
         Vec::new()
     };
-    Rc::new(Func {
+    FuncRef::new(Func {
         name,
         scope: Some(scope),
         flags: acc::PUBLIC | acc::USER_ARG_INFO,

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
-use crate::func::{BuiltinFn, acc};
+use crate::func::{BuiltinFn, FuncRef, acc};
 use crate::object::{Extra, ZObj};
 use crate::vm::Vm;
 use crate::vm::closure::ClosureData;
@@ -673,7 +673,7 @@ fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zv
         nf.scope = new_scope.as_ref().map(|s| s.id);
     }
     let o = vm.new_closure(ClosureData {
-        func: Rc::new(nf),
+        func: FuncRef::new(nf),
         this: new_this_obj,
         scope: new_scope,
         called_scope,
@@ -783,7 +783,7 @@ fn closure_call(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut nf = (*func).clone();
     nf.scope = Some(new_scope.id);
     let tmp = vm.new_closure(ClosureData {
-        func: Rc::new(nf),
+        func: FuncRef::new(nf),
         this: Some(new_this.clone()),
         scope: Some(new_scope.clone()),
         called_scope: Some(new_scope),

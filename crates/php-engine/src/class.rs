@@ -8,7 +8,7 @@ use std::rc::Rc;
 use crate::array::FastIndexMap as IndexMap;
 
 use crate::constexpr::CExpr;
-use crate::func::{AttrDecl, Func};
+use crate::func::{AttrDecl, FuncRef};
 use crate::types::TypeDecl;
 use crate::zval::{ZStr, Zval};
 
@@ -52,7 +52,7 @@ pub struct PropInfo {
     pub default: RefCell<Option<CExpr>>,
     pub has_default: bool,
     /// property hooks: [get, set]
-    pub hooks: [Option<Rc<Func>>; 2],
+    pub hooks: [Option<FuncRef>; 2],
     pub attrs: Vec<AttrDecl>,
     pub doc: Option<ZStr>,
     /// class that literally declared this property (see `ClassConst::origin`)
@@ -98,20 +98,20 @@ pub struct ClassConst {
 /// Magic method cache.
 #[derive(Default, Debug, Clone)]
 pub struct Magic {
-    pub ctor: Option<Rc<Func>>,
-    pub dtor: Option<Rc<Func>>,
-    pub clone: Option<Rc<Func>>,
-    pub get: Option<Rc<Func>>,
-    pub set: Option<Rc<Func>>,
-    pub isset: Option<Rc<Func>>,
-    pub unset: Option<Rc<Func>>,
-    pub call: Option<Rc<Func>>,
-    pub callstatic: Option<Rc<Func>>,
-    pub tostring: Option<Rc<Func>>,
-    pub invoke: Option<Rc<Func>>,
-    pub debug_info: Option<Rc<Func>>,
-    pub serialize: Option<Rc<Func>>,
-    pub unserialize: Option<Rc<Func>>,
+    pub ctor: Option<FuncRef>,
+    pub dtor: Option<FuncRef>,
+    pub clone: Option<FuncRef>,
+    pub get: Option<FuncRef>,
+    pub set: Option<FuncRef>,
+    pub isset: Option<FuncRef>,
+    pub unset: Option<FuncRef>,
+    pub call: Option<FuncRef>,
+    pub callstatic: Option<FuncRef>,
+    pub tostring: Option<FuncRef>,
+    pub invoke: Option<FuncRef>,
+    pub debug_info: Option<FuncRef>,
+    pub serialize: Option<FuncRef>,
+    pub unserialize: Option<FuncRef>,
 }
 
 pub struct ClassEntry {
@@ -142,7 +142,7 @@ pub struct ClassEntry {
     pub statics: Vec<Rc<RefCell<Zval>>>,
     pub statics_ready: Cell<bool>,
     /// methods by lowercase name
-    pub methods: IndexMap<ZStr, Rc<Func>>,
+    pub methods: IndexMap<ZStr, FuncRef>,
     pub magic: Magic,
     /// enum backing type mask (types::mask::LONG / STRING), 0 if pure
     pub enum_backing: u32,
@@ -294,7 +294,7 @@ impl ClassEntry {
         false
     }
 
-    pub fn find_method(&self, lcname: &[u8]) -> Option<&Rc<Func>> {
+    pub fn find_method(&self, lcname: &[u8]) -> Option<&FuncRef> {
         self.methods.get(lcname)
     }
 }
