@@ -9,6 +9,7 @@ use crate::array::FastIndexMap as IndexMap;
 
 use crate::constexpr::CExpr;
 use crate::func::{AttrDecl, FuncRef};
+use crate::heap_allocation::{FixedHeader, legacy_rc_request};
 use crate::types::TypeDecl;
 use crate::zval::{ZStr, Zval};
 
@@ -114,7 +115,7 @@ pub struct Magic {
     pub unserialize: Option<FuncRef>,
 }
 
-pub struct ClassEntry {
+pub struct ClassEntryData {
     pub id: ClassId,
     pub name: ZStr,
     pub lcname: ZStr,
@@ -160,6 +161,22 @@ pub struct ClassEntry {
     pub backed_ok: Cell<bool>,
 }
 
+const CLASS_ENTRY_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<ClassEntryData>());
+
+/// The arena and all live handles keep one shared allocation per class entry.
+pub struct ClassEntry {
+    data: ClassEntryData,
+    _allocation: FixedHeader<CLASS_ENTRY_REQUEST>,
+}
+
+impl std::ops::Deref for ClassEntry {
+    type Target = ClassEntryData;
+
+    fn deref(&self) -> &ClassEntryData {
+        &self.data
+    }
+}
+
 impl std::fmt::Debug for ClassEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "class {}", self.name.to_string_lossy())
@@ -167,8 +184,17 @@ impl std::fmt::Debug for ClassEntry {
 }
 
 impl ClassEntry {
-    fn placeholder(id: ClassId, name: ZStr) -> ClassEntry {
-        ClassEntry {
+    pub(crate) fn shared(data: ClassEntryData) -> Rc<Self> {
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
+        Rc::new(Self {
+            data,
+            _allocation: allocation,
+        })
+    }
+
+    fn placeholder(id: ClassId, name: ZStr) -> ClassEntryData {
+        ClassEntryData {
             id,
             lcname: name.to_ascii_lowercase(),
             name,
@@ -305,6 +331,39 @@ impl std::hash::Hash for ClassEntry {
     }
 }
 
+#[cfg(all(test, feature = "heap-accounting-shadow"))]
+mod ownership_tests {
+    use super::*;
+    use crate::mem;
+
+    #[test]
+    fn class_entry_matches_the_original_shared_request() {
+        mem::reset_request();
+        mem::calibrate();
+        let empty = mem::usage_now();
+        let data = ClassEntry::placeholder(0, ZStr::from_slice(b"Example"));
+        let before = mem::usage_now();
+        let legacy = Rc::new(data);
+        let charge = mem::usage_now() - before;
+        assert!(charge > 0);
+        drop(legacy);
+        assert_eq!(mem::usage_now(), empty);
+
+        let data = ClassEntry::placeholder(0, ZStr::from_slice(b"Example"));
+        let before = mem::usage_now();
+        let current = ClassEntry::shared(data);
+        assert_eq!(mem::usage_now() - before, charge);
+        let alias = current.clone();
+        assert!(Rc::ptr_eq(&current, &alias));
+        drop(current);
+        assert_eq!(mem::usage_now() - before, charge);
+        drop(alias);
+        assert_eq!(mem::usage_now(), empty);
+        let (owned, observed) = mem::accounting_comparison();
+        assert_eq!(owned, observed);
+    }
+}
+
 thread_local! {
     static CLASSES: RefCell<Vec<Rc<ClassEntry>>> = const { RefCell::new(Vec::new()) };
 }
@@ -316,7 +375,10 @@ pub fn reserve_class_id(name: &ZStr) -> ClassId {
     CLASSES.with(|c| {
         let mut c = c.borrow_mut();
         let id = c.len() as ClassId;
-        c.push(Rc::new(ClassEntry::placeholder(id, name.clone())));
+        c.push(ClassEntry::shared(ClassEntry::placeholder(
+            id,
+            name.clone(),
+        )));
         id
     })
 }
@@ -344,7 +406,7 @@ pub fn register_unlinked(
     ce.parent = parent;
     ce.interfaces = interfaces;
     ce.flags = flags;
-    CLASSES.with(|c| c.borrow_mut()[id as usize] = Rc::new(ce));
+    CLASSES.with(|c| c.borrow_mut()[id as usize] = ClassEntry::shared(ce));
 }
 
 /// The pre-link view: like `register_unlinked`, but the parent is only known
@@ -361,7 +423,7 @@ pub fn register_unlinked_pending(
     let mut ce = ClassEntry::placeholder(id, name.clone());
     ce.pending_parent = parent_name.cloned();
     ce.extra_interface_names = interface_names.to_vec();
-    CLASSES.with(|c| c.borrow_mut()[id as usize] = Rc::new(ce));
+    CLASSES.with(|c| c.borrow_mut()[id as usize] = ClassEntry::shared(ce));
 }
 
 pub fn class_by_id(id: ClassId) -> Rc<ClassEntry> {

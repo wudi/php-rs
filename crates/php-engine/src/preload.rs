@@ -36,7 +36,7 @@ use std::time::Instant;
 
 use crate::array::FastIndexMap as IndexMap;
 
-use crate::class::{ClassConst, ClassEntry, ClassId, Magic, PropInfo};
+use crate::class::{ClassConst, ClassEntry, ClassEntryData, ClassId, Magic, PropInfo};
 
 /// Request-owned mutable function instances; shared code never owns their state.
 pub(crate) struct RequestState {
@@ -609,7 +609,7 @@ impl Vm<'_> {
                         PreloadConstsTable::AllShared(m) => m.clone(),
                         _ => unreachable!(),
                     };
-                    Rc::new(ClassEntry {
+                    ClassEntry::shared(ClassEntryData {
                         id: u.expected_id,
                         name: u.name.clone(),
                         lcname: u.lcname.clone(),
@@ -959,7 +959,7 @@ impl Vm<'_> {
                 None => (RefCell::new(Vec::new()), Cell::new(false)),
             };
 
-            let ce = Rc::new(ClassEntry {
+            let ce = ClassEntry::shared(ClassEntryData {
                 id: u.expected_id,
                 name: u.name.clone(),
                 lcname: u.lcname.clone(),

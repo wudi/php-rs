@@ -9,7 +9,8 @@ use crate::array::FastIndexMap as IndexMap;
 use super::errors::set_ex_prop;
 use super::{E, Vm};
 use crate::class::{
-    ClassConst, ClassEntry, Magic, PropInfo, cflags, class_by_id, register_class, reserve_class_id,
+    ClassConst, ClassEntry, ClassEntryData, Magic, PropInfo, cflags, class_by_id, register_class,
+    reserve_class_id,
 };
 use crate::compile::{ClassDecl, TraitRule};
 use crate::constexpr::{CClass, CExpr};
@@ -2138,7 +2139,7 @@ impl Vm<'_> {
                 }
             }
         }
-        let ce = Rc::new(ClassEntry {
+        let ce = ClassEntry::shared(ClassEntryData {
             id,
             name: name.clone(),
             lcname: name.to_ascii_lowercase(),
