@@ -8,9 +8,9 @@ use super::{
     JIT_POLL_INTERVAL, MAX_JIT_SLOTS, ScalarTy, ValTy,
     analyze::{FuncPlan, LoopPlan},
 };
+use crate::compile::expr::CAST_DOUBLE;
 use crate::opcode::{OpArray, Opcode, Operand};
 use crate::vm::paths::opcode_from_ext;
-use crate::zval::Zval;
 
 const INTEGER: ValTy = ValTy::Scalar(ScalarTy::Int);
 const FLOAT: ValTy = ValTy::Scalar(ScalarTy::Float);
@@ -24,15 +24,18 @@ enum Word {
 
 impl Word {
     fn from_operand(oa: &OpArray, slots: Slots<'_>, operand: Operand, ty: ValTy) -> Option<Self> {
-        match operand {
-            Operand::Const(index) => match (oa.literals.get(index as usize)?, ty) {
-                (Zval::Long(value), INTEGER) => Some(Self::Literal(*value)),
-                (Zval::Double(value), FLOAT) => Some(Self::Literal(value.to_bits() as i64)),
-                (Zval::Bool(value), BOOLEAN) => Some(Self::Literal(i64::from(*value))),
-                _ => None,
-            },
-            _ => Some(Self::Slot(slots.find(operand, ty)?)),
+        let (word, actual) = Self::typed(oa, slots, operand)?;
+        (actual == ty).then_some(word)
+    }
+
+    fn typed(oa: &OpArray, slots: Slots<'_>, operand: Operand) -> Option<(Self, ValTy)> {
+        if let Operand::Const(index) = operand {
+            let literal = oa.literals.get(index as usize)?;
+            let ty = ScalarTy::from_zval(literal)?;
+            return Some((Self::Literal(ty.encode_zval(literal)?), ValTy::Scalar(ty)));
         }
+        let (index, ty) = slots.typed(operand)?;
+        Some((Self::Slot(index), ty))
     }
 
     fn read(self, slots: &[i64; MAX_JIT_SLOTS]) -> i64 {
@@ -47,16 +50,21 @@ impl Word {
 struct Slots<'a> {
     types: &'a [(u32, ValTy)],
     index: &'a HashMap<u32, usize>,
-    number: ValTy,
 }
 
 impl Slots<'_> {
     fn find(self, operand: Operand, ty: ValTy) -> Option<usize> {
+        let (index, actual) = self.typed(operand)?;
+        (actual == ty).then_some(index)
+    }
+
+    fn typed(self, operand: Operand) -> Option<(usize, ValTy)> {
         let (Operand::Cv(php_slot) | Operand::Tmp(php_slot)) = operand else {
             return None;
         };
         let &index = self.index.get(&php_slot)?;
-        (index < MAX_JIT_SLOTS && self.types.get(index) == Some(&(php_slot, ty))).then_some(index)
+        let &(expected, ty) = self.types.get(index)?;
+        (index < MAX_JIT_SLOTS && expected == php_slot).then_some((index, ty))
     }
 }
 
@@ -68,12 +76,16 @@ enum Arithmetic {
     BitAnd,
     BitOr,
     BitXor,
-    Float(FloatArithmetic),
+    Float {
+        operator: FloatArithmetic,
+        left: FloatInput,
+        right: FloatInput,
+    },
 }
 
 impl Arithmetic {
-    fn from_opcode(opcode: Opcode, number: ValTy) -> Option<Self> {
-        if number == FLOAT {
+    fn from_opcode(opcode: Opcode, left: ValTy, right: ValTy, result: ValTy) -> Option<Self> {
+        if result == FLOAT && (left == FLOAT || right == FLOAT) {
             let operator = match opcode {
                 Opcode::Add => FloatArithmetic::Add,
                 Opcode::Sub => FloatArithmetic::Subtract,
@@ -81,7 +93,14 @@ impl Arithmetic {
                 Opcode::Div => FloatArithmetic::Divide,
                 _ => return None,
             };
-            return Some(Self::Float(operator));
+            return Some(Self::Float {
+                operator,
+                left: FloatInput::for_type(left)?,
+                right: FloatInput::for_type(right)?,
+            });
+        }
+        if (left, right, result) != (INTEGER, INTEGER, INTEGER) {
+            return None;
         }
         match opcode {
             Opcode::Add => Some(Self::Add),
@@ -97,7 +116,13 @@ impl Arithmetic {
     fn can_deopt(self) -> bool {
         matches!(
             self,
-            Self::Add | Self::Subtract | Self::Multiply | Self::Float(FloatArithmetic::Divide)
+            Self::Add
+                | Self::Subtract
+                | Self::Multiply
+                | Self::Float {
+                    operator: FloatArithmetic::Divide,
+                    ..
+                }
         )
     }
 
@@ -109,13 +134,36 @@ impl Arithmetic {
             Self::BitAnd => Some(left & right),
             Self::BitOr => Some(left | right),
             Self::BitXor => Some(left ^ right),
-            Self::Float(operator) => operator.apply(decode_float(left), decode_float(right)),
+            Self::Float {
+                operator,
+                left: lhs,
+                right: rhs,
+            } => operator.apply(lhs.decode(left), rhs.decode(right)),
         }
     }
 }
 
-fn decode_float(word: i64) -> f64 {
-    f64::from_bits(word as u64)
+#[derive(Clone, Copy)]
+enum FloatInput {
+    Bits,
+    Integer,
+}
+
+impl FloatInput {
+    fn for_type(ty: ValTy) -> Option<Self> {
+        match ty {
+            FLOAT => Some(Self::Bits),
+            INTEGER => Some(Self::Integer),
+            _ => None,
+        }
+    }
+
+    fn decode(self, word: i64) -> f64 {
+        match self {
+            Self::Bits => f64::from_bits(word as u64),
+            Self::Integer => word as f64,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -198,8 +246,12 @@ enum Step {
     CompareFloat {
         target: usize,
         condition: Comparison,
-        left: Word,
-        right: Word,
+        left: (Word, FloatInput),
+        right: (Word, FloatInput),
+    },
+    CastIntToFloat {
+        target: usize,
+        value: Word,
     },
 }
 
@@ -222,53 +274,85 @@ impl Step {
 }
 
 fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
-    let read = |operand| Word::from_operand(oa, slots, operand, slots.number);
+    let read = |operand| Word::typed(oa, slots, operand);
     let mut steps = Vec::with_capacity(ips.len());
     for &ip in ips {
         let op = oa.ops.get(ip)?;
-        let result = || {
+        let result = |ty| {
             if op.result.is_unused() {
                 Some(None)
             } else {
-                Some(Some(slots.find(op.result, slots.number)?))
+                Some(Some(slots.find(op.result, ty)?))
             }
         };
         let step = match op.code {
             Opcode::Nop | Opcode::Free | Opcode::Recv | Opcode::RecvInit => continue,
-            Opcode::Assign => Step::Assign {
-                target: slots.find(op.op1, slots.number)?,
-                result: result()?,
-                source: read(op.op2)?,
-            },
-            Opcode::AssignOp if matches!(op.op1, Operand::Cv(_)) => Step::Update {
-                target: slots.find(op.op1, slots.number)?,
-                result: result()?,
-                result_is_old: false,
-                operator: Arithmetic::from_opcode(opcode_from_ext(op.ext), slots.number)?,
-                right: read(op.op2)?,
-                resume_ip: u32::try_from(ip).ok()?,
-            },
+            Opcode::Assign => {
+                let (source, ty) = read(op.op2)?;
+                Step::Assign {
+                    target: slots.find(op.op1, ty)?,
+                    result: result(ty)?,
+                    source,
+                }
+            }
+            Opcode::AssignOp if matches!(op.op1, Operand::Cv(_)) => {
+                let (target, ty) = slots.typed(op.op1)?;
+                let (right, right_ty) = read(op.op2)?;
+                Step::Update {
+                    target,
+                    result: result(ty)?,
+                    result_is_old: false,
+                    operator: Arithmetic::from_opcode(opcode_from_ext(op.ext), ty, right_ty, ty)?,
+                    right,
+                    resume_ip: u32::try_from(ip).ok()?,
+                }
+            }
             Opcode::PreInc | Opcode::PreDec | Opcode::PostInc | Opcode::PostDec
                 if matches!(op.op1, Operand::Cv(_)) && op.result != op.op1 =>
             {
+                let (target, ty) = slots.typed(op.op1)?;
+                let operation = if matches!(op.code, Opcode::PreInc | Opcode::PostInc) {
+                    Opcode::Add
+                } else {
+                    Opcode::Sub
+                };
                 Step::Update {
-                    target: slots.find(op.op1, slots.number)?,
-                    result: result()?,
+                    target,
+                    result: result(ty)?,
                     result_is_old: matches!(op.code, Opcode::PostInc | Opcode::PostDec),
-                    operator: Arithmetic::from_opcode(
-                        if matches!(op.code, Opcode::PreInc | Opcode::PostInc) {
-                            Opcode::Add
-                        } else {
-                            Opcode::Sub
-                        },
-                        slots.number,
-                    )?,
-                    right: Word::Literal(if slots.number == FLOAT {
+                    operator: Arithmetic::from_opcode(operation, ty, ty, ty)?,
+                    right: Word::Literal(if ty == FLOAT {
                         1.0f64.to_bits() as i64
                     } else {
                         1
                     }),
                     resume_ip: u32::try_from(ip).ok()?,
+                }
+            }
+            Opcode::Cast if op.ext == CAST_DOUBLE => {
+                let target = slots.find(op.result, FLOAT)?;
+                let (value, ty) = read(op.op1)?;
+                match ty {
+                    INTEGER => Step::CastIntToFloat { target, value },
+                    FLOAT => Step::Assign {
+                        target,
+                        result: None,
+                        source: value,
+                    },
+                    _ => return None,
+                }
+            }
+            Opcode::VerifyReturnType => {
+                // The analysis verified the declared type. An unchanged
+                // scalar representation only needs to reach the destination.
+                let (source, ty) = read(op.op1)?;
+                let Some(target) = result(ty)? else {
+                    continue;
+                };
+                Step::Assign {
+                    target,
+                    result: None,
+                    source,
                 }
             }
             Opcode::IsEqual | Opcode::IsNotEqual | Opcode::IsSmaller | Opcode::IsSmallerOrEqual => {
@@ -280,31 +364,33 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     _ => return None,
                 };
                 let target = slots.find(op.result, BOOLEAN)?;
-                let left = read(op.op1)?;
-                let right = read(op.op2)?;
-                if slots.number == FLOAT {
-                    Step::CompareFloat {
+                let (left, left_ty) = read(op.op1)?;
+                let (right, right_ty) = read(op.op2)?;
+                match (left_ty, right_ty) {
+                    (INTEGER, INTEGER) | (BOOLEAN, BOOLEAN) => Step::Compare {
                         target,
                         condition,
                         left,
                         right,
-                    }
-                } else {
-                    Step::Compare {
+                    },
+                    (FLOAT, _) | (_, FLOAT) => Step::CompareFloat {
                         target,
                         condition,
-                        left,
-                        right,
-                    }
+                        left: (left, FloatInput::for_type(left_ty)?),
+                        right: (right, FloatInput::for_type(right_ty)?),
+                    },
+                    _ => return None,
                 }
             }
             code => {
-                let operator = Arithmetic::from_opcode(code, slots.number)?;
+                let (target, ty) = slots.typed(op.result)?;
+                let (left, left_ty) = read(op.op1)?;
+                let (right, right_ty) = read(op.op2)?;
                 Step::Calculate {
-                    target: slots.find(op.result, slots.number)?,
-                    operator,
-                    left: read(op.op1)?,
-                    right: read(op.op2)?,
+                    target,
+                    operator: Arithmetic::from_opcode(code, left_ty, right_ty, ty)?,
+                    left,
+                    right,
                     resume_ip: u32::try_from(ip).ok()?,
                 }
             }
@@ -554,19 +640,11 @@ pub(super) struct Function {
 impl Function {
     pub(super) fn compile(oa: &OpArray, plan: &FuncPlan) -> Option<Self> {
         let ret_ty = plan.ret_ty?;
-        let number = match ret_ty {
-            INTEGER => INTEGER,
-            FLOAT => FLOAT,
-            BOOLEAN if plan.slots.iter().any(|&(_, ty)| ty == FLOAT) => FLOAT,
-            _ => return None,
-        };
         if plan.ret_widen_float
-            || plan
-                .slots
-                .iter()
-                .any(|&(_, ty)| ty != number && ty != BOOLEAN)
+            || !ret_ty.is_scalar()
+            || plan.slots.iter().any(|&(_, ty)| !ty.is_scalar())
             || !plan.param_tys.iter().enumerate().all(|(index, &ty)| {
-                ty == number && plan.slots.get(index) == Some(&(index as u32, number))
+                ty.is_scalar() && plan.slots.get(index) == Some(&(index as u32, ty))
             })
             || !plan.self_calls.is_empty()
             || !plan.inlined_funcs.is_empty()
@@ -582,7 +660,6 @@ impl Function {
         let slots = Slots {
             types: &plan.slots,
             index: &plan.slot_index,
-            number,
         };
         let reachable = &plan.reachable;
         if reachable.first() != Some(&0) {
@@ -606,7 +683,7 @@ impl Function {
         let Some((branch_index, branch_ip, branch)) = branch else {
             return ReturnPath::compile(oa, slots, reachable, ret_ty).map(Body::Straight);
         };
-        if branch.code == Opcode::Jmp && slots.number == INTEGER {
+        if branch.code == Opcode::Jmp && ret_ty == INTEGER {
             return CountedFunction::compile(oa, slots, reachable, branch_ip).map(Body::Counted);
         }
         // Admit one forward branch whose two linear paths both return. The
@@ -777,13 +854,16 @@ fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<(), u32
             Step::CompareFloat {
                 target,
                 condition,
-                left,
-                right,
+                left: (left, left_encoding),
+                right: (right, right_encoding),
             } => {
                 slots[target] = i64::from(condition.apply_float(
-                    decode_float(left.read(slots)),
-                    decode_float(right.read(slots)),
+                    left_encoding.decode(left.read(slots)),
+                    right_encoding.decode(right.read(slots)),
                 ));
+            }
+            Step::CastIntToFloat { target, value } => {
+                slots[target] = (value.read(slots) as f64).to_bits() as i64;
             }
         }
     }
@@ -1120,7 +1200,6 @@ impl Loop {
         let slots = Slots {
             types: &plan.slots,
             index: &plan.slot_index,
-            number: INTEGER,
         };
         let (_, body) = plan.reachable.split_last()?;
         let steps = steps(oa, slots, body)?;

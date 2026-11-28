@@ -1096,6 +1096,48 @@ mod tests {
     }
 
     #[test]
+    fn mixed_scalar_functions_keep_int_float_conversion_and_guard_state() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_mixed_numeric.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let trajectory = vm.functions.get(b"mixed_trajectory".as_slice()).unwrap();
+                let FuncBody::User(ops) = &trajectory.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let FuncJitState::Compiled(compiled) = &state.func else {
+                    panic!("mixed numeric loop did not compile");
+                };
+                let super::FunctionEntry::ScalarLeaf(code) = &compiled.entry else {
+                    panic!("expected checked mixed numeric loop");
+                };
+                assert!(code.uses_blocks());
+
+                let divide = vm.functions.get(b"mixed_division".as_slice()).unwrap();
+                let FuncBody::User(ops) = &divide.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let FuncJitState::Compiled(compiled) = &state.func else {
+                    panic!("mixed numeric division did not compile");
+                };
+                assert!(matches!(
+                    &compiled.entry,
+                    super::FunctionEntry::ScalarLeaf(_)
+                ));
+                assert_eq!(vm.jit_runtime.as_ref().unwrap().stats.deopts, 1);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn integer_whole_function_counter_preserves_entry_and_overflow() {
         let source =
             include_bytes!("../../../../tests/cases/jit/checked_integer_function_counter.php");
