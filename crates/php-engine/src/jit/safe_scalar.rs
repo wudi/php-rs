@@ -273,6 +273,64 @@ enum Body {
         when_zero: ReturnPath,
         otherwise: ReturnPath,
     },
+    Counted(CountedFunction),
+}
+
+/// A straight prologue and return path around one canonical for loop.
+struct CountedFunction {
+    prefix: Vec<Step>,
+    initial_check: Step,
+    counter: CounterLoop,
+    header_ip: u32,
+    suffix: ReturnPath,
+}
+
+impl CountedFunction {
+    fn compile(
+        oa: &OpArray,
+        slots: Slots<'_>,
+        reachable: &[usize],
+        jump_ip: usize,
+    ) -> Option<Self> {
+        if !reachable.iter().copied().eq(0..=*reachable.last()?) {
+            return None;
+        }
+        let header = jump_ip.checked_add(1)?;
+        let comparison_ip = oa.ops.get(jump_ip)?.jmp as usize;
+        if comparison_ip <= header || oa.ops.get(comparison_ip)?.code != Opcode::IsSmaller {
+            return None;
+        }
+        let backedge = comparison_ip.checked_add(1)?;
+        let branch = oa.ops.get(backedge)?;
+        let header_ip = u32::try_from(header).ok()?;
+        if branch.code != Opcode::JmpNz || branch.jmp != header_ip {
+            return None;
+        }
+        let loop_steps = steps(oa, slots, reachable.get(header..backedge)?)?;
+        let condition = Word::from_operand(oa, slots, branch.op1, BOOLEAN)?;
+        Some(Self {
+            prefix: steps(oa, slots, reachable.get(..jump_ip)?)?,
+            initial_check: *loop_steps.last()?,
+            counter: CounterLoop::compile(&loop_steps, condition)?,
+            header_ip,
+            suffix: ReturnPath::compile(oa, slots, reachable.get(backedge + 1..)?)?,
+        })
+    }
+
+    fn execute(
+        &self,
+        slots: &mut [i64; MAX_JIT_SLOTS],
+        interrupted: impl FnMut() -> bool,
+    ) -> Result<i64, u32> {
+        run_steps(&self.prefix, slots)?;
+        run_steps(std::slice::from_ref(&self.initial_check), slots)?;
+        if slots[self.counter.comparison] != 0 {
+            // The initial comparison already took the first backward edge.
+            self.counter
+                .execute(slots, self.header_ip, JIT_POLL_INTERVAL - 1, interrupted)?;
+        }
+        self.suffix.execute(slots)
+    }
 }
 
 pub(super) struct Function {
@@ -313,13 +371,18 @@ impl Function {
         }
         let branch = reachable.iter().enumerate().find_map(|(index, &ip)| {
             let op = oa.ops.get(ip)?;
-            matches!(op.code, Opcode::JmpZ | Opcode::JmpNz).then_some((index, ip, op))
+            matches!(op.code, Opcode::Jmp | Opcode::JmpZ | Opcode::JmpNz).then_some((index, ip, op))
         });
         let Some((branch_index, branch_ip, branch)) = branch else {
             return Some(Self {
                 body: Body::Straight(ReturnPath::compile(oa, slots, reachable)?),
             });
         };
+        if branch.code == Opcode::Jmp {
+            return Some(Self {
+                body: Body::Counted(CountedFunction::compile(oa, slots, reachable, branch_ip)?),
+            });
+        }
         // Admit one forward branch whose two linear paths both return. The
         // unreachable instructions between them do not enter either path.
         if !reachable[..branch_index].iter().copied().eq(0..branch_ip)
@@ -373,11 +436,29 @@ impl Function {
                 collect(&when_zero.steps);
                 collect(&otherwise.steps);
             }
+            Body::Counted(counted) => {
+                collect(&counted.prefix);
+                collect(&counted.suffix.steps);
+                for ip in [counted.header_ip, counted.counter.overflow_ip] {
+                    if let Some(&mask) = plan.def_before.get(ip as usize) {
+                        masks.push((ip, mask));
+                    }
+                }
+            }
         }
         masks
     }
 
-    pub(super) fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<i64, u32> {
+    #[cfg(test)]
+    pub(super) fn uses_counted_loop(&self) -> bool {
+        matches!(self.body, Body::Counted(_))
+    }
+
+    pub(super) fn execute(
+        &self,
+        slots: &mut [i64; MAX_JIT_SLOTS],
+        interrupted: impl FnMut() -> bool,
+    ) -> Result<i64, u32> {
         match &self.body {
             Body::Straight(path) => path.execute(slots),
             Body::Split {
@@ -393,6 +474,7 @@ impl Function {
                     otherwise.execute(slots)
                 }
             }
+            Body::Counted(counted) => counted.execute(slots, interrupted),
         }
     }
 }
@@ -613,12 +695,12 @@ impl CounterLoop {
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
         header: u32,
+        mut countdown: i64,
         mut interrupted: impl FnMut() -> bool,
     ) -> Result<(), u32> {
         let initial = slots[self.index.value];
         let mut value = initial;
         let limit = self.limit.read(slots);
-        let mut countdown = JIT_POLL_INTERVAL;
         loop {
             let Some(next) = value.checked_add(self.increment) else {
                 if value != initial {
@@ -832,7 +914,7 @@ impl Loop {
         }
         if let Some(counter) = &self.counter {
             return counter
-                .execute(slots, self.header_ip, interrupted)
+                .execute(slots, self.header_ip, JIT_POLL_INTERVAL, interrupted)
                 .map(|()| self.exit_ip);
         }
         let mut countdown = JIT_POLL_INTERVAL;
@@ -851,6 +933,38 @@ impl Loop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_function_counter_polls_the_initial_taken_edge() {
+        let counter = CountedFunction {
+            prefix: Vec::new(),
+            initial_check: Step::Compare {
+                target: 1,
+                condition: Comparison::Less,
+                left: Word::Slot(0),
+                right: Word::Literal(1_000_000),
+            },
+            counter: CounterLoop {
+                index: UpdateSlots {
+                    value: 0,
+                    temporary: None,
+                },
+                increment: 1,
+                limit: Word::Literal(1_000_000),
+                comparison: 1,
+                overflow_ip: 4,
+            },
+            header_ip: 3,
+            suffix: ReturnPath {
+                steps: Vec::new(),
+                result: Word::Slot(0),
+            },
+        };
+        let mut slots = [0; MAX_JIT_SLOTS];
+        assert_eq!(counter.execute(&mut slots, || true), Err(3));
+        assert_eq!(slots[0], JIT_POLL_INTERVAL - 1);
+        assert_eq!(slots[1], 1);
+    }
 
     #[test]
     fn integer_counter_keeps_stepwise_slots_on_normal_overflow_and_poll_exits() {

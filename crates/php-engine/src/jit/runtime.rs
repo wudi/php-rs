@@ -717,14 +717,18 @@ impl Vm<'_> {
                 // Owner words resolve within their execution scopes.
                 unsafe { entry(buf.as_mut_ptr(), &mut ctx) }
             }
-            FunctionEntry::IntegerLeaf(function) => match function.execute(&mut buf) {
-                Ok(value) => value,
-                Err(ip) => {
-                    ctx.status = STATUS_DEOPT;
-                    ctx.resume_ip = ip;
-                    0
+            FunctionEntry::IntegerLeaf(function) => {
+                match function.execute(&mut buf, || {
+                    super::helpers::phprs_jit_interrupt_requested() != 0
+                }) {
+                    Ok(value) => value,
+                    Err(ip) => {
+                        ctx.status = STATUS_DEOPT;
+                        ctx.resume_ip = ip;
+                        0
+                    }
                 }
-            },
+            }
         };
         drop(poll);
         drop(objects);
@@ -978,6 +982,38 @@ mod tests {
         for source in sources {
             assert_eq!(execute(source, true), execute(source, false));
         }
+    }
+
+    #[test]
+    fn integer_whole_function_counter_preserves_entry_and_overflow() {
+        let source =
+            include_bytes!("../../../../tests/cases/jit/checked_integer_function_counter.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let function = vm.functions.get(b"whole_counter".as_slice()).unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let FuncJitState::Compiled(code) = &state.func else {
+                    panic!("counting function did not compile");
+                };
+                let super::FunctionEntry::IntegerLeaf(code) = &code.entry else {
+                    panic!("expected checked function code");
+                };
+                assert!(code.uses_counted_loop());
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert_eq!(stats.loop_osr_entries, 0);
+                assert_eq!(stats.deopts, 1);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
     }
 
     #[test]
