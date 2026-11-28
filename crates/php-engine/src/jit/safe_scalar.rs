@@ -355,6 +355,14 @@ enum Step {
         element: ScalarTy,
         resume_ip: u32,
     },
+    WritePackedArray {
+        array: Word,
+        index: Word,
+        element: ScalarTy,
+        rhs: Word,
+        operation: Option<Arithmetic>,
+        resume_ip: u32,
+    },
 }
 
 impl Step {
@@ -375,9 +383,9 @@ impl Step {
                 resume_ip,
                 ..
             } => function.can_deopt().then_some(resume_ip),
-            Self::CountArray { resume_ip, .. } | Self::ReadPackedArray { resume_ip, .. } => {
-                Some(resume_ip)
-            }
+            Self::CountArray { resume_ip, .. }
+            | Self::ReadPackedArray { resume_ip, .. }
+            | Self::WritePackedArray { resume_ip, .. } => Some(resume_ip),
             _ => None,
         }
     }
@@ -498,6 +506,37 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     target,
                     result: None,
                     source,
+                }
+            }
+            Opcode::AssignDim | Opcode::AssignDimOp
+                if op.result.is_unused() && matches!(op.op1, Operand::Cv(_)) =>
+            {
+                let (array, ValTy::PackedArr(element)) = read(op.op1)? else {
+                    return None;
+                };
+                let data_ip = ip.checked_add(1)?;
+                let data = oa.ops.get(data_ip)?;
+                if data.code != Opcode::OpData || ips.next() != Some(data_ip) {
+                    return None;
+                }
+                let ty = ValTy::Scalar(element);
+                let operation = if op.code == Opcode::AssignDimOp {
+                    Some(Arithmetic::from_opcode(
+                        opcode_from_ext(op.ext),
+                        ty,
+                        ty,
+                        ty,
+                    )?)
+                } else {
+                    None
+                };
+                Step::WritePackedArray {
+                    array,
+                    index: Word::from_operand(oa, slots, op.op2, INTEGER)?,
+                    element,
+                    rhs: Word::from_operand(oa, slots, data.op1, ty)?,
+                    operation,
+                    resume_ip: u32::try_from(ip).ok()?,
                 }
             }
             Opcode::Count if op.ext <= 1 && matches!(op.op1, Operand::Cv(_)) => {
@@ -866,7 +905,6 @@ impl Function {
         let ret_ty = plan.ret_ty?;
         if plan.ret_widen_float
             || !ret_ty.is_scalar()
-            || plan.arr_write_mask != 0
             || !plan.slots.iter().all(|&(slot, ty)| {
                 ty.is_scalar()
                     || matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr)
@@ -1056,6 +1094,12 @@ impl Function {
     }
 }
 
+fn read_packed_scalar(array: i64, index: i64, element: ScalarTy) -> Option<i64> {
+    let index = usize::try_from(index).ok()?;
+    let value = array_owner::with(array, |array| array.jit_packed_get(index))??;
+    element.encode_zval(&value)
+}
+
 fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<(), u32> {
     for &step in steps {
         match step {
@@ -1142,13 +1186,31 @@ fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<(), u32
                 element,
                 resume_ip,
             } => {
-                let index = usize::try_from(index.read(slots)).map_err(|_| resume_ip)?;
-                let value =
-                    array_owner::with(array.read(slots), |array| array.jit_packed_get(index))
-                        .flatten()
-                        .and_then(|value| element.encode_zval(&value))
-                        .ok_or(resume_ip)?;
-                slots[target] = value;
+                slots[target] = read_packed_scalar(array.read(slots), index.read(slots), element)
+                    .ok_or(resume_ip)?;
+            }
+            Step::WritePackedArray {
+                array,
+                index,
+                element,
+                rhs,
+                operation,
+                resume_ip,
+            } => {
+                let array = array.read(slots);
+                let index = index.read(slots);
+                let rhs = rhs.read(slots);
+                let value = if let Some(operation) = operation {
+                    let old = read_packed_scalar(array, index, element).ok_or(resume_ip)?;
+                    operation.apply(old, rhs).ok_or(resume_ip)?
+                } else {
+                    rhs
+                };
+                if crate::mem::overflow_pending()
+                    || !array_owner::packed_set(array, index, element.decode_zval(value))
+                {
+                    return Err(resume_ip);
+                }
             }
         }
     }
@@ -1673,7 +1735,6 @@ impl BranchAccumulator {
 impl Loop {
     pub(super) fn compile(oa: &OpArray, plan: &LoopPlan) -> Option<Self> {
         if plan.reachable.first() != Some(&plan.header_ip)
-            || plan.arr_write_mask != 0
             || !plan.slots.iter().enumerate().all(|(index, &(_, ty))| {
                 ty.is_scalar()
                     || matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr)

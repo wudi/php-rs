@@ -1271,6 +1271,63 @@ mod tests {
     }
 
     #[test]
+    fn checked_packed_writes_preserve_cow_and_restore_references_on_deopt() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_packed_array_writes.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                for name in [
+                    b"checked_packed_store".as_slice(),
+                    b"checked_packed_add",
+                    b"checked_float_store",
+                ] {
+                    let function = vm.functions.get(name).unwrap();
+                    let FuncBody::User(ops) = &function.body else {
+                        panic!("expected user opcodes");
+                    };
+                    let state = ops.jit.borrow();
+                    let FuncJitState::Compiled(compiled) = &state.func else {
+                        panic!("packed write did not compile: {:?}", name);
+                    };
+                    assert!(
+                        matches!(&compiled.entry, super::FunctionEntry::ScalarLeaf(_)),
+                        "expected checked packed writer: {:?}",
+                        name
+                    );
+                    assert_ne!(compiled.arr_write_mask, 0);
+                }
+                let increment = vm
+                    .functions
+                    .get(b"checked_increment_packed".as_slice())
+                    .unwrap();
+                let FuncBody::User(ops) = &increment.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let [entry] = state.loops.as_slice() else {
+                    panic!("expected one loop site");
+                };
+                let LoopJitState::Compiled(compiled) = &entry.state else {
+                    panic!("packed write OSR did not compile");
+                };
+                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
+                    panic!("expected checked packed write OSR");
+                };
+                assert!(code.uses_blocks());
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert_eq!(stats.loop_osr_entries, 1);
+                assert_eq!(stats.deopts, 3);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn integer_whole_function_counter_preserves_entry_and_overflow() {
         let source =
             include_bytes!("../../../../tests/cases/jit/checked_integer_function_counter.php");
