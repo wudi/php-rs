@@ -5883,6 +5883,18 @@ branching function, seven interleaved samples give medians of 44.972 ms
 for the previous native backend, 50.206 ms for the checked backend and
 64.396 ms for the VM. All three produce the reference checksum.
 
+Linux passes the release build, 368 optimized tests, both pinned PHPT
+cases, 33 both-mode JIT comparisons, 284 warm HTTP responses and the
+native extension, index and preload tests. The pinned compilation hard
+limit matches there as well.
+
+With the same Stage 94 code on macOS, best-of-five measurements in
+ns/iteration from the observed to the explicit-only build are 0.25 to
+0.24 for the empty loop, 1.19 to 1.18 for calls, 6.81 to 7.30 for array
+writes, 7.03 to 6.80 for property writes, 2,918.55 to 2,798.35 for cyclic
+GC and 745.85 to 735.31 for Fiber switches. These samples include an
+array-write slowdown and refer to this machine and benchmark setup.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
