@@ -1,4 +1,4 @@
-//! Checked execution for compiled scalar PHP leaf functions and integer loops.
+//! Checked execution for compiled scalar PHP leaf functions and loops.
 
 #![forbid(unsafe_code)]
 
@@ -456,16 +456,33 @@ struct Block {
 
 enum BlockExit {
     Return(Word),
-    Jump(usize),
+    Jump(BlockTarget),
     Branch {
         condition: Word,
-        when_zero: usize,
-        otherwise: usize,
+        when_zero: BlockTarget,
+        otherwise: BlockTarget,
     },
 }
 
+#[derive(Clone, Copy)]
+enum BlockTarget {
+    Internal(usize),
+    Exit(u32),
+}
+
+enum BlockResult {
+    Returned(i64),
+    Exited(u32),
+}
+
 impl BlockFunction {
-    fn compile(oa: &OpArray, slots: Slots<'_>, reachable: &[usize], ret_ty: ValTy) -> Option<Self> {
+    fn compile(
+        oa: &OpArray,
+        slots: Slots<'_>,
+        reachable: &[usize],
+        ret_ty: Option<ValTy>,
+        exits: &[(u32, u64)],
+    ) -> Option<Self> {
         let mut starts = vec![*reachable.first()?];
         let mut poll_targets = Vec::new();
         for (offset, &ip) in reachable.iter().enumerate() {
@@ -473,12 +490,17 @@ impl BlockFunction {
             match op.code {
                 Opcode::Jmp | Opcode::JmpZ | Opcode::JmpNz => {
                     let target = op.jmp as usize;
-                    if target <= ip {
-                        poll_targets.push(op.jmp);
+                    if reachable.binary_search(&target).is_ok() {
+                        if target <= ip {
+                            poll_targets.push(op.jmp);
+                        }
+                        starts.push(target);
                     }
-                    starts.push(target);
                     if op.code != Opcode::Jmp {
-                        starts.push(ip.checked_add(1)?);
+                        let fallthrough = ip.checked_add(1)?;
+                        if reachable.binary_search(&fallthrough).is_ok() {
+                            starts.push(fallthrough);
+                        }
                     }
                 }
                 Opcode::Return => {}
@@ -490,7 +512,16 @@ impl BlockFunction {
         }
         starts.sort_unstable();
         starts.dedup();
-        let block_at = |ip| starts.binary_search(&ip).ok();
+        let target_at = |ip: usize| {
+            if let Ok(index) = starts.binary_search(&ip) {
+                return Some(BlockTarget::Internal(index));
+            }
+            let ip = u32::try_from(ip).ok()?;
+            exits
+                .iter()
+                .any(|&(exit, _)| exit == ip)
+                .then_some(BlockTarget::Exit(ip))
+        };
         let mut blocks = Vec::with_capacity(starts.len());
         for (index, &start) in starts.iter().enumerate() {
             let first = reachable.binary_search(&start).ok()?;
@@ -507,13 +538,13 @@ impl BlockFunction {
             let (body, exit) = match op.code {
                 Opcode::Return => (
                     body,
-                    BlockExit::Return(Word::from_operand(oa, slots, op.op1, ret_ty)?),
+                    BlockExit::Return(Word::from_operand(oa, slots, op.op1, ret_ty?)?),
                 ),
-                Opcode::Jmp => (body, BlockExit::Jump(block_at(op.jmp as usize)?)),
+                Opcode::Jmp => (body, BlockExit::Jump(target_at(op.jmp as usize)?)),
                 Opcode::JmpZ | Opcode::JmpNz => {
                     let condition = Word::from_operand(oa, slots, op.op1, BOOLEAN)?;
-                    let target = block_at(op.jmp as usize)?;
-                    let fallthrough = block_at(tail.checked_add(1)?)?;
+                    let target = target_at(op.jmp as usize)?;
+                    let fallthrough = target_at(tail.checked_add(1)?)?;
                     let (when_zero, otherwise) = if op.code == Opcode::JmpZ {
                         (target, fallthrough)
                     } else {
@@ -528,7 +559,7 @@ impl BlockFunction {
                         },
                     )
                 }
-                _ => (ips, BlockExit::Jump(block_at(tail.checked_add(1)?)?)),
+                _ => (ips, BlockExit::Jump(target_at(tail.checked_add(1)?)?)),
             };
             blocks.push(Block {
                 start_ip: u32::try_from(start).ok()?,
@@ -550,7 +581,7 @@ impl BlockFunction {
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
         mut interrupted: impl FnMut() -> bool,
-    ) -> Result<i64, u32> {
+    ) -> Result<BlockResult, u32> {
         if let Some(accumulator) = self.branch_accumulator.as_deref() {
             let [entry, _, _, _, _, _, exit] = self.blocks.as_slice() else {
                 unreachable!("validated accumulator blocks");
@@ -561,7 +592,7 @@ impl BlockFunction {
             run_steps(&entry.steps, slots)?;
             accumulator.execute(slots, interrupted)?;
             run_steps(&exit.steps, slots)?;
-            return Ok(result.read(slots));
+            return Ok(BlockResult::Returned(result.read(slots)));
         }
         let mut current = 0;
         let mut countdown = JIT_POLL_INTERVAL;
@@ -569,7 +600,7 @@ impl BlockFunction {
             let block = &self.blocks[current];
             run_steps(&block.steps, slots)?;
             let next = match block.exit {
-                BlockExit::Return(word) => return Ok(word.read(slots)),
+                BlockExit::Return(word) => return Ok(BlockResult::Returned(word.read(slots))),
                 BlockExit::Jump(target) => target,
                 BlockExit::Branch {
                     condition,
@@ -582,6 +613,10 @@ impl BlockFunction {
                         otherwise
                     }
                 }
+            };
+            let next = match next {
+                BlockTarget::Internal(next) => next,
+                BlockTarget::Exit(ip) => return Ok(BlockResult::Exited(ip)),
             };
             // Block indices increase with opcode IP. Only a taken backward
             // edge counts toward the next interrupt check.
@@ -687,8 +722,9 @@ impl Function {
         if reachable.first() != Some(&0) {
             return None;
         }
-        let body = Self::compile_simple(oa, slots, reachable, ret_ty)
-            .or_else(|| BlockFunction::compile(oa, slots, reachable, ret_ty).map(Body::Blocks))?;
+        let body = Self::compile_simple(oa, slots, reachable, ret_ty).or_else(|| {
+            BlockFunction::compile(oa, slots, reachable, Some(ret_ty), &[]).map(Body::Blocks)
+        })?;
         Some(Self { body })
     }
 
@@ -837,7 +873,10 @@ impl Function {
                 }
             }
             Body::Counted(counted) => counted.execute(slots, interrupted),
-            Body::Blocks(graph) => graph.execute(slots, interrupted),
+            Body::Blocks(graph) => match graph.execute(slots, interrupted)? {
+                BlockResult::Returned(result) => Ok(result),
+                BlockResult::Exited(_) => unreachable!("function graph has no OSR exit"),
+            },
             Body::String(code) => code.execute(slots),
         }
     }
@@ -912,8 +951,17 @@ fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<(), u32
     Ok(())
 }
 
-/// Checked OSR for one linear integer while body and its backward condition.
+/// Checked on-stack replacement for a scalar loop region.
 pub(super) struct Loop {
+    body: LoopBody,
+}
+
+enum LoopBody {
+    Linear(LinearLoop),
+    Blocks(BlockFunction),
+}
+
+struct LinearLoop {
     steps: Vec<Step>,
     condition: Word,
     accumulation: Option<AccumulatorLoop>,
@@ -1240,8 +1288,8 @@ impl BranchAccumulator {
         let [entry, predicate, first, second, increment, bound, exit] = blocks else {
             return None;
         };
-        if !matches!(entry.exit, BlockExit::Jump(5))
-            || !matches!(increment.exit, BlockExit::Jump(5))
+        if !matches!(entry.exit, BlockExit::Jump(BlockTarget::Internal(5)))
+            || !matches!(increment.exit, BlockExit::Jump(BlockTarget::Internal(5)))
             || !matches!(exit.exit, BlockExit::Return(_))
         {
             return None;
@@ -1275,8 +1323,8 @@ impl BranchAccumulator {
                 bound.exit,
                 BlockExit::Branch {
                     condition: Word::Slot(slot),
-                    when_zero: 6,
-                    otherwise: 1,
+                    when_zero: BlockTarget::Internal(6),
+                    otherwise: BlockTarget::Internal(1),
                 } if slot == *bound_slot
             )
         {
@@ -1306,13 +1354,13 @@ impl BranchAccumulator {
         let (on_match, on_mismatch) = match predicate.exit {
             BlockExit::Branch {
                 condition: Word::Slot(slot),
-                when_zero: 3,
-                otherwise: 2,
+                when_zero: BlockTarget::Internal(3),
+                otherwise: BlockTarget::Internal(2),
             } if slot == *selected_slot => (first, second),
             BlockExit::Branch {
                 condition: Word::Slot(slot),
-                when_zero: 2,
-                otherwise: 3,
+                when_zero: BlockTarget::Internal(2),
+                otherwise: BlockTarget::Internal(3),
             } if slot == *selected_slot => (second, first),
             _ => return None,
         };
@@ -1330,7 +1378,7 @@ impl BranchAccumulator {
             else {
                 return None;
             };
-            (*rhs == *index && matches!(arm.exit, BlockExit::Jump(4)))
+            (*rhs == *index && matches!(arm.exit, BlockExit::Jump(BlockTarget::Internal(4))))
                 .then_some((*target, (*operator, *resume_ip)))
         };
         let (sum, on_match) = change(on_match)?;
@@ -1420,21 +1468,12 @@ impl BranchAccumulator {
 
 impl Loop {
     pub(super) fn compile(oa: &OpArray, plan: &LoopPlan) -> Option<Self> {
-        let header_ip = u32::try_from(plan.header_ip).ok()?;
-        let exit_ip = u32::try_from(plan.backedge_ip.checked_add(1)?).ok()?;
-        let branch = oa.ops.get(plan.backedge_ip)?;
-        if branch.code != Opcode::JmpNz
-            || branch.jmp != header_ip
-            || !matches!(plan.exits.as_slice(), [(ip, _)] if *ip == exit_ip)
-            || !plan
-                .reachable
-                .iter()
-                .copied()
-                .eq(plan.header_ip..=plan.backedge_ip)
+        if plan.reachable.first() != Some(&plan.header_ip)
+            || plan.slots.iter().any(|&(_, ty)| !ty.is_scalar())
             || plan
-                .slots
+                .exits
                 .iter()
-                .any(|&(_, ty)| !matches!(ty, INTEGER | BOOLEAN))
+                .any(|&(ip, _)| ip as usize <= plan.backedge_ip)
             || !plan.fe_iters.is_empty()
             || !plan.inlined_funcs.is_empty()
             || !plan.inlined_methods.is_empty()
@@ -1450,6 +1489,98 @@ impl Loop {
             types: &plan.slots,
             index: &plan.slot_index,
         };
+        let body = LinearLoop::compile(oa, plan, slots)
+            .map(LoopBody::Linear)
+            .or_else(|| {
+                BlockFunction::compile(oa, slots, &plan.reachable, None, &plan.exits)
+                    .map(LoopBody::Blocks)
+            })?;
+        Some(Self { body })
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses_accumulation(&self) -> bool {
+        matches!(&self.body, LoopBody::Linear(body) if body.accumulation.is_some())
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses_counter(&self) -> bool {
+        matches!(&self.body, LoopBody::Linear(body) if body.counter.is_some())
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses_blocks(&self) -> bool {
+        matches!(&self.body, LoopBody::Blocks(_))
+    }
+
+    pub(super) fn exit_masks(&self, plan: &LoopPlan) -> Option<Vec<(u32, u64)>> {
+        let mut masks = plan.exits.clone();
+        let mut append = |resume_ip: u32| {
+            let offset = (resume_ip as usize).checked_sub(plan.header_ip)?;
+            let mask = *plan.def_before.get(offset)?;
+            masks.push((resume_ip, mask));
+            Some(())
+        };
+        match &self.body {
+            LoopBody::Linear(body) => {
+                append(body.header_ip)?;
+                for ip in body.steps.iter().filter_map(Step::deopt_ip) {
+                    if ip != body.header_ip {
+                        append(ip)?;
+                    }
+                }
+            }
+            LoopBody::Blocks(body) => {
+                for &ip in &body.poll_targets {
+                    append(ip)?;
+                }
+                for ip in body
+                    .blocks
+                    .iter()
+                    .flat_map(|block| block.steps.iter().filter_map(Step::deopt_ip))
+                {
+                    append(ip)?;
+                }
+            }
+        }
+        Some(masks)
+    }
+
+    pub(super) fn execute(
+        &self,
+        slots: &mut [i64; MAX_JIT_SLOTS],
+        interrupted: impl FnMut() -> bool,
+    ) -> Result<u32, u32> {
+        match &self.body {
+            LoopBody::Linear(body) => body.execute(slots, interrupted),
+            LoopBody::Blocks(body) => match body.execute(slots, interrupted)? {
+                BlockResult::Exited(ip) => Ok(ip),
+                BlockResult::Returned(_) => unreachable!("OSR graph has no PHP return"),
+            },
+        }
+    }
+}
+
+impl LinearLoop {
+    fn compile(oa: &OpArray, plan: &LoopPlan, slots: Slots<'_>) -> Option<Self> {
+        let header_ip = u32::try_from(plan.header_ip).ok()?;
+        let exit_ip = u32::try_from(plan.backedge_ip.checked_add(1)?).ok()?;
+        let branch = oa.ops.get(plan.backedge_ip)?;
+        if branch.code != Opcode::JmpNz
+            || branch.jmp != header_ip
+            || !matches!(plan.exits.as_slice(), [(ip, _)] if *ip == exit_ip)
+            || !plan
+                .reachable
+                .iter()
+                .copied()
+                .eq(plan.header_ip..=plan.backedge_ip)
+            || plan
+                .slots
+                .iter()
+                .any(|&(_, ty)| !matches!(ty, INTEGER | BOOLEAN))
+        {
+            return None;
+        }
         let (_, body) = plan.reachable.split_last()?;
         let steps = steps(oa, slots, body)?;
         let condition = Word::from_operand(oa, slots, branch.op1, BOOLEAN)?;
@@ -1461,30 +1592,6 @@ impl Loop {
             header_ip,
             exit_ip,
         })
-    }
-
-    #[cfg(test)]
-    pub(super) fn uses_accumulation(&self) -> bool {
-        self.accumulation.is_some()
-    }
-
-    #[cfg(test)]
-    pub(super) fn uses_counter(&self) -> bool {
-        self.counter.is_some()
-    }
-
-    pub(super) fn exit_masks(&self, plan: &LoopPlan) -> Option<Vec<(u32, u64)>> {
-        let mut masks = plan.exits.clone();
-        masks.push((self.header_ip, *plan.def_before.first()?));
-        for step in &self.steps {
-            if let Some(resume_ip) = step.deopt_ip()
-                && resume_ip != self.header_ip
-            {
-                let mask = *plan.def_before.get((resume_ip - self.header_ip) as usize)?;
-                masks.push((resume_ip, mask));
-            }
-        }
-        Some(masks)
     }
 
     pub(super) fn execute(
@@ -1589,7 +1696,7 @@ mod tests {
         ];
         let condition = Word::Slot(2);
         for steps in cases {
-            let mut code = Loop {
+            let mut code = LinearLoop {
                 steps,
                 condition,
                 accumulation: None,
@@ -1677,7 +1784,7 @@ mod tests {
             },
         ];
         let condition = Word::Slot(4);
-        let mut code = Loop {
+        let mut code = LinearLoop {
             steps,
             condition,
             accumulation: None,
@@ -1708,7 +1815,7 @@ mod tests {
 
     #[test]
     fn integer_loop_polls_only_taken_edges_and_resumes_at_the_header() {
-        let code = Loop {
+        let code = LinearLoop {
             steps: vec![Step::Calculate {
                 target: 0,
                 operator: Arithmetic::Add,

@@ -291,7 +291,7 @@ pub type FuncEntryFn = unsafe extern "C" fn(*mut i64, *mut JitCtx) -> i64;
 #[derive(Clone)]
 enum LoopEntry {
     Native(LoopEntryFn),
-    Integer(Arc<safe_scalar::Loop>),
+    Scalar(Arc<safe_scalar::Loop>),
 }
 
 #[derive(Clone)]
@@ -737,7 +737,7 @@ impl JitRuntime {
                 return Some(bind_shared_loop(shared, plan));
             }
         }
-        if let Some(compiled) = compile_integer_loop(oa, plan) {
+        if let Some(compiled) = compile_scalar_loop(oa, plan) {
             self.stats.loops_compiled += 1;
             return Some(bind_shared_loop(compiled, plan));
         }
@@ -838,11 +838,11 @@ struct SharedLoopCode {
     code_owner: Option<SharedCodeOwner>,
 }
 
-fn compile_integer_loop(oa: &OpArray, plan: &analyze::LoopPlan) -> Option<SharedLoopCode> {
+fn compile_scalar_loop(oa: &OpArray, plan: &analyze::LoopPlan) -> Option<SharedLoopCode> {
     let code = safe_scalar::Loop::compile(oa, plan)?;
     Some(SharedLoopCode {
         exit_valid_masks: code.exit_masks(plan)?,
-        entry: LoopEntry::Integer(Arc::new(code)),
+        entry: LoopEntry::Scalar(Arc::new(code)),
         uses_string_owners: false,
         code_owner: None,
     })
@@ -1307,7 +1307,7 @@ fn persistent_compile_loop(
     if total >= MAX_PERSISTENT_CACHE_ENTRIES {
         return None;
     }
-    let shared = if let Some(compiled) = compile_integer_loop(oa, plan) {
+    let shared = if let Some(compiled) = compile_scalar_loop(oa, plan) {
         compiled
     } else {
         let compiler = generation.native_compiler()?;

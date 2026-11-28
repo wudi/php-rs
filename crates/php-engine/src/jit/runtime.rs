@@ -357,7 +357,7 @@ impl Vm<'_> {
                 // Owner words resolve within their execution scopes.
                 unsafe { entry(buf.as_mut_ptr(), &mut ctx) }
             }
-            super::LoopEntry::Integer(code) => {
+            super::LoopEntry::Scalar(code) => {
                 let ip = match code.execute(&mut buf, || {
                     super::helpers::phprs_jit_interrupt_requested() != 0
                 }) {
@@ -964,7 +964,7 @@ mod tests {
                 let LoopJitState::Compiled(code) = &entry.state else {
                     panic!("integer loop did not compile");
                 };
-                let crate::jit::LoopEntry::Integer(code) = &code.entry else {
+                let crate::jit::LoopEntry::Scalar(code) = &code.entry else {
                     panic!("expected the checked integer loop");
                 };
                 assert!(code.uses_accumulation());
@@ -1211,6 +1211,41 @@ mod tests {
     }
 
     #[test]
+    fn scalar_osr_blocks_restore_slots_on_break_and_arithmetic_deopt() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_scalar_osr_blocks.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let function = vm.functions.get(b"checked_branch_osr".as_slice()).unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let [entry] = state.loops.as_slice() else {
+                    panic!("expected one loop site");
+                };
+                let LoopJitState::Compiled(compiled) = &entry.state else {
+                    panic!("branching OSR loop did not compile");
+                };
+                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
+                    panic!("expected checked scalar OSR code");
+                };
+                assert!(code.uses_blocks());
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert_eq!(stats.func_entries, 0);
+                assert_eq!(stats.loop_osr_entries, 2);
+                assert_eq!(stats.deopts, 1);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn integer_counted_loop_prefers_the_local_counter() {
         let source = br#"<?php
             function counted(int $limit) {
@@ -1236,7 +1271,7 @@ mod tests {
         let LoopJitState::Compiled(code) = &entry.state else {
             panic!("integer counter did not compile");
         };
-        let crate::jit::LoopEntry::Integer(code) = &code.entry else {
+        let crate::jit::LoopEntry::Scalar(code) = &code.entry else {
             panic!("expected the checked integer loop");
         };
         assert!(code.uses_counter());
