@@ -1189,7 +1189,7 @@ impl QueryEnc<'_> {
             self.out.extend_from_slice(kp);
         }
         match key {
-            Some(k) => self.out.extend(url_encode(k, self.raw)),
+            Some(k) => self.out.extend_from_slice(&url_encode(k, self.raw)),
             None => {
                 self.out.extend_from_slice(num_prefix);
                 self.out.extend_from_slice(idx.to_string().as_bytes());
@@ -1221,7 +1221,7 @@ impl QueryEnc<'_> {
                 }
                 _ => return,
             };
-            self.out.extend(url_encode(&s, self.raw));
+            self.out.extend_from_slice(&url_encode(&s, self.raw));
             return;
         }
     }
@@ -1275,7 +1275,7 @@ impl QueryEnc<'_> {
                 // the child's key prefix is this key, the parent's prefix, "]"
                 let mut pre = key_prefix.map(|k| k.to_vec()).unwrap_or_default();
                 match prop_name {
-                    Some(p) => pre.extend(url_encode(p, self.raw)),
+                    Some(p) => pre.extend_from_slice(&url_encode(p, self.raw)),
                     None => {
                         pre.extend_from_slice(num_prefix);
                         pre.extend_from_slice(idx.to_string().as_bytes());

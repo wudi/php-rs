@@ -37,6 +37,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_int;
 use std::rc::{Rc, Weak};
 
+use crate::heap_allocation::FixedHeader;
 use crate::object::ZObj;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -78,6 +79,8 @@ pub const XML_NAMESPACE_DECL: c_int = 18;
 
 // ---- document ownership ---------------------------------------------------------------------
 
+const DOC_REF_REQUEST: usize = 104;
+
 /// One document's `xmlDocPtr`. `xmlFreeDoc` runs from `Drop`, i.e. when the
 /// last wrapper pointing into the document goes away
 /// (`php_libxml_decrement_doc_ref_directly`).
@@ -99,10 +102,13 @@ pub struct DocRef {
     pub quirks: Cell<bool>,
     /// the modern document's cached `$implementation` object
     pub implementation: RefCell<Option<crate::object::ZObj>>,
+    _allocation: FixedHeader<DOC_REF_REQUEST>,
 }
 
 impl DocRef {
     pub fn new(doc: *mut ffi::xmlDoc, modern: bool) -> Rc<DocRef> {
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
         Rc::new(DocRef {
             doc: Cell::new(doc),
             props: RefCell::new(DocProps::default()),
@@ -112,6 +118,7 @@ impl DocRef {
             modification_nr: Cell::new(1),
             quirks: Cell::new(false),
             implementation: RefCell::new(None),
+            _allocation: allocation,
         })
     }
     pub fn ptr(&self) -> *mut ffi::xmlDoc {
@@ -166,6 +173,8 @@ impl Default for DocProps {
 
 // ---- node wrapper ---------------------------------------------------------------------------
 
+const NODE_DATA_REQUEST: usize = 72;
+
 /// A PHP node wrapper's native state (`dom_object`).
 pub struct NodeData {
     /// the wrapped node; `null` for an uninitialised object
@@ -176,9 +185,37 @@ pub struct NodeData {
     class_list: Option<Zval>,
     children_list: Option<Zval>,
     pub(super) namespace_owner: Option<Zval>,
+    _allocation: FixedHeader<NODE_DATA_REQUEST>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    // Keep the existing model requests for the Rust-owned payloads. Only
+    // the accounting lease is new; libxml independently owns its C bytes.
+    assert!(size_of::<DocRef>() + 2 * size_of::<usize>() == DOC_REF_REQUEST + size_of::<u64>());
+    assert!(size_of::<NodeData>() == NODE_DATA_REQUEST + size_of::<u64>());
+};
+
 impl NodeData {
+    fn boxed(
+        node: ffi::xmlNodePtr,
+        doc: Rc<DocRef>,
+        kind: NodeKind,
+        namespace_owner: Option<Zval>,
+    ) -> Box<Self> {
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
+        Box::new(Self {
+            node: Cell::new(node),
+            doc,
+            kind,
+            class_list: None,
+            children_list: None,
+            namespace_owner,
+            _allocation: allocation,
+        })
+    }
+
     fn set_doc(&mut self, doc: Rc<DocRef>) {
         for list in [&self.class_list, &self.children_list]
             .into_iter()

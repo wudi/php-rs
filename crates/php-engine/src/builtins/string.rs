@@ -44,11 +44,11 @@ fn strlen(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 /// ext/standard/url.c `php_url_encode_impl`; `raw` keeps `~` and encodes space.
-pub(crate) fn url_encode(st: &[u8], raw: bool) -> Vec<u8> {
+pub(crate) fn url_encode(st: &[u8], raw: bool) -> ByteBuffer {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     // php_url_encode_helper: zend_string_safe_alloc(3, len, 0, false), then
     // zend_string_truncate — so `memory_limit` sees a 3x request (gh15179)
-    let mut out = Vec::with_capacity(3 * st.len());
+    let mut out = ByteBuffer::with_capacity(3 * st.len());
     for &c in st {
         if !raw && c == b' ' {
             out.push(b'+');
@@ -93,11 +93,11 @@ pub fn url_decode(st: &[u8], plus: bool) -> Vec<u8> {
 }
 
 fn urlencode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    zs(url_encode(&s(args, 0), false))
+    Zval::Str(ZStr::from_buffer(url_encode(&s(args, 0), false)))
 }
 
 fn rawurlencode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    zs(url_encode(&s(args, 0), true))
+    Zval::Str(ZStr::from_buffer(url_encode(&s(args, 0), true)))
 }
 
 fn urldecode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {

@@ -5476,6 +5476,35 @@ workers and confirms recompilation after reload.
 The optimized Linux build also passes all 26 focused cases in both modes,
 352 heap-shadow tests, the four-worker cache test and 284 HTTP comparisons.
 
+Checkpoint 80 gives URL encoding an owned byte buffer for its threefold
+initial request and its shrink to the encoded length. The PHP string result
+keeps the buffer owner. DOM's Rust document reference and node wrappers
+record their original allocation requests until their payloads have dropped.
+The shutdown callback list uses the existing control buffer to own the
+outer payload, including callbacks with no bound arguments.
+
+On macOS the normal build reproduces all three original heap traces, passes
+13 focused output and URL cases in both modes, and reports the two original
+shutdown OOM fatals with exit status 255. The 352 heap-shadow tests pass.
+All 1055 URL, HTTP query, output and DOM PHPT verdicts match the preceding
+build (991 passed, four failed, 60 skipped). The normal build also matches
+all 1141 CLI cases and 284 HTTP responses. Seven alternating trials of 5000
+pairs of URL encodes with JIT disabled measure median times of
+19.033 → 17.747 ms for the sampled strings.
+The optimized Linux build passes the same 13 focused tests in both modes,
+reproduces all three original heap traces and both shutdown fatals, and
+matches 284 HTTP responses.
+
+With allocator interception temporarily disabled, URL encoding again
+reports the exact 62930944-byte fatal and exit status 255 on macOS. The DOM
+release probe improves from -184 to -12 bytes, while the ordinary build's
+trace remains byte-identical. The shutdown queue accounts for 3687936
+of the 15618816 live bytes measured after 25000 callback registrations.
+The isolated shutdown child reports its first fatal but reaches a 35-second
+deadline before the second. Source and normal executable are restored after
+the experiment. The remaining object and closure allocations are still
+needed to remove interception from production.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

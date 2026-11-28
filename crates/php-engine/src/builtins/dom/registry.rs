@@ -1,7 +1,6 @@
 //! The `BuiltinClass` registrations (methods) and the engine hook entry
 //! points ext/dom needs (`dom_object_handlers` in php_dom.c).
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use super::*;
@@ -84,14 +83,12 @@ pub fn kind_for_ce(ce: &ClassEntry) -> Option<NodeKind> {
 fn create(_vm: &mut Vm, ce: &Rc<ClassEntry>) -> Extra {
     let lc = ce.lcname.as_bytes().to_vec();
     if let Some(kind) = kind_for_ce(ce) {
-        return Extra::Native(Box::new(NodeData {
-            node: Cell::new(std::ptr::null_mut()),
-            doc: DocRef::new(std::ptr::null_mut(), kind.is_modern()),
+        return Extra::Native(NodeData::boxed(
+            std::ptr::null_mut(),
+            DocRef::new(std::ptr::null_mut(), kind.is_modern()),
             kind,
-            class_list: None,
-            children_list: None,
-            namespace_owner: None,
-        }));
+            None,
+        ));
     }
     if is_list_class(&lc) || lc == b"dom\\tokenlist" {
         return super::nodelist::list_create_extra();
@@ -384,14 +381,12 @@ pub fn clone_data(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     } else {
         doc.clone()
     };
-    Some(Extra::Native(Box::new(NodeData {
-        node: Cell::new(cloned),
-        doc: newdoc,
+    Some(Extra::Native(NodeData::boxed(
+        cloned,
+        newdoc,
         kind,
-        class_list: None,
-        children_list: None,
         namespace_owner,
-    })))
+    )))
 }
 
 // ---- the classes -----------------------------------------------------------------------------

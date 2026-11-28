@@ -539,7 +539,7 @@ pub struct VmState {
     /// `script_filename` in sapi/cli: what `SCRIPT_FILENAME`/`PATH_TRANSLATED`
     /// report. `None` means `$argv[0]`; `php -r` passes an empty string.
     pub script_filename: Option<ZStr>,
-    pub shutdown_functions: Vec<(Call, ValueBuffer)>,
+    pub shutdown_functions: call_buffer::FrameControlBuffer<(Call, ValueBuffer)>,
     /// `BG(user_tick_functions)`: (callback, bound args, `calling`)
     pub tick_functions: Vec<(Zval, Vec<Zval>, bool)>,
     /// `EG(ticks_count)`
@@ -989,7 +989,7 @@ impl Vm<'_> {
             timer: Default::default(),
             main_file: ZStr::empty(),
             script_filename: None,
-            shutdown_functions: Vec::new(),
+            shutdown_functions: call_buffer::FrameControlBuffer::new(),
             tick_functions: Vec::new(),
             ticks_count: 0,
             fiber_switch_blocking: 0,

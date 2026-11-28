@@ -163,6 +163,18 @@ impl ByteBuffer {
             bytes.resize(len, value)
         });
     }
+    pub(crate) fn shrink_to_fit(&mut self) {
+        let pointer = self.bytes.as_ptr() as usize;
+        let capacity = self.bytes.capacity();
+        self.bytes.shrink_to_fit();
+        self.allocation.changed(
+            pointer,
+            capacity,
+            self.bytes.as_ptr() as usize,
+            self.bytes.capacity(),
+        );
+    }
+
     pub fn clear(&mut self) {
         self.bytes.clear();
     }
