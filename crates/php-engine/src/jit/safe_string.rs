@@ -3,12 +3,63 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    MAX_JIT_SLOTS, ValTy,
+    MAX_JIT_SLOTS, ScalarTy, ValTy,
     analyze::{BuiltinArg, BuiltinIntrinsicKind, FuncPlan},
-    helpers, string_summary,
+    helpers, string_owner, string_summary,
 };
 use crate::opcode::{OpArray, Opcode, Operand};
 use crate::zval::Zval;
+
+enum ConcatPart {
+    Owned(crate::zval::ZStr),
+    Integer(i64),
+    Float(String),
+    Boolean(bool),
+}
+
+impl ConcatPart {
+    fn prepare(word: i64, ty: ValTy) -> Option<Self> {
+        match ty {
+            ValTy::Str => Some(Self::Owned(string_owner::value(word)?)),
+            ValTy::Scalar(ScalarTy::Int) => Some(Self::Integer(word)),
+            ValTy::Scalar(ScalarTy::Float) => {
+                let value = f64::from_bits(word as u64);
+                if value.is_nan() {
+                    return None;
+                }
+                let precision = string_owner::precision()?;
+                Some(Self::Float(crate::vm::fmt::format_double_prec(
+                    value, precision,
+                )))
+            }
+            ValTy::Scalar(ScalarTy::Bool) => Some(Self::Boolean(word != 0)),
+            _ => None,
+        }
+    }
+
+    fn bytes<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
+        match self {
+            Self::Owned(value) => read(value.as_bytes()),
+            Self::Integer(value) => read(itoa::Buffer::new().format(*value).as_bytes()),
+            Self::Float(value) => read(value.as_bytes()),
+            Self::Boolean(value) => read(if *value { b"1" } else { b"" }),
+        }
+    }
+}
+
+pub(super) fn concat(dst: i64, left: (i64, ValTy), right: (i64, ValTy)) -> Option<()> {
+    if crate::mem::overflow_pending() {
+        return None;
+    }
+    // Resolve both owners and any fallible conversions before replacing the
+    // destination. In particular a NaN warning must replay the intact opcode.
+    let left = ConcatPart::prepare(left.0, left.1)?;
+    let right = ConcatPart::prepare(right.0, right.1)?;
+    if crate::mem::overflow_pending() {
+        return None;
+    }
+    left.bytes(|left| right.bytes(|right| string_owner::write_parts(dst, &[left, right], true)))
+}
 
 enum Argument {
     Parameter(usize),

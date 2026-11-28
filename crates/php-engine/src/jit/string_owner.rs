@@ -297,18 +297,24 @@ fn buffer_for_write<'a>(
     buffer
 }
 pub(super) fn write_bytes(dst: i64, bytes: &[u8], reset: bool) -> Option<()> {
+    write_parts(dst, &[bytes], reset)
+}
+
+pub(super) fn write_parts(dst: i64, parts: &[&[u8]], reset: bool) -> Option<()> {
     let mut retired = None;
     let result = CURRENT
         .try_with(|cell| {
             let mut current = cell.try_borrow_mut().ok()?;
             let state = current.as_mut()?;
             let index = state.buffer_index(dst)?;
-            if !reset && bytes.is_empty() {
+            if !reset && parts.iter().all(|part| part.is_empty()) {
                 state.buffers[index].as_ref()?;
                 return Some(());
             }
-            buffer_for_write(&mut state.buffers[index], reset, &mut retired)
-                .extend_from_slice(bytes);
+            let buffer = buffer_for_write(&mut state.buffers[index], reset, &mut retired);
+            for part in parts {
+                buffer.extend_from_slice(part);
+            }
             Some(())
         })
         .ok()

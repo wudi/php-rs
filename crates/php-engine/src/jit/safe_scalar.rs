@@ -806,6 +806,12 @@ enum Step {
         ty: ValTy,
         resume_ip: u32,
     },
+    ConcatString {
+        target: StringTarget,
+        left: (Word, ValTy),
+        right: (Word, ValTy),
+        resume_ip: u32,
+    },
     CountArray {
         target: usize,
         array: Word,
@@ -866,6 +872,7 @@ impl Step {
             | Self::MoveString { resume_ip, .. }
             | Self::AppendString { resume_ip, .. }
             | Self::ResetString { resume_ip, .. }
+            | Self::ConcatString { resume_ip, .. }
             | Self::CountArray { resume_ip, .. }
             | Self::ReadArray { resume_ip, .. }
             | Self::WriteArray { resume_ip, .. }
@@ -1062,6 +1069,37 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     }
                 } else {
                     return None;
+                }
+            }
+            Opcode::Concat => {
+                let target = StringTarget::compile(slots, op.result)?;
+                target.buffer?;
+                let left = read(op.op1)?;
+                let right = read(op.op2)?;
+                if [left.1, right.1]
+                    .into_iter()
+                    .any(|ty| ty != ValTy::Str && !ty.is_scalar())
+                {
+                    return None;
+                }
+                let resume_ip = u32::try_from(ip).ok()?;
+                if op.result == op.op1 {
+                    if left.1 != ValTy::Str {
+                        return None;
+                    }
+                    Step::AppendString {
+                        target,
+                        source: right.0,
+                        ty: right.1,
+                        resume_ip,
+                    }
+                } else {
+                    Step::ConcatString {
+                        target,
+                        left,
+                        right,
+                        resume_ip,
+                    }
                 }
             }
             Opcode::RopeInit | Opcode::RopeAdd => {
@@ -2272,6 +2310,21 @@ fn run_steps(
                 target
                     .reset(source.read(slots), ty, slots)
                     .ok_or(resume_ip)?;
+            }
+            Step::ConcatString {
+                target,
+                left: (left, left_ty),
+                right: (right, right_ty),
+                resume_ip,
+            } => {
+                let word = helpers::phprs_jit_str_buf_word(target.buffer.ok_or(resume_ip)?);
+                safe_string::concat(
+                    word,
+                    (left.read(slots), left_ty),
+                    (right.read(slots), right_ty),
+                )
+                .ok_or(resume_ip)?;
+                slots[target.slot] = word;
             }
             Step::Inline {
                 target,

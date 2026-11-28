@@ -1839,6 +1839,39 @@ mod tests {
     }
 
     #[test]
+    fn checked_concat_prepares_both_operands_before_updating_the_destination() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_string_concat.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let function = vm
+                    .functions
+                    .get(b"checked_concat_segments".as_slice())
+                    .unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let FuncJitState::Compiled(compiled) = &state.func else {
+                    panic!("string concat did not compile");
+                };
+                assert!(matches!(
+                    &compiled.entry,
+                    super::FunctionEntry::ScalarLeaf(_)
+                ));
+                assert!(compiled.uses_string_owners && !compiled.str_buf_slots.is_empty());
+                assert_eq!(vm.jit_runtime.as_ref().unwrap().stats.deopts, 1);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn integer_whole_function_counter_preserves_entry_and_overflow() {
         let source =
             include_bytes!("../../../../tests/cases/jit/checked_integer_function_counter.php");
