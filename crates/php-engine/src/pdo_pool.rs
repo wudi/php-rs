@@ -142,7 +142,7 @@ pub(crate) fn record_close(n: usize) {
     if n == 0 {
         return;
     }
-    let _ = STAT_OPEN_CONNS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+    let _ = STAT_OPEN_CONNS.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
         Some(cur.saturating_sub(n))
     });
 }
