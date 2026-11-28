@@ -6068,6 +6068,12 @@ integrations pass. The nested helper integration verifies two compiled units,
 64 shared-cache hits and zero deopts. Its companion PHP fixture matches the
 reference output and exit status in both modes.
 
+Linux passes 391 optimized heap-shadow tests, 59 focused cases in both
+modes, two pinned PHPT cases, 284 warm HTTP comparisons, all four shared
+cache integrations, and the native extension, preload, and symbol-index
+tests. The release build emits no warnings. The six PHP fixtures added on
+the current master also match the reference in both modes on macOS.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
