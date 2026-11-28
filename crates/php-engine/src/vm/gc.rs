@@ -10,7 +10,7 @@
 
 use crate::array::{ArrayHandle, BoxArray, WeakArray};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::{Rc, Weak};
 
 use crate::array::ZArray;
@@ -45,7 +45,12 @@ fn hrtime() -> u64 {
 }
 
 thread_local! {
-    static ROOTS: RefCell<Vec<Option<Root>>> = const { RefCell::new(Vec::new()) };
+    static ROOTS: RefCell<RootBuffer> = const {
+        RefCell::new(RootBuffer {
+            slots: Vec::new(),
+            holes: BTreeSet::new(),
+        })
+    };
     static THRESHOLD: Cell<usize> = const { Cell::new(THRESHOLD_DEFAULT) };
     /// `GC_G(buf_size)`: the root buffer's capacity (it only reports, except
     /// that gc_adjust_threshold cannot raise the threshold past it)
@@ -75,6 +80,12 @@ enum Root {
     Ref(Weak<Reference>),
 }
 
+struct RootBuffer {
+    slots: Vec<Option<Root>>,
+    /// Zero-based interior empty slots, ordered for lowest-slot reuse.
+    holes: BTreeSet<usize>,
+}
+
 /// A root deferred by `gc_possible_root_when_full`. The handle is the ADDREF
 /// that keeps it alive across the collection.
 enum Overflow {
@@ -86,7 +97,7 @@ enum Overflow {
 /// Holes count: `first_unused` is the buffer's high-water mark, not the number
 /// of live roots.
 fn buffer_full() -> bool {
-    let n = ROOTS.with(|r| r.borrow().len());
+    let n = ROOTS.with(|r| r.borrow().slots.len());
     let t = THRESHOLD.with(|t| t.get());
     t > 0 && n >= t - 1
 }
@@ -98,14 +109,15 @@ fn push_root(r: Root) -> u32 {
     // Zend allocates the persistent root buffer with pemalloc(..., 1),
     // outside the request heap reported by memory_get_usage().
     let _untracked = crate::mem::pause();
-    ROOTS.with(|v| {
-        let mut v = v.borrow_mut();
-        if let Some(i) = v.iter().position(Option::is_none) {
-            v[i] = Some(r);
+    ROOTS.with(|roots| {
+        let mut roots = roots.borrow_mut();
+        if let Some(i) = roots.holes.pop_first() {
+            debug_assert!(roots.slots[i].is_none());
+            roots.slots[i] = Some(r);
             return (i + 1) as u32;
         }
-        v.push(Some(r));
-        v.len() as u32
+        roots.slots.push(Some(r));
+        roots.slots.len() as u32
     })
 }
 
@@ -229,18 +241,27 @@ pub fn remove_root(idx: &Cell<u32>) {
     if i == 0 {
         return;
     }
-    // a free during thread-local teardown finds the buffer already gone
-    let _ = ROOTS.try_with(|v| {
-        let Ok(mut v) = v.try_borrow_mut() else {
+    // A free during thread-local teardown may find the buffer already gone.
+    let _ = ROOTS.try_with(|roots| {
+        let Ok(mut roots) = roots.try_borrow_mut() else {
             return;
         };
         let i = i - 1;
-        if i >= v.len() {
+        if i >= roots.slots.len() {
             return;
         }
-        v[i] = None;
-        while v.last().is_some_and(Option::is_none) {
-            v.pop();
+        roots.slots[i] = None;
+        if i + 1 < roots.slots.len() {
+            // The root buffer and its index live outside the request heap.
+            let _untracked = crate::mem::pause();
+            roots.holes.insert(i);
+            return;
+        }
+        roots.slots.pop();
+        while roots.slots.last().is_some_and(Option::is_none) {
+            roots.slots.pop();
+            let end = roots.slots.len();
+            roots.holes.remove(&end);
         }
     });
 }
@@ -281,7 +302,11 @@ pub fn reset() {
     suppress_roots(|| {
         let overflow = OVERFLOW.with(|q| std::mem::take(&mut *q.borrow_mut()));
         drop(overflow);
-        ROOTS.with(|r| r.borrow_mut().clear());
+        ROOTS.with(|roots| {
+            let mut roots = roots.borrow_mut();
+            roots.slots.clear();
+            roots.holes.clear();
+        });
     });
     IMMUTABLE.with(|s| s.borrow_mut().clear());
     THRESHOLD.with(|t| t.set(THRESHOLD_DEFAULT));
@@ -301,6 +326,7 @@ pub(crate) fn release_request_references() {
     let mut refs: Vec<Rc<Reference>> = ROOTS.with(|roots| {
         roots
             .borrow()
+            .slots
             .iter()
             .flatten()
             .filter_map(|root| match root {
@@ -339,7 +365,7 @@ pub fn status() -> (i64, i64, usize, usize) {
         let s = s.borrow();
         (s.runs, s.collected)
     });
-    let roots = ROOTS.with(|r| r.borrow().iter().flatten().count());
+    let roots = ROOTS.with(|r| r.borrow().slots.iter().flatten().count());
     (runs, collected, THRESHOLD.with(|t| t.get()), roots)
 }
 
@@ -991,7 +1017,7 @@ fn needs_dtor(o: &ZObject) -> bool {
 /// `gc_adjust_threshold`: the buffer grows with it, so a larger threshold
 /// needs a larger buffer.
 fn adjust_threshold(count: i64) {
-    let roots_now = ROOTS.with(|r| r.borrow().iter().flatten().count());
+    let roots_now = ROOTS.with(|r| r.borrow().slots.iter().flatten().count());
     THRESHOLD.with(|t| {
         let cur = t.get();
         if count < THRESHOLD_TRIGGER as i64 || roots_now >= cur {
@@ -1080,7 +1106,12 @@ impl Vm<'_> {
         }
         // Upgrade weak entries to the same temporary strong holds counted by
         // trial deletion below. Expired entries remain holes for compaction.
-        for r in ROOTS.with(|r| std::mem::take(&mut *r.borrow_mut())) {
+        let buffered = ROOTS.with(|roots| {
+            let mut roots = roots.borrow_mut();
+            roots.holes.clear();
+            std::mem::take(&mut roots.slots)
+        });
+        for r in buffered {
             let Some(r) = r else {
                 slots.push(None);
                 continue;
@@ -1527,12 +1558,37 @@ mod request_reset_tests {
     }
 
     #[test]
+    fn root_buffer_reuses_lowest_holes_and_evicts_stale_indices() {
+        let mut vm = Vm::new();
+        reset();
+        let push = || push_root(Root::Ref(Weak::new()));
+        let remove = |slot| remove_root(&Cell::new(slot));
+
+        assert_eq!([push(), push(), push(), push()], [1, 2, 3, 4]);
+        remove(3);
+        remove(1);
+        assert_eq!([push(), push()], [1, 3]);
+
+        remove(3);
+        remove(4);
+        assert_eq!(push(), 3);
+        remove(2);
+        assert_eq!(vm.gc_collect_cycles(), 0);
+        assert_eq!([push(), push(), push()], [1, 2, 3]);
+
+        remove(2);
+        reset();
+        assert_eq!([push(), push()], [1, 2]);
+        reset();
+    }
+
+    #[test]
     fn reset_does_not_rebuffer_owned_overflow_values() {
         reset();
         let owner = ZRef::new(Zval::new_arr());
         defer_overflow(Overflow::Ref(owner.clone()));
         reset();
-        assert!(ROOTS.with(|roots| roots.borrow().is_empty()));
+        assert!(ROOTS.with(|roots| roots.borrow().slots.is_empty()));
         assert!(OVERFLOW.with(|roots| roots.borrow().is_empty()));
         assert_eq!(owner.0.gc_idx.get(), 0);
         drop(owner);
