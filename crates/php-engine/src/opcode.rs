@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use crate::constexpr::CExpr;
-use crate::heap_allocation::FixedHeader;
+use crate::heap_allocation::{FixedHeader, legacy_rc_request};
 use crate::owned_vec::OwnedVec;
 use crate::zval::{ZStr, Zval};
 
@@ -376,7 +376,7 @@ pub struct OpArray {
     pub const_attrs: Vec<Vec<crate::func::AttrDecl>>,
     /// nested declarations referenced by Declare* ops
     pub funcs: Vec<Rc<crate::func::Func>>,
-    pub classes: Vec<Rc<crate::compile::ClassDecl>>,
+    pub classes: Vec<crate::compile::ClassDeclRef>,
     pub strict_types: bool,
     pub is_generator: bool,
     /// `__halt_compiler()` offset for __COMPILER_HALT_OFFSET__
@@ -405,7 +405,6 @@ pub struct OpArray {
 // without the two inline buffer leases, whose allocations are charged separately.
 const OP_ARRAY_REQUEST: usize = {
     use std::alloc::Layout;
-    let header = std::alloc::Layout::new::<[usize; 2]>();
     let current = Layout::new::<OpArray>();
     let lease_bytes = (size_of::<OwnedVec<Op>>() - size_of::<Vec<Op>>())
         + (size_of::<OwnedVec<Zval>>() - size_of::<Vec<Zval>>());
@@ -413,10 +412,7 @@ const OP_ARRAY_REQUEST: usize = {
     let Ok(payload) = Layout::from_size_align(current.size() - lease_bytes, current.align()) else {
         panic!("OpArray payload layout overflow");
     };
-    let Ok((layout, _)) = header.extend(payload) else {
-        panic!("OpArray allocation layout overflow");
-    };
-    layout.pad_to_align().size()
+    legacy_rc_request(payload)
 };
 
 struct SharedOpArray {

@@ -1,6 +1,7 @@
 //! Immutable native declarations. No PHP values are shared between requests.
 use std::rc::Rc;
 
+use crate::compile::ClassDeclRef;
 use crate::func::{BuiltinFn, Func, FuncBody};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -27,9 +28,7 @@ pub struct ClassDefinition {
     pub clone: Option<fn(&mut Vm, &crate::object::ZObj) -> Option<crate::object::Extra>>,
 }
 
-pub(crate) fn compile_class(
-    definition: ClassDefinition,
-) -> Result<Rc<crate::compile::ClassDecl>, String> {
+pub(crate) fn compile_class(definition: ClassDefinition) -> Result<ClassDeclRef, String> {
     use php_ast::{Member, StmtKind};
     fn only_declarations(statements: &[php_ast::Stmt]) -> bool {
         statements.iter().all(|statement| match &statement.kind {
@@ -121,7 +120,7 @@ pub(crate) fn compile_class(
         method.line_end = 0;
     }
     class.flags |= crate::class::cflags::INTERNAL;
-    Ok(Rc::new(class))
+    Ok(ClassDeclRef::new(class))
 }
 
 #[derive(Clone, Copy, Debug)]

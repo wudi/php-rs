@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{CaseDecl, ClassDecl, CompiledFile, ConstDecl, PropDecl, TraitRule};
+use super::{CaseDecl, ClassDecl, ClassDeclRef, CompiledFile, ConstDecl, PropDecl, TraitRule};
 use crate::array::{Key, ZArray};
 use crate::constexpr::{CArrayItem, CClass, CExpr, NameAttr};
 use crate::func::{AttrDecl, Func, FuncBody, ParamInfo};
@@ -638,7 +638,7 @@ impl Freeze {
         };
         finish_node!(self, code, ptr, value)
     }
-    fn class(&mut self, c: &Rc<ClassDecl>) -> Option<Id> {
+    fn class(&mut self, c: &ClassDeclRef) -> Option<Id> {
         let ptr = begin_node!(self, classes, c);
         let value = Class {
             name: self.string(&c.name),
@@ -751,7 +751,7 @@ struct Thaw<'a> {
     arrays: Vec<Option<ArrayHandle>>,
     code: Vec<Option<OpArrayRef>>,
     functions: Vec<Option<Rc<Func>>>,
-    classes: Vec<Option<Rc<ClassDecl>>>,
+    classes: Vec<Option<ClassDeclRef>>,
 }
 
 impl Thaw<'_> {
@@ -1012,12 +1012,12 @@ impl Thaw<'_> {
         self.code[id] = Some(out.clone());
         out
     }
-    fn class(&mut self, id: Id) -> Rc<ClassDecl> {
+    fn class(&mut self, id: Id) -> ClassDeclRef {
         if let Some(c) = &self.classes[id] {
             return c.clone();
         }
         let c = &self.template.classes[id];
-        let out = Rc::new(ClassDecl {
+        let out = ClassDeclRef::new(ClassDecl {
             name: self.string(c.name),
             kind: c.kind,
             flags: c.flags,

@@ -423,7 +423,10 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
             .and_then(|owner| vm.extension_registry().find(owner.as_bytes()))
             .and_then(|definition| definition.native)
         {
-            for method in &mut Rc::make_mut(&mut declaration).methods {
+            let decl = declaration
+                .get_mut()
+                .expect("fresh native class declaration");
+            for method in &mut decl.methods {
                 if let Some(binding) =
                     module.binding(Some(definition.handlers.name), &method.name.c_str())
                 {
@@ -577,7 +580,7 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     for c in &mut d.cases {
         c.doc = c.doc.take().filter(|d| exposed_doc(d));
     }
-    let d = Rc::new(d);
+    let d = crate::compile::ClassDeclRef::new(d);
     vm.pending_builtin = builtin;
     let ce = vm.declare_class(&d, true);
     vm.pending_builtin = None;

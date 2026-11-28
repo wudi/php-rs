@@ -131,7 +131,7 @@ impl Vm<'_> {
     }
 
     /// DECLARE_CLASS: link and register a class. Returns the entry.
-    pub fn declare_class(&mut self, decl: &Rc<ClassDecl>, early: bool) -> Option<Rc<ClassEntry>> {
+    pub fn declare_class(&mut self, decl: &ClassDecl, early: bool) -> Option<Rc<ClassEntry>> {
         let lc = decl.name.to_ascii_lowercase();
         let internal = decl.flags & cflags::INTERNAL != 0;
         if self.classes.contains_key(&lc)
@@ -230,7 +230,7 @@ impl Vm<'_> {
         Some(ce)
     }
 
-    fn link_class(&mut self, decl: &Rc<ClassDecl>, early: bool) -> Option<Rc<ClassEntry>> {
+    fn link_class(&mut self, decl: &ClassDecl, early: bool) -> Option<Rc<ClassEntry>> {
         // taken first: linking may recursively load builtin parents
         let own_builtin = self.pending_builtin.take();
         let name = decl.name.clone();

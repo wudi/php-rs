@@ -22,6 +22,7 @@ use php_ast::{ClassKind, Name, NameKind, Program};
 
 use crate::constexpr::CExpr;
 use crate::func::{AttrDecl, Func};
+use crate::heap_allocation::{FixedHeader, legacy_rc_request};
 use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand, TryCatch};
 use crate::owned_vec::OwnedVec;
 use crate::types::TypeDecl;
@@ -105,6 +106,47 @@ pub struct ClassDecl {
     pub line_end: u32,
 }
 
+const CLASS_DECL_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<ClassDecl>());
+
+struct SharedClassDecl {
+    decl: ClassDecl,
+    _allocation: FixedHeader<CLASS_DECL_REQUEST>,
+}
+
+/// Shared compiler declaration with a charge that follows the last owner.
+#[derive(Clone)]
+#[repr(transparent)]
+pub struct ClassDeclRef(Rc<SharedClassDecl>);
+
+impl ClassDeclRef {
+    pub(crate) fn new(decl: ClassDecl) -> Self {
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
+        Self(Rc::new(SharedClassDecl {
+            decl,
+            _allocation: allocation,
+        }))
+    }
+
+    pub(crate) fn get_mut(&mut self) -> Option<&mut ClassDecl> {
+        Rc::get_mut(&mut self.0).map(|owner| &mut owner.decl)
+    }
+}
+
+impl std::ops::Deref for ClassDeclRef {
+    type Target = ClassDecl;
+
+    fn deref(&self) -> &ClassDecl {
+        &self.0.decl
+    }
+}
+
+impl std::fmt::Debug for ClassDeclRef {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, fmt)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum TraitRule {
     /// `T::m insteadof A, B`
@@ -160,7 +202,7 @@ pub struct CompiledFile {
     /// top-level functions declared before execution (early binding)
     pub functions: Vec<Rc<Func>>,
     /// top-level classes declared before execution
-    pub classes: Vec<Rc<ClassDecl>>,
+    pub classes: Vec<ClassDeclRef>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -269,7 +311,7 @@ pub(crate) struct FnCtx {
     /// as their `cexprs` entry
     pub const_attrs: Vec<Vec<crate::func::AttrDecl>>,
     pub funcs: Vec<Rc<Func>>,
-    pub classes: Vec<Rc<ClassDecl>>,
+    pub classes: Vec<ClassDeclRef>,
     pub is_generator: bool,
     pub returns_ref: bool,
     pub has_return_type: bool,
@@ -357,11 +399,11 @@ pub struct Compiler<'e> {
     pub(crate) line: u32,
     pub(crate) strict_types: bool,
     pub(crate) hoisted_fns: Vec<Rc<Func>>,
-    pub(crate) hoisted_classes: Vec<Rc<ClassDecl>>,
+    pub(crate) hoisted_classes: Vec<ClassDeclRef>,
     /// lowercase names of classes early-bound in this compilation
     pub(crate) bound_classes: Vec<Vec<u8>>,
     /// early-bound declarations by lowercase name, for `zend_can_early_bind`
-    pub(crate) known_classes: HashMap<Vec<u8>, Rc<ClassDecl>>,
+    pub(crate) known_classes: HashMap<Vec<u8>, ClassDeclRef>,
     /// lowercase name and line of each top-level function early-bound here
     pub(crate) declared_fns: Vec<(Vec<u8>, u32)>,
     pub(crate) halt_offset: Option<usize>,

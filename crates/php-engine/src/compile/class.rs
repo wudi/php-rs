@@ -11,8 +11,8 @@ use php_ast::{
 use super::expr::{BIND_IMPLICIT, BIND_REF};
 use super::walk;
 use super::{
-    CResult, CaseDecl, ClassCtx, ClassDecl, Compiler, ConstDecl, FnCtx, FnKind, LoopVar, PropDecl,
-    SEEN_CLASS, SEEN_FUNCTION, TraitRule, err, throw_err,
+    CResult, CaseDecl, ClassCtx, ClassDecl, ClassDeclRef, Compiler, ConstDecl, FnCtx, FnKind,
+    LoopVar, PropDecl, SEEN_CLASS, SEEN_FUNCTION, TraitRule, err, throw_err,
 };
 use crate::builtins::reflection::{target, target_names};
 use crate::class::cflags;
@@ -2511,7 +2511,7 @@ impl<'e> Compiler<'e> {
         self.cur_class_props = saved_props;
         let (consts, props, methods, cases, traits, trait_rules) = r?;
 
-        let decl = Rc::new(ClassDecl {
+        let decl = ClassDeclRef::new(ClassDecl {
             name: name.clone(),
             kind: c.kind,
             flags,

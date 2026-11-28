@@ -231,6 +231,15 @@ impl Drop for Allocation {
     }
 }
 
+/// Original allocation request for the reference counters and inline payload.
+pub(crate) const fn legacy_rc_request(payload: std::alloc::Layout) -> usize {
+    let counters = std::alloc::Layout::new::<[usize; 2]>();
+    let Ok((allocation, _)) = counters.extend(payload) else {
+        panic!("Shared allocation layout overflow");
+    };
+    allocation.pad_to_align().size()
+}
+
 /// A fixed small header, separate from the replaceable PHP payload it owns.
 pub(crate) struct FixedHeader<const REQUEST: usize>(BufferAllocation);
 
