@@ -1,10 +1,12 @@
 //! PHP resources (`zend_resource`): streams and processes.
 
+#![deny(unsafe_code)]
+
 use std::cell::RefCell;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
 use std::rc::Rc;
 
+use crate::byte_buffer::ByteBuffer;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
 
@@ -84,6 +86,7 @@ impl PopenFp {
         if fp.is_null() {
             return -1;
         }
+        #[allow(unsafe_code)] // Close the foreign FILE exactly once.
         let st = unsafe { libc::pclose(fp) };
         if libc::WIFEXITED(st) {
             libc::WEXITSTATUS(st) as i64
@@ -251,6 +254,23 @@ pub struct Stream {
 /// which is also the size an OS-level read failure reports.
 pub const CHUNK_SIZE: usize = 8192;
 
+fn read_plain_file(
+    file: &mut std::fs::File,
+    vm: &mut Vm,
+    buffer: &mut [u8],
+) -> std::io::Result<usize> {
+    let limit = if cfg!(target_vendor = "apple") {
+        libc::c_int::MAX as usize
+    } else {
+        libc::ssize_t::MAX as usize
+    };
+    let capacity = buffer.len().min(limit);
+    let count = file.read(&mut buffer[..capacity])?;
+    // plain_wrapper.c:502: a plain-file read clears the stat cache.
+    vm.ext.stat_cache.clear();
+    Ok(count)
+}
+
 impl Stream {
     pub fn unread_bytes(&self) -> i64 {
         self.writepos as i64 - self.readpos as i64
@@ -316,32 +336,15 @@ impl Stream {
             }
         }
         if let StreamData::File(file) = &mut self.data {
-            let mut bytes = Vec::<u8>::with_capacity(n);
-            // Match File::read's limit on platforms that reject larger reads.
-            let limit = if cfg!(target_vendor = "apple") {
-                libc::c_int::MAX as usize
-            } else {
-                libc::ssize_t::MAX as usize
-            };
-            // SAFETY: the buffer owns n writable bytes. read(2) initializes only the
-            // returned byte count, which we expose after checking for errors.
-            let count =
-                unsafe { libc::read(file.as_raw_fd(), bytes.as_mut_ptr().cast(), n.min(limit)) };
-            if count < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // plain_wrapper.c:502: a plain-file read clears the stat cache
-            vm.ext.stat_cache.clear();
-            let count = count as usize;
+            let mut bytes = vec![0; n];
+            let count = read_plain_file(file, vm, &mut bytes)?;
             if count == 0 {
                 self.eof = true;
             } else {
-                // SAFETY: a successful read initialized these bytes.
-                unsafe { bytes.set_len(count) };
                 self.pending_read = Some(if count == n {
                     bytes
                 } else {
-                    bytes.as_slice().to_vec()
+                    bytes[..count].to_vec()
                 });
             }
             return Ok(count);
@@ -498,23 +501,7 @@ impl Stream {
                 let got = match self.ops_read(want, vm) {
                     Ok(k) => k,
                     Err(e) => {
-                        // plain_wrapper.c:466: the notice quotes the count the
-                        // read op was given, which here is the caller's size
-                        let code = e.raw_os_error().unwrap_or(0);
-                        if code != libc::EINTR
-                            && code != libc::EAGAIN
-                            && code != libc::EWOULDBLOCK
-                            && !suppress_read_notice(&self.data)
-                        {
-                            let fname = vm.current_function_name();
-                            vm.notice(format!(
-                                "{fname}(): Read of {want} bytes failed with errno={code} {}",
-                                super::builtins::streams::os_error_text(code)
-                            ));
-                        }
-                        if code != libc::EBADF && !self.data.is_gzip() {
-                            self.eof = true;
-                        }
+                        self.note_direct_read_error(vm, want, &e);
                         return Err(e);
                     }
                 };
@@ -849,6 +836,59 @@ impl Stream {
     /// Read up to `n` bytes. Returns None on a hard error.
     pub fn read_some(&mut self, n: usize, vm: &mut Vm) -> Option<Vec<u8>> {
         self.read_impl(n.max(1), vm).ok()
+    }
+
+    /// Like `read_some`, with explicit ownership for direct plain-file reads.
+    pub(crate) fn read_some_owned(&mut self, n: usize, vm: &mut Vm) -> Option<ByteBuffer> {
+        if self.direct_read()
+            && self.read_filters.is_empty()
+            && self.writepos == self.readpos
+            && self.pending_read.is_none()
+            && self.wrapper_type == Some("plainfile")
+            && let StreamData::File(file) = &mut self.data
+        {
+            let n = n.max(1);
+            let mut bytes = ByteBuffer::zeroed(n);
+            let count = match read_plain_file(file, vm, &mut bytes) {
+                Ok(count) => count,
+                Err(error) => {
+                    drop(bytes);
+                    self.note_direct_read_error(vm, n, &error);
+                    return None;
+                }
+            };
+            let chunk = if count == n {
+                bytes
+            } else if count == 0 {
+                self.eof = true;
+                ByteBuffer::new()
+            } else {
+                ByteBuffer::from_slice(&bytes[..count])
+            };
+            self.position = self.position.saturating_add(count as i64);
+            return Some(chunk);
+        }
+        self.read_some(n, vm).map(ByteBuffer::from)
+    }
+
+    fn note_direct_read_error(&mut self, vm: &mut Vm, want: usize, e: &std::io::Error) {
+        // plain_wrapper.c:466: the notice quotes the count the
+        // read op was given, which here is the caller's size
+        let code = e.raw_os_error().unwrap_or(0);
+        if code != libc::EINTR
+            && code != libc::EAGAIN
+            && code != libc::EWOULDBLOCK
+            && !suppress_read_notice(&self.data)
+        {
+            let fname = vm.current_function_name();
+            vm.notice(format!(
+                "{fname}(): Read of {want} bytes failed with errno={code} {}",
+                super::builtins::streams::os_error_text(code)
+            ));
+        }
+        if code != libc::EBADF && !self.data.is_gzip() {
+            self.eof = true;
+        }
     }
 
     /// Read exactly up to `n` bytes, looping like `fread`.

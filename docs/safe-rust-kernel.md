@@ -5608,6 +5608,25 @@ The six pinned OOM comparisons for these paths pass on optimized macOS with
 and without interception. The experimental build also retains the exact
 DOM, 13 URL/output and two-fatal shutdown comparisons. The ordinary
 source and executable are restored. All 353 macOS heap-shadow tests pass.
+The workspace run passed 1,046 tests with two configured ignores. Across
+2,244 pinned closure, static-variable, reflection, SPL and string PHPTs,
+2,243 verdicts matched checkpoint 82. The only difference was `str_shuffle`,
+which compares independently randomized output. All 1,142 local CLI cases
+and 284 cross-request HTTP responses match the reference on macOS.
+
+Checkpoint 84 moves ordinary file reads to `File::read` on an initialized
+slice. Full reads keep their allocation and short reads copy their exact
+length, preserving the existing stream positions, EOF handling, platform
+size limits and error notices. `file_get_contents` carries the read buffer
+through to the returned PHP string. The plain-file path reports the allocation
+directly to the heap model. Filter and wrapper callbacks retain their existing
+read path and callback order. The pinned `oom_file_get_contents` fixture now
+reports the 12,599,296-byte request and exits 255 with or without the allocator
+observer. Checkpoint 83 without interception returned the full file and exited
+0 on this fixture. Six focused stream comparisons match the reference, covering
+lengths, read errors, wrapper callbacks, filters and the stat cache.
+The resource module now denies `unsafe`; its `pclose` call is scoped to that
+foreign handle operation. All 353 macOS heap-shadow tests pass.
 
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned

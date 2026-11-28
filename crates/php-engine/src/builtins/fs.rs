@@ -7,6 +7,7 @@ use std::os::unix::fs::MetadataExt;
 
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
+use crate::byte_buffer::ByteBuffer;
 use crate::func::BuiltinFn;
 use crate::resource::{ResourceKind, Stream, StreamData, make_resource, stream_of};
 use crate::vm::Vm;
@@ -593,9 +594,9 @@ fn file_get_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
-fn finish_read(vm: &mut Vm, read: Result<Vec<u8>, ()>, offset: i64) -> Zval {
+fn finish_read(vm: &mut Vm, read: Result<ByteBuffer, ()>, offset: i64) -> Zval {
     match read {
-        Ok(buf) => Zval::Str(ZStr::new(buf)),
+        Ok(buf) => Zval::Str(ZStr::from_buffer(buf)),
         Err(()) => {
             vm.warn(format!(
                 "file_get_contents(): Failed to seek to position {offset} in the stream"
@@ -607,7 +608,12 @@ fn finish_read(vm: &mut Vm, read: Result<Vec<u8>, ()>, offset: i64) -> Zval {
 
 /// The seek and read loop `file_get_contents` runs once the stream is open.
 /// `Err(())` is a failed seek, which the caller warns about after closing.
-fn read_body(vm: &mut Vm, s: &mut Stream, offset: i64, length: Option<u64>) -> Result<Vec<u8>, ()> {
+fn read_body(
+    vm: &mut Vm,
+    s: &mut Stream,
+    offset: i64,
+    length: Option<u64>,
+) -> Result<ByteBuffer, ()> {
     if offset != 0 {
         let whence = if offset > 0 { 0 } else { 2 };
         if !s.seek_sync(offset, whence, vm) {
@@ -620,7 +626,7 @@ fn read_body(vm: &mut Vm, s: &mut Stream, offset: i64, length: Option<u64>) -> R
     const CHUNK_SIZE: u64 = 8192;
     let max = length.unwrap_or(u64::MAX);
     if max == 0 {
-        return Ok(Vec::new());
+        return Ok(ByteBuffer::new());
     }
     // _php_stream_copy_to_mem fills the available space before growing it.
     // In particular, a short read leaves only the remaining room for the
@@ -638,12 +644,12 @@ fn read_body(vm: &mut Vm, s: &mut Stream, offset: i64, length: Option<u64>) -> R
             })
             .min(max)
     };
-    let mut buf = Vec::new();
+    let mut buf = ByteBuffer::new();
     // streams.c copy_to_mem: a failed read ends the copy. The notice quotes
     // the size of that one request, so a short success must not shrink it.
     let mut asked = (capacity - buf.len() as u64).min(usize::MAX as u64) as usize;
     while (buf.len() as u64) < max && (!small_limit || !s.eof(vm)) {
-        match s.read_some(asked, vm) {
+        match s.read_some_owned(asked, vm) {
             Some(b) if b.is_empty() => break,
             Some(b) => {
                 let n = b.len();

@@ -32,6 +32,23 @@ impl ByteBuffer {
         buffer
     }
 
+    pub(crate) fn zeroed(len: usize) -> Self {
+        if len == 0 {
+            return Self::new();
+        }
+        if len > isize::MAX as usize {
+            // Keep Vec's overflow error outside the next-allocation scope.
+            return vec![0; len].into();
+        }
+        let allocation = BufferAllocation::new();
+        let bytes = {
+            let _physical = allocation.physical_scope();
+            vec![0; len]
+        };
+        allocation.changed(0, 0, bytes.as_ptr() as usize, bytes.capacity());
+        Self { bytes, allocation }
+    }
+
     /// A raw emalloc payload, without a zend_string header. Allocation kind
     /// belongs to this buffer rather than the next unrelated Rust allocation.
     pub(crate) fn with_raw_capacity(capacity: usize) -> Self {
