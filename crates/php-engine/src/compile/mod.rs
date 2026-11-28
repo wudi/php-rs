@@ -22,7 +22,7 @@ use php_ast::{ClassKind, Name, NameKind, Program};
 
 use crate::constexpr::CExpr;
 use crate::func::{AttrDecl, Func};
-use crate::opcode::{Op, OpArray, Opcode, Operand, TryCatch};
+use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand, TryCatch};
 use crate::types::TypeDecl;
 use crate::zval::{ZStr, Zval};
 
@@ -155,7 +155,7 @@ pub struct CaseDecl {
 
 /// Result of compiling a file.
 pub struct CompiledFile {
-    pub main: Rc<OpArray>,
+    pub main: OpArrayRef,
     /// top-level functions declared before execution (early binding)
     pub functions: Vec<Rc<Func>>,
     /// top-level classes declared before execution
@@ -550,7 +550,7 @@ impl<'e> Compiler<'e> {
         oa.halt_offset = self.halt_offset;
         Ok((
             CompiledFile {
-                main: Rc::new(oa),
+                main: OpArrayRef::new(oa),
                 functions: std::mem::take(&mut self.hoisted_fns),
                 classes: std::mem::take(&mut self.hoisted_classes),
             },

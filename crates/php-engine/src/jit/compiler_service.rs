@@ -6,7 +6,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 
@@ -16,7 +15,7 @@ use cranelift_jit::JITModule;
 
 use super::analyze::{FuncPlan, LoopPlan};
 use super::{CompiledFunc, CompiledLoop, build_jit_module, lower};
-use crate::opcode::{Op, OpArray, Opcode, Operand};
+use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand};
 use crate::zval::{StringHandle, ZStr, Zval};
 
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -105,8 +104,8 @@ impl CodeSnapshot {
         })
     }
 
-    fn into_local(self) -> Rc<OpArray> {
-        Rc::new(OpArray {
+    fn into_local(self) -> OpArrayRef {
+        OpArrayRef::new(OpArray {
             ops: self.ops,
             literals: self
                 .literals
@@ -297,7 +296,7 @@ impl CompilerService {
         let code = CodeSnapshot::new(oa, Some(&plan.reachable), &mut remaining)?;
         let plan = plan
             .clone()
-            .try_map_code(&mut |oa: Rc<OpArray>| {
+            .try_map_code(&mut |oa: OpArrayRef| {
                 CodeSnapshot::new(&oa, None, &mut remaining).ok_or(())
             })
             .ok()?;
@@ -317,7 +316,7 @@ impl CompilerService {
         let code = CodeSnapshot::new(oa, Some(&plan.reachable), &mut remaining)?;
         let plan = plan
             .clone()
-            .try_map_code(&mut |oa: Rc<OpArray>| {
+            .try_map_code(&mut |oa: OpArrayRef| {
                 CodeSnapshot::new(&oa, None, &mut remaining).ok_or(())
             })
             .ok()?;

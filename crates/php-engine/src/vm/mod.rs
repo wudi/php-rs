@@ -36,7 +36,7 @@ use crate::array::ZArray;
 use crate::class::ClassEntry;
 use crate::func::{Func, FuncBody};
 use crate::object::ZObj;
-use crate::opcode::{OpArray, Operand};
+use crate::opcode::{OpArrayRef, Operand};
 use crate::value_buffer::ValueBuffer;
 use crate::zval::{ZRef, ZStr, Zval};
 
@@ -185,7 +185,7 @@ fn lowercase_lookup_name<'a>(name: &[u8], buffer: &'a mut [u8]) -> std::borrow::
 #[derive(Clone)]
 pub struct Frame {
     pub func: Rc<Func>,
-    pub oa: Option<Rc<OpArray>>,
+    pub oa: Option<OpArrayRef>,
     pub ip: u32,
     pub slots: crate::value_buffer::ValueBuffer,
     pub this: Option<ZObj>,
@@ -226,7 +226,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn new(func: Rc<Func>, oa: Option<Rc<OpArray>>) -> Frame {
+    pub fn new(func: Rc<Func>, oa: Option<OpArrayRef>) -> Frame {
         let n = oa.as_ref().map(|o| o.num_slots as usize).unwrap_or(0);
         Self::with_slots(func, oa, crate::value_buffer::ValueBuffer::undef(n))
     }
@@ -234,7 +234,7 @@ impl Frame {
     /// Construct a frame around already initialized, exclusively owned slots.
     pub(crate) fn with_slots(
         func: Rc<Func>,
-        oa: Option<Rc<OpArray>>,
+        oa: Option<OpArrayRef>,
         slots: crate::value_buffer::ValueBuffer,
     ) -> Frame {
         debug_assert_eq!(slots.len(), oa.as_ref().map_or(0, |o| o.num_slots as usize));

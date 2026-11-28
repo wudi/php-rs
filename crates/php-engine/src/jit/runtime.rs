@@ -6,7 +6,7 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 
 use crate::func::{Func, acc};
-use crate::opcode::{OpArray, Operand};
+use crate::opcode::{OpArrayRef, Operand};
 use crate::vm::iter::FeIter;
 use crate::vm::{Call, Frame, Vm, fflags};
 use crate::zval::{ZStr, Zval};
@@ -62,7 +62,7 @@ impl Vm<'_> {
     pub(crate) fn try_jit_loop(
         &mut self,
         fi: usize,
-        oa: &Rc<OpArray>,
+        oa: &OpArrayRef,
         header_ip: usize,
         backedge_ip: usize,
     ) -> bool {
@@ -482,7 +482,7 @@ impl Vm<'_> {
         unused: bool,
         nested: bool,
         func: &Rc<Func>,
-        oa: &Rc<OpArray>,
+        oa: &OpArrayRef,
         call: &mut Call,
     ) -> Option<Option<Zval>> {
         if call.is_ctor

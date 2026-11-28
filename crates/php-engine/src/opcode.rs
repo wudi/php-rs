@@ -5,6 +5,7 @@
 use std::rc::Rc;
 
 use crate::constexpr::CExpr;
+use crate::heap_allocation::FixedHeader;
 use crate::zval::{ZStr, Zval};
 
 /// An instruction operand. `Tmp` indexes the frame slot array directly
@@ -382,14 +383,11 @@ pub struct OpArray {
     /// CV slots naming superglobals ($_GET, $_SERVER, ...): bound to the
     /// global symbol table on function entry
     pub auto_globals: Vec<u32>,
-    /// Monomorphic per-opcode runtime inline cache (`RUN_TIME_CACHE`).
-    pub op_cache: Vec<std::cell::RefCell<OpCache>>,
-    /// Flat 16-byte `#[repr(C)]` monomorphic property cache mirrored from `op_cache`
-    /// so Tier-11 Hybrid JIT can load/store scalar properties with zero `RefCell` borrow.
-    pub fast_prop_cache: Vec<std::cell::Cell<FastPropSlot>>,
-    /// Set whenever any slot in `op_cache` becomes populated so shared preloaded
-    /// `OpArray`s can clear stale request-scoped entries in O(1) when untouched.
-    pub op_cache_dirty: std::cell::Cell<bool>,
+    /// `ZEND_INIT_FCALL` runtime cache, per op index
+    pub fn_cache: Vec<std::cell::RefCell<Option<Rc<crate::func::Func>>>>,
+    /// Set whenever any slot in `fn_cache` becomes populated so shared preloaded
+    /// `OpArray`s can clear stale request-scoped `Rc<Func>` entries in O(1) when untouched.
+    pub fn_cache_dirty: std::cell::Cell<bool>,
     /// The op that last writes each TMP slot. Zend's `live_range` is derived
     /// from the last write the same way.
     pub tmp_def: std::collections::HashMap<u32, usize>,
@@ -400,556 +398,69 @@ pub struct OpArray {
     /// Per-OpArray Tier-1 Cranelift JIT cache (runtime-only, not serialized).
     #[cfg(feature = "jit")]
     pub jit: std::cell::RefCell<crate::jit::OpArrayJit>,
-    /// Zero-`RefCell` fast JIT dispatch hints (`JIT_NO_TIER1`).
-    #[cfg(feature = "jit")]
-    pub jit_flags: std::cell::Cell<u8>,
-    /// Zero-`RefCell` Tier-11 Hybrid entry pointer (`0` = unprofiled, `1` = unsupported,
-    /// `> 1` = `HybridEntryFn` valid for `hybrid_fast_gen`).
-    #[cfg(feature = "jit")]
-    pub hybrid_fast_fn: std::cell::Cell<usize>,
-    /// `PROCESS_JIT` generation ID matching `hybrid_fast_fn` (`0` when unset/local).
-    #[cfg(feature = "jit")]
-    pub hybrid_fast_gen: std::cell::Cell<u64>,
-    /// Pre-classified tiny pure body eligible for zero-frame execution inside `Vm::do_call`.
-    pub fast_body: FastBody,
 }
 
-/// `OpArray::jit_flags` bit: this `OpArray` can never compile in Tier-1..10 unboxed JIT,
-/// so `do_call` skips `try_jit_function` in a single byte load without borrowing `oa.jit`.
-#[cfg(feature = "jit")]
-pub const JIT_NO_TIER1: u8 = 1 << 0;
-
-/// Compute initial compile-time `OpArray::jit_flags` (`JIT_NO_TIER1` when the body
-/// contains opcodes or metadata Tier-1..10 `analyze_function` can never support).
-#[cfg(feature = "jit")]
-pub fn compute_static_jit_flags(
-    ops: &[Op],
-    try_catch: &[TryCatch],
-    statics: &[StaticVarDecl],
-    auto_globals: &[u32],
-    is_generator: bool,
-) -> u8 {
-    if is_generator
-        || !try_catch.is_empty()
-        || !statics.is_empty()
-        || !auto_globals.is_empty()
-        || ops.is_empty()
-        || ops.len() > 256
-    {
-        return JIT_NO_TIER1;
-    }
-    for op in ops {
-        use Opcode::*;
-        if matches!(
-            op.code,
-            New | DeclareClass
-                | DeclareAnonClass
-                | DeclareFunction
-                | DeclareLambdaFunction
-                | DeclareConst
-                | IncludeOrEval
-                | Yield
-                | YieldFrom
-                | Echo
-                | Exit
-                | Throw
-                | InitStaticMethodCall
-                | InitDynamicCall
-                | InitUserCall
-                | BindStatic
-                | BindGlobal
-                | AssignRef
-                | MakeRef
-                | UnsetDim
-                | UnsetObj
-                | SendUnpack
-                | SendArray
-                | BeginSilence
-                | FetchStaticPropR
-                | FetchStaticPropIs
-                | FetchStaticPropFuncArg
-                | AssignStaticProp
-                | AssignStaticPropOp
-                | Clone
-        ) {
-            return JIT_NO_TIER1;
-        }
-    }
-    0
-}
-
-/// Flat 16-byte `#[repr(C)]` monomorphic property inline cache read directly by
-/// Tier-11 Hybrid JIT machine code with zero `RefCell` borrow and zero C-ABI calls.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct FastPropSlot {
-    /// Expected `ClassEntry::id` (`u32::MAX` = empty/unpopulated).
-    pub ce_id: u32,
-    /// Expected `Frame::scope` `ClassId` (`u32::MAX` = global/no class scope).
-    pub scope_id: u32,
-    /// Declared property slot index into `ZObject::props`.
-    pub slot: u32,
-    /// Bitmask of `ztag` values (`1 << ztag::*`) unconditionally accepted for direct
-    /// scalar `AssignObj` (`0` = slow-path write).
-    pub write_tag_mask: u32,
-}
-
-impl Default for FastPropSlot {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::EMPTY
-    }
-}
-
-impl FastPropSlot {
-    pub const EMPTY: Self = Self {
-        ce_id: u32::MAX,
-        scope_id: u32::MAX,
-        slot: 0,
-        write_tag_mask: 0,
+// Rc allocates its strong and weak counters before the inline payload.
+const OP_ARRAY_REQUEST: usize = {
+    let header = std::alloc::Layout::new::<[usize; 2]>();
+    let payload = std::alloc::Layout::new::<OpArray>();
+    let Ok((layout, _)) = header.extend(payload) else {
+        panic!("OpArray allocation layout overflow");
     };
-    /// Sentinel stored in `ce_id` on `InitNsFcallByName` opcodes once `op_init_fcall`
-    /// resolves the unqualified namespaced call to a global builtin function.
-    pub const NS_GLOBAL_BUILTIN: u32 = u32::MAX - 1;
+    layout.pad_to_align().size()
+};
+
+struct SharedOpArray {
+    payload: OpArray,
+    _allocation: FixedHeader<OP_ARRAY_REQUEST>,
 }
 
-/// Value source for a `FastBody` parameter or literal operand.
-#[derive(Clone, Copy, Debug)]
-pub enum FastSrc {
-    Param(u8),
-    Lit(u32),
-}
+/// Shared compiled code with request accounting for the inline OpArray.
+#[derive(Clone)]
+#[repr(transparent)]
+pub struct OpArrayRef(Rc<SharedOpArray>);
 
-/// Parameter default shape for `FastBody` prefix `Recv` / `RecvInit` ops.
-#[derive(Clone, Copy, Debug)]
-pub enum FastParam {
-    Required,
-    Lit(u32),
-}
+impl OpArrayRef {
+    pub fn new(payload: OpArray) -> Self {
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
+        Self(Rc::new(SharedOpArray {
+            payload,
+            _allocation: allocation,
+        }))
+    }
 
-/// Pre-classified tiny pure user-function body eligible for zero-frame execution
-/// directly inside `Vm::do_call` (zero `Frame` push/pop, zero `run_ops` / Hybrid JIT exit).
-#[derive(Clone, Debug, Default)]
-pub enum FastBody {
-    #[default]
-    None,
-    /// `return <const>;` (or `return;` / `{}` when `lit` is `None`)
-    ConstRet { lit: Option<u32> },
-    /// `return $this;`
-    ThisRet,
-    /// `return $arg0;`
-    ParamRet { param: FastParam },
-    /// `return $this->prop;`
-    PropGet { prop_op: usize },
-    /// `return !$this->prop;`
-    PropNot { prop_op: usize },
-    /// `return $this->prop === <const>;` / `return $this->prop !== <const>;`
-    PropCmpConst {
-        prop_op: usize,
-        lit: u32,
-        invert: bool,
-    },
-    /// `return isset($this->prop);` / `return empty($this->prop);`
-    PropIsSet { prop_op: usize, is_empty: bool },
-    /// `return $this->prop[$key];`
-    PropDimGet {
-        prop_op: usize,
-        key: FastSrc,
-        is_mode: bool,
-        params: smallvec::SmallVec<[FastParam; 2]>,
-    },
-    /// `return $this->prop[$key] ?? $default;`
-    PropDimCoalesce {
-        prop_op: usize,
-        key: FastSrc,
-        default: FastSrc,
-        params: smallvec::SmallVec<[FastParam; 2]>,
-    },
-    /// `return isset($this->prop[$key]);` / `return empty($this->prop[$key]);`
-    PropDimIsSet {
-        prop_op: usize,
-        key: FastSrc,
-        is_empty: bool,
-        params: smallvec::SmallVec<[FastParam; 2]>,
-    },
-    /// 1..=6 `$this->prop = $param | <const>;` assignments (setters, fluent setters, DTO ctors)
-    PropAssigns {
-        params: smallvec::SmallVec<[FastParam; 6]>,
-        assigns: smallvec::SmallVec<[(usize, FastSrc); 6]>,
-        ret_this: bool,
-    },
-}
+    pub fn as_ptr(&self) -> *const OpArray {
+        std::ptr::from_ref(&self.0.payload)
+    }
 
-impl FastBody {
-    /// Classify an `OpArray`'s bytecode once at compile/instantiation time.
-    pub fn detect(
-        ops: &[Op],
-        literals: &[Zval],
-        try_catch: &[TryCatch],
-        statics: &[StaticVarDecl],
-        auto_globals: &[u32],
-        is_generator: bool,
-    ) -> Self {
-        if is_generator
-            || !try_catch.is_empty()
-            || !statics.is_empty()
-            || !auto_globals.is_empty()
-            || ops.is_empty()
-            || ops.len() > 24
-        {
-            return FastBody::None;
-        }
-        // Helper: check if `ops[pos..]` returns `val` (with optional `VerifyReturnType`).
-        let matches_return = |pos: usize, val: Operand| -> bool {
-            let Some(op) = ops.get(pos) else {
-                return false;
-            };
-            if op.code == Opcode::Return && op.op1 == val {
-                return true;
-            }
-            if op.code == Opcode::VerifyReturnType
-                && op.op1 == val
-                && let Operand::Tmp(vt) = op.result
-                && let Some(ret) = ops.get(pos + 1)
-                && ret.code == Opcode::Return
-                && ret.op1 == Operand::Tmp(vt)
-            {
-                return true;
-            }
-            false
-        };
+    pub fn ptr_eq(left: &Self, right: &Self) -> bool {
+        Rc::ptr_eq(&left.0, &right.0)
+    }
 
-        // 1. Scan prefix `Recv` / `RecvInit` opcodes.
-        let mut params = smallvec::SmallVec::<[FastParam; 6]>::new();
-        let mut p = 0usize;
-        while p < ops.len() {
-            let op = &ops[p];
-            match op.code {
-                Opcode::Recv => {
-                    let expected = params.len() as u32;
-                    if let Operand::Const(li) = op.op1
-                        && matches!(literals.get(li as usize), Some(Zval::Long(n)) if *n == (expected as i64 + 1))
-                        && op.result == Operand::Cv(expected)
-                        && params.len() < 6
-                    {
-                        params.push(FastParam::Required);
-                        p += 1;
-                    } else {
-                        return FastBody::None;
-                    }
-                }
-                Opcode::RecvInit => {
-                    let expected = params.len() as u32;
-                    if let Operand::Const(li) = op.op1
-                        && matches!(literals.get(li as usize), Some(Zval::Long(n)) if *n == (expected as i64 + 1))
-                        && let Operand::Const(def_lit) = op.op2
-                        && op.result == Operand::Cv(expected)
-                        && params.len() < 6
-                    {
-                        params.push(FastParam::Lit(def_lit));
-                        p += 1;
-                    } else {
-                        return FastBody::None;
-                    }
-                }
-                Opcode::RecvVariadic => return FastBody::None,
-                _ => break,
-            }
-        }
-        if p >= ops.len() {
-            return FastBody::None;
-        }
-
-        let to_src = |o: Operand, nparams: usize| -> Option<FastSrc> {
-            match o {
-                Operand::Cv(ci) if (ci as usize) < nparams => Some(FastSrc::Param(ci as u8)),
-                Operand::Const(li) => Some(FastSrc::Lit(li)),
-                _ => None,
-            }
-        };
-
-        // 2. Zero-parameter patterns.
-        if params.is_empty() {
-            let op0 = &ops[p];
-            // 2a. `return <const>;` or empty `return;`
-            if op0.code == Opcode::Return {
-                return match op0.op1 {
-                    Operand::Const(li) => FastBody::ConstRet { lit: Some(li) },
-                    Operand::Unused => FastBody::ConstRet { lit: None },
-                    _ => FastBody::None,
-                };
-            }
-            if op0.code == Opcode::VerifyReturnType
-                && let Operand::Const(li) = op0.op1
-                && let Operand::Tmp(vt) = op0.result
-                && ops
-                    .get(p + 1)
-                    .is_some_and(|r| r.code == Opcode::Return && r.op1 == Operand::Tmp(vt))
-            {
-                return FastBody::ConstRet { lit: Some(li) };
-            }
-            // 2b. `return $this;`
-            if op0.code == Opcode::FetchThis
-                && let Operand::Tmp(t) = op0.result
-                && matches_return(p + 1, Operand::Tmp(t))
-            {
-                return FastBody::ThisRet;
-            }
-            // 2c. `return isset($this->p);` / `return empty($this->p);`
-            if op0.code == Opcode::IssetIsEmptyPropObj
-                && op0.op1 == Operand::Unused
-                && matches!(op0.op2, Operand::Const(_))
-                && let Operand::Tmp(t) = op0.result
-            {
-                let mut cur = p + 1;
-                let mut cur_t = t;
-                if let Some(qm) = ops.get(cur)
-                    && qm.code == Opcode::QmAssign
-                    && qm.op1 == Operand::Tmp(cur_t)
-                    && let Operand::Tmp(nt) = qm.result
-                {
-                    cur += 1;
-                    cur_t = nt;
-                }
-                if matches_return(cur, Operand::Tmp(cur_t)) {
-                    return FastBody::PropIsSet {
-                        prop_op: p,
-                        is_empty: (op0.ext & 1) != 0,
-                    };
-                }
-            }
-            // 2d. `$this->p` getters / predicates
-            if op0.code == Opcode::FetchObjR
-                && op0.op1 == Operand::Unused
-                && matches!(op0.op2, Operand::Const(_))
-                && let Operand::Tmp(t0) = op0.result
-            {
-                if matches_return(p + 1, Operand::Tmp(t0)) {
-                    return FastBody::PropGet { prop_op: p };
-                }
-                if let Some(op1) = ops.get(p + 1) {
-                    if op1.code == Opcode::BoolNot
-                        && op1.op1 == Operand::Tmp(t0)
-                        && let Operand::Tmp(t1) = op1.result
-                        && matches_return(p + 2, Operand::Tmp(t1))
-                    {
-                        return FastBody::PropNot { prop_op: p };
-                    }
-                    if matches!(op1.code, Opcode::IsIdentical | Opcode::IsNotIdentical)
-                        && let Operand::Tmp(t1) = op1.result
-                        && matches_return(p + 2, Operand::Tmp(t1))
-                    {
-                        let lit = if op1.op1 == Operand::Tmp(t0)
-                            && let Operand::Const(li) = op1.op2
-                        {
-                            Some(li)
-                        } else if op1.op2 == Operand::Tmp(t0)
-                            && let Operand::Const(li) = op1.op1
-                        {
-                            Some(li)
-                        } else {
-                            None
-                        };
-                        if let Some(li) = lit {
-                            return FastBody::PropCmpConst {
-                                prop_op: p,
-                                lit: li,
-                                invert: op1.code == Opcode::IsNotIdentical,
-                            };
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Single-parameter passthrough `return $arg0;`.
-        if params.len() == 1 && matches_return(p, Operand::Cv(0)) {
-            return FastBody::ParamRet { param: params[0] };
-        }
-
-        // 4. `$this->prop[$key]` read / coalesce / isset (0..=2 params).
-        if params.len() <= 2
-            && ops[p].code == Opcode::FetchObjR
-            && ops[p].op1 == Operand::Unused
-            && matches!(ops[p].op2, Operand::Const(_))
-            && let Operand::Tmp(t0) = ops[p].result
-            && let Some(op1) = ops.get(p + 1)
-        {
-            if matches!(op1.code, Opcode::FetchDimR | Opcode::FetchDimIs)
-                && op1.op1 == Operand::Tmp(t0)
-                && let Some(key) = to_src(op1.op2, params.len())
-                && let Operand::Tmp(t1) = op1.result
-            {
-                let mut sp = smallvec::SmallVec::<[FastParam; 2]>::new();
-                sp.extend_from_slice(&params);
-                if matches_return(p + 2, Operand::Tmp(t1)) {
-                    return FastBody::PropDimGet {
-                        prop_op: p,
-                        key,
-                        is_mode: op1.code == Opcode::FetchDimIs,
-                        params: sp,
-                    };
-                }
-                if op1.code == Opcode::FetchDimIs
-                    && let Some(op2) = ops.get(p + 2)
-                    && op2.code == Opcode::Coalesce
-                    && op2.op1 == Operand::Tmp(t1)
-                    && let Operand::Tmp(t2) = op2.result
-                    && op2.jmp as usize == p + 4
-                    && let Some(op3) = ops.get(p + 3)
-                    && op3.code == Opcode::QmAssign
-                    && op3.result == Operand::Tmp(t2)
-                    && let Some(default) = to_src(op3.op1, params.len())
-                    && matches_return(p + 4, Operand::Tmp(t2))
-                {
-                    return FastBody::PropDimCoalesce {
-                        prop_op: p,
-                        key,
-                        default,
-                        params: sp,
-                    };
-                }
-            }
-            if op1.code == Opcode::IssetIsEmptyDimObj
-                && op1.op1 == Operand::Tmp(t0)
-                && let Some(key) = to_src(op1.op2, params.len())
-                && let Operand::Tmp(t1) = op1.result
-            {
-                let mut cur = p + 2;
-                let mut cur_t = t1;
-                if let Some(qm) = ops.get(cur)
-                    && qm.code == Opcode::QmAssign
-                    && qm.op1 == Operand::Tmp(cur_t)
-                    && let Operand::Tmp(nt) = qm.result
-                {
-                    cur += 1;
-                    cur_t = nt;
-                }
-                if matches_return(cur, Operand::Tmp(cur_t)) {
-                    let mut sp = smallvec::SmallVec::<[FastParam; 2]>::new();
-                    sp.extend_from_slice(&params);
-                    return FastBody::PropDimIsSet {
-                        prop_op: p,
-                        key,
-                        is_empty: (op1.ext & 1) != 0,
-                        params: sp,
-                    };
-                }
-            }
-        }
-
-        // 5. 1..=6 `$this->prop = $param | <const>;` (setters, fluent setters, pure DTO constructors).
-        let mut assigns = smallvec::SmallVec::<[(usize, FastSrc); 6]>::new();
-        let mut cur = p;
-        while cur + 1 < ops.len() && assigns.len() < 6 {
-            let ao = &ops[cur];
-            let od = &ops[cur + 1];
-            if ao.code == Opcode::AssignObj
-                && ao.ext == 0
-                && ao.op1 == Operand::Unused
-                && matches!(ao.op2, Operand::Const(_))
-                && ao.result == Operand::Unused
-                && od.code == Opcode::OpData
-                && let Some(src) = to_src(od.op1, params.len())
-            {
-                assigns.push((cur, src));
-                cur += 2;
-            } else {
-                break;
-            }
-        }
-        if !assigns.is_empty() && cur < ops.len() {
-            let tail = &ops[cur];
-            let void_ret = tail.code == Opcode::Return
-                && match tail.op1 {
-                    Operand::Unused => true,
-                    Operand::Const(li) => matches!(literals.get(li as usize), Some(Zval::Null)),
-                    _ => false,
-                };
-            if void_ret {
-                return FastBody::PropAssigns {
-                    params,
-                    assigns,
-                    ret_this: false,
-                };
-            }
-            if tail.code == Opcode::FetchThis
-                && let Operand::Tmp(t) = tail.result
-                && matches_return(cur + 1, Operand::Tmp(t))
-            {
-                return FastBody::PropAssigns {
-                    params,
-                    assigns,
-                    ret_this: true,
-                };
-            }
-        }
-
-        FastBody::None
+    #[cfg(test)]
+    pub(crate) fn get_mut(&mut self) -> Option<&mut OpArray> {
+        Rc::get_mut(&mut self.0).map(|owner| &mut owner.payload)
     }
 }
 
-/// Monomorphic per-opcode runtime inline cache (`RUN_TIME_CACHE`), cleared
-/// between requests on preloaded `OpArray`s via `clear_fn_cache_if_dirty`.
-#[derive(Default)]
-pub enum OpCache {
-    #[default]
-    Empty,
-    /// `InitFcallByName` / `InitNsFcallByName`
-    Func(Rc<crate::func::Func>),
-    /// `InitMethodCall` with a literal method name on a plain user class
-    Method {
-        ce_id: crate::class::ClassId,
-        scope_id: Option<crate::class::ClassId>,
-        func: Rc<crate::func::Func>,
-        wants_this: bool,
-    },
-    /// `InitStaticMethodCall` with a literal method name (non-trait, non-`__construct`)
-    StaticMethod {
-        ce_id: crate::class::ClassId,
-        scope_id: Option<crate::class::ClassId>,
-        ce: Rc<crate::class::ClassEntry>,
-        func: Rc<crate::func::Func>,
-    },
-    /// `New` with a literal class name
-    Class(Rc<crate::class::ClassEntry>),
-    /// `FetchObjR` / `FetchObjIs` / `FetchObjFuncArg` / `AssignObj` / `IssetIsEmptyPropObj`
-    /// with a literal property name on a plain user class
-    Prop {
-        ce_id: crate::class::ClassId,
-        scope_id: Option<crate::class::ClassId>,
-        slot: usize,
-        info: Rc<crate::class::PropInfo>,
-        write_ok: bool,
-    },
-    /// `FetchClassConstant` with `self`/`parent`/`static` class and literal const name
-    ClassConst {
-        ce_id: crate::class::ClassId,
-        scope_id: Option<crate::class::ClassId>,
-        c: Rc<crate::class::ClassConst>,
-    },
-    /// `FetchClassConstant` where both class and constant are literals
-    StaticClassConst {
-        scope_id: Option<crate::class::ClassId>,
-        c: Rc<crate::class::ClassConst>,
-    },
-    /// `FetchConstant` for immutable scalar global constants (`Null | Bool | Long | Double`)
-    Const(Zval),
+impl std::ops::Deref for OpArrayRef {
+    type Target = OpArray;
+
+    fn deref(&self) -> &OpArray {
+        &self.0.payload
+    }
 }
 
-impl std::fmt::Debug for OpCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            OpCache::Empty => write!(f, "Empty"),
-            OpCache::Func(func) => write!(f, "Func({})", func.name.to_string_lossy()),
-            OpCache::Method { ce_id, .. } => write!(f, "Method(ce={ce_id})"),
-            OpCache::StaticMethod { ce_id, .. } => write!(f, "StaticMethod(ce={ce_id})"),
-            OpCache::Class(ce) => write!(f, "Class({})", ce.name.to_string_lossy()),
-            OpCache::Prop { ce_id, slot, .. } => write!(f, "Prop(ce={ce_id}, slot={slot})"),
-            OpCache::ClassConst { ce_id, .. } => write!(f, "ClassConst(ce={ce_id})"),
-            OpCache::StaticClassConst { .. } => write!(f, "StaticClassConst"),
-            OpCache::Const(_) => write!(f, "Const"),
-        }
+impl AsRef<OpArray> for OpArrayRef {
+    fn as_ref(&self) -> &OpArray {
+        self
+    }
+}
+
+impl std::fmt::Debug for OpArrayRef {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_ref(), fmt)
     }
 }
 
@@ -967,93 +478,18 @@ impl OpArray {
     /// `RUN_TIME_CACHE`).
     #[inline]
     pub fn cached_function(&self, i: usize) -> Option<Rc<crate::func::Func>> {
-        match &*self.op_cache[i].borrow() {
-            OpCache::Func(f) => Some(f.clone()),
-            _ => None,
-        }
+        self.fn_cache[i].borrow().clone()
     }
 
-    /// Store an entry in `op_cache[i]` and mark the op array dirty for preload reset.
-    #[inline]
-    pub fn set_op_cache(&self, i: usize, entry: OpCache) {
-        if let OpCache::Prop {
-            ce_id,
-            scope_id,
-            slot,
-            info,
-            write_ok,
-        } = &entry
-            && let Some(fp) = self.fast_prop_cache.get(i)
-        {
-            let write_tag_mask = if *write_ok {
-                match info.ty.as_ref() {
-                    None => {
-                        (1u32 << crate::zval::ztag::NULL)
-                            | (1u32 << crate::zval::ztag::BOOL)
-                            | (1u32 << crate::zval::ztag::LONG)
-                            | (1u32 << crate::zval::ztag::DOUBLE)
-                            | (1u32 << crate::zval::ztag::STR)
-                    }
-                    Some(t) => {
-                        let mut m = 0u32;
-                        let tm = t.mask;
-                        if tm & (crate::types::mask::NULL | crate::types::mask::MIXED) != 0 {
-                            m |= 1u32 << crate::zval::ztag::NULL;
-                        }
-                        if (tm & crate::types::mask::BOOL) == crate::types::mask::BOOL
-                            || tm & crate::types::mask::MIXED != 0
-                        {
-                            m |= 1u32 << crate::zval::ztag::BOOL;
-                        }
-                        if tm & (crate::types::mask::LONG | crate::types::mask::MIXED) != 0 {
-                            m |= 1u32 << crate::zval::ztag::LONG;
-                        }
-                        if tm & (crate::types::mask::DOUBLE | crate::types::mask::MIXED) != 0 {
-                            m |= 1u32 << crate::zval::ztag::DOUBLE;
-                        }
-                        if tm & (crate::types::mask::STRING | crate::types::mask::MIXED) != 0 {
-                            m |= 1u32 << crate::zval::ztag::STR;
-                        }
-                        m
-                    }
-                }
-            } else {
-                0
-            };
-            fp.set(FastPropSlot {
-                ce_id: *ce_id,
-                scope_id: scope_id.unwrap_or(u32::MAX),
-                slot: *slot as u32,
-                write_tag_mask,
-            });
-        } else if let OpCache::Func(f) = &entry
-            && matches!(f.body, crate::func::FuncBody::Builtin(_))
-            && !f.name.as_bytes().contains(&b'\\')
-            && let Some(fp) = self.fast_prop_cache.get(i)
-        {
-            fp.set(FastPropSlot {
-                ce_id: FastPropSlot::NS_GLOBAL_BUILTIN,
-                scope_id: u32::MAX,
-                slot: 0,
-                write_tag_mask: 0,
-            });
-        }
-        *self.op_cache[i].borrow_mut() = entry;
-        self.op_cache_dirty.set(true);
-    }
-
-    /// Clear any cached runtime entries if this `OpArray` was executed since
+    /// Clear any cached `INIT_FCALL` targets if this `OpArray` was executed since
     /// the last request boundary. Used by Super Preload hydration so shared
-    /// `Rc<OpArray>`s never leak a previous request's `Rc<Func>`/`Rc<ClassEntry>`.
+    /// `OpArrayRef`s never leak a previous request's `Rc<Func>` (or its statics).
     #[inline]
     pub fn clear_fn_cache_if_dirty(&self) {
-        if self.op_cache_dirty.replace(false) {
-            for slot in &self.op_cache {
-                let old = slot.replace(OpCache::Empty);
+        if self.fn_cache_dirty.replace(false) {
+            for slot in &self.fn_cache {
+                let old = slot.borrow_mut().take();
                 drop(old);
-            }
-            for fp in &self.fast_prop_cache {
-                fp.set(FastPropSlot::EMPTY);
             }
         }
     }
@@ -1121,5 +557,40 @@ pub fn dump(oa: &OpArray, name: &str, out: &mut String) {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "heap-accounting-shadow"))]
+mod tests {
+    use super::*;
+    use crate::mem;
+
+    #[test]
+    fn shared_op_array_matches_the_legacy_rc_request() {
+        mem::reset_request();
+        mem::calibrate();
+        let empty = mem::usage_now();
+        let payload = OpArray::default();
+        let before = mem::usage_now();
+        let legacy = Rc::new(payload);
+        let charge = mem::usage_now() - before;
+        assert!(charge > 0);
+        drop(legacy);
+        assert_eq!(mem::usage_now(), empty);
+
+        let payload = OpArray::default();
+        let before = mem::usage_now();
+        let owned = OpArrayRef::new(payload);
+        assert_eq!(mem::usage_now() - before, charge);
+        let ptr = owned.as_ptr();
+        let shared = owned.clone();
+        assert!(OpArrayRef::ptr_eq(&owned, &shared));
+        drop(owned);
+        assert_eq!(shared.as_ptr(), ptr);
+        assert_eq!(mem::usage_now() - before, charge);
+        drop(shared);
+        assert_eq!(mem::usage_now(), empty);
+        let (owned, observed) = mem::accounting_comparison();
+        assert_eq!(owned, observed);
     }
 }

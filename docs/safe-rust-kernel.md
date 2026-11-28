@@ -5712,6 +5712,24 @@ close the handle once. The stream emits warnings before disposing of a
 partially opened handle, and retains its existing exit-status conversion.
 The macOS build passes the IPv4 and IPv6 asynchronous probes, the focused
 Unix target and pipe checks, and all four pinned socket and `pclose` PHPTs.
+It also passes all 1,143 local CLI comparisons. Both platforms pass 357
+heap-shadow tests and 284 cross-request HTTP comparisons. Linux passes the
+four pinned PHPTs and matches the previous build in the TCP fixture that
+reports different error numbers from the reference on that platform.
+
+Checkpoint 90 gives each shared opcode array a fixed heap charge for the
+original Rust reference-counted allocation. Compiler, interpreter, preload,
+and JIT code use the same one-word owner. The charge follows the last strong
+reference, and request resets continue to retire charges from earlier epochs.
+The reduced build checks the old allocation layout and the full lifetime.
+In the ordinary macOS build, the 100-, 500-, and 1,000-class samples preserve
+the previous live and peak heap readings. The pinned compilation hard-limit
+case still reports a 2,097,152-byte request on line 27 and exits 137, matching
+the reference byte for byte. The old symbol index works through source
+fallback, including eight preloaded requests. A new index executes its
+precompiled template with the indexed source removed. The macOS build passes
+358 heap-shadow tests, all seven symbol-index and preload integration tests,
+29 two-mode JIT comparisons, and 34 cross-process JIT-cache comparisons.
 
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned

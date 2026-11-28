@@ -690,7 +690,7 @@ mod tests {
         let entry = lookup(name, src, true).unwrap();
         let (b, _) = run(&env, name, src, true).unwrap();
         assert!(Arc::ptr_eq(&entry, &lookup(name, src, true).unwrap()));
-        assert!(!std::rc::Rc::ptr_eq(&a.main, &b.main));
+        assert!(!crate::opcode::OpArrayRef::ptr_eq(&a.main, &b.main));
         a.functions[0].statics.borrow_mut().push(Zval::Long(9));
         assert!(b.functions[0].statics.borrow().is_empty());
         env.value.set(42);

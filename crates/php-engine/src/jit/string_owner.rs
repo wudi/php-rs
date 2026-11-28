@@ -73,7 +73,7 @@ impl Scope {
     }
     pub(super) fn enter_with_inlines(
         literals: &[Zval],
-        inlined: &[std::rc::Rc<crate::opcode::OpArray>],
+        inlined: &[crate::opcode::OpArrayRef],
         count: usize,
         precision: i32,
     ) -> Option<Self> {
@@ -358,7 +358,7 @@ mod tests {
         let callee = ZStr::from("leaf");
         let code = {
             let _metadata = crate::mem::pause();
-            std::rc::Rc::new(crate::opcode::OpArray {
+            crate::opcode::OpArrayRef::new(crate::opcode::OpArray {
                 literals: vec![Zval::Str(callee.clone())],
                 ..Default::default()
             })

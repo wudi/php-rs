@@ -18,7 +18,7 @@ use crate::builtins::reflection::{target, target_names};
 use crate::class::cflags;
 use crate::constexpr::CExpr;
 use crate::func::{AttrDecl, Func, FuncBody, ParamInfo, acc};
-use crate::opcode::{Opcode, Operand};
+use crate::opcode::{OpArrayRef, Opcode, Operand};
 use crate::types::{TypeClass, TypeDecl, mask};
 use crate::zval::{ZStr, Zval};
 
@@ -1397,7 +1397,7 @@ impl<'e> Compiler<'e> {
         let mut f = r?;
         let oa = self.finish_op_array(ctx)?;
         f.line_end = oa.line_end;
-        f.body = FuncBody::User(Rc::new(oa));
+        f.body = FuncBody::User(OpArrayRef::new(oa));
         Ok(f)
     }
 

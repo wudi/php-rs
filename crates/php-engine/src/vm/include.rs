@@ -5,7 +5,7 @@ use std::rc::Rc;
 use super::{E, Frame, Vm, fflags};
 use crate::builtins::{mb_tables, mbstring};
 use crate::func::{Func, FuncBody};
-use crate::opcode::{Op, OpArray, Opcode, Operand};
+use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
 
 /// One `declare(encoding=...)` directive: its line, whether the value is a
@@ -736,7 +736,7 @@ impl Vm<'_> {
         src: &[u8],
         filename: &[u8],
         is_eval: bool,
-    ) -> Option<Rc<OpArray>> {
+    ) -> Option<OpArrayRef> {
         match self.compile_source_ex(src, filename, is_eval) {
             Ok(oa) => Some(oa),
             Err(CompileFail::Parse(msg, line)) => {
@@ -886,7 +886,7 @@ impl Vm<'_> {
         src: &[u8],
         filename: &[u8],
         is_eval: bool,
-    ) -> Result<Rc<OpArray>, CompileFail> {
+    ) -> Result<OpArrayRef, CompileFail> {
         // CG(skip_shebang) is set once by the CLI for the whole request, so
         // every file compiled in it skips a leading shebang -- an included
         // script too (Bug #77561). `-r` scans from AFTER_OPEN_TAG instead.
@@ -1570,7 +1570,7 @@ impl Vm<'_> {
 
     /// Execute a file whose top-level `main` only declares classes, functions,
     /// or constants — zero PHP stack frame allocated.
-    fn exec_decl_only(&mut self, oa: &Rc<OpArray>) {
+    fn exec_decl_only(&mut self, oa: &OpArrayRef) {
         for op in &oa.ops {
             match op.code {
                 Opcode::DeclareClass => {
@@ -1620,7 +1620,7 @@ impl Vm<'_> {
 
     /// Execute an indexed file with top-level statements in an isolated frame
     /// (without attaching/ref-wrapping the caller's local variables).
-    fn exec_isolated_file(&mut self, oa: Rc<OpArray>) {
+    fn exec_isolated_file(&mut self, oa: OpArrayRef) {
         let main = Rc::new(Func {
             name: ZStr::empty(),
             scope: None,

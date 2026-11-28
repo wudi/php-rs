@@ -4,11 +4,10 @@
 #![forbid(unsafe_code)]
 
 use crate::args::Arguments as CallArgs;
-use std::rc::Rc;
 
 use crate::class::ClassId;
 use crate::constexpr::CExpr;
-use crate::opcode::OpArray;
+use crate::opcode::OpArrayRef;
 use crate::types::TypeDecl;
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -119,7 +118,7 @@ impl ParamInfo {
 pub type BuiltinFn = fn(&mut Vm, &mut CallArgs) -> Zval;
 
 pub enum FuncBody {
-    User(Rc<OpArray>),
+    User(OpArrayRef),
     Builtin(BuiltinFn),
     Native(&'static crate::extension::native::NativeBinding),
     /// abstract/interface method
@@ -227,7 +226,7 @@ impl Func {
     pub fn visibility(&self) -> u32 {
         self.flags & acc::PPP_MASK
     }
-    pub fn op_array(&self) -> Option<&Rc<OpArray>> {
+    pub fn op_array(&self) -> Option<&OpArrayRef> {
         match &self.body {
             FuncBody::User(o) => Some(o),
             _ => None,

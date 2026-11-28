@@ -27,7 +27,6 @@ mod string_owner;
 mod string_summary;
 
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -38,7 +37,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module;
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::opcode::{OpArray, Operand};
+use crate::opcode::{OpArray, OpArrayRef, Operand};
 use crate::zval::Zval;
 
 /// Maximum number of active `foreach` iterators tracked in a single JIT unit.
@@ -314,7 +313,7 @@ pub struct CompiledFeIter {
 
 /// A compiled OSR loop region.
 #[derive(Clone)]
-pub struct CompiledLoop<C = Rc<OpArray>> {
+pub struct CompiledLoop<C = OpArrayRef> {
     pub header_ip: u32,
     pub backedge_ip: u32,
     /// `(php_slot_index, ValTy)` ordered to match `slots_buf`.
@@ -388,7 +387,7 @@ impl CompiledLoop {
 
 /// A compiled user function.
 #[derive(Clone)]
-pub struct CompiledFunc<C = Rc<OpArray>> {
+pub struct CompiledFunc<C = OpArrayRef> {
     pub param_tys: Vec<ValTy>,
     pub ret_ty: Option<ValTy>,
     pub is_recursive: bool,

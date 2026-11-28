@@ -16,7 +16,7 @@ use super::{CaseDecl, ClassDecl, CompiledFile, ConstDecl, PropDecl, TraitRule};
 use crate::array::{Key, ZArray};
 use crate::constexpr::{CArrayItem, CClass, CExpr, NameAttr};
 use crate::func::{AttrDecl, Func, FuncBody, ParamInfo};
-use crate::opcode::{NewLive, Op, OpArray, StaticVarDecl, TryCatch};
+use crate::opcode::{NewLive, Op, OpArray, OpArrayRef, StaticVarDecl, TryCatch};
 use crate::types::{TypeClass, TypeDecl};
 use crate::vm::closure::Statics;
 use crate::zval::{StringHandle, StringTable, ZStr, Zval};
@@ -576,11 +576,8 @@ impl Freeze {
         };
         finish_node!(self, functions, ptr, value)
     }
-    fn code(&mut self, o: &Rc<OpArray>) -> Option<Id> {
-        if o.op_cache
-            .iter()
-            .any(|c| !matches!(&*c.borrow(), crate::opcode::OpCache::Empty))
-        {
+    fn code(&mut self, o: &OpArrayRef) -> Option<Id> {
+        if o.fn_cache.iter().any(|c| c.borrow().is_some()) {
             return None;
         }
         let ptr = begin_node!(self, code, o);
@@ -751,7 +748,7 @@ struct Thaw<'a> {
     template: &'a Template,
     strings: StringTable,
     arrays: Vec<Option<ArrayHandle>>,
-    code: Vec<Option<Rc<OpArray>>>,
+    code: Vec<Option<OpArrayRef>>,
     functions: Vec<Option<Rc<Func>>>,
     classes: Vec<Option<Rc<ClassDecl>>>,
 }
@@ -964,48 +961,29 @@ impl Thaw<'_> {
         self.functions[id] = Some(out.clone());
         out
     }
-    fn code(&mut self, id: Id) -> Rc<OpArray> {
+    fn code(&mut self, id: Id) -> OpArrayRef {
         if let Some(o) = &self.code[id] {
             return o.clone();
         }
         let o = &self.template.code[id];
-        let ops = o.ops.clone();
-        let literals: Vec<Zval> = o.literals.iter().map(|v| self.value(v)).collect();
-        let statics: Vec<StaticVarDecl> = o
-            .statics
-            .iter()
-            .map(|(n, e, b)| StaticVarDecl {
-                name: self.string(*n),
-                init: self.optional_expr(e),
-                bound: *b,
-            })
-            .collect();
-        let fast_body = crate::opcode::FastBody::detect(
-            &ops,
-            &literals,
-            &o.try_catch,
-            &statics,
-            &o.auto_globals,
-            o.is_generator,
-        );
-        #[cfg(feature = "jit")]
-        let jit_flags = crate::opcode::compute_static_jit_flags(
-            &ops,
-            &o.try_catch,
-            &statics,
-            &o.auto_globals,
-            o.is_generator,
-        );
-        let out = Rc::new(OpArray {
-            ops,
-            literals,
+        let out = OpArrayRef::new(OpArray {
+            ops: o.ops.clone(),
+            literals: o.literals.iter().map(|v| self.value(v)).collect(),
             vars: self.strings(&o.vars),
             num_slots: o.num_slots,
             filename: self.string(o.filename),
             line_start: o.line_start,
             line_end: o.line_end,
             try_catch: o.try_catch.clone(),
-            statics,
+            statics: o
+                .statics
+                .iter()
+                .map(|(n, e, b)| StaticVarDecl {
+                    name: self.string(*n),
+                    init: self.optional_expr(e),
+                    bound: *b,
+                })
+                .collect(),
             cexprs: o.cexprs.iter().map(|e| self.expr(e)).collect(),
             const_attrs: o.const_attrs.iter().map(|a| self.attrs(a)).collect(),
             funcs: o.funcs.iter().map(|&i| self.function(i)).collect(),
@@ -1014,9 +992,8 @@ impl Thaw<'_> {
             is_generator: o.is_generator,
             halt_offset: o.halt_offset,
             auto_globals: o.auto_globals.clone(),
-            op_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
-            fast_prop_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
-            op_cache_dirty: std::cell::Cell::new(false),
+            fn_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
+            fn_cache_dirty: std::cell::Cell::new(false),
             tmp_def: o.tmp_def.iter().copied().collect(),
             new_live: o
                 .new_live
@@ -1030,13 +1007,6 @@ impl Thaw<'_> {
                 .collect(),
             #[cfg(feature = "jit")]
             jit: Default::default(),
-            #[cfg(feature = "jit")]
-            jit_flags: std::cell::Cell::new(jit_flags),
-            #[cfg(feature = "jit")]
-            hybrid_fast_fn: std::cell::Cell::new(0),
-            #[cfg(feature = "jit")]
-            hybrid_fast_gen: std::cell::Cell::new(0),
-            fast_body,
         });
         self.code[id] = Some(out.clone());
         out
@@ -1149,7 +1119,9 @@ mod tests {
         send_sync::<Template>();
         let mut original = file();
         // Exercise an alias across hoisted and nested declaration lists.
-        Rc::get_mut(&mut original.main)
+        original
+            .main
+            .get_mut()
             .unwrap()
             .funcs
             .push(original.functions[0].clone());
@@ -1161,11 +1133,8 @@ mod tests {
         assert!(!ZStr::ptr_eq(&a.main.filename, &b.main.filename));
         a.functions[0].statics.borrow_mut().push(Zval::Long(99));
         assert!(b.functions[0].statics.borrow().is_empty());
-        *a.main.op_cache[0].borrow_mut() = crate::opcode::OpCache::Func(a.functions[0].clone());
-        assert!(matches!(
-            &*b.main.op_cache[0].borrow(),
-            crate::opcode::OpCache::Empty
-        ));
+        *a.main.fn_cache[0].borrow_mut() = Some(a.functions[0].clone());
+        assert!(b.main.fn_cache[0].borrow().is_none());
         let arr = |f: &CompiledFile| {
             f.main
                 .literals

@@ -41,7 +41,7 @@ use crate::class::{ClassConst, ClassEntry, ClassId, Magic, PropInfo};
 /// Request-owned mutable function instances; shared code never owns their state.
 pub(crate) struct RequestState {
     functions: HashMap<*const Func, Rc<Func>>,
-    op_arrays: Vec<Rc<OpArray>>,
+    op_arrays: Vec<OpArrayRef>,
 }
 
 impl RequestState {
@@ -75,7 +75,7 @@ mod ownership_tests {
         let mut ops = OpArray::default();
         ops.fn_cache = vec![RefCell::new(Some(function.clone()))];
         ops.fn_cache_dirty.set(true);
-        let ops = Rc::new(ops);
+        let ops = OpArrayRef::new(ops);
         vm.preload_request = Some({
             let _metadata = crate::mem::pause();
             Box::new(RequestState {
@@ -92,7 +92,7 @@ mod ownership_tests {
 }
 use crate::constexpr::CExpr;
 use crate::func::Func;
-use crate::opcode::OpArray;
+use crate::opcode::{OpArray, OpArrayRef};
 use crate::vm::{Constant, Vm};
 use crate::zval::{ZStr, Zval};
 
@@ -198,12 +198,12 @@ struct PreloadInner {
     index_eager_done: bool,
     /// Flat list of all user `OpArray`s reachable from preloaded classes/functions
     /// (including nested lambdas), used to reset dirty `fn_cache` slots on hydrate.
-    op_arrays: Vec<Rc<OpArray>>,
+    op_arrays: Vec<OpArrayRef>,
 }
 
 /// Thread-local pre-linked runtime snapshot.
 ///
-/// `!Send` by design (holds `Rc<Func>`, `Rc<OpArray>`, `ZStr`, `Zval`), matching
+/// `!Send` by design (holds `Rc<Func>`, `OpArrayRef`, `ZStr`, `Zval`), matching
 /// `Vm`'s thread-per-worker architecture. Wrap creation and drop in `mem::pause()`
 /// so snapshot bookkeeping never perturbs request PHP heap counters.
 pub struct PreloadSnapshot {
@@ -264,7 +264,7 @@ fn func_has_statics(f: &Func) -> bool {
 fn collect_op_arrays_from_func(
     f: &Func,
     seen: &mut HashSet<*const OpArray>,
-    out: &mut Vec<Rc<OpArray>>,
+    out: &mut Vec<OpArrayRef>,
 ) {
     if let Some(oa) = f.op_array() {
         collect_op_arrays(oa, seen, out);
@@ -272,11 +272,11 @@ fn collect_op_arrays_from_func(
 }
 
 fn collect_op_arrays(
-    oa: &Rc<OpArray>,
+    oa: &OpArrayRef,
     seen: &mut HashSet<*const OpArray>,
-    out: &mut Vec<Rc<OpArray>>,
+    out: &mut Vec<OpArrayRef>,
 ) {
-    let ptr = Rc::as_ptr(oa);
+    let ptr = oa.as_ptr();
     if !seen.insert(ptr) {
         return;
     }
@@ -390,7 +390,7 @@ impl Vm<'_> {
         let arena_entries = crate::class::classes_since(baseline.base_class_id);
         let mut classes = Vec::with_capacity(arena_entries.len());
         let mut seen_oas: HashSet<*const OpArray> = HashSet::new();
-        let mut op_arrays: Vec<Rc<OpArray>> = Vec::new();
+        let mut op_arrays: Vec<OpArrayRef> = Vec::new();
         let mut user_class_count = 0usize;
         let mut builtin_class_count = 0usize;
         let mut any_func_statics = false;
