@@ -61,12 +61,6 @@ pub mod acc {
     pub const IMPLICIT_ABSTRACT: u32 = 1 << 28;
     /// internal method: `@tentative-return-type` (ZEND_ACC_TENTATIVE_RETURN_TYPE)
     pub const TENTATIVE_RETURN_TYPE: u32 = 1 << 29;
-    /// bundled builtin with standard ZPP (no per-name overrides, deprecations,
-    /// path NUL checks, arity overrides, or UNKNOWN defaults).
-    pub const FAST_ZPP: u32 = 1 << 30;
-    /// pure, infallible-on-valid-ZPP-args bundled builtin eligible for frameless
-    /// execution in `Vm::do_call` (no internal `Frame` push/pop).
-    pub const FRAMELESS: u32 = 1 << 31;
 }
 
 /// A declared attribute (`#[Name(args)]`), arguments as constant exprs.

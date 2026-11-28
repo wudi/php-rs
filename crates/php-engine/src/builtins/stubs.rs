@@ -201,14 +201,6 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Func
                                     p.prefer_ref = true;
                                 }
                             }
-                            if f.flags & acc::USER_ARG_INFO == 0
-                                && !super::has_special_zpp(&f, None)
-                            {
-                                f.flags |= acc::FAST_ZPP;
-                                if super::is_frameless_builtin(lcname) {
-                                    f.flags |= acc::FRAMELESS;
-                                }
-                            }
                             return FuncRef::new(f);
                         }
                         if debug {

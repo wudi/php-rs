@@ -14,13 +14,14 @@
 //! - Lazy PHP builtins (`phprs_pdo_pool_*`) materialized in `Vm::find_function`
 //!   *only* when `vm.pdo_pool_enabled` is true, preserving 100% `php -n` parity.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+#![forbid(unsafe_code)]
+
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use crate::args::Arguments as CallArgs;
 use crate::array::{Key, ZArray};
 use crate::constexpr::CExpr;
-use crate::func::{BuiltinFn, Func, FuncBody, ParamInfo, acc};
+use crate::func::{BuiltinFn, Func, FuncBody, FuncRef, ParamInfo, acc};
 use crate::types::{TypeDecl, mask};
 use crate::vm::Vm;
 use crate::zval::{ZStr, Zval};
@@ -209,9 +210,9 @@ fn param(name: &str, type_mask: u32, default: Option<CExpr>) -> ParamInfo {
     p
 }
 
-fn build_func(name: &str, handler: BuiltinFn, params: Vec<ParamInfo>, ret_mask: u32) -> Rc<Func> {
+fn build_func(name: &str, handler: BuiltinFn, params: Vec<ParamInfo>, ret_mask: u32) -> FuncRef {
     let required = params.iter().take_while(|p| p.default.is_none()).count() as u32;
-    Rc::new(Func {
+    FuncRef::new(Func {
         name: ZStr::from(name),
         flags: acc::PUBLIC,
         scope: None,
@@ -225,11 +226,11 @@ fn build_func(name: &str, handler: BuiltinFn, params: Vec<ParamInfo>, ret_mask: 
         line_end: 0,
         trait_scope: None,
         hook: None,
-        statics: Rc::new(RefCell::new(Vec::new())),
+        statics: Default::default(),
     })
 }
 
-pub fn make_pdo_pool_func(lcname: &[u8]) -> Option<Rc<Func>> {
+pub fn make_pdo_pool_func(lcname: &[u8]) -> Option<FuncRef> {
     match lcname {
         b"phprs_pdo_pool_stats" => Some(build_func(
             "phprs_pdo_pool_stats",
@@ -273,7 +274,7 @@ pub fn make_pdo_pool_func(lcname: &[u8]) -> Option<Rc<Func>> {
     }
 }
 
-fn fn_pdo_pool_stats(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn fn_pdo_pool_stats(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let st = stats();
     let mut a = ZArray::new();
     let mut set = |k: &str, v: i64| {
@@ -292,10 +293,10 @@ fn fn_pdo_pool_stats(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
     set("max_per_worker", st.max_per_worker as i64);
     set("idle_timeout_ms", st.idle_timeout_ms as i64);
     set("max_lifetime_ms", st.max_lifetime_ms as i64);
-    Zval::Arr(Rc::new(a))
+    Zval::arr(a)
 }
 
-fn fn_pdo_pool_list(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
+fn fn_pdo_pool_list(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let items = crate::builtins::pdo::list_worker_persistent();
     let mut out = ZArray::new();
     for item in items {
@@ -315,13 +316,13 @@ fn fn_pdo_pool_list(_vm: &mut Vm, _args: &mut [Zval]) -> Zval {
         );
         row.set(Key::Str(ZStr::from("uses")), Zval::Long(item.uses as i64));
         row.set(Key::Str(ZStr::from("in_use")), Zval::Bool(item.in_use));
-        out.push(Zval::Arr(Rc::new(row)));
+        out.push(Zval::arr(row));
     }
-    Zval::Arr(Rc::new(out))
+    Zval::arr(out)
 }
 
-fn fn_pdo_pool_evict_idle(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
-    let threshold_ms = match args.first().map(Zval::deref) {
+fn fn_pdo_pool_evict_idle(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let threshold_ms = match args.deref_value(0) {
         Some(Zval::Long(n)) => n.max(0) as u64,
         Some(Zval::Null) | None => config().idle_timeout_ms,
         Some(other) => crate::vm::ops::to_long(&other).max(0) as u64,
@@ -330,7 +331,7 @@ fn fn_pdo_pool_evict_idle(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(evicted as i64)
 }
 
-fn fn_pdo_pool_clear(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_pdo_pool_clear(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let all_workers = args
         .first()
         .map(|v| crate::vm::ops::truthy(&v.deref()))
@@ -344,11 +345,11 @@ fn fn_pdo_pool_clear(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
     Zval::Long(closed as i64)
 }
 
-fn fn_pdo_pool_configure(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
+fn fn_pdo_pool_configure(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut cfg = config();
-    if let Some(Zval::Arr(opts)) = args.first().map(Zval::deref) {
+    if let Some(Zval::Arr(opts)) = args.deref_value(0) {
         for (k, v) in opts.iter() {
-            let Key::Str(ks) = k else { continue };
+            let Key::Str(ks) = &*k else { continue };
             let raw = crate::vm::ops::to_long(&v.deref()).max(0) as u64;
             match ks.as_bytes() {
                 b"max_per_worker" => cfg.max_per_worker = raw as usize,
@@ -373,5 +374,5 @@ fn fn_pdo_pool_configure(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
         Key::Str(ZStr::from("max_lifetime_ms")),
         Zval::Long(eff.max_lifetime_ms as i64),
     );
-    Zval::Arr(Rc::new(out))
+    Zval::arr(out)
 }

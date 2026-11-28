@@ -568,6 +568,8 @@ pub struct VmState {
     pub task_queue: Option<std::sync::Arc<crate::task_queue::TaskQueue>>,
     /// Active background task `(id, payload)` when this VM is running inside a task worker.
     pub current_task: Option<(u64, crate::shared_store::SharedVal)>,
+    /// Enable the optional persistent PDO pool management functions.
+    pdo_pool_enabled: bool,
     /// Per-`FileId` state for `symbol_index`: 0 = unloaded, 1 = loading,
     /// 2 = loaded, 3 = failed.
     pub(crate) index_file_state: Vec<u8>,
@@ -747,6 +749,7 @@ impl crate::compile::CompileEnv for Env<'_> {
             || (self.vm.shared_store.is_some() && crate::shared_store::is_shared_fn(lcname))
             || (self.vm.http_pool.is_some() && crate::http_pool::is_http_pool_fn(lcname))
             || (self.vm.task_queue.is_some() && crate::task_queue::is_task_fn(lcname))
+            || (self.vm.pdo_pool_enabled && crate::pdo_pool::is_pdo_pool_fn(lcname))
     }
     fn function_is_builtin(&self, lcname: &[u8]) -> bool {
         // Dedicated opcodes implement bundled PHP semantics, not arbitrary
@@ -770,6 +773,7 @@ impl crate::compile::CompileEnv for Env<'_> {
                     || (self.vm.shared_store.is_some() && crate::shared_store::is_shared_fn(lcname))
                     || (self.vm.http_pool.is_some() && crate::http_pool::is_http_pool_fn(lcname))
                     || (self.vm.task_queue.is_some() && crate::task_queue::is_task_fn(lcname))
+                    || (self.vm.pdo_pool_enabled && crate::pdo_pool::is_pdo_pool_fn(lcname))
             }
         }
     }
@@ -1003,6 +1007,7 @@ impl Vm<'_> {
             http_pool: None,
             task_queue: None,
             current_task: None,
+            pdo_pool_enabled: false,
             index_file_state: Vec::new(),
             index_eager_done: false,
             nested_ret: Zval::Null,
@@ -1123,6 +1128,10 @@ impl Vm<'_> {
         self.current_task = Some((id, payload));
     }
 
+    pub fn set_pdo_pool_enabled(&mut self, enabled: bool) {
+        self.pdo_pool_enabled = enabled;
+    }
+
     /// Get this VM's state for a loaded module. The returned handle can be
     /// cloned before callback reentry; shutdown invalidates all retained values.
     pub fn extension_state(
@@ -1186,6 +1195,13 @@ impl Vm<'_> {
         }
         if self.task_queue.is_some()
             && let Some(f) = crate::task_queue::make_task_func(key)
+        {
+            let _persistent = crate::mem::pause();
+            self.functions.insert(ZStr::new(key.to_vec()), f.clone());
+            return Some(f);
+        }
+        if self.pdo_pool_enabled
+            && let Some(f) = crate::pdo_pool::make_pdo_pool_func(key)
         {
             let _persistent = crate::mem::pause();
             self.functions.insert(ZStr::new(key.to_vec()), f.clone());

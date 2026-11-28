@@ -220,32 +220,6 @@ impl Vm<'_> {
         PropLookup::Slot(info.slot as usize, info)
     }
 
-    /// Build a monomorphic `OpCache::Prop` entry for a plain declared instance
-    /// property on a user class with no internal handlers.
-    pub(crate) fn prop_cache_entry(
-        &mut self,
-        ce: &Rc<ClassEntry>,
-        name: &[u8],
-        scope: Option<&Rc<ClassEntry>>,
-    ) -> Option<crate::opcode::OpCache> {
-        if ce.has_internal_handlers {
-            return None;
-        }
-        match self.prop_lookup_inner(ce, name, scope, true) {
-            PropLookup::Slot(slot, info) => {
-                let write_ok = !info.is_readonly() && Self::has_set_access(&info, scope);
-                Some(crate::opcode::OpCache::Prop {
-                    ce_id: ce.id,
-                    scope_id: scope.map(|s| s.id),
-                    slot,
-                    info,
-                    write_ok,
-                })
-            }
-            _ => None,
-        }
-    }
-
     /// The topmost ancestor that declares a protected property (its prototype).
     fn prop_prototype_class(&self, ce: &Rc<ClassEntry>, name: &[u8]) -> Rc<ClassEntry> {
         let mut best = ce.clone();

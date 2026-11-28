@@ -546,12 +546,6 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
             if let Some(t) = &mut f.ret_type {
                 super::stubs::expand_stub_type(t);
             }
-            if matches!(f.body, crate::func::FuncBody::Builtin(_))
-                && f.flags & crate::func::acc::USER_ARG_INFO == 0
-                && !super::has_special_zpp(&f, Some(lc))
-            {
-                f.flags |= crate::func::acc::FAST_ZPP;
-            }
             f.line_start = 0;
             f.line_end = 0;
             FuncRef::new(f)
