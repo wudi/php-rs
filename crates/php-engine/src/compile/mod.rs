@@ -876,7 +876,7 @@ impl<'e> Compiler<'e> {
             fix(&mut op.op2);
             fix(&mut op.result);
         }
-        let auto_globals = f
+        let auto_globals: Vec<u32> = f
             .vars
             .iter()
             .enumerate()
@@ -888,10 +888,19 @@ impl<'e> Compiler<'e> {
             })
             .map(|(i, _)| i as u32)
             .collect();
+        let fast_body = crate::opcode::FastBody::detect(
+            &f.ops,
+            &f.literals,
+            &f.try_catch,
+            &f.statics,
+            &auto_globals,
+            f.is_generator,
+        );
         Ok(OpArray {
             auto_globals,
             op_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
             op_cache_dirty: std::cell::Cell::new(false),
+            fast_body,
             new_live: {
                 // `zend_add_live_range`: an exception at op N releases the
                 // NEW results whose range covers N

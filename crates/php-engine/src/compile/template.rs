@@ -965,24 +965,35 @@ impl Thaw<'_> {
             return o.clone();
         }
         let o = &self.template.code[id];
+        let ops = o.ops.clone();
+        let literals: Vec<Zval> = o.literals.iter().map(|v| self.value(v)).collect();
+        let statics: Vec<StaticVarDecl> = o
+            .statics
+            .iter()
+            .map(|(n, e, b)| StaticVarDecl {
+                name: self.string(*n),
+                init: self.optional_expr(e),
+                bound: *b,
+            })
+            .collect();
+        let fast_body = crate::opcode::FastBody::detect(
+            &ops,
+            &literals,
+            &o.try_catch,
+            &statics,
+            &o.auto_globals,
+            o.is_generator,
+        );
         let out = Rc::new(OpArray {
-            ops: o.ops.clone(),
-            literals: o.literals.iter().map(|v| self.value(v)).collect(),
+            ops,
+            literals,
             vars: self.strings(&o.vars),
             num_slots: o.num_slots,
             filename: self.string(o.filename),
             line_start: o.line_start,
             line_end: o.line_end,
             try_catch: o.try_catch.clone(),
-            statics: o
-                .statics
-                .iter()
-                .map(|(n, e, b)| StaticVarDecl {
-                    name: self.string(*n),
-                    init: self.optional_expr(e),
-                    bound: *b,
-                })
-                .collect(),
+            statics,
             cexprs: o.cexprs.iter().map(|e| self.expr(e)).collect(),
             const_attrs: o.const_attrs.iter().map(|a| self.attrs(a)).collect(),
             funcs: o.funcs.iter().map(|&i| self.function(i)).collect(),
@@ -1006,6 +1017,7 @@ impl Thaw<'_> {
                 .collect(),
             #[cfg(feature = "jit")]
             jit: Default::default(),
+            fast_body,
         });
         self.code[id] = Some(out.clone());
         out

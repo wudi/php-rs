@@ -395,6 +395,384 @@ pub struct OpArray {
     /// Per-OpArray Tier-1 Cranelift JIT cache (runtime-only, not serialized).
     #[cfg(feature = "jit")]
     pub jit: std::cell::RefCell<crate::jit::OpArrayJit>,
+    /// Pre-classified tiny pure body eligible for zero-frame execution inside `Vm::do_call`.
+    pub fast_body: FastBody,
+}
+
+/// Value source for a `FastBody` parameter or literal operand.
+#[derive(Clone, Copy, Debug)]
+pub enum FastSrc {
+    Param(u8),
+    Lit(u32),
+}
+
+/// Parameter default shape for `FastBody` prefix `Recv` / `RecvInit` ops.
+#[derive(Clone, Copy, Debug)]
+pub enum FastParam {
+    Required,
+    Lit(u32),
+}
+
+/// Pre-classified tiny pure user-function body eligible for zero-frame execution
+/// directly inside `Vm::do_call` (zero `Frame` push/pop, zero `run_ops` / Hybrid JIT exit).
+#[derive(Clone, Debug, Default)]
+pub enum FastBody {
+    #[default]
+    None,
+    /// `return <const>;` (or `return;` / `{}` when `lit` is `None`)
+    ConstRet { lit: Option<u32> },
+    /// `return $this;`
+    ThisRet,
+    /// `return $arg0;`
+    ParamRet { param: FastParam },
+    /// `return $this->prop;`
+    PropGet { prop_op: usize },
+    /// `return !$this->prop;`
+    PropNot { prop_op: usize },
+    /// `return $this->prop === <const>;` / `return $this->prop !== <const>;`
+    PropCmpConst {
+        prop_op: usize,
+        lit: u32,
+        invert: bool,
+    },
+    /// `return isset($this->prop);` / `return empty($this->prop);`
+    PropIsSet { prop_op: usize, is_empty: bool },
+    /// `return $this->prop[$key];`
+    PropDimGet {
+        prop_op: usize,
+        key: FastSrc,
+        is_mode: bool,
+        params: smallvec::SmallVec<[FastParam; 2]>,
+    },
+    /// `return $this->prop[$key] ?? $default;`
+    PropDimCoalesce {
+        prop_op: usize,
+        key: FastSrc,
+        default: FastSrc,
+        params: smallvec::SmallVec<[FastParam; 2]>,
+    },
+    /// `return isset($this->prop[$key]);` / `return empty($this->prop[$key]);`
+    PropDimIsSet {
+        prop_op: usize,
+        key: FastSrc,
+        is_empty: bool,
+        params: smallvec::SmallVec<[FastParam; 2]>,
+    },
+    /// 1..=6 `$this->prop = $param | <const>;` assignments (setters, fluent setters, DTO ctors)
+    PropAssigns {
+        params: smallvec::SmallVec<[FastParam; 6]>,
+        assigns: smallvec::SmallVec<[(usize, FastSrc); 6]>,
+        ret_this: bool,
+    },
+}
+
+impl FastBody {
+    /// Classify an `OpArray`'s bytecode once at compile/instantiation time.
+    pub fn detect(
+        ops: &[Op],
+        literals: &[Zval],
+        try_catch: &[TryCatch],
+        statics: &[StaticVarDecl],
+        auto_globals: &[u32],
+        is_generator: bool,
+    ) -> Self {
+        if is_generator
+            || !try_catch.is_empty()
+            || !statics.is_empty()
+            || !auto_globals.is_empty()
+            || ops.is_empty()
+            || ops.len() > 24
+        {
+            return FastBody::None;
+        }
+        // Helper: check if `ops[pos..]` returns `val` (with optional `VerifyReturnType`).
+        let matches_return = |pos: usize, val: Operand| -> bool {
+            let Some(op) = ops.get(pos) else {
+                return false;
+            };
+            if op.code == Opcode::Return && op.op1 == val {
+                return true;
+            }
+            if op.code == Opcode::VerifyReturnType
+                && op.op1 == val
+                && let Operand::Tmp(vt) = op.result
+                && let Some(ret) = ops.get(pos + 1)
+                && ret.code == Opcode::Return
+                && ret.op1 == Operand::Tmp(vt)
+            {
+                return true;
+            }
+            false
+        };
+
+        // 1. Scan prefix `Recv` / `RecvInit` opcodes.
+        let mut params = smallvec::SmallVec::<[FastParam; 6]>::new();
+        let mut p = 0usize;
+        while p < ops.len() {
+            let op = &ops[p];
+            match op.code {
+                Opcode::Recv => {
+                    let expected = params.len() as u32;
+                    if let Operand::Const(li) = op.op1
+                        && matches!(literals.get(li as usize), Some(Zval::Long(n)) if *n == (expected as i64 + 1))
+                        && op.result == Operand::Cv(expected)
+                        && params.len() < 6
+                    {
+                        params.push(FastParam::Required);
+                        p += 1;
+                    } else {
+                        return FastBody::None;
+                    }
+                }
+                Opcode::RecvInit => {
+                    let expected = params.len() as u32;
+                    if let Operand::Const(li) = op.op1
+                        && matches!(literals.get(li as usize), Some(Zval::Long(n)) if *n == (expected as i64 + 1))
+                        && let Operand::Const(def_lit) = op.op2
+                        && op.result == Operand::Cv(expected)
+                        && params.len() < 6
+                    {
+                        params.push(FastParam::Lit(def_lit));
+                        p += 1;
+                    } else {
+                        return FastBody::None;
+                    }
+                }
+                Opcode::RecvVariadic => return FastBody::None,
+                _ => break,
+            }
+        }
+        if p >= ops.len() {
+            return FastBody::None;
+        }
+
+        let to_src = |o: Operand, nparams: usize| -> Option<FastSrc> {
+            match o {
+                Operand::Cv(ci) if (ci as usize) < nparams => Some(FastSrc::Param(ci as u8)),
+                Operand::Const(li) => Some(FastSrc::Lit(li)),
+                _ => None,
+            }
+        };
+
+        // 2. Zero-parameter patterns.
+        if params.is_empty() {
+            let op0 = &ops[p];
+            // 2a. `return <const>;` or empty `return;`
+            if op0.code == Opcode::Return {
+                return match op0.op1 {
+                    Operand::Const(li) => FastBody::ConstRet { lit: Some(li) },
+                    Operand::Unused => FastBody::ConstRet { lit: None },
+                    _ => FastBody::None,
+                };
+            }
+            if op0.code == Opcode::VerifyReturnType
+                && let Operand::Const(li) = op0.op1
+                && let Operand::Tmp(vt) = op0.result
+                && ops
+                    .get(p + 1)
+                    .is_some_and(|r| r.code == Opcode::Return && r.op1 == Operand::Tmp(vt))
+            {
+                return FastBody::ConstRet { lit: Some(li) };
+            }
+            // 2b. `return $this;`
+            if op0.code == Opcode::FetchThis
+                && let Operand::Tmp(t) = op0.result
+                && matches_return(p + 1, Operand::Tmp(t))
+            {
+                return FastBody::ThisRet;
+            }
+            // 2c. `return isset($this->p);` / `return empty($this->p);`
+            if op0.code == Opcode::IssetIsEmptyPropObj
+                && op0.op1 == Operand::Unused
+                && matches!(op0.op2, Operand::Const(_))
+                && let Operand::Tmp(t) = op0.result
+            {
+                let mut cur = p + 1;
+                let mut cur_t = t;
+                if let Some(qm) = ops.get(cur)
+                    && qm.code == Opcode::QmAssign
+                    && qm.op1 == Operand::Tmp(cur_t)
+                    && let Operand::Tmp(nt) = qm.result
+                {
+                    cur += 1;
+                    cur_t = nt;
+                }
+                if matches_return(cur, Operand::Tmp(cur_t)) {
+                    return FastBody::PropIsSet {
+                        prop_op: p,
+                        is_empty: (op0.ext & 1) != 0,
+                    };
+                }
+            }
+            // 2d. `$this->p` getters / predicates
+            if op0.code == Opcode::FetchObjR
+                && op0.op1 == Operand::Unused
+                && matches!(op0.op2, Operand::Const(_))
+                && let Operand::Tmp(t0) = op0.result
+            {
+                if matches_return(p + 1, Operand::Tmp(t0)) {
+                    return FastBody::PropGet { prop_op: p };
+                }
+                if let Some(op1) = ops.get(p + 1) {
+                    if op1.code == Opcode::BoolNot
+                        && op1.op1 == Operand::Tmp(t0)
+                        && let Operand::Tmp(t1) = op1.result
+                        && matches_return(p + 2, Operand::Tmp(t1))
+                    {
+                        return FastBody::PropNot { prop_op: p };
+                    }
+                    if matches!(op1.code, Opcode::IsIdentical | Opcode::IsNotIdentical)
+                        && let Operand::Tmp(t1) = op1.result
+                        && matches_return(p + 2, Operand::Tmp(t1))
+                    {
+                        let lit = if op1.op1 == Operand::Tmp(t0)
+                            && let Operand::Const(li) = op1.op2
+                        {
+                            Some(li)
+                        } else if op1.op2 == Operand::Tmp(t0)
+                            && let Operand::Const(li) = op1.op1
+                        {
+                            Some(li)
+                        } else {
+                            None
+                        };
+                        if let Some(li) = lit {
+                            return FastBody::PropCmpConst {
+                                prop_op: p,
+                                lit: li,
+                                invert: op1.code == Opcode::IsNotIdentical,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Single-parameter passthrough `return $arg0;`.
+        if params.len() == 1 && matches_return(p, Operand::Cv(0)) {
+            return FastBody::ParamRet { param: params[0] };
+        }
+
+        // 4. `$this->prop[$key]` read / coalesce / isset (0..=2 params).
+        if params.len() <= 2
+            && ops[p].code == Opcode::FetchObjR
+            && ops[p].op1 == Operand::Unused
+            && matches!(ops[p].op2, Operand::Const(_))
+            && let Operand::Tmp(t0) = ops[p].result
+            && let Some(op1) = ops.get(p + 1)
+        {
+            if matches!(op1.code, Opcode::FetchDimR | Opcode::FetchDimIs)
+                && op1.op1 == Operand::Tmp(t0)
+                && let Some(key) = to_src(op1.op2, params.len())
+                && let Operand::Tmp(t1) = op1.result
+            {
+                let mut sp = smallvec::SmallVec::<[FastParam; 2]>::new();
+                sp.extend_from_slice(&params);
+                if matches_return(p + 2, Operand::Tmp(t1)) {
+                    return FastBody::PropDimGet {
+                        prop_op: p,
+                        key,
+                        is_mode: op1.code == Opcode::FetchDimIs,
+                        params: sp,
+                    };
+                }
+                if op1.code == Opcode::FetchDimIs
+                    && let Some(op2) = ops.get(p + 2)
+                    && op2.code == Opcode::Coalesce
+                    && op2.op1 == Operand::Tmp(t1)
+                    && let Operand::Tmp(t2) = op2.result
+                    && op2.jmp as usize == p + 4
+                    && let Some(op3) = ops.get(p + 3)
+                    && op3.code == Opcode::QmAssign
+                    && op3.result == Operand::Tmp(t2)
+                    && let Some(default) = to_src(op3.op1, params.len())
+                    && matches_return(p + 4, Operand::Tmp(t2))
+                {
+                    return FastBody::PropDimCoalesce {
+                        prop_op: p,
+                        key,
+                        default,
+                        params: sp,
+                    };
+                }
+            }
+            if op1.code == Opcode::IssetIsEmptyDimObj
+                && op1.op1 == Operand::Tmp(t0)
+                && let Some(key) = to_src(op1.op2, params.len())
+                && let Operand::Tmp(t1) = op1.result
+            {
+                let mut cur = p + 2;
+                let mut cur_t = t1;
+                if let Some(qm) = ops.get(cur)
+                    && qm.code == Opcode::QmAssign
+                    && qm.op1 == Operand::Tmp(cur_t)
+                    && let Operand::Tmp(nt) = qm.result
+                {
+                    cur += 1;
+                    cur_t = nt;
+                }
+                if matches_return(cur, Operand::Tmp(cur_t)) {
+                    let mut sp = smallvec::SmallVec::<[FastParam; 2]>::new();
+                    sp.extend_from_slice(&params);
+                    return FastBody::PropDimIsSet {
+                        prop_op: p,
+                        key,
+                        is_empty: (op1.ext & 1) != 0,
+                        params: sp,
+                    };
+                }
+            }
+        }
+
+        // 5. 1..=6 `$this->prop = $param | <const>;` (setters, fluent setters, pure DTO constructors).
+        let mut assigns = smallvec::SmallVec::<[(usize, FastSrc); 6]>::new();
+        let mut cur = p;
+        while cur + 1 < ops.len() && assigns.len() < 6 {
+            let ao = &ops[cur];
+            let od = &ops[cur + 1];
+            if ao.code == Opcode::AssignObj
+                && ao.ext == 0
+                && ao.op1 == Operand::Unused
+                && matches!(ao.op2, Operand::Const(_))
+                && ao.result == Operand::Unused
+                && od.code == Opcode::OpData
+                && let Some(src) = to_src(od.op1, params.len())
+            {
+                assigns.push((cur, src));
+                cur += 2;
+            } else {
+                break;
+            }
+        }
+        if !assigns.is_empty() && cur < ops.len() {
+            let tail = &ops[cur];
+            let void_ret = tail.code == Opcode::Return
+                && match tail.op1 {
+                    Operand::Unused => true,
+                    Operand::Const(li) => matches!(literals.get(li as usize), Some(Zval::Null)),
+                    _ => false,
+                };
+            if void_ret {
+                return FastBody::PropAssigns {
+                    params,
+                    assigns,
+                    ret_this: false,
+                };
+            }
+            if tail.code == Opcode::FetchThis
+                && let Operand::Tmp(t) = tail.result
+                && matches_return(cur + 1, Operand::Tmp(t))
+            {
+                return FastBody::PropAssigns {
+                    params,
+                    assigns,
+                    ret_this: true,
+                };
+            }
+        }
+
+        FastBody::None
+    }
 }
 
 /// Monomorphic per-opcode runtime inline cache (`RUN_TIME_CACHE`), cleared
