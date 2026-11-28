@@ -22,8 +22,8 @@ private frames in a bounded vector and can restart from the original PHP call.
 
 Compiled loops poll at taken backward edges. Recursive frames poll on entry.
 At an interrupt or timeout the interpreter processes the signal or emits the
-diagnostic. Inlined helpers replay from the caller's call setup if a guard
-fails. A speculative property write in a method inline is held locally until
+diagnostic. Helpers can inline up to two levels. A guard failure replays from the
+outer call's setup. A speculative property write in a method inline is held locally until
 the remaining guards succeed.
 
 ## Ownership and caching

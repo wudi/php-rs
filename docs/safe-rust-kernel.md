@@ -6046,6 +6046,28 @@ missing from checked compilation. A diagnostic run records two compiled
 loops and 32 loop entries in checkpoint 114, and one compiled loop and
 1,000 loop entries in checkpoint 123.
 
+Checkpoints 124–125 retain the reference's class declaration order for
+implicit Stringable, its interned strings for byte offsets and short
+`substr()` results, and its warning for `empty()` on a NaN property. The
+three corresponding fixtures agree with the pinned reference in both modes.
+The checked outer OSR loop can create a packed foreach snapshot. An
+element-type guard restores the inner iterator at the failing element. The
+macOS release passes all 1,174 CLI cases and 284 warm HTTP comparisons.
+The nested foreach benchmark again records two compiled loops, 32 entries,
+and zero deopts. The best measured time is 15.46 ns per element.
+
+Checkpoint 126 allows two levels of helper inlining. The root plan assigns
+literal tables for all its callees, fingerprints the nesting, and gives each
+level its own scratch buffer range. A helper restores its caller's literal
+table before returning a value or replaying a guard. Packed append verifies
+the next key and the dense layout before separating a shared array. It uses
+the same bucket insertion and allocation accounting as the interpreter.
+
+On macOS the 391 optimized heap-shadow tests and all four shared-cache
+integrations pass. The nested helper integration verifies two compiled units,
+64 shared-cache hits and zero deopts. Its companion PHP fixture matches the
+reference output and exit status in both modes.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
