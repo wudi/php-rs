@@ -5761,6 +5761,62 @@ creation probe, the previous build retained 147,456 bytes over the last
 3,072 calls. The new build and the reference both retained zero bytes.
 All 166 pinned SimpleXML verdicts are identical to the previous build
 (162 passed, two failed and two skipped).
+Linux also matches the reference for both pinned fixtures, the SimpleXML
+memory probe, 29 two-mode JIT comparisons, and 284 cross-request HTTP
+comparisons. All 358 Linux heap-shadow tests pass.
+
+Checkpoint 92 charges class declarations at their shared owner. The linker
+borrows the declaration, and native method binding edits the freshly
+allocated declaration through its unique owner. The normal class cohort
+keeps its previous live and peak readings. The pinned compilation hard-limit
+diagnostic and exit 137 still match PHP. All 15 native-extension,
+symbol-index, and preload integration tests pass on macOS.
+With interception disabled, the class cohort's peak grows by 164 bytes
+and the retained readings are identical. The pinned compilation fixture
+still reaches the soft limit. All ten previously fixed OOM cases pass.
+
+The checked integer JIT also accepts addition, subtraction and
+multiplication assignments to local variables, along with pre- and
+post-increment and decrement. An arithmetic overflow resumes at the
+original instruction before writing the local or the expression result.
+The optimized accumulating loop accepts the usual `for` and `+=` form.
+For five million iterations, seven interleaved samples give a median of
+3.989 ms in the previous native build and 2.324 ms with checked execution.
+The simple counter takes 3.829 ms in the previous native build and
+17.370 ms in the stepwise checked runner. A dedicated local counter is
+being tested to recover that cost.
+The ordinary build passes all 359 heap-shadow tests, 1,145 CLI comparisons,
+and 284 cross-request HTTP comparisons.
+
+Checkpoint 93 keeps simple counted OSR loops in local Rust values. The
+counter writes its state back on normal exit, arithmetic overflow, and
+interruption. Both counted-loop paths poll every 4,096 taken backedges.
+In seven interleaved samples of five million iterations, the empty
+loop takes 1.829 ms using the local counter and 3.992 ms in the earlier
+native build. The accumulation loop takes 2.437 ms and 4.141 ms,
+respectively. Integer bitwise operations also use the checked backend.
+The timed counter and the idiomatic integer fixtures match PHP in both
+execution modes. The native code lifetime test uses a left shift so it
+continues exercising the native compiler and cache.
+
+Shared function metadata, linked class entries and their placeholders
+now report their allocation at the respective owner. A copied function
+gets its own charge and keeps the existing shared metadata independently
+alive. The class arena and preloader retain their existing reference-counted
+handles. The ordinary class cohort keeps its previous live and peak readings,
+and the pinned compilation hard-limit diagnostic still matches PHP.
+All 364 macOS heap-shadow tests, 1,146 CLI comparisons, and 284 cross-request
+HTTP comparisons pass.
+Linux also passes all 364 heap-shadow tests, 284 HTTP comparisons, the
+two pinned fixtures, the native-extension and index integration tests,
+and the timed counter in both modes.
+
+With allocator interception disabled, the new function and class owners
+add 628 modeled live bytes per class in the sampled cohort. All ten
+previously fixed OOM fixtures still pass. The compilation hard-limit
+fixture still exits at the soft limit. That check precedes class linking,
+so the next comparison targets source and declaration buffers retained
+during compilation.
 
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
