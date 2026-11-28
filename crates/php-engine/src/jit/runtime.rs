@@ -717,7 +717,7 @@ impl Vm<'_> {
                 // Owner words resolve within their execution scopes.
                 unsafe { entry(buf.as_mut_ptr(), &mut ctx) }
             }
-            FunctionEntry::IntegerLeaf(function) => {
+            FunctionEntry::ScalarLeaf(function) => {
                 match function.execute(&mut buf, || {
                     super::helpers::phprs_jit_interrupt_requested() != 0
                 }) {
@@ -1003,13 +1003,46 @@ mod tests {
                 let FuncJitState::Compiled(code) = &state.func else {
                     panic!("forward integer function did not compile");
                 };
-                let super::FunctionEntry::IntegerLeaf(code) = &code.entry else {
+                let super::FunctionEntry::ScalarLeaf(code) = &code.entry else {
                     panic!("expected checked function code");
                 };
                 assert!(code.uses_forward_blocks());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 0);
                 assert_eq!(stats.deopts, 2);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
+    fn scalar_float_functions_preserve_ieee_values_and_deopt_on_zero_divisor() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_float_functions.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                for name in [
+                    b"checked_float_arithmetic".as_slice(),
+                    b"checked_float_product",
+                    b"checked_float_order",
+                ] {
+                    let function = vm.functions.get(name).unwrap();
+                    let FuncBody::User(ops) = &function.body else {
+                        panic!("expected user opcodes");
+                    };
+                    let state = ops.jit.borrow();
+                    let FuncJitState::Compiled(code) = &state.func else {
+                        panic!("float function did not compile");
+                    };
+                    assert!(matches!(&code.entry, super::FunctionEntry::ScalarLeaf(_)));
+                }
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert_eq!(stats.deopts, 1);
             }
             vm.take_output()
         };
@@ -1035,7 +1068,7 @@ mod tests {
                 let FuncJitState::Compiled(code) = &state.func else {
                     panic!("counting function did not compile");
                 };
-                let super::FunctionEntry::IntegerLeaf(code) = &code.entry else {
+                let super::FunctionEntry::ScalarLeaf(code) = &code.entry else {
                     panic!("expected checked function code");
                 };
                 assert!(code.uses_counted_loop());
@@ -1099,7 +1132,7 @@ mod tests {
                 let FuncJitState::Compiled(code) = &state.func else {
                     panic!("bitwise leaf did not compile");
                 };
-                assert!(matches!(&code.entry, super::FunctionEntry::IntegerLeaf(_)));
+                assert!(matches!(&code.entry, super::FunctionEntry::ScalarLeaf(_)));
                 assert!(vm.jit_runtime.as_ref().unwrap().stats.func_entries > 1);
             }
             vm.take_output()
@@ -1125,7 +1158,7 @@ mod tests {
                 let FuncJitState::Compiled(code) = &state.func else {
                     panic!("branching leaf did not compile");
                 };
-                assert!(matches!(&code.entry, super::FunctionEntry::IntegerLeaf(_)));
+                assert!(matches!(&code.entry, super::FunctionEntry::ScalarLeaf(_)));
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert!(stats.func_entries > 2);
                 assert_eq!(stats.deopts, 2);
@@ -1163,7 +1196,7 @@ mod tests {
                 let FuncJitState::Compiled(code) = &state.func else {
                     panic!("arithmetic leaf did not compile");
                 };
-                assert!(matches!(&code.entry, super::FunctionEntry::IntegerLeaf(_)));
+                assert!(matches!(&code.entry, super::FunctionEntry::ScalarLeaf(_)));
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert!(stats.func_entries > 1);
                 assert_eq!(stats.deopts, 1);

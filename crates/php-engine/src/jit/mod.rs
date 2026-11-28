@@ -296,7 +296,7 @@ enum LoopEntry {
 #[derive(Clone)]
 enum FunctionEntry {
     Native(FuncEntryFn),
-    IntegerLeaf(Arc<safe_scalar::Function>),
+    ScalarLeaf(Arc<safe_scalar::Function>),
 }
 
 /// Metadata for one packed `foreach` iterator tracked in `JitCtx::iters[iter_id]`.
@@ -698,7 +698,7 @@ impl JitRuntime {
                 return Some(bind_shared_func(shared, plan));
             }
         }
-        if let Some(compiled) = compile_integer_leaf(oa, plan) {
+        if let Some(compiled) = compile_scalar_leaf(oa, plan) {
             self.stats.funcs_compiled += 1;
             return Some(bind_shared_func(compiled, plan));
         }
@@ -814,11 +814,11 @@ struct SharedFuncCode {
     code_owner: Option<SharedCodeOwner>,
 }
 
-fn compile_integer_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<SharedFuncCode> {
+fn compile_scalar_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<SharedFuncCode> {
     let code = safe_scalar::Function::compile(oa, plan)?;
     let deopt_valid_masks = code.deopt_masks(plan);
     Some(SharedFuncCode {
-        entry: FunctionEntry::IntegerLeaf(Arc::new(code)),
+        entry: FunctionEntry::ScalarLeaf(Arc::new(code)),
         is_recursive: false,
         deopt_valid_masks,
         uses_string_owners: false,
@@ -1251,7 +1251,7 @@ fn persistent_compile_func(
     if total >= MAX_PERSISTENT_CACHE_ENTRIES {
         return None;
     }
-    let shared = if let Some(compiled) = compile_integer_leaf(oa, plan) {
+    let shared = if let Some(compiled) = compile_scalar_leaf(oa, plan) {
         compiled
     } else {
         let compiler = generation.native_compiler()?;
