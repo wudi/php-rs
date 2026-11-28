@@ -5687,7 +5687,9 @@ builds. With interception disabled, it now accounts for growth of 64 bytes
 per destructor iteration across the sampled range. Eight requests on a
 single worker retain identical object IDs and heap readings across several
 table expansions. The original pinned `gh19983` fixture now matches the
-reference output and exit 255 with interception enabled and disabled.
+reference output and exit 255 with interception enabled and disabled. All
+357 macOS heap-shadow tests pass, including a new test that refills the
+retained capacity in a fresh request, forces growth and checks the free.
 
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned

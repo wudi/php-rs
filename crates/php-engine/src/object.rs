@@ -862,7 +862,7 @@ mod tests {
     #[test]
     fn pop_free_skips_stale_handles() {
         let mut s = Store {
-            objects: vec![None, None, None],
+            objects: OwnedVec::from_exact_iter([None, None, None].into_iter()),
             serials: Vec::new(),
             free: vec![2, 467, 1],
         };
