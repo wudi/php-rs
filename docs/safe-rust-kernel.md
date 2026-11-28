@@ -5423,6 +5423,28 @@ cases and 284 HTTP comparisons.
 Linux passes the same 12 optimized comparisons, exact normal heap trace
 and 284 HTTP comparisons.
 
+Checkpoint 78 owns the unserialize identity sets used for membership checks
+during parsing and fixup. The sets keep their previous field width and use
+hashbrown's reported allocation size. The accounting records a replacement
+before retiring its predecessor. A shadow test matches the old standard
+library set's live and peak charges through 5000 insertions and duplicates.
+
+The no-hook decoder peak gap for the 5000-integer sample falls from 78064 to
+240 bytes, recovering 77824 bytes. The mixed JSON and serialization sample
+has a 764-byte peak gap, including the 476-byte startup difference. All ten
+memory comparisons still match the reference. The temporary allocator change
+is reverted after the experiment. The same experimental executable also
+matches all 23 local memory cases, including native GC and shutdown cases.
+
+The normal macOS build retains the exact heap trace, matches all 12 focused
+cases in both modes and preserves all 169 pinned PHPT verdicts (168 passed,
+one skipped). Seven alternating JIT-disabled trials of 300 decodes of 4096
+integers measure median times of 193.240 → 195.577 ms (+1.2%).
+macOS passes 351 heap-shadow tests, formatting, 1140 CLI differential cases
+and 284 HTTP comparisons.
+Linux passes the 12 focused comparisons in both modes, the exact heap trace,
+the optimized identity-set growth test and 284 HTTP comparisons.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

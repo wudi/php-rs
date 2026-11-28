@@ -19,6 +19,7 @@ use super::arg;
 use crate::array::{Key, ZArray};
 use crate::class::{ClassEntry, cflags};
 use crate::func::BuiltinFn;
+use crate::identity_set::IdentitySet;
 use crate::object::{SLOT_RO_INIT, ZObj, oflags};
 use crate::vm::Vm;
 use crate::vm::call_buffer::FrameControlBuffer;
@@ -713,11 +714,11 @@ pub struct UnserState {
     /// var_hash entries (`None` = invalidated after a failed nested call)
     entries: FrameControlBuffer<Option<ZRef>>,
     /// internal cells (pointer identity)
-    cells: HashSet<usize>,
+    cells: IdentitySet,
     /// cells that `R:` turned into real references
-    real: HashSet<usize>,
+    real: IdentitySet,
     /// objects created here whose properties may hold internal cells
-    created: HashSet<usize>,
+    created: IdentitySet,
     delayed: Vec<Delayed>,
     /// overwritten values, released at the end (`var_push_dtor_value`)
     garbage: Vec<Zval>,
@@ -738,9 +739,9 @@ fn unser_init(vm: &mut Vm) -> Rc<RefCell<UnserState>> {
     if e.serialize_lock > 0 || e.unser_level == 0 {
         let d = Rc::new(RefCell::new(UnserState {
             entries: FrameControlBuffer::new(),
-            cells: HashSet::new(),
-            real: HashSet::new(),
-            created: HashSet::new(),
+            cells: IdentitySet::new(),
+            real: IdentitySet::new(),
+            created: IdentitySet::new(),
             delayed: Vec::new(),
             garbage: Vec::new(),
             allowed: None,
@@ -839,16 +840,16 @@ fn rc_ptr(r: &ZRef) -> usize {
 /// Unwraps the internal cells of a parsed value.
 struct Fixup<'a> {
     st: &'a Rc<RefCell<UnserState>>,
-    seen_cells: HashSet<usize>,
-    seen_objs: HashSet<usize>,
+    seen_cells: IdentitySet,
+    seen_objs: IdentitySet,
 }
 
 impl<'a> Fixup<'a> {
     fn new(st: &'a Rc<RefCell<UnserState>>) -> Self {
         Fixup {
             st,
-            seen_cells: HashSet::new(),
-            seen_objs: HashSet::new(),
+            seen_cells: IdentitySet::new(),
+            seen_objs: IdentitySet::new(),
         }
     }
 

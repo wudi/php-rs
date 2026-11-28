@@ -19,6 +19,7 @@ pub mod func;
 mod glob;
 mod heap_allocation;
 pub mod http_pool;
+mod identity_set;
 #[cfg(feature = "jit")]
 pub mod jit;
 pub mod mem;
