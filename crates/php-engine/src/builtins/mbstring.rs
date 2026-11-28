@@ -11,6 +11,7 @@ use super::{arg, has_arg};
 use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
 use crate::array::{Key, ZArray};
+use crate::byte_buffer::{ByteBuffer, ByteOutput};
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -6909,16 +6910,26 @@ fn convert(vm: &mut Vm, from: Enc, to: Enc, input: &[u8]) -> Vec<u8> {
         };
     }
     if is_codec(to.kind) {
-        let b = bad_subst(m);
-        let cps: Vec<u32> = units(from, input)
-            .iter()
-            .filter_map(|u| if u.is_bad() { b } else { Some(u.cp) })
-            .collect();
+        let cps = conversion_codepoints(from, input, m);
         return codec_encode(to.kind, &cps);
     }
     let (out, err) = encode_counted(to, &units(from, input), m);
     vm.ext.mb_illegal_chars += err as i64;
     out
+}
+
+fn conversion_codepoints(from: Enc, input: &[u8], mode: Mode) -> Vec<u32> {
+    let substitute = bad_subst(mode);
+    units(from, input)
+        .iter()
+        .filter_map(|unit| {
+            if unit.is_bad() {
+                substitute
+            } else {
+                Some(unit.cp)
+            }
+        })
+        .collect()
 }
 
 fn codec_decode(k: Kind, input: &[u8]) -> Vec<u32> {
@@ -7112,8 +7123,8 @@ fn html_entity(cp: u32) -> Option<&'static str> {
 }
 
 /// `mb_wchar_to_htmlent`: only bytes >= 0x80 are entity-encoded.
-fn html_encode(cps: &[u32]) -> Vec<u8> {
-    let mut out = Vec::new();
+fn html_encode<B: ByteOutput + Default>(cps: &[u32]) -> B {
+    let mut out = B::default();
     for &cp in cps {
         if cp < 0x80 {
             out.push(cp as u8);
@@ -12374,11 +12385,21 @@ fn mb_output_handler(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     }
 
     let out_enc = lookup(out_name.as_bytes()).unwrap_or_else(utf8);
-    let out = convert(vm, current(vm), out_enc, str.as_bytes());
+    let from = current(vm);
+    let output = if matches!(out_enc.kind, Kind::HtmlEntities) {
+        let cps = if is_codec(from.kind) {
+            codec_decode(from.kind, str.as_bytes())
+        } else {
+            conversion_codepoints(from, str.as_bytes(), mode(vm))
+        };
+        html_encode::<ByteBuffer>(&cps)
+    } else {
+        convert(vm, from, out_enc, str.as_bytes()).into()
+    };
     if status & OB_FINAL != 0 {
         vm.ext.mb_outconv_enabled = false;
     }
-    Zval::Str(ZStr::new(out))
+    Zval::Str(ZStr::from_buffer(output))
 }
 
 /// `mbstring.http_output_conv_mimetypes` matched against the Content-Type.

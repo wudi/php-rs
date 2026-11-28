@@ -5662,7 +5662,18 @@ on macOS. Seven interleaved samples of the same accumulation loop give
 medians of 4.336 ms native, 32.678 ms stepwise checked, 2.567 ms using local
 values and 243.170 ms interpreted. Other checked loops retain the stepwise
 executor. All 356 macOS heap-shadow tests and 1,143 local differential cases
-pass.
+pass. Linux also passes all 356 heap-shadow tests, the 29 two-mode fixtures,
+34 responses across JIT cache reload, and 284 cross-request HTTP comparisons.
+
+Checkpoint 87 enables `forbid(unsafe_code)` in the AST, lexer, parser and
+standalone runtime stub. The all-targets check covers the parser's generated
+code. `getimagesize` carries its assembled stream bytes in an owned buffer
+through image detection, preserving the shared slice for a native PHAR
+entry. The HTML-ENTITIES output handler writes to the same owned buffer type
+and passes it directly to the resulting PHP string. Both pinned out-of-memory
+cases pass in the ordinary optimized build and with allocator interception
+disabled. The newline-free image fixture fails at a 2,113,536-byte request
+with exit 255. The output handler exits 255 with an empty output buffer.
 
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
