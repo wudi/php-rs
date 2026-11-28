@@ -5947,6 +5947,20 @@ loop shape and uses the largest signed 64-bit counter bound. It reaches
 the timeout in both execution modes on both platforms, with matching
 diagnostic bytes and exit 255.
 
+Checkpoints 100–103 lower direct numeric builtin calls and scalar array
+operations to checked Rust. A failing integer builtin guard resumes call
+setup so PHP can produce the exception or promoted value. Array reads and
+writes use the execution-local owner. A failed lookup, non-plain element
+or overflowing compound update resumes the original opcode. Tests exercise
+copy-on-write with a live alias, reference elements, missing indices, and
+literal keys containing a NUL byte.
+
+All 377 optimized heap-shadow tests, 1,157 CLI comparisons and 284 warm
+HTTP responses pass on macOS. Both modes match the reference for 42 JIT
+cases, and all three multi-worker cache integrations pass. The separate
+branching OSR timer enters the compiled loop once and deoptimizes once,
+then matches the reference diagnostic and exit 255.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
