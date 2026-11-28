@@ -105,6 +105,17 @@ impl ZStr {
         thread_local!(static EMPTY: ZStr = ZStr::from_parts(Rc::new(Vec::new()), true, false));
         EMPTY.with(|e| e.clone())
     }
+    /// Zend's static interned empty string (`ZSTR_EMPTY_ALLOC()`).
+    #[inline]
+    pub fn interned_empty() -> ZStr {
+        thread_local! {
+            static INTERNED_EMPTY: ZStr = {
+                let _pause = crate::mem::pause();
+                ZStr::from_parts(Rc::new(Vec::new()), true, true)
+            };
+        }
+        INTERNED_EMPTY.with(|e| e.clone())
+    }
     /// Zend's static 256-entry interned one-byte string table (`ZSTR_CHAR(b)`).
     /// Zero heap allocation per `$str[$i]` fetch and exact `interned` parity with PHP 8.5.
     #[inline]
@@ -120,10 +131,10 @@ impl ZStr {
     /// `zend_string_finit_fast`: the empty string and one-byte strings are
     /// interned, longer ones are ordinary strings.
     pub fn finit_fast(v: Vec<u8>) -> ZStr {
-        if v.len() <= 1 {
-            ZStr::interned(Rc::new(v))
-        } else {
-            ZStr::new(v)
+        match v.as_slice() {
+            [] => ZStr::interned_empty(),
+            [b] => ZStr::one_byte(*b),
+            _ => ZStr::new(v),
         }
     }
     /// `ZSTR_IS_VALID_UTF8`: a flag on the string, copied along with it.

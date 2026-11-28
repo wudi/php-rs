@@ -506,6 +506,9 @@ impl FastPropSlot {
         slot: 0,
         write_tag_mask: 0,
     };
+    /// Sentinel stored in `ce_id` on `InitNsFcallByName` opcodes once `op_init_fcall`
+    /// resolves the unqualified namespaced call to a global builtin function.
+    pub const NS_GLOBAL_BUILTIN: u32 = u32::MAX - 1;
 }
 
 /// Value source for a `FastBody` parameter or literal operand.
@@ -1020,6 +1023,17 @@ impl OpArray {
                 scope_id: scope_id.unwrap_or(u32::MAX),
                 slot: *slot as u32,
                 write_tag_mask,
+            });
+        } else if let OpCache::Func(f) = &entry
+            && matches!(f.body, crate::func::FuncBody::Builtin(_))
+            && !f.name.as_bytes().contains(&b'\\')
+            && let Some(fp) = self.fast_prop_cache.get(i)
+        {
+            fp.set(FastPropSlot {
+                ce_id: FastPropSlot::NS_GLOBAL_BUILTIN,
+                scope_id: u32::MAX,
+                slot: 0,
+                write_tag_mask: 0,
             });
         }
         *self.op_cache[i].borrow_mut() = entry;

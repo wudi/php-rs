@@ -1986,7 +1986,7 @@ impl Vm {
                     .and_then(|props| props.get_str(name).cloned())
             };
             return if check_empty {
-                !value.is_some_and(|value| super::ops::truthy(&value.deref()))
+                !value.is_some_and(|value| self.is_true(&value.deref()))
             } else {
                 value.is_some_and(|value| !value.deref().is_null())
             };
@@ -2023,7 +2023,7 @@ impl Vm {
                             GUARD_ISSET,
                             vec![Zval::Str(name.clone())],
                         );
-                        let set = v.is_some_and(|v| super::ops::truthy(&v));
+                        let set = v.is_some_and(|v| self.is_true(&v));
                         if !set {
                             return check_empty;
                         }
@@ -2037,7 +2037,7 @@ impl Vm {
                                         GUARD_GET,
                                         vec![Zval::Str(name.clone())],
                                     );
-                                    !v.is_some_and(|v| super::ops::truthy(&v))
+                                    !v.is_some_and(|v| self.is_true(&v))
                                 }
                                 // no __get: `retval` stays uninitialized, which
                                 // empty() sees as an empty value
@@ -2116,7 +2116,7 @@ impl Vm {
                         return false;
                     }
                     return if check_empty {
-                        !super::ops::truthy(&v)
+                        !self.is_true(&v)
                     } else {
                         !v.deref().is_null()
                     };
@@ -2130,7 +2130,7 @@ impl Vm {
         };
         if let Some(v) = found {
             return if check_empty {
-                !super::ops::truthy(&v)
+                !self.is_true(&v)
             } else {
                 !v.is_null()
             };
@@ -2138,7 +2138,7 @@ impl Vm {
         if let Some(is) = ce.magic.isset.clone() {
             if !Self::guard_active(o, name, GUARD_ISSET) {
                 let r = self.call_magic(o, &is, name, GUARD_ISSET, vec![Zval::Str(name.clone())]);
-                let set = r.is_some_and(|v| super::ops::truthy(&v));
+                let set = r.is_some_and(|v| self.is_true(&v));
                 if !set {
                     return check_empty;
                 }
@@ -2152,7 +2152,7 @@ impl Vm {
                                 GUARD_GET,
                                 vec![Zval::Str(name.clone())],
                             );
-                            return !v.is_some_and(|v| super::ops::truthy(&v));
+                            return !v.is_some_and(|v| self.is_true(&v));
                         }
                     }
                     // no __get: the result stays uninitialized, so empty()

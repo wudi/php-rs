@@ -1551,11 +1551,17 @@ impl Vm {
                                         let v = &props[*slot];
                                         if !v.is_undef() {
                                             let d = v.deref();
-                                            Some(if is_empty {
-                                                !super::ops::truthy(&d)
+                                            if is_empty {
+                                                if matches!(d, Zval::Obj(_))
+                                                    || matches!(d, Zval::Double(f) if f.is_nan())
+                                                {
+                                                    None
+                                                } else {
+                                                    Some(!super::ops::truthy(&d))
+                                                }
                                             } else {
-                                                !d.is_null()
-                                            })
+                                                Some(!d.is_null())
+                                            }
                                         } else {
                                             None
                                         }

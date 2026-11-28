@@ -155,25 +155,133 @@ pub const HYBRID_MAX_OPS: usize = 256;
 /// loop-free methods while hot CLI paths and long-lived servers compile once
 /// into `PROCESS_JIT`.
 pub const HYBRID_JIT_THRESHOLD: u32 = 1024;
-/// Call count before a loop-bearing `OpArray` compiles in Tier-11 Hybrid mode.
-pub const HYBRID_LOOP_FUNC_THRESHOLD: u32 = 32;
+/// Call count before a loop-bearing `OpArray` compiles on function entry in
+/// Tier-11 Hybrid mode (hot single-call loops still compile on backedge at
+/// `LOOP_JIT_THRESHOLD = 32` via `try_jit_loop -> try_jit_hybrid`).
+pub const HYBRID_LOOP_FUNC_THRESHOLD: u32 = 128;
+
+/// Classify a foldable `InitFcallByName` / `InitNsFcallByName` + `Send*` + `DoFcall`
+/// intrinsic call sequence, returning `(kind, n_args)` if eligible for native lowering.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HybridIntrinsic {
+    Strlen,
+    Ord,
+    Strpos,
+    Strspn,
+    Strcspn,
+    Substr,
+}
+
+fn match_hybrid_intrinsic(
+    oa: &OpArray,
+    ip: usize,
+    jump_targets: Option<&[bool]>,
+) -> Option<(HybridIntrinsic, usize, bool)> {
+    let op = oa.ops.get(ip)?;
+    let (is_ns, name_op) = match op.code {
+        Opcode::InitFcallByName => (false, op.op2),
+        Opcode::InitNsFcallByName => (true, op.op1),
+        _ => return None,
+    };
+    let Operand::Const(name_lit) = name_op else {
+        return None;
+    };
+    let Some(Zval::Str(fname)) = oa.literals.get(name_lit as usize) else {
+        return None;
+    };
+    let nb = fname.as_bytes();
+    let kind = if nb.eq_ignore_ascii_case(b"strlen") {
+        HybridIntrinsic::Strlen
+    } else if nb.eq_ignore_ascii_case(b"ord") {
+        HybridIntrinsic::Ord
+    } else if nb.eq_ignore_ascii_case(b"strpos") {
+        HybridIntrinsic::Strpos
+    } else if nb.eq_ignore_ascii_case(b"strspn") {
+        HybridIntrinsic::Strspn
+    } else if nb.eq_ignore_ascii_case(b"strcspn") {
+        HybridIntrinsic::Strcspn
+    } else if nb.eq_ignore_ascii_case(b"substr") {
+        HybridIntrinsic::Substr
+    } else {
+        return None;
+    };
+    let (min_args, max_args) = match kind {
+        HybridIntrinsic::Strlen | HybridIntrinsic::Ord => (1, 1),
+        HybridIntrinsic::Strpos | HybridIntrinsic::Substr => (2, 3),
+        HybridIntrinsic::Strspn | HybridIntrinsic::Strcspn => (2, 4),
+    };
+    let mut n_args = 0usize;
+    while n_args < max_args {
+        let send_ip = ip + 1 + n_args;
+        let Some(send_op) = oa.ops.get(send_ip) else {
+            return None;
+        };
+        if let Some(jt) = jump_targets
+            && jt[send_ip]
+        {
+            return None;
+        }
+        if matches!(send_op.code, Opcode::SendVal | Opcode::SendVarEx)
+            && send_op.op2 == Operand::Unused
+            && (send_op.ext & crate::compile::expr::SEND_ARGS) as usize == n_args + 1
+            && matches!(
+                send_op.op1,
+                Operand::Const(_) | Operand::Cv(_) | Operand::Tmp(_)
+            )
+        {
+            n_args += 1;
+        } else {
+            break;
+        }
+    }
+    if n_args < min_args {
+        return None;
+    }
+    let call_ip = ip + 1 + n_args;
+    if let Some(jt) = jump_targets
+        && jt.get(call_ip).copied().unwrap_or(true)
+    {
+        return None;
+    }
+    let call_op = oa.ops.get(call_ip)?;
+    if call_op.code != Opcode::DoFcall
+        || !matches!(call_op.result, Operand::Cv(_) | Operand::Tmp(_))
+    {
+        return None;
+    }
+    Some((kind, n_args, is_ns))
+}
 
 /// Profitability heuristic: only compile an `OpArray` in Tier-11 Hybrid mode
-/// when a substantial fraction of its opcodes lower to native inline IR rather
-/// than pure C-ABI glue callouts.
+/// when a majority of its active opcodes lower to native inline IR rather than
+/// C-ABI glue callouts (otherwise callout overhead + Cranelift compile time
+/// exceeds VM dispatch).
 pub fn is_hybrid_profitable(oa: &OpArray, has_loop: bool) -> bool {
     let n = oa.ops.len();
     if oa.is_generator || n < HYBRID_MIN_OPS || n > HYBRID_MAX_OPS {
         return false;
     }
     let mut inline_ops = 0usize;
-    for op in &oa.ops {
+    let mut active_ops = 0usize;
+    let mut ip = 0usize;
+    while ip < n {
+        let code = oa.ops[ip].code;
+        if matches!(code, Opcode::Nop | Opcode::OpData) {
+            ip += 1;
+            continue;
+        }
+        if let Some((_, n_args, _)) = match_hybrid_intrinsic(oa, ip, None) {
+            let span = n_args + 2;
+            inline_ops += span;
+            active_ops += span;
+            ip += span;
+            continue;
+        }
+        active_ops += 1;
         use Opcode::*;
         if matches!(
-            op.code,
-            Nop | OpData
-                | Jmp
-                | JmpZ
+            code,
+            Jmp | JmpZ
                 | JmpNz
                 | JmpZEx
                 | JmpNzEx
@@ -186,6 +294,13 @@ pub fn is_hybrid_profitable(oa: &OpArray, has_loop: bool) -> bool {
                 | AssignOp
                 | AssignObj
                 | AssignObjOp
+                | FetchObjR
+                | FetchObjIs
+                | FetchDimR
+                | FetchDimIs
+                | FetchDimFuncArg
+                | IssetIsEmptyPropObj
+                | IssetIsEmptyDimObj
                 | QmAssign
                 | Coalesce
                 | PreInc
@@ -218,9 +333,10 @@ pub fn is_hybrid_profitable(oa: &OpArray, has_loop: bool) -> bool {
         ) {
             inline_ops += 1;
         }
+        ip += 1;
     }
-    let min_pct = if has_loop { 30 } else { 40 };
-    inline_ops >= 4 && inline_ops * 100 >= n * min_pct
+    let min_pct = if has_loop { 45 } else { 60 };
+    inline_ops >= 6 && active_ops > 0 && inline_ops * 100 >= active_ops * min_pct
 }
 
 /// Status returned by hybrid C-ABI callout helpers.
@@ -298,6 +414,9 @@ pub fn register_symbols(builder: &mut JITBuilder) {
         "phprs_hyb_make_byte_str",
         phprs_hyb_make_byte_str as *const u8,
     );
+    builder.symbol("phprs_hyb_strpos", phprs_hyb_strpos as *const u8);
+    builder.symbol("phprs_hyb_strspn", phprs_hyb_strspn as *const u8);
+    builder.symbol("phprs_hyb_substr", phprs_hyb_substr as *const u8);
     builder.symbol("phprs_hyb_free_slot", phprs_hyb_free_slot as *const u8);
     builder.symbol(
         "phprs_hyb_poll_backedge",
@@ -767,25 +886,35 @@ pub unsafe extern "C" fn phprs_hyb_isset_dim(
             _ => None,
         };
         if let Some(found) = hit {
-            let r = match found {
+            let r_opt = match found {
                 Some(Zval::Ref(rf)) => {
                     let v = rf.get();
                     if is_empty {
-                        !crate::vm::ops::truthy(&v)
+                        if matches!(v, Zval::Obj(_)) || matches!(v, Zval::Double(f) if f.is_nan()) {
+                            None
+                        } else {
+                            Some(!crate::vm::ops::truthy(&v))
+                        }
                     } else {
-                        !v.is_null()
+                        Some(!v.is_null())
                     }
                 }
                 Some(v) => {
                     if is_empty {
-                        !crate::vm::ops::truthy(v)
+                        if matches!(v, Zval::Obj(_)) || matches!(v, Zval::Double(f) if f.is_nan()) {
+                            None
+                        } else {
+                            Some(!crate::vm::ops::truthy(v))
+                        }
                     } else {
-                        !v.is_null()
+                        Some(!v.is_null())
                     }
                 }
-                None => is_empty,
+                None => Some(is_empty),
             };
-            return unsafe { store_result_fast(vm, fi, op.result, Zval::Bool(r), ip + 1) };
+            if let Some(r) = r_opt {
+                return unsafe { store_result_fast(vm, fi, op.result, Zval::Bool(r), ip + 1) };
+            }
         }
     }
     vm.frames[fi].ip = ip + 1;
@@ -833,11 +962,17 @@ pub unsafe extern "C" fn phprs_hyb_isset_prop(
                         let v = &props[*slot];
                         if !v.is_undef() {
                             let d = v.deref();
-                            Some(if is_empty {
-                                !crate::vm::ops::truthy(&d)
+                            if is_empty {
+                                if matches!(d, Zval::Obj(_))
+                                    || matches!(d, Zval::Double(f) if f.is_nan())
+                                {
+                                    None
+                                } else {
+                                    Some(!crate::vm::ops::truthy(&d))
+                                }
                             } else {
-                                !d.is_null()
-                            })
+                                Some(!d.is_null())
+                            }
                         } else {
                             None
                         }
@@ -1404,6 +1539,119 @@ pub unsafe extern "C" fn phprs_hyb_make_byte_str(byte: u8, dst: *mut Zval) {
     }
 }
 
+/// Zero-CallSlot leaf helper for `strpos($h, $n [, $off])`.
+/// Returns `>= 0` on match, `-1` when not found, or `-2` if `off` is negative/out-of-range
+/// (signalling the caller to branch to the slow path before mutating anything).
+pub unsafe extern "C" fn phprs_hyb_strpos(
+    h_vec: *const Vec<u8>,
+    n_vec: *const Vec<u8>,
+    off: i64,
+) -> i64 {
+    let h = unsafe { (&*h_vec).as_slice() };
+    let n = unsafe { (&*n_vec).as_slice() };
+    if off < 0 || (off as usize) > h.len() {
+        return -2;
+    }
+    let from = off as usize;
+    if n.is_empty() {
+        return from as i64;
+    }
+    if n.len() > h.len() - from {
+        return -1;
+    }
+    match memchr::memmem::find(&h[from..], n) {
+        Some(p) => (p + from) as i64,
+        None => -1,
+    }
+}
+
+/// Zero-CallSlot leaf helper for `strspn` (`accept != 0`) and `strcspn` (`accept == 0`).
+pub unsafe extern "C" fn phprs_hyb_strspn(
+    s_vec: *const Vec<u8>,
+    mask_vec: *const Vec<u8>,
+    off: i64,
+    has_len: u8,
+    len_arg: i64,
+    accept: u8,
+) -> i64 {
+    let st = unsafe { (&*s_vec).as_slice() };
+    let m = unsafe { (&*mask_vec).as_slice() };
+    let slen = st.len() as i64;
+    let start = if off < 0 {
+        (slen + off).max(0)
+    } else {
+        off.min(slen)
+    } as usize;
+    let end = if has_len != 0 {
+        if len_arg < 0 {
+            ((slen + len_arg).max(start as i64)) as usize
+        } else {
+            start + len_arg.min(slen - start as i64) as usize
+        }
+    } else {
+        slen as usize
+    };
+    let seg = &st[start..end.max(start)];
+    let acc = accept != 0;
+    let n = match (m, acc) {
+        ([], false) => seg.len(),
+        ([], true) => 0,
+        ([a], false) => memchr::memchr(*a, seg).unwrap_or(seg.len()),
+        ([a, b], false) => memchr::memchr2(*a, *b, seg).unwrap_or(seg.len()),
+        ([a, b, c], false) => memchr::memchr3(*a, *b, *c, seg).unwrap_or(seg.len()),
+        ([a], true) => seg.iter().take_while(|c| *c == a).count(),
+        (mask, _) if seg.len() >= 16 && mask.len() >= 4 => {
+            let mut contains = [false; 256];
+            for &byte in mask {
+                contains[byte as usize] = true;
+            }
+            seg.iter()
+                .take_while(|&&byte| contains[byte as usize] == acc)
+                .count()
+        }
+        (mask, _) => seg.iter().take_while(|c| mask.contains(c) == acc).count(),
+    };
+    n as i64
+}
+
+/// Zero-CallSlot leaf helper for `substr($s, $start [, $len])` into a plain `dst` slot.
+pub unsafe extern "C" fn phprs_hyb_substr(
+    s_vec: *const Vec<u8>,
+    start: i64,
+    has_len: u8,
+    len_arg: i64,
+    dst: *mut Zval,
+) {
+    let st = unsafe { (&*s_vec).as_slice() };
+    let slen = st.len() as i64;
+    let (a, e) = if start > slen {
+        (st.len(), st.len())
+    } else {
+        let s = if start < 0 {
+            (slen + start).max(0)
+        } else {
+            start
+        };
+        let end = if has_len == 0 {
+            slen
+        } else if len_arg < 0 {
+            (slen + len_arg).max(s)
+        } else {
+            (s + len_arg).min(slen)
+        };
+        (s as usize, end.max(s) as usize)
+    };
+    let out = match e - a {
+        0 => crate::zval::ZStr::interned_empty(),
+        1 => crate::zval::ZStr::one_byte(st[a]),
+        _ => crate::zval::ZStr::from_slice(&st[a..e]),
+    };
+    // SAFETY: caller verified `dst` holds a trivially-droppable `Zval` (`tag <= DOUBLE`).
+    unsafe {
+        std::ptr::write(dst, Zval::Str(out));
+    }
+}
+
 /// Drop a refcounted `Zval` slot (`Arr`/`Obj`/`Ref`/`Resource`) and drain any queued dtors.
 pub unsafe extern "C" fn phprs_hyb_free_slot(
     vm_ptr: *mut Vm,
@@ -1480,6 +1728,9 @@ struct HybridHelpers {
     free_str_slot: FuncRef,
     free_str_ptr: FuncRef,
     make_byte_str: FuncRef,
+    strpos: FuncRef,
+    strspn: FuncRef,
+    substr: FuncRef,
     free_slot: FuncRef,
     poll_backedge: FuncRef,
     get_ip: FuncRef,
@@ -1526,6 +1777,21 @@ impl HybridHelpers {
             free_str_slot: decl("phprs_hyb_free_str_slot", &[ptr_ty, types::I32], None)?,
             free_str_ptr: decl("phprs_hyb_free_str_ptr", &[ptr_ty], None)?,
             make_byte_str: decl("phprs_hyb_make_byte_str", &[types::I8, ptr_ty], None)?,
+            strpos: decl(
+                "phprs_hyb_strpos",
+                &[ptr_ty, ptr_ty, types::I64],
+                Some(types::I64),
+            )?,
+            strspn: decl(
+                "phprs_hyb_strspn",
+                &[ptr_ty, ptr_ty, types::I64, types::I8, types::I64, types::I8],
+                Some(types::I64),
+            )?,
+            substr: decl(
+                "phprs_hyb_substr",
+                &[ptr_ty, types::I64, types::I8, types::I64, ptr_ty],
+                None,
+            )?,
             free_slot: decl(
                 "phprs_hyb_free_slot",
                 &[ptr_ty, ptr_ty, ptr_ty, types::I32, types::I32],
@@ -2845,13 +3111,10 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
                     self.emit_callout(ip, self.helpers.exec_op, None);
                 }
             }
-            InitFcallByName => {
+            InitFcallByName | InitNsFcallByName => {
                 if !self.lower_init_fcall_intrinsic(ip, op) {
                     self.emit_callout(ip, self.helpers.init_fcall, None);
                 }
-            }
-            InitNsFcallByName => {
-                self.emit_callout(ip, self.helpers.init_fcall, None);
             }
             InitMethodCall => {
                 self.emit_callout(ip, self.helpers.init_method, None);
@@ -2875,10 +3138,10 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
                 self.lower_fetch_dim(ip, op);
             }
             IssetIsEmptyDimObj => {
-                self.emit_callout(ip, self.helpers.isset_dim, None);
+                self.lower_isset_dim(ip, op);
             }
             IssetIsEmptyPropObj => {
-                self.emit_callout(ip, self.helpers.isset_prop, None);
+                self.lower_isset_prop(ip, op);
             }
             FetchConstant => {
                 self.emit_callout(ip, self.helpers.fetch_const, None);
@@ -4085,51 +4348,68 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
         self.emit_callout(ip, self.helpers.fetch_dim, None);
     }
 
-    /// Fold global `InitFcallByName("strlen" | "ord") + SendVal/SendVarEx + DoFcall`
-    /// into 2 direct native loads on `ZStr` (`Vec<u8>::len` / `byte0`), jumping straight
-    /// to `ip + 3` with zero C-ABI calls.
-    fn lower_init_fcall_intrinsic(&mut self, ip: usize, op: &Op) -> bool {
-        if ip + 2 >= self.oa.ops.len() || self.jump_targets[ip + 1] || self.jump_targets[ip + 2] {
-            return false;
-        }
-        let Operand::Const(name_lit) = op.op2 else {
-            return false;
-        };
-        let Some(Zval::Str(fname)) = self.oa.literals.get(name_lit as usize) else {
-            return false;
-        };
-        let is_strlen = fname.as_bytes().eq_ignore_ascii_case(b"strlen");
-        let is_ord = !is_strlen && fname.as_bytes().eq_ignore_ascii_case(b"ord");
-        if !is_strlen && !is_ord {
-            return false;
-        }
-        let send_op = &self.oa.ops[ip + 1];
-        let call_op = &self.oa.ops[ip + 2];
-        if !matches!(send_op.code, Opcode::SendVal | Opcode::SendVarEx)
-            || send_op.op2 != Operand::Unused
-            || (send_op.ext & crate::compile::expr::SEND_ARGS) != 1
-            || call_op.code != Opcode::DoFcall
-        {
-            return false;
-        }
-        let (Operand::Cv(dst) | Operand::Tmp(dst)) = call_op.result else {
-            return false;
-        };
-        let (Operand::Cv(arg_s) | Operand::Tmp(arg_s)) = send_op.op1 else {
-            return false;
-        };
-        let slow = self.b.create_block();
-        self.guard_dst_plain(call_op.result, slow);
-        let atag = self.load_slot_tag(arg_s);
+    /// Evaluate PHP `empty(*val_ptr)` for `Null | Bool | Long | Double | Str | Arr`,
+    /// branching to `slow` for `Undef | Obj | Ref | Resource`.
+    fn emit_is_empty_at_ptr(&mut self, val_ptr: Value, vtag: Value, slow: Block) -> Value {
+        let done = self.b.create_block();
+        self.b.append_block_param(done, types::I8);
+
+        let is_null = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, vtag, ztag::NULL as i64);
+        let null_b = self.b.create_block();
+        let c1 = self.b.create_block();
+        self.b.ins().brif(is_null, null_b, &[], c1, &[]);
+        self.b.switch_to_block(null_b);
+        let t1 = self.b.ins().iconst(types::I8, 1);
+        self.b.ins().jump(done, &[t1.into()]);
+
+        self.b.switch_to_block(c1);
+        let is_bool = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, vtag, ztag::BOOL as i64);
+        let bool_b = self.b.create_block();
+        let c2 = self.b.create_block();
+        self.b.ins().brif(is_bool, bool_b, &[], c2, &[]);
+        self.b.switch_to_block(bool_b);
+        let bv = self
+            .b
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), val_ptr, 8);
+        let bempty = self.b.ins().icmp_imm_s(IntCC::Equal, bv, 0);
+        self.b.ins().jump(done, &[bempty.into()]);
+
+        self.b.switch_to_block(c2);
+        let is_long = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, vtag, ztag::LONG as i64);
+        let long_b = self.b.create_block();
+        let c3 = self.b.create_block();
+        self.b.ins().brif(is_long, long_b, &[], c3, &[]);
+        self.b.switch_to_block(long_b);
+        let lv = self
+            .b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), val_ptr, 8);
+        let lempty = self.b.ins().icmp_imm_s(IntCC::Equal, lv, 0);
+        self.b.ins().jump(done, &[lempty.into()]);
+
+        self.b.switch_to_block(c3);
         let is_str = self
             .b
             .ins()
-            .icmp_imm_s(IntCC::Equal, atag, ztag::STR as i64);
-        let ok_blk = self.b.create_block();
-        self.b.ins().brif(is_str, ok_blk, &[], slow, &[]);
-        self.b.switch_to_block(ok_blk);
-
-        let raw_pay = self.load_slot_pay(arg_s);
+            .icmp_imm_s(IntCC::Equal, vtag, ztag::STR as i64);
+        let str_b = self.b.create_block();
+        let c4 = self.b.create_block();
+        self.b.ins().brif(is_str, str_b, &[], c4, &[]);
+        self.b.switch_to_block(str_b);
+        let raw_pay = self
+            .b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), val_ptr, 8);
         let mask_ptr = self.b.ins().iconst(types::I64, !3i64);
         let s_vec_ptr = self.b.ins().band(raw_pay, mask_ptr);
         let slen = self.b.ins().load(
@@ -4138,34 +4418,715 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
             s_vec_ptr,
             self.layout.vec_u8_len_off,
         );
-        let out_val = if is_strlen {
-            slen
+        let s_zero = self.b.ins().icmp_imm_s(IntCC::Equal, slen, 0);
+        let str_z = self.b.create_block();
+        let str_nz = self.b.create_block();
+        self.b.ins().brif(s_zero, str_z, &[], str_nz, &[]);
+        self.b.switch_to_block(str_z);
+        let s1 = self.b.ins().iconst(types::I8, 1);
+        self.b.ins().jump(done, &[s1.into()]);
+        self.b.switch_to_block(str_nz);
+        let s_one = self.b.ins().icmp_imm_s(IntCC::Equal, slen, 1);
+        let str_1 = self.b.create_block();
+        let str_gt1 = self.b.create_block();
+        self.b.ins().brif(s_one, str_1, &[], str_gt1, &[]);
+        self.b.switch_to_block(str_gt1);
+        let s0 = self.b.ins().iconst(types::I8, 0);
+        self.b.ins().jump(done, &[s0.into()]);
+        self.b.switch_to_block(str_1);
+        let s_data_ptr = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            s_vec_ptr,
+            self.layout.vec_u8_ptr_off,
+        );
+        let b0 = self
+            .b
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), s_data_ptr, 0);
+        let is_zero_ch = self.b.ins().icmp_imm_s(IntCC::Equal, b0, b'0' as i64);
+        self.b.ins().jump(done, &[is_zero_ch.into()]);
+
+        self.b.switch_to_block(c4);
+        let is_arr = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, vtag, ztag::ARR as i64);
+        let arr_b = self.b.create_block();
+        let c5 = self.b.create_block();
+        self.b.ins().brif(is_arr, arr_b, &[], c5, &[]);
+        self.b.switch_to_block(arr_b);
+        let arr_rc = self
+            .b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), val_ptr, 8);
+        let arr_ptr = self
+            .b
+            .ins()
+            .iadd_imm_s(arr_rc, self.layout.rc_val_off as i64);
+        let n_live = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            arr_ptr,
+            self.layout.arr_n_live_off,
+        );
+        let aempty = self.b.ins().icmp_imm_s(IntCC::Equal, n_live, 0);
+        self.b.ins().jump(done, &[aempty.into()]);
+
+        self.b.switch_to_block(c5);
+        let is_dbl = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, vtag, ztag::DOUBLE as i64);
+        let dbl_b = self.b.create_block();
+        self.b.ins().brif(is_dbl, dbl_b, &[], slow, &[]);
+        self.b.switch_to_block(dbl_b);
+        let dp = self
+            .b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), val_ptr, 8);
+        let fv = self.b.ins().bitcast(types::F64, MemFlagsData::new(), dp);
+        let is_nan = self.b.ins().fcmp(FloatCC::Unordered, fv, fv);
+        let dbl_ok = self.b.create_block();
+        self.b.ins().brif(is_nan, slow, &[], dbl_ok, &[]);
+        self.b.switch_to_block(dbl_ok);
+        let fz = self.b.ins().f64const(0.0);
+        let dempty = self.b.ins().fcmp(FloatCC::Equal, fv, fz);
+        self.b.ins().jump(done, &[dempty.into()]);
+
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
+    }
+
+    /// Native inline fast path for `IssetIsEmptyPropObj` (`isset($this->p)` / `empty($this->p)`)
+    /// via `FastPropSlot` (zero C-ABI call).
+    fn lower_isset_prop(&mut self, ip: usize, op: &Op) {
+        let (Operand::Cv(dst) | Operand::Tmp(dst)) = op.result else {
+            self.emit_callout(ip, self.helpers.isset_prop, None);
+            return;
+        };
+        if !matches!(op.op2, Operand::Const(_))
+            || !matches!(op.op1, Operand::Unused | Operand::Cv(_))
+        {
+            self.emit_callout(ip, self.helpers.isset_prop, None);
+            return;
+        }
+        let is_empty = (op.ext & 1) != 0;
+        let slow = self.b.create_block();
+        self.guard_dst_plain(op.result, slow);
+        let Some(obj_ptr) = self.load_obj_ptr_or_slow(op.op1, slow) else {
+            self.b.ins().jump(slow, &[]);
+            self.b.switch_to_block(slow);
+            self.emit_callout(ip, self.helpers.isset_prop, None);
+            return;
+        };
+
+        let flags = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.layout.obj_flags_off,
+        );
+        let lazy_mask =
+            (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST) as i64;
+        let lazy_bits = self.b.ins().band_imm_s(flags, lazy_mask);
+        let not_lazy = self.b.ins().icmp_imm_s(IntCC::Equal, lazy_bits, 0);
+        let c1 = self.b.create_block();
+        self.b.ins().brif(not_lazy, c1, &[], slow, &[]);
+        self.b.switch_to_block(c1);
+
+        let ce_rc = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.layout.obj_ce_off,
+        );
+        let ce_ptr = self
+            .b
+            .ins()
+            .iadd_imm_s(ce_rc, self.layout.rc_val_off as i64);
+        let obj_ce_id = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            ce_ptr,
+            self.layout.ce_id_off,
+        );
+        let fp_off = (ip as i32) * 16;
+        let cached_ce = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.fast_props_ptr,
+            fp_off,
+        );
+        let cached_scope = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.fast_props_ptr,
+            fp_off + 4,
+        );
+        let ce_ok = self.b.ins().icmp(IntCC::Equal, obj_ce_id, cached_ce);
+        let sc_ok = self
+            .b
+            .ins()
+            .icmp(IntCC::Equal, self.frame_scope_id, cached_scope);
+        let cache_hit = self.b.ins().band(ce_ok, sc_ok);
+        let c2 = self.b.create_block();
+        self.b.ins().brif(cache_hit, c2, &[], slow, &[]);
+        self.b.switch_to_block(c2);
+
+        let borrow = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.layout.obj_props_borrow_off,
+        );
+        let read_ok = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, borrow, 0);
+        let c3 = self.b.create_block();
+        self.b.ins().brif(read_ok, c3, &[], slow, &[]);
+        self.b.switch_to_block(c3);
+
+        let prop_slot32 = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.fast_props_ptr,
+            fp_off + 8,
+        );
+        let prop_slot64 = self.b.ins().uextend(types::I64, prop_slot32);
+        let sh4 = self.b.ins().iconst(types::I64, 4);
+        let prop_bytes = self.b.ins().ishl(prop_slot64, sh4);
+        let props_data = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.layout.obj_props_vec_off + self.layout.vec_zval_ptr_off,
+        );
+        let prop_ptr = self.b.ins().iadd(props_data, prop_bytes);
+        let ptag = self
+            .b
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), prop_ptr, 0);
+
+        let res = if !is_empty {
+            let ge_null =
+                self.b
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedGreaterThanOrEqual, ptag, ztag::NULL as i64);
+            let le_obj =
+                self.b
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, ptag, ztag::OBJ as i64);
+            let ok = self.b.ins().band(ge_null, le_obj);
+            let ok_blk = self.b.create_block();
+            self.b.ins().brif(ok, ok_blk, &[], slow, &[]);
+            self.b.switch_to_block(ok_blk);
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::NotEqual, ptag, ztag::NULL as i64)
         } else {
-            // PHP 8.5 deprecates `ord()` on len != 1; only fast-path single-byte strings.
-            let is_one = self.b.ins().icmp_imm_s(IntCC::Equal, slen, 1);
-            let ord_blk = self.b.create_block();
-            self.b.ins().brif(is_one, ord_blk, &[], slow, &[]);
-            self.b.switch_to_block(ord_blk);
+            self.emit_is_empty_at_ptr(prop_ptr, ptag, slow)
+        };
+        self.store_slot_bool(dst, res);
+        self.jump_next(ip);
+
+        self.b.switch_to_block(slow);
+        self.emit_callout(ip, self.helpers.isset_prop, None);
+    }
+
+    /// Native inline fast path for `IssetIsEmptyDimObj` on packed `ZArray` (`isset($a[$i])`,
+    /// `empty($a[$i])`, `isset($this->items[$i])`) and `ZStr` (`isset($s[$i])`, `empty($s[$i])`).
+    fn lower_isset_dim(&mut self, ip: usize, op: &Op) {
+        let (Operand::Cv(ai) | Operand::Tmp(ai), Operand::Cv(dst) | Operand::Tmp(dst)) =
+            (op.op1, op.result)
+        else {
+            self.emit_callout(ip, self.helpers.isset_dim, None);
+            return;
+        };
+        let is_empty = (op.ext & 1) != 0;
+        let slow = self.b.create_block();
+        self.guard_dst_plain(op.result, slow);
+        let Some(idx) = self.load_long_or_slow(op.op2, slow) else {
+            self.b.ins().jump(slow, &[]);
+            self.b.switch_to_block(slow);
+            self.emit_callout(ip, self.helpers.isset_dim, None);
+            return;
+        };
+        let atag = self.load_slot_tag(ai);
+        let is_arr = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, atag, ztag::ARR as i64);
+        let arr_blk = self.b.create_block();
+        let str_chk = self.b.create_block();
+        self.b.ins().brif(is_arr, arr_blk, &[], str_chk, &[]);
+
+        // ---- Packed ZArray path ----
+        self.b.switch_to_block(arr_blk);
+        let arr_rc = self.load_slot_pay(ai);
+        let arr_ptr = self
+            .b
+            .ins()
+            .iadd_imm_s(arr_rc, self.layout.rc_val_off as i64);
+        let packed = self.b.ins().load(
+            types::I8,
+            MemFlagsData::trusted(),
+            arr_ptr,
+            self.layout.arr_packed_off,
+        );
+        let is_packed = self.b.ins().icmp_imm_s(IntCC::NotEqual, packed, 0);
+        let c2 = self.b.create_block();
+        self.b.ins().brif(is_packed, c2, &[], slow, &[]);
+        self.b.switch_to_block(c2);
+
+        let arr_done = self.b.create_block();
+        self.b.append_block_param(arr_done, types::I8);
+
+        let data_len = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            arr_ptr,
+            self.layout.arr_data_off + self.layout.vec_bucket_len_off,
+        );
+        let in_bounds = self.b.ins().icmp(IntCC::UnsignedLessThan, idx, data_len);
+        let ib_blk = self.b.create_block();
+        let oob_blk = self.b.create_block();
+        self.b.ins().brif(in_bounds, ib_blk, &[], oob_blk, &[]);
+
+        // Out-of-bounds on a packed array => key definitely absent (`isset=false`, `empty=true`).
+        self.b.switch_to_block(oob_blk);
+        let oob_val = self.b.ins().iconst(types::I8, is_empty as i64);
+        self.b.ins().jump(arr_done, &[oob_val.into()]);
+
+        self.b.switch_to_block(ib_blk);
+        let data_ptr = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            arr_ptr,
+            self.layout.arr_data_off + self.layout.vec_bucket_ptr_off,
+        );
+        let bsize = self
+            .b
+            .ins()
+            .iconst(types::I64, self.layout.bucket_size as i64);
+        let boff = self.b.ins().imul(idx, bsize);
+        let bptr = self.b.ins().iadd(data_ptr, boff);
+        let elem_ptr = self
+            .b
+            .ins()
+            .iadd_imm_s(bptr, self.layout.bucket_val_off as i64);
+        let etag = self
+            .b
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), elem_ptr, 0);
+        let is_nullish =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, etag, ztag::NULL as i64);
+        let nullish_blk = self.b.create_block();
+        let present_blk = self.b.create_block();
+        self.b
+            .ins()
+            .brif(is_nullish, nullish_blk, &[], present_blk, &[]);
+
+        self.b.switch_to_block(nullish_blk);
+        let nv = self.b.ins().iconst(types::I8, is_empty as i64);
+        self.b.ins().jump(arr_done, &[nv.into()]);
+
+        self.b.switch_to_block(present_blk);
+        let pval = if !is_empty {
+            let le_obj =
+                self.b
+                    .ins()
+                    .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, etag, ztag::OBJ as i64);
+            let ok_blk = self.b.create_block();
+            self.b.ins().brif(le_obj, ok_blk, &[], slow, &[]);
+            self.b.switch_to_block(ok_blk);
+            self.b.ins().iconst(types::I8, 1)
+        } else {
+            self.emit_is_empty_at_ptr(elem_ptr, etag, slow)
+        };
+        self.b.ins().jump(arr_done, &[pval.into()]);
+
+        self.b.switch_to_block(arr_done);
+        let ares = self.b.block_params(arr_done)[0];
+        self.clear_tmp_if_tmp(op.op2);
+        self.store_slot_bool(dst, ares);
+        if let Operand::Tmp(tai) = op.op1 {
+            let s_val = self.b.ins().iconst(types::I32, tai as i64);
+            let next_ip = self.b.ins().iconst(types::I32, (ip + 1) as i64);
+            let call = self.b.ins().call(
+                self.helpers.free_slot,
+                &[self.vm_ptr, self.fi_val, self.slots_ptr, s_val, next_ip],
+            );
+            let st = self.b.inst_results(call)[0];
+            let ok = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, st, HYB_CONTINUE as i64);
+            let cont = self.b.create_block();
+            self.b.ins().brif(ok, cont, &[], self.exit_block, &[]);
+            self.b.switch_to_block(cont);
+        }
+        self.jump_next(ip);
+
+        // ---- ZStr non-negative offset path (`isset($s[$i])` / `empty($s[$i])`) ----
+        self.b.switch_to_block(str_chk);
+        let is_str = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, atag, ztag::STR as i64);
+        let non_neg = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, idx, 0);
+        let str_ok = self.b.ins().band(is_str, non_neg);
+        let str_blk = self.b.create_block();
+        self.b.ins().brif(str_ok, str_blk, &[], slow, &[]);
+
+        self.b.switch_to_block(str_blk);
+        let raw_pay = self.load_slot_pay(ai);
+        let mask_ptr = self.b.ins().iconst(types::I64, !3i64);
+        let s_vec_ptr = self.b.ins().band(raw_pay, mask_ptr);
+        let slen = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            s_vec_ptr,
+            self.layout.vec_u8_len_off,
+        );
+        let s_in = self.b.ins().icmp(IntCC::UnsignedLessThan, idx, slen);
+        let sres = if !is_empty {
+            s_in
+        } else {
+            let s_done = self.b.create_block();
+            self.b.append_block_param(s_done, types::I8);
+            let s_ib = self.b.create_block();
+            let s_oob = self.b.create_block();
+            self.b.ins().brif(s_in, s_ib, &[], s_oob, &[]);
+            self.b.switch_to_block(s_oob);
+            let t1 = self.b.ins().iconst(types::I8, 1);
+            self.b.ins().jump(s_done, &[t1.into()]);
+            self.b.switch_to_block(s_ib);
             let s_data_ptr = self.b.ins().load(
                 types::I64,
                 MemFlagsData::trusted(),
                 s_vec_ptr,
                 self.layout.vec_u8_ptr_off,
             );
-            let b0 = self
+            let bptr = self.b.ins().iadd(s_data_ptr, idx);
+            let bv = self
                 .b
                 .ins()
-                .load(types::I8, MemFlagsData::trusted(), s_data_ptr, 0);
-            self.b.ins().uextend(types::I64, b0)
+                .load(types::I8, MemFlagsData::trusted(), bptr, 0);
+            let is_zero = self.b.ins().icmp_imm_s(IntCC::Equal, bv, b'0' as i64);
+            self.b.ins().jump(s_done, &[is_zero.into()]);
+            self.b.switch_to_block(s_done);
+            self.b.block_params(s_done)[0]
         };
-        if let Operand::Tmp(ts) = send_op.op1 {
-            let s_val = self.b.ins().iconst(types::I32, ts as i64);
+        self.clear_tmp_if_tmp(op.op2);
+        self.store_slot_bool(dst, sres);
+        if let Operand::Tmp(tai) = op.op1 {
+            let s_val = self.b.ins().iconst(types::I32, tai as i64);
             self.b
                 .ins()
                 .call(self.helpers.free_str_slot, &[self.slots_ptr, s_val]);
         }
-        self.store_slot_long(dst, out_val);
-        self.jump_to(ip, ip + 3);
+        self.jump_next(ip);
+
+        self.b.switch_to_block(slow);
+        self.emit_callout(ip, self.helpers.isset_dim, None);
+    }
+
+    /// Load `*const Vec<u8>` for a `Zval::Str` operand (`Const`, `Cv`, or `Tmp`),
+    /// branching to `slow` if the runtime tag is not `ztag::STR`.
+    fn load_str_vec_ptr_or_slow(&mut self, o: Operand, slow: Block) -> Option<Value> {
+        match o {
+            Operand::Const(ci) => match self.oa.literals.get(ci as usize) {
+                Some(Zval::Str(_)) => {
+                    let raw_pay = self.b.ins().load(
+                        types::I64,
+                        MemFlagsData::trusted(),
+                        self.lits_ptr,
+                        (ci as i32) * 16 + 8,
+                    );
+                    let mask_ptr = self.b.ins().iconst(types::I64, !3i64);
+                    Some(self.b.ins().band(raw_pay, mask_ptr))
+                }
+                _ => None,
+            },
+            Operand::Cv(si) | Operand::Tmp(si) => {
+                let tag = self.load_slot_tag(si);
+                let is_str = self.b.ins().icmp_imm_s(IntCC::Equal, tag, ztag::STR as i64);
+                let ok = self.b.create_block();
+                self.b.ins().brif(is_str, ok, &[], slow, &[]);
+                self.b.switch_to_block(ok);
+                let raw_pay = self.load_slot_pay(si);
+                let mask_ptr = self.b.ins().iconst(types::I64, !3i64);
+                Some(self.b.ins().band(raw_pay, mask_ptr))
+            }
+            _ => None,
+        }
+    }
+
+    /// Fold global or cached-namespaced `Init[Ns]FcallByName("strlen" | "ord" | "strpos" |
+    /// "strspn" | "strcspn" | "substr") + SendVal/SendVarEx* + DoFcall` into direct native
+    /// IR (`strlen`/`ord`) or single zero-CallSlot leaf calls (`strpos`/`strspn`/`strcspn`/`substr`),
+    /// jumping straight to `ip + n_args + 2`.
+    fn lower_init_fcall_intrinsic(&mut self, ip: usize, _op: &Op) -> bool {
+        let Some((kind, n_args, is_ns)) =
+            match_hybrid_intrinsic(self.oa, ip, Some(self.jump_targets))
+        else {
+            return false;
+        };
+        let call_op = &self.oa.ops[ip + 1 + n_args];
+        let (Operand::Cv(dst) | Operand::Tmp(dst)) = call_op.result else {
+            return false;
+        };
+        let arg_ops: [Operand; 4] = [
+            self.oa.ops[ip + 1].op1,
+            if n_args >= 2 {
+                self.oa.ops[ip + 2].op1
+            } else {
+                Operand::Unused
+            },
+            if n_args >= 3 {
+                self.oa.ops[ip + 3].op1
+            } else {
+                Operand::Unused
+            },
+            if n_args >= 4 {
+                self.oa.ops[ip + 4].op1
+            } else {
+                Operand::Unused
+            },
+        ];
+
+        let slow = self.b.create_block();
+        // For `InitNsFcallByName`, require `op_init_fcall` to have already resolved this
+        // call site to the global builtin in the current request (`NS_GLOBAL_BUILTIN`).
+        if is_ns {
+            let fp_off = (ip as i32) * 16;
+            let cached_ce = self.b.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                self.fast_props_ptr,
+                fp_off,
+            );
+            let is_global = self.b.ins().icmp_imm_s(
+                IntCC::Equal,
+                cached_ce,
+                FastPropSlot::NS_GLOBAL_BUILTIN as i64,
+            );
+            let ns_ok = self.b.create_block();
+            self.b.ins().brif(is_global, ns_ok, &[], slow, &[]);
+            self.b.switch_to_block(ns_ok);
+        }
+
+        self.guard_dst_plain(call_op.result, slow);
+
+        let next_ip = ip + n_args + 2;
+        let bail_slow = |this: &mut Self| {
+            this.b.ins().jump(slow, &[]);
+            this.b.switch_to_block(slow);
+            this.emit_callout(ip, this.helpers.init_fcall, None);
+        };
+
+        match kind {
+            HybridIntrinsic::Strlen | HybridIntrinsic::Ord => {
+                let Some(s_vec_ptr) = self.load_str_vec_ptr_or_slow(arg_ops[0], slow) else {
+                    bail_slow(self);
+                    return true;
+                };
+                let slen = self.b.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    s_vec_ptr,
+                    self.layout.vec_u8_len_off,
+                );
+                let out_val = if kind == HybridIntrinsic::Strlen {
+                    slen
+                } else {
+                    // PHP 8.5 deprecates `ord()` on len != 1; only fast-path single-byte strings.
+                    let is_one = self.b.ins().icmp_imm_s(IntCC::Equal, slen, 1);
+                    let ord_blk = self.b.create_block();
+                    self.b.ins().brif(is_one, ord_blk, &[], slow, &[]);
+                    self.b.switch_to_block(ord_blk);
+                    let s_data_ptr = self.b.ins().load(
+                        types::I64,
+                        MemFlagsData::trusted(),
+                        s_vec_ptr,
+                        self.layout.vec_u8_ptr_off,
+                    );
+                    let b0 = self
+                        .b
+                        .ins()
+                        .load(types::I8, MemFlagsData::trusted(), s_data_ptr, 0);
+                    self.b.ins().uextend(types::I64, b0)
+                };
+                if let Operand::Tmp(ts) = arg_ops[0] {
+                    let s_val = self.b.ins().iconst(types::I32, ts as i64);
+                    self.b
+                        .ins()
+                        .call(self.helpers.free_str_slot, &[self.slots_ptr, s_val]);
+                }
+                self.store_slot_long(dst, out_val);
+                self.jump_to(ip, next_ip);
+            }
+            HybridIntrinsic::Strpos => {
+                let Some(h_ptr) = self.load_str_vec_ptr_or_slow(arg_ops[0], slow) else {
+                    bail_slow(self);
+                    return true;
+                };
+                let Some(n_ptr) = self.load_str_vec_ptr_or_slow(arg_ops[1], slow) else {
+                    bail_slow(self);
+                    return true;
+                };
+                let off_val = if n_args >= 3 {
+                    let Some(v) = self.load_long_or_slow(arg_ops[2], slow) else {
+                        bail_slow(self);
+                        return true;
+                    };
+                    v
+                } else {
+                    self.b.ins().iconst(types::I64, 0)
+                };
+                let call = self
+                    .b
+                    .ins()
+                    .call(self.helpers.strpos, &[h_ptr, n_ptr, off_val]);
+                let res = self.b.inst_results(call)[0];
+                // `-2` means offset was negative or out of bounds -> slow path before any mutation.
+                let is_oob = self.b.ins().icmp_imm_s(IntCC::Equal, res, -2);
+                let ok_blk = self.b.create_block();
+                self.b.ins().brif(is_oob, slow, &[], ok_blk, &[]);
+                self.b.switch_to_block(ok_blk);
+
+                if n_args >= 3 {
+                    self.clear_tmp_if_tmp(arg_ops[2]);
+                }
+                let found = self
+                    .b
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, res, 0);
+                let f_blk = self.b.create_block();
+                let nf_blk = self.b.create_block();
+                let done_blk = self.b.create_block();
+                self.b.ins().brif(found, f_blk, &[], nf_blk, &[]);
+                self.b.switch_to_block(f_blk);
+                self.store_slot_long(dst, res);
+                self.b.ins().jump(done_blk, &[]);
+                self.b.switch_to_block(nf_blk);
+                let z0 = self.b.ins().iconst(types::I8, 0);
+                self.store_slot_bool(dst, z0);
+                self.b.ins().jump(done_blk, &[]);
+
+                self.b.switch_to_block(done_blk);
+                for a in [arg_ops[0], arg_ops[1]] {
+                    if let Operand::Tmp(ts) = a {
+                        let s_val = self.b.ins().iconst(types::I32, ts as i64);
+                        self.b
+                            .ins()
+                            .call(self.helpers.free_str_slot, &[self.slots_ptr, s_val]);
+                    }
+                }
+                self.jump_to(ip, next_ip);
+            }
+            HybridIntrinsic::Strspn | HybridIntrinsic::Strcspn => {
+                let Some(s_ptr) = self.load_str_vec_ptr_or_slow(arg_ops[0], slow) else {
+                    bail_slow(self);
+                    return true;
+                };
+                let Some(m_ptr) = self.load_str_vec_ptr_or_slow(arg_ops[1], slow) else {
+                    bail_slow(self);
+                    return true;
+                };
+                let off_val = if n_args >= 3 {
+                    let Some(v) = self.load_long_or_slow(arg_ops[2], slow) else {
+                        bail_slow(self);
+                        return true;
+                    };
+                    v
+                } else {
+                    self.b.ins().iconst(types::I64, 0)
+                };
+                let (has_len, len_val) = if n_args >= 4 {
+                    let Some(v) = self.load_long_or_slow(arg_ops[3], slow) else {
+                        bail_slow(self);
+                        return true;
+                    };
+                    (self.b.ins().iconst(types::I8, 1), v)
+                } else {
+                    (
+                        self.b.ins().iconst(types::I8, 0),
+                        self.b.ins().iconst(types::I64, 0),
+                    )
+                };
+                let acc = self
+                    .b
+                    .ins()
+                    .iconst(types::I8, (kind == HybridIntrinsic::Strspn) as i64);
+                let call = self.b.ins().call(
+                    self.helpers.strspn,
+                    &[s_ptr, m_ptr, off_val, has_len, len_val, acc],
+                );
+                let res = self.b.inst_results(call)[0];
+                if n_args >= 3 {
+                    self.clear_tmp_if_tmp(arg_ops[2]);
+                }
+                if n_args >= 4 {
+                    self.clear_tmp_if_tmp(arg_ops[3]);
+                }
+                self.store_slot_long(dst, res);
+                for a in [arg_ops[0], arg_ops[1]] {
+                    if let Operand::Tmp(ts) = a {
+                        let s_val = self.b.ins().iconst(types::I32, ts as i64);
+                        self.b
+                            .ins()
+                            .call(self.helpers.free_str_slot, &[self.slots_ptr, s_val]);
+                    }
+                }
+                self.jump_to(ip, next_ip);
+            }
+            HybridIntrinsic::Substr => {
+                let Some(s_ptr) = self.load_str_vec_ptr_or_slow(arg_ops[0], slow) else {
+                    bail_slow(self);
+                    return true;
+                };
+                let Some(start_val) = self.load_long_or_slow(arg_ops[1], slow) else {
+                    bail_slow(self);
+                    return true;
+                };
+                let (has_len, len_val) = if n_args >= 3 {
+                    let Some(v) = self.load_long_or_slow(arg_ops[2], slow) else {
+                        bail_slow(self);
+                        return true;
+                    };
+                    (self.b.ins().iconst(types::I8, 1), v)
+                } else {
+                    (
+                        self.b.ins().iconst(types::I8, 0),
+                        self.b.ins().iconst(types::I64, 0),
+                    )
+                };
+                self.clear_tmp_if_tmp(arg_ops[1]);
+                if n_args >= 3 {
+                    self.clear_tmp_if_tmp(arg_ops[2]);
+                }
+                let dst_p = self.b.ins().iadd_imm_s(self.slots_ptr, (dst as i64) * 16);
+                self.b.ins().call(
+                    self.helpers.substr,
+                    &[s_ptr, start_val, has_len, len_val, dst_p],
+                );
+                if let Operand::Tmp(ts) = arg_ops[0] {
+                    let s_val = self.b.ins().iconst(types::I32, ts as i64);
+                    self.b
+                        .ins()
+                        .call(self.helpers.free_str_slot, &[self.slots_ptr, s_val]);
+                }
+                self.jump_to(ip, next_ip);
+            }
+        }
 
         self.b.switch_to_block(slow);
         self.emit_callout(ip, self.helpers.init_fcall, None);

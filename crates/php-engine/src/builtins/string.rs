@@ -508,7 +508,11 @@ fn substr(_vm: &mut Vm, args: &mut [Zval]) -> Zval {
         None
     };
     let (a, e) = substr_range(st.len(), start, length);
-    zs(st[a..e].to_vec())
+    match e - a {
+        0 => Zval::Str(ZStr::interned_empty()),
+        1 => Zval::Str(ZStr::one_byte(st[a])),
+        _ => zs(st[a..e].to_vec()),
+    }
 }
 
 fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
