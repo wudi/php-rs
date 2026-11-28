@@ -5745,7 +5745,13 @@ The frozen template and the JIT worker snapshot keep their plain vectors.
 The ordinary build preserves the earlier class cohort's live and peak
 readings and matches the reference compilation hard-limit diagnostic and
 exit 137. All 358 heap-shadow tests pass, including the reduced-provider
-check of the original opcode-array charge.
+check of the original opcode-array charge. The 1,144 local CLI comparisons
+and 284 cross-request HTTP comparisons also pass. With allocator
+interception disabled, the two methods' opcode and literal buffers add 288
+modeled live bytes per class over the previous checkpoint. The large
+compilation fixture still reaches the soft limit and exits 255. All ten
+previously fixed OOM fixtures pass with interception disabled, including
+the recursive Fiber destructor case.
 
 SimpleXML now holds namespace argument strings through the libxml2 call and
 immediately releases them. With an explicit empty namespace URI, the new
