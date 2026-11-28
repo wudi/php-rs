@@ -152,6 +152,16 @@ impl BufferAllocation {
     fn active(&self) -> bool {
         self.state > 1 && self.state >> 8 == epoch()
     }
+
+    /// Continue the original accounting for storage a thread deliberately
+    /// keeps across requests and still grows. Excluded allocations keep
+    /// their original provenance.
+    pub(crate) fn renew_retained(&mut self) {
+        if self.state > 1 {
+            self.state = (epoch() << 8) | (self.state & 255);
+        }
+    }
+
     pub(crate) fn changed(&self, old: usize, old_size: usize, new: usize, new_size: usize) {
         if !self.active() || old_size == new_size {
             return;

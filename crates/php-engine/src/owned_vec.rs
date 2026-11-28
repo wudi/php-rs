@@ -121,6 +121,17 @@ impl<T> OwnedVec<T> {
     pub(crate) fn push(&mut self, value: T) {
         self.mutate(1, |values| values.push(value));
     }
+
+    /// Push into a thread-local buffer whose capacity survives request reset.
+    /// A real reallocation is charged with its existing request geometry.
+    #[inline]
+    pub(crate) fn push_retained(&mut self, value: T) {
+        if self.len() == self.capacity() && self.bytes() != 0 {
+            self.allocation.renew_retained();
+        }
+        self.push(value);
+    }
+
     pub(crate) fn pop(&mut self) -> Option<T> {
         self.values.pop()
     }
@@ -594,6 +605,35 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    #[cfg(feature = "heap-accounting-shadow")]
+    #[test]
+    fn reused_buffer_charges_growth_in_a_fresh_request() {
+        use crate::mem;
+
+        mem::reset_request();
+        mem::calibrate();
+        let mut slots = OwnedVec::with_capacity(4);
+        for item in 0u64..4 {
+            slots.push_retained(item);
+        }
+        slots.clear();
+
+        mem::reset_request();
+        mem::calibrate();
+        let start = mem::usage_now();
+        for item in 0u64..4 {
+            slots.push_retained(item);
+        }
+        assert_eq!(mem::usage_now(), start);
+        slots.push_retained(4);
+        assert!(mem::usage_now() > start);
+        let (owned, observed) = mem::accounting_comparison();
+        assert_eq!(owned, observed);
+        drop(slots);
+        let (owned, observed) = mem::accounting_comparison();
+        assert_eq!(owned, observed);
+    }
 
     fn equal_when_observed() {
         #[cfg(feature = "heap-accounting-shadow")]

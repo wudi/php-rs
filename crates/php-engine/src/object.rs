@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::array::Key;
 use crate::class::ClassEntry;
 use crate::heap_allocation::FixedHeader;
+use crate::owned_vec::OwnedVec;
 use crate::read_pin::ReadPin;
 use crate::vm::Vm;
 use crate::zval::{ZRef, ZStr, Zval};
@@ -355,7 +356,7 @@ struct Store {
     // Additional identity metadata is uncharged. The store's bootstrap weak
     // handle is removed by ZObject::drop before the rest of the payload drops.
     serials: Vec<u64>,
-    objects: Vec<Option<Weak<ZObject>>>,
+    objects: OwnedVec<Option<Weak<ZObject>>>,
     free: Vec<u32>,
 }
 
@@ -374,7 +375,7 @@ impl Store {
 }
 
 thread_local! {
-    static STORE: RefCell<Store> = const { RefCell::new(Store { objects: Vec::new(), serials: Vec::new(), free: Vec::new() }) };
+    static STORE: RefCell<Store> = const { RefCell::new(Store { objects: OwnedVec::new(), serials: Vec::new(), free: Vec::new() }) };
     static DTOR_QUEUE: RefCell<Vec<Rc<ZObject>>> = const { RefCell::new(Vec::new()) };
     /// Handles whose free-list push waits until destructors queued while the
     /// object was freed have released theirs. That nesting runs synchronously
@@ -550,9 +551,9 @@ impl ZObj {
                     }
                     None => {
                         if s.objects.is_empty() {
-                            s.objects.push(None); // handle 0 is never used
+                            s.objects.push_retained(None); // handle 0 is never used
                         }
-                        s.objects.push(Some(weak.clone()));
+                        s.objects.push_retained(Some(weak.clone()));
                         (s.objects.len() - 1) as u32
                     }
                 };
@@ -793,9 +794,9 @@ impl IterHandle {
                 Some(h) => h,
                 None => {
                     if s.objects.is_empty() {
-                        s.objects.push(None);
+                        s.objects.push_retained(None);
                     }
-                    s.objects.push(None);
+                    s.objects.push_retained(None);
                     (s.objects.len() - 1) as u32
                 }
             }

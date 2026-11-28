@@ -5674,6 +5674,20 @@ and passes it directly to the resulting PHP string. Both pinned out-of-memory
 cases pass in the ordinary optimized build and with allocator interception
 disabled. The newline-free image fixture fails at a 2,113,536-byte request
 with exit 255. The output handler exits 255 with an empty output buffer.
+All 691 pinned image, EXIF, mbstring and output PHPT verdicts match checkpoint
+86. The 356 heap-shadow tests, 1,143 local CLI comparisons and 284 cross-request
+HTTP comparisons also pass on macOS.
+
+Checkpoint 88 makes the object handle table report its allocation directly.
+The table still retains its capacity when a worker starts a new request.
+Explicit ownership preserves the old allocation geometry when that retained
+table grows, and preserves the exclusion of buffers allocated while paused.
+The bounded Fiber destructor probe has an identical heap trace in ordinary
+builds. With interception disabled, it now accounts for growth of 64 bytes
+per destructor iteration across the sampled range. Eight requests on a
+single worker retain identical object IDs and heap readings across several
+table expansions. The original pinned `gh19983` fixture now matches the
+reference output and exit 255 with interception enabled and disabled.
 
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
