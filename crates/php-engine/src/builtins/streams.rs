@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
+use crate::byte_buffer::{ByteBuffer, ByteOutput};
 use crate::func::BuiltinFn;
 use crate::resource::{
     ResourceKind, Stream, StreamData, WrapperData, make_resource, stream_of, stream_of_resource,
@@ -413,8 +414,8 @@ impl Opened {
     }
 }
 
-pub(crate) enum StreamContents {
-    Owned(Vec<u8>),
+pub(crate) enum StreamContents<B = Vec<u8>> {
+    Owned(B),
     Archive(Rc<Vec<u8>>, Range<usize>),
 }
 
@@ -427,7 +428,7 @@ impl StreamContents {
     }
 }
 
-impl AsRef<[u8]> for StreamContents {
+impl<B: std::ops::Deref<Target = [u8]>> AsRef<[u8]> for StreamContents<B> {
     fn as_ref(&self) -> &[u8] {
         match self {
             Self::Owned(bytes) => bytes,
@@ -439,6 +440,17 @@ impl AsRef<[u8]> for StreamContents {
 /// `php_stream_open_wrapper_ex` as `file_get_contents` and friends use it.
 pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
     read_all(vm, path, fname, false, false).map(|(c, _)| c.into_vec())
+}
+
+/// Collect a complete stream into an explicitly owned buffer when its
+/// consumer can keep that ownership. Native PHAR slices remain borrowed from
+/// the archive image.
+pub(crate) fn open_for_read_owned(
+    vm: &mut Vm,
+    path: &[u8],
+    fname: &str,
+) -> Option<StreamContents<ByteBuffer>> {
+    read_all(vm, path, fname, false, false).map(|(contents, _)| contents)
 }
 
 /// `open_for_read` plus the opened stream's `wrapperdata`, which the HTML
@@ -469,13 +481,13 @@ pub(crate) fn open_for_read_include(
     read_all(vm, path, fname, true, false).map(|(c, _)| c)
 }
 
-fn read_all(
+fn read_all<B: ByteOutput + Default + From<Vec<u8>>>(
     vm: &mut Vm,
     path: &[u8],
     fname: &str,
     for_include: bool,
     require_eof: bool,
-) -> Option<(StreamContents, Option<WrapperData>)> {
+) -> Option<(StreamContents<B>, Option<WrapperData>)> {
     let o = open_wrapper_ex(
         vm,
         path,
@@ -506,7 +518,11 @@ fn read_all(
         && s.rbuf.is_empty()
         && path_scheme(path).is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"phar"))
     {
-        return Some((phar.take_contents(), wrapper_data));
+        let contents = match phar.take_contents() {
+            StreamContents::Owned(bytes) => StreamContents::Owned(B::from(bytes)),
+            StreamContents::Archive(image, range) => StreamContents::Archive(image, range),
+        };
+        return Some((contents, wrapper_data));
     }
     if for_include && let StreamData::User(user) = &mut s.data {
         // zend_stream_fixup() disables read buffering and probes the stream
@@ -538,7 +554,7 @@ fn read_all(
             // a read that bails leaves it for the executor's resource list
             vm.include_streams.push(resource.clone());
         }
-        let mut out = Vec::new();
+        let mut out = B::default();
         let mut ok = true;
         {
             let mut s = stream_of_resource(vm, &resource)?;
@@ -573,7 +589,7 @@ fn read_all(
         }
         return ok.then_some((StreamContents::Owned(out), wrapper_data));
     }
-    let mut out = Vec::new();
+    let mut out = B::default();
     loop {
         match s.read_exact_up_to(8192, vm) {
             Some(b) if b.is_empty() => {

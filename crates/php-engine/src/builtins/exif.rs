@@ -5622,16 +5622,18 @@ fn getimagesize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
     }
-    let Some(bytes) = super::streams::open_for_read(vm, name.as_bytes(), "getimagesize") else {
+    let Some(contents) = super::streams::open_for_read_owned(vm, name.as_bytes(), "getimagesize")
+    else {
         return Zval::Bool(false);
     };
     let shown = name.as_bytes().to_vec();
+    let bytes = contents.as_ref();
     if use_info {
-        let r = emit_getimagesize(vm, &bytes, Some(&shown), Some(&mut info_arr));
+        let r = emit_getimagesize(vm, bytes, Some(&shown), Some(&mut info_arr));
         write_output_arg(vm, args, 1, Zval::arr(info_arr));
         r
     } else {
-        emit_getimagesize(vm, &bytes, Some(&shown), None)
+        emit_getimagesize(vm, bytes, Some(&shown), None)
     }
 }
 
