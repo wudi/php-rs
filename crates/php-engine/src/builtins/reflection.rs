@@ -1746,10 +1746,36 @@ fn fa_parameters(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     }
     Zval::arr(out)
 }
+fn callable_type(vm: &mut Vm, _function: &Func, ty: &TypeDecl) -> Zval {
+    #[cfg(feature = "ext-parallel")]
+    if !_function.is_user()
+        && _function.scope.map_or_else(
+            || _function.name.as_bytes().starts_with(b"parallel\\"),
+            |id| {
+                crate::class::class_by_id(id)
+                    .name
+                    .as_bytes()
+                    .starts_with(b"parallel\\")
+            },
+        )
+    {
+        let mut ty = ty.clone();
+        for class in &mut ty.classes {
+            if let TypeClass::Name(name) = class
+                && name.as_bytes().starts_with(b"parallel\\")
+            {
+                *name = ZStr::new([b"\\".as_slice(), name.as_bytes()].concat());
+            }
+        }
+        return named_type(vm, &ty);
+    }
+    named_type(vm, ty)
+}
+
 fn fa_return_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     get_func(&this(vm))
         .filter(|f| !f.is_tentative_return())
-        .and_then(|f| f.ret_type.as_ref().map(|t| named_type(vm, t)))
+        .and_then(|f| f.ret_type.as_ref().map(|t| callable_type(vm, &f, t)))
         .unwrap_or(Zval::Null)
 }
 fn fa_has_return_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
@@ -1760,7 +1786,7 @@ fn fa_has_return_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
 fn fa_tentative_return_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     get_func(&this(vm))
         .filter(|f| f.is_tentative_return())
-        .and_then(|f| f.ret_type.as_ref().map(|t| named_type(vm, t)))
+        .and_then(|f| f.ret_type.as_ref().map(|t| callable_type(vm, &f, t)))
         .unwrap_or(Zval::Null)
 }
 fn fa_has_tentative_return_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
@@ -2156,9 +2182,16 @@ fn rp_name(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     with_param(vm, |p| Zval::Str(p.name.clone())).unwrap_or(Zval::Null)
 }
 fn rp_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
-    let ty = with_param(vm, |p| p.ty.clone()).flatten();
-    ty.as_ref().map(|t| named_type(vm, t)).unwrap_or(Zval::Null)
+    let object = this(vm);
+    let Some(function) = get_func(&object) else {
+        return Zval::Null;
+    };
+    get_param(&object)
+        .and_then(|i| function.params.get(i))
+        .and_then(|parameter| parameter.ty.as_ref())
+        .map_or(Zval::Null, |ty| callable_type(vm, &function, ty))
 }
+
 fn rp_has_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     Zval::Bool(with_param(vm, |p| p.ty.is_some()).unwrap_or(false))
 }

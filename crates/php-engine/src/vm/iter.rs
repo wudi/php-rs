@@ -120,6 +120,14 @@ pub enum FeIter {
         first: bool,
         h: IterHandle,
     },
+    #[cfg(feature = "ext-parallel")]
+    ParallelEvents {
+        obj: ZObj,
+        current: Option<Zval>,
+        position: i64,
+        first: bool,
+        h: IterHandle,
+    },
     /// DOM's own C iterator (`php_dom_get_iterator`): foreach uses the class's
     /// get_iterator handler, so no visible InternalIterator is allocated.
     #[cfg(feature = "ext-libxml")]
@@ -234,6 +242,28 @@ impl Vm<'_> {
                 }
             }
             Zval::Obj(o) => {
+                #[cfg(feature = "ext-parallel")]
+                if o.ce().lcname.as_bytes() == b"parallel\\events" && o.ce().builtin.is_some() {
+                    use crate::builtins::parallel::events;
+                    if !events::iterator_allowed(self, &o) {
+                        return;
+                    }
+                    let h = IterHandle::take();
+                    let event = events::poll(self, &o);
+                    let current = matches!(event, Zval::Obj(_)).then_some(event);
+                    self.set_iter(
+                        fi,
+                        slot,
+                        FeIter::ParallelEvents {
+                            obj: o,
+                            current,
+                            position: 0,
+                            first: true,
+                            h,
+                        },
+                    );
+                    return;
+                }
                 if Self::is_generator(&o) {
                     // zend_generator_get_iterator: by-ref iteration needs the
                     // generator function itself to yield by reference
@@ -1194,6 +1224,22 @@ impl Vm<'_> {
                         v,
                     )
                 })
+            }
+            #[cfg(feature = "ext-parallel")]
+            FeIter::ParallelEvents {
+                obj,
+                current,
+                position,
+                first,
+                h: _,
+            } => {
+                if !*first {
+                    *position += 1;
+                    let event = crate::builtins::parallel::events::poll(self, obj);
+                    *current = matches!(event, Zval::Obj(_)).then_some(event);
+                }
+                *first = false;
+                current.clone().map(|event| (Zval::Long(*position), event))
             }
             FeIter::Iter { obj, first, h: _ } => {
                 // a RecursiveIteratorIterator subclass with a C-level iterator

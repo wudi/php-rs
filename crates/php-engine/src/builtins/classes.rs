@@ -600,6 +600,10 @@ pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<FuncRef> {
 }
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
+    #[cfg(feature = "ext-parallel")]
+    if super::parallel::deny_access(vm, o, "properties") {
+        return Some(Zval::Undef);
+    }
     if !o.ce().has_internal_handlers {
         return None;
     }
@@ -685,6 +689,10 @@ pub(crate) fn property_location_hook(
 
 /// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
 pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
+    #[cfg(feature = "ext-parallel")]
+    if super::parallel::deny_access(vm, o, "properties") {
+        return Some(());
+    }
     if !o.ce().has_internal_handlers {
         return None;
     }
@@ -709,6 +717,10 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 }
 
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    #[cfg(feature = "ext-parallel")]
+    if super::parallel::deny_access(vm, o, "properties") {
+        return Some(None);
+    }
     if !o.ce().has_internal_handlers {
         return None;
     }
@@ -1053,6 +1065,10 @@ fn closure_compare(x: &ZObj, y: &ZObj) -> i32 {
 }
 
 pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
+    #[cfg(feature = "ext-parallel")]
+    if let Some(result) = super::parallel::compare(a, b) {
+        return Some(result);
+    }
     if let Some(r) = super::gmp::compare(vm, a, b) {
         return Some(r);
     }
@@ -1402,6 +1418,10 @@ fn modern_list_isset(vm: &mut Vm, o: &ZObj, d: &Zval, empty: bool) -> bool {
 }
 
 pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> {
+    #[cfg(feature = "ext-parallel")]
+    if super::parallel::deny_access(vm, o, "dimensions") {
+        return Some(Zval::Undef);
+    }
     if let Some(v) = super::ffi::dim_read(vm, o, d) {
         return Some(v);
     }
@@ -1469,6 +1489,10 @@ pub fn dim_write_fetch_hook(
     d: Option<&Zval>,
     mode: crate::vm::paths::FetchMode,
 ) -> Option<Zval> {
+    #[cfg(feature = "ext-parallel")]
+    if super::parallel::deny_access(vm, o, "dimensions") {
+        return Some(Zval::Undef);
+    }
     if o.ce().lcname.as_bytes() == b"pdorow" {
         let Some(d) = d else {
             vm.plain_error("Cannot append to PDORow offset");
@@ -1567,6 +1591,10 @@ pub fn dim_write_fetch_hook(
 }
 
 pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool {
+    #[cfg(feature = "ext-parallel")]
+    if super::parallel::deny_access(vm, o, "dimensions") {
+        return true;
+    }
     if super::ffi::dim_write(vm, o, d, v) {
         return true;
     }

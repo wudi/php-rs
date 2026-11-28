@@ -30,6 +30,11 @@ pub(crate) fn debug_props(
     vm: &mut Vm,
     o: &ZObj,
 ) -> (Vec<(Key, Zval, Option<String>)>, Option<usize>) {
+    #[cfg(feature = "ext-parallel")]
+    if let Some(props) = super::parallel::debug(vm, o) {
+        let count = props.len();
+        return (props, Some(count));
+    }
     if let Some(props) = super::ffi::debug_props(o) {
         return (props, None);
     }

@@ -782,10 +782,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
         .iter()
         .filter(|module| !module.is_builtin())
     {
-        v.push(Section {
-            module: module.name,
-            tables: vec![Table::Rows(vec![row(&["Version", module.version()])])],
-        });
+        v.push(custom_extension_section(module));
     }
     v
 }
@@ -1628,14 +1625,26 @@ fn print_module_section(p: &mut Printer, s: &Section) {
     display_ini_entries(p, s.module);
 }
 
+fn custom_extension_section(module: &super::extensions::ExtensionDefinition) -> Section {
+    let rows = match module.name {
+        #[cfg(feature = "ext-parallel")]
+        "parallel" => vec![
+            row(&["parallel support", "enabled"]),
+            row(&["parallel version", module.version()]),
+        ],
+        _ => vec![row(&["Version", module.version()])],
+    };
+    Section {
+        module: module.name,
+        tables: vec![Table::Rows(rows)],
+    }
+}
+
 pub(crate) fn print_custom_extension(vm: &mut Vm, name: &[u8]) {
     let Some(module) = vm.extension_registry().find(name).copied() else {
         return;
     };
-    let section = Section {
-        module: module.name,
-        tables: vec![Table::Rows(vec![row(&["Version", module.version()])])],
-    };
+    let section = custom_extension_section(&module);
     let text = vm.sapi_name != "cli-server";
     let mut printer = Printer {
         out: Vec::new(),

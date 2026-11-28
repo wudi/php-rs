@@ -107,18 +107,14 @@ pub(crate) fn compile_class(definition: ClassDefinition) -> Result<ClassDeclRef,
             };
             method.body = FuncBody::Builtin(*handler);
         }
-        for parameter in &mut method.params {
-            if let Some(ty) = &mut parameter.ty {
-                crate::builtins::stubs::expand_stub_type(ty);
-            }
-        }
-        if let Some(ty) = &mut method.ret_type {
-            crate::builtins::stubs::expand_stub_type(ty);
-        }
+        prepare_signature(method);
         method.line_start = 0;
         method.line_end = 0;
     }
     class.flags |= crate::class::cflags::INTERNAL;
+    if definition.declaration.contains("@not-serializable") {
+        class.flags |= crate::class::cflags::NOT_SERIALIZABLE;
+    }
     Ok(ClassDeclRef::new(class))
 }
 
@@ -269,7 +265,23 @@ pub(crate) fn compile_function(definition: FunctionDefinition) -> Result<FuncRef
     function.body = FuncBody::Builtin(definition.handler);
     function.line_start = 0;
     function.line_end = 0;
+    prepare_signature(&mut function);
+    Ok(FuncRef::new(function))
+}
+
+fn prepare_signature(function: &mut crate::func::Func) {
+    if function.doc.as_ref().is_some_and(|doc| {
+        doc.as_bytes()
+            .windows(b"@tentative-return-type".len())
+            .any(|text| text == b"@tentative-return-type")
+    }) {
+        function.flags |= crate::func::acc::TENTATIVE_RETURN_TYPE;
+    }
     for parameter in &mut function.params {
+        // Native arginfo without a default has no reflective value.
+        if parameter.default_text.as_deref() == Some(r"\UNKNOWN") {
+            parameter.default_text = Some("UNKNOWN".into());
+        }
         if let Some(ty) = &mut parameter.ty {
             crate::builtins::stubs::expand_stub_type(ty);
         }
@@ -277,7 +289,6 @@ pub(crate) fn compile_function(definition: FunctionDefinition) -> Result<FuncRef
     if let Some(ty) = &mut function.ret_type {
         crate::builtins::stubs::expand_stub_type(ty);
     }
-    Ok(FuncRef::new(function))
 }
 
 #[derive(Default)]
