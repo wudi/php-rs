@@ -1869,7 +1869,11 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
                 this: c.this.clone(),
                 scope: c.scope.clone(),
                 called_scope: c.called_scope.clone(),
-                statics: c.statics.duplicate(),
+                statics: if c.fake {
+                    c.statics.clone()
+                } else {
+                    c.statics.duplicate()
+                },
                 fake: c.fake,
                 magic_name: c.magic_name.clone(),
                 extra_named: false,

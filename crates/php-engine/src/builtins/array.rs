@@ -2309,7 +2309,7 @@ fn set_lists(
 
 /// The value a new table receives: `zend_array_dup_value` unwraps a reference
 /// only the source table holds (zend_hash.c:2529).
-fn dup_value(v: &Zval) -> Zval {
+pub(crate) fn dup_value(v: &Zval) -> Zval {
     match v {
         Zval::Ref(r) if r.refcount() == 1 => r.get(),
         v => v.clone(),

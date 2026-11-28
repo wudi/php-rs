@@ -46,7 +46,13 @@ impl Statics {
     }
 
     pub(crate) fn duplicate(&self) -> Self {
-        Self::new(self.borrow().clone())
+        let source = self.borrow();
+        // A static slot can be the only owner of the reference created by
+        // BIND_STATIC. Zend copies its value when duplicating the table.
+        let values = crate::args::ArgumentValues::from_exact_iter(
+            source.iter().map(crate::builtins::array::dup_value),
+        );
+        Self::new(ValueBuffer::from_values(values))
     }
 
     pub(crate) fn identity(&self) -> usize {
