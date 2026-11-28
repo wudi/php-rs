@@ -5895,6 +5895,25 @@ writes, 7.03 to 6.80 for property writes, 2,918.55 to 2,798.35 for cyclic
 GC and 745.85 to 735.31 for Fiber switches. These samples include an
 array-write slowdown and refer to this machine and benchmark setup.
 
+Checkpoint 96 moves homogeneous floating-point leaf functions and general
+scalar control flow with backward edges into the checked backend. It
+preserves float bits across the PHP boundary, including signed zero. A
+zero divisor resumes at the original division opcode to raise PHP's
+exception. The block executor polls on taken backward edges and uses the
+analyzed slot mask for their target. The interrupt regression verifies
+the partial sum and the initial condition's contribution to the poll count.
+
+All 370 optimized heap-shadow tests, 1,150 CLI cases, 284 warm HTTP
+responses, 35 both-mode JIT cases and two timer comparisons pass on macOS.
+Three multi-worker cache integration tests pass, including object methods,
+inlined string and associative-array helpers, preload and SIGHUP.
+For 200,000 dynamic float calls, the native, checked and VM medians are
+48.534, 53.202 and 68.257 ms. For five million iterations of a branching
+integer loop, they are 5.654, 83.141 and 280.525 ms. These are seven
+interleaved samples per mode with equal PHP checksums. The branching loop
+exposes a large gap to native execution and motivates a checked local loop
+for the recognized mask-and-accumulate pattern.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
