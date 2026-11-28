@@ -5914,6 +5914,22 @@ interleaved samples per mode with equal PHP checksums. The branching loop
 exposes a large gap to native execution and motivates a checked local loop
 for the recognized mask-and-accumulate pattern.
 
+Checkpoints 97 and 98 check the operands of mixed integer and float
+arithmetic individually and preserve the scalar return type and original
+guard location. Read-only string calls use either the encoded length and
+first byte or checked execution-local string owners for pairwise queries.
+The latter handles binary literals and parameters. An invalid ord()
+argument length resumes the original PHP call to emit its deprecation.
+
+The masked branch accumulator uses Rust locals for the index, sum and
+predicate. It writes them back before returning, interrupting, or
+resuming the opcode that overflowed. At five million iterations the
+optimized checked loop measures 5.526 ms and the native loop 5.592 ms in
+seven interleaved samples. The earlier general checked loop measured
+83.141 ms. This result applies to the recognized loop shape.
+The macOS scratch release matches the reference in all 37 focused JIT
+cases in both modes. All 372 optimized heap-shadow tests pass.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
