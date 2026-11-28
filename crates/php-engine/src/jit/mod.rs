@@ -840,10 +840,11 @@ struct SharedLoopCode {
 
 fn compile_scalar_loop(oa: &OpArray, plan: &analyze::LoopPlan) -> Option<SharedLoopCode> {
     let code = safe_scalar::Loop::compile(oa, plan)?;
+    let uses_string_owners = code.uses_string_owners() || !plan.assoc_accesses.is_empty();
     Some(SharedLoopCode {
         exit_valid_masks: code.exit_masks(plan)?,
         entry: LoopEntry::Scalar(Arc::new(code)),
-        uses_string_owners: !plan.assoc_accesses.is_empty(),
+        uses_string_owners,
         code_owner: None,
     })
 }

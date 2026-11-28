@@ -12,7 +12,7 @@ use super::{
     },
     array_owner, helpers, object_owner, safe_string, string_owner,
 };
-use crate::compile::expr::CAST_DOUBLE;
+use crate::compile::expr::{CAST_DOUBLE, CAST_STRING};
 use crate::opcode::{OpArray, Opcode, Operand};
 use crate::vm::paths::opcode_from_ext;
 
@@ -702,6 +702,25 @@ impl StringTarget {
         Some(())
     }
 
+    fn reset(self, source: i64, ty: ValTy, slots: &mut [i64; MAX_JIT_SLOTS]) -> Option<()> {
+        let word = helpers::phprs_jit_str_buf_word(self.buffer?);
+        if word == 0 {
+            return None;
+        }
+        let failure = match ty {
+            ValTy::Str => helpers::phprs_jit_str_reset_str(word, source),
+            INTEGER => helpers::phprs_jit_str_reset_int(word, source),
+            FLOAT => helpers::phprs_jit_str_reset_float(word, f64::from_bits(source as u64)),
+            BOOLEAN => helpers::phprs_jit_str_reset_bool(word, u8::from(source != 0)),
+            _ => return None,
+        };
+        if failure != 0 {
+            return None;
+        }
+        slots[self.slot] = word;
+        Some(())
+    }
+
     fn append(self, source: i64, ty: ValTy, slots: &[i64; MAX_JIT_SLOTS]) -> Option<()> {
         let word = helpers::phprs_jit_str_buf_word(self.buffer?);
         if word == 0 || slots[self.slot] != word {
@@ -781,6 +800,12 @@ enum Step {
         ty: ValTy,
         resume_ip: u32,
     },
+    ResetString {
+        target: StringTarget,
+        source: Word,
+        ty: ValTy,
+        resume_ip: u32,
+    },
     CountArray {
         target: usize,
         array: Word,
@@ -840,6 +865,7 @@ impl Step {
             Self::Inline { resume_ip, .. }
             | Self::MoveString { resume_ip, .. }
             | Self::AppendString { resume_ip, .. }
+            | Self::ResetString { resume_ip, .. }
             | Self::CountArray { resume_ip, .. }
             | Self::ReadArray { resume_ip, .. }
             | Self::WriteArray { resume_ip, .. }
@@ -1014,6 +1040,58 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                         1
                     }),
                     resume_ip: u32::try_from(ip).ok()?,
+                }
+            }
+            Opcode::Cast if op.ext == CAST_STRING => {
+                let target = StringTarget::compile(slots, op.result)?;
+                target.buffer?;
+                let (source, ty) = read(op.op1)?;
+                let resume_ip = u32::try_from(ip).ok()?;
+                if ty == ValTy::Str {
+                    Step::MoveString {
+                        target,
+                        source,
+                        resume_ip,
+                    }
+                } else if ty.is_scalar() {
+                    Step::ResetString {
+                        target,
+                        source,
+                        ty,
+                        resume_ip,
+                    }
+                } else {
+                    return None;
+                }
+            }
+            Opcode::RopeInit | Opcode::RopeAdd => {
+                let target = StringTarget::compile(slots, op.result)?;
+                target.buffer?;
+                let resume_ip = u32::try_from(ip).ok()?;
+                let (source, ty) = if op.code == Opcode::RopeInit {
+                    read(op.op1)?
+                } else if op.op1 == op.result {
+                    read(op.op2)?
+                } else {
+                    return None;
+                };
+                if ty != ValTy::Str && !ty.is_scalar() {
+                    return None;
+                }
+                if op.code == Opcode::RopeInit {
+                    Step::ResetString {
+                        target,
+                        source,
+                        ty,
+                        resume_ip,
+                    }
+                } else {
+                    Step::AppendString {
+                        target,
+                        source,
+                        ty,
+                        resume_ip,
+                    }
                 }
             }
             Opcode::Cast if op.ext == CAST_DOUBLE => {
@@ -2185,6 +2263,16 @@ fn run_steps(
                     .append(source.read(slots), ty, slots)
                     .ok_or(resume_ip)?;
             }
+            Step::ResetString {
+                target,
+                source,
+                ty,
+                resume_ip,
+            } => {
+                target
+                    .reset(source.read(slots), ty, slots)
+                    .ok_or(resume_ip)?;
+            }
             Step::Inline {
                 target,
                 index,
@@ -2277,6 +2365,7 @@ fn run_steps(
 pub(super) struct Loop {
     body: LoopBody,
     inlined: Vec<InlineCall>,
+    owns_strings: bool,
 }
 
 enum LoopBody {
@@ -2794,6 +2883,7 @@ impl Loop {
         if plan.reachable.first() != Some(&plan.header_ip)
             || !plan.slots.iter().enumerate().all(|(index, &(slot, ty))| {
                 ty.is_scalar()
+                    || ty == ValTy::Str
                     || matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_))
                         && plan.live_in_mask & (1 << index) != 0
                     || matches!(ty, ValTy::FeIter(_)) && plan.fe_iter_index.contains_key(&slot)
@@ -2804,7 +2894,6 @@ impl Loop {
                 .any(|&(ip, _)| ip as usize <= plan.backedge_ip)
             || plan.fe_iters.iter().any(|iter| iter.arr_php_slot.is_some())
             || !plan.inlined_oas.is_empty()
-            || plan.total_str_bufs != 0
         {
             return None;
         }
@@ -2834,7 +2923,16 @@ impl Loop {
         for site in &plan.inlined_methods {
             inlined.push(InlineCall::compile_method(oa, slots, site)?);
         }
-        Some(Self { body, inlined })
+        let owns_strings = plan.slots.iter().any(|&(_, ty)| ty == ValTy::Str);
+        Some(Self {
+            body,
+            inlined,
+            owns_strings,
+        })
+    }
+
+    pub(super) fn uses_string_owners(&self) -> bool {
+        self.owns_strings
     }
 
     #[cfg(test)]
