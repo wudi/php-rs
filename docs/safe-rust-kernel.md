@@ -5818,6 +5818,36 @@ fixture still exits at the soft limit. That check precedes class linking,
 so the next comparison targets source and declaration buffers retained
 during compilation.
 
+Checkpoint 94 keeps source bytes in owned buffers for includes, eval,
+autoload and cold symbol-index loads. File reads preserve the original
+capacity, including the small EOF probe when the file fills its initial
+allocation. The capacity test also covers stale size hints. Compiled
+property declarations carry their buffer through compiler emission and
+template thaw. Runtime property metadata has a shared owner that preserves
+typed-reference source identity and preload remapping.
+
+The ordinary class probe shows the previous heap readings both before
+and after linking. The original compilation hard-limit diagnostic
+matches PHP byte for byte. A pure integer function with one counted
+`for` loop now runs through the checked backend, including an untaken
+initial condition, overflow and interruption. The timed fixture matches
+PHP output and exit 255 in both modes. For five million iterations,
+seven interleaved samples give medians of 3.389 ms in the earlier native
+build and 1.690 ms in the checked build.
+All 367 macOS heap-shadow tests, 1,147 CLI cases, and 284 cross-request
+HTTP comparisons pass. The 945 pinned property-hook, lazy-object and
+type-declaration verdicts are identical to the previous build.
+
+With the global allocator hook disabled, all ten previous targeted OOM
+cases still match. The original 10,000-class compilation fixture now
+matches both the ordinary build and PHP byte for byte, including exit 137
+and the 2,097,152-byte request on line 27. A separate pre-link probe with
+1,000 classes measures 2,287,688 retained bytes in the ordinary build,
+1,658,896 in the previous hook-free build, and 2,178,832 with these
+changes. The remaining difference in that diagnostic probe is 108,856
+bytes. Record broad suite comparisons separately before changing the
+production allocator.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
