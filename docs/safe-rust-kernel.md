@@ -1,6 +1,7 @@
 # Safe Rust kernel migration
 
-Status: implementation started; the end state below is not yet achieved.
+The migration branch uses checked Rust for interpreter and compiled hot paths.
+Final Linux verification and integration with master are in progress.
 
 ## Objective and scope
 
@@ -6005,6 +6006,45 @@ The macOS release passes 1,168 CLI comparisons, 53 both-mode focused
 comparisons, both timeout checks, 284 warm HTTP responses and all three
 multi-worker cache tests. All 388 optimized heap-shadow tests pass.
 The default and reduced-provider builds produce no warnings.
+
+Checkpoints 115–123 replace the machine-code backend with checked Rust.
+Read-only unary string queries retain the compact summary path. Typed blocks
+also support short-circuit branches, associative string reads, direct numeric
+intrinsics and void methods. Inlined string builders use separate scratch
+buffers and copy their results into caller-owned buffers. Argument expressions
+between sends use staged temporary slots and replay from the original call
+setup on a guard failure. The overflowing argument fixture emits the pinned
+PHP argument-type diagnostic and enters the checked function before deopting.
+
+The JIT module forbids unsafe code and the engine dependency tree contains no
+Cranelift. The process cache shares immutable checked instructions through
+owned references. All three four-worker cache tests continue to compile each
+kernel once, including three string/array kernels with 96 cache hits. The
+tests also cover preload and reload. Rust runtime modules retain compiler
+checks on internal unsafe. The native extension ABI and the OS boundaries for
+descriptors, stack limits, process titles and hard timeouts have scoped
+exceptions. The physical heap observer is compiled for unit tests.
+
+macOS passes 390 optimized heap-shadow tests, 1,170 CLI cases, 55 focused cases
+in both modes, both timeout checks, and 284 warm HTTP responses. Default and
+reduced-provider builds emit no warnings. The macOS release binary declines
+from 50,429,552 to 47,653,120 bytes between checkpoints 114 and 123.
+
+For five million branching-loop iterations the native, checked and interpreter
+medians are 5.674, 6.279 and 262.204 ms. For 200,000 floating-point calls
+they are 48.858, 56.610 and 67.991 ms. The recursive Fibonacci fixture at input
+24 measures 0.321, 5.463 and 35.383 ms. Each group uses seven interleaved
+samples and agrees with the reference checksum. The reuse of existing
+recursive frame storage improves the earlier checked sample of 7.063 ms.
+
+The best of five per-iteration samples from checkpoints 114 and 123 gives
+0.25 to 0.26 ns for the empty loop, 27.01 to 24.00 ns for calls, 21.15 to
+18.67 ns for array writes, 19.66 to 18.18 ns for property writes,
+2,837.65 to 2,829.35 ns for cyclic GC and 750.88 to 736.59 ns for Fiber
+switches. Nested foreach rises from 7.76 to 15.53 ns with the outer region
+missing from checked compilation. A diagnostic run records two compiled
+loops and 32 loop entries in checkpoint 114, and one compiled loop and
+1,000 loop entries in checkpoint 123.
 
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
