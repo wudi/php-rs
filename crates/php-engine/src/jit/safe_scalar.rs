@@ -24,6 +24,7 @@ const BOOLEAN: ValTy = ValTy::Scalar(ScalarTy::Bool);
 enum Word {
     Slot(usize),
     Literal(i64),
+    StringLiteral(u32),
 }
 
 impl Word {
@@ -35,6 +36,9 @@ impl Word {
     fn typed(oa: &OpArray, slots: Slots<'_>, operand: Operand) -> Option<(Self, ValTy)> {
         if let Operand::Const(index) = operand {
             let literal = oa.literals.get(index as usize)?;
+            if matches!(literal, crate::zval::Zval::Str(_)) {
+                return Some((Self::StringLiteral(index), ValTy::Str));
+            }
             let ty = ScalarTy::from_zval(literal)?;
             return Some((Self::Literal(ty.encode_zval(literal)?), ValTy::Scalar(ty)));
         }
@@ -46,6 +50,7 @@ impl Word {
         match self {
             Self::Slot(index) => slots[index],
             Self::Literal(value) => value,
+            Self::StringLiteral(index) => helpers::phprs_jit_lit_str_word(index),
         }
     }
 }
@@ -61,6 +66,7 @@ struct Slots<'a> {
     assoc_accesses: &'a HashMap<usize, AssocAccess>,
     prop_accesses: &'a HashMap<usize, PropAccess>,
     fe_iter_index: &'a HashMap<u32, usize>,
+    str_buf_index: &'a HashMap<u32, usize>,
 }
 
 impl Slots<'_> {
@@ -585,6 +591,7 @@ impl InlineCall {
                 assoc_accesses: &HashMap::new(),
                 prop_accesses: &site.prop_accesses,
                 fe_iter_index: &HashMap::new(),
+                str_buf_index: &HashMap::new(),
             },
             &reachable,
             ValTy::Scalar(site.ret_ty?),
@@ -658,6 +665,60 @@ fn direct_call_result(
 }
 
 #[derive(Clone, Copy)]
+struct StringTarget {
+    slot: usize,
+    buffer: Option<u32>,
+}
+
+impl StringTarget {
+    fn compile(slots: Slots<'_>, operand: Operand) -> Option<Self> {
+        let (Operand::Cv(php_slot) | Operand::Tmp(php_slot)) = operand else {
+            return None;
+        };
+        let slot = slots.find(operand, ValTy::Str)?;
+        let buffer = slots
+            .str_buf_index
+            .get(&php_slot)
+            .map(|&index| u32::try_from(index))
+            .transpose()
+            .ok()?;
+        Some(Self { slot, buffer })
+    }
+
+    fn copy(self, source: i64, slots: &mut [i64; MAX_JIT_SLOTS]) -> Option<()> {
+        if source == 0 {
+            return None;
+        }
+        let word = if let Some(buffer) = self.buffer {
+            let word = helpers::phprs_jit_str_buf_word(buffer);
+            if word == 0 || helpers::phprs_jit_str_assign(word, source) != 0 {
+                return None;
+            }
+            word
+        } else {
+            source
+        };
+        slots[self.slot] = word;
+        Some(())
+    }
+
+    fn append(self, source: i64, ty: ValTy, slots: &[i64; MAX_JIT_SLOTS]) -> Option<()> {
+        let word = helpers::phprs_jit_str_buf_word(self.buffer?);
+        if word == 0 || slots[self.slot] != word {
+            return None;
+        }
+        let failure = match ty {
+            ValTy::Str => helpers::phprs_jit_str_append_str(word, source),
+            INTEGER => helpers::phprs_jit_str_append_int(word, source),
+            FLOAT => helpers::phprs_jit_str_append_float(word, f64::from_bits(source as u64)),
+            BOOLEAN => helpers::phprs_jit_str_append_bool(word, u8::from(source != 0)),
+            _ => return None,
+        };
+        (failure == 0).then_some(())
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Step {
     Assign {
         target: usize,
@@ -708,6 +769,17 @@ enum Step {
     Recurse {
         target: usize,
         index: usize,
+    },
+    MoveString {
+        target: StringTarget,
+        source: Word,
+        resume_ip: u32,
+    },
+    AppendString {
+        target: StringTarget,
+        source: Word,
+        ty: ValTy,
+        resume_ip: u32,
     },
     CountArray {
         target: usize,
@@ -766,6 +838,8 @@ impl Step {
                 ..
             } => function.can_deopt().then_some(resume_ip),
             Self::Inline { resume_ip, .. }
+            | Self::MoveString { resume_ip, .. }
+            | Self::AppendString { resume_ip, .. }
             | Self::CountArray { resume_ip, .. }
             | Self::ReadArray { resume_ip, .. }
             | Self::WriteArray { resume_ip, .. }
@@ -875,6 +949,14 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
             Opcode::Nop | Opcode::Free | Opcode::Recv | Opcode::RecvInit => continue,
             Opcode::Assign => {
                 let (source, ty) = read(op.op2)?;
+                if ty == ValTy::Str && op.result.is_unused() {
+                    steps.push(Step::MoveString {
+                        target: StringTarget::compile(slots, op.op1)?,
+                        source,
+                        resume_ip: u32::try_from(ip).ok()?,
+                    });
+                    continue;
+                }
                 if !ty.is_scalar() {
                     return None;
                 }
@@ -882,6 +964,22 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     target: slots.find(op.op1, ty)?,
                     result: result(ty)?,
                     source,
+                }
+            }
+            Opcode::AssignOp
+                if opcode_from_ext(op.ext) == Opcode::Concat && op.result.is_unused() =>
+            {
+                let target = StringTarget::compile(slots, op.op1)?;
+                target.buffer?;
+                let (source, ty) = read(op.op2)?;
+                if ty != ValTy::Str && !ty.is_scalar() {
+                    return None;
+                }
+                Step::AppendString {
+                    target,
+                    source,
+                    ty,
+                    resume_ip: u32::try_from(ip).ok()?,
                 }
             }
             Opcode::AssignOp if matches!(op.op1, Operand::Cv(_)) => {
@@ -935,6 +1033,16 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                 // The analysis verified the types. The unchanged scalar
                 // representation only needs to reach the destination.
                 let (source, ty) = read(op.op1)?;
+                if ty == ValTy::Str {
+                    if !op.result.is_unused() {
+                        steps.push(Step::MoveString {
+                            target: StringTarget::compile(slots, op.result)?,
+                            source,
+                            resume_ip: u32::try_from(ip).ok()?,
+                        });
+                    }
+                    continue;
+                }
                 if !ty.is_scalar() {
                     return None;
                 }
@@ -1740,21 +1848,24 @@ impl RecursiveFunction {
 pub(super) struct Function {
     body: Body,
     inlined: Vec<InlineCall>,
+    owns_strings: bool,
 }
 
 impl Function {
     pub(super) fn compile(oa: &OpArray, plan: &FuncPlan) -> Option<Self> {
         if let Some(code) = safe_string::Function::compile(oa, plan) {
             return Some(Self {
+                owns_strings: code.uses_string_owners(),
                 body: Body::String(code),
                 inlined: Vec::new(),
             });
         }
         let ret_ty = plan.ret_ty?;
         if plan.ret_widen_float
-            || !ret_ty.is_scalar()
+            || (ret_ty != ValTy::Str && !ret_ty.is_scalar())
             || !plan.slots.iter().all(|&(slot, ty)| {
                 ty.is_scalar()
+                    || ty == ValTy::Str
                     || matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_))
                         && plan.param_tys.get(slot as usize) == Some(&ty)
                     || matches!(ty, ValTy::FeIter(_)) && plan.fe_iter_index.contains_key(&slot)
@@ -1766,7 +1877,6 @@ impl Function {
                 .all(|(index, &ty)| plan.slots.get(index) == Some(&(index as u32, ty)))
             || !plan.inlined_oas.is_empty()
             || plan.fe_iters.iter().any(|iter| iter.arr_php_slot.is_none())
-            || plan.total_str_bufs != 0
         {
             return None;
         }
@@ -1780,6 +1890,7 @@ impl Function {
             assoc_accesses: &plan.assoc_accesses,
             prop_accesses: &plan.prop_accesses,
             fe_iter_index: &plan.fe_iter_index,
+            str_buf_index: &plan.str_buf_index,
         };
         let reachable = &plan.reachable;
         if reachable.first() != Some(&0) {
@@ -1791,6 +1902,7 @@ impl Function {
                     oa, slots, plan, reachable, ret_ty,
                 )?),
                 inlined: Vec::new(),
+                owns_strings: false,
             });
         }
         let body = Self::compile_simple(oa, slots, reachable, ret_ty).or_else(|| {
@@ -1801,7 +1913,13 @@ impl Function {
             .iter()
             .map(|site| InlineCall::compile(oa, slots, site))
             .collect::<Option<Vec<_>>>()?;
-        Some(Self { body, inlined })
+        let owns_strings =
+            ret_ty == ValTy::Str || plan.slots.iter().any(|&(_, ty)| ty == ValTy::Str);
+        Some(Self {
+            body,
+            inlined,
+            owns_strings,
+        })
     }
 
     fn compile_simple(
@@ -1913,7 +2031,7 @@ impl Function {
     }
 
     pub(super) fn uses_string_owners(&self) -> bool {
-        matches!(&self.body, Body::String(code) if code.uses_string_owners())
+        self.owns_strings
     }
 
     #[cfg(test)]
@@ -2050,6 +2168,23 @@ fn run_steps(
                 slots[target] = function.execute(slots).ok_or(resume_ip)?;
             }
             Step::Recurse { .. } => unreachable!("recursion requires its frame executor"),
+            Step::MoveString {
+                target,
+                source,
+                resume_ip,
+            } => {
+                target.copy(source.read(slots), slots).ok_or(resume_ip)?;
+            }
+            Step::AppendString {
+                target,
+                source,
+                ty,
+                resume_ip,
+            } => {
+                target
+                    .append(source.read(slots), ty, slots)
+                    .ok_or(resume_ip)?;
+            }
             Step::Inline {
                 target,
                 index,
@@ -2683,6 +2818,7 @@ impl Loop {
             assoc_accesses: &plan.assoc_accesses,
             prop_accesses: &plan.prop_accesses,
             fe_iter_index: &plan.fe_iter_index,
+            str_buf_index: &plan.str_buf_index,
         };
         let body = LinearLoop::compile(oa, plan, slots)
             .map(LoopBody::Linear)
