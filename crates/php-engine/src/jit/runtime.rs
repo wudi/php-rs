@@ -1179,6 +1179,43 @@ mod tests {
     }
 
     #[test]
+    fn checked_numeric_intrinsics_restore_calls_for_php_errors() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_numeric_intrinsics.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                for name in [
+                    b"checked_root_sum".as_slice(),
+                    b"checked_numeric_abs",
+                    b"checked_numeric_intdiv",
+                    b"checked_non_finite",
+                ] {
+                    let function = vm.functions.get(name).unwrap();
+                    let FuncBody::User(ops) = &function.body else {
+                        panic!("expected user opcodes");
+                    };
+                    let state = ops.jit.borrow();
+                    let FuncJitState::Compiled(compiled) = &state.func else {
+                        panic!("numeric function did not compile: {:?}", name);
+                    };
+                    assert!(
+                        matches!(&compiled.entry, super::FunctionEntry::ScalarLeaf(_)),
+                        "expected checked numeric intrinsic: {:?}",
+                        name
+                    );
+                }
+                assert_eq!(vm.jit_runtime.as_ref().unwrap().stats.deopts, 3);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn integer_whole_function_counter_preserves_entry_and_overflow() {
         let source =
             include_bytes!("../../../../tests/cases/jit/checked_integer_function_counter.php");

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use super::{
     JIT_POLL_INTERVAL, MAX_JIT_SLOTS, ScalarTy, ValTy,
-    analyze::{FuncPlan, LoopPlan},
+    analyze::{BuiltinArg, BuiltinIntrinsicKind, BuiltinIntrinsicSite, FuncPlan, LoopPlan},
     safe_string,
 };
 use crate::compile::expr::CAST_DOUBLE;
@@ -51,6 +51,7 @@ impl Word {
 struct Slots<'a> {
     types: &'a [(u32, ValTy)],
     index: &'a HashMap<u32, usize>,
+    builtins: &'a [BuiltinIntrinsicSite],
 }
 
 impl Slots<'_> {
@@ -217,6 +218,89 @@ impl Comparison {
 }
 
 #[derive(Clone, Copy)]
+enum NumericBuiltin {
+    AbsInt(Word),
+    IntDiv(Word, Word),
+    Float {
+        kind: BuiltinIntrinsicKind,
+        argument: Word,
+        encoding: FloatInput,
+    },
+}
+
+impl NumericBuiltin {
+    fn compile(oa: &OpArray, slots: Slots<'_>, site: &BuiltinIntrinsicSite) -> Option<Self> {
+        let read = |&(ip, arg, ty): &(usize, BuiltinArg, ValTy)| {
+            let BuiltinArg::Direct(arg) = arg else {
+                return None;
+            };
+            let send = oa.ops.get(ip)?;
+            if send.op1 != arg
+                || !matches!(
+                    send.code,
+                    Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                )
+                || !send.op2.is_unused()
+            {
+                return None;
+            }
+            Some((Word::from_operand(oa, slots, arg, ty)?, ty))
+        };
+        use BuiltinIntrinsicKind::*;
+        match (site.kind, site.arg_ops.as_slice()) {
+            (Intdiv, [left, right]) => {
+                let (left, INTEGER) = read(left)? else {
+                    return None;
+                };
+                let (right, INTEGER) = read(right)? else {
+                    return None;
+                };
+                Some(Self::IntDiv(left, right))
+            }
+            (Abs | Sqrt | IsNan | IsFinite | IsInfinite, [argument]) => {
+                let (argument, ty) = read(argument)?;
+                if site.kind == Abs && ty == INTEGER {
+                    return Some(Self::AbsInt(argument));
+                }
+                Some(Self::Float {
+                    kind: site.kind,
+                    argument,
+                    encoding: FloatInput::for_type(ty)?,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn can_deopt(self) -> bool {
+        matches!(self, Self::AbsInt(_) | Self::IntDiv(..))
+    }
+
+    fn execute(self, slots: &[i64; MAX_JIT_SLOTS]) -> Option<i64> {
+        use BuiltinIntrinsicKind::*;
+        match self {
+            Self::AbsInt(value) => value.read(slots).checked_abs(),
+            Self::IntDiv(left, right) => left.read(slots).checked_div(right.read(slots)),
+            Self::Float {
+                kind,
+                argument,
+                encoding,
+            } => {
+                let value = encoding.decode(argument.read(slots));
+                Some(match kind {
+                    Abs => value.abs().to_bits() as i64,
+                    Sqrt => value.sqrt().to_bits() as i64,
+                    IsNan => i64::from(value.is_nan()),
+                    IsFinite => i64::from(value.is_finite()),
+                    IsInfinite => i64::from(value.is_infinite()),
+                    _ => unreachable!("checked numeric intrinsic"),
+                })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Step {
     Assign {
         target: usize,
@@ -254,6 +338,11 @@ enum Step {
         target: usize,
         value: Word,
     },
+    Builtin {
+        target: usize,
+        function: NumericBuiltin,
+        resume_ip: u32,
+    },
 }
 
 impl Step {
@@ -269,6 +358,11 @@ impl Step {
                 resume_ip,
                 ..
             } => operator.can_deopt().then_some(resume_ip),
+            Self::Builtin {
+                function,
+                resume_ip,
+                ..
+            } => function.can_deopt().then_some(resume_ip),
             _ => None,
         }
     }
@@ -277,8 +371,37 @@ impl Step {
 fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
     let read = |operand| Word::typed(oa, slots, operand);
     let mut steps = Vec::with_capacity(ips.len());
-    for &ip in ips {
+    let mut ips = ips.iter().copied();
+    while let Some(ip) = ips.next() {
         let op = oa.ops.get(ip)?;
+        if matches!(op.code, Opcode::InitFcallByName | Opcode::InitNsFcallByName) {
+            let call = slots.builtins.iter().find(|site| site.init_ip == ip)?;
+            // A direct call has no argument evaluation that can deopt while
+            // a PHP call is pending. All of its setup must be in this block.
+            let next = ip.checked_add(1)?;
+            if !call
+                .arg_ops
+                .iter()
+                .map(|arg| arg.0)
+                .eq(next..call.do_fcall_ip)
+                || !ips
+                    .by_ref()
+                    .take(call.arg_ops.len() + 1)
+                    .eq(next..=call.do_fcall_ip)
+            {
+                return None;
+            }
+            let call_result = oa.ops.get(call.do_fcall_ip)?;
+            if call_result.code != Opcode::DoFcall {
+                return None;
+            }
+            steps.push(Step::Builtin {
+                target: slots.find(call_result.result, ValTy::Scalar(call.ret_ty))?,
+                function: NumericBuiltin::compile(oa, slots, call)?,
+                resume_ip: u32::try_from(ip).ok()?,
+            });
+            continue;
+        }
         let result = |ty| {
             if op.result.is_unused() {
                 Some(None)
@@ -706,7 +829,6 @@ impl Function {
             || !plan.self_calls.is_empty()
             || !plan.inlined_funcs.is_empty()
             || !plan.inlined_oas.is_empty()
-            || !plan.builtin_intrinsics.is_empty()
             || !plan.fe_iters.is_empty()
             || plan.this_class_id.is_some()
             || plan.uses_objects
@@ -717,6 +839,7 @@ impl Function {
         let slots = Slots {
             types: &plan.slots,
             index: &plan.slot_index,
+            builtins: &plan.builtin_intrinsics,
         };
         let reachable = &plan.reachable;
         if reachable.first() != Some(&0) {
@@ -945,6 +1068,13 @@ fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<(), u32
             }
             Step::CastIntToFloat { target, value } => {
                 slots[target] = (value.read(slots) as f64).to_bits() as i64;
+            }
+            Step::Builtin {
+                target,
+                function,
+                resume_ip,
+            } => {
+                slots[target] = function.execute(slots).ok_or(resume_ip)?;
             }
         }
     }
@@ -1478,7 +1608,6 @@ impl Loop {
             || !plan.inlined_funcs.is_empty()
             || !plan.inlined_methods.is_empty()
             || !plan.inlined_oas.is_empty()
-            || !plan.builtin_intrinsics.is_empty()
             || plan.this_class_id.is_some()
             || plan.uses_objects
             || plan.total_str_bufs != 0
@@ -1488,6 +1617,7 @@ impl Loop {
         let slots = Slots {
             types: &plan.slots,
             index: &plan.slot_index,
+            builtins: &plan.builtin_intrinsics,
         };
         let body = LinearLoop::compile(oa, plan, slots)
             .map(LoopBody::Linear)
