@@ -351,19 +351,21 @@ enum Body {
         otherwise: ReturnPath,
     },
     Counted(CountedFunction),
-    Forward(ForwardFunction),
+    Blocks(BlockFunction),
 }
 
-struct ForwardFunction {
-    blocks: Vec<ForwardBlock>,
+struct BlockFunction {
+    blocks: Vec<Block>,
+    poll_targets: Vec<u32>,
 }
 
-struct ForwardBlock {
+struct Block {
+    start_ip: u32,
     steps: Vec<Step>,
-    exit: ForwardExit,
+    exit: BlockExit,
 }
 
-enum ForwardExit {
+enum BlockExit {
     Return(Word),
     Jump(usize),
     Branch {
@@ -373,16 +375,17 @@ enum ForwardExit {
     },
 }
 
-impl ForwardFunction {
+impl BlockFunction {
     fn compile(oa: &OpArray, slots: Slots<'_>, reachable: &[usize], ret_ty: ValTy) -> Option<Self> {
         let mut starts = vec![*reachable.first()?];
+        let mut poll_targets = Vec::new();
         for (offset, &ip) in reachable.iter().enumerate() {
             let op = oa.ops.get(ip)?;
             match op.code {
                 Opcode::Jmp | Opcode::JmpZ | Opcode::JmpNz => {
                     let target = op.jmp as usize;
                     if target <= ip {
-                        return None;
+                        poll_targets.push(op.jmp);
                     }
                     starts.push(target);
                     if op.code != Opcode::Jmp {
@@ -415,9 +418,9 @@ impl ForwardFunction {
             let (body, exit) = match op.code {
                 Opcode::Return => (
                     body,
-                    ForwardExit::Return(Word::from_operand(oa, slots, op.op1, ret_ty)?),
+                    BlockExit::Return(Word::from_operand(oa, slots, op.op1, ret_ty)?),
                 ),
-                Opcode::Jmp => (body, ForwardExit::Jump(block_at(op.jmp as usize)?)),
+                Opcode::Jmp => (body, BlockExit::Jump(block_at(op.jmp as usize)?)),
                 Opcode::JmpZ | Opcode::JmpNz => {
                     let condition = Word::from_operand(oa, slots, op.op1, BOOLEAN)?;
                     let target = block_at(op.jmp as usize)?;
@@ -429,32 +432,43 @@ impl ForwardFunction {
                     };
                     (
                         body,
-                        ForwardExit::Branch {
+                        BlockExit::Branch {
                             condition,
                             when_zero,
                             otherwise,
                         },
                     )
                 }
-                _ => (ips, ForwardExit::Jump(block_at(tail.checked_add(1)?)?)),
+                _ => (ips, BlockExit::Jump(block_at(tail.checked_add(1)?)?)),
             };
-            blocks.push(ForwardBlock {
+            blocks.push(Block {
+                start_ip: u32::try_from(start).ok()?,
                 steps: steps(oa, slots, body)?,
                 exit,
             });
         }
-        Some(Self { blocks })
+        poll_targets.sort_unstable();
+        poll_targets.dedup();
+        Some(Self {
+            blocks,
+            poll_targets,
+        })
     }
 
-    fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<i64, u32> {
-        let mut next = 0;
+    fn execute(
+        &self,
+        slots: &mut [i64; MAX_JIT_SLOTS],
+        mut interrupted: impl FnMut() -> bool,
+    ) -> Result<i64, u32> {
+        let mut current = 0;
+        let mut countdown = JIT_POLL_INTERVAL;
         loop {
-            let block = &self.blocks[next];
+            let block = &self.blocks[current];
             run_steps(&block.steps, slots)?;
-            next = match block.exit {
-                ForwardExit::Return(word) => return Ok(word.read(slots)),
-                ForwardExit::Jump(target) => target,
-                ForwardExit::Branch {
+            let next = match block.exit {
+                BlockExit::Return(word) => return Ok(word.read(slots)),
+                BlockExit::Jump(target) => target,
+                BlockExit::Branch {
                     condition,
                     when_zero,
                     otherwise,
@@ -466,6 +480,12 @@ impl ForwardFunction {
                     }
                 }
             };
+            // Block indices increase with opcode IP. Only a taken backward
+            // edge counts toward the next interrupt check.
+            if next <= current && poll_taken_edge(&mut countdown, &mut interrupted) {
+                return Err(self.blocks[next].start_ip);
+            }
+            current = next;
         }
     }
 }
@@ -568,9 +588,8 @@ impl Function {
         if reachable.first() != Some(&0) {
             return None;
         }
-        let body = Self::compile_simple(oa, slots, reachable, ret_ty).or_else(|| {
-            ForwardFunction::compile(oa, slots, reachable, ret_ty).map(Body::Forward)
-        })?;
+        let body = Self::compile_simple(oa, slots, reachable, ret_ty)
+            .or_else(|| BlockFunction::compile(oa, slots, reachable, ret_ty).map(Body::Blocks))?;
         Some(Self { body })
     }
 
@@ -654,10 +673,16 @@ impl Function {
                     }
                 }
             }
-            Body::Forward(forward) => {
-                for block in &forward.blocks {
+            Body::Blocks(graph) => {
+                for block in &graph.blocks {
                     collect(&block.steps);
                 }
+                masks.extend(
+                    graph
+                        .poll_targets
+                        .iter()
+                        .filter_map(|&ip| plan.def_before.get(ip as usize).map(|&mask| (ip, mask))),
+                );
             }
         }
         masks
@@ -669,8 +694,8 @@ impl Function {
     }
 
     #[cfg(test)]
-    pub(super) fn uses_forward_blocks(&self) -> bool {
-        matches!(self.body, Body::Forward(_))
+    pub(super) fn uses_blocks(&self) -> bool {
+        matches!(self.body, Body::Blocks(_))
     }
 
     pub(super) fn execute(
@@ -694,7 +719,7 @@ impl Function {
                 }
             }
             Body::Counted(counted) => counted.execute(slots, interrupted),
-            Body::Forward(forward) => forward.execute(slots),
+            Body::Blocks(graph) => graph.execute(slots, interrupted),
         }
     }
 }

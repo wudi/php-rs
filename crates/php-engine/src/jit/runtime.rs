@@ -1006,7 +1006,7 @@ mod tests {
                 let super::FunctionEntry::ScalarLeaf(code) = &code.entry else {
                     panic!("expected checked function code");
                 };
-                assert!(code.uses_forward_blocks());
+                assert!(code.uses_blocks());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 0);
                 assert_eq!(stats.deopts, 2);
@@ -1043,6 +1043,52 @@ mod tests {
                 }
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.deopts, 1);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
+    fn integer_branch_loop_preserves_overflow_and_interrupt_state() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_integer_branch_loop.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let function = vm.functions.get(b"branch_loop".as_slice()).unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let FuncJitState::Compiled(compiled) = &state.func else {
+                    panic!("branching loop function did not compile");
+                };
+                let super::FunctionEntry::ScalarLeaf(code) = &compiled.entry else {
+                    panic!("expected checked function code");
+                };
+                assert!(code.uses_blocks());
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert_eq!(stats.loop_osr_entries, 0);
+                assert_eq!(stats.deopts, 1);
+
+                let mut slots = [0; super::MAX_JIT_SLOTS];
+                slots[0] = 10_000;
+                let mut polls = 0;
+                let resume = code
+                    .execute(&mut slots, || {
+                        polls += 1;
+                        true
+                    })
+                    .unwrap_err();
+                assert_eq!(polls, 1);
+                assert_ne!(compiled.valid_mask_for_ip(resume) & (1 << 1), 0);
+                // The initial condition takes the first backedge, followed by
+                // 4,095 iterations. The addition and subtraction have both run.
+                assert_eq!(slots[1], 2047);
             }
             vm.take_output()
         };
