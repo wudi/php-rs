@@ -2498,7 +2498,7 @@ impl Vm<'_> {
             }
             return Zval::Null;
         }
-        Zval::Str(ZStr::from_slice(&s[real as usize..real as usize + 1]))
+        Zval::Str(ZStr::one_byte(s[real as usize]))
     }
 
     /// Convert a string offset (`zend_check_dimension_interned/str offset`).

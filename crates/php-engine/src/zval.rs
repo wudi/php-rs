@@ -161,6 +161,27 @@ impl ZStr {
         thread_local!(static EMPTY: ZStr = ZStr::with_flags(Vec::new(), true, false));
         EMPTY.with(|e| e.clone())
     }
+    /// Zend uses a permanent empty string and one interned string per byte.
+    pub(crate) fn interned_empty() -> ZStr {
+        thread_local! {
+            static EMPTY: ZStr = {
+                let _metadata = crate::mem::pause();
+                ZStr::with_flags(Vec::new(), true, true)
+            };
+        }
+        EMPTY.with(Clone::clone)
+    }
+
+    pub(crate) fn one_byte(byte: u8) -> ZStr {
+        thread_local! {
+            static BYTES: [ZStr; 256] = {
+                let _metadata = crate::mem::pause();
+                std::array::from_fn(|index| ZStr::with_flags(vec![index as u8], index < 128, true))
+            };
+        }
+        BYTES.with(|bytes| bytes[usize::from(byte)].clone())
+    }
+
     /// Empty and one-byte strings are interned (`zend_string_finit_fast`).
     pub fn finit_fast(v: Vec<u8>) -> ZStr {
         if v.len() <= 1 {
