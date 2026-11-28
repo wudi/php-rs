@@ -24,9 +24,12 @@ pub(super) fn owner(word: i64) -> Option<usize> {
     let owner = (word as u64 >> OWNER_SHIFT) as usize;
     owner.checked_sub(1)
 }
-#[cfg(test)]
-fn length(word: i64) -> usize {
+pub(super) fn length(word: i64) -> usize {
     ((word as u64 >> LENGTH_SHIFT) & LENGTH_MASK) as usize
+}
+
+pub(super) fn first_byte(word: i64) -> u8 {
+    word as u8
 }
 
 #[cfg(test)]
@@ -42,7 +45,7 @@ mod tests {
                     let word = encode(&bytes, id).unwrap();
                     assert_eq!(owner(word), Some(id - 1));
                     assert_eq!(length(word), len);
-                    assert_eq!(word as u64 & 255, u64::from(first));
+                    assert_eq!(first_byte(word), first);
                 }
             }
         }

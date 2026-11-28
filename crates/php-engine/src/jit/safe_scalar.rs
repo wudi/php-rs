@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use super::{
     JIT_POLL_INTERVAL, MAX_JIT_SLOTS, ScalarTy, ValTy,
     analyze::{FuncPlan, LoopPlan},
+    safe_string,
 };
 use crate::compile::expr::CAST_DOUBLE;
 use crate::opcode::{OpArray, Opcode, Operand};
@@ -438,6 +439,7 @@ enum Body {
     },
     Counted(CountedFunction),
     Blocks(BlockFunction),
+    String(safe_string::Function),
 }
 
 struct BlockFunction {
@@ -639,6 +641,11 @@ pub(super) struct Function {
 
 impl Function {
     pub(super) fn compile(oa: &OpArray, plan: &FuncPlan) -> Option<Self> {
+        if let Some(code) = safe_string::Function::compile(oa, plan) {
+            return Some(Self {
+                body: Body::String(code),
+            });
+        }
         let ret_ty = plan.ret_ty?;
         if plan.ret_widen_float
             || !ret_ty.is_scalar()
@@ -761,8 +768,22 @@ impl Function {
                         .filter_map(|&ip| plan.def_before.get(ip as usize).map(|&mask| (ip, mask))),
                 );
             }
+            Body::String(code) => {
+                if let Some(&mask) = plan.def_before.get(code.resume_ip as usize) {
+                    masks.push((code.resume_ip, mask));
+                }
+            }
         }
         masks
+    }
+
+    pub(super) fn uses_string_owners(&self) -> bool {
+        matches!(&self.body, Body::String(code) if code.uses_string_owners())
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses_string_intrinsic(&self) -> bool {
+        matches!(self.body, Body::String(_))
     }
 
     #[cfg(test)]
@@ -797,6 +818,7 @@ impl Function {
             }
             Body::Counted(counted) => counted.execute(slots, interrupted),
             Body::Blocks(graph) => graph.execute(slots, interrupted),
+            Body::String(code) => code.execute(slots),
         }
     }
 }

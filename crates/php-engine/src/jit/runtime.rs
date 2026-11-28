@@ -1138,6 +1138,47 @@ mod tests {
     }
 
     #[test]
+    fn string_intrinsic_leaves_use_owned_params_literals_and_exact_warning_deopt() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_read_only_strings.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                for name in [
+                    b"checked_has_bytes".as_slice(),
+                    b"checked_prefix",
+                    b"checked_suffix",
+                    b"checked_length",
+                    b"checked_first_byte",
+                    b"checked_binary_compare",
+                ] {
+                    let function = vm.functions.get(name).unwrap();
+                    let FuncBody::User(ops) = &function.body else {
+                        panic!("expected user opcodes");
+                    };
+                    let state = ops.jit.borrow();
+                    let FuncJitState::Compiled(compiled) = &state.func else {
+                        panic!("string leaf did not compile");
+                    };
+                    let super::FunctionEntry::ScalarLeaf(code) = &compiled.entry else {
+                        panic!("expected checked string code for {:?}", name);
+                    };
+                    assert!(code.uses_string_intrinsic());
+                    let needs_owners = name != b"checked_length" && name != b"checked_first_byte";
+                    assert_eq!(compiled.uses_string_owners, needs_owners);
+                }
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert_eq!(stats.deopts, 1);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn integer_whole_function_counter_preserves_entry_and_overflow() {
         let source =
             include_bytes!("../../../../tests/cases/jit/checked_integer_function_counter.php");

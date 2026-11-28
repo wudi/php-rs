@@ -23,6 +23,7 @@ pub mod lower;
 mod object_owner;
 pub mod runtime;
 mod safe_scalar;
+mod safe_string;
 mod string_owner;
 mod string_summary;
 
@@ -817,11 +818,12 @@ struct SharedFuncCode {
 fn compile_scalar_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<SharedFuncCode> {
     let code = safe_scalar::Function::compile(oa, plan)?;
     let deopt_valid_masks = code.deopt_masks(plan);
+    let uses_string_owners = code.uses_string_owners();
     Some(SharedFuncCode {
         entry: FunctionEntry::ScalarLeaf(Arc::new(code)),
         is_recursive: false,
         deopt_valid_masks,
-        uses_string_owners: false,
+        uses_string_owners,
         code_owner: None,
     })
 }
