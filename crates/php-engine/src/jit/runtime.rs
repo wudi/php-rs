@@ -358,7 +358,7 @@ impl Vm<'_> {
                 unsafe { entry(buf.as_mut_ptr(), &mut ctx) }
             }
             super::LoopEntry::Scalar(code) => {
-                let ip = match code.execute(&mut buf, &ctx, || {
+                let ip = match code.execute(&mut buf, &mut ctx, || {
                     super::helpers::phprs_jit_interrupt_requested() != 0
                 }) {
                     Ok(target) => target,
@@ -718,7 +718,7 @@ impl Vm<'_> {
                 unsafe { entry(buf.as_mut_ptr(), &mut ctx) }
             }
             FunctionEntry::ScalarLeaf(function) => {
-                match function.execute(&mut buf, &ctx, || {
+                match function.execute(&mut buf, &mut ctx, || {
                     super::helpers::phprs_jit_interrupt_requested() != 0
                 }) {
                     Ok(value) => value,
@@ -1079,7 +1079,7 @@ mod tests {
                 slots[0] = 10_000;
                 let mut polls = 0;
                 let resume = code
-                    .execute(&mut slots, &super::JitCtx::new(0, 0), || {
+                    .execute(&mut slots, &mut super::JitCtx::new(0, 0), || {
                         polls += 1;
                         true
                     })
@@ -1444,6 +1444,44 @@ mod tests {
                 assert!(compiled.uses_objects && code.uses_blocks());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 1);
+                assert_eq!(stats.deopts, 2);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
+    fn checked_foreach_osr_restores_snapshot_position_on_scalar_guard_failure() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_foreach_osr.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let function = vm.functions.get(b"checked_foreach_sum".as_slice()).unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let [entry] = state.loops.as_slice() else {
+                    panic!("expected one foreach loop site");
+                };
+                let LoopJitState::Compiled(compiled) = &entry.state else {
+                    panic!("foreach OSR did not compile");
+                };
+                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
+                    panic!("expected checked foreach OSR");
+                };
+                assert!(code.uses_blocks());
+                let [snapshot] = compiled.fe_iters.as_slice() else {
+                    panic!("expected one live foreach snapshot");
+                };
+                assert!(snapshot.arr_php_slot.is_none());
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert!(stats.loop_osr_entries >= 3);
                 assert_eq!(stats.deopts, 2);
             }
             vm.take_output()

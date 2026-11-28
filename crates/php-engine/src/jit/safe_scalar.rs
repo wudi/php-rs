@@ -57,6 +57,7 @@ struct Slots<'a> {
     builtins: &'a [BuiltinIntrinsicSite],
     assoc_accesses: &'a HashMap<usize, AssocAccess>,
     prop_accesses: &'a HashMap<usize, PropAccess>,
+    fe_iter_index: &'a HashMap<u32, usize>,
 }
 
 impl Slots<'_> {
@@ -839,7 +840,7 @@ impl ReturnPath {
         })
     }
 
-    fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS], ctx: &JitCtx) -> Result<i64, u32> {
+    fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS], ctx: &mut JitCtx) -> Result<i64, u32> {
         run_steps(&self.steps, slots, ctx)?;
         Ok(self.result.read(slots))
     }
@@ -878,6 +879,15 @@ enum BlockExit {
         when_zero: BlockTarget,
         otherwise: BlockTarget,
     },
+    Fetch {
+        iterator: usize,
+        element: ScalarTy,
+        value_slot: usize,
+        key_slot: Option<usize>,
+        exhausted: BlockTarget,
+        fetched: BlockTarget,
+        resume_ip: u32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -904,7 +914,7 @@ impl BlockFunction {
         for (offset, &ip) in reachable.iter().enumerate() {
             let op = oa.ops.get(ip)?;
             match op.code {
-                Opcode::Jmp | Opcode::JmpZ | Opcode::JmpNz => {
+                Opcode::Jmp | Opcode::JmpZ | Opcode::JmpNz | Opcode::FeFetchR => {
                     let target = op.jmp as usize;
                     if reachable.binary_search(&target).is_ok() {
                         if target <= ip {
@@ -975,6 +985,32 @@ impl BlockFunction {
                         },
                     )
                 }
+                Opcode::FeFetchR if ret_ty.is_none() => {
+                    let Operand::Tmp(iter_slot) = op.op1 else {
+                        return None;
+                    };
+                    let (_, ValTy::FeIter(element)) = slots.typed(op.op1)? else {
+                        return None;
+                    };
+                    let value_slot = slots.find(op.op2, ValTy::Scalar(element))?;
+                    let key_slot = if op.result.is_unused() {
+                        None
+                    } else {
+                        Some(slots.find(op.result, INTEGER)?)
+                    };
+                    (
+                        body,
+                        BlockExit::Fetch {
+                            iterator: *slots.fe_iter_index.get(&iter_slot)?,
+                            element,
+                            value_slot,
+                            key_slot,
+                            exhausted: target_at(op.jmp as usize)?,
+                            fetched: target_at(tail.checked_add(1)?)?,
+                            resume_ip: u32::try_from(tail).ok()?,
+                        },
+                    )
+                }
                 _ => (ips, BlockExit::Jump(target_at(tail.checked_add(1)?)?)),
             };
             blocks.push(Block {
@@ -996,7 +1032,7 @@ impl BlockFunction {
     fn execute(
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
-        ctx: &JitCtx,
+        ctx: &mut JitCtx,
         mut interrupted: impl FnMut() -> bool,
     ) -> Result<BlockResult, u32> {
         if let Some(accumulator) = self.branch_accumulator.as_deref() {
@@ -1028,6 +1064,34 @@ impl BlockFunction {
                         when_zero
                     } else {
                         otherwise
+                    }
+                }
+                BlockExit::Fetch {
+                    iterator,
+                    element,
+                    value_slot,
+                    key_slot,
+                    exhausted,
+                    fetched,
+                    resume_ip,
+                } => {
+                    let iter = ctx.iters.get_mut(iterator).ok_or(resume_ip)?;
+                    if iter.pos >= iter.len {
+                        exhausted
+                    } else {
+                        let pos = iter.pos;
+                        let next_pos = pos.checked_add(1).ok_or(resume_ip)?;
+                        let value = ArrayKey::Index(Word::Literal(pos))
+                            .read(iter.arr, slots, element)
+                            .ok_or(resume_ip)?;
+                        slots[value_slot] = value;
+                        if let Some(slot) = key_slot {
+                            slots[slot] = pos;
+                        }
+                        // A failed guard left both the position and the
+                        // destination slots for the interpreter to retry.
+                        iter.pos = next_pos;
+                        fetched
                     }
                 }
             };
@@ -1089,7 +1153,7 @@ impl CountedFunction {
     fn execute(
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
-        ctx: &JitCtx,
+        ctx: &mut JitCtx,
         interrupted: impl FnMut() -> bool,
     ) -> Result<i64, u32> {
         run_steps(&self.prefix, slots, ctx)?;
@@ -1141,6 +1205,7 @@ impl Function {
             builtins: &plan.builtin_intrinsics,
             assoc_accesses: &plan.assoc_accesses,
             prop_accesses: &plan.prop_accesses,
+            fe_iter_index: &plan.fe_iter_index,
         };
         let reachable = &plan.reachable;
         if reachable.first() != Some(&0) {
@@ -1279,7 +1344,7 @@ impl Function {
     pub(super) fn execute(
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
-        ctx: &JitCtx,
+        ctx: &mut JitCtx,
         interrupted: impl FnMut() -> bool,
     ) -> Result<i64, u32> {
         match &self.body {
@@ -1970,16 +2035,17 @@ impl BranchAccumulator {
 impl Loop {
     pub(super) fn compile(oa: &OpArray, plan: &LoopPlan) -> Option<Self> {
         if plan.reachable.first() != Some(&plan.header_ip)
-            || !plan.slots.iter().enumerate().all(|(index, &(_, ty))| {
+            || !plan.slots.iter().enumerate().all(|(index, &(slot, ty))| {
                 ty.is_scalar()
                     || matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_))
                         && plan.live_in_mask & (1 << index) != 0
+                    || matches!(ty, ValTy::FeIter(_)) && plan.fe_iter_index.contains_key(&slot)
             })
             || plan
                 .exits
                 .iter()
                 .any(|&(ip, _)| ip as usize <= plan.backedge_ip)
-            || !plan.fe_iters.is_empty()
+            || plan.fe_iters.iter().any(|iter| iter.arr_php_slot.is_some())
             || !plan.inlined_funcs.is_empty()
             || !plan.inlined_methods.is_empty()
             || !plan.inlined_oas.is_empty()
@@ -1993,6 +2059,7 @@ impl Loop {
             builtins: &plan.builtin_intrinsics,
             assoc_accesses: &plan.assoc_accesses,
             prop_accesses: &plan.prop_accesses,
+            fe_iter_index: &plan.fe_iter_index,
         };
         let body = LinearLoop::compile(oa, plan, slots)
             .map(LoopBody::Linear)
@@ -2039,6 +2106,11 @@ impl Loop {
                 for &ip in &body.poll_targets {
                     append(ip)?;
                 }
+                for block in &body.blocks {
+                    if let BlockExit::Fetch { resume_ip, .. } = block.exit {
+                        append(resume_ip)?;
+                    }
+                }
                 for ip in body
                     .blocks
                     .iter()
@@ -2054,7 +2126,7 @@ impl Loop {
     pub(super) fn execute(
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
-        ctx: &JitCtx,
+        ctx: &mut JitCtx,
         interrupted: impl FnMut() -> bool,
     ) -> Result<u32, u32> {
         match &self.body {
@@ -2103,7 +2175,7 @@ impl LinearLoop {
     pub(super) fn execute(
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
-        ctx: &JitCtx,
+        ctx: &mut JitCtx,
         mut interrupted: impl FnMut() -> bool,
     ) -> Result<u32, u32> {
         if let Some(accumulation) = &self.accumulation {
@@ -2161,7 +2233,7 @@ mod tests {
         };
         let mut slots = [0; MAX_JIT_SLOTS];
         assert_eq!(
-            counter.execute(&mut slots, &JitCtx::new(0, 0), || true),
+            counter.execute(&mut slots, &mut JitCtx::new(0, 0), || true),
             Err(3)
         );
         assert_eq!(slots[0], JIT_POLL_INTERVAL - 1);
@@ -2226,12 +2298,12 @@ mod tests {
                 let mut fast = stepwise;
                 code.counter = None;
                 assert_eq!(
-                    code.execute(&mut stepwise, &JitCtx::new(0, 0), || true),
+                    code.execute(&mut stepwise, &mut JitCtx::new(0, 0), || true),
                     expected
                 );
                 code.counter = Some(CounterLoop::compile(&code.steps, condition).unwrap());
                 assert_eq!(
-                    code.execute(&mut fast, &JitCtx::new(0, 0), || true),
+                    code.execute(&mut fast, &mut JitCtx::new(0, 0), || true),
                     expected
                 );
                 assert_eq!(fast, stepwise);
@@ -2259,7 +2331,7 @@ mod tests {
             };
             let mut slots = [31; MAX_JIT_SLOTS];
             slots[0] = old;
-            let result = run_steps(&[step], &mut slots, &JitCtx::new(0, 0));
+            let result = run_steps(&[step], &mut slots, &mut JitCtx::new(0, 0));
             assert_eq!(result, expected.map(|_| ()).ok_or(7));
             assert_eq!((slots[0], slots[1]), expected.unwrap_or((old, 31)));
         }
@@ -2323,12 +2395,12 @@ mod tests {
             let mut fast = stepwise;
             code.accumulation = None;
             assert_eq!(
-                code.execute(&mut stepwise, &JitCtx::new(0, 0), || true),
+                code.execute(&mut stepwise, &mut JitCtx::new(0, 0), || true),
                 expected
             );
             code.accumulation = Some(AccumulatorLoop::compile(&code.steps, condition).unwrap());
             assert_eq!(
-                code.execute(&mut fast, &JitCtx::new(0, 0), || true),
+                code.execute(&mut fast, &mut JitCtx::new(0, 0), || true),
                 expected
             );
             assert_eq!(fast, stepwise);
@@ -2353,14 +2425,16 @@ mod tests {
         };
         let mut slots = [0; MAX_JIT_SLOTS];
         assert_eq!(
-            code.execute(&mut slots, &JitCtx::new(0, 0), || panic!("untaken edge")),
+            code.execute(&mut slots, &mut JitCtx::new(0, 0), || panic!(
+                "untaken edge"
+            )),
             Ok(9)
         );
         assert_eq!(slots[0], 1);
         slots[1] = 1;
         let mut polls = 0;
         assert_eq!(
-            code.execute(&mut slots, &JitCtx::new(0, 0), || {
+            code.execute(&mut slots, &mut JitCtx::new(0, 0), || {
                 polls += 1;
                 polls == 2
             }),
