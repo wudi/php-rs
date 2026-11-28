@@ -704,37 +704,24 @@ fn add_child(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     }
     let mut retprefix = None;
     if let Some(uri) = &nsuri {
-        let nsptr = unsafe {
+        let chref = cstr(uri);
+        let cprefix = prefix.as_deref().map(cstr);
+        let prefix_ptr = cprefix.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        // libxml2 copies the URI and prefix into the declaration.
+        unsafe {
             if uri.is_empty() {
-                let n = ffi::xmlNewNs(
-                    newnode,
-                    std::ptr::null(),
-                    prefix.as_deref().map_or(std::ptr::null(), |p| {
-                        let c = cstr(p);
-                        // leaked only for the duration of the call
-                        let raw = c.as_ptr();
-                        std::mem::forget(c);
-                        raw
-                    }),
-                );
+                // Zend emits an undeclaration while leaving this child unbound.
                 dom::ffi::php_dom_shim_node_set_ns(newnode, std::ptr::null_mut());
-                n
+                ffi::xmlNewNs(newnode, chref.as_ptr(), prefix_ptr);
             } else {
-                let chref = cstr(uri);
-                let p = prefix.as_deref().map(cstr);
                 let mut found = ffi::xmlSearchNsByHref(doc_of(&o), node, chref.as_ptr());
                 if found.is_null() {
-                    found = ffi::xmlNewNs(
-                        newnode,
-                        chref.as_ptr(),
-                        p.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-                    );
+                    found = ffi::xmlNewNs(newnode, chref.as_ptr(), prefix_ptr);
                 }
-                found
+                if !found.is_null() {
+                    dom::ffi::php_dom_shim_node_set_ns(newnode, found);
+                }
             }
-        };
-        if !nsptr.is_null() {
-            unsafe { dom::ffi::php_dom_shim_node_set_ns(newnode, nsptr) };
         }
     }
     if (prefix.is_some() || nsuri.is_some()) && !dom::node_ns(newnode).is_null() {
