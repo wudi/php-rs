@@ -1490,6 +1490,47 @@ mod tests {
     }
 
     #[test]
+    fn checked_whole_foreach_owns_snapshots_and_resumes_guard_failures_at_the_same_index() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_whole_foreach.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                for name in [
+                    b"checked_foreach_total".as_slice(),
+                    b"checked_foreach_snapshot",
+                ] {
+                    let function = vm.functions.get(name).unwrap();
+                    let FuncBody::User(ops) = &function.body else {
+                        panic!("expected user opcodes");
+                    };
+                    let state = ops.jit.borrow();
+                    let FuncJitState::Compiled(compiled) = &state.func else {
+                        panic!("whole foreach function did not compile");
+                    };
+                    let super::FunctionEntry::ScalarLeaf(code) = &compiled.entry else {
+                        panic!("expected checked whole foreach");
+                    };
+                    assert!(code.uses_blocks());
+                    let [snapshot] = compiled.fe_iters.as_slice() else {
+                        panic!("expected one foreach snapshot");
+                    };
+                    assert!(snapshot.arr_php_slot.is_some());
+                }
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert_eq!(stats.func_entries, 4);
+                assert_eq!(stats.loop_osr_entries, 0);
+                assert_eq!(stats.deopts, 2);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn integer_whole_function_counter_preserves_entry_and_overflow() {
         let source =
             include_bytes!("../../../../tests/cases/jit/checked_integer_function_counter.php");

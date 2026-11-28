@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use super::{
-    JIT_POLL_INTERVAL, JitCtx, MAX_JIT_SLOTS, ScalarTy, ValTy,
+    JIT_POLL_INTERVAL, JitCtx, JitIterBuf, MAX_JIT_SLOTS, ScalarTy, ValTy,
     analyze::{
         AssocAccess, BuiltinArg, BuiltinIntrinsicKind, BuiltinIntrinsicSite, FuncPlan, LoopPlan,
         PropAccess,
@@ -527,6 +527,10 @@ enum Step {
         result: Option<(usize, bool)>,
         resume_ip: u32,
     },
+    FreeIterator {
+        iterator: usize,
+        resume_ip: u32,
+    },
 }
 
 impl Step {
@@ -551,7 +555,8 @@ impl Step {
             | Self::ReadArray { resume_ip, .. }
             | Self::WriteArray { resume_ip, .. }
             | Self::ReadProperty { resume_ip, .. }
-            | Self::WriteProperty { resume_ip, .. } => Some(resume_ip),
+            | Self::WriteProperty { resume_ip, .. }
+            | Self::FreeIterator { resume_ip, .. } => Some(resume_ip),
             _ => None,
         }
     }
@@ -752,6 +757,15 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     resume_ip: u32::try_from(ip).ok()?,
                 }
             }
+            Opcode::FeFree => {
+                let Operand::Tmp(iter_slot) = op.op1 else {
+                    return None;
+                };
+                Step::FreeIterator {
+                    iterator: *slots.fe_iter_index.get(&iter_slot)?,
+                    resume_ip: u32::try_from(ip).ok()?,
+                }
+            }
             Opcode::Count if op.ext <= 1 && matches!(op.op1, Operand::Cv(_)) => {
                 let (array, ty) = read(op.op1)?;
                 if !matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr) {
@@ -879,6 +893,13 @@ enum BlockExit {
         when_zero: BlockTarget,
         otherwise: BlockTarget,
     },
+    ResetIterator {
+        iterator: usize,
+        source: Word,
+        empty: BlockTarget,
+        nonempty: BlockTarget,
+        resume_ip: u32,
+    },
     Fetch {
         iterator: usize,
         element: ScalarTy,
@@ -888,6 +909,17 @@ enum BlockExit {
         fetched: BlockTarget,
         resume_ip: u32,
     },
+}
+
+impl BlockExit {
+    fn deopt_ip(&self) -> Option<u32> {
+        match *self {
+            Self::ResetIterator { resume_ip, .. } | Self::Fetch { resume_ip, .. } => {
+                Some(resume_ip)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -914,7 +946,11 @@ impl BlockFunction {
         for (offset, &ip) in reachable.iter().enumerate() {
             let op = oa.ops.get(ip)?;
             match op.code {
-                Opcode::Jmp | Opcode::JmpZ | Opcode::JmpNz | Opcode::FeFetchR => {
+                Opcode::Jmp
+                | Opcode::JmpZ
+                | Opcode::JmpNz
+                | Opcode::FeResetR
+                | Opcode::FeFetchR => {
                     let target = op.jmp as usize;
                     if reachable.binary_search(&target).is_ok() {
                         if target <= ip {
@@ -985,7 +1021,25 @@ impl BlockFunction {
                         },
                     )
                 }
-                Opcode::FeFetchR if ret_ty.is_none() => {
+                Opcode::FeResetR => {
+                    let Operand::Tmp(iter_slot) = op.result else {
+                        return None;
+                    };
+                    let (source, ValTy::PackedArr(_)) = Word::typed(oa, slots, op.op1)? else {
+                        return None;
+                    };
+                    (
+                        body,
+                        BlockExit::ResetIterator {
+                            iterator: *slots.fe_iter_index.get(&iter_slot)?,
+                            source,
+                            empty: target_at(op.jmp as usize)?,
+                            nonempty: target_at(tail.checked_add(1)?)?,
+                            resume_ip: u32::try_from(tail).ok()?,
+                        },
+                    )
+                }
+                Opcode::FeFetchR => {
                     let Operand::Tmp(iter_slot) = op.op1 else {
                         return None;
                     };
@@ -1065,6 +1119,21 @@ impl BlockFunction {
                     } else {
                         otherwise
                     }
+                }
+                BlockExit::ResetIterator {
+                    iterator,
+                    source,
+                    empty,
+                    nonempty,
+                    resume_ip,
+                } => {
+                    let iter = ctx.iters.get_mut(iterator).ok_or(resume_ip)?;
+                    let source = source.read(slots);
+                    let len =
+                        array_owner::with(source, |array| array.len() as i64).ok_or(resume_ip)?;
+                    let arr = array_owner::reset_iter(source, iterator as u32).ok_or(resume_ip)?;
+                    *iter = JitIterBuf { arr, pos: 0, len };
+                    if len == 0 { empty } else { nonempty }
                 }
                 BlockExit::Fetch {
                     iterator,
@@ -1185,6 +1254,7 @@ impl Function {
                 ty.is_scalar()
                     || matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr | ValTy::Obj(_))
                         && plan.param_tys.get(slot as usize) == Some(&ty)
+                    || matches!(ty, ValTy::FeIter(_)) && plan.fe_iter_index.contains_key(&slot)
             })
             || !plan
                 .param_tys
@@ -1194,7 +1264,7 @@ impl Function {
             || !plan.self_calls.is_empty()
             || !plan.inlined_funcs.is_empty()
             || !plan.inlined_oas.is_empty()
-            || !plan.fe_iters.is_empty()
+            || plan.fe_iters.iter().any(|iter| iter.arr_php_slot.is_none())
             || plan.total_str_bufs != 0
         {
             return None;
@@ -1305,7 +1375,14 @@ impl Function {
                     graph
                         .poll_targets
                         .iter()
-                        .filter_map(|&ip| plan.def_before.get(ip as usize).map(|&mask| (ip, mask))),
+                        .copied()
+                        .chain(
+                            graph
+                                .blocks
+                                .iter()
+                                .filter_map(|block| block.exit.deopt_ip()),
+                        )
+                        .filter_map(|ip| plan.def_before.get(ip as usize).map(|&mask| (ip, mask))),
                 );
             }
             Body::String(code) => {
@@ -1372,7 +1449,11 @@ impl Function {
     }
 }
 
-fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS], ctx: &JitCtx) -> Result<(), u32> {
+fn run_steps(
+    steps: &[Step],
+    slots: &mut [i64; MAX_JIT_SLOTS],
+    ctx: &mut JitCtx,
+) -> Result<(), u32> {
     for &step in steps {
         match step {
             Step::Assign {
@@ -1511,6 +1592,16 @@ fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS], ctx: &JitCtx) -> 
                 if let Some((target, returns_old)) = result {
                     slots[target] = if returns_old { old } else { value };
                 }
+            }
+            Step::FreeIterator {
+                iterator,
+                resume_ip,
+            } => {
+                let iter = ctx.iters.get_mut(iterator).ok_or(resume_ip)?;
+                if !array_owner::free_iter(iter.arr) {
+                    return Err(resume_ip);
+                }
+                iter.arr = 0;
             }
         }
     }
@@ -2107,8 +2198,8 @@ impl Loop {
                     append(ip)?;
                 }
                 for block in &body.blocks {
-                    if let BlockExit::Fetch { resume_ip, .. } = block.exit {
-                        append(resume_ip)?;
+                    if let Some(ip) = block.exit.deopt_ip() {
+                        append(ip)?;
                     }
                 }
                 for ip in body
