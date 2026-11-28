@@ -984,6 +984,14 @@ impl Thaw<'_> {
             &o.auto_globals,
             o.is_generator,
         );
+        #[cfg(feature = "jit")]
+        let jit_flags = crate::opcode::compute_static_jit_flags(
+            &ops,
+            &o.try_catch,
+            &statics,
+            &o.auto_globals,
+            o.is_generator,
+        );
         let out = Rc::new(OpArray {
             ops,
             literals,
@@ -1003,6 +1011,7 @@ impl Thaw<'_> {
             halt_offset: o.halt_offset,
             auto_globals: o.auto_globals.clone(),
             op_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
+            fast_prop_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
             op_cache_dirty: std::cell::Cell::new(false),
             tmp_def: o.tmp_def.iter().copied().collect(),
             new_live: o
@@ -1017,6 +1026,12 @@ impl Thaw<'_> {
                 .collect(),
             #[cfg(feature = "jit")]
             jit: Default::default(),
+            #[cfg(feature = "jit")]
+            jit_flags: std::cell::Cell::new(jit_flags),
+            #[cfg(feature = "jit")]
+            hybrid_fast_fn: std::cell::Cell::new(0),
+            #[cfg(feature = "jit")]
+            hybrid_fast_gen: std::cell::Cell::new(0),
             fast_body,
         });
         self.code[id] = Some(out.clone());

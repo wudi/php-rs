@@ -382,6 +382,9 @@ pub struct OpArray {
     pub auto_globals: Vec<u32>,
     /// Monomorphic per-opcode runtime inline cache (`RUN_TIME_CACHE`).
     pub op_cache: Vec<std::cell::RefCell<OpCache>>,
+    /// Flat 16-byte `#[repr(C)]` monomorphic property cache mirrored from `op_cache`
+    /// so Tier-11 Hybrid JIT can load/store scalar properties with zero `RefCell` borrow.
+    pub fast_prop_cache: Vec<std::cell::Cell<FastPropSlot>>,
     /// Set whenever any slot in `op_cache` becomes populated so shared preloaded
     /// `OpArray`s can clear stale request-scoped entries in O(1) when untouched.
     pub op_cache_dirty: std::cell::Cell<bool>,
@@ -395,8 +398,114 @@ pub struct OpArray {
     /// Per-OpArray Tier-1 Cranelift JIT cache (runtime-only, not serialized).
     #[cfg(feature = "jit")]
     pub jit: std::cell::RefCell<crate::jit::OpArrayJit>,
+    /// Zero-`RefCell` fast JIT dispatch hints (`JIT_NO_TIER1`).
+    #[cfg(feature = "jit")]
+    pub jit_flags: std::cell::Cell<u8>,
+    /// Zero-`RefCell` Tier-11 Hybrid entry pointer (`0` = unprofiled, `1` = unsupported,
+    /// `> 1` = `HybridEntryFn` valid for `hybrid_fast_gen`).
+    #[cfg(feature = "jit")]
+    pub hybrid_fast_fn: std::cell::Cell<usize>,
+    /// `PROCESS_JIT` generation ID matching `hybrid_fast_fn` (`0` when unset/local).
+    #[cfg(feature = "jit")]
+    pub hybrid_fast_gen: std::cell::Cell<u64>,
     /// Pre-classified tiny pure body eligible for zero-frame execution inside `Vm::do_call`.
     pub fast_body: FastBody,
+}
+
+/// `OpArray::jit_flags` bit: this `OpArray` can never compile in Tier-1..10 unboxed JIT,
+/// so `do_call` skips `try_jit_function` in a single byte load without borrowing `oa.jit`.
+#[cfg(feature = "jit")]
+pub const JIT_NO_TIER1: u8 = 1 << 0;
+
+/// Compute initial compile-time `OpArray::jit_flags` (`JIT_NO_TIER1` when the body
+/// contains opcodes or metadata Tier-1..10 `analyze_function` can never support).
+#[cfg(feature = "jit")]
+pub fn compute_static_jit_flags(
+    ops: &[Op],
+    try_catch: &[TryCatch],
+    statics: &[StaticVarDecl],
+    auto_globals: &[u32],
+    is_generator: bool,
+) -> u8 {
+    if is_generator
+        || !try_catch.is_empty()
+        || !statics.is_empty()
+        || !auto_globals.is_empty()
+        || ops.is_empty()
+        || ops.len() > 256
+    {
+        return JIT_NO_TIER1;
+    }
+    for op in ops {
+        use Opcode::*;
+        if matches!(
+            op.code,
+            New | DeclareClass
+                | DeclareAnonClass
+                | DeclareFunction
+                | DeclareLambdaFunction
+                | DeclareConst
+                | IncludeOrEval
+                | Yield
+                | YieldFrom
+                | Echo
+                | Exit
+                | Throw
+                | InitStaticMethodCall
+                | InitDynamicCall
+                | InitUserCall
+                | BindStatic
+                | BindGlobal
+                | AssignRef
+                | MakeRef
+                | UnsetDim
+                | UnsetObj
+                | SendUnpack
+                | SendArray
+                | BeginSilence
+                | FetchStaticPropR
+                | FetchStaticPropIs
+                | FetchStaticPropFuncArg
+                | AssignStaticProp
+                | AssignStaticPropOp
+                | Clone
+        ) {
+            return JIT_NO_TIER1;
+        }
+    }
+    0
+}
+
+/// Flat 16-byte `#[repr(C)]` monomorphic property inline cache read directly by
+/// Tier-11 Hybrid JIT machine code with zero `RefCell` borrow and zero C-ABI calls.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FastPropSlot {
+    /// Expected `ClassEntry::id` (`u32::MAX` = empty/unpopulated).
+    pub ce_id: u32,
+    /// Expected `Frame::scope` `ClassId` (`u32::MAX` = global/no class scope).
+    pub scope_id: u32,
+    /// Declared property slot index into `ZObject::props`.
+    pub slot: u32,
+    /// Bitmask of `ztag` values (`1 << ztag::*`) unconditionally accepted for direct
+    /// scalar `AssignObj` (`0` = slow-path write).
+    pub write_tag_mask: u32,
+}
+
+impl Default for FastPropSlot {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl FastPropSlot {
+    pub const EMPTY: Self = Self {
+        ce_id: u32::MAX,
+        scope_id: u32::MAX,
+        slot: 0,
+        write_tag_mask: 0,
+    };
 }
 
 /// Value source for a `FastBody` parameter or literal operand.
@@ -862,6 +971,53 @@ impl OpArray {
     /// Store an entry in `op_cache[i]` and mark the op array dirty for preload reset.
     #[inline]
     pub fn set_op_cache(&self, i: usize, entry: OpCache) {
+        if let OpCache::Prop {
+            ce_id,
+            scope_id,
+            slot,
+            info,
+            write_ok,
+        } = &entry
+            && let Some(fp) = self.fast_prop_cache.get(i)
+        {
+            let write_tag_mask = if *write_ok {
+                match info.ty.as_ref() {
+                    None => {
+                        (1u32 << crate::zval::ztag::NULL)
+                            | (1u32 << crate::zval::ztag::BOOL)
+                            | (1u32 << crate::zval::ztag::LONG)
+                            | (1u32 << crate::zval::ztag::DOUBLE)
+                    }
+                    Some(t) => {
+                        let mut m = 0u32;
+                        let tm = t.mask;
+                        if tm & (crate::types::mask::NULL | crate::types::mask::MIXED) != 0 {
+                            m |= 1u32 << crate::zval::ztag::NULL;
+                        }
+                        if (tm & crate::types::mask::BOOL) == crate::types::mask::BOOL
+                            || tm & crate::types::mask::MIXED != 0
+                        {
+                            m |= 1u32 << crate::zval::ztag::BOOL;
+                        }
+                        if tm & (crate::types::mask::LONG | crate::types::mask::MIXED) != 0 {
+                            m |= 1u32 << crate::zval::ztag::LONG;
+                        }
+                        if tm & (crate::types::mask::DOUBLE | crate::types::mask::MIXED) != 0 {
+                            m |= 1u32 << crate::zval::ztag::DOUBLE;
+                        }
+                        m
+                    }
+                }
+            } else {
+                0
+            };
+            fp.set(FastPropSlot {
+                ce_id: *ce_id,
+                scope_id: scope_id.unwrap_or(u32::MAX),
+                slot: *slot as u32,
+                write_tag_mask,
+            });
+        }
         *self.op_cache[i].borrow_mut() = entry;
         self.op_cache_dirty.set(true);
     }
@@ -874,6 +1030,9 @@ impl OpArray {
         if self.op_cache_dirty.replace(false) {
             for slot in &self.op_cache {
                 *slot.borrow_mut() = OpCache::Empty;
+            }
+            for fp in &self.fast_prop_cache {
+                fp.set(FastPropSlot::EMPTY);
             }
         }
     }

@@ -218,10 +218,23 @@ impl Vm {
     }
 
     fn run_ops(&mut self, fi: usize, oa: &Rc<OpArray>) {
-        // Tier-11 Hybrid JIT: enter native multi-entry code directly for hot mixed/OOP frames.
+        // Tier-11 Hybrid JIT: zero-`RefCell` fast dispatch for compiled/unsupported frames.
         #[cfg(feature = "jit")]
-        if self.jit_enabled && self.try_jit_hybrid(fi, oa, false) {
-            return;
+        if self.jit_enabled {
+            let fast_fn = oa.hybrid_fast_fn.get();
+            if fast_fn > 1 {
+                if oa.hybrid_fast_gen.get() == crate::jit::current_process_jit_gen()
+                    && self.enter_hybrid_fast(fi, oa, fast_fn)
+                {
+                    return;
+                }
+                if self.try_jit_hybrid(fi, oa, false) {
+                    return;
+                }
+            } else if fast_fn == 0 && self.frames[fi].ip == 0 && self.try_jit_hybrid(fi, oa, false)
+            {
+                return;
+            }
         }
         let ops = &oa.ops;
         // Hoist TLS address and interrupt flag pointer once per frame so the

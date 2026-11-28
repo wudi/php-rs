@@ -172,10 +172,12 @@ pub struct Bucket {
 }
 
 pub struct ZArray {
-    data: Vec<Bucket>,
+    pub(crate) data: Vec<Bucket>,
     /// `None` = packed.
     index: Option<HashTable<u32>>,
-    n_live: u32,
+    pub(crate) n_live: u32,
+    /// `1` when `index.is_none()` (packed mode), `0` when hashed (read directly by Hybrid JIT).
+    pub(crate) packed: u8,
     /// `nNextFreeElement`; `None` is ZEND_LONG_MIN (next append uses 0).
     next_free: Option<i64>,
     /// `nInternalPointer` (position into `data`).
@@ -227,6 +229,7 @@ impl Clone for ZArray {
                 .collect(),
             index: self.index.clone(),
             n_live: self.n_live,
+            packed: self.packed,
             next_free: self.next_free,
             ip: self.ip,
             generation: self.generation,
@@ -421,6 +424,7 @@ impl ZArray {
             data: Vec::new(),
             index: None,
             n_live: 0,
+            packed: 1,
             next_free: None,
             ip: 0,
             generation: 0,
@@ -457,6 +461,7 @@ impl ZArray {
             data,
             index: None,
             n_live: n as u32,
+            packed: 1,
             next_free: if n > 0 { Some(n as i64) } else { None },
             ip: 0,
             generation: 0,
@@ -841,6 +846,7 @@ impl ZArray {
         }
         // rehash closure above is never called because capacity suffices
         self.index = Some(ix);
+        self.packed = 0;
     }
 
     fn maybe_compact(&mut self) {

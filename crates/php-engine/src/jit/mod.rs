@@ -1012,7 +1012,7 @@ impl Drop for SendCompilerState {
 /// entries so the backing `JITModule` cannot be unmapped while any worker thread
 /// still holds or executes a function pointer from it.
 #[derive(Clone)]
-pub(crate) struct SharedCodeOwner(#[allow(dead_code)] Arc<Mutex<SendCompilerState>>);
+pub(crate) struct SharedCodeOwner(#[allow(dead_code)] Arc<Mutex<Option<SendCompilerState>>>);
 
 // SAFETY: `SharedCodeOwner` only holds an `Arc<Mutex<SendCompilerState>>` for
 // lifetime pinning of finalized read+execute JIT memory pages.
@@ -1095,10 +1095,10 @@ struct SharedHybridCode {
 
 struct ProcessJitGen {
     gen_id: u64,
-    /// Optimizing (`opt_level = "speed"`) compiler for Tier-1..10 unboxed kernels.
-    compiler: Arc<Mutex<SendCompilerState>>,
-    /// Fast-baseline (`opt_level = "none"`) compiler for Tier-11 Hybrid functions (~6-8x faster compile).
-    hybrid_compiler: Arc<Mutex<SendCompilerState>>,
+    /// Lazily-initialized optimizing (`opt_level = "speed"`) compiler for Tier-1..10 unboxed kernels.
+    compiler: Arc<Mutex<Option<SendCompilerState>>>,
+    /// Lazily-initialized fast-baseline (`opt_level = "none"`) compiler for Tier-11 Hybrid functions.
+    hybrid_compiler: Arc<Mutex<Option<SendCompilerState>>>,
     funcs: RwLock<HashMap<PersistentKey, SharedFuncCode>>,
     loops: RwLock<HashMap<PersistentKey, SharedLoopCode>>,
     hybrids: RwLock<HashMap<u64, SharedHybridCode>>,
@@ -1327,28 +1327,32 @@ fn get_or_init_process_jit() -> Option<Arc<ProcessJitGen>> {
     if let Some(g) = guard.as_ref() {
         return Some(g.clone());
     }
-    let (module, ctx) = build_jit_module("speed")?;
-    let (h_module, h_ctx) = build_jit_module("none")?;
     let generation = Arc::new(ProcessJitGen {
         gen_id: current_process_jit_gen(),
-        compiler: Arc::new(Mutex::new(SendCompilerState {
-            module,
-            ctx,
-            fb_ctx: FunctionBuilderContext::new(),
-            next_id: 0,
-        })),
-        hybrid_compiler: Arc::new(Mutex::new(SendCompilerState {
-            module: h_module,
-            ctx: h_ctx,
-            fb_ctx: FunctionBuilderContext::new(),
-            next_id: 0,
-        })),
+        compiler: Arc::new(Mutex::new(None)),
+        hybrid_compiler: Arc::new(Mutex::new(None)),
         funcs: RwLock::new(HashMap::new()),
         loops: RwLock::new(HashMap::new()),
         hybrids: RwLock::new(HashMap::new()),
     });
     *guard = Some(generation.clone());
     Some(generation)
+}
+
+fn ensure_compiler_state<'a>(
+    slot: &'a mut Option<SendCompilerState>,
+    opt_level: &str,
+) -> Option<&'a mut SendCompilerState> {
+    if slot.is_none() {
+        let (module, ctx) = build_jit_module(opt_level)?;
+        *slot = Some(SendCompilerState {
+            module,
+            ctx,
+            fb_ctx: FunctionBuilderContext::new(),
+            next_id: 0,
+        });
+    }
+    slot.as_mut()
 }
 
 fn persistent_lookup_func(key: PersistentKey) -> Option<SharedFuncCode> {
@@ -1402,6 +1406,7 @@ fn persistent_compile_func(
     if total >= MAX_PERSISTENT_CACHE_ENTRIES {
         return None;
     }
+    let comp = ensure_compiler_state(&mut comp, "speed")?;
     let id = comp.next_id;
     comp.next_id += 1;
     let SendCompilerState {
@@ -1409,7 +1414,7 @@ fn persistent_compile_func(
         ctx,
         fb_ctx,
         ..
-    } = &mut *comp;
+    } = comp;
     let compiled = lower::compile_function(module, ctx, fb_ctx, oa, plan, id)?;
     let shared = SharedFuncCode {
         entry_fn: compiled.entry_fn,
@@ -1456,6 +1461,7 @@ fn persistent_compile_loop(
     if total >= MAX_PERSISTENT_CACHE_ENTRIES {
         return None;
     }
+    let comp = ensure_compiler_state(&mut comp, "speed")?;
     let id = comp.next_id;
     comp.next_id += 1;
     let SendCompilerState {
@@ -1463,7 +1469,7 @@ fn persistent_compile_loop(
         ctx,
         fb_ctx,
         ..
-    } = &mut *comp;
+    } = comp;
     let compiled = lower::compile_loop(module, ctx, fb_ctx, oa, plan, id)?;
     let shared = SharedLoopCode {
         entry_fn: compiled.entry_fn,
@@ -1519,6 +1525,7 @@ fn persistent_compile_hybrid(oa_fp: u64, oa: &OpArray) -> Option<(SharedHybridCo
     if total >= MAX_PERSISTENT_CACHE_ENTRIES {
         return None;
     }
+    let comp = ensure_compiler_state(&mut comp, "none")?;
     let id = comp.next_id;
     comp.next_id += 1;
     let SendCompilerState {
@@ -1526,7 +1533,7 @@ fn persistent_compile_hybrid(oa_fp: u64, oa: &OpArray) -> Option<(SharedHybridCo
         ctx,
         fb_ctx,
         ..
-    } = &mut *comp;
+    } = comp;
     let compiled = hybrid::compile_hybrid_op_array(module, ctx, fb_ctx, oa, id)?;
     let shared = SharedHybridCode {
         entry_fn: compiled.entry_fn,

@@ -896,10 +896,25 @@ impl<'e> Compiler<'e> {
             &auto_globals,
             f.is_generator,
         );
+        #[cfg(feature = "jit")]
+        let jit_flags = crate::opcode::compute_static_jit_flags(
+            &f.ops,
+            &f.try_catch,
+            &f.statics,
+            &auto_globals,
+            f.is_generator,
+        );
         Ok(OpArray {
             auto_globals,
             op_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
+            fast_prop_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
             op_cache_dirty: std::cell::Cell::new(false),
+            #[cfg(feature = "jit")]
+            jit_flags: std::cell::Cell::new(jit_flags),
+            #[cfg(feature = "jit")]
+            hybrid_fast_fn: std::cell::Cell::new(0),
+            #[cfg(feature = "jit")]
+            hybrid_fast_gen: std::cell::Cell::new(0),
             fast_body,
             new_live: {
                 // `zend_add_live_range`: an exception at op N releases the

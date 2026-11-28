@@ -39,6 +39,64 @@ impl Vm {
         self.jit_runtime.as_deref_mut()
     }
 
+    /// Zero-`RefCell` fast entry into an already-attached `PROCESS_JIT` Tier-11 Hybrid function.
+    #[inline(always)]
+    pub(crate) fn enter_hybrid_fast(
+        &mut self,
+        fi: usize,
+        oa: &Rc<OpArray>,
+        fn_addr: usize,
+    ) -> bool {
+        if self.const_expr_loc.is_some()
+            || self.main_finished
+            || self.delayed_oom.is_some()
+            || self.frames[fi].flags & (fflags::MAIN | fflags::ATTACHED) != 0
+            || self
+                .ini
+                .get(b"disable_functions".as_slice())
+                .is_some_and(|v| !v.is_empty())
+        {
+            return false;
+        }
+        // SAFETY: `fn_addr` came from `CompiledHybrid::entry_fn` pinned in `oa.jit` for this generation.
+        let f: HybridEntryFn = unsafe { std::mem::transmute(fn_addr) };
+        self.invoke_hybrid(fi, oa, f);
+        true
+    }
+
+    #[inline(always)]
+    fn invoke_hybrid(&mut self, fi: usize, oa: &Rc<OpArray>, f: HybridEntryFn) {
+        self.jit_hybrid_execs += 1;
+        let frame = &mut self.frames[fi];
+        let entry_ip = frame.ip;
+        let scope_id = frame.scope.as_ref().map_or(u32::MAX, |s| s.id);
+        let entry_and_scope = ((scope_id as u64) << 32) | (entry_ip as u64);
+        let this_ptr = frame
+            .this
+            .as_ref()
+            .map_or(std::ptr::null(), |o| &**o as *const crate::object::ZObject);
+        let slots_ptr = frame.slots.as_mut_ptr();
+        let lits_ptr = oa.literals.as_ptr();
+        let fast_props_ptr = oa.fast_prop_cache.as_ptr() as *const crate::opcode::FastPropSlot;
+        let oa_ptr: *const OpArray = &**oa;
+        let vm_ptr: *mut Vm = self;
+        // SAFETY: `slots_ptr` points to fixed-size `Frame::slots` (`oa.num_slots`), `oa` is
+        // pinned by our caller keeping `oa.literals`, `oa.fast_prop_cache`, and `f`'s code
+        // owner live across the call, and `frame.this` is immutable for frame `fi`'s lifetime.
+        unsafe {
+            f(
+                vm_ptr,
+                fi,
+                slots_ptr,
+                lits_ptr,
+                oa_ptr,
+                fast_props_ptr,
+                this_ptr,
+                entry_and_scope,
+            );
+        }
+    }
+
     /// Attempt Tier-11 Hybrid JIT execution for a non-generator frame in `Vm::run_ops`.
     /// Returns `true` if Hybrid JIT ran the frame until an exit/push/return/exception.
     pub(crate) fn try_jit_hybrid(
@@ -47,13 +105,18 @@ impl Vm {
         oa: &Rc<OpArray>,
         force_compile: bool,
     ) -> bool {
-        if oa.is_generator
-            || oa.ops.len() < HYBRID_MIN_OPS
-            || oa.ops.len() > HYBRID_MAX_OPS
-            || self.const_expr_loc.is_some()
+        if oa.is_generator || oa.ops.len() < HYBRID_MIN_OPS || oa.ops.len() > HYBRID_MAX_OPS {
+            oa.hybrid_fast_fn.set(1);
+            return false;
+        }
+        if self.const_expr_loc.is_some()
             || self.main_finished
             || self.delayed_oom.is_some()
             || self.frames[fi].flags & (fflags::MAIN | fflags::ATTACHED) != 0
+            || self
+                .ini
+                .get(b"disable_functions".as_slice())
+                .is_some_and(|v| !v.is_empty())
         {
             return false;
         }
@@ -66,8 +129,17 @@ impl Vm {
             let mut jit = oa.jit.borrow_mut();
             jit.ensure_vm(self.jit_vm_id);
             match &jit.hybrid {
-                HybridJitState::Compiled(c) => entry_fn = Some(c.entry_fn),
-                HybridJitState::Unsupported => return false,
+                HybridJitState::Compiled(c) => {
+                    entry_fn = Some(c.entry_fn);
+                    if c.gen_id != 0 {
+                        oa.hybrid_fast_gen.set(c.gen_id);
+                        oa.hybrid_fast_fn.set(c.entry_fn as usize);
+                    }
+                }
+                HybridJitState::Unsupported => {
+                    oa.hybrid_fast_fn.set(1);
+                    return false;
+                }
                 HybridJitState::Unprofiled => {
                     if jit.tier1_succeeded && !force_compile {
                         return false;
@@ -79,11 +151,16 @@ impl Vm {
                     if !force_compile && jit.hybrid_hits == 1 && super::has_shared_hybrids() {
                         if !is_hybrid_profitable(oa, has_loop) {
                             jit.hybrid = HybridJitState::Unsupported;
+                            oa.hybrid_fast_fn.set(1);
                             return false;
                         }
                         let fp = jit.fingerprint(oa);
                         if let Some(c) = super::lookup_shared_hybrid(fp) {
                             entry_fn = Some(c.entry_fn);
+                            if c.gen_id != 0 {
+                                oa.hybrid_fast_gen.set(c.gen_id);
+                                oa.hybrid_fast_fn.set(c.entry_fn as usize);
+                            }
                             jit.hybrid = HybridJitState::Compiled(c);
                             shared_attach_hit = true;
                         }
@@ -97,6 +174,7 @@ impl Vm {
                         if force_compile || jit.hybrid_hits >= threshold {
                             if !is_hybrid_profitable(oa, has_loop) {
                                 jit.hybrid = HybridJitState::Unsupported;
+                                oa.hybrid_fast_fn.set(1);
                                 return false;
                             }
                             should_compile = true;
@@ -125,10 +203,15 @@ impl Vm {
             match res {
                 Some(c) => {
                     entry_fn = Some(c.entry_fn);
+                    if c.gen_id != 0 {
+                        oa.hybrid_fast_gen.set(c.gen_id);
+                        oa.hybrid_fast_fn.set(c.entry_fn as usize);
+                    }
                     jit.hybrid = HybridJitState::Compiled(c);
                 }
                 None => {
                     jit.hybrid = HybridJitState::Unsupported;
+                    oa.hybrid_fast_fn.set(1);
                     return false;
                 }
             }
@@ -137,18 +220,7 @@ impl Vm {
         let Some(f) = entry_fn else {
             return false;
         };
-        self.jit_hybrid_execs += 1;
-        let entry_ip = self.frames[fi].ip;
-        let slots_ptr = self.frames[fi].slots.as_mut_ptr();
-        let lits_ptr = oa.literals.as_ptr();
-        let oa_ptr: *const OpArray = &**oa;
-        let vm_ptr: *mut Vm = self;
-        // SAFETY: `slots_ptr` points to `Frame::slots` whose Vec allocation is fixed-size
-        // (`oa.num_slots`) and never reallocates while frame `fi` is live; `oa` is pinned
-        // by our caller `run_ops`, keeping `oa.jit` (and `f`'s code owner) alive across the call.
-        unsafe {
-            f(vm_ptr, fi, slots_ptr, lits_ptr, oa_ptr, entry_ip);
-        }
+        self.invoke_hybrid(fi, oa, f);
         true
     }
 
