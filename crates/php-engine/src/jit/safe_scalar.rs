@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use super::{
     JIT_POLL_INTERVAL, MAX_JIT_SLOTS, ScalarTy, ValTy,
     analyze::{BuiltinArg, BuiltinIntrinsicKind, BuiltinIntrinsicSite, FuncPlan, LoopPlan},
-    safe_string,
+    array_owner, safe_string,
 };
 use crate::compile::expr::CAST_DOUBLE;
 use crate::opcode::{OpArray, Opcode, Operand};
@@ -343,6 +343,18 @@ enum Step {
         function: NumericBuiltin,
         resume_ip: u32,
     },
+    CountArray {
+        target: usize,
+        array: Word,
+        resume_ip: u32,
+    },
+    ReadPackedArray {
+        target: usize,
+        array: Word,
+        index: Word,
+        element: ScalarTy,
+        resume_ip: u32,
+    },
 }
 
 impl Step {
@@ -363,6 +375,9 @@ impl Step {
                 resume_ip,
                 ..
             } => function.can_deopt().then_some(resume_ip),
+            Self::CountArray { resume_ip, .. } | Self::ReadPackedArray { resume_ip, .. } => {
+                Some(resume_ip)
+            }
             _ => None,
         }
     }
@@ -413,6 +428,9 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
             Opcode::Nop | Opcode::Free | Opcode::Recv | Opcode::RecvInit => continue,
             Opcode::Assign => {
                 let (source, ty) = read(op.op2)?;
+                if !ty.is_scalar() {
+                    return None;
+                }
                 Step::Assign {
                     target: slots.find(op.op1, ty)?,
                     result: result(ty)?,
@@ -470,6 +488,9 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                 // The analysis verified the declared type. An unchanged
                 // scalar representation only needs to reach the destination.
                 let (source, ty) = read(op.op1)?;
+                if !ty.is_scalar() {
+                    return None;
+                }
                 let Some(target) = result(ty)? else {
                     continue;
                 };
@@ -477,6 +498,29 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     target,
                     result: None,
                     source,
+                }
+            }
+            Opcode::Count if op.ext <= 1 && matches!(op.op1, Operand::Cv(_)) => {
+                let (array, ty) = read(op.op1)?;
+                if !matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr) {
+                    return None;
+                }
+                Step::CountArray {
+                    target: slots.find(op.result, INTEGER)?,
+                    array,
+                    resume_ip: u32::try_from(ip).ok()?,
+                }
+            }
+            Opcode::FetchDimR if matches!(op.op1, Operand::Cv(_)) => {
+                let (array, ValTy::PackedArr(element)) = read(op.op1)? else {
+                    return None;
+                };
+                Step::ReadPackedArray {
+                    target: slots.find(op.result, ValTy::Scalar(element))?,
+                    array,
+                    index: Word::from_operand(oa, slots, op.op2, INTEGER)?,
+                    element,
+                    resume_ip: u32::try_from(ip).ok()?,
                 }
             }
             Opcode::IsEqual | Opcode::IsNotEqual | Opcode::IsSmaller | Opcode::IsSmallerOrEqual => {
@@ -822,10 +866,17 @@ impl Function {
         let ret_ty = plan.ret_ty?;
         if plan.ret_widen_float
             || !ret_ty.is_scalar()
-            || plan.slots.iter().any(|&(_, ty)| !ty.is_scalar())
-            || !plan.param_tys.iter().enumerate().all(|(index, &ty)| {
-                ty.is_scalar() && plan.slots.get(index) == Some(&(index as u32, ty))
+            || plan.arr_write_mask != 0
+            || !plan.slots.iter().all(|&(slot, ty)| {
+                ty.is_scalar()
+                    || matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr)
+                        && plan.param_tys.get(slot as usize) == Some(&ty)
             })
+            || !plan
+                .param_tys
+                .iter()
+                .enumerate()
+                .all(|(index, &ty)| plan.slots.get(index) == Some(&(index as u32, ty)))
             || !plan.self_calls.is_empty()
             || !plan.inlined_funcs.is_empty()
             || !plan.inlined_oas.is_empty()
@@ -1075,6 +1126,29 @@ fn run_steps(steps: &[Step], slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<(), u32
                 resume_ip,
             } => {
                 slots[target] = function.execute(slots).ok_or(resume_ip)?;
+            }
+            Step::CountArray {
+                target,
+                array,
+                resume_ip,
+            } => {
+                slots[target] = array_owner::with(array.read(slots), |array| array.len() as i64)
+                    .ok_or(resume_ip)?;
+            }
+            Step::ReadPackedArray {
+                target,
+                array,
+                index,
+                element,
+                resume_ip,
+            } => {
+                let index = usize::try_from(index.read(slots)).map_err(|_| resume_ip)?;
+                let value =
+                    array_owner::with(array.read(slots), |array| array.jit_packed_get(index))
+                        .flatten()
+                        .and_then(|value| element.encode_zval(&value))
+                        .ok_or(resume_ip)?;
+                slots[target] = value;
             }
         }
     }
@@ -1599,7 +1673,12 @@ impl BranchAccumulator {
 impl Loop {
     pub(super) fn compile(oa: &OpArray, plan: &LoopPlan) -> Option<Self> {
         if plan.reachable.first() != Some(&plan.header_ip)
-            || plan.slots.iter().any(|&(_, ty)| !ty.is_scalar())
+            || plan.arr_write_mask != 0
+            || !plan.slots.iter().enumerate().all(|(index, &(_, ty))| {
+                ty.is_scalar()
+                    || matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr)
+                        && plan.live_in_mask & (1 << index) != 0
+            })
             || plan
                 .exits
                 .iter()
