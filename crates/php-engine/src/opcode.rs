@@ -987,6 +987,7 @@ impl OpArray {
                             | (1u32 << crate::zval::ztag::BOOL)
                             | (1u32 << crate::zval::ztag::LONG)
                             | (1u32 << crate::zval::ztag::DOUBLE)
+                            | (1u32 << crate::zval::ztag::STR)
                     }
                     Some(t) => {
                         let mut m = 0u32;
@@ -1004,6 +1005,9 @@ impl OpArray {
                         }
                         if tm & (crate::types::mask::DOUBLE | crate::types::mask::MIXED) != 0 {
                             m |= 1u32 << crate::zval::ztag::DOUBLE;
+                        }
+                        if tm & (crate::types::mask::STRING | crate::types::mask::MIXED) != 0 {
+                            m |= 1u32 << crate::zval::ztag::STR;
                         }
                         m
                     }

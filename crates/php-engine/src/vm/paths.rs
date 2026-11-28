@@ -2051,7 +2051,7 @@ impl Vm {
                 return;
             }
         };
-        if !compound && !by_ref && matches!(op.op2, Operand::Const(_)) {
+        if !by_ref && matches!(op.op2, Operand::Const(_)) {
             let scope = self.frames[fi].scope.clone();
             if let Some(entry) = self.prop_cache_entry(o.ce(), &name, scope.as_ref())
                 && let Some(oa) = self.frames[fi].oa.as_ref()
@@ -2322,7 +2322,70 @@ impl Vm {
         self.set(fi, op.result, if pre { stored } else { old });
     }
 
-    pub(crate) fn op_incdec_obj(&mut self, fi: usize, op: &Op) {
+    pub(crate) fn op_incdec_obj(&mut self, fi: usize, op: &Op, ip: usize) {
+        let inc = matches!(op.code, Opcode::PreIncObj | Opcode::PostIncObj);
+        let pre = matches!(op.code, Opcode::PreIncObj | Opcode::PreDecObj);
+        if matches!(op.op2, Operand::Const(_)) {
+            let fast_val = {
+                let frame = &self.frames[fi];
+                let obj_ref = match op.op1 {
+                    Operand::Unused => frame.this.as_ref(),
+                    Operand::Cv(ci) => match unsafe { frame.slots.get_unchecked(ci as usize) } {
+                        Zval::Obj(o) => Some(o),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let (Some(o), Some(oa)) = (obj_ref, frame.oa.as_ref())
+                    && o.flags()
+                        & (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST)
+                        == 0
+                {
+                    let scope_id = frame.scope.as_ref().map(|s| s.id);
+                    if let crate::opcode::OpCache::Prop {
+                        ce_id,
+                        scope_id: cached_scope,
+                        slot,
+                        info,
+                        write_ok: true,
+                    } = &*oa.op_cache[ip].borrow()
+                        && o.ce().id == *ce_id
+                        && *cached_scope == scope_id
+                        && info.ty.as_ref().is_none_or(|t| {
+                            t.mask & (crate::types::mask::LONG | crate::types::mask::MIXED) != 0
+                        })
+                    {
+                        let mut props = o.props.borrow_mut();
+                        if let Zval::Long(cur) = &mut props[*slot] {
+                            let next = if inc {
+                                cur.checked_add(1)
+                            } else {
+                                cur.checked_sub(1)
+                            };
+                            if let Some(n) = next {
+                                let old = *cur;
+                                *cur = n;
+                                Some(if pre { n } else { old })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(res) = fast_val {
+                if !op.result.is_unused() {
+                    self.set(fi, op.result, Zval::Long(res));
+                }
+                return;
+            }
+        }
         let n = self.rd(fi, op.op2);
         let Some(obj) = self.obj_container(fi, op.op1, FetchMode::Rw) else {
             return;
@@ -2342,8 +2405,14 @@ impl Vm {
                 return;
             }
         };
-        let inc = matches!(op.code, Opcode::PreIncObj | Opcode::PostIncObj);
-        let pre = matches!(op.code, Opcode::PreIncObj | Opcode::PreDecObj);
+        if matches!(op.op2, Operand::Const(_)) {
+            let scope = self.frames[fi].scope.clone();
+            if let Some(entry) = self.prop_cache_entry(o.ce(), &name, scope.as_ref())
+                && let Some(oa) = self.frames[fi].oa.as_ref()
+            {
+                oa.set_op_cache(ip, entry);
+            }
+        }
         if let Some(r) = self.property_incdec(fi, &o, &name, inc, pre) {
             self.set(fi, op.result, r);
         }

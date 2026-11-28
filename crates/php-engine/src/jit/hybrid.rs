@@ -184,12 +184,19 @@ pub fn is_hybrid_profitable(oa: &OpArray, has_loop: bool) -> bool {
                 | CopyTmp
                 | Assign
                 | AssignOp
+                | AssignObj
+                | AssignObjOp
                 | QmAssign
                 | Coalesce
                 | PreInc
                 | PreDec
                 | PostInc
                 | PostDec
+                | PreIncObj
+                | PreDecObj
+                | PostIncObj
+                | PostDecObj
+                | Count
                 | Add
                 | Sub
                 | Mul
@@ -282,6 +289,14 @@ pub fn register_symbols(builder: &mut JITBuilder) {
     builder.symbol(
         "phprs_hyb_free_str_slot",
         phprs_hyb_free_str_slot as *const u8,
+    );
+    builder.symbol(
+        "phprs_hyb_free_str_ptr",
+        phprs_hyb_free_str_ptr as *const u8,
+    );
+    builder.symbol(
+        "phprs_hyb_make_byte_str",
+        phprs_hyb_make_byte_str as *const u8,
     );
     builder.symbol("phprs_hyb_free_slot", phprs_hyb_free_slot as *const u8);
     builder.symbol(
@@ -1372,6 +1387,23 @@ pub unsafe extern "C" fn phprs_hyb_free_str_slot(slots_ptr: *mut Zval, slot_idx:
     }
 }
 
+/// Fast drop for a `Zval::Str` at an arbitrary `*mut Zval` (e.g. `&mut o.props[slot]`).
+pub unsafe extern "C" fn phprs_hyb_free_str_ptr(ptr: *mut Zval) {
+    // SAFETY: caller verified `ptr` holds a live `Zval::Str` and is exclusively accessible.
+    unsafe {
+        let old = std::ptr::replace(ptr, Zval::Undef);
+        drop(old);
+    }
+}
+
+/// Write an interned single-byte `Zval::Str` (`ZSTR_CHAR(byte)`) into a plain `dst` slot.
+pub unsafe extern "C" fn phprs_hyb_make_byte_str(byte: u8, dst: *mut Zval) {
+    // SAFETY: caller verified `dst` holds a trivially-droppable `Zval` (`tag <= DOUBLE`).
+    unsafe {
+        std::ptr::write(dst, Zval::Str(crate::zval::ZStr::one_byte(byte)));
+    }
+}
+
 /// Drop a refcounted `Zval` slot (`Arr`/`Obj`/`Ref`/`Resource`) and drain any queued dtors.
 pub unsafe extern "C" fn phprs_hyb_free_slot(
     vm_ptr: *mut Vm,
@@ -1446,6 +1478,8 @@ struct HybridHelpers {
     ret: FuncRef,
     verify_ret: FuncRef,
     free_str_slot: FuncRef,
+    free_str_ptr: FuncRef,
+    make_byte_str: FuncRef,
     free_slot: FuncRef,
     poll_backedge: FuncRef,
     get_ip: FuncRef,
@@ -1490,6 +1524,8 @@ impl HybridHelpers {
             ret: decl("phprs_hyb_return", &op_sig, Some(types::I32))?,
             verify_ret: decl("phprs_hyb_verify_ret", &op_sig, Some(types::I32))?,
             free_str_slot: decl("phprs_hyb_free_str_slot", &[ptr_ty, types::I32], None)?,
+            free_str_ptr: decl("phprs_hyb_free_str_ptr", &[ptr_ty], None)?,
+            make_byte_str: decl("phprs_hyb_make_byte_str", &[types::I8, ptr_ty], None)?,
             free_slot: decl(
                 "phprs_hyb_free_slot",
                 &[ptr_ty, ptr_ty, ptr_ty, types::I32, types::I32],
@@ -2829,6 +2865,12 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
             AssignObj => {
                 self.lower_assign_obj(ip, op);
             }
+            AssignObjOp => {
+                self.lower_assign_obj_op(ip, op);
+            }
+            PreIncObj | PreDecObj | PostIncObj | PostDecObj => {
+                self.lower_incdec_obj(ip, op);
+            }
             FetchDimR | FetchDimIs | FetchDimFuncArg => {
                 self.lower_fetch_dim(ip, op);
             }
@@ -3187,8 +3229,9 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
         self.emit_callout(ip, self.helpers.fetch_obj, None);
     }
 
-    /// Native inline fast path for plain scalar `AssignObj` (`$this->p = scalar`)
-    /// via `FastPropSlot` (zero C-ABI call, zero `RefCell::borrow_mut()`).
+    /// Native inline fast path for `AssignObj` (`$this->p = scalar | str`) via `FastPropSlot`
+    /// (zero C-ABI call for plain scalars and `Tmp(Str)` moves; `free_str_ptr` when overwriting
+    /// an existing `Zval::Str`; `copy_rc_slot` for `Cv(Str)` / `Const(Str)`).
     fn lower_assign_obj(&mut self, ip: usize, op: &Op) {
         if op.ext != 0
             || !op.result.is_unused()
@@ -3203,53 +3246,87 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
         let data_op = self.oa.ops[ip + 1].op1;
         let slow = self.b.create_block();
 
-        // Load plain scalar source `(vtag, vpay)` first (`Null..=Double`).
-        let src_vals = match data_op {
+        enum AssignSrc {
+            Plain(Value, Value),
+            ConstStr(u32, Value),
+            TmpPlainOrStr(u32, Value, Value),
+            CvPlainOrStr(u32, Value, Value),
+        }
+
+        // Load source `(vtag, ...)` first (`Null..=Str`).
+        let src = match data_op {
             Operand::Const(ci) => match self.oa.literals.get(ci as usize) {
-                Some(Zval::Null) => Some((
+                Some(Zval::Null) => Some(AssignSrc::Plain(
                     self.b.ins().iconst(types::I8, ztag::NULL as i64),
                     self.b.ins().iconst(types::I64, 0),
                 )),
-                Some(Zval::Bool(bv)) => Some((
+                Some(Zval::Bool(bv)) => Some(AssignSrc::Plain(
                     self.b.ins().iconst(types::I8, ztag::BOOL as i64),
                     self.b.ins().iconst(types::I64, *bv as i64),
                 )),
-                Some(Zval::Long(n)) => Some((
+                Some(Zval::Long(n)) => Some(AssignSrc::Plain(
                     self.b.ins().iconst(types::I8, ztag::LONG as i64),
                     self.b.ins().iconst(types::I64, *n),
                 )),
-                Some(Zval::Double(d)) => Some((
+                Some(Zval::Double(d)) => Some(AssignSrc::Plain(
                     self.b.ins().iconst(types::I8, ztag::DOUBLE as i64),
                     self.b.ins().iconst(types::I64, d.to_bits() as i64),
                 )),
+                Some(Zval::Str(_)) => Some(AssignSrc::ConstStr(
+                    ci,
+                    self.b.ins().iconst(types::I8, ztag::STR as i64),
+                )),
                 _ => None,
             },
-            Operand::Cv(si) | Operand::Tmp(si) => {
+            Operand::Tmp(si) => {
                 let vt = self.load_slot_tag(si);
                 let ge_null = self.b.ins().icmp_imm_s(
                     IntCC::UnsignedGreaterThanOrEqual,
                     vt,
                     ztag::NULL as i64,
                 );
-                let le_dbl = self.b.ins().icmp_imm_s(
-                    IntCC::UnsignedLessThanOrEqual,
-                    vt,
-                    ztag::DOUBLE as i64,
-                );
-                let ok = self.b.ins().band(ge_null, le_dbl);
+                let le_str =
+                    self.b
+                        .ins()
+                        .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, vt, ztag::STR as i64);
+                let ok = self.b.ins().band(ge_null, le_str);
                 let c = self.b.create_block();
                 self.b.ins().brif(ok, c, &[], slow, &[]);
                 self.b.switch_to_block(c);
                 let vp = self.load_slot_pay(si);
-                Some((vt, vp))
+                Some(AssignSrc::TmpPlainOrStr(si, vt, vp))
+            }
+            Operand::Cv(si) => {
+                let vt = self.load_slot_tag(si);
+                let ge_null = self.b.ins().icmp_imm_s(
+                    IntCC::UnsignedGreaterThanOrEqual,
+                    vt,
+                    ztag::NULL as i64,
+                );
+                let le_str =
+                    self.b
+                        .ins()
+                        .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, vt, ztag::STR as i64);
+                let ok = self.b.ins().band(ge_null, le_str);
+                let c = self.b.create_block();
+                self.b.ins().brif(ok, c, &[], slow, &[]);
+                self.b.switch_to_block(c);
+                let vp = self.load_slot_pay(si);
+                Some(AssignSrc::CvPlainOrStr(si, vt, vp))
             }
             _ => None,
         };
-        let Some((vtag, vpay)) = src_vals else {
+        let Some(src) = src else {
             self.b.ins().jump(slow, &[]);
             self.b.switch_to_block(slow);
             self.emit_callout(ip, self.helpers.assign_obj, None);
             return;
+        };
+        let vtag = match src {
+            AssignSrc::Plain(t, _)
+            | AssignSrc::ConstStr(_, t)
+            | AssignSrc::TmpPlainOrStr(_, t, _)
+            | AssignSrc::CvPlainOrStr(_, t, _) => t,
         };
 
         let Some(obj_ptr) = self.load_obj_ptr_or_slow(op.op1, slow) else {
@@ -3338,7 +3415,7 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
         self.b.ins().brif(unborrowed, c3, &[], slow, &[]);
         self.b.switch_to_block(c3);
 
-        // Ensure existing property slot holds a plain initialized scalar (`NULL..=DOUBLE`).
+        // Ensure existing property slot holds an initialized scalar (`NULL..=DOUBLE`) or `STR`.
         let prop_slot32 = self.b.ins().load(
             types::I32,
             MemFlagsData::trusted(),
@@ -3368,27 +3445,406 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
             self.b
                 .ins()
                 .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, cur_tag, ztag::DOUBLE as i64);
-        let cur_ok = self.b.ins().band(cur_ge_null, cur_le_dbl);
+        let cur_plain = self.b.ins().band(cur_ge_null, cur_le_dbl);
         let store_blk = self.b.create_block();
-        self.b.ins().brif(cur_ok, store_blk, &[], slow, &[]);
+        let chk_cur_str = self.b.create_block();
+        self.b
+            .ins()
+            .brif(cur_plain, store_blk, &[], chk_cur_str, &[]);
+
+        self.b.switch_to_block(chk_cur_str);
+        let cur_is_str = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, cur_tag, ztag::STR as i64);
+        let free_cur_str = self.b.create_block();
+        self.b.ins().brif(cur_is_str, free_cur_str, &[], slow, &[]);
+
+        // All guards have passed: safe to drop existing `Zval::Str` at `prop_ptr` (cannot throw/dtor).
+        self.b.switch_to_block(free_cur_str);
+        self.b.ins().call(self.helpers.free_str_ptr, &[prop_ptr]);
+        self.b.ins().jump(store_blk, &[]);
 
         self.b.switch_to_block(store_blk);
-        self.b
-            .ins()
-            .store(MemFlagsData::trusted(), vtag, prop_ptr, 0);
-        self.b
-            .ins()
-            .store(MemFlagsData::trusted(), vpay, prop_ptr, 8);
-        self.clear_tmp_if_tmp(data_op);
+        match src {
+            AssignSrc::Plain(vt, vp) => {
+                self.b.ins().store(MemFlagsData::trusted(), vt, prop_ptr, 0);
+                self.b.ins().store(MemFlagsData::trusted(), vp, prop_ptr, 8);
+            }
+            AssignSrc::ConstStr(ci, _) => {
+                let src_p = self.b.ins().iadd_imm_s(self.lits_ptr, (ci as i64) * 16);
+                self.b
+                    .ins()
+                    .call(self.helpers.copy_rc_slot, &[src_p, prop_ptr]);
+            }
+            AssignSrc::TmpPlainOrStr(si, vt, vp) => {
+                // Zero-refcount move from Frame::slots[si] into heap ZObject::props[slot].
+                self.b.ins().store(MemFlagsData::trusted(), vt, prop_ptr, 0);
+                self.b.ins().store(MemFlagsData::trusted(), vp, prop_ptr, 8);
+                let undef = self.b.ins().iconst(types::I8, ztag::UNDEF as i64);
+                self.store_slot_tag(si, undef);
+            }
+            AssignSrc::CvPlainOrStr(si, vt, vp) => {
+                let is_str = self.b.ins().icmp_imm_s(IntCC::Equal, vt, ztag::STR as i64);
+                let cv_str_blk = self.b.create_block();
+                let cv_plain_blk = self.b.create_block();
+                let done_blk = self.b.create_block();
+                self.b
+                    .ins()
+                    .brif(is_str, cv_str_blk, &[], cv_plain_blk, &[]);
+
+                self.b.switch_to_block(cv_plain_blk);
+                self.b.ins().store(MemFlagsData::trusted(), vt, prop_ptr, 0);
+                self.b.ins().store(MemFlagsData::trusted(), vp, prop_ptr, 8);
+                self.b.ins().jump(done_blk, &[]);
+
+                self.b.switch_to_block(cv_str_blk);
+                let src_p = self.b.ins().iadd_imm_s(self.slots_ptr, (si as i64) * 16);
+                self.b
+                    .ins()
+                    .call(self.helpers.copy_rc_slot, &[src_p, prop_ptr]);
+                self.b.ins().jump(done_blk, &[]);
+
+                self.b.switch_to_block(done_blk);
+            }
+        }
         self.jump_to(ip, ip + 2);
 
         self.b.switch_to_block(slow);
         self.emit_callout(ip, self.helpers.assign_obj, None);
     }
 
-    /// Native inline fast path for `Count` (`count($arr)`) on a `Zval::Arr` CV slot.
+    /// Native inline fast path for integer `AssignObjOp` (`$this->p += $n`, `-=`, `*=`, `&=`, `|=`, `^=`)
+    /// via `FastPropSlot` (zero C-ABI call, zero `RefCell::borrow_mut()`).
+    fn lower_assign_obj_op(&mut self, ip: usize, op: &Op) {
+        let bin_op = crate::vm::paths::opcode_from_ext(op.ext);
+        if !matches!(
+            bin_op,
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::BwAnd | Opcode::BwOr | Opcode::BwXor
+        ) || !matches!(op.op2, Operand::Const(_))
+            || !matches!(op.op1, Operand::Unused | Operand::Cv(_))
+            || ip + 1 >= self.oa.ops.len()
+            || self.oa.ops[ip + 1].code != Opcode::OpData
+        {
+            self.emit_callout(ip, self.helpers.assign_obj, None);
+            return;
+        }
+        let data_op = self.oa.ops[ip + 1].op1;
+        let slow = self.b.create_block();
+        self.guard_dst_plain(op.result, slow);
+        let Some(rhs) = self.load_long_or_slow(data_op, slow) else {
+            self.b.ins().jump(slow, &[]);
+            self.b.switch_to_block(slow);
+            self.emit_callout(ip, self.helpers.assign_obj, None);
+            return;
+        };
+        let Some(obj_ptr) = self.load_obj_ptr_or_slow(op.op1, slow) else {
+            self.b.ins().jump(slow, &[]);
+            self.b.switch_to_block(slow);
+            self.emit_callout(ip, self.helpers.assign_obj, None);
+            return;
+        };
+
+        let flags = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.layout.obj_flags_off,
+        );
+        let lazy_mask =
+            (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST) as i64;
+        let lazy_bits = self.b.ins().band_imm_s(flags, lazy_mask);
+        let not_lazy = self.b.ins().icmp_imm_s(IntCC::Equal, lazy_bits, 0);
+        let c1 = self.b.create_block();
+        self.b.ins().brif(not_lazy, c1, &[], slow, &[]);
+        self.b.switch_to_block(c1);
+
+        let ce_rc = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.layout.obj_ce_off,
+        );
+        let ce_ptr = self
+            .b
+            .ins()
+            .iadd_imm_s(ce_rc, self.layout.rc_val_off as i64);
+        let obj_ce_id = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            ce_ptr,
+            self.layout.ce_id_off,
+        );
+        let fp_off = (ip as i32) * 16;
+        let cached_ce = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.fast_props_ptr,
+            fp_off,
+        );
+        let cached_scope = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.fast_props_ptr,
+            fp_off + 4,
+        );
+        let wmask = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.fast_props_ptr,
+            fp_off + 12,
+        );
+        let wbit_ok = self.b.ins().band_imm_s(wmask, (1u32 << ztag::LONG) as i64);
+        let type_ok = self.b.ins().icmp_imm_s(IntCC::NotEqual, wbit_ok, 0);
+        let ce_ok = self.b.ins().icmp(IntCC::Equal, obj_ce_id, cached_ce);
+        let sc_ok = self
+            .b
+            .ins()
+            .icmp(IntCC::Equal, self.frame_scope_id, cached_scope);
+        let cs_ok = self.b.ins().band(ce_ok, sc_ok);
+        let all_ok = self.b.ins().band(cs_ok, type_ok);
+        let c2 = self.b.create_block();
+        self.b.ins().brif(all_ok, c2, &[], slow, &[]);
+        self.b.switch_to_block(c2);
+
+        let borrow = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.layout.obj_props_borrow_off,
+        );
+        let unborrowed = self.b.ins().icmp_imm_s(IntCC::Equal, borrow, 0);
+        let c3 = self.b.create_block();
+        self.b.ins().brif(unborrowed, c3, &[], slow, &[]);
+        self.b.switch_to_block(c3);
+
+        let prop_slot32 = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.fast_props_ptr,
+            fp_off + 8,
+        );
+        let prop_slot64 = self.b.ins().uextend(types::I64, prop_slot32);
+        let sh4 = self.b.ins().iconst(types::I64, 4);
+        let prop_bytes = self.b.ins().ishl(prop_slot64, sh4);
+        let props_data = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.layout.obj_props_vec_off + self.layout.vec_zval_ptr_off,
+        );
+        let prop_ptr = self.b.ins().iadd(props_data, prop_bytes);
+        let cur_tag = self
+            .b
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), prop_ptr, 0);
+        let is_long = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, cur_tag, ztag::LONG as i64);
+        let c4 = self.b.create_block();
+        self.b.ins().brif(is_long, c4, &[], slow, &[]);
+        self.b.switch_to_block(c4);
+
+        let lhs = self
+            .b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), prop_ptr, 8);
+        let res = match bin_op {
+            Opcode::Add => {
+                let (r, of) = self.b.ins().sadd_overflow(lhs, rhs);
+                let ok_blk = self.b.create_block();
+                self.b.ins().brif(of, slow, &[], ok_blk, &[]);
+                self.b.switch_to_block(ok_blk);
+                r
+            }
+            Opcode::Sub => {
+                let (r, of) = self.b.ins().ssub_overflow(lhs, rhs);
+                let ok_blk = self.b.create_block();
+                self.b.ins().brif(of, slow, &[], ok_blk, &[]);
+                self.b.switch_to_block(ok_blk);
+                r
+            }
+            Opcode::Mul => {
+                let (r, of) = self.b.ins().smul_overflow(lhs, rhs);
+                let ok_blk = self.b.create_block();
+                self.b.ins().brif(of, slow, &[], ok_blk, &[]);
+                self.b.switch_to_block(ok_blk);
+                r
+            }
+            Opcode::BwAnd => self.b.ins().band(lhs, rhs),
+            Opcode::BwOr => self.b.ins().bor(lhs, rhs),
+            Opcode::BwXor => self.b.ins().bxor(lhs, rhs),
+            _ => unreachable!(),
+        };
+        self.b
+            .ins()
+            .store(MemFlagsData::trusted(), res, prop_ptr, 8);
+        self.clear_tmp_if_tmp(data_op);
+        if let Operand::Cv(d) | Operand::Tmp(d) = op.result {
+            self.store_slot_long(d, res);
+        }
+        self.jump_to(ip, ip + 2);
+
+        self.b.switch_to_block(slow);
+        self.emit_callout(ip, self.helpers.assign_obj, None);
+    }
+
+    /// Native inline fast path for `PreIncObj` / `PreDecObj` / `PostIncObj` / `PostDecObj`
+    /// (`$this->pos++`, `--$obj->depth`) via `FastPropSlot` (zero C-ABI call).
+    fn lower_incdec_obj(&mut self, ip: usize, op: &Op) {
+        if !matches!(op.op2, Operand::Const(_))
+            || !matches!(op.op1, Operand::Unused | Operand::Cv(_))
+        {
+            self.emit_callout(ip, self.helpers.exec_op, None);
+            return;
+        }
+        let slow = self.b.create_block();
+        self.guard_dst_plain(op.result, slow);
+        let Some(obj_ptr) = self.load_obj_ptr_or_slow(op.op1, slow) else {
+            self.b.ins().jump(slow, &[]);
+            self.b.switch_to_block(slow);
+            self.emit_callout(ip, self.helpers.exec_op, None);
+            return;
+        };
+
+        let flags = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.layout.obj_flags_off,
+        );
+        let lazy_mask =
+            (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST) as i64;
+        let lazy_bits = self.b.ins().band_imm_s(flags, lazy_mask);
+        let not_lazy = self.b.ins().icmp_imm_s(IntCC::Equal, lazy_bits, 0);
+        let c1 = self.b.create_block();
+        self.b.ins().brif(not_lazy, c1, &[], slow, &[]);
+        self.b.switch_to_block(c1);
+
+        let ce_rc = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.layout.obj_ce_off,
+        );
+        let ce_ptr = self
+            .b
+            .ins()
+            .iadd_imm_s(ce_rc, self.layout.rc_val_off as i64);
+        let obj_ce_id = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            ce_ptr,
+            self.layout.ce_id_off,
+        );
+        let fp_off = (ip as i32) * 16;
+        let cached_ce = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.fast_props_ptr,
+            fp_off,
+        );
+        let cached_scope = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.fast_props_ptr,
+            fp_off + 4,
+        );
+        let wmask = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.fast_props_ptr,
+            fp_off + 12,
+        );
+        let wbit_ok = self.b.ins().band_imm_s(wmask, (1u32 << ztag::LONG) as i64);
+        let type_ok = self.b.ins().icmp_imm_s(IntCC::NotEqual, wbit_ok, 0);
+        let ce_ok = self.b.ins().icmp(IntCC::Equal, obj_ce_id, cached_ce);
+        let sc_ok = self
+            .b
+            .ins()
+            .icmp(IntCC::Equal, self.frame_scope_id, cached_scope);
+        let cs_ok = self.b.ins().band(ce_ok, sc_ok);
+        let all_ok = self.b.ins().band(cs_ok, type_ok);
+        let c2 = self.b.create_block();
+        self.b.ins().brif(all_ok, c2, &[], slow, &[]);
+        self.b.switch_to_block(c2);
+
+        let borrow = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.layout.obj_props_borrow_off,
+        );
+        let unborrowed = self.b.ins().icmp_imm_s(IntCC::Equal, borrow, 0);
+        let c3 = self.b.create_block();
+        self.b.ins().brif(unborrowed, c3, &[], slow, &[]);
+        self.b.switch_to_block(c3);
+
+        let prop_slot32 = self.b.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.fast_props_ptr,
+            fp_off + 8,
+        );
+        let prop_slot64 = self.b.ins().uextend(types::I64, prop_slot32);
+        let sh4 = self.b.ins().iconst(types::I64, 4);
+        let prop_bytes = self.b.ins().ishl(prop_slot64, sh4);
+        let props_data = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            obj_ptr,
+            self.layout.obj_props_vec_off + self.layout.vec_zval_ptr_off,
+        );
+        let prop_ptr = self.b.ins().iadd(props_data, prop_bytes);
+        let cur_tag = self
+            .b
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), prop_ptr, 0);
+        let is_long = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, cur_tag, ztag::LONG as i64);
+        let c4 = self.b.create_block();
+        self.b.ins().brif(is_long, c4, &[], slow, &[]);
+        self.b.switch_to_block(c4);
+
+        let old = self
+            .b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), prop_ptr, 8);
+        let one = self.b.ins().iconst(types::I64, 1);
+        let (new, of) = if matches!(op.code, Opcode::PreIncObj | Opcode::PostIncObj) {
+            self.b.ins().sadd_overflow(old, one)
+        } else {
+            self.b.ins().ssub_overflow(old, one)
+        };
+        let ok_blk = self.b.create_block();
+        self.b.ins().brif(of, slow, &[], ok_blk, &[]);
+        self.b.switch_to_block(ok_blk);
+
+        self.b
+            .ins()
+            .store(MemFlagsData::trusted(), new, prop_ptr, 8);
+        if let Operand::Cv(d) | Operand::Tmp(d) = op.result {
+            let out = if matches!(op.code, Opcode::PreIncObj | Opcode::PreDecObj) {
+                new
+            } else {
+                old
+            };
+            self.store_slot_long(d, out);
+        }
+        self.jump_next(ip);
+
+        self.b.switch_to_block(slow);
+        self.emit_callout(ip, self.helpers.exec_op, None);
+    }
+
+    /// Native inline fast path for `Count` (`count($arr)` / `count($this->items)`) on a `Zval::Arr` slot.
     fn lower_count(&mut self, ip: usize, op: &Op) {
-        let (Operand::Cv(s), Operand::Cv(d) | Operand::Tmp(d)) = (op.op1, op.result) else {
+        let (Operand::Cv(s) | Operand::Tmp(s), Operand::Cv(d) | Operand::Tmp(d)) =
+            (op.op1, op.result)
+        else {
             self.emit_callout(ip, self.helpers.count, None);
             return;
         };
@@ -3413,36 +3869,58 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
         );
         let n64 = self.b.ins().uextend(types::I64, n_live);
         self.store_slot_long(d, n64);
+        if let Operand::Tmp(ts) = op.op1 {
+            let s_val = self.b.ins().iconst(types::I32, ts as i64);
+            let next_ip = self.b.ins().iconst(types::I32, (ip + 1) as i64);
+            let call = self.b.ins().call(
+                self.helpers.free_slot,
+                &[self.vm_ptr, self.fi_val, self.slots_ptr, s_val, next_ip],
+            );
+            let st = self.b.inst_results(call)[0];
+            let ok = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, st, HYB_CONTINUE as i64);
+            let cont = self.b.create_block();
+            self.b.ins().brif(ok, cont, &[], self.exit_block, &[]);
+            self.b.switch_to_block(cont);
+        }
         self.jump_next(ip);
 
         self.b.switch_to_block(slow);
         self.emit_callout(ip, self.helpers.count, None);
     }
 
-    /// Native inline fast path for packed `ZArray` integer indexing (`$arr[$i]`).
+    /// Native inline fast path for packed `ZArray` integer indexing (`$arr[$i]` / `$this->items[$i]`)
+    /// and single-byte `ZStr` indexing (`$str[$i]` / `$this->buf[$i]`).
     fn lower_fetch_dim(&mut self, ip: usize, op: &Op) {
-        let (Operand::Cv(ai), Operand::Cv(dst) | Operand::Tmp(dst)) = (op.op1, op.result) else {
+        let (Operand::Cv(ai) | Operand::Tmp(ai), Operand::Cv(dst) | Operand::Tmp(dst)) =
+            (op.op1, op.result)
+        else {
             self.emit_callout(ip, self.helpers.fetch_dim, None);
             return;
         };
         let slow = self.b.create_block();
+        // Because `guard_dst_plain` rejects `dst` with `tag > DOUBLE`, any `Tmp(ai)` holding
+        // `Zval::Arr` or `Zval::Str` is guaranteed `ai != dst`.
         self.guard_dst_plain(op.result, slow);
-        let atag = self.load_slot_tag(ai);
-        let is_arr = self
-            .b
-            .ins()
-            .icmp_imm_s(IntCC::Equal, atag, ztag::ARR as i64);
-        let c1 = self.b.create_block();
-        self.b.ins().brif(is_arr, c1, &[], slow, &[]);
-        self.b.switch_to_block(c1);
-
         let Some(idx) = self.load_long_or_slow(op.op2, slow) else {
             self.b.ins().jump(slow, &[]);
             self.b.switch_to_block(slow);
             self.emit_callout(ip, self.helpers.fetch_dim, None);
             return;
         };
+        let atag = self.load_slot_tag(ai);
+        let is_arr = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, atag, ztag::ARR as i64);
+        let arr_blk = self.b.create_block();
+        let str_chk = self.b.create_block();
+        self.b.ins().brif(is_arr, arr_blk, &[], str_chk, &[]);
 
+        // ---- Packed ZArray path ----
+        self.b.switch_to_block(arr_blk);
         let arr_rc = self.load_slot_pay(ai);
         let arr_ptr = self
             .b
@@ -3502,6 +3980,7 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
         let is_plain = self.b.ins().band(ge_null, le_dbl);
         let plain_blk = self.b.create_block();
         let rc_chk = self.b.create_block();
+        let arr_done = self.b.create_block();
         self.b.ins().brif(is_plain, plain_blk, &[], rc_chk, &[]);
 
         self.b.switch_to_block(plain_blk);
@@ -3512,7 +3991,7 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
         self.clear_tmp_if_tmp(op.op2);
         self.store_slot_tag(dst, etag);
         self.store_slot_pay(dst, epay);
-        self.jump_next(ip);
+        self.b.ins().jump(arr_done, &[]);
 
         self.b.switch_to_block(rc_chk);
         let ge_str =
@@ -3533,6 +4012,73 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
         self.b
             .ins()
             .call(self.helpers.copy_rc_slot, &[elem_ptr, dst_p]);
+        self.b.ins().jump(arr_done, &[]);
+
+        self.b.switch_to_block(arr_done);
+        if let Operand::Tmp(tai) = op.op1 {
+            let s_val = self.b.ins().iconst(types::I32, tai as i64);
+            let next_ip = self.b.ins().iconst(types::I32, (ip + 1) as i64);
+            let call = self.b.ins().call(
+                self.helpers.free_slot,
+                &[self.vm_ptr, self.fi_val, self.slots_ptr, s_val, next_ip],
+            );
+            let st = self.b.inst_results(call)[0];
+            let ok = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, st, HYB_CONTINUE as i64);
+            let cont = self.b.create_block();
+            self.b.ins().brif(ok, cont, &[], self.exit_block, &[]);
+            self.b.switch_to_block(cont);
+        }
+        self.jump_next(ip);
+
+        // ---- Single-byte ZStr indexing path (`$s[$i]`, `0 <= $i < strlen($s)`) ----
+        self.b.switch_to_block(str_chk);
+        let is_str = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, atag, ztag::STR as i64);
+        let str_blk = self.b.create_block();
+        self.b.ins().brif(is_str, str_blk, &[], slow, &[]);
+
+        self.b.switch_to_block(str_blk);
+        let raw_pay = self.load_slot_pay(ai);
+        let mask_ptr = self.b.ins().iconst(types::I64, !3i64);
+        let s_vec_ptr = self.b.ins().band(raw_pay, mask_ptr);
+        let slen = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            s_vec_ptr,
+            self.layout.vec_u8_len_off,
+        );
+        let s_in_bounds = self.b.ins().icmp(IntCC::UnsignedLessThan, idx, slen);
+        let s_ok = self.b.create_block();
+        self.b.ins().brif(s_in_bounds, s_ok, &[], slow, &[]);
+
+        self.b.switch_to_block(s_ok);
+        let s_data_ptr = self.b.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            s_vec_ptr,
+            self.layout.vec_u8_ptr_off,
+        );
+        let byte_ptr = self.b.ins().iadd(s_data_ptr, idx);
+        let byte_val = self
+            .b
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), byte_ptr, 0);
+        let dst_p = self.b.ins().iadd_imm_s(self.slots_ptr, (dst as i64) * 16);
+        self.b
+            .ins()
+            .call(self.helpers.make_byte_str, &[byte_val, dst_p]);
+        self.clear_tmp_if_tmp(op.op2);
+        if let Operand::Tmp(tai) = op.op1 {
+            let s_val = self.b.ins().iconst(types::I32, tai as i64);
+            self.b
+                .ins()
+                .call(self.helpers.free_str_slot, &[self.slots_ptr, s_val]);
+        }
         self.jump_next(ip);
 
         self.b.switch_to_block(slow);

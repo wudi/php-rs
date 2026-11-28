@@ -1016,7 +1016,7 @@ impl Vm {
                     None => self.op_incdec_var(fi, op),
                 }
             }
-            PreIncObj | PreDecObj | PostIncObj | PostDecObj => self.op_incdec_obj(fi, op),
+            PreIncObj | PreDecObj | PostIncObj | PostDecObj => self.op_incdec_obj(fi, op, ip),
             PreIncStaticProp | PreDecStaticProp | PostIncStaticProp | PostDecStaticProp => {
                 self.op_incdec_static_prop(fi, op)
             }
@@ -2814,7 +2814,7 @@ impl Vm {
             }
             return Zval::Null;
         }
-        Zval::Str(ZStr::from_slice(&s[real as usize..real as usize + 1]))
+        Zval::Str(ZStr::one_byte(s[real as usize]))
     }
 
     /// Convert a string offset (`zend_check_dimension_interned/str offset`).

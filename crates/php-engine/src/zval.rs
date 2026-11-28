@@ -105,6 +105,18 @@ impl ZStr {
         thread_local!(static EMPTY: ZStr = ZStr::from_parts(Rc::new(Vec::new()), true, false));
         EMPTY.with(|e| e.clone())
     }
+    /// Zend's static 256-entry interned one-byte string table (`ZSTR_CHAR(b)`).
+    /// Zero heap allocation per `$str[$i]` fetch and exact `interned` parity with PHP 8.5.
+    #[inline]
+    pub fn one_byte(b: u8) -> ZStr {
+        thread_local! {
+            static CHARS: [ZStr; 256] = {
+                let _pause = crate::mem::pause();
+                std::array::from_fn(|i| ZStr::interned(Rc::new(vec![i as u8])))
+            };
+        }
+        CHARS.with(|t| t[b as usize].clone())
+    }
     /// `zend_string_finit_fast`: the empty string and one-byte strings are
     /// interned, longer ones are ordinary strings.
     pub fn finit_fast(v: Vec<u8>) -> ZStr {
