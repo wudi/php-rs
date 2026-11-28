@@ -1093,40 +1093,30 @@ fn popen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let cmd = std::ffi::CString::new(command.clone()).unwrap();
     let cmode = std::ffi::CString::new(posix.clone()).unwrap();
-    // libc popen() rejects modes it does not know ("rb" on macOS, ""), and
-    // that EINVAL is the warning php prints.
-    let fp = unsafe { libc::popen(cmd.as_ptr(), cmode.as_ptr()) };
-    if fp.is_null() {
-        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let warned = |vm: &mut Vm, error: std::io::Error| {
         vm.warn(format!(
             "popen({},{}): {}",
             String::from_utf8_lossy(&command),
             String::from_utf8_lossy(&posix),
-            super::streams::os_error_text(e)
+            super::streams::os_error_text(error.raw_os_error().unwrap_or(0))
         ));
-        return Zval::Bool(false);
-    }
-    // the stream reads/writes the fd directly (plain_wrapper.c:457), so a dup
-    // keeps the FILE* for pclose() to close and reap at stream close.
-    let dup = unsafe { libc::dup(libc::fileno(fp)) };
-    if dup < 0 {
-        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        vm.warn(format!(
-            "popen({},{}): {}",
-            String::from_utf8_lossy(&command),
-            String::from_utf8_lossy(&posix),
-            super::streams::os_error_text(e)
-        ));
-        unsafe { libc::pclose(fp) };
-        return Zval::Bool(false);
-    }
+        Zval::Bool(false)
+    };
+    // libc popen() rejects modes it does not know ("rb" on macOS, "").
+    let fp = match PopenFp::open(&cmd, &cmode) {
+        Ok(fp) => fp,
+        Err(error) => return warned(vm, error),
+    };
+    // The stream uses its own descriptor. The retained FILE closes and reaps
+    // the process when the stream is closed.
+    let file = match fp.duplicate_file() {
+        Ok(file) => file,
+        Err(error) => return warned(vm, error),
+    };
     make_resource(
         vm,
         ResourceKind::Stream(Stream {
-            data: StreamData::Popen {
-                file: unsafe { std::fs::File::from_raw_fd(dup) },
-                fp: PopenFp(fp),
-            },
+            data: StreamData::Popen { file, fp },
             path: ZStr::empty(),
             // php_stream_fopen_from_pipe(fp, mode) keeps the caller's mode
             mode: ZStr::new(mode.clone()),

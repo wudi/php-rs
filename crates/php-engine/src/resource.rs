@@ -76,18 +76,41 @@ pub enum StreamData {
 
 /// popen()'s libc FILE*, whose close has to go through pclose() so the child
 /// is reaped (plain_wrapper.c:535 is_process_pipe).
-pub struct PopenFp(pub *mut libc::FILE);
+pub struct PopenFp(Option<std::ptr::NonNull<libc::FILE>>);
 
 impl PopenFp {
+    pub(crate) fn open(command: &std::ffi::CStr, mode: &std::ffi::CStr) -> std::io::Result<Self> {
+        #[allow(unsafe_code)] // Both byte strings are NUL-terminated for libc.
+        let fp = unsafe { libc::popen(command.as_ptr(), mode.as_ptr()) };
+        std::ptr::NonNull::new(fp)
+            .map(|fp| Self(Some(fp)))
+            .ok_or_else(std::io::Error::last_os_error)
+    }
+
+    pub(crate) fn duplicate_file(&self) -> std::io::Result<std::fs::File> {
+        use std::os::fd::FromRawFd;
+
+        let fp = self
+            .0
+            .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EBADF))?;
+        #[allow(unsafe_code)] // This owner keeps the foreign FILE live.
+        let fd = unsafe { libc::dup(libc::fileno(fp.as_ptr())) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        #[allow(unsafe_code)] // dup returned a new descriptor owned here.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        Ok(file)
+    }
+
     /// pclose(): WEXITSTATUS for a clean exit, else the raw wait status
     /// (plain_wrapper.c:535), -1 if it was closed already or the wait failed.
     pub fn close(&mut self) -> i64 {
-        let fp = std::mem::replace(&mut self.0, std::ptr::null_mut());
-        if fp.is_null() {
+        let Some(fp) = self.0.take() else {
             return -1;
-        }
+        };
         #[allow(unsafe_code)] // Close the foreign FILE exactly once.
-        let st = unsafe { libc::pclose(fp) };
+        let st = unsafe { libc::pclose(fp.as_ptr()) };
         if libc::WIFEXITED(st) {
             libc::WEXITSTATUS(st) as i64
         } else {

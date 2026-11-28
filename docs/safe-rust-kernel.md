@@ -5690,6 +5690,28 @@ table expansions. The original pinned `gh19983` fixture now matches the
 reference output and exit 255 with interception enabled and disabled. All
 357 macOS heap-shadow tests pass, including a new test that refills the
 retained capacity in a fresh request, forces growth and checks the free.
+The full macOS workspace suite passes 1,049 tests with two configured ignores.
+All 196 pinned GC and Fiber verdicts match checkpoint 87. The 1,143 local CLI
+cases and 284 cross-request HTTP responses match the reference. Linux passes
+357 heap-shadow tests, eight warm table comparisons and 284 HTTP comparisons.
+The Linux `gh19983` probe shows a pre-existing location difference. Both
+php-rs builds report line 13 while reference PHP reports line 6. All three
+report an 8,388,608-byte request and exit 255.
+
+Checkpoint 89 uses aligned C address structures for asynchronous TCP
+connections and UDP or Unix datagram send targets. IPv4 and IPv6 address
+construction is safe, with the existing port order, flow information and
+scope. A Unix target keeps the previous storage size and zero padding. A
+length exceeding that storage is rejected before the socket call. The
+pre-existing explicit Unix target behavior is covered against the prior
+php-rs build.
+
+`popen` now obtains a private owner for its foreign `FILE` through a safe
+constructor. The scoped C calls still duplicate the stream descriptor and
+close the handle once. The stream emits warnings before disposing of a
+partially opened handle, and retains its existing exit-status conversion.
+The macOS build passes the IPv4 and IPv6 asynchronous probes, the focused
+Unix target and pipe checks, and all four pinned socket and `pclose` PHPTs.
 
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
