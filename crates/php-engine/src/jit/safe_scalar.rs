@@ -8,7 +8,7 @@ use super::{
     JIT_POLL_INTERVAL, JitCtx, JitIterBuf, MAX_JIT_SLOTS, ScalarTy, ValTy,
     analyze::{
         AssocAccess, BuiltinArg, BuiltinIntrinsicKind, BuiltinIntrinsicSite, FuncPlan,
-        InlinedFuncSite, InlinedMethodSite, LoopPlan, PropAccess,
+        InlinedFuncSite, InlinedMethodSite, LoopPlan, PropAccess, SelfCallSite,
     },
     array_owner, helpers, object_owner, safe_string, string_owner,
 };
@@ -57,6 +57,7 @@ struct Slots<'a> {
     builtins: &'a [BuiltinIntrinsicSite],
     inlined: &'a [InlinedFuncSite],
     methods: &'a [InlinedMethodSite],
+    self_calls: &'a [SelfCallSite],
     assoc_accesses: &'a HashMap<usize, AssocAccess>,
     prop_accesses: &'a HashMap<usize, PropAccess>,
     fe_iter_index: &'a HashMap<u32, usize>,
@@ -571,6 +572,7 @@ impl InlineCall {
                 builtins: &[],
                 inlined: &[],
                 methods: &[],
+                self_calls: &[],
                 assoc_accesses: &HashMap::new(),
                 prop_accesses: &site.prop_accesses,
                 fe_iter_index: &HashMap::new(),
@@ -679,6 +681,10 @@ enum Step {
         index: usize,
         resume_ip: u32,
     },
+    Recurse {
+        target: usize,
+        index: usize,
+    },
     CountArray {
         target: usize,
         array: Word,
@@ -753,6 +759,31 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
     let mut ips = ips.iter().copied();
     while let Some(ip) = ips.next() {
         let op = oa.ops.get(ip)?;
+        if let Some((index, call)) = slots
+            .self_calls
+            .iter()
+            .enumerate()
+            .find(|(_, site)| site.do_fcall_ip == ip)
+        {
+            if op.code != Opcode::DoFcall || call.init_ip >= ip {
+                return None;
+            }
+            let (target, ty) = slots.typed(op.result)?;
+            if !ty.is_scalar() {
+                return None;
+            }
+            steps.push(Step::Recurse { target, index });
+            continue;
+        }
+        if slots
+            .self_calls
+            .iter()
+            .any(|site| site.init_ip == ip || site.arg_ops.iter().any(|arg| arg.0 == ip))
+        {
+            // Evaluating the arguments remains in the ordinary instruction
+            // sequence. Only the VM's call setup and argument sends are omitted.
+            continue;
+        }
         if op.code == Opcode::InitMethodCall {
             let (index, call) = slots
                 .methods
@@ -1115,6 +1146,7 @@ enum Body {
     },
     Counted(CountedFunction),
     Blocks(BlockFunction),
+    Recursive(RecursiveFunction),
     String(safe_string::Function),
 }
 
@@ -1488,6 +1520,145 @@ impl CountedFunction {
     }
 }
 
+struct RecursiveFunction {
+    graph: BlockFunction,
+    arguments: Vec<Vec<Word>>,
+}
+
+struct RecursiveFrame {
+    slots: [i64; MAX_JIT_SLOTS],
+    block: usize,
+    step: usize,
+    return_slot: Option<usize>,
+}
+
+impl RecursiveFrame {
+    fn new(slots: [i64; MAX_JIT_SLOTS], return_slot: Option<usize>) -> Self {
+        Self {
+            slots,
+            block: 0,
+            step: 0,
+            return_slot,
+        }
+    }
+}
+
+impl RecursiveFunction {
+    fn compile(
+        oa: &OpArray,
+        slots: Slots<'_>,
+        plan: &FuncPlan,
+        reachable: &[usize],
+        ret_ty: ValTy,
+    ) -> Option<Self> {
+        if !plan.inlined_funcs.is_empty()
+            || plan.uses_objects
+            || !plan.fe_iters.is_empty()
+            || plan.slots.iter().any(|&(_, ty)| !ty.is_scalar())
+        {
+            return None;
+        }
+        let graph = BlockFunction::compile(oa, slots, reachable, Some(ret_ty), &[])?;
+        // The first checked recursion implementation polls at function
+        // entry and admits only bodies without loops.
+        if !graph.poll_targets.is_empty() {
+            return None;
+        }
+        let arguments = plan
+            .self_calls
+            .iter()
+            .map(|call| {
+                if call.arg_ops.len() != plan.param_tys.len() {
+                    return None;
+                }
+                call.arg_ops
+                    .iter()
+                    .zip(&plan.param_tys)
+                    .map(|(&(_, operand, ty), &param)| {
+                        (ValTy::Scalar(ty) == param).then_some(())?;
+                        Word::from_operand(oa, slots, operand, param)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { graph, arguments })
+    }
+
+    fn execute(
+        &self,
+        slots: &[i64; MAX_JIT_SLOTS],
+        ctx: &mut JitCtx,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> Result<i64, u32> {
+        let limit = usize::try_from(ctx.recursion_limit).unwrap_or(0);
+        let mut countdown = i64::from(ctx.poll_countdown);
+        if limit == 0 || poll_taken_edge(&mut countdown, &mut interrupted) {
+            return Err(0);
+        }
+        let mut frames = {
+            let _jit_metadata = crate::mem::pause();
+            Vec::with_capacity(limit.min(16))
+        };
+        frames.push(RecursiveFrame::new(*slots, None));
+        loop {
+            let depth = frames.len();
+            let frame = frames.last_mut().expect("active recursive frame");
+            let block = &self.graph.blocks[frame.block];
+            if let Some(step) = block.steps.get(frame.step) {
+                frame.step += 1;
+                if let Step::Recurse { target, index } = *step {
+                    if depth >= limit || poll_taken_edge(&mut countdown, &mut interrupted) {
+                        return Err(0);
+                    }
+                    let mut local = [0; MAX_JIT_SLOTS];
+                    for (target, argument) in local.iter_mut().zip(&self.arguments[index]) {
+                        *target = argument.read(&frame.slots);
+                    }
+                    if frames.len() == frames.capacity() {
+                        let _jit_metadata = crate::mem::pause();
+                        frames.reserve(1);
+                    }
+                    frames.push(RecursiveFrame::new(local, Some(target)));
+                } else {
+                    run_steps(std::slice::from_ref(step), &mut frame.slots, ctx, &[])?;
+                }
+                continue;
+            }
+
+            let next = match block.exit {
+                BlockExit::Return(value) => {
+                    let value = value.read(&frame.slots);
+                    let target = frame.return_slot;
+                    frames.pop();
+                    if let Some(target) = target {
+                        frames.last_mut().expect("recursive caller").slots[target] = value;
+                        continue;
+                    }
+                    return Ok(value);
+                }
+                BlockExit::Jump(next) => next,
+                BlockExit::Branch {
+                    condition,
+                    when_zero,
+                    otherwise,
+                } => {
+                    if condition.read(&frame.slots) == 0 {
+                        when_zero
+                    } else {
+                        otherwise
+                    }
+                }
+                _ => unreachable!("recursive scalar graph"),
+            };
+            let BlockTarget::Internal(next) = next else {
+                unreachable!("whole-function recursive target");
+            };
+            frame.block = next;
+            frame.step = 0;
+        }
+    }
+}
+
 pub(super) struct Function {
     body: Body,
     inlined: Vec<InlineCall>,
@@ -1515,7 +1686,6 @@ impl Function {
                 .iter()
                 .enumerate()
                 .all(|(index, &ty)| plan.slots.get(index) == Some(&(index as u32, ty)))
-            || !plan.self_calls.is_empty()
             || !plan.inlined_oas.is_empty()
             || plan.fe_iters.iter().any(|iter| iter.arr_php_slot.is_none())
             || plan.total_str_bufs != 0
@@ -1528,6 +1698,7 @@ impl Function {
             builtins: &plan.builtin_intrinsics,
             inlined: &plan.inlined_funcs,
             methods: &[],
+            self_calls: &plan.self_calls,
             assoc_accesses: &plan.assoc_accesses,
             prop_accesses: &plan.prop_accesses,
             fe_iter_index: &plan.fe_iter_index,
@@ -1535,6 +1706,14 @@ impl Function {
         let reachable = &plan.reachable;
         if reachable.first() != Some(&0) {
             return None;
+        }
+        if !plan.self_calls.is_empty() {
+            return Some(Self {
+                body: Body::Recursive(RecursiveFunction::compile(
+                    oa, slots, plan, reachable, ret_ty,
+                )?),
+                inlined: Vec::new(),
+            });
         }
         let body = Self::compile_simple(oa, slots, reachable, ret_ty).or_else(|| {
             BlockFunction::compile(oa, slots, reachable, Some(ret_ty), &[]).map(Body::Blocks)
@@ -1645,6 +1824,7 @@ impl Function {
                         .filter_map(|ip| plan.def_before.get(ip as usize).map(|&mask| (ip, mask))),
                 );
             }
+            Body::Recursive(_) => {}
             Body::String(code) => {
                 if let Some(&mask) = plan.def_before.get(code.resume_ip as usize) {
                     masks.push((code.resume_ip, mask));
@@ -1709,6 +1889,7 @@ impl Function {
                 BlockResult::Returned(result) => Ok(result),
                 BlockResult::Exited(_) => unreachable!("function graph has no OSR exit"),
             },
+            Body::Recursive(code) => code.execute(slots, ctx, interrupted),
             Body::String(code) => code.execute(slots),
         }
     }
@@ -1790,6 +1971,7 @@ fn run_steps(
             } => {
                 slots[target] = function.execute(slots).ok_or(resume_ip)?;
             }
+            Step::Recurse { .. } => unreachable!("recursion requires its frame executor"),
             Step::Inline {
                 target,
                 index,
@@ -2423,6 +2605,7 @@ impl Loop {
             builtins: &plan.builtin_intrinsics,
             inlined: &plan.inlined_funcs,
             methods: &plan.inlined_methods,
+            self_calls: &[],
             assoc_accesses: &plan.assoc_accesses,
             prop_accesses: &plan.prop_accesses,
             fe_iter_index: &plan.fe_iter_index,

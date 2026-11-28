@@ -821,7 +821,7 @@ fn compile_scalar_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<SharedF
     let uses_string_owners = code.uses_string_owners() || !plan.assoc_accesses.is_empty();
     Some(SharedFuncCode {
         entry: FunctionEntry::ScalarLeaf(Arc::new(code)),
-        is_recursive: false,
+        is_recursive: !plan.self_calls.is_empty(),
         deopt_valid_masks,
         uses_string_owners,
         code_owner: None,

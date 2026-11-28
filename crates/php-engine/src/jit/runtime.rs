@@ -722,6 +722,10 @@ impl Vm<'_> {
                     super::helpers::phprs_jit_interrupt_requested() != 0
                 }) {
                     Ok(value) => value,
+                    Err(_) if cf.is_recursive => {
+                        ctx.status = STATUS_FALLBACK_ENTRY;
+                        0
+                    }
                     Err(ip) => {
                         ctx.status = STATUS_DEOPT;
                         ctx.resume_ip = ip;
@@ -1651,6 +1655,59 @@ mod tests {
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 3);
                 assert!(stats.deopts >= 1);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
+    fn checked_recursive_scalars_preserve_entry_fallback_and_poll_nested_frames() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_scalar_recursion.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                for name in [
+                    b"checked_recursive_fib".as_slice(),
+                    b"checked_recursive_sum",
+                    b"checked_recursive_double",
+                ] {
+                    let function = vm.functions.get(name).unwrap();
+                    let FuncBody::User(ops) = &function.body else {
+                        panic!("expected user opcodes");
+                    };
+                    let state = ops.jit.borrow();
+                    let FuncJitState::Compiled(compiled) = &state.func else {
+                        panic!("recursive scalar function did not compile");
+                    };
+                    let super::FunctionEntry::ScalarLeaf(code) = &compiled.entry else {
+                        panic!("expected checked recursive code");
+                    };
+                    assert!(compiled.is_recursive);
+                    if name == b"checked_recursive_fib" {
+                        let mut slots = [0; super::MAX_JIT_SLOTS];
+                        slots[0] = 5;
+                        let mut ctx = super::JitCtx::new(0, 512);
+                        ctx.poll_countdown = 3;
+                        let mut polls = 0;
+                        assert!(
+                            code.execute(&mut slots, &mut ctx, || {
+                                polls += 1;
+                                true
+                            })
+                            .is_err()
+                        );
+                        assert_eq!(polls, 1);
+                        assert_eq!(slots[0], 5);
+                    }
+                }
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert!(stats.fallbacks >= 2);
+                assert_eq!(stats.deopts, 0);
             }
             vm.take_output()
         };
