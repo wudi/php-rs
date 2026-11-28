@@ -1070,7 +1070,7 @@ mod tests {
                 let super::FunctionEntry::ScalarLeaf(code) = &compiled.entry else {
                     panic!("expected checked function code");
                 };
-                assert!(code.uses_blocks());
+                assert!(code.uses_branch_accumulator());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 0);
                 assert_eq!(stats.deopts, 1);

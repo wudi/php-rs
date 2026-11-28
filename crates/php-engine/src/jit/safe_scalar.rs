@@ -445,6 +445,7 @@ enum Body {
 struct BlockFunction {
     blocks: Vec<Block>,
     poll_targets: Vec<u32>,
+    branch_accumulator: Option<Box<BranchAccumulator>>,
 }
 
 struct Block {
@@ -537,9 +538,11 @@ impl BlockFunction {
         }
         poll_targets.sort_unstable();
         poll_targets.dedup();
+        let branch_accumulator = BranchAccumulator::compile(&blocks).map(Box::new);
         Some(Self {
             blocks,
             poll_targets,
+            branch_accumulator,
         })
     }
 
@@ -548,6 +551,18 @@ impl BlockFunction {
         slots: &mut [i64; MAX_JIT_SLOTS],
         mut interrupted: impl FnMut() -> bool,
     ) -> Result<i64, u32> {
+        if let Some(accumulator) = self.branch_accumulator.as_deref() {
+            let [entry, _, _, _, _, _, exit] = self.blocks.as_slice() else {
+                unreachable!("validated accumulator blocks");
+            };
+            let BlockExit::Return(result) = exit.exit else {
+                unreachable!("validated accumulator return");
+            };
+            run_steps(&entry.steps, slots)?;
+            accumulator.execute(slots, interrupted)?;
+            run_steps(&exit.steps, slots)?;
+            return Ok(result.read(slots));
+        }
         let mut current = 0;
         let mut countdown = JIT_POLL_INTERVAL;
         loop {
@@ -794,6 +809,11 @@ impl Function {
     #[cfg(test)]
     pub(super) fn uses_blocks(&self) -> bool {
         matches!(self.body, Body::Blocks(_))
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses_branch_accumulator(&self) -> bool {
+        matches!(&self.body, Body::Blocks(code) if code.branch_accumulator.is_some())
     }
 
     pub(super) fn execute(
@@ -1186,6 +1206,213 @@ impl AccumulatorLoop {
             if poll_taken_edge(&mut countdown, &mut interrupted) {
                 self.write_back(slots, sum, index, true);
                 return Err(header);
+            }
+        }
+    }
+}
+
+/// Counted scalar loops that add or subtract the index according to a mask
+/// keep both live values and the condition temporaries in Rust locals.
+struct BranchAccumulator {
+    index: usize,
+    sum: usize,
+    mask: Word,
+    expected: Word,
+    limit: Word,
+    masked_slot: usize,
+    selected_slot: usize,
+    bound_slot: usize,
+    on_match: (Arithmetic, u32),
+    on_mismatch: (Arithmetic, u32),
+    increment_ip: u32,
+    header_ip: u32,
+}
+
+struct BranchValues {
+    index: i64,
+    sum: i64,
+    masked: i64,
+    selected: bool,
+}
+
+impl BranchAccumulator {
+    fn compile(blocks: &[Block]) -> Option<Self> {
+        let [entry, predicate, first, second, increment, bound, exit] = blocks else {
+            return None;
+        };
+        if !matches!(entry.exit, BlockExit::Jump(5))
+            || !matches!(increment.exit, BlockExit::Jump(5))
+            || !matches!(exit.exit, BlockExit::Return(_))
+        {
+            return None;
+        }
+        let [
+            Step::Update {
+                target: index,
+                result: None,
+                operator: Arithmetic::Add,
+                right: Word::Literal(1),
+                resume_ip: increment_ip,
+                ..
+            },
+        ] = increment.steps.as_slice()
+        else {
+            return None;
+        };
+        let [
+            Step::Compare {
+                target: bound_slot,
+                condition: Comparison::Less,
+                left: Word::Slot(checked_index),
+                right: limit,
+            },
+        ] = bound.steps.as_slice()
+        else {
+            return None;
+        };
+        if checked_index != index
+            || !matches!(
+                bound.exit,
+                BlockExit::Branch {
+                    condition: Word::Slot(slot),
+                    when_zero: 6,
+                    otherwise: 1,
+                } if slot == *bound_slot
+            )
+        {
+            return None;
+        }
+        let [
+            Step::Calculate {
+                target: masked_slot,
+                operator: Arithmetic::BitAnd,
+                left: Word::Slot(masked_index),
+                right: mask,
+                ..
+            },
+            Step::Compare {
+                target: selected_slot,
+                condition: Comparison::Equal,
+                left: Word::Slot(compared_slot),
+                right: expected,
+            },
+        ] = predicate.steps.as_slice()
+        else {
+            return None;
+        };
+        if masked_index != index || compared_slot != masked_slot {
+            return None;
+        }
+        let (on_match, on_mismatch) = match predicate.exit {
+            BlockExit::Branch {
+                condition: Word::Slot(slot),
+                when_zero: 3,
+                otherwise: 2,
+            } if slot == *selected_slot => (first, second),
+            BlockExit::Branch {
+                condition: Word::Slot(slot),
+                when_zero: 2,
+                otherwise: 3,
+            } if slot == *selected_slot => (second, first),
+            _ => return None,
+        };
+        let change = |arm: &Block| {
+            let [
+                Step::Update {
+                    target,
+                    result: None,
+                    operator: operator @ (Arithmetic::Add | Arithmetic::Subtract),
+                    right: Word::Slot(rhs),
+                    resume_ip,
+                    ..
+                },
+            ] = arm.steps.as_slice()
+            else {
+                return None;
+            };
+            (*rhs == *index && matches!(arm.exit, BlockExit::Jump(4)))
+                .then_some((*target, (*operator, *resume_ip)))
+        };
+        let (sum, on_match) = change(on_match)?;
+        let (other_sum, on_mismatch) = change(on_mismatch)?;
+        let written = [*index, sum, *masked_slot, *selected_slot, *bound_slot].map(Some);
+        if sum != other_sum
+            || ![mask, expected, limit]
+                .into_iter()
+                .all(|&input| stable_slot_writes(&written, input))
+        {
+            return None;
+        }
+        Some(Self {
+            index: *index,
+            sum,
+            mask: *mask,
+            expected: *expected,
+            limit: *limit,
+            masked_slot: *masked_slot,
+            selected_slot: *selected_slot,
+            bound_slot: *bound_slot,
+            on_match,
+            on_mismatch,
+            increment_ip: *increment_ip,
+            header_ip: predicate.start_ip,
+        })
+    }
+
+    fn write_back(&self, slots: &mut [i64; MAX_JIT_SLOTS], values: BranchValues, continuing: bool) {
+        slots[self.index] = values.index;
+        slots[self.sum] = values.sum;
+        slots[self.masked_slot] = values.masked;
+        slots[self.selected_slot] = i64::from(values.selected);
+        slots[self.bound_slot] = i64::from(continuing);
+    }
+
+    fn execute(
+        &self,
+        slots: &mut [i64; MAX_JIT_SLOTS],
+        mut interrupted: impl FnMut() -> bool,
+    ) -> Result<(), u32> {
+        let limit = self.limit.read(slots);
+        let index = slots[self.index];
+        if index >= limit {
+            slots[self.bound_slot] = 0;
+            return Ok(());
+        }
+        let mask = self.mask.read(slots);
+        let expected = self.expected.read(slots);
+        let mut values = BranchValues {
+            index,
+            sum: slots[self.sum],
+            masked: 0,
+            selected: false,
+        };
+        // The initial condition already took one backward edge.
+        let mut countdown = JIT_POLL_INTERVAL - 1;
+        loop {
+            values.masked = values.index & mask;
+            values.selected = values.masked == expected;
+            let (operator, ip) = if values.selected {
+                self.on_match
+            } else {
+                self.on_mismatch
+            };
+            let Some(sum) = operator.apply(values.sum, values.index) else {
+                self.write_back(slots, values, true);
+                return Err(ip);
+            };
+            values.sum = sum;
+            let Some(index) = values.index.checked_add(1) else {
+                self.write_back(slots, values, true);
+                return Err(self.increment_ip);
+            };
+            values.index = index;
+            if values.index >= limit {
+                self.write_back(slots, values, false);
+                return Ok(());
+            }
+            if poll_taken_edge(&mut countdown, &mut interrupted) {
+                self.write_back(slots, values, true);
+                return Err(self.header_ip);
             }
         }
     }
