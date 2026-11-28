@@ -5975,6 +5975,25 @@ comparisons and 284 warm HTTP comparisons. macOS passes 1,160 CLI cases
 and the three multi-worker cache tests. Linux passes both OOM pins and
 the native extension, symbol index and preload tests.
 
+Checkpoints 107–111 cover integer shifts and remainder, strict mixed
+scalar comparisons, and inline scalar calls. Checked self-recursion
+uses owned frames, with a depth bound and an interrupt poll at each
+entry. A guard failure restarts the PHP call with its original inputs.
+An inlined method's provisional property write is visible to later reads
+in that method. The executor commits it after the guards have passed.
+The overflow regression produces the reference's final value of 216.
+The earlier native executor produced 217 because replay repeated the
+write.
+
+macOS passes all 385 optimized heap-shadow tests, 1,165 CLI comparisons,
+50 both-mode focused comparisons, 284 warm HTTP responses, both timeout
+checks and all three multi-worker cache tests. A separate shared-cache
+run matches all 34 reference responses. For the recursive Fibonacci
+fixture at input 24, seven interleaved samples give medians of 0.320 ms
+for native JIT, 7.063 ms for checked frames and 35.313 ms for the VM.
+Each run produces the reference checksum. The measured recursion cost
+remains an optimization target.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
