@@ -1621,6 +1621,43 @@ mod tests {
     }
 
     #[test]
+    fn checked_read_only_method_inline_binds_each_receiver_and_replays_overflow() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_read_only_methods.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let function = vm
+                    .functions
+                    .get(b"checked_inline_method_loop".as_slice())
+                    .unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let [entry] = state.loops.as_slice() else {
+                    panic!("expected one OSR loop");
+                };
+                let LoopJitState::Compiled(compiled) = &entry.state else {
+                    panic!("method inlining did not compile");
+                };
+                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
+                    panic!("expected checked method caller");
+                };
+                assert!(code.uses_inlines() && compiled.uses_objects);
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert_eq!(stats.loop_osr_entries, 3);
+                assert!(stats.deopts >= 1);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn integer_whole_function_counter_preserves_entry_and_overflow() {
         let source =
             include_bytes!("../../../../tests/cases/jit/checked_integer_function_counter.php");

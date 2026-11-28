@@ -8,9 +8,9 @@ use super::{
     JIT_POLL_INTERVAL, JitCtx, JitIterBuf, MAX_JIT_SLOTS, ScalarTy, ValTy,
     analyze::{
         AssocAccess, BuiltinArg, BuiltinIntrinsicKind, BuiltinIntrinsicSite, FuncPlan,
-        InlinedFuncSite, LoopPlan, PropAccess,
+        InlinedFuncSite, InlinedMethodSite, LoopPlan, PropAccess,
     },
-    array_owner, helpers, safe_string, string_owner,
+    array_owner, helpers, object_owner, safe_string, string_owner,
 };
 use crate::compile::expr::CAST_DOUBLE;
 use crate::opcode::{OpArray, Opcode, Operand};
@@ -56,6 +56,7 @@ struct Slots<'a> {
     index: &'a HashMap<u32, usize>,
     builtins: &'a [BuiltinIntrinsicSite],
     inlined: &'a [InlinedFuncSite],
+    methods: &'a [InlinedMethodSite],
     assoc_accesses: &'a HashMap<usize, AssocAccess>,
     prop_accesses: &'a HashMap<usize, PropAccess>,
     fe_iter_index: &'a HashMap<u32, usize>,
@@ -485,8 +486,17 @@ fn paired_data(oa: &OpArray, ips: &mut impl Iterator<Item = usize>, ip: usize) -
 }
 
 struct InlineCall {
-    function: Function,
+    body: InlineBody,
     args: Vec<Word>,
+}
+
+enum InlineBody {
+    Function(Function),
+    Method {
+        receiver: Word,
+        class_slot: u8,
+        path: ReturnPath,
+    },
 }
 
 impl InlineCall {
@@ -514,17 +524,93 @@ impl InlineCall {
             })
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
-            function: Function::compile(&site.callee_oa, &site.plan)?,
+            body: InlineBody::Function(Function::compile(&site.callee_oa, &site.plan)?),
             args,
         })
     }
 
-    fn execute(&self, slots: &[i64; MAX_JIT_SLOTS], ctx: &mut JitCtx) -> Result<i64, u32> {
+    fn compile_method(oa: &OpArray, slots: Slots<'_>, site: &InlinedMethodSite) -> Option<Self> {
+        if site.ret_widen_float
+            || site.prop_accesses.keys().any(|&ip| {
+                !site
+                    .m_oa
+                    .ops
+                    .get(ip)
+                    .is_some_and(|op| op.code == Opcode::FetchObjR)
+            })
+        {
+            return None;
+        }
+        let (receiver, ValTy::Obj(_)) = Word::typed(oa, slots, site.obj_op)? else {
+            return None;
+        };
+        let args = site
+            .arg_ops
+            .iter()
+            .enumerate()
+            .map(|(index, &(_, operand, ty))| {
+                if site.local_slots.get(index) != Some(&(index as u32, ty)) {
+                    return None;
+                }
+                Word::from_operand(oa, slots, operand, ValTy::Scalar(ty))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let types = site
+            .local_slots
+            .iter()
+            .map(|&(slot, ty)| (slot, ValTy::Scalar(ty)))
+            .collect::<Vec<_>>();
+        let method = &site.m_oa;
+        let ret = method.ops.iter().position(|op| op.code == Opcode::Return)?;
+        let reachable = (0..=ret).collect::<Vec<_>>();
+        let path = ReturnPath::compile(
+            method,
+            Slots {
+                types: &types,
+                index: &site.local_slot_index,
+                builtins: &[],
+                inlined: &[],
+                methods: &[],
+                assoc_accesses: &HashMap::new(),
+                prop_accesses: &site.prop_accesses,
+                fe_iter_index: &HashMap::new(),
+            },
+            &reachable,
+            ValTy::Scalar(site.ret_ty?),
+        )?;
+        Some(Self {
+            body: InlineBody::Method {
+                receiver,
+                class_slot: site.class_slot,
+                path,
+            },
+            args,
+        })
+    }
+
+    fn execute(&self, slots: &[i64; MAX_JIT_SLOTS], ctx: &mut JitCtx) -> Option<i64> {
         let mut local = [0; MAX_JIT_SLOTS];
         for (target, argument) in local.iter_mut().zip(&self.args) {
             *target = argument.read(slots);
         }
-        self.function.execute(&mut local, ctx, || false)
+        match &self.body {
+            InlineBody::Function(function) => function.execute(&mut local, ctx, || false).ok(),
+            InlineBody::Method {
+                receiver,
+                class_slot,
+                path,
+            } => {
+                let word = receiver.read(slots);
+                let class = *ctx.class_ids.get(usize::from(*class_slot))?;
+                if object_owner::with(word, |object| object.ce.id == class) != Some(true) {
+                    return None;
+                }
+                let previous = std::mem::replace(&mut ctx.this_word, word);
+                let result = path.execute(&mut local, ctx, &[]).ok();
+                ctx.this_word = previous;
+                result
+            }
+        }
     }
 }
 
@@ -667,6 +753,26 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
     let mut ips = ips.iter().copied();
     while let Some(ip) = ips.next() {
         let op = oa.ops.get(ip)?;
+        if op.code == Opcode::InitMethodCall {
+            let (index, call) = slots
+                .methods
+                .iter()
+                .enumerate()
+                .find(|(_, site)| site.init_ip == ip)?;
+            let result = direct_call_result(
+                oa,
+                &mut ips,
+                ip,
+                call.do_fcall_ip,
+                call.arg_ops.iter().map(|arg| arg.0),
+            )?;
+            steps.push(Step::Inline {
+                target: slots.find(result, ValTy::Scalar(call.ret_ty?))?,
+                index: slots.inlined.len().checked_add(index)?,
+                resume_ip: u32::try_from(ip).ok()?,
+            });
+            continue;
+        }
         if matches!(op.code, Opcode::InitFcallByName | Opcode::InitNsFcallByName) {
             let resume_ip = u32::try_from(ip).ok()?;
             if let Some(call) = slots.builtins.iter().find(|site| site.init_ip == ip) {
@@ -1421,6 +1527,7 @@ impl Function {
             index: &plan.slot_index,
             builtins: &plan.builtin_intrinsics,
             inlined: &plan.inlined_funcs,
+            methods: &[],
             assoc_accesses: &plan.assoc_accesses,
             prop_accesses: &plan.prop_accesses,
             fe_iter_index: &plan.fe_iter_index,
@@ -1689,7 +1796,7 @@ fn run_steps(
                 resume_ip,
             } => {
                 let helper = inlined.get(index).ok_or(resume_ip)?;
-                slots[target] = helper.execute(slots, ctx).map_err(|_| resume_ip)?;
+                slots[target] = helper.execute(slots, ctx).ok_or(resume_ip)?;
             }
             Step::CountArray {
                 target,
@@ -2305,7 +2412,6 @@ impl Loop {
                 .iter()
                 .any(|&(ip, _)| ip as usize <= plan.backedge_ip)
             || plan.fe_iters.iter().any(|iter| iter.arr_php_slot.is_some())
-            || !plan.inlined_methods.is_empty()
             || !plan.inlined_oas.is_empty()
             || plan.total_str_bufs != 0
         {
@@ -2316,6 +2422,7 @@ impl Loop {
             index: &plan.slot_index,
             builtins: &plan.builtin_intrinsics,
             inlined: &plan.inlined_funcs,
+            methods: &plan.inlined_methods,
             assoc_accesses: &plan.assoc_accesses,
             prop_accesses: &plan.prop_accesses,
             fe_iter_index: &plan.fe_iter_index,
@@ -2326,11 +2433,14 @@ impl Loop {
                 BlockFunction::compile(oa, slots, &plan.reachable, None, &plan.exits)
                     .map(LoopBody::Blocks)
             })?;
-        let inlined = plan
+        let mut inlined = plan
             .inlined_funcs
             .iter()
             .map(|site| InlineCall::compile(oa, slots, site))
             .collect::<Option<Vec<_>>>()?;
+        for site in &plan.inlined_methods {
+            inlined.push(InlineCall::compile_method(oa, slots, site)?);
+        }
         Some(Self { body, inlined })
     }
 
