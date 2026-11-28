@@ -5994,6 +5994,18 @@ for native JIT, 7.063 ms for checked frames and 35.313 ms for the VM.
 Each run produces the reference checksum. The measured recursion cost
 remains an optimization target.
 
+Checkpoints 112–114 cover checked assignment, append, interpolation,
+casts and binary concatenation. String writes use execution-local
+buffers. Concatenation resolves both operands before changing the
+destination, so a conversion guard leaves the original inputs available
+when PHP resumes the opcode. The fixtures include embedded NUL bytes,
+self-append, copy-on-write and NaN conversion diagnostics.
+
+The macOS release passes 1,168 CLI comparisons, 53 both-mode focused
+comparisons, both timeout checks, 284 warm HTTP responses and all three
+multi-worker cache tests. All 388 optimized heap-shadow tests pass.
+The default and reduced-provider builds produce no warnings.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
