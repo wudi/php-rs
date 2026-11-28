@@ -274,6 +274,123 @@ enum Body {
         otherwise: ReturnPath,
     },
     Counted(CountedFunction),
+    Forward(ForwardFunction),
+}
+
+struct ForwardFunction {
+    blocks: Vec<ForwardBlock>,
+}
+
+struct ForwardBlock {
+    steps: Vec<Step>,
+    exit: ForwardExit,
+}
+
+enum ForwardExit {
+    Return(Word),
+    Jump(usize),
+    Branch {
+        condition: Word,
+        when_zero: usize,
+        otherwise: usize,
+    },
+}
+
+impl ForwardFunction {
+    fn compile(oa: &OpArray, slots: Slots<'_>, reachable: &[usize]) -> Option<Self> {
+        let mut starts = vec![*reachable.first()?];
+        for (offset, &ip) in reachable.iter().enumerate() {
+            let op = oa.ops.get(ip)?;
+            match op.code {
+                Opcode::Jmp | Opcode::JmpZ | Opcode::JmpNz => {
+                    let target = op.jmp as usize;
+                    if target <= ip {
+                        return None;
+                    }
+                    starts.push(target);
+                    if op.code != Opcode::Jmp {
+                        starts.push(ip.checked_add(1)?);
+                    }
+                }
+                Opcode::Return => {}
+                _ => continue,
+            }
+            if let Some(&next) = reachable.get(offset + 1) {
+                starts.push(next);
+            }
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        let block_at = |ip| starts.binary_search(&ip).ok();
+        let mut blocks = Vec::with_capacity(starts.len());
+        for (index, &start) in starts.iter().enumerate() {
+            let first = reachable.binary_search(&start).ok()?;
+            let end = match starts.get(index + 1) {
+                Some(next) => reachable.binary_search(next).ok()?,
+                None => reachable.len(),
+            };
+            let ips = reachable.get(first..end)?;
+            let (&tail, body) = ips.split_last()?;
+            if !ips.iter().copied().eq(start..=tail) {
+                return None;
+            }
+            let op = oa.ops.get(tail)?;
+            let (body, exit) = match op.code {
+                Opcode::Return => (
+                    body,
+                    ForwardExit::Return(Word::from_operand(oa, slots, op.op1, INTEGER)?),
+                ),
+                Opcode::Jmp => (body, ForwardExit::Jump(block_at(op.jmp as usize)?)),
+                Opcode::JmpZ | Opcode::JmpNz => {
+                    let condition = Word::from_operand(oa, slots, op.op1, BOOLEAN)?;
+                    let target = block_at(op.jmp as usize)?;
+                    let fallthrough = block_at(tail.checked_add(1)?)?;
+                    let (when_zero, otherwise) = if op.code == Opcode::JmpZ {
+                        (target, fallthrough)
+                    } else {
+                        (fallthrough, target)
+                    };
+                    (
+                        body,
+                        ForwardExit::Branch {
+                            condition,
+                            when_zero,
+                            otherwise,
+                        },
+                    )
+                }
+                _ => (ips, ForwardExit::Jump(block_at(tail.checked_add(1)?)?)),
+            };
+            blocks.push(ForwardBlock {
+                steps: steps(oa, slots, body)?,
+                exit,
+            });
+        }
+        Some(Self { blocks })
+    }
+
+    fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<i64, u32> {
+        let mut next = 0;
+        loop {
+            let block = &self.blocks[next];
+            run_steps(&block.steps, slots)?;
+            next = match block.exit {
+                ForwardExit::Return(word) => return Ok(word.read(slots)),
+                ForwardExit::Jump(target) => target,
+                ForwardExit::Branch {
+                    condition,
+                    when_zero,
+                    otherwise,
+                } => {
+                    if condition.read(slots) == 0 {
+                        when_zero
+                    } else {
+                        otherwise
+                    }
+                }
+            };
+        }
+    }
 }
 
 /// A straight prologue and return path around one canonical for loop.
@@ -369,19 +486,21 @@ impl Function {
         if reachable.first() != Some(&0) {
             return None;
         }
+        let body = Self::compile_simple(oa, slots, reachable)
+            .or_else(|| ForwardFunction::compile(oa, slots, reachable).map(Body::Forward))?;
+        Some(Self { body })
+    }
+
+    fn compile_simple(oa: &OpArray, slots: Slots<'_>, reachable: &[usize]) -> Option<Body> {
         let branch = reachable.iter().enumerate().find_map(|(index, &ip)| {
             let op = oa.ops.get(ip)?;
             matches!(op.code, Opcode::Jmp | Opcode::JmpZ | Opcode::JmpNz).then_some((index, ip, op))
         });
         let Some((branch_index, branch_ip, branch)) = branch else {
-            return Some(Self {
-                body: Body::Straight(ReturnPath::compile(oa, slots, reachable)?),
-            });
+            return ReturnPath::compile(oa, slots, reachable).map(Body::Straight);
         };
         if branch.code == Opcode::Jmp {
-            return Some(Self {
-                body: Body::Counted(CountedFunction::compile(oa, slots, reachable, branch_ip)?),
-            });
+            return CountedFunction::compile(oa, slots, reachable, branch_ip).map(Body::Counted);
         }
         // Admit one forward branch whose two linear paths both return. The
         // unreachable instructions between them do not enter either path.
@@ -404,13 +523,11 @@ impl Function {
             (fallthrough, target)
         };
         let condition = Word::from_operand(oa, slots, branch.op1, BOOLEAN)?;
-        Some(Self {
-            body: Body::Split {
-                prefix,
-                condition,
-                when_zero,
-                otherwise,
-            },
+        Some(Body::Split {
+            prefix,
+            condition,
+            when_zero,
+            otherwise,
         })
     }
 
@@ -445,6 +562,11 @@ impl Function {
                     }
                 }
             }
+            Body::Forward(forward) => {
+                for block in &forward.blocks {
+                    collect(&block.steps);
+                }
+            }
         }
         masks
     }
@@ -452,6 +574,11 @@ impl Function {
     #[cfg(test)]
     pub(super) fn uses_counted_loop(&self) -> bool {
         matches!(self.body, Body::Counted(_))
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses_forward_blocks(&self) -> bool {
+        matches!(self.body, Body::Forward(_))
     }
 
     pub(super) fn execute(
@@ -475,6 +602,7 @@ impl Function {
                 }
             }
             Body::Counted(counted) => counted.execute(slots, interrupted),
+            Body::Forward(forward) => forward.execute(slots),
         }
     }
 }

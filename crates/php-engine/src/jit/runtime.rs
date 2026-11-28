@@ -985,6 +985,38 @@ mod tests {
     }
 
     #[test]
+    fn integer_forward_blocks_keep_branch_locals_on_overflow() {
+        let source =
+            include_bytes!("../../../../tests/cases/jit/checked_integer_forward_blocks.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let function = vm.functions.get(b"forward_math".as_slice()).unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let FuncJitState::Compiled(code) = &state.func else {
+                    panic!("forward integer function did not compile");
+                };
+                let super::FunctionEntry::IntegerLeaf(code) = &code.entry else {
+                    panic!("expected checked function code");
+                };
+                assert!(code.uses_forward_blocks());
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert_eq!(stats.loop_osr_entries, 0);
+                assert_eq!(stats.deopts, 2);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn integer_whole_function_counter_preserves_entry_and_overflow() {
         let source =
             include_bytes!("../../../../tests/cases/jit/checked_integer_function_counter.php");
