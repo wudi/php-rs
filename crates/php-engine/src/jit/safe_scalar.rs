@@ -3633,7 +3633,6 @@ impl Loop {
                 .exits
                 .iter()
                 .any(|&(ip, _)| ip as usize <= plan.backedge_ip)
-            || plan.fe_iters.iter().any(|iter| iter.arr_php_slot.is_some())
         {
             return None;
         }

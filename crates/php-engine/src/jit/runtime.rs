@@ -1778,6 +1778,35 @@ mod tests {
     }
 
     #[test]
+    fn checked_outer_osr_creates_and_frees_inner_foreach_snapshots() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_nested_foreach_osr.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let function = vm
+                    .functions
+                    .get(b"checked_nested_total".as_slice())
+                    .unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                assert!(state.loops.iter().any(|entry| {
+                    matches!(&entry.state, LoopJitState::Compiled(compiled)
+                        if compiled.fe_iters.iter().any(|iter| iter.arr_php_slot.is_some()))
+                }));
+                assert!(vm.jit_runtime.as_ref().unwrap().stats.deopts > 0);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn checked_string_queries_use_current_owned_bytes_and_replay_the_call() {
         let source = include_bytes!("../../../../tests/cases/jit/checked_string_queries.php");
         let execute = |enabled| {
