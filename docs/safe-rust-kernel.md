@@ -5404,6 +5404,25 @@ and 284 HTTP comparisons.
 Linux passes the same 12 focused cases, exact normal heap trace and 284
 HTTP comparisons with the optimized build.
 
+Checkpoint 77 owns the decoder's insertion-ordered reference table and the
+copied input buffer used by its multi-value entry point. The reference table
+keeps its original field width and its index, invalidation and release rules.
+
+The no-allocator-hook phase comparison restores 69632 bytes of unserialize
+peak usage. On the 5000-integer sample, the normal peak delta is 846396 bytes;
+the experimental delta rises from 698700 to 768332 bytes. Its remaining
+peak gap is 78064 bytes. The encoder figures and all ten finite differential
+cases remain unchanged. The normal allocator registration is restored.
+
+The normal macOS heap trace is unchanged. All 12 focused comparisons match
+PHP in both modes. The 169 pinned PHPT verdicts remain identical (168 passed,
+one skipped). Seven alternating JIT-disabled trials of 300 decodes of 4096
+integers measure median times of 210.069 → 216.242 ms (+2.9%).
+macOS passes 350 heap-shadow tests, formatting, 1140 CLI differential
+cases and 284 HTTP comparisons.
+Linux passes the same 12 optimized comparisons, exact normal heap trace
+and 284 HTTP comparisons.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation

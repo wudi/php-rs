@@ -21,6 +21,7 @@ use crate::class::{ClassEntry, cflags};
 use crate::func::BuiltinFn;
 use crate::object::{SLOT_RO_INIT, ZObj, oflags};
 use crate::vm::Vm;
+use crate::vm::call_buffer::FrameControlBuffer;
 use crate::vm::fmt;
 use crate::vm::objects::{mangle_prop_name, unmangle};
 use crate::zval::{ZRef, ZStr, Zval};
@@ -607,7 +608,7 @@ pub fn ser_value(vm: &mut Vm, buf: &mut Vec<u8>, v: &Zval) {
 /// (`PHP_VAR_UNSERIALIZE_INIT` .. `DESTROY`), as SPL's `unserialize()` does.
 pub struct SeqUnser {
     st: Rc<RefCell<UnserState>>,
-    buf: Vec<u8>,
+    buf: ByteBuffer,
     p: usize,
 }
 
@@ -616,7 +617,7 @@ impl SeqUnser {
         let st = unser_init(vm);
         SeqUnser {
             st,
-            buf: data.to_vec(),
+            buf: ByteBuffer::from_slice(data),
             p: 0,
         }
     }
@@ -710,7 +711,7 @@ enum Delayed {
 
 pub struct UnserState {
     /// var_hash entries (`None` = invalidated after a failed nested call)
-    entries: Vec<Option<ZRef>>,
+    entries: FrameControlBuffer<Option<ZRef>>,
     /// internal cells (pointer identity)
     cells: HashSet<usize>,
     /// cells that `R:` turned into real references
@@ -736,7 +737,7 @@ fn unser_init(vm: &mut Vm) -> Rc<RefCell<UnserState>> {
     let e = &mut vm.ext;
     if e.serialize_lock > 0 || e.unser_level == 0 {
         let d = Rc::new(RefCell::new(UnserState {
-            entries: Vec::new(),
+            entries: FrameControlBuffer::new(),
             cells: HashSet::new(),
             real: HashSet::new(),
             created: HashSet::new(),
