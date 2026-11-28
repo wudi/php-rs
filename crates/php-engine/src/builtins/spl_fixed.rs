@@ -13,13 +13,14 @@ use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::array::{Key, ZArray};
 use crate::class::ClassEntry;
 use crate::object::{Extra, ZObj};
+use crate::value_buffer::ValueBuffer;
 use crate::vm::Vm;
 use crate::zval::Zval;
 
 pub(crate) struct FixedData {
     /// `array->elements`; `len()` is `array->size` outside a resize, and the
     /// new size while one runs (its destructors see the target size)
-    pub(crate) elems: Vec<Zval>,
+    pub(crate) elems: ValueBuffer,
     /// `cached_resize >= 0`: a resize is running, remember the last request
     cached: Option<i64>,
 }
@@ -35,7 +36,7 @@ impl FixedData {
 
 fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(FixedData {
-        elems: Vec::new(),
+        elems: ValueBuffer::new(),
         cached: None,
     }))
 }
@@ -271,7 +272,7 @@ pub(crate) fn object_properties(o: &ZObj, for_debug: bool, object_vars: bool) ->
         ZArray::new()
     } else {
         let elems = with_fixed(o, |d| d.elems.clone()).unwrap_or_default();
-        ZArray::from_list(elems)
+        ZArray::from_owned_list(elems.into_values())
     };
     for (k, v) in own_props(o).iter() {
         let k = match &*k {
@@ -343,7 +344,9 @@ fn to_array(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         return Zval::Arr(ArrayHandle::new(ZArray::new()));
     };
     let elems = with_fixed(&o, |d| d.elems.clone()).unwrap_or_default();
-    Zval::Arr(ArrayHandle::new(ZArray::from_list(elems)))
+    Zval::Arr(ArrayHandle::new(ZArray::from_owned_list(
+        elems.into_values(),
+    )))
 }
 
 fn from_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -353,7 +356,7 @@ fn from_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // `bool $preserveKeys = true`
     let preserve = !has_arg(args, 1) || crate::vm::ops::truthy(&arg(args, 1));
     let n = data.len();
-    let mut elems: Vec<Zval> = Vec::new();
+    let mut elems = ValueBuffer::new();
     if n > 0 && preserve {
         if data.is_packed() {
             elems.resize(data.used(), Zval::Null);
@@ -386,7 +389,7 @@ fn from_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
     } else if n > 0 {
-        elems = data.map_entries(|_, v| v.deref());
+        elems = ValueBuffer::from_values(data.map_entries_owned(|_, v| v.deref()));
     }
     let Some(arr) = vm
         .find_class(b"splfixedarray")
@@ -461,7 +464,7 @@ fn get_iterator(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     };
     let it = vm.instantiate_raw(&ce);
     super::spl_array::with_data(&it, |d| {
-        d.storage = ArrayHandle::new(ZArray::from_list(elems))
+        d.storage = ArrayHandle::new(ZArray::from_owned_list(elems.into_values()))
     });
     Zval::Obj(it)
 }
@@ -471,7 +474,7 @@ fn php_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         return Zval::Arr(ArrayHandle::new(ZArray::new()));
     };
     let elems = with_fixed(&o, |d| d.elems.clone()).unwrap_or_default();
-    let mut a = ZArray::from_list(elems);
+    let mut a = ZArray::from_owned_list(elems.into_values());
     // members are string keys only (`ZEND_HASH_FOREACH_STR_KEY_VAL_IND`)
     for (k, v) in own_props(&o).iter() {
         if let Key::Str(s) = &*k {
@@ -493,7 +496,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if with_fixed(&o, |d| !d.elems.is_empty() || d.cached.is_some()).unwrap_or(true) {
         return Zval::Null;
     }
-    let mut elems: Vec<Zval> = Vec::new();
+    let mut elems = ValueBuffer::new();
     let mut members = ZArray::new();
     for (k, v) in data.iter() {
         match &*k {
@@ -521,8 +524,10 @@ fn wakeup(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let dynamic = o.dyn_props.borrow();
     let count =
         props.iter().filter(|v| !v.is_undef()).count() + dynamic.as_ref().map_or(0, |d| d.len());
-    let mut elems = Vec::with_capacity(count);
-    elems.extend(props.iter().filter(|v| !v.is_undef()).cloned());
+    let mut elems = ValueBuffer::with_capacity(count);
+    for value in props.iter().filter(|v| !v.is_undef()) {
+        elems.push(value.clone());
+    }
     if let Some(dynamic) = dynamic.as_ref() {
         dynamic.for_each_entry(|_, value| elems.push(value.clone()));
     }

@@ -147,6 +147,10 @@ impl ValueBuffer {
         }
     }
 
+    pub(crate) fn split_off(&mut self, at: usize) -> ArgumentValues {
+        self.values_mut().split_off(at)
+    }
+
     /// Move the exact buffer and its lease; only excluded metadata is freed.
     pub fn into_values(mut self) -> ArgumentValues {
         let Some(mut descriptor) = self.values.take() else {

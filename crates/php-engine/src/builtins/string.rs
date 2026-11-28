@@ -1041,7 +1041,7 @@ fn implode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             _ => None,
         },
     );
-    let mut out = Vec::with_capacity(capacity.unwrap_or(0));
+    let mut out = ByteBuffer::with_capacity(capacity.unwrap_or(0));
     for (i, v) in arr.values().enumerate() {
         if i > 0 {
             out.extend_from_slice(&sep);
@@ -1052,7 +1052,7 @@ fn implode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             None => return Zval::Null,
         }
     }
-    zs(out)
+    Zval::Str(ZStr::from_buffer(out))
 }
 
 fn isheb(c: u8) -> bool {
@@ -2298,7 +2298,7 @@ fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
     }
-    let one = |sv: &[u8], rv: &[u8], st: i64, ln: Option<i64>| -> Vec<u8> {
+    let one = |sv: &[u8], rv: &[u8], st: i64, ln: Option<i64>| -> ByteBuffer {
         // Zend clamps the offset to [0, len] and then the length so that
         // offset + length never exceeds len (unlike substr(), which only
         // clamps the end).
@@ -2313,7 +2313,7 @@ fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
             l = (slen - f).saturating_add(l).max(0);
         }
         let (a, e) = (f as usize, f.saturating_add(l).min(slen) as usize);
-        let mut out = sv[..a].to_vec();
+        let mut out = ByteBuffer::from_slice(&sv[..a]);
         out.extend_from_slice(rv);
         out.extend_from_slice(&sv[e..]);
         out
@@ -2352,7 +2352,10 @@ fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 };
                 let st = get_i(&start, i, Some(0)).unwrap_or(0);
                 let ln = get_i(&len, i, None);
-                out.set(k.clone(), zs(one(&sv, &rv, st, ln)));
+                out.set(
+                    k.clone(),
+                    Zval::Str(ZStr::from_buffer(one(&sv, &rv, st, ln))),
+                );
             }
             Zval::arr(out)
         }
@@ -2372,7 +2375,7 @@ fn substr_replace(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
             } else {
                 get_i(&len, 0, None)
             };
-            zs(one(&sv, &rv, st, ln))
+            Zval::Str(ZStr::from_buffer(one(&sv, &rv, st, ln)))
         }
     }
 }
@@ -2430,7 +2433,7 @@ fn wordwrap(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let width = width.max(0) as usize;
     let t = text.as_bytes();
     let bk = brk.as_bytes();
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = ByteBuffer::new();
     let mut last_start = 0usize;
     let mut last_space = 0usize;
     let mut current = 0usize;
@@ -2463,7 +2466,7 @@ fn wordwrap(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if last_start < t.len() {
         out.extend_from_slice(&t[last_start..]);
     }
-    zs(out)
+    Zval::Str(ZStr::from_buffer(out))
 }
 
 fn chunk_split(vm: &mut Vm, args: &mut CallArgs) -> Zval {

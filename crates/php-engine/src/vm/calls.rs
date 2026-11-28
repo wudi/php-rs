@@ -1272,7 +1272,7 @@ impl Vm<'_> {
         let magic = call.magic_name.is_some();
         let mut next_pos = call.args.len();
         let mut seen_named = call.has_named;
-        let mut prepared = Vec::new();
+        let mut prepared = ArraySnapshot::new();
         for idx in 0..keys.len() {
             let name = match &keys[idx] {
                 Key::Int(_) => None,
@@ -1343,7 +1343,7 @@ impl Vm<'_> {
             return;
         }
         let v = self.rd(fi, op.op1);
-        let mut items: Vec<(Option<ZStr>, Zval)> = Vec::new();
+        let mut items = ArraySnapshot::new();
         let mut from_traversable = false;
         match &v {
             Zval::Arr(a) => {

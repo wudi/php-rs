@@ -5593,6 +5593,22 @@ and advance the original counter. Explicitly shared captures and first-class
 callable static tables agree in the same probe. This case is queued for a
 focused correction.
 
+Checkpoint 83 fixes that closure table copy. A real clone or rebind
+copies the value of a sole-owned reference and keeps references shared with
+other PHP values. A fake clone shares the source function's static table.
+The new differential case confirms independent clone/rebind counters and
+preserved shared captures in both modes, with interception on and off.
+
+The same checkpoint gives `SplFixedArray` its original-width value buffer,
+preserves detached-tail cleanup order, and transfers copied elements to
+packed arrays through the existing owner path. `implode`, `substr_replace`
+and `wordwrap` keep their result buffer allocation through string transfer.
+Both argument-unpack snapshots keep their original growth and value order.
+The six pinned OOM comparisons for these paths pass on optimized macOS with
+and without interception. The experimental build also retains the exact
+DOM, 13 URL/output and two-fatal shutdown comparisons. The ordinary
+source and executable are restored. All 353 macOS heap-shadow tests pass.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
