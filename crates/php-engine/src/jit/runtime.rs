@@ -1531,6 +1531,45 @@ mod tests {
     }
 
     #[test]
+    fn checked_scalar_operators_handle_shift_bounds_and_php_comparisons() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_integer_operators.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                for name in [
+                    b"checked_shift_left".as_slice(),
+                    b"checked_shift_right",
+                    b"checked_remainder",
+                    b"checked_mixed_identical",
+                    b"checked_float_identical",
+                    b"checked_mixed_order",
+                ] {
+                    let function = vm.functions.get(name).unwrap();
+                    let FuncBody::User(ops) = &function.body else {
+                        panic!("expected user opcodes");
+                    };
+                    let state = ops.jit.borrow();
+                    let FuncJitState::Compiled(compiled) = &state.func else {
+                        panic!("scalar operator function did not compile: {:?}", name);
+                    };
+                    assert!(
+                        matches!(&compiled.entry, super::FunctionEntry::ScalarLeaf(_)),
+                        "expected checked scalar operators: {:?}",
+                        name
+                    );
+                }
+                assert_eq!(vm.jit_runtime.as_ref().unwrap().stats.deopts, 3);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn integer_whole_function_counter_preserves_entry_and_overflow() {
         let source =
             include_bytes!("../../../../tests/cases/jit/checked_integer_function_counter.php");
@@ -2009,7 +2048,7 @@ var_dump($sum);
             std::fs::write(
                 dir.join("warm.php"),
                 br#"<?php
-function reload_code_owner($x) { return $x << 1; }
+function reload_code_owner($x) { return fmod($x, 7.0); }
 for ($i = 0; $i < 40; $i++) { reload_code_owner($i); }
 "#,
             )
@@ -2054,7 +2093,7 @@ for ($i = 0; $i < 40; $i++) { reload_code_owner($i); }
             vm.run_main_in_request(fixture.0.join("reuse.php").to_str().unwrap()),
             0
         );
-        assert_eq!(vm.take_output(), b"18\n");
+        assert_eq!(vm.take_output(), b"2\n");
         assert!(vm.jit_runtime.as_ref().unwrap().stats.func_entries > before);
         let jit = ops.jit.borrow();
         let FuncJitState::Compiled(current) = &jit.func else {

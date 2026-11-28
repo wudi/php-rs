@@ -81,6 +81,9 @@ enum Arithmetic {
     Add,
     Subtract,
     Multiply,
+    Remainder,
+    ShiftLeft,
+    ShiftRight,
     BitAnd,
     BitOr,
     BitXor,
@@ -114,6 +117,9 @@ impl Arithmetic {
             Opcode::Add => Some(Self::Add),
             Opcode::Sub => Some(Self::Subtract),
             Opcode::Mul => Some(Self::Multiply),
+            Opcode::Mod => Some(Self::Remainder),
+            Opcode::Sl => Some(Self::ShiftLeft),
+            Opcode::Sr => Some(Self::ShiftRight),
             Opcode::BwAnd => Some(Self::BitAnd),
             Opcode::BwOr => Some(Self::BitOr),
             Opcode::BwXor => Some(Self::BitXor),
@@ -127,6 +133,9 @@ impl Arithmetic {
             Self::Add
                 | Self::Subtract
                 | Self::Multiply
+                | Self::Remainder
+                | Self::ShiftLeft
+                | Self::ShiftRight
                 | Self::Float {
                     operator: FloatArithmetic::Divide,
                     ..
@@ -139,6 +148,23 @@ impl Arithmetic {
             Self::Add => left.checked_add(right),
             Self::Subtract => left.checked_sub(right),
             Self::Multiply => left.checked_mul(right),
+            Self::Remainder if right == -1 => Some(0),
+            Self::Remainder => left.checked_rem(right),
+            Self::ShiftLeft | Self::ShiftRight => {
+                let count = u64::try_from(right).ok()?;
+                if count >= u64::from(i64::BITS) {
+                    return Some(if matches!(self, Self::ShiftRight) && left < 0 {
+                        -1
+                    } else {
+                        0
+                    });
+                }
+                if matches!(self, Self::ShiftLeft) {
+                    Some(left << count)
+                } else {
+                    Some(left >> count)
+                }
+            }
             Self::BitAnd => Some(left & right),
             Self::BitOr => Some(left | right),
             Self::BitXor => Some(left ^ right),
@@ -201,24 +227,29 @@ enum Comparison {
     NotEqual,
     Less,
     LessOrEqual,
+    ThreeWay,
 }
 
 impl Comparison {
-    fn apply(self, left: i64, right: i64) -> bool {
+    fn apply(self, left: i64, right: i64) -> i64 {
         match self {
-            Self::Equal => left == right,
-            Self::NotEqual => left != right,
-            Self::Less => left < right,
-            Self::LessOrEqual => left <= right,
+            Self::Equal => i64::from(left == right),
+            Self::NotEqual => i64::from(left != right),
+            Self::Less => i64::from(left < right),
+            Self::LessOrEqual => i64::from(left <= right),
+            Self::ThreeWay => left.cmp(&right) as i64,
         }
     }
 
-    fn apply_float(self, left: f64, right: f64) -> bool {
+    fn apply_float(self, left: f64, right: f64) -> i64 {
         match self {
-            Self::Equal => left == right,
-            Self::NotEqual => left != right,
-            Self::Less => left < right,
-            Self::LessOrEqual => left <= right,
+            Self::Equal => i64::from(left == right),
+            Self::NotEqual => i64::from(left != right),
+            Self::Less => i64::from(left < right),
+            Self::LessOrEqual => i64::from(left <= right),
+            Self::ThreeWay if left == right => 0,
+            Self::ThreeWay if left < right => -1,
+            Self::ThreeWay => 1,
         }
     }
 }
@@ -663,9 +694,9 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     _ => return None,
                 }
             }
-            Opcode::VerifyReturnType => {
-                // The analysis verified the declared type. An unchanged
-                // scalar representation only needs to reach the destination.
+            Opcode::VerifyReturnType | Opcode::QmAssign | Opcode::CopyTmp => {
+                // The analysis verified the types. The unchanged scalar
+                // representation only needs to reach the destination.
                 let (source, ty) = read(op.op1)?;
                 if !ty.is_scalar() {
                     return None;
@@ -787,17 +818,44 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     resume_ip: u32::try_from(ip).ok()?,
                 }
             }
-            Opcode::IsEqual | Opcode::IsNotEqual | Opcode::IsSmaller | Opcode::IsSmallerOrEqual => {
-                let condition = match op.code {
-                    Opcode::IsEqual => Comparison::Equal,
-                    Opcode::IsNotEqual => Comparison::NotEqual,
-                    Opcode::IsSmaller => Comparison::Less,
-                    Opcode::IsSmallerOrEqual => Comparison::LessOrEqual,
-                    _ => return None,
-                };
-                let target = slots.find(op.result, BOOLEAN)?;
+            Opcode::IsEqual
+            | Opcode::IsNotEqual
+            | Opcode::IsIdentical
+            | Opcode::IsNotIdentical
+            | Opcode::IsSmaller
+            | Opcode::IsSmallerOrEqual
+            | Opcode::Spaceship => {
                 let (left, left_ty) = read(op.op1)?;
                 let (right, right_ty) = read(op.op2)?;
+                if !left_ty.is_scalar() || !right_ty.is_scalar() {
+                    return None;
+                }
+                let target = slots.find(
+                    op.result,
+                    if op.code == Opcode::Spaceship {
+                        INTEGER
+                    } else {
+                        BOOLEAN
+                    },
+                )?;
+                if matches!(op.code, Opcode::IsIdentical | Opcode::IsNotIdentical)
+                    && left_ty != right_ty
+                {
+                    steps.push(Step::Assign {
+                        target,
+                        result: None,
+                        source: Word::Literal(i64::from(op.code == Opcode::IsNotIdentical)),
+                    });
+                    continue;
+                }
+                let condition = match op.code {
+                    Opcode::IsEqual | Opcode::IsIdentical => Comparison::Equal,
+                    Opcode::IsNotEqual | Opcode::IsNotIdentical => Comparison::NotEqual,
+                    Opcode::IsSmaller => Comparison::Less,
+                    Opcode::IsSmallerOrEqual => Comparison::LessOrEqual,
+                    Opcode::Spaceship => Comparison::ThreeWay,
+                    _ => return None,
+                };
                 match (left_ty, right_ty) {
                     (INTEGER, INTEGER) | (BOOLEAN, BOOLEAN) => Step::Compare {
                         target,
@@ -1501,7 +1559,7 @@ fn run_steps(
                 left,
                 right,
             } => {
-                slots[target] = i64::from(condition.apply(left.read(slots), right.read(slots)));
+                slots[target] = condition.apply(left.read(slots), right.read(slots));
             }
             Step::CompareFloat {
                 target,
@@ -1509,10 +1567,10 @@ fn run_steps(
                 left: (left, left_encoding),
                 right: (right, right_encoding),
             } => {
-                slots[target] = i64::from(condition.apply_float(
+                slots[target] = condition.apply_float(
                     left_encoding.decode(left.read(slots)),
                     right_encoding.decode(right.read(slots)),
-                ));
+                );
             }
             Step::CastIntToFloat { target, value } => {
                 slots[target] = (value.read(slots) as f64).to_bits() as i64;
