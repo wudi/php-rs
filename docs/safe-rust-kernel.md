@@ -5865,6 +5865,24 @@ match under both builds. The other verdict changes involve the random
 constant, float conversion input, array sampling and string shuffling.
 This replay leaves existing reference mismatches and skips in place.
 
+Checkpoint 95 compiles the physical allocation observer only in Rust
+unit tests. The standard release uses explicit owner accounting, and its
+symbol table has no physical observer. The same release matches PHP for
+the original compilation hard limit at exit 137 and the ten prior OOM
+fixtures. macOS default and reduced-provider builds produce no warnings.
+All 368 optimized heap-shadow tests, 1,148 CLI tests, 284 warm HTTP
+responses, 33 both-mode JIT comparisons and 15 native extension, index
+and preload tests pass. The separate shared JIT cache check matches
+34 reference responses and records 32 hits across requests.
+
+The checked integer backend accepts functions with multiple forward
+branches. It restores valid locals at the original opcode when an
+arithmetic guard fails, as verified by the two overflowing paths in
+`checked_integer_forward_blocks.php`. For 200,000 dynamic calls to the
+branching function, seven interleaved samples give medians of 44.972 ms
+for the previous native backend, 50.206 ms for the checked backend and
+64.396 ms for the VM. All three produce the reference checksum.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
