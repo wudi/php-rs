@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use super::{
     JIT_POLL_INTERVAL, JitCtx, JitIterBuf, MAX_JIT_SLOTS, ScalarTy, ValTy,
     analyze::{
-        AssocAccess, BuiltinArg, BuiltinIntrinsicKind, BuiltinIntrinsicSite, FuncPlan, LoopPlan,
-        PropAccess,
+        AssocAccess, BuiltinArg, BuiltinIntrinsicKind, BuiltinIntrinsicSite, FuncPlan,
+        InlinedFuncSite, LoopPlan, PropAccess,
     },
     array_owner, helpers, safe_string, string_owner,
 };
@@ -55,6 +55,7 @@ struct Slots<'a> {
     types: &'a [(u32, ValTy)],
     index: &'a HashMap<u32, usize>,
     builtins: &'a [BuiltinIntrinsicSite],
+    inlined: &'a [InlinedFuncSite],
     assoc_accesses: &'a HashMap<usize, AssocAccess>,
     prop_accesses: &'a HashMap<usize, PropAccess>,
     fe_iter_index: &'a HashMap<u32, usize>,
@@ -483,6 +484,67 @@ fn paired_data(oa: &OpArray, ips: &mut impl Iterator<Item = usize>, ip: usize) -
     (data.code == Opcode::OpData && ips.next() == Some(data_ip)).then_some(data.op1)
 }
 
+struct InlineCall {
+    function: Function,
+    args: Vec<Word>,
+}
+
+impl InlineCall {
+    fn compile(oa: &OpArray, slots: Slots<'_>, site: &InlinedFuncSite) -> Option<Self> {
+        // The analyzer admits only acyclic helpers with no backward edges.
+        // Restrict the compiled helper to scalar state so retrying it at its
+        // original call cannot replay any side effect.
+        if site.plan.uses_objects
+            || site.plan.this_class_id.is_some()
+            || !site.plan.fe_iters.is_empty()
+            || !site.plan.inlined_funcs.is_empty()
+            || !site.plan.ret_ty?.is_scalar()
+            || site.plan.slots.iter().any(|&(_, ty)| !ty.is_scalar())
+        {
+            return None;
+        }
+        let args = site
+            .arg_ops
+            .iter()
+            .map(|&(_, operand, ty)| {
+                if !ty.is_scalar() {
+                    return None;
+                }
+                Word::from_operand(oa, slots, operand, ty)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            function: Function::compile(&site.callee_oa, &site.plan)?,
+            args,
+        })
+    }
+
+    fn execute(&self, slots: &[i64; MAX_JIT_SLOTS], ctx: &mut JitCtx) -> Result<i64, u32> {
+        let mut local = [0; MAX_JIT_SLOTS];
+        for (target, argument) in local.iter_mut().zip(&self.args) {
+            *target = argument.read(slots);
+        }
+        self.function.execute(&mut local, ctx, || false)
+    }
+}
+
+fn direct_call_result(
+    oa: &OpArray,
+    ips: &mut impl Iterator<Item = usize>,
+    init_ip: usize,
+    call_ip: usize,
+    args: impl ExactSizeIterator<Item = usize>,
+) -> Option<Operand> {
+    let first = init_ip.checked_add(1)?;
+    let ops_left = args.len() + 1;
+    // No argument calculation or branch runs inside the skipped call setup.
+    if !args.eq(first..call_ip) || !ips.take(ops_left).eq(first..=call_ip) {
+        return None;
+    }
+    let call = oa.ops.get(call_ip)?;
+    (call.code == Opcode::DoFcall).then_some(call.result)
+}
+
 #[derive(Clone, Copy)]
 enum Step {
     Assign {
@@ -524,6 +586,11 @@ enum Step {
     Builtin {
         target: usize,
         function: NumericBuiltin,
+        resume_ip: u32,
+    },
+    Inline {
+        target: usize,
+        index: usize,
         resume_ip: u32,
     },
     CountArray {
@@ -582,7 +649,8 @@ impl Step {
                 resume_ip,
                 ..
             } => function.can_deopt().then_some(resume_ip),
-            Self::CountArray { resume_ip, .. }
+            Self::Inline { resume_ip, .. }
+            | Self::CountArray { resume_ip, .. }
             | Self::ReadArray { resume_ip, .. }
             | Self::WriteArray { resume_ip, .. }
             | Self::ReadProperty { resume_ip, .. }
@@ -600,31 +668,39 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
     while let Some(ip) = ips.next() {
         let op = oa.ops.get(ip)?;
         if matches!(op.code, Opcode::InitFcallByName | Opcode::InitNsFcallByName) {
-            let call = slots.builtins.iter().find(|site| site.init_ip == ip)?;
-            // A direct call has no argument evaluation that can deopt while
-            // a PHP call is pending. All of its setup must be in this block.
-            let next = ip.checked_add(1)?;
-            if !call
-                .arg_ops
-                .iter()
-                .map(|arg| arg.0)
-                .eq(next..call.do_fcall_ip)
-                || !ips
-                    .by_ref()
-                    .take(call.arg_ops.len() + 1)
-                    .eq(next..=call.do_fcall_ip)
-            {
-                return None;
+            let resume_ip = u32::try_from(ip).ok()?;
+            if let Some(call) = slots.builtins.iter().find(|site| site.init_ip == ip) {
+                let result = direct_call_result(
+                    oa,
+                    &mut ips,
+                    ip,
+                    call.do_fcall_ip,
+                    call.arg_ops.iter().map(|arg| arg.0),
+                )?;
+                steps.push(Step::Builtin {
+                    target: slots.find(result, ValTy::Scalar(call.ret_ty))?,
+                    function: NumericBuiltin::compile(oa, slots, call)?,
+                    resume_ip,
+                });
+            } else {
+                let (index, call) = slots
+                    .inlined
+                    .iter()
+                    .enumerate()
+                    .find(|(_, site)| site.init_ip == ip)?;
+                let result = direct_call_result(
+                    oa,
+                    &mut ips,
+                    ip,
+                    call.do_fcall_ip,
+                    call.arg_ops.iter().map(|arg| arg.0),
+                )?;
+                steps.push(Step::Inline {
+                    target: slots.find(result, call.plan.ret_ty?)?,
+                    index,
+                    resume_ip,
+                });
             }
-            let call_result = oa.ops.get(call.do_fcall_ip)?;
-            if call_result.code != Opcode::DoFcall {
-                return None;
-            }
-            steps.push(Step::Builtin {
-                target: slots.find(call_result.result, ValTy::Scalar(call.ret_ty))?,
-                function: NumericBuiltin::compile(oa, slots, call)?,
-                resume_ip: u32::try_from(ip).ok()?,
-            });
             continue;
         }
         let result = |ty| {
@@ -912,8 +988,13 @@ impl ReturnPath {
         })
     }
 
-    fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS], ctx: &mut JitCtx) -> Result<i64, u32> {
-        run_steps(&self.steps, slots, ctx)?;
+    fn execute(
+        &self,
+        slots: &mut [i64; MAX_JIT_SLOTS],
+        ctx: &mut JitCtx,
+        inlined: &[InlineCall],
+    ) -> Result<i64, u32> {
+        run_steps(&self.steps, slots, ctx, inlined)?;
         Ok(self.result.read(slots))
     }
 }
@@ -1145,6 +1226,7 @@ impl BlockFunction {
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
         ctx: &mut JitCtx,
+        inlined: &[InlineCall],
         mut interrupted: impl FnMut() -> bool,
     ) -> Result<BlockResult, u32> {
         if let Some(accumulator) = self.branch_accumulator.as_deref() {
@@ -1154,16 +1236,16 @@ impl BlockFunction {
             let BlockExit::Return(result) = exit.exit else {
                 unreachable!("validated accumulator return");
             };
-            run_steps(&entry.steps, slots, ctx)?;
+            run_steps(&entry.steps, slots, ctx, inlined)?;
             accumulator.execute(slots, interrupted)?;
-            run_steps(&exit.steps, slots, ctx)?;
+            run_steps(&exit.steps, slots, ctx, inlined)?;
             return Ok(BlockResult::Returned(result.read(slots)));
         }
         let mut current = 0;
         let mut countdown = JIT_POLL_INTERVAL;
         loop {
             let block = &self.blocks[current];
-            run_steps(&block.steps, slots, ctx)?;
+            run_steps(&block.steps, slots, ctx, inlined)?;
             let next = match block.exit {
                 BlockExit::Return(word) => return Ok(BlockResult::Returned(word.read(slots))),
                 BlockExit::Jump(target) => target,
@@ -1281,21 +1363,28 @@ impl CountedFunction {
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
         ctx: &mut JitCtx,
+        inlined: &[InlineCall],
         interrupted: impl FnMut() -> bool,
     ) -> Result<i64, u32> {
-        run_steps(&self.prefix, slots, ctx)?;
-        run_steps(std::slice::from_ref(&self.initial_check), slots, ctx)?;
+        run_steps(&self.prefix, slots, ctx, inlined)?;
+        run_steps(
+            std::slice::from_ref(&self.initial_check),
+            slots,
+            ctx,
+            inlined,
+        )?;
         if slots[self.counter.comparison] != 0 {
             // The initial comparison already took the first backward edge.
             self.counter
                 .execute(slots, self.header_ip, JIT_POLL_INTERVAL - 1, interrupted)?;
         }
-        self.suffix.execute(slots, ctx)
+        self.suffix.execute(slots, ctx, inlined)
     }
 }
 
 pub(super) struct Function {
     body: Body,
+    inlined: Vec<InlineCall>,
 }
 
 impl Function {
@@ -1303,6 +1392,7 @@ impl Function {
         if let Some(code) = safe_string::Function::compile(oa, plan) {
             return Some(Self {
                 body: Body::String(code),
+                inlined: Vec::new(),
             });
         }
         let ret_ty = plan.ret_ty?;
@@ -1320,7 +1410,6 @@ impl Function {
                 .enumerate()
                 .all(|(index, &ty)| plan.slots.get(index) == Some(&(index as u32, ty)))
             || !plan.self_calls.is_empty()
-            || !plan.inlined_funcs.is_empty()
             || !plan.inlined_oas.is_empty()
             || plan.fe_iters.iter().any(|iter| iter.arr_php_slot.is_none())
             || plan.total_str_bufs != 0
@@ -1331,6 +1420,7 @@ impl Function {
             types: &plan.slots,
             index: &plan.slot_index,
             builtins: &plan.builtin_intrinsics,
+            inlined: &plan.inlined_funcs,
             assoc_accesses: &plan.assoc_accesses,
             prop_accesses: &plan.prop_accesses,
             fe_iter_index: &plan.fe_iter_index,
@@ -1342,7 +1432,12 @@ impl Function {
         let body = Self::compile_simple(oa, slots, reachable, ret_ty).or_else(|| {
             BlockFunction::compile(oa, slots, reachable, Some(ret_ty), &[]).map(Body::Blocks)
         })?;
-        Some(Self { body })
+        let inlined = plan
+            .inlined_funcs
+            .iter()
+            .map(|site| InlineCall::compile(oa, slots, site))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { body, inlined })
     }
 
     fn compile_simple(
@@ -1467,6 +1562,11 @@ impl Function {
     }
 
     #[cfg(test)]
+    pub(super) fn uses_inlines(&self) -> bool {
+        !self.inlined.is_empty()
+    }
+
+    #[cfg(test)]
     pub(super) fn uses_blocks(&self) -> bool {
         matches!(self.body, Body::Blocks(_))
     }
@@ -1483,22 +1583,22 @@ impl Function {
         interrupted: impl FnMut() -> bool,
     ) -> Result<i64, u32> {
         match &self.body {
-            Body::Straight(path) => path.execute(slots, ctx),
+            Body::Straight(path) => path.execute(slots, ctx, &self.inlined),
             Body::Split {
                 prefix,
                 condition,
                 when_zero,
                 otherwise,
             } => {
-                run_steps(prefix, slots, ctx)?;
+                run_steps(prefix, slots, ctx, &self.inlined)?;
                 if condition.read(slots) == 0 {
-                    when_zero.execute(slots, ctx)
+                    when_zero.execute(slots, ctx, &self.inlined)
                 } else {
-                    otherwise.execute(slots, ctx)
+                    otherwise.execute(slots, ctx, &self.inlined)
                 }
             }
-            Body::Counted(counted) => counted.execute(slots, ctx, interrupted),
-            Body::Blocks(graph) => match graph.execute(slots, ctx, interrupted)? {
+            Body::Counted(counted) => counted.execute(slots, ctx, &self.inlined, interrupted),
+            Body::Blocks(graph) => match graph.execute(slots, ctx, &self.inlined, interrupted)? {
                 BlockResult::Returned(result) => Ok(result),
                 BlockResult::Exited(_) => unreachable!("function graph has no OSR exit"),
             },
@@ -1511,6 +1611,7 @@ fn run_steps(
     steps: &[Step],
     slots: &mut [i64; MAX_JIT_SLOTS],
     ctx: &mut JitCtx,
+    inlined: &[InlineCall],
 ) -> Result<(), u32> {
     for &step in steps {
         match step {
@@ -1581,6 +1682,14 @@ fn run_steps(
                 resume_ip,
             } => {
                 slots[target] = function.execute(slots).ok_or(resume_ip)?;
+            }
+            Step::Inline {
+                target,
+                index,
+                resume_ip,
+            } => {
+                let helper = inlined.get(index).ok_or(resume_ip)?;
+                slots[target] = helper.execute(slots, ctx).map_err(|_| resume_ip)?;
             }
             Step::CountArray {
                 target,
@@ -1669,6 +1778,7 @@ fn run_steps(
 /// Checked on-stack replacement for a scalar loop region.
 pub(super) struct Loop {
     body: LoopBody,
+    inlined: Vec<InlineCall>,
 }
 
 enum LoopBody {
@@ -2195,7 +2305,6 @@ impl Loop {
                 .iter()
                 .any(|&(ip, _)| ip as usize <= plan.backedge_ip)
             || plan.fe_iters.iter().any(|iter| iter.arr_php_slot.is_some())
-            || !plan.inlined_funcs.is_empty()
             || !plan.inlined_methods.is_empty()
             || !plan.inlined_oas.is_empty()
             || plan.total_str_bufs != 0
@@ -2206,6 +2315,7 @@ impl Loop {
             types: &plan.slots,
             index: &plan.slot_index,
             builtins: &plan.builtin_intrinsics,
+            inlined: &plan.inlined_funcs,
             assoc_accesses: &plan.assoc_accesses,
             prop_accesses: &plan.prop_accesses,
             fe_iter_index: &plan.fe_iter_index,
@@ -2216,7 +2326,12 @@ impl Loop {
                 BlockFunction::compile(oa, slots, &plan.reachable, None, &plan.exits)
                     .map(LoopBody::Blocks)
             })?;
-        Some(Self { body })
+        let inlined = plan
+            .inlined_funcs
+            .iter()
+            .map(|site| InlineCall::compile(oa, slots, site))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { body, inlined })
     }
 
     #[cfg(test)]
@@ -2227,6 +2342,11 @@ impl Loop {
     #[cfg(test)]
     pub(super) fn uses_counter(&self) -> bool {
         matches!(&self.body, LoopBody::Linear(body) if body.counter.is_some())
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses_inlines(&self) -> bool {
+        !self.inlined.is_empty()
     }
 
     #[cfg(test)]
@@ -2279,8 +2399,8 @@ impl Loop {
         interrupted: impl FnMut() -> bool,
     ) -> Result<u32, u32> {
         match &self.body {
-            LoopBody::Linear(body) => body.execute(slots, ctx, interrupted),
-            LoopBody::Blocks(body) => match body.execute(slots, ctx, interrupted)? {
+            LoopBody::Linear(body) => body.execute(slots, ctx, &self.inlined, interrupted),
+            LoopBody::Blocks(body) => match body.execute(slots, ctx, &self.inlined, interrupted)? {
                 BlockResult::Exited(ip) => Ok(ip),
                 BlockResult::Returned(_) => unreachable!("OSR graph has no PHP return"),
             },
@@ -2325,6 +2445,7 @@ impl LinearLoop {
         &self,
         slots: &mut [i64; MAX_JIT_SLOTS],
         ctx: &mut JitCtx,
+        inlined: &[InlineCall],
         mut interrupted: impl FnMut() -> bool,
     ) -> Result<u32, u32> {
         if let Some(accumulation) = &self.accumulation {
@@ -2339,7 +2460,7 @@ impl LinearLoop {
         }
         let mut countdown = JIT_POLL_INTERVAL;
         loop {
-            run_steps(&self.steps, slots, ctx)?;
+            run_steps(&self.steps, slots, ctx, inlined)?;
             if self.condition.read(slots) == 0 {
                 return Ok(self.exit_ip);
             }
@@ -2382,7 +2503,7 @@ mod tests {
         };
         let mut slots = [0; MAX_JIT_SLOTS];
         assert_eq!(
-            counter.execute(&mut slots, &mut JitCtx::new(0, 0), || true),
+            counter.execute(&mut slots, &mut JitCtx::new(0, 0), &[], || true),
             Err(3)
         );
         assert_eq!(slots[0], JIT_POLL_INTERVAL - 1);
@@ -2447,12 +2568,12 @@ mod tests {
                 let mut fast = stepwise;
                 code.counter = None;
                 assert_eq!(
-                    code.execute(&mut stepwise, &mut JitCtx::new(0, 0), || true),
+                    code.execute(&mut stepwise, &mut JitCtx::new(0, 0), &[], || true),
                     expected
                 );
                 code.counter = Some(CounterLoop::compile(&code.steps, condition).unwrap());
                 assert_eq!(
-                    code.execute(&mut fast, &mut JitCtx::new(0, 0), || true),
+                    code.execute(&mut fast, &mut JitCtx::new(0, 0), &[], || true),
                     expected
                 );
                 assert_eq!(fast, stepwise);
@@ -2480,7 +2601,7 @@ mod tests {
             };
             let mut slots = [31; MAX_JIT_SLOTS];
             slots[0] = old;
-            let result = run_steps(&[step], &mut slots, &mut JitCtx::new(0, 0));
+            let result = run_steps(&[step], &mut slots, &mut JitCtx::new(0, 0), &[]);
             assert_eq!(result, expected.map(|_| ()).ok_or(7));
             assert_eq!((slots[0], slots[1]), expected.unwrap_or((old, 31)));
         }
@@ -2544,12 +2665,12 @@ mod tests {
             let mut fast = stepwise;
             code.accumulation = None;
             assert_eq!(
-                code.execute(&mut stepwise, &mut JitCtx::new(0, 0), || true),
+                code.execute(&mut stepwise, &mut JitCtx::new(0, 0), &[], || true),
                 expected
             );
             code.accumulation = Some(AccumulatorLoop::compile(&code.steps, condition).unwrap());
             assert_eq!(
-                code.execute(&mut fast, &mut JitCtx::new(0, 0), || true),
+                code.execute(&mut fast, &mut JitCtx::new(0, 0), &[], || true),
                 expected
             );
             assert_eq!(fast, stepwise);
@@ -2574,7 +2695,7 @@ mod tests {
         };
         let mut slots = [0; MAX_JIT_SLOTS];
         assert_eq!(
-            code.execute(&mut slots, &mut JitCtx::new(0, 0), || panic!(
+            code.execute(&mut slots, &mut JitCtx::new(0, 0), &[], || panic!(
                 "untaken edge"
             )),
             Ok(9)
@@ -2583,7 +2704,7 @@ mod tests {
         slots[1] = 1;
         let mut polls = 0;
         assert_eq!(
-            code.execute(&mut slots, &mut JitCtx::new(0, 0), || {
+            code.execute(&mut slots, &mut JitCtx::new(0, 0), &[], || {
                 polls += 1;
                 polls == 2
             }),

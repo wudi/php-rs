@@ -1570,6 +1570,57 @@ mod tests {
     }
 
     #[test]
+    fn checked_scalar_inlines_reenter_php_only_for_the_original_guarded_call() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_scalar_inlines.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let wrapper = vm
+                    .functions
+                    .get(b"checked_inline_wrapper".as_slice())
+                    .unwrap();
+                let FuncBody::User(ops) = &wrapper.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let FuncJitState::Compiled(wrapper) = &state.func else {
+                    panic!("scalar wrapper did not compile");
+                };
+                let super::FunctionEntry::ScalarLeaf(wrapper) = &wrapper.entry else {
+                    panic!("expected checked scalar caller");
+                };
+                assert!(wrapper.uses_inlines());
+
+                let caller = vm.functions.get(b"checked_inline_osr".as_slice()).unwrap();
+                let FuncBody::User(ops) = &caller.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let [entry] = state.loops.as_slice() else {
+                    panic!("expected one OSR loop");
+                };
+                let LoopJitState::Compiled(compiled) = &entry.state else {
+                    panic!("scalar helper OSR did not compile");
+                };
+                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
+                    panic!("expected checked scalar OSR caller");
+                };
+                assert!(code.uses_inlines());
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert!(stats.func_entries >= 2);
+                assert_eq!(stats.loop_osr_entries, 1);
+                assert_eq!(stats.deopts, 1);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn integer_whole_function_counter_preserves_entry_and_overflow() {
         let source =
             include_bytes!("../../../../tests/cases/jit/checked_integer_function_counter.php");
