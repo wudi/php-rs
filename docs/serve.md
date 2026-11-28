@@ -4,7 +4,7 @@
 
 - **Multi-Worker Concurrency**: Non-blocking `poll(2)` I/O multiplexer decoupled from `W` dedicated PHP worker threads. Hundreds of idle Keep-Alive connections consume **zero** PHP workers.
 - **HTTP/1.1 Keep-Alive & Pipelining**: Exact `Content-Length` and chunked `Transfer-Encoding` framing, `TCP_NODELAY`, per-second cached `Date:` headers, configurable `--keep-alive-timeout` / `--keep-alive-max`, and clean HTTP/1.0 fallback.
-- **Full-Stack Native Acceleration**: Seamlessly composes **Native Binary Symbol Index (`--index`)** + **Super Preload (`--preload`)** + **Cranelift Tier-1–4 JIT** + **Cross-Worker Shared Store (`phprs_shared_*`)** + **Capability Sandbox (`--policy`)**.
+- Workers combine the symbol index (`--index`), preload (`--preload`), checked compilation of hot PHP code, the shared store (`phprs_shared_*`), and the capability sandbox (`--policy`).
 - **Eager Worker Warm-Up & Zero-Downtime `SIGHUP` Hot Reload**: Every worker thread captures its thread-local `PreloadSnapshot` behind a startup barrier before accepting traffic. Sending `SIGHUP` atomically reloads `.phprs-idx`, invalidates engine AST/bytecode/JIT caches, and rolls each worker to the new `PreloadSnapshot` on its next request with **zero dropped connections** and **fail-safe rollback** if a newly edited preload script fails to compile.
 - **Zero-VM Fast Paths & Observability**: Built-in `--health <path>` JSON metrics (~21,600 req/s), Prometheus text exposition `--metrics <path>` (**~38,200 req/s** with lock-free request latency histogram, status counters, preload/JIT/shared-store telemetry), and static asset serving directly on the I/O thread.
 - **Graceful Shutdown Drain**: Async-signal-safe `SIGINT`/`SIGTERM` wakeup pipe stops accepting new traffic and drains in-flight PHP requests + pending socket writes up to `--shutdown-timeout` before exiting cleanly.
@@ -29,9 +29,9 @@ flowchart LR
     end
 
     subgraph Pool["PHP Worker Pool (W OS Threads)"]
-        W1["Worker 1\nTHREAD_PRELOAD + WORKER_JIT\nFresh Vm + RequestGuard"]
-        W2["Worker 2\nTHREAD_PRELOAD + WORKER_JIT\nFresh Vm + RequestGuard"]
-        WW["Worker W\nTHREAD_PRELOAD + WORKER_JIT\nFresh Vm + RequestGuard"]
+        W1["Worker 1\nTHREAD_PRELOAD\nFresh Vm + RequestGuard"]
+        W2["Worker 2\nTHREAD_PRELOAD\nFresh Vm + RequestGuard"]
+        WW["Worker W\nTHREAD_PRELOAD\nFresh Vm + RequestGuard"]
     end
 
     C1 & C2 & CN <--> P
@@ -44,7 +44,7 @@ flowchart LR
 
 ### Why a Two-Tier I/O Poller + Worker Pool Design?
 
-1. **`Vm` stays `!Send` by design**: Each PHP worker thread owns its thread-local class arena, object store, GC, `THREAD_PRELOAD` snapshot, and Cranelift `WORKER_JIT` native code cache. No `Vm` or `Zval` ever crosses thread boundaries — only plain bytes (`HttpRequest` / `WorkResult`).
+1. Each PHP worker owns its VM, class arena, object store, GC, and `THREAD_PRELOAD` snapshot. Requests and responses cross threads as `HttpRequest` and `WorkResult` values. Workers share immutable compiled plans through `PROCESS_JIT` and bind request-local state on entry.
 2. **Zero Keep-Alive head-of-line blocking**: If 200 browser/API clients hold persistent Keep-Alive connections open while idle, they stay parked on the single `poll(2)` loop while all `W` PHP worker threads stay 100% available for active requests.
 3. **Sub-microsecond worker-to-poller handoff**: Rather than sleeping in a polling interval, workers push framed HTTP responses and write 1 byte to a non-blocking `pipe(2)` (`WakePipe`), waking `poll(2)` in ~1–2 µs.
 4. **Full request isolation**: Every PHP request executes inside `RequestGuard::begin()` + `mem::reset_request()` with fresh per-request `statics`, object handles, GC roots, and `memory_limit` accounting.
@@ -113,8 +113,8 @@ kill -HUP <pid>
 ```
 
 1. If `--index` is configured, `php-rs` opens and validates the new `.phprs-idx` first. If invalid, the previous index stays live and `phprs_reload_errors_total` increments.
-2. Process-wide AST and compiled bytecode caches are invalidated, and `reload_generation` increments atomically.
-3. Open HTTP/1.1 Keep-Alive sockets and in-flight requests continue uninterrupted. On each worker's next request, stale thread-local Cranelift JIT entries are cleared and `--preload` is re-captured.
+2. The server invalidates the process-wide AST, bytecode, and JIT caches and increments `reload_generation`.
+3. Open HTTP/1.1 Keep-Alive sockets and in-flight requests continue uninterrupted. Executing requests retain their compiled plans. On each worker's next request, it captures a new preload snapshot.
 4. **Fail-safe rollback**: if an updated `--preload` script contains a syntax or runtime error, the worker logs the failure and keeps serving from its last valid `PreloadSnapshot` until the next `SIGHUP`.
 5. `SharedStore` (`phprs_shared_*`) entries persist across reloads.
 
@@ -135,7 +135,7 @@ When `--metrics /metrics` is enabled, `GET /metrics` returns standard Prometheus
 
 ---
 
-## Measured Benchmarks
+## Historical Native-JIT Benchmarks
 
 **Workload**: 500-class PSR-4 OOP application touching **60 classes + JIT scalar loop per request**, serving **800 requests across 8 concurrent clients** (Apple Silicon, release build; JSON output `{"ok":true,"sum":51310,"hits":60}` verified byte-identical to `php 8.5.14-dev -n`):
 

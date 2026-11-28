@@ -1,132 +1,83 @@
-# Cranelift Tier-1 through Tier-8 Native JIT (`php-jit`)
+# Checked execution of hot PHP code
 
-`php-rs` ships an embedded, pure-Rust **Cranelift native JIT compiler** (`crates/php-engine/src/jit/`) with **zero LLVM/C++ dependencies**:
+The `jit` feature compiles frequently executed PHP functions and loop regions
+into typed instructions executed by safe Rust. The compiled plans are independent
+of the CPU instruction set. A plan that the analyzer or compiler cannot represent
+continues in the PHP interpreter.
 
-- **Tier 1**: Compiles hot monomorphic scalar PHP functions (including direct register-ABI native self-recursion) and hot scalar loop regions (via On-Stack Replacement on backward jumps) directly to native ARM64 / x86_64 machine code.
-- **Tier 2**: Extends the type lattice (`ValTy::{Scalar, PackedArr, Obj}`) to accelerate **packed `ZArray` indexing** (`count()`, `sizeof()`, `$a[$i]`, `$a[$i] = $v`, `$a[$i] += $v`), **typed `ZObject` property fast paths** (`$c->v`, `$c->v = $x`, `$c->v += $d`, `$c->v++`), and **monomorphic straight-line method inlining** inside hot loops (`$c->inc(1)`, `$c->get()`).
-- **Tier 3**: Adds **native dense-packed `foreach ($arr as [$k =>] $v)` iteration** (both whole-function and mid-loop OSR, with exact `JitIterBuf` cursor writeback/materialization on deopt) and **cross-function acyclic pure-scalar CFG inlining** (e.g., `clamp()`, `sq()`, `lerp()`, supporting branches & multiple `return`s inside inlined helpers, with exact caller-IP deopt replay and cache fingerprinting).
-- **Tier 4**: Adds **native builtin call intrinsics** (`abs`, `intdiv`, `min`, `max`, `sqrt`, `floor`, `ceil`, `fmod`, `sin`, `cos`, `exp`, `log`, `is_nan`, `is_finite`, `is_infinite`, `strlen`, `ord`), copied read-only string metadata (`ValTy::Str`), and **compile-time `Opcode::TypeCheck` constant folding** (`is_int`, `is_float`, `is_bool`, `is_string`, `is_array`, `is_object`, `is_null`, `is_scalar`) — eliminating PHP frame push and ZPP overhead for hot math, clamp, and string-inspection loops while preserving exact PHP 8.5 deopt guards (`abs(PHP_INT_MIN)`, `intdiv` division-by-zero / `PHP_INT_MIN / -1`, `min`/`max` NaN, PHP 8.5 `ord()` `len != 1` deprecation, `disable_functions`, and namespace shadowing).
-- **Tier 5**: Extends JIT into real-world web/routing/data workloads with **associative array literal-key access (`ValTy::AssocArr`)** using compile-time precomputed key hashes (`$req['price']`, `$req['path']`, `$req['hits'] += 1`, `isset($req['active'])`, `count($req)`), **native string comparison & predicates** (`===`, `!==`, PHP string truthiness `""`/`"0"`, `strcmp`, `str_starts_with`, `str_ends_with`, SIMD `str_contains` via `memchr::memmem`), **`PathBegin` + `PathDim` + `SendVarEx PATH` direct array-element builtin arguments** (e.g. `strcmp($req['region'], 'us-east')`), `PROCESS_JIT`-safe literal resolution through execution-local checked string owners, and full `ValTy::Str` CV/TMP writeback on loop exit and deopt.
-- **Tier 6**: Replaces the per-thread worker cache with a **process-wide shared JIT code cache (`PROCESS_JIT`)** so multi-worker `php-rs serve` / worker pools compile each kernel **once across all OS worker threads** (with `SharedCodeOwner` RAII page pinning across zero-downtime `SIGHUP` reloads and the `phprs_jit_shared_cache_entries` Prometheus gauge), adds **standalone Object Method JIT & `$this->prop` Loop OSR** (`$this->prop` reads/writes/increments and typed `Class` / `self` object parameters in `try_jit_function` and `try_jit_loop`, with exact `Frame::this` materialization on mid-method deopt), and makes **all OOP kernels VM-independent via `JitCtx::class_ids` indirection** (`SharedFuncCode` / `SharedLoopCode` + layout-hashed `PersistentKey` bound to each request's `ClassId`s in ~50 ns, eliminating per-request recompilation for `$this->prop` methods, object-param functions, and inlined-method OSR loops!).
-- **Tier 7**: Accelerates real-world template/CSV/HTML/JSON rendering with **native string concatenation (`Concat`), in-place `.=` (`AssignOp(Concat)`), double-quoted string interpolation (`RopeInit`/`RopeAdd`), `(string)` casts, and string-returning functions** backed by execution-local `ZStr` owners addressed by checked integer words, zero-copy owner transfers at entry/exit, fixed-point PHP COW alias closure, stack decimal integer formatting, runtime `precision` INI support, PHP 8.5 `NAN`-to-string warning deopt, and `memory_limit` enforcement.
-- **Tier 8**: Generalizes **cross-function helper inlining (`InlinedFuncSite` v2)** from pure-scalar functions to full **string-building, rope-interpolating, associative-array, packed-array, and Tier-4/5 builtin-intrinsic helpers** (`<= 64` ops, side-effect-free, full CFG with branches and multiple `return`s), reusing `Lowerer` directly via child lowering with execution-local literal table IDs (`PROCESS_JIT`-safe across workers/requests), disjoint callee scratch slots in the owned string scope with COW isolation across multiple helper calls and mutated `string` parameters, and exact caller-`InitFcallByName` deopt replay.
+## Entry and resume
 
-All tiers preserve **100% byte-identical `php -n` semantics** through cold deoptimization stubs.
+Functions with a backward edge can compile on the first call. Loop-free
+functions compile after 16 calls. A loop can also compile after 32 taken backward
+edges in an interpreter frame. The analyzer extracts the region, infers slot
+types, and determines the slots that are initialized at each exit.
 
----
+The execution code keeps scalars unboxed. Array, object and string words identify
+entries in request-local owner tables through checked indices. An entry guard checks the
+current types and bindings before running the plan. A guard failure during a
+loop writes back initialized values and resumes the original opcode. A guard
+failure during a function restores any required values in a PHP frame and
+resumes at the failing opcode. Side-effect-free recursive calls keep their
+private frames in a bounded vector and can restart from the original PHP call.
 
-## 1. Architecture & Execution Pipeline
+Compiled loops poll at taken backward edges. Recursive frames poll on entry.
+At an interrupt or timeout the interpreter processes the signal or emits the
+diagnostic. Inlined helpers replay from the caller's call setup if a guard
+fails. A speculative property write in a method inline is held locally until
+the remaining guards succeed.
 
-```mermaid
-flowchart TD
-    A["PHP Bytecode (OpArray)"] --> B{"Hot Trigger"}
-    B -->|"Function call count >= 16<br/>(or >= 1 if body has loop)"| C["analyze_function()<br/>Monomorphic Scalar Type Inference<br/>+ Self-Call Pattern Matcher"]
-    B -->|"Loop back-edge hits >= 32<br/>(inside run_ops)"| D["analyze_loop()<br/>Natural Loop Extractor<br/>+ Definite-Init Dataflow"]
-    C --> E["Cranelift SSA Lowering<br/>(lower.rs: unboxed I64/F64/I8)"]
-    D --> E
-    E --> F["Native Machine Code<br/>(JITModule, lazy per-Vm)"]
-    F -->|"Normal Return / Loop Exit"| G["Box Scalar / Writeback Live Slots"]
-    F -->|"Overflow / Div0 / Shift / NaN-bool<br/>Timeout / pcntl Signal / Rec Depth"| H["Cold Deopt Stub<br/>Spill Valid Slots & Return resume_ip"]
-    H --> I["Vm::run_ops() resumes exact opcode<br/>(100% byte-identical php -n behavior)"]
-```
+## Ownership and caching
 
-### Core Components
+Array entries move into execution-local owners. The checked write verifies the
+element and the key before separating a shared array. Packed foreach uses the
+same snapshot as the interpreter and retains its cursor through deoptimization.
+Object entries bind to the request's class IDs and validate the property flags.
 
-| Module | Responsibility |
+Read-only string operations can use a byte count and first byte. Other operations
+resolve a string owner and use copy-on-write. Mutable inline string buffers are
+separate from caller buffers, and a returned value is copied before those
+buffers can be reused. Request-owned string literals are resolved through tables
+that are indexed by their originating opcode array.
+
+Workers share immutable plans through `PROCESS_JIT`. The cache uses opcode
+fingerprints and normalized class layout information. A request binds its own
+class IDs and inline literal sources on each use. Reload swaps the cache
+generation. In-flight execution retains its plan through `Arc`. A fork child
+uses request-local compilation to avoid inherited process-cache locks.
+
+| Source | Responsibility |
 |---|---|
-| [`crates/php-engine/src/jit/mod.rs`](../crates/php-engine/src/jit/mod.rs) | `JitRuntime`, process-wide `PROCESS_JIT` shared code cache (`RwLock<Option<Arc<ProcessJitGen>>>`, `SharedCodeOwner` RAII page pinning, double-checked compile deduplication, `clear_process_jit_cache()` for `SIGHUP`), `JitCtx` (including the checked receiver word), `OpArrayJit` O(1) cache scoped by `vm_id`, `JitStats`, and `PHPRS_JIT` / `PHPRS_JIT_STATS` env defaults. |
-| [`crates/php-engine/src/jit/compiler_service.rs`](../crates/php-engine/src/jit/compiler_service.rs) | Thread-confined Cranelift backend, bounded Send-only lowering snapshots, checked recursive plan conversion and shared service leases; no handwritten Send/Sync. |
-| [`crates/php-engine/src/jit/array_owner.rs`](../crates/php-engine/src/jit/array_owner.rs) | Safe execution-local array owners, checked integer words, guarded COW, and independent foreach snapshots; forbids unsafe code. |
-| [`crates/php-engine/src/jit/object_owner.rs`](../crates/php-engine/src/jit/object_owner.rs) | Checked request-local read pins for object inputs and the method receiver, released before deopt or callbacks. |
-| [`crates/php-engine/src/jit/helpers.rs`](../crates/php-engine/src/jit/helpers.rs) | Fast C-ABI helpers registered on `JITBuilder` for packed `ZArray` reads/writes/len (`phprs_jit_arr_*`) and typed `ZObject` slot reads/writes/checked-add (`phprs_jit_obj_*`). |
-| [`crates/php-engine/src/jit/analyze.rs`](../crates/php-engine/src/jit/analyze.rs) | Fixed-point Tier-2 `ValTy` abstract interpreter (`Scalar`, `PackedArr`, `Obj`), definite-initialization bitmask (`def_before`), loop-region extraction, self-call matcher, and monomorphic straight-line method inliner. |
-| [`crates/php-engine/src/jit/lower.rs`](../crates/php-engine/src/jit/lower.rs) | Cranelift `0.138` SSA code generator: unboxed scalars and checked PHP owner words, hardware overflow checks (`sadd_overflow`/`ssub_overflow`/`smul_overflow`), native self-recursion, inline method bodies, back-edge interrupt polling, and cold deopt stubs. |
-| [`crates/php-engine/src/jit/runtime.rs`](../crates/php-engine/src/jit/runtime.rs) | `Vm::try_jit_loop` (OSR hook in `Vm::run_ops`) and `Vm::try_jit_function` (call hook in `Vm::do_call`), execution-local array owner transfers and guarded lazy COW, symmetric `mem::pause()` heap isolation, and frame materialization on mid-function deopt. |
+| [`jit/analyze.rs`](../crates/php-engine/src/jit/analyze.rs) | Type inference, region analysis, definite initialization, and call-site resolution |
+| [`jit/safe_scalar.rs`](../crates/php-engine/src/jit/safe_scalar.rs) | Checked instructions, loop and call execution, and guard locations |
+| [`jit/safe_string.rs`](../crates/php-engine/src/jit/safe_string.rs) | String queries, summary leaves, and preparation of concatenation operands |
+| [`jit/runtime.rs`](../crates/php-engine/src/jit/runtime.rs) | Interpreter entry, request-local owner scopes, and PHP state restoration |
+| [`jit/mod.rs`](../crates/php-engine/src/jit/mod.rs) | Compiled artifact cache, feature configuration, and statistics |
 
----
+## CLI and verification
 
-## 2. Two Complementary Compilation Modes
-
-### A. Loop-Region OSR (On-Stack Replacement)
-Top-level scripts and methods frequently surround hot numeric loops with I/O, `hrtime()`, `echo`, or object allocations. Requiring an entire function to be pure scalar would miss those loops.
-
-Instead, whenever a taken backward jump (`target_ip <= ip`) hits `LOOP_OSR_THRESHOLD` (32 iterations) in `Vm::run_ops`:
-1. `analyze_loop()` extracts the natural loop region `[header_ip..=backedge_ip]`, ignoring non-scalar code outside the loop.
-2. Live-in slots are seeded from the current runtime `frame.slots` types; any slot written inside the loop is verified not to be a PHP `&` reference (and frames with `fflags::ATTACHED` aliased variables are skipped).
-3. All remaining iterations execute in native CPU registers (`I64`/`F64`/`I8`).
-4. On any exit edge leaving `[header_ip..=backedge_ip]` (or on deopt), only slots in the exact definite-initialization bitmask (`def_before`) are written back to `frame.slots`, and `Vm::run_ops` resumes at `target_ip`.
-
-### B. Whole-Function Scalar JIT + Native Self-Recursion
-When a user function (typed **or** untyped!) is invoked with scalar arguments (`int`, `float`, `bool`):
-- Functions containing a loop compile eagerly on **call #1**; loop-free functions compile at **call #16**.
-- **Leaf functions** take `(slots_buf, ctx) -> raw_bits` with full mid-body OSR deoptimization: if an overflow or timeout occurs at `resume_ip`, the runtime materializes the exact PHP `Frame` at `resume_ip` with spilled slots and hands off seamlessly to `Vm::run_ops`.
-- **Self-recursive functions** (e.g. `fib(int $n): int` or untyped `fib($n)`) compile to a **direct register-ABI inner function** `(arg0, ..., argN, ctx_ptr) -> ret` wrapped by a thin C-ABI trampoline. Recursive calls execute as raw native `bl`/`call` instructions with **0 PHP frames and 0 `Zval` allocations**. Because Tier-1 pure scalar functions have zero observable side effects before returning, any deopt (overflow, timeout, or recursion depth `> 512`) returns `STATUS_FALLBACK_ENTRY` and lets the interpreter re-run the call with the exact PHP stack trace and error semantics.
-
----
-
-## 3. Exact PHP 8.5 Semantics & Safety Guarantees
-
-Every operation that can diverge from raw machine instructions is explicitly guarded and deopts to the interpreter:
-
-| Edge Case | JIT Guard & Behavior |
-|---|---|
-| **Signed `i64` overflow** (`+`, `-`, `*`, `+=`, `++`, `--`) | Uses Cranelift `sadd_overflow` / `ssub_overflow` / `smul_overflow`; branches to cold deopt stub so the VM promotes to `float` identically. |
-| **Division / Modulo by zero** | Checks `rhs == 0.0` (catches `+0.0` and `-0.0`) or `rhs == 0` -> deopts so VM throws `DivisionByZeroError`. |
-| **`PHP_INT_MIN % -1`** | Explicitly branches to `0` (avoiding hardware `SIGFPE` trap on `srem`). |
-| **Bit shifts (`<<`, `>>`)** | Unsigned check `rhs < 64`; negative shifts (`ArithmeticError`) and `>= 64` shifts deopt to the interpreter. |
-| **PHP 8.5 `(bool)NAN` warning** | Before converting any `Float` to `Bool` (`JmpZ`/`JmpNz`/`Bool`/`BoolNot`/`(bool)`), checks `fcmp(Unordered, x, x)` -> deopts so VM emits `"unexpected NAN value was coerced to bool"`. |
-| **IEEE-754 `NaN` comparisons** | Matches Zend's `threeway` (`<=>` returns `1` for `NAN`) and `<`/`<=`/`===`/`!==` bit-for-bit. |
-| **`max_execution_time` & `pcntl` async signals** | Loop back-edges decrement a register countdown (`4096`) and call a safe poll helper every 4,096 iterations. It reads the signal flag and the current request timer atomically without clearing either. Recursive functions share `ctx.poll_countdown`. On signal/expiry, JIT deopts cleanly so timeout fatal messages and signal handlers match `php -n`. |
-| **Deep / Infinite recursion** | Recursive JIT caps native call depth (`512` frames) and returns `STATUS_FALLBACK_ENTRY`, letting the VM hit `zend.max_allowed_stack_size` / `MAX_FRAMES` with the exact PHP fatal error. |
-| **`memory_get_usage()` & `memory_limit` isolation** | Analysis runs **before** lazily creating `JitRuntime`, and all JIT metadata/Cranelift allocations and drops are wrapped in symmetric `crate::mem::pause()` guards so internal compiler memory never perturbs PHP request heap accounting. |
-| **Polymorphic calls & references** | Entry type-guards verify argument/slot `ValTy`, packed flag, `ClassId`, and non-reference status; mismatched calls fall through to the interpreter with zero penalty. |
-| **Packed array COW & heterogeneous elements** | Array owners move into a checked execution-local scope. Writes validate their target before shared-owner COW; unique owners validate and overwrite in one table borrow. Foreach retains its actual PHP snapshot until free or materialization. Out-of-bounds indices, holes, refs, or non-matching element types trigger `STATUS_DEOPT` so PHP emits exact warnings or type promotions. |
-| **Object hooks, readonly, lazy & typed `TypeError`** | Properties with hooks, `readonly`, virtual, lazy, frozen, or unset flags are rejected/deopted. Checked `phprs_jit_obj_add_int` never mutates on overflow, so inlined methods replay cleanly from `InitMethodCall` to promote untyped properties or throw `TypeError` on typed properties. |
-| **Process-wide `PROCESS_JIT` cache safety (Scalar + OOP)** | All `!uses_ns_builtins` kernels touching `<= MAX_JIT_CLASSES` (8) distinct classes — including pure scalar/array/string functions, standalone `$this->prop` instance methods, typed object-param functions, and OSR loops with inlined methods — share machine code via `PROCESS_JIT` (capped at 512 entries). Generated Cranelift code never embeds VM-local `ClassId` immediates; instead it loads `ctx.class_ids[class_slot]` at runtime, and `PersistentKey` hashes normalized `ValTy::Obj(class_slot)`, property slot offsets & scalar types, and each inlined method's `OpArray` fingerprint. On each request, `analyze_*` validates the live `ClassEntry` layout/visibility/hooks/readonly flags and binds the cached `SharedFuncCode`/`SharedLoopCode` (`entry_fn` + `SharedCodeOwner` RAII guard) to that VM's `ClassId`s in O(1) with zero Cranelift compilation. `SIGHUP` (`clear_process_jit_cache()`) atomically swaps the generation while keeping in-flight executable pages pinned. |
-| **Standalone Object Method JIT & `$this` OSR** | `try_jit_function` and `try_jit_loop` guard exact `this_class_id` and `ValTy::Obj(cid)` parameter `ClassId`s on entry (`Point`, `self`, `object`, `mixed`), rejecting subclasses or hooked/readonly/lazy properties cleanly. Mid-method deopt materializes `Frame::this = call.this.take()` at the exact failing `resume_ip` without re-executing prior property writes. |
-| **Tier-7 String Concat, `.=`, Rope & `(string)` Casts** | Up to 24 mutable execution-local `ZStr` owners move in before native execution and return before scope teardown. Native code receives checked words, never string container/payload pointers. Safe `ZStr::make_mut` and owned byte-buffer operations preserve COW, self-append and growth accounting. Mutable length/truth/first-byte queries resolve the current owner; read-only inspection keeps its scalar metadata fast path. Float formatting rejects NaN before mutation and reads the current scope's `precision`, including shared-code cache hits. |
-| **Packed `foreach` cursor & holes** | Only dense packed arrays (`is_dense_packed()`, zero holes) enter native `foreach`. On heterogeneous element deopt, `FeFetchR` leaves `iter_pos` un-incremented, spills `JitCtx::iters[i]` back to `frame.iters` (or materializes `FeIter::Arr` at exact `pos`), and resumes `FeFetchR` in the interpreter. |
-| **Cross-function inlining (Tier-3 & Tier-8)** | Inlined acyclic helpers (`<= 64` ops, zero array/object writes) accept scalar/string/array parameters and return scalar/string/void. Caller and callee literals are admitted from current request sources before native execution; checked table IDs select the active callee and restore the caller on join. Disjoint mutable owner slots isolate callee scratch, and returned strings clone owners into independent caller slots with lazy COW. Read-only helpers inherit the caller's mutable-word query mode. Failures replay the caller's `InitFcallByName` after request owners are restored. Shared compiler replies erase request bindings; each request binds its own callee sources. |
-| **Tier-4 Builtin Intrinsics & PHP 8.5 edge cases** | `abs(PHP_INT_MIN)` deopts to float promotion; `intdiv` guards `rhs == 0` (`DivisionByZeroError`) and `PHP_INT_MIN / -1` (`ArithmeticError`); `min`/`max` on floats guard `NaN`; `ord($s)` guards `strlen($s) == 1` and deopts otherwise so PHP 8.5 emits its exact deprecation warning; `disable_functions` and namespace-scoped builtins skip persistent caching and respect user overrides. |
-| **Tier-5 Associative Arrays & Strings** | Only non-numeric string keys (`numeric_key(k).is_none()`) use pre-hashed `jit_get_str_hashed` lookups; missing keys or mismatched element types trigger clean `STATUS_DEOPT`; in-place writes (`AssignDim` / `AssignDimOp`) separate COW through the checked owner at the first valid write and only overwrite existing plain scalar slots (never reallocating buckets); string truthiness matches PHP (`""` and `"0"` falsy); `strcmp` matches `zend_binary_strcmp` (`memcmp` + three-way length); `ValTy::Str` CVs/TMPs are materialized safely back into `frame.slots` on loop exit and deopt. |
-
----
-
-## 4. Interpreter Hot-Path Improvements (`--no-jit` & Non-JIT Code)
-
-Alongside Cranelift JIT, `crates/php-engine/src/vm/execute.rs` adds two zero-dependency interpreter fast paths that benefit all PHP code (including `php-rs-runtime` builds with `default-features = false`):
-- **Inline `AssignOp` fast path** for `$cv += / -= / *= / &= / |= / ^= / /= scalar` with unused result (`checked_*` on `Zval::Long`, direct arithmetic on `Zval::Double`).
-- **Inline numeric float fast path** for binary `+`, `-`, `*`, `/` (`y != 0.0`), `==`, `!=`, `===`, `!==`, `<`, `<=`, `<=>`.
-
----
-
-## 5. Usage, CLI Flags & Feature Gating
-
-The JIT is **enabled by default** in `php-rs` (`php-cli` and `php-engine` default features), with zero initialization overhead for scripts that never hit a hot loop or function.
+The `jit` feature is enabled by default in `php-engine` and `php-cli`. It is
+opt-in for `php-runtime`.
 
 ```bash
-# Default: Cranelift Tier-1 JIT enabled automatically
 target/release/php-rs script.php
-
-# Disable JIT (force pure interpreter, useful for A/B benchmarking)
 target/release/php-rs --no-jit script.php
-PHPRS_JIT=0 target/release/php-rs script.php
-
-# Print JIT compilation, entry, deopt, and fallback counters to stderr
 target/release/php-rs --jit-stats script.php
-PHPRS_JIT_STATS=1 target/release/php-rs script.php
 ```
 
-### Cargo Feature Matrix
-- `php-engine`: feature `jit` (enabled in `default`) pulls in pure-Rust `cranelift-{codegen,frontend,jit,module,native} 0.138`.
-- `php-cli` (`php-rs`): `jit` enabled by default (`target/release/php-rs` grows by only ~2 MiB to 49 MiB).
-- `php-runtime` (`php-rs-runtime`): `jit` is **opt-in** (disabled in `default`), preserving the minimal **18 MiB / 4-dylib** single-file executable stub. Build with `--features jit` if a minimal single-file binary also needs native JIT.
+`PHPRS_JIT=0` disables checked execution and `PHPRS_JIT_STATS=1` prints counters
+to stderr. The serve metrics retain the `phprs_jit_*` names.
 
----
+The [CLI differential cases](../tests/cases/jit) exercise both execution modes
+against the pinned PHP reference. The
+[shared-cache tests](../crates/php-cli/tests/jit_shared_cache.rs) cover multiple
+workers, preloaded helpers, and cache invalidation after a reload. The
+[migration record](safe-rust-kernel.md) contains release gates and measured
+performance.
 
-## 6. Measured Benchmarks (Apple Silicon macOS, Release Build)
+## Historical Cranelift benchmarks
 
-All benchmarks execute inside PHP measured via `hrtime(true)` (median of 5 runs), verifying identical output checksums across all modes. Compared against the pinned `target/php-reference-8.5.14-dev/sapi/cli/php -n` baseline (interpreter mode, no active OPcache JIT).
+These Apple Silicon macOS measurements are from releases with the former
+machine-code backend. They record historical behavior and throughput.
 
 ### Cold Execution (First Invocation — Includes Cranelift Compile Time)
 
@@ -241,31 +192,3 @@ Workload per request: `$body->integrate(5000, 0.001)` (4× `$this->prop` float l
 | `make_key_200k` (inlined rope builder + `strlen`, **11.5×** vs JIT7) | 10.14 ms | 123.93 ms | **9.10 ms** | **1.11× faster** | **13.62×** |
 | `decorate_200k` (inlined COW `$s .= ":#" . $n` + `strlen`) | 9.76 ms | 99.50 ms | **6.88 ms** | **1.42× faster** | **14.47×** |
 | `func_route_500k` (inlined 7-key assoc `classify_route(array $req)`) | 54.52 ms | 658.22 ms | **32.20 ms** | **1.69× faster** | **20.44×** |
-
-### Differential Parity Gate
-- `tests/cases/jit/*.php`: 13 dedicated differential suites covering scalar kernels, overflow promotion, division/modulo/shift/NaN deopts, polymorphic fallback, reference aliasing, deep recursion, packed arrays (COW, mixed types, OOB warnings), typed object properties, monomorphic method inlining, PHP 8.4 property hooks, packed `foreach` (value, key+value, mid-loop heterogeneous deopt, sparse holes, empty arrays), cross-function scalar CFG inlining, Tier-4 native builtin intrinsics + `TypeCheck` folding, Tier-5 associative array literal-key access + string predicates/comparison (`isset`, COW isolation, `strcmp` edge cases, shape-change deopt, CV string writeback), Tier-6 standalone object method JIT (`$this->prop`, typed `self`/`Class` params, mid-method overflow deopt, subclass `ClassId` guard, `$this->prop` OSR loops, and property hook safety), Tier-7 native string concatenation, `.=`, `RopeInit`/`RopeAdd`, `(string)` casts, self-concat COW isolation, `precision` INI sensitivity, and PHP 8.5 `NAN`-to-string warning deopt, and Tier-8 cross-function inlining of string/rope builders, COW string parameter mutations, associative-array route classifiers, and builtin intrinsics (including exact mid-callee deopt warnings/deprecations/exceptions).
-- `crates/php-cli/tests/jit_shared_cache.rs`: verifies `PROCESS_JIT` compiles scalar, OOP, and Tier-8 inlined string/assoc-helper kernels **exactly once** across 4 concurrent OS workers, achieves 100% cross-worker cache hits (`160/160` OOP hits, `96/96` Tier-8 hits, `0` deopts), exposes `phprs_jit_shared_cache_entries` on `/metrics`, and resets/recompiles safely on `SIGHUP` even when class property slot layouts shift.
-- `set_time_limit(1)` infinite-loop timeout inside JIT: byte-identical to `php -n`.
-- Full differential regression suite `tests/run.sh`: **`passed 1064, failed 0, skipped 0`** with JIT enabled by default.
-
----
-
-## 7. Future Roadmap
-
-- **Persistent PDO / SQLite / MySQL Connection Pool Telemetry & Management (`phprs_pdo_pool_*`)** + Prometheus gauges/counters in `php-rs serve`.
-- *(Completed in Phase 21)* Tier-8 cross-function inlining of string/rope builders, associative-array helpers, and builtin-intrinsic helpers (`InlinedFuncSite` v2 + `JitCtx::inlined_literals`).
-- *(Completed in Phase 20)* Built-in recurring interval & 5-field UTC cron scheduler (`phprs_task_schedule` / `phprs_task_unschedule` / `phprs_task_schedules`): see [`docs/task-queue.md`](task-queue.md).
-- *(Completed in Phase 19)* Tier-7 native string concatenation, `.=`, `RopeInit`/`RopeAdd`, `(string)` casts, and string-returning functions.
-- *(Completed in Phase 18)* In-process asynchronous background PHP task queue (`phprs_task_*`): see [`docs/task-queue.md`](task-queue.md).
-- *(Completed in Phase 17)* Cross-request & cross-worker `PROCESS_JIT` code sharing for OOP kernels via `JitCtx::class_ids` indirection.
-- *(Completed in Phase 16)* Standalone method JIT (`$this->prop` + typed object params) and process-wide `PROCESS_JIT` code sharing.
-- *(Completed in Phase 12)* Cross-worker immutable shared KV store (`phprs_shared_*`): see [`docs/shared-store.md`](shared-store.md).
-
-Shared lowering snapshots retain literal indices but omit opaque PHP values only
-when the lowered operation set cannot read them; a required opaque literal or a
-transfer over 16 MiB falls back to local compilation. Intrinsic selection excludes
-custom host functions, and shared keys include the intrinsic lowering descriptor.
-After `pcntl_fork()`, the child avoids inherited process-cache locks and compiler
-channels, using its local compiler for new kernels. Existing native entries remain
-usable. Inherited service handles are retained without joining vanished parent
-threads; this does not make arbitrary multithreaded host code fork-safe.
