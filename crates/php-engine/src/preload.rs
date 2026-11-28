@@ -36,7 +36,7 @@ use std::time::Instant;
 
 use crate::array::FastIndexMap as IndexMap;
 
-use crate::class::{ClassConst, ClassEntry, ClassEntryData, ClassId, Magic, PropInfo};
+use crate::class::{ClassConst, ClassEntry, ClassEntryData, ClassId, Magic, PropInfo, PropInfoRef};
 
 /// Request-owned mutable function instances; shared code never owns their state.
 pub(crate) struct RequestState {
@@ -144,14 +144,14 @@ struct PreloadedUserClass {
     trait_ids: Vec<ClassId>,
     trait_aliases: Vec<(ZStr, ZStr)>,
     consts: PreloadConstsTable,
-    props: IndexMap<ZStr, Rc<PropInfo>>,
-    slots: Vec<Rc<PropInfo>>,
+    props: IndexMap<ZStr, PropInfoRef>,
+    slots: Vec<PropInfoRef>,
     has_hook_statics: bool,
     has_method_statics: bool,
     /// Saved `CExpr::Lit` defaults for own `PropInfo`s when `defaults` wasn't
     /// pre-materialized, so `init_class_defaults`'s `.take()` can be restored
     /// on subsequent requests.
-    saved_lit_defaults: Vec<(Rc<PropInfo>, CExpr)>,
+    saved_lit_defaults: Vec<(PropInfoRef, CExpr)>,
     /// Pre-materialized immutable defaults table (only when `defaults_ready`
     /// was already true and every value is pure-immutable).
     defaults: Option<Vec<Zval>>,
@@ -869,7 +869,7 @@ impl Vm<'_> {
             let (props, slots) = if !u.has_hook_statics {
                 (u.props.clone(), u.slots.clone())
             } else {
-                let mut prop_remap: HashMap<*const PropInfo, Rc<PropInfo>> = HashMap::new();
+                let mut prop_remap: HashMap<*const PropInfo, PropInfoRef> = HashMap::new();
                 let mut props =
                     IndexMap::with_capacity_and_hasher(u.props.len(), Default::default());
                 for (name, prop) in &u.props {
@@ -881,20 +881,20 @@ impl Vm<'_> {
                                 *f = hydrate_func(f, &mut func_remap);
                             }
                         }
-                        let rc = Rc::new(p);
-                        prop_remap.insert(Rc::as_ptr(prop), rc.clone());
+                        let rc = PropInfoRef::new(p);
+                        prop_remap.insert(prop.as_ptr(), rc.clone());
                         rc
                     } else {
                         prop.clone()
                     };
                     props.insert(name.clone(), entry);
                 }
-                let slots: Vec<Rc<PropInfo>> = u
+                let slots: Vec<PropInfoRef> = u
                     .slots
                     .iter()
                     .map(|p| {
                         prop_remap
-                            .get(&Rc::as_ptr(p))
+                            .get(&p.as_ptr())
                             .cloned()
                             .unwrap_or_else(|| p.clone())
                     })

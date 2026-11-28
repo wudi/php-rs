@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::array::ArrayHandle;
+use crate::class::PropInfoRef;
 use std::rc::Rc;
 
 use super::Vm;
@@ -38,7 +39,7 @@ fn call_iterator_method(vm: &mut Vm, object: &ZObj, name: &[u8]) -> Option<Zval>
 pub struct PropKey {
     pub key: ZStr,
     pub display: ZStr,
-    pub info: Option<Rc<crate::class::PropInfo>>,
+    pub info: Option<crate::class::PropInfoRef>,
 }
 
 #[derive(Clone)]
@@ -663,8 +664,15 @@ impl Vm<'_> {
     /// `ZEND_REF_ADD_TYPE_SOURCE` for a typed declared property: FE_FETCH_RW
     /// binds the slot to a reference, so later writes go through the
     /// property's type check.
-    fn add_type_source(r: &ZRef, info: &Rc<crate::class::PropInfo>) {
-        if info.ty.is_some() && !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, info)) {
+    fn add_type_source(r: &ZRef, info: &crate::class::PropInfoRef) {
+        if info.ty.is_some()
+            && !r
+                .0
+                .sources
+                .borrow()
+                .iter()
+                .any(|s| PropInfoRef::ptr_eq(s, info))
+        {
             r.0.sources.borrow_mut().push(info.clone());
         }
     }

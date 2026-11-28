@@ -17,7 +17,7 @@ use std::rc::Rc;
 
 use super::arg;
 use crate::array::{Key, ZArray};
-use crate::class::{ClassEntry, cflags};
+use crate::class::{ClassEntry, PropInfoRef, cflags};
 use crate::func::BuiltinFn;
 use crate::identity_set::IdentitySet;
 use crate::object::{SLOT_RO_INIT, ZObj, oflags};
@@ -725,7 +725,7 @@ pub struct UnserState {
     allowed: Option<HashSet<Vec<u8>>>,
     /// typed property each (non-reference) slot cell belongs to, so a later
     /// `R:` can add the type source (`ref_props`)
-    ref_props: HashMap<usize, Rc<crate::class::PropInfo>>,
+    ref_props: HashMap<usize, crate::class::PropInfoRef>,
     cur_depth: i64,
     max_depth: i64,
 }
@@ -904,7 +904,12 @@ impl<'a> Fixup<'a> {
                     if let Zval::Ref(r) = &x {
                         if let Some(info) = ce.slots.iter().find(|s| s.slot as usize == i) {
                             if info.ty.is_some()
-                                && !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, info))
+                                && !r
+                                    .0
+                                    .sources
+                                    .borrow()
+                                    .iter()
+                                    .any(|s| PropInfoRef::ptr_eq(s, info))
                             {
                                 r.0.sources.borrow_mut().push(info.clone());
                             }
@@ -1812,7 +1817,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `zend_verify_prop_assignable_by_ref` (strict) for a just parsed slot.
-    fn verify_typed(&self, vm: &mut Vm, info: &Rc<crate::class::PropInfo>, cell: &ZRef) -> bool {
+    fn verify_typed(&self, vm: &mut Vm, info: &crate::class::PropInfoRef, cell: &ZRef) -> bool {
         let t = info.ty.clone().unwrap();
         match cell.get() {
             Zval::Ref(r) => {
@@ -1881,7 +1886,7 @@ impl<'a> Parser<'a> {
         vm: &mut Vm,
         ce: &Rc<ClassEntry>,
         key: &[u8],
-    ) -> Result<Option<Rc<crate::class::PropInfo>>, ()> {
+    ) -> Result<Option<crate::class::PropInfoRef>, ()> {
         if ce.props.is_empty() {
             return Ok(None);
         }
@@ -2052,8 +2057,14 @@ impl<'a> Parser<'a> {
 }
 
 /// `ZEND_REF_ADD_TYPE_SOURCE` (once per property).
-fn add_source(r: &ZRef, info: &Rc<crate::class::PropInfo>) {
-    if !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, info)) {
+fn add_source(r: &ZRef, info: &crate::class::PropInfoRef) {
+    if !r
+        .0
+        .sources
+        .borrow()
+        .iter()
+        .any(|s| PropInfoRef::ptr_eq(s, info))
+    {
         r.0.sources.borrow_mut().push(info.clone());
     }
 }

@@ -9,8 +9,8 @@ use crate::array::FastIndexMap as IndexMap;
 use super::errors::set_ex_prop;
 use super::{E, Vm};
 use crate::class::{
-    ClassConst, ClassEntry, ClassEntryData, Magic, PropInfo, cflags, class_by_id, register_class,
-    reserve_class_id,
+    ClassConst, ClassEntry, ClassEntryData, Magic, PropInfo, PropInfoRef, cflags, class_by_id,
+    register_class, reserve_class_id,
 };
 use crate::compile::{ClassDecl, TraitRule};
 use crate::constexpr::{CClass, CExpr};
@@ -63,8 +63,8 @@ fn kind_name_cap(ce: &ClassEntry) -> &'static str {
 
 /// Builder state while linking a class.
 struct Builder {
-    props: IndexMap<ZStr, Rc<PropInfo>>,
-    slots: Vec<Rc<PropInfo>>,
+    props: IndexMap<ZStr, PropInfoRef>,
+    slots: Vec<PropInfoRef>,
     defaults_n: usize,
     statics: Vec<Rc<RefCell<Zval>>>,
     consts: IndexMap<ZStr, Rc<ClassConst>>,
@@ -1277,7 +1277,7 @@ impl Vm<'_> {
                     *h = FuncRef::new(nf);
                 }
             }
-            let info = Rc::new(PropInfo {
+            let info = PropInfoRef::new(PropInfo {
                 name: pd.name.clone(),
                 flags,
                 slot,
@@ -1325,7 +1325,7 @@ impl Vm<'_> {
         // `properties_info` is child-first (own props, then inherited ones);
         // an internal class declares its own props after inheriting
         if decl.flags & cflags::INTERNAL == 0 {
-            b.props = own_first(b.props, |p: &Rc<PropInfo>| p.ce == id);
+            b.props = own_first(b.props, |p: &PropInfoRef| p.ce == id);
         }
 
         // own constants (+ interface constants)
@@ -1787,7 +1787,7 @@ impl Vm<'_> {
             // `do_inherit_property` for the interface's own properties (a
             // class that declares the property already went through the
             // parent/redeclaration path above)
-            let own: Vec<Rc<PropInfo>> = ic
+            let own: Vec<PropInfoRef> = ic
                 .props
                 .values()
                 .filter(|p| p.ce == ic.id)
@@ -1914,7 +1914,7 @@ impl Vm<'_> {
                         ) {
                             return None;
                         }
-                        let nf = Rc::new(ch);
+                        let nf = PropInfoRef::new(ch);
                         let slot = nf.slot as usize;
                         b.props.insert(pi.name.clone(), nf.clone());
                         if slot < b.slots.len() {
@@ -2347,7 +2347,7 @@ impl Vm<'_> {
             if p.ce != id {
                 continue;
             }
-            let inherited: Vec<&Rc<PropInfo>> = parent
+            let inherited: Vec<&PropInfoRef> = parent
                 .and_then(|x| x.props.get(pn))
                 .filter(|pp| pp.flags & acc::PRIVATE == 0)
                 .into_iter()

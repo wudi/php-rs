@@ -154,7 +154,7 @@ pub enum PathBase {
     Value(Zval),
     This,
     /// static property storage cell
-    Static(Rc<RefCell<Zval>>, Rc<crate::class::PropInfo>),
+    Static(Rc<RefCell<Zval>>, crate::class::PropInfoRef),
     VarVar(ZStr),
     Global(ZStr),
 }
@@ -592,7 +592,7 @@ pub struct VmState {
     pub error_throw: Option<&'static [u8]>,
     /// the typed property an `ASSIGN_REF` target resolved to
     /// (`zend_assign_to_property_reference`'s prop_info)
-    pub ref_prop: Option<Rc<crate::class::PropInfo>>,
+    pub ref_prop: Option<crate::class::PropInfoRef>,
     /// lowercase builtin function name -> handler (shared Rc, COW on `disable_functions`)
     pub builtin_fns: Rc<HashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>>,
     pub cwd: ZStr,

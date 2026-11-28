@@ -293,7 +293,7 @@ impl From<&[u8]> for ZStr {
 pub struct Reference {
     pub val: RefCell<Zval>,
     /// Typed properties this reference is bound to (`ZEND_REF_TYPE_SOURCES`).
-    pub sources: RefCell<Vec<Rc<crate::class::PropInfo>>>,
+    pub sources: RefCell<Vec<crate::class::PropInfoRef>>,
     /// 1-based slot in the GC root buffer, 0 when not buffered
     pub gc_idx: std::cell::Cell<u32>,
     /// Last field: release the PHP allocation after values and type sources.

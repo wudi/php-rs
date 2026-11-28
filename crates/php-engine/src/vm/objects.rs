@@ -9,7 +9,7 @@ use std::rc::Rc;
 use super::Vm;
 use super::paths::{FetchMode, Keep, Loc};
 use crate::array::{Key, ZArray};
-use crate::class::{ClassEntry, PropInfo, cflags};
+use crate::class::{ClassEntry, PropInfo, PropInfoRef, cflags};
 use crate::func::{Func, FuncRef, acc};
 use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj};
 use crate::zval::{ZRef, ZStr, Zval};
@@ -21,12 +21,12 @@ const GUARD_UNSET: u8 = 8;
 
 /// Result of `zend_get_property_offset`.
 pub(crate) enum PropLookup {
-    Slot(usize, Rc<PropInfo>),
+    Slot(usize, PropInfoRef),
     Dynamic,
-    Hooked(Rc<PropInfo>),
+    Hooked(PropInfoRef),
     /// visibility violation (info for the message); None is a name starting
     /// with "\0" (`zend_bad_property_name`)
-    Wrong(Option<Rc<PropInfo>>),
+    Wrong(Option<PropInfoRef>),
 }
 
 /// Which `ZEND_PROP_PURPOSE_*` consumer reads the hooked property table;
@@ -266,7 +266,7 @@ impl Vm<'_> {
     pub(crate) fn read_hooked_property_for_iter(
         &mut self,
         o: &ZObj,
-        info: &Rc<PropInfo>,
+        info: &PropInfoRef,
         name: &ZStr,
         by_ref: bool,
     ) -> Option<Zval> {
@@ -458,7 +458,7 @@ impl Vm<'_> {
         self.error_at_bytes(super::E::WARNING, &m, f, l);
     }
 
-    fn bad_property_access(&mut self, info: &Option<Rc<PropInfo>>, ce: &ClassEntry, name: &[u8]) {
+    fn bad_property_access(&mut self, info: &Option<PropInfoRef>, ce: &ClassEntry, name: &[u8]) {
         let Some(info) = info else {
             self.plain_error("Cannot access property starting with \"\\0\"");
             return;
@@ -636,7 +636,7 @@ impl Vm<'_> {
     }
 
     /// The declared slot still carries `IS_PROP_LAZY`.
-    fn slot_lazy(o: &ZObj, info: &Rc<PropInfo>) -> bool {
+    fn slot_lazy(o: &ZObj, info: &PropInfoRef) -> bool {
         o.slot_flags
             .borrow()
             .get(info.slot as usize)
@@ -647,7 +647,7 @@ impl Vm<'_> {
     /// class that declares it (the reflection `fake_scope` case).
     fn private_slot_in_scope(
         _o: &ZObj,
-        info: &Rc<PropInfo>,
+        info: &PropInfoRef,
         scope: Option<&Rc<ClassEntry>>,
     ) -> bool {
         if info.flags & crate::func::acc::PRIVATE == 0 {
@@ -659,7 +659,7 @@ impl Vm<'_> {
     /// `must_init && (!prop_info || slot lazy)`: the read/write/unset paths
     /// initialize only a lazily-tracked slot; a slot handled by
     /// `skipLazyInitialization` acts like a normal uninitialized property.
-    fn must_init_slot(o: &ZObj, info: Option<&Rc<PropInfo>>) -> bool {
+    fn must_init_slot(o: &ZObj, info: Option<&PropInfoRef>) -> bool {
         crate::builtins::lazy::must_init(o) && info.is_none_or(|i| Self::slot_lazy(o, i))
     }
 
@@ -672,7 +672,7 @@ impl Vm<'_> {
         name: &ZStr,
         scope: Option<&Rc<ClassEntry>>,
         is: bool,
-        info: Option<&Rc<PropInfo>>,
+        info: Option<&PropInfoRef>,
     ) -> Zval {
         if Self::must_init_slot(o, info) {
             // `guard_type` from zobj is re-set on the instance so its own
@@ -720,7 +720,7 @@ impl Vm<'_> {
         name: &ZStr,
         is: bool,
         _declared: bool,
-        info: Option<&Rc<PropInfo>>,
+        info: Option<&PropInfoRef>,
     ) -> Zval {
         let ce = o.ce().clone();
         if is {
@@ -1643,7 +1643,7 @@ impl Vm<'_> {
     /// gives up, so read_property runs the get hook with BP_VAR_W. A `&get`
     /// hook hands its reference back; any other value is the ordinary
     /// write-mode fetch result (`zend_execute.c:3486`).
-    fn hooked_ref_location(&mut self, o: &ZObj, info: &Rc<PropInfo>) -> Loc {
+    fn hooked_ref_location(&mut self, o: &ZObj, info: &PropInfoRef) -> Loc {
         let v = self.read_hooked_property(o, info, &info.name, false);
         if self.exception.is_some() {
             return Loc::Err;
@@ -1685,7 +1685,7 @@ impl Vm<'_> {
         name: &ZStr,
         mode: FetchMode,
         keep: &mut Vec<Keep>,
-    ) -> (Loc, Option<Rc<PropInfo>>) {
+    ) -> (Loc, Option<PropInfoRef>) {
         let loc = self.property_location(fi, o, name, mode, keep);
         // property_location follows refs; we need the slot itself
         if let Loc::Ptr(_) = loc {
@@ -2289,7 +2289,9 @@ impl Vm<'_> {
                 // `zend_std_unset_property` drops this property's type source,
                 // so an outside reference is no longer type-checked
                 if let Zval::Ref(r) = &old {
-                    r.0.sources.borrow_mut().retain(|s| !Rc::ptr_eq(s, &info));
+                    r.0.sources
+                        .borrow_mut()
+                        .retain(|s| !PropInfoRef::ptr_eq(s, &info));
                 }
                 o.slot_flags.borrow_mut()[i] |= SLOT_UNSET;
                 let defined = !old.is_undef();
@@ -2362,7 +2364,7 @@ impl Vm<'_> {
     fn read_hooked_property(
         &mut self,
         o: &ZObj,
-        info: &Rc<PropInfo>,
+        info: &PropInfoRef,
         name: &ZStr,
         is: bool,
     ) -> Zval {
@@ -2434,7 +2436,7 @@ impl Vm<'_> {
     fn write_hooked_property(
         &mut self,
         o: &ZObj,
-        info: &Rc<PropInfo>,
+        info: &PropInfoRef,
         name: &ZStr,
         v: Zval,
         scope: Option<&Rc<ClassEntry>>,
@@ -2576,7 +2578,7 @@ impl Vm<'_> {
         name: crate::opcode::Operand,
         kind: u32,
         silent: bool,
-    ) -> Option<(Rc<std::cell::RefCell<Zval>>, Rc<PropInfo>)> {
+    ) -> Option<(Rc<std::cell::RefCell<Zval>>, PropInfoRef)> {
         let ce = self.resolve_class_operand(fi, class, kind)?;
         let n = self.rd(fi, name);
         let name = self.to_zstr(&n)?;
@@ -2590,7 +2592,7 @@ impl Vm<'_> {
         name: &[u8],
         scope: Option<&Rc<ClassEntry>>,
         silent: bool,
-    ) -> Option<(Rc<std::cell::RefCell<Zval>>, Rc<PropInfo>)> {
+    ) -> Option<(Rc<std::cell::RefCell<Zval>>, PropInfoRef)> {
         if !self.init_statics(ce) {
             return None;
         }

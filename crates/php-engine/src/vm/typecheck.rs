@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::Vm;
 use super::fflags;
 use super::ops::{Num, NumInfo, fits_long, is_numeric_str};
-use crate::class::{ClassEntry, PropInfo};
+use crate::class::{ClassEntry, PropInfo, PropInfoRef};
 use crate::func::{Func, FuncRef};
 use crate::types::{TypeClass, TypeDecl, mask};
 use crate::zval::{ZRef, ZStr, Zval};
@@ -645,9 +645,9 @@ impl Vm<'_> {
     /// `zend_assign_to_typed_ref_ex`: `strict` is the assigning code's
     /// `strict_types` flag (ZEND_CATCH always passes true).
     pub(crate) fn assign_to_typed_ref_strict(&mut self, r: &ZRef, v: Zval, strict: bool) -> Zval {
-        let sources: Vec<Rc<PropInfo>> = r.0.sources.borrow().clone();
+        let sources: Vec<PropInfoRef> = r.0.sources.borrow().clone();
         let mut coerced: Option<Zval> = None;
-        let mut first: Option<Rc<PropInfo>> = None;
+        let mut first: Option<PropInfoRef> = None;
         let mut value = v;
         for info in &sources {
             let Some(t) = &info.ty else { continue };
@@ -712,7 +712,7 @@ impl Vm<'_> {
     }
 
     /// `zend_throw_ref_type_error_zval`.
-    pub(crate) fn ref_assign_type_error(&mut self, info: &Rc<PropInfo>, t: &TypeDecl, v: &Zval) {
+    pub(crate) fn ref_assign_type_error(&mut self, info: &PropInfoRef, t: &TypeDecl, v: &Zval) {
         if self.exception.is_some() {
             return;
         }
@@ -728,7 +728,7 @@ impl Vm<'_> {
 
     /// `zend_verify_property_type_error`: the plain "Cannot assign ... to
     /// property ..." form.
-    pub(crate) fn prop_assign_type_error(&mut self, info: &Rc<PropInfo>, t: &TypeDecl, v: &Zval) {
+    pub(crate) fn prop_assign_type_error(&mut self, info: &PropInfoRef, t: &TypeDecl, v: &Zval) {
         if self.exception.is_some() {
             return;
         }
@@ -790,7 +790,7 @@ impl Vm<'_> {
 
     /// `zend_throw_ref_type_error_type`: a reference already held by another
     /// typed property cannot be bound to `info`.
-    pub(crate) fn ref_type_error_type(&mut self, held: &PropInfo, info: &Rc<PropInfo>, v: &Zval) {
+    pub(crate) fn ref_type_error_type(&mut self, held: &PropInfo, info: &PropInfoRef, v: &Zval) {
         if self.exception.is_some() {
             return;
         }
@@ -811,7 +811,7 @@ impl Vm<'_> {
     /// `zend_magic_get_property_type_inconsistency_error`.
     pub(crate) fn __get_type_inconsistency_error(
         &mut self,
-        info: &Rc<PropInfo>,
+        info: &PropInfoRef,
         t: &TypeDecl,
         v: &Zval,
     ) {
@@ -830,7 +830,7 @@ impl Vm<'_> {
     }
 
     /// `zend_throw_conflicting_coercion_error`.
-    fn conflicting_coercion_error(&mut self, p1: &Rc<PropInfo>, p2: &Rc<PropInfo>, v: &Zval) {
+    fn conflicting_coercion_error(&mut self, p1: &PropInfoRef, p2: &PropInfoRef, v: &Zval) {
         if self.exception.is_some() {
             return;
         }

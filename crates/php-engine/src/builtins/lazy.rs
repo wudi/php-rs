@@ -469,7 +469,7 @@ fn init_proxy(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
             if let Zval::Ref(r) = &props[i] {
                 r.0.sources
                     .borrow_mut()
-                    .retain(|s| !Rc::ptr_eq(s, &ce.slots[i]));
+                    .retain(|s| !crate::class::PropInfoRef::ptr_eq(s, &ce.slots[i]));
             }
             props[i] = Zval::Undef;
             sflags[i] = SLOT_LAZY;
@@ -547,7 +547,12 @@ fn init_ghost(vm: &mut Vm, o: &ZObj) -> Option<ZObj> {
                 continue;
             }
             if let Zval::Ref(r) = p
-                && !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, info))
+                && !r
+                    .0
+                    .sources
+                    .borrow()
+                    .iter()
+                    .any(|s| crate::class::PropInfoRef::ptr_eq(s, info))
             {
                 r.0.sources.borrow_mut().push(info.clone());
             }

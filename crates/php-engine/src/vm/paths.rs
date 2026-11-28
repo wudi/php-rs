@@ -13,7 +13,7 @@ use super::execute::DimCtx;
 use super::location::{CellOwner, Kind, ObjectOwner, ReferenceOwner, Slot, TemporaryOwner};
 use super::{PathBase, Seg, Vm};
 use crate::array::{Key, ZArray};
-use crate::class::PropInfo;
+use crate::class::PropInfoRef;
 use crate::object::ZObj;
 use crate::opcode::{Op, Opcode, Operand};
 use crate::read_pin::ReadPin;
@@ -57,7 +57,7 @@ pub(crate) enum Keep {
     /// the slot just resolved belongs to this declared property: a following
     /// `[]` write must check whether the type allows an array
     /// (`zend_handle_fetch_obj_flags`' FETCH_DIM_WRITE)
-    Prop(Rc<PropInfo>),
+    Prop(PropInfoRef),
 }
 
 impl Keep {
@@ -485,7 +485,7 @@ impl Vm<'_> {
         };
         // `ZVAL_DEREF(container)`: a temporary reference (a `&get` hook's
         // return, a magic `__get`) is written through to its target
-        let mut typed_ref: Option<Rc<PropInfo>> = None;
+        let mut typed_ref: Option<PropInfoRef> = None;
         for k in keep.iter().rev() {
             if let Keep::Ref(r) = k
                 && p.points_to_reference(r)
@@ -497,7 +497,7 @@ impl Vm<'_> {
         }
         // a plain (non-reference) property slot: the promoted value must be
         // allowed by the declared type
-        let plain_prop: Option<Rc<PropInfo>> = match keep.last() {
+        let plain_prop: Option<PropInfoRef> = match keep.last() {
             Some(Keep::Prop(info)) if typed_ref.is_none() => {
                 let null_like = matches!(p.kind(self), Kind::Null | Kind::False);
                 null_like.then(|| info.clone())
@@ -1100,14 +1100,20 @@ impl Vm<'_> {
                                     old.0
                                         .sources
                                         .borrow_mut()
-                                        .retain(|source| !Rc::ptr_eq(source, info));
+                                        .retain(|source| !PropInfoRef::ptr_eq(source, info));
                                 }
                             })
                         };
                         let old = p.replace(self, Zval::Ref(r.clone()));
                         drop(old);
                         if let Some(info) = &self.ref_prop {
-                            if !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, info)) {
+                            if !r
+                                .0
+                                .sources
+                                .borrow()
+                                .iter()
+                                .any(|s| PropInfoRef::ptr_eq(s, info))
+                            {
                                 r.0.sources.borrow_mut().push(info.clone());
                             }
                         }
@@ -1375,7 +1381,13 @@ impl Vm<'_> {
                 if mode == FetchMode::Ref {
                     if let (Loc::Ptr(p), Some(info)) = (&loc, info) {
                         let r = p.make_ref(self);
-                        if !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, &info)) {
+                        if !r
+                            .0
+                            .sources
+                            .borrow()
+                            .iter()
+                            .any(|s| PropInfoRef::ptr_eq(s, &info))
+                        {
                             r.0.sources.borrow_mut().push(info.clone());
                         }
                     }
@@ -1421,7 +1433,12 @@ impl Vm<'_> {
                 let r = p.make_ref(self);
                 if let Some(info) = info
                     && info.ty.is_some()
-                    && !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, &info))
+                    && !r
+                        .0
+                        .sources
+                        .borrow()
+                        .iter()
+                        .any(|s| PropInfoRef::ptr_eq(s, &info))
                 {
                     r.0.sources.borrow_mut().push(info);
                 }
@@ -1517,7 +1534,7 @@ impl Vm<'_> {
     fn check_typed_ref_target(
         &mut self,
         fi: usize,
-        info: &Rc<crate::class::PropInfo>,
+        info: &crate::class::PropInfoRef,
         r: &ZRef,
     ) -> bool {
         let Some(t) = &info.ty else { return true };
@@ -1552,7 +1569,11 @@ impl Vm<'_> {
                     return false;
                 }
             }
-            let known = r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, info));
+            let known =
+                r.0.sources
+                    .borrow()
+                    .iter()
+                    .any(|s| PropInfoRef::ptr_eq(s, info));
             if !known {
                 r.0.sources.borrow_mut().push(info.clone());
             }
@@ -1561,7 +1582,13 @@ impl Vm<'_> {
         match self.coerce_prop_value_strict(&info, t, v, strict) {
             Some(nv) => {
                 r.set(nv);
-                if !r.0.sources.borrow().iter().any(|s| Rc::ptr_eq(s, info)) {
+                if !r
+                    .0
+                    .sources
+                    .borrow()
+                    .iter()
+                    .any(|s| PropInfoRef::ptr_eq(s, info))
+                {
                     r.0.sources.borrow_mut().push(info.clone());
                 }
                 true
@@ -1574,7 +1601,7 @@ impl Vm<'_> {
     /// property constrains it (`zend_verify_ref_array_assignable` /
     /// `check_type_array_assignable`). Raises the TypeError and returns true.
     fn promotion_forbidden(&mut self, keep: &[Keep], p: &Slot) -> bool {
-        let mut prop: Option<Rc<PropInfo>> = None;
+        let mut prop: Option<PropInfoRef> = None;
         for k in keep.iter().rev() {
             match k {
                 Keep::Prop(info) => {

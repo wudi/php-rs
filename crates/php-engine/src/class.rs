@@ -60,6 +60,57 @@ pub struct PropInfo {
     pub origin: ClassId,
 }
 
+const PROP_INFO_REQUEST: usize = legacy_rc_request(std::alloc::Layout::new::<PropInfo>());
+
+struct SharedPropInfo {
+    property: PropInfo,
+    _allocation: FixedHeader<PROP_INFO_REQUEST>,
+}
+
+/// Shared property metadata used by classes, slots, and typed references.
+#[derive(Clone)]
+#[repr(transparent)]
+pub struct PropInfoRef(Rc<SharedPropInfo>);
+
+impl PropInfoRef {
+    pub(crate) fn new(property: PropInfo) -> Self {
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
+        Self(Rc::new(SharedPropInfo {
+            property,
+            _allocation: allocation,
+        }))
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const PropInfo {
+        std::ptr::from_ref(&self.0.property)
+    }
+
+    pub(crate) fn ptr_eq(left: &Self, right: &Self) -> bool {
+        Rc::ptr_eq(&left.0, &right.0)
+    }
+}
+
+impl std::ops::Deref for PropInfoRef {
+    type Target = PropInfo;
+
+    fn deref(&self) -> &PropInfo {
+        &self.0.property
+    }
+}
+
+impl AsRef<PropInfo> for PropInfoRef {
+    fn as_ref(&self) -> &PropInfo {
+        self
+    }
+}
+
+impl std::fmt::Debug for PropInfoRef {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_ref(), fmt)
+    }
+}
+
 impl PropInfo {
     pub fn is_static(&self) -> bool {
         self.flags & crate::func::acc::STATIC != 0
@@ -133,9 +184,9 @@ pub struct ClassEntryData {
     pub trait_aliases: Vec<(ZStr, ZStr)>,
     pub consts: IndexMap<ZStr, Rc<ClassConst>>,
     /// instance and static properties by name
-    pub props: IndexMap<ZStr, Rc<PropInfo>>,
+    pub props: IndexMap<ZStr, PropInfoRef>,
     /// instance properties in slot order
-    pub slots: Vec<Rc<PropInfo>>,
+    pub slots: Vec<PropInfoRef>,
     /// default values per slot (lazily evaluated from `PropInfo::default`)
     pub defaults: RefCell<Vec<Zval>>,
     pub defaults_ready: Cell<bool>,

@@ -499,7 +499,7 @@ impl Drop for ZObject {
                 if !held_elsewhere {
                     r.0.sources
                         .borrow_mut()
-                        .retain(|s| !std::rc::Rc::ptr_eq(s, info));
+                        .retain(|s| !crate::class::PropInfoRef::ptr_eq(s, info));
                 }
             }
         }

@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::{BuiltinClass, arg, has_arg};
 use crate::array::{Key, ZArray};
-use crate::class::{ClassConst, ClassEntry, PropInfo, cflags};
+use crate::class::{ClassConst, ClassEntry, PropInfo, PropInfoRef, cflags};
 use crate::func::{AttrDecl, Func, FuncBody, FuncRef, acc};
 use crate::object::{Extra, ZObj};
 use crate::types::{TypeClass, TypeDecl, mask};
@@ -87,7 +87,7 @@ struct Data {
     class: Option<Rc<ClassEntry>>,
     func: Option<FuncRef>,
     param: Option<usize>,
-    prop: Option<Rc<PropInfo>>,
+    prop: Option<PropInfoRef>,
     /// class constant reflection target
     k: Option<(Rc<ClassEntry>, Rc<ClassConst>)>,
     /// `zend_attribute.args`: the unevaluated argument expressions. They are
@@ -144,7 +144,7 @@ fn get_func(o: &ZObj) -> Option<FuncRef> {
 fn get_param(o: &ZObj) -> Option<usize> {
     data(o, |d| d.param)
 }
-fn get_prop(o: &ZObj) -> Option<Rc<PropInfo>> {
+fn get_prop(o: &ZObj) -> Option<PropInfoRef> {
     data(o, |d| d.prop.clone())
 }
 fn empty() -> Zval {
@@ -264,7 +264,7 @@ fn method_object(vm: &mut Vm, ce: Rc<ClassEntry>, f: FuncRef) -> Zval {
     Zval::Obj(o)
 }
 /// `reflection_property_factory`.
-fn property_object(vm: &mut Vm, ce: Rc<ClassEntry>, key: ZStr, p: Option<Rc<PropInfo>>) -> Zval {
+fn property_object(vm: &mut Vm, ce: Rc<ClassEntry>, key: ZStr, p: Option<PropInfoRef>) -> Zval {
     let Some(o) = reflection_object(vm, b"reflectionproperty") else {
         return Zval::Null;
     };
@@ -527,7 +527,7 @@ fn rc_has_property(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     });
     Zval::Bool(dyn_prop)
 }
-fn visible_prop(ce: &Rc<ClassEntry>, name: &[u8]) -> Option<Rc<PropInfo>> {
+fn visible_prop(ce: &Rc<ClassEntry>, name: &[u8]) -> Option<PropInfoRef> {
     ce.props
         .get(name)
         .filter(|p| p.flags & acc::PRIVATE == 0 || p.ce == ce.id)
@@ -2688,7 +2688,7 @@ fn rprop_attrs(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// `reflection_property_get_effective_prop`: an object of a subclass sees its
 /// own overriding property, unless this one is private. A dynamic property
 /// reference (`ref->prop == NULL`) resolves against the object's class.
-fn effective_prop(vm: &Vm, name: &ZStr, o: &ZObj) -> Option<Rc<PropInfo>> {
+fn effective_prop(vm: &Vm, name: &ZStr, o: &ZObj) -> Option<PropInfoRef> {
     let scope = get_class(&this(vm))?;
     let ce = o.ce().clone();
     match get_prop(&this(vm)) {
@@ -2828,7 +2828,7 @@ fn rprop_set_raw_value(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 /// `reflection_property_check_lazy_compatible`.
-fn lazy_compatible(vm: &mut Vm, p: Option<Rc<PropInfo>>, name: &ZStr, method: &str) -> bool {
+fn lazy_compatible(vm: &mut Vm, p: Option<PropInfoRef>, name: &ZStr, method: &str) -> bool {
     let ce = get_class(&this(vm));
     let Some(p) = p else {
         vm.throw_error(
@@ -4625,7 +4625,7 @@ fn enum_case_string(vm: &mut Vm, name: &ZStr, c: &Rc<ClassConst>, indent: &str) 
     s
 }
 /// `_property_string`.
-fn property_string(vm: &mut Vm, p: &Rc<PropInfo>, name: Option<&ZStr>, indent: &str) -> String {
+fn property_string(vm: &mut Vm, p: &PropInfoRef, name: Option<&ZStr>, indent: &str) -> String {
     let mut s = String::new();
     if let Some(d) = &p.doc {
         s.push_str(indent);
