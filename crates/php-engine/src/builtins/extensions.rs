@@ -476,6 +476,8 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     ExtensionDefinition::builtin("zip")
         .with_tables(&[super::zip::FUNCS])
         .with_version(zip_version),
+    #[cfg(feature = "ext-parallel")]
+    super::parallel::DEFINITION,
 ];
 
 /// Names in module registry order, also used by Composer's platform inventory.

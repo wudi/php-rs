@@ -146,6 +146,23 @@ impl Vm<'_> {
         }
     }
 
+    #[cfg(feature = "ext-parallel")]
+    pub(crate) fn complete_transferred_closure(
+        object: &ZObj,
+        bound: Option<ZObj>,
+        values: Vec<Zval>,
+    ) {
+        let mut extra = object.extra.borrow_mut();
+        let Extra::Closure(closure) = &mut *extra else {
+            unreachable!("transfer allocated a Closure shell");
+        };
+        closure.data.this = bound;
+        let mut statics = closure.data.statics.borrow_mut();
+        for value in values {
+            statics.push(value);
+        }
+    }
+
     pub fn new_closure(&mut self, data: ClosureData) -> ZObj {
         let ce = self.closure_ce();
         // `zend_create_closure_ex` copies the function and sets CLOSURE on the

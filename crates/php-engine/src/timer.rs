@@ -339,6 +339,10 @@ impl crate::vm::Vm<'_> {
     /// the caller must stop running ops.
     #[inline]
     pub fn timer_tick(&mut self) -> bool {
+        #[cfg(feature = "ext-parallel")]
+        if self.parallel_interrupted() {
+            return false;
+        }
         if !self.timer.armed() {
             return true;
         }
@@ -373,6 +377,10 @@ impl crate::vm::Vm<'_> {
         let slice = Duration::from_millis(50);
         let start = Instant::now();
         loop {
+            #[cfg(feature = "ext-parallel")]
+            if self.parallel_interrupted() {
+                return false;
+            }
             if self.timer.expired() {
                 self.execution_timeout();
                 return false;
@@ -383,6 +391,19 @@ impl crate::vm::Vm<'_> {
             }
             std::thread::sleep(slice.min(dur - elapsed));
         }
+    }
+
+    #[cfg(feature = "ext-parallel")]
+    pub(crate) fn parallel_interrupted(&mut self) -> bool {
+        if self
+            .parallel_interrupt
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            self.bailout = true;
+            return true;
+        }
+        false
     }
 
     /// `zend_timeout()` (zend_execute_API.c:1457): the limit expired. Zend

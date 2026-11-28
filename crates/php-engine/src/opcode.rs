@@ -10,6 +10,9 @@ use crate::heap_allocation::{FixedHeader, legacy_rc_request_without_metadata};
 use crate::owned_vec::OwnedVec;
 use crate::zval::{ZStr, Zval};
 
+/// Return emitted when control reaches the end of a function body.
+pub(crate) const IMPLICIT_RETURN: u32 = 1;
+
 /// An instruction operand. `Tmp` indexes the frame slot array directly
 /// (CVs occupy the first `vars.len()` slots).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
