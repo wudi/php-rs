@@ -1,32 +1,55 @@
 //! Ambient context slots used by native callback APIs without call-local userdata.
 
-use std::cell::Cell;
-use std::thread::LocalKey;
+#![forbid(unsafe_code)]
 
-pub(super) struct Restore<T: Copy + 'static> {
-    key: &'static LocalKey<Cell<T>>,
-    previous: T,
-}
+#[cfg(any(
+    feature = "ext-sqlite3",
+    feature = "ext-pdo-sqlite",
+    feature = "ext-pdo-pgsql",
+    feature = "ext-pgsql",
+    feature = "ext-readline",
+    feature = "ext-libxml",
+    feature = "ext-intl",
+))]
+pub(super) use guard::Restore;
 
-impl<T: Copy> Restore<T> {
-    pub(super) fn replace(key: &'static LocalKey<Cell<T>>, value: T) -> Self {
-        Self {
-            key,
-            previous: key.replace(value),
+#[cfg(any(
+    feature = "ext-sqlite3",
+    feature = "ext-pdo-sqlite",
+    feature = "ext-pdo-pgsql",
+    feature = "ext-pgsql",
+    feature = "ext-readline",
+    feature = "ext-libxml",
+    feature = "ext-intl",
+))]
+mod guard {
+    use std::cell::Cell;
+    use std::thread::LocalKey;
+
+    pub(in crate::builtins) struct Restore<T: Copy + 'static> {
+        key: &'static LocalKey<Cell<T>>,
+        previous: T,
+    }
+
+    impl<T: Copy> Restore<T> {
+        pub(in crate::builtins) fn replace(key: &'static LocalKey<Cell<T>>, value: T) -> Self {
+            Self {
+                key,
+                previous: key.replace(value),
+            }
         }
     }
-}
 
-impl<T: Copy> Drop for Restore<T> {
-    fn drop(&mut self) {
-        self.key.set(self.previous);
+    impl<T: Copy> Drop for Restore<T> {
+        fn drop(&mut self) {
+            self.key.set(self.previous);
+        }
     }
 }
 
 /// Keep an activation's foreign callback routes off TLS while its stack is
 /// parked. Each native callback scope resumes on the stack that installed it.
 pub(super) fn without_callbacks<T>(switch: impl FnOnce() -> T) -> T {
-    let _pdo = Restore::replace(&super::pdo::DB_ERR, std::ptr::null_mut());
     #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
     let _sqlite = Restore::replace(&super::pdo_sqlite::CB_VM, std::ptr::null_mut());
     #[cfg(feature = "ext-pdo-pgsql")]

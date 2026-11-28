@@ -676,6 +676,7 @@ impl SqliteStmt {
                             }
                             None => {
                                 pdo::raise_impl_error(
+                                    vm,
                                     &st.db,
                                     Some(st),
                                     b"HY105",

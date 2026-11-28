@@ -430,7 +430,7 @@ impl DblibStmt {
             .unwrap_or_else(|| st.query_string.borrow().clone())
     }
 
-    fn next_rowset_no_cancel(&self, st: &Stmt) -> bool {
+    fn next_rowset_no_cancel(&self, vm: &mut Vm, st: &Stmt) -> bool {
         let link = self.db.link.get();
         self.set_userdata();
         let mut ret;
@@ -444,6 +444,7 @@ impl DblibStmt {
         }
         if ret == FAIL {
             pdo::raise_impl_error(
+                vm,
                 &st.db,
                 Some(st),
                 b"HY000",
@@ -468,7 +469,7 @@ impl DblibStmt {
 }
 
 impl PdoStmt for DblibStmt {
-    fn execute(&self, _vm: &mut Vm, st: &Stmt) -> bool {
+    fn execute(&self, vm: &mut Vm, st: &Stmt) -> bool {
         // `pdo_dblib_stmt_cursor_closer`
         self.close_cursor();
         let sql = st
@@ -487,7 +488,7 @@ impl PdoStmt for DblibStmt {
             self.sync_code(st);
             return false;
         }
-        self.next_rowset_no_cancel(st);
+        self.next_rowset_no_cancel(vm, st);
         let rc = (unsafe { dbcount(link) }) as i64;
         let cols = (unsafe { dbnumcols(link) }) as i64;
         st.row_count.set(rc);
@@ -498,12 +499,13 @@ impl PdoStmt for DblibStmt {
         true
     }
 
-    fn fetch(&self, _vm: &mut Vm, st: &Stmt) -> Option<Vec<Zval>> {
+    fn fetch(&self, vm: &mut Vm, st: &Stmt) -> Option<Vec<Zval>> {
         let link = self.db.link.get();
         self.set_userdata();
         let ret = unsafe { dbnextrow(link) };
         if ret == FAIL {
             pdo::raise_impl_error(
+                vm,
                 &st.db,
                 Some(st),
                 b"HY000",
@@ -592,7 +594,7 @@ impl PdoStmt for DblibStmt {
         true
     }
 
-    fn next_rowset(&self, _vm: &mut Vm, st: &Stmt) -> bool {
+    fn next_rowset(&self, vm: &mut Vm, st: &Stmt) -> bool {
         let link = self.db.link.get();
         if link.is_null() {
             return false;
@@ -603,6 +605,7 @@ impl PdoStmt for DblibStmt {
             ret = unsafe { dbnextrow(link) };
             if ret == FAIL {
                 pdo::raise_impl_error(
+                    vm,
                     &st.db,
                     Some(st),
                     b"HY000",
@@ -612,7 +615,7 @@ impl PdoStmt for DblibStmt {
                 return false;
             }
         }
-        let ok = self.next_rowset_no_cancel(st);
+        let ok = self.next_rowset_no_cancel(vm, st);
         self.sync_code(st);
         ok
     }
@@ -1386,6 +1389,7 @@ pub fn open(
             Some((_, v)) => {
                 if (unsafe { dbsetlversion(login, *v) }) == FAIL {
                     pdo::raise_impl_error(
+                        vm,
                         db,
                         None,
                         b"HY000",
@@ -1396,6 +1400,7 @@ pub fn open(
             }
             None => {
                 pdo::raise_impl_error(
+                    vm,
                     db,
                     None,
                     b"HY000",

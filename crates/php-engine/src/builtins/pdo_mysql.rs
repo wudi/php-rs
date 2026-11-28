@@ -783,6 +783,7 @@ pub fn mysql_parse_params(
     let has_positional = placeholders.iter().any(|&(p, _)| sql[p] == b'?');
     if has_named && has_positional {
         pdo::raise_impl_error(
+            vm,
             &st.db,
             Some(st),
             b"HY093",
@@ -806,6 +807,7 @@ pub fn mysql_parse_params(
             });
         if !all_bound {
             pdo::raise_impl_error(
+                vm,
                 &st.db,
                 Some(st),
                 b"HY093",
@@ -844,6 +846,7 @@ pub fn mysql_parse_params(
         let name = &sql[pos..pos + len];
         let Some(p) = param_index(&params, name, bindno) else {
             pdo::raise_impl_error(
+                vm,
                 &st.db,
                 Some(st),
                 b"HY093",
@@ -2691,6 +2694,7 @@ impl PdoStmt for MysqlStmtState {
             };
             let Some(mut s) = crate::resource::stream_of_resource(vm, res) else {
                 pdo::raise_impl_error(
+                    vm,
                     &st.db,
                     Some(st),
                     b"HY105",
