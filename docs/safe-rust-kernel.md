@@ -5930,6 +5930,23 @@ seven interleaved samples. The earlier general checked loop measured
 The macOS scratch release matches the reference in all 37 focused JIT
 cases in both modes. All 372 optimized heap-shadow tests pass.
 
+Checkpoint 99 uses the checked block executor for scalar OSR. Each exit
+after the compiled region and each deoptimization carries the mask from
+the loop analysis. A PHP test covers breaking out of a compiled branch
+and resuming an overflowing addition. The optimized linear integer paths
+still run through their direct loop executors.
+
+Both platforms pass 373 optimized tests, 38 JIT and interpreter
+comparisons, and 284 warm HTTP comparisons. macOS passes all 1,153 CLI
+cases and all three multi-worker cache tests. Linux passes both pinned
+OOM PHPTs and the native extension, index and preload tests.
+
+The original local OSR timeout fixture sometimes finished its four
+billion iterations in 0.941 seconds. The revised fixture keeps the same
+loop shape and uses the largest signed 64-bit counter bound. It reaches
+the timeout in both execution modes on both platforms, with matching
+diagnostic bytes and exit 255.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
