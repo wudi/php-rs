@@ -349,11 +349,28 @@ impl Vm<'_> {
             }
         }
 
-        // 4. Execute native loop code.
+        // 4. Execute the compiled loop.
         let poll = self.timer.jit_poll_scope();
-        // SAFETY: `buf` has MAX_JIT_SLOTS entries and ctx lives across the call.
-        // Object and array words resolve in their execution scopes.
-        let target_ip = unsafe { (cl.entry_fn)(buf.as_mut_ptr(), &mut ctx) };
+        let target_ip = match &cl.entry {
+            super::LoopEntry::Native(entry) => {
+                // SAFETY: buf holds MAX_JIT_SLOTS entries and ctx remains live.
+                // Owner words resolve within their execution scopes.
+                unsafe { entry(buf.as_mut_ptr(), &mut ctx) }
+            }
+            super::LoopEntry::Integer(code) => {
+                let ip = match code.execute(&mut buf, || {
+                    super::helpers::phprs_jit_interrupt_requested() != 0
+                }) {
+                    Ok(target) => target,
+                    Err(resume) => {
+                        ctx.status = STATUS_DEOPT;
+                        resume
+                    }
+                };
+                ctx.resume_ip = ip;
+                ip
+            }
+        };
         drop(poll);
         drop(objects);
 
@@ -862,7 +879,7 @@ impl Vm<'_> {
 #[cfg(test)]
 mod tests {
     use crate::func::FuncBody;
-    use crate::jit::{FuncJitState, JitStats, ValTy};
+    use crate::jit::{FuncJitState, JitStats, LoopJitState, ValTy};
     use crate::{RequestGuard, Vm};
 
     fn run(enabled: bool) -> (Vec<u8>, JitStats) {
@@ -921,6 +938,38 @@ mod tests {
             assert_eq!(owned, observed);
         }
         (output, stats)
+    }
+
+    #[test]
+    fn integer_loop_uses_checked_code_for_exit_and_overflow() {
+        let source = include_bytes!("../../../../tests/cases/jit/owned_integer_osr.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let function = vm.functions.get(b"observed_loop".as_slice()).unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let [entry] = state.loops.as_slice() else {
+                    panic!("expected one OSR site");
+                };
+                let LoopJitState::Compiled(code) = &entry.state else {
+                    panic!("integer loop did not compile");
+                };
+                assert!(matches!(&code.entry, crate::jit::LoopEntry::Integer(_)));
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert_eq!(stats.func_entries, 0);
+                assert_eq!(stats.loop_osr_entries, 2);
+                assert_eq!(stats.deopts, 1);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
     }
 
     #[test]

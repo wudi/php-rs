@@ -25,8 +25,8 @@ use super::analyze::{
 };
 use super::{
     CompiledFeIter, CompiledFunc, CompiledLoop, FuncEntryFn, FunctionEntry, JIT_POLL_INTERVAL,
-    JitCtx, JitIterBuf, LoopEntryFn, MAX_JIT_CLASSES, STATUS_DEOPT, STATUS_FALLBACK_ENTRY,
-    STATUS_OK, ScalarTy, ValTy,
+    JitCtx, JitIterBuf, LoopEntry, LoopEntryFn, MAX_JIT_CLASSES, STATUS_DEOPT,
+    STATUS_FALLBACK_ENTRY, STATUS_OK, ScalarTy, ValTy,
 };
 
 const OFF_THIS_WORD: i32 = std::mem::offset_of!(JitCtx, this_word) as i32;
@@ -567,7 +567,7 @@ pub fn compile_loop(
         class_ids: plan.class_ids_array(),
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
-        entry_fn,
+        entry: LoopEntry::Native(entry_fn),
         _code_owner: None,
         uses_string_owners,
     })

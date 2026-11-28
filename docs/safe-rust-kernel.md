@@ -5627,6 +5627,28 @@ observer. Checkpoint 83 without interception returned the full file and exited
 lengths, read errors, wrapper callbacks, filters and the stat cache.
 The resource module now denies `unsafe`; its `pclose` call is scoped to that
 foreign handle operation. All 353 macOS heap-shadow tests pass.
+All 1,143 local CLI cases and 284 cross-request HTTP responses match the
+reference. The 1,073 pinned file and stream PHPTs produced five different
+parallel verdicts from checkpoint 83. Each has the same outcome in both
+builds on serial rerun. This includes the existing `readlink` warning
+difference (`Not a directory` versus `Invalid argument`).
+On macOS, 48 cached 4 MiB reads took a median 7.481 ms across nine samples,
+up from 6.772 ms at checkpoint 83. Both runs produced the same checksum.
+
+Checkpoint 85 executes a contiguous integer loop and its backward condition
+as a checked Rust artifact. It keeps the existing live-in guards, loop exit
+masks and request-local writeback. Overflow resumes at the original arithmetic
+opcode, and interrupt polling runs every 4,096 taken backward edges. The loop
+artifact shares the same cache keys and reload generation as native code.
+Unsupported loops continue through the existing native backend. Two targeted
+unit tests exercise normal exit, overflow resume and exact poll cadence.
+All 28 focused PHP fixtures match with JIT enabled and disabled, including
+the real timer interruption. The four-worker cache test matches 34 reference
+responses and records 32 cache hits before reloading the generation. In a
+5-million-iteration test, seven macOS samples give median times of 4.353 ms
+for the previous native loop, 32.032 ms for the checked loop and 234.634 ms
+for interpretation. The extra dispatch cost in the checked loop remains a
+performance target.
 
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned

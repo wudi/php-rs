@@ -289,6 +289,12 @@ pub type LoopEntryFn = unsafe extern "C" fn(*mut i64, *mut JitCtx) -> u32;
 pub type FuncEntryFn = unsafe extern "C" fn(*mut i64, *mut JitCtx) -> i64;
 
 #[derive(Clone)]
+enum LoopEntry {
+    Native(LoopEntryFn),
+    Integer(Arc<safe_scalar::Loop>),
+}
+
+#[derive(Clone)]
 enum FunctionEntry {
     Native(FuncEntryFn),
     IntegerLeaf(Arc<safe_scalar::Function>),
@@ -338,7 +344,7 @@ pub struct CompiledLoop<C = Rc<OpArray>> {
     pub _inlined_oas: Vec<C>,
     pub uses_objects: bool,
     pub uses_string_owners: bool,
-    pub entry_fn: LoopEntryFn,
+    entry: LoopEntry,
     /// Keeps the backing shared `JITModule` executable pages mapped across reloads.
     pub(crate) _code_owner: Option<SharedCodeOwner>,
 }
@@ -362,7 +368,7 @@ impl<C> CompiledLoop<C> {
             _inlined_oas: self._inlined_oas.into_iter().map(|_| ()).collect(),
             uses_objects: self.uses_objects,
             uses_string_owners: self.uses_string_owners,
-            entry_fn: self.entry_fn,
+            entry: self.entry,
             _code_owner: self._code_owner,
         }
     }
@@ -731,6 +737,10 @@ impl JitRuntime {
                 return Some(bind_shared_loop(shared, plan));
             }
         }
+        if let Some(compiled) = compile_integer_loop(oa, plan) {
+            self.stats.loops_compiled += 1;
+            return Some(bind_shared_loop(compiled, plan));
+        }
         let id = self.next_id;
         self.next_id += 1;
         let (module, ctx, fb_ctx) = self.ensure_local_module()?;
@@ -821,10 +831,20 @@ fn compile_integer_leaf(oa: &OpArray, plan: &analyze::FuncPlan) -> Option<Shared
 /// Bound cheaply to any request's VM-local `ClassId`s via `bind_shared_loop`.
 #[derive(Clone)]
 struct SharedLoopCode {
-    entry_fn: LoopEntryFn,
+    entry: LoopEntry,
     exit_valid_masks: Vec<(u32, u64)>,
     uses_string_owners: bool,
-    code_owner: SharedCodeOwner,
+    code_owner: Option<SharedCodeOwner>,
+}
+
+fn compile_integer_loop(oa: &OpArray, plan: &analyze::LoopPlan) -> Option<SharedLoopCode> {
+    let code = safe_scalar::Loop::compile(oa, plan)?;
+    Some(SharedLoopCode {
+        exit_valid_masks: code.exit_masks(plan)?,
+        entry: LoopEntry::Integer(Arc::new(code)),
+        uses_string_owners: false,
+        code_owner: None,
+    })
 }
 
 fn bind_shared_func(shared: SharedFuncCode, plan: &analyze::FuncPlan) -> Arc<CompiledFunc> {
@@ -867,8 +887,8 @@ fn bind_shared_loop(shared: SharedLoopCode, plan: &analyze::LoopPlan) -> Arc<Com
         _inlined_oas: plan.inlined_oas.clone(),
         uses_objects: plan.uses_objects,
         uses_string_owners: shared.uses_string_owners,
-        entry_fn: shared.entry_fn,
-        _code_owner: Some(shared.code_owner),
+        entry: shared.entry,
+        _code_owner: shared.code_owner,
     })
 }
 
@@ -1286,13 +1306,17 @@ fn persistent_compile_loop(
     if total >= MAX_PERSISTENT_CACHE_ENTRIES {
         return None;
     }
-    let compiler = generation.native_compiler()?;
-    let compiled = compiler.region(oa, plan)?;
-    let shared = SharedLoopCode {
-        entry_fn: compiled.entry_fn,
-        exit_valid_masks: compiled.exit_valid_masks,
-        uses_string_owners: compiled.uses_string_owners,
-        code_owner: SharedCodeOwner(compiler.clone()),
+    let shared = if let Some(compiled) = compile_integer_loop(oa, plan) {
+        compiled
+    } else {
+        let compiler = generation.native_compiler()?;
+        let compiled = compiler.region(oa, plan)?;
+        SharedLoopCode {
+            entry: compiled.entry,
+            exit_valid_masks: compiled.exit_valid_masks,
+            uses_string_owners: compiled.uses_string_owners,
+            code_owner: Some(SharedCodeOwner(compiler.clone())),
+        }
     };
     generation
         .loops
