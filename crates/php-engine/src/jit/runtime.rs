@@ -1715,6 +1715,45 @@ mod tests {
     }
 
     #[test]
+    fn checked_inlined_method_writes_once_after_all_guards_pass() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_method_updates.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                for name in [
+                    b"checked_inline_read_back".as_slice(),
+                    b"checked_inline_adjust",
+                ] {
+                    let function = vm.functions.get(name).unwrap();
+                    let FuncBody::User(ops) = &function.body else {
+                        panic!("expected user opcodes");
+                    };
+                    let state = ops.jit.borrow();
+                    let [entry] = state.loops.as_slice() else {
+                        panic!("expected one OSR loop");
+                    };
+                    let LoopJitState::Compiled(compiled) = &entry.state else {
+                        panic!("mutating method did not compile");
+                    };
+                    let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
+                        panic!("expected checked mutating method caller");
+                    };
+                    assert!(code.uses_inlines() && compiled.uses_objects);
+                }
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert_eq!(stats.loop_osr_entries, 3);
+                assert!(stats.deopts >= 1);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn integer_whole_function_counter_preserves_entry_and_overflow() {
         let source =
             include_bytes!("../../../../tests/cases/jit/checked_integer_function_counter.php");

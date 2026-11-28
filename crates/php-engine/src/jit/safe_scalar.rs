@@ -459,6 +459,22 @@ impl Property {
         (helpers::phprs_jit_object_failed() == 0).then_some(value)
     }
 
+    fn update_values(
+        self,
+        rhs: Word,
+        operation: Option<Arithmetic>,
+        slots: &[i64; MAX_JIT_SLOTS],
+        ctx: &JitCtx,
+    ) -> Option<(i64, i64)> {
+        let rhs = rhs.read(slots);
+        if let Some(operation) = operation {
+            let old = self.read(slots, ctx)?;
+            Some((old, operation.apply(old, rhs)?))
+        } else {
+            Some((rhs, rhs))
+        }
+    }
+
     fn write(self, slots: &[i64; MAX_JIT_SLOTS], ctx: &JitCtx, value: i64) -> bool {
         let word = self.receiver(slots, ctx);
         let Some(&class) = ctx.class_ids.get(usize::from(self.class_slot)) else {
@@ -497,6 +513,7 @@ enum InlineBody {
         receiver: Word,
         class_slot: u8,
         path: ReturnPath,
+        writes_property: bool,
     },
 }
 
@@ -531,15 +548,7 @@ impl InlineCall {
     }
 
     fn compile_method(oa: &OpArray, slots: Slots<'_>, site: &InlinedMethodSite) -> Option<Self> {
-        if site.ret_widen_float
-            || site.prop_accesses.keys().any(|&ip| {
-                !site
-                    .m_oa
-                    .ops
-                    .get(ip)
-                    .is_some_and(|op| op.code == Opcode::FetchObjR)
-            })
-        {
+        if site.ret_widen_float {
             return None;
         }
         let (receiver, ValTy::Obj(_)) = Word::typed(oa, slots, site.obj_op)? else {
@@ -580,11 +589,20 @@ impl InlineCall {
             &reachable,
             ValTy::Scalar(site.ret_ty?),
         )?;
+        let writes = path
+            .steps
+            .iter()
+            .filter(|step| matches!(step, Step::WriteProperty { .. }))
+            .count();
+        if writes > 1 {
+            return None;
+        }
         Some(Self {
             body: InlineBody::Method {
                 receiver,
                 class_slot: site.class_slot,
                 path,
+                writes_property: writes == 1,
             },
             args,
         })
@@ -601,6 +619,7 @@ impl InlineCall {
                 receiver,
                 class_slot,
                 path,
+                writes_property,
             } => {
                 let word = receiver.read(slots);
                 let class = *ctx.class_ids.get(usize::from(*class_slot))?;
@@ -608,7 +627,12 @@ impl InlineCall {
                     return None;
                 }
                 let previous = std::mem::replace(&mut ctx.this_word, word);
-                let result = path.execute(&mut local, ctx, &[]).ok();
+                let result = if *writes_property {
+                    path.execute_with_deferred_write(&mut local, ctx)
+                } else {
+                    path.execute(&mut local, ctx, &[])
+                }
+                .ok();
                 ctx.this_word = previous;
                 result
             }
@@ -1132,6 +1156,60 @@ impl ReturnPath {
         inlined: &[InlineCall],
     ) -> Result<i64, u32> {
         run_steps(&self.steps, slots, ctx, inlined)?;
+        Ok(self.result.read(slots))
+    }
+
+    fn execute_with_deferred_write(
+        &self,
+        slots: &mut [i64; MAX_JIT_SLOTS],
+        ctx: &mut JitCtx,
+    ) -> Result<i64, u32> {
+        // Inlined guards resume at the caller's INIT_METHOD_CALL. Keep a
+        // single speculative write local until every operation has succeeded.
+        let mut pending: Option<(Property, i64, u32)> = None;
+        for &step in &self.steps {
+            match step {
+                Step::ReadProperty {
+                    target,
+                    property,
+                    resume_ip,
+                } => {
+                    slots[target] = if let Some((updated, value, _)) = pending
+                        && property.class_slot == updated.class_slot
+                        && property.slot == updated.slot
+                    {
+                        if property.ty != updated.ty {
+                            return Err(resume_ip);
+                        }
+                        value
+                    } else {
+                        property.read(slots, ctx).ok_or(resume_ip)?
+                    };
+                }
+                Step::WriteProperty {
+                    property,
+                    rhs,
+                    operation,
+                    result,
+                    resume_ip,
+                } => {
+                    debug_assert!(pending.is_none());
+                    let (old, value) = property
+                        .update_values(rhs, operation, slots, ctx)
+                        .ok_or(resume_ip)?;
+                    pending = Some((property, value, resume_ip));
+                    if let Some((target, returns_old)) = result {
+                        slots[target] = if returns_old { old } else { value };
+                    }
+                }
+                _ => run_steps(std::slice::from_ref(&step), slots, ctx, &[])?,
+            }
+        }
+        if let Some((property, value, ip)) = pending
+            && !property.write(slots, ctx, value)
+        {
+            return Err(ip);
+        }
         Ok(self.result.read(slots))
     }
 }
@@ -2035,13 +2113,9 @@ fn run_steps(
                 result,
                 resume_ip,
             } => {
-                let rhs = rhs.read(slots);
-                let (old, value) = if let Some(operation) = operation {
-                    let old = property.read(slots, ctx).ok_or(resume_ip)?;
-                    (old, operation.apply(old, rhs).ok_or(resume_ip)?)
-                } else {
-                    (rhs, rhs)
-                };
+                let (old, value) = property
+                    .update_values(rhs, operation, slots, ctx)
+                    .ok_or(resume_ip)?;
                 if !property.write(slots, ctx, value) {
                     return Err(resume_ip);
                 }
