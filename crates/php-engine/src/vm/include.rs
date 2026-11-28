@@ -2,6 +2,7 @@
 
 use super::{E, Frame, Vm, fflags};
 use crate::builtins::{mb_tables, mbstring};
+use crate::byte_buffer::ByteBuffer;
 use crate::func::{Func, FuncBody, FuncRef};
 use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand};
 use crate::zval::{ZStr, Zval};
@@ -1166,7 +1167,7 @@ impl Vm<'_> {
             let (file, _) = self.current_location();
             let line = self.frames[fi].line();
             let name = format!("{}({}) : eval()'d code", file.to_string_lossy(), line);
-            let mut s = b"<?php ".to_vec();
+            let mut s = ByteBuffer::from_slice(b"<?php ");
             s.extend_from_slice(&arg);
             (StreamContents::Owned(s), ZStr::from(name), true)
         } else {
@@ -1265,7 +1266,7 @@ impl Vm<'_> {
                 // needs allow_url_include (streams.c:2161)
                 crate::builtins::streams::open_for_read_include(self, path_bytes, fname_str)
             } else {
-                std::fs::read(&path).ok().map(|bytes| {
+                ByteBuffer::read_file(&path).ok().map(|bytes| {
                     // zend_stream_open registers a stream the include then
                     // drops: its id stays spent (zend_list.c:36)
                     crate::resource::burn_resource_id(self);
@@ -1318,7 +1319,7 @@ impl Vm<'_> {
         if self.included.contains(&canon_z) {
             return self.find_class_noload(lc).is_some();
         }
-        let Ok(src) = std::fs::read(&canon) else {
+        let Ok(src) = ByteBuffer::read_file(&canon) else {
             return false;
         };
         crate::resource::burn_resource_id(self);
@@ -1398,9 +1399,9 @@ impl Vm<'_> {
                 && path_bytes[..6].eq_ignore_ascii_case(b"prx://")
                 && let Some(bundle) = &self.prx_bundle
             {
-                bundle.lookup_asset(path_bytes).map(|s| s.to_vec())
+                bundle.lookup_asset(path_bytes).map(ByteBuffer::from_slice)
             } else {
-                std::fs::read(path_os).ok()
+                ByteBuffer::read_file(path_os).ok()
             };
             let Some(raw_src) = raw_src else {
                 self.index_file_state[idx] = 3;

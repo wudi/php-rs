@@ -477,7 +477,7 @@ pub(crate) fn open_for_read_include(
     vm: &mut Vm,
     path: &[u8],
     fname: &str,
-) -> Option<StreamContents> {
+) -> Option<StreamContents<ByteBuffer>> {
     read_all(vm, path, fname, true, false).map(|(c, _)| c)
 }
 

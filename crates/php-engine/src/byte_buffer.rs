@@ -8,7 +8,10 @@
 #![forbid(unsafe_code)]
 
 use crate::heap_allocation::BufferAllocation;
+use std::fs::File;
+use std::io::{self, Read};
 use std::ops::{Deref, DerefMut};
+use std::path::Path;
 
 pub struct ByteBuffer {
     bytes: Vec<u8>,
@@ -89,6 +92,63 @@ impl ByteBuffer {
         };
         allocation.changed(0, 0, bytes.as_ptr() as usize, bytes.capacity());
         Self { bytes, allocation }
+    }
+
+    /// Read a source file while its buffer reports each allocation and growth.
+    pub(crate) fn read_file(path: &Path) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let size = file
+            .metadata()
+            .ok()
+            .map(|meta| usize::try_from(meta.len()).unwrap_or(usize::MAX));
+        Self::read_source(&mut file, size)
+    }
+
+    fn read_source(file: &mut impl Read, size: Option<usize>) -> io::Result<Self> {
+        const PROBE_SIZE: usize = 32;
+        const READ_BLOCK: usize = 8192;
+
+        fn read_retry(file: &mut impl Read, bytes: &mut [u8]) -> io::Result<usize> {
+            loop {
+                match file.read(bytes) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    result => return result,
+                }
+            }
+        }
+
+        let capacity = size.unwrap_or(0);
+        let mut result = Self::new();
+        result.mutate(capacity, false, |bytes| bytes.try_reserve_exact(capacity))?;
+        let initial_capacity = result.capacity();
+        let read_size = size
+            .and_then(|size| size.checked_add(1024)?.checked_next_multiple_of(READ_BLOCK))
+            .unwrap_or(READ_BLOCK);
+
+        loop {
+            // Match std's small EOF probe on the initial allocation. For an
+            // unchanged regular file, reading the last byte needs no growth.
+            if result.len() == initial_capacity && result.capacity() == initial_capacity {
+                let mut probe = [0; PROBE_SIZE];
+                let read = read_retry(file, &mut probe)?;
+                if read == 0 {
+                    return Ok(result);
+                }
+                result.extend_from_slice(&probe[..read]);
+            }
+            if result.len() == result.capacity() {
+                result.mutate(PROBE_SIZE, false, |bytes| bytes.try_reserve(PROBE_SIZE))?;
+            }
+
+            let start = result.len();
+            let available = (result.capacity() - start).min(read_size);
+            result.resize(start + available, 0);
+            let read = read_retry(file, &mut result[start..])?;
+            result.truncate(start + read);
+            if read == 0 {
+                return Ok(result);
+            }
+        }
     }
 
     pub fn capacity(&self) -> usize {
@@ -290,6 +350,30 @@ impl DerefMut for ByteBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_reads_keep_exact_capacity_and_grow_for_stale_size_hints() {
+        for len in [0, 1, 31, 32, 33, 8192, 16_385] {
+            let source = (0..len).map(|n| n as u8).collect::<Vec<_>>();
+            let bytes = ByteBuffer::read_source(&mut io::Cursor::new(&source), Some(len)).unwrap();
+            assert_eq!(&*bytes, &source);
+            assert_eq!(bytes.capacity(), len);
+        }
+        for (hint, source, capacity) in [
+            (Some(32), &[b'x'; 64][..], 128),
+            (Some(64), &[b'y'; 32][..], 64),
+            (None, &[b'z'; 32][..], 64),
+        ] {
+            let bytes = ByteBuffer::read_source(&mut io::Cursor::new(source), hint).unwrap();
+            assert_eq!(&*bytes, source);
+            assert_eq!(bytes.capacity(), capacity);
+        }
+        #[cfg(feature = "heap-accounting-shadow")]
+        {
+            let (owned, observed) = crate::mem::accounting_comparison();
+            assert_eq!(owned, observed);
+        }
+    }
 
     #[test]
     fn exact_capacity_and_bulk_repetition_keep_binary_patterns_and_ownership() {
