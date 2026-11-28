@@ -34,14 +34,17 @@ pub const HYBRID_MIN_OPS: usize = 6;
 pub const HYBRID_MAX_OPS: usize = 256;
 
 /// Call count before a loop-free `OpArray` compiles in Tier-11 Hybrid mode.
-pub const HYBRID_JIT_THRESHOLD: u32 = 256;
+/// Kept high enough that short CLI runs avoid compile latency on lukewarm
+/// loop-free methods while hot CLI paths and long-lived servers compile once
+/// into `PROCESS_JIT`.
+pub const HYBRID_JIT_THRESHOLD: u32 = 1024;
 /// Call count before a loop-bearing `OpArray` compiles in Tier-11 Hybrid mode.
 pub const HYBRID_LOOP_FUNC_THRESHOLD: u32 = 32;
 
 /// Profitability heuristic: only compile an `OpArray` in Tier-11 Hybrid mode
 /// when a substantial fraction of its opcodes lower to native inline IR rather
 /// than pure C-ABI glue callouts.
-pub fn is_hybrid_profitable(oa: &OpArray) -> bool {
+pub fn is_hybrid_profitable(oa: &OpArray, has_loop: bool) -> bool {
     let n = oa.ops.len();
     if oa.is_generator || n < HYBRID_MIN_OPS || n > HYBRID_MAX_OPS {
         return false;
@@ -57,9 +60,11 @@ pub fn is_hybrid_profitable(oa: &OpArray) -> bool {
                 | JmpNz
                 | JmpZEx
                 | JmpNzEx
+                | JmpNull
                 | Bool
                 | BoolNot
                 | Free
+                | CopyTmp
                 | Assign
                 | AssignOp
                 | QmAssign
@@ -90,7 +95,8 @@ pub fn is_hybrid_profitable(oa: &OpArray) -> bool {
             inline_ops += 1;
         }
     }
-    inline_ops >= 4 && inline_ops * 100 >= n * 35
+    let min_pct = if has_loop { 30 } else { 40 };
+    inline_ops >= 4 && inline_ops * 100 >= n * min_pct
 }
 
 /// Status returned by hybrid C-ABI callout helpers.
@@ -107,6 +113,8 @@ pub type HybridEntryFn =
 #[derive(Clone)]
 pub struct CompiledHybrid {
     pub entry_fn: HybridEntryFn,
+    /// `PROCESS_JIT` generation ID (`0` when owned by a request-local `JitRuntime`).
+    pub(crate) gen_id: u64,
     pub(crate) _code_owner: Option<SharedCodeOwner>,
 }
 
@@ -117,8 +125,25 @@ pub fn register_symbols(builder: &mut JITBuilder) {
     builder.symbol("phprs_hyb_do_fcall", phprs_hyb_do_fcall as *const u8);
     builder.symbol("phprs_hyb_init_fcall", phprs_hyb_init_fcall as *const u8);
     builder.symbol("phprs_hyb_init_method", phprs_hyb_init_method as *const u8);
+    builder.symbol(
+        "phprs_hyb_init_static_method",
+        phprs_hyb_init_static_method as *const u8,
+    );
     builder.symbol("phprs_hyb_fetch_obj", phprs_hyb_fetch_obj as *const u8);
+    builder.symbol("phprs_hyb_assign_obj", phprs_hyb_assign_obj as *const u8);
     builder.symbol("phprs_hyb_fetch_dim", phprs_hyb_fetch_dim as *const u8);
+    builder.symbol("phprs_hyb_isset_dim", phprs_hyb_isset_dim as *const u8);
+    builder.symbol("phprs_hyb_isset_prop", phprs_hyb_isset_prop as *const u8);
+    builder.symbol("phprs_hyb_fetch_const", phprs_hyb_fetch_const as *const u8);
+    builder.symbol(
+        "phprs_hyb_fetch_class_const",
+        phprs_hyb_fetch_class_const as *const u8,
+    );
+    builder.symbol(
+        "phprs_hyb_init_add_array",
+        phprs_hyb_init_add_array as *const u8,
+    );
+    builder.symbol("phprs_hyb_count", phprs_hyb_count as *const u8);
     builder.symbol("phprs_hyb_concat", phprs_hyb_concat as *const u8);
     builder.symbol("phprs_hyb_fe_fetch", phprs_hyb_fe_fetch as *const u8);
     builder.symbol(
@@ -249,7 +274,8 @@ pub unsafe extern "C" fn phprs_hyb_send_val(
     unsafe { post_op_check(vm, fi, oa, op, ip_u) }
 }
 
-/// Specialized C-ABI callout for `DoFcall` (bypasses `Vm::dispatch`).
+/// Specialized C-ABI callout for `DoFcall` (bypasses `Vm::dispatch` and fast-returns on
+/// clean builtin/frameless calls without running full `post_op_check`).
 pub unsafe extern "C" fn phprs_hyb_do_fcall(
     vm_ptr: *mut Vm,
     fi: usize,
@@ -264,6 +290,16 @@ pub unsafe extern "C" fn phprs_hyb_do_fcall(
     vm.op_do_fcall(fi, op);
     if vm.frames.len() != fi + 1 {
         return HYB_EXIT;
+    }
+    if vm.exception.is_none()
+        && !vm.exiting
+        && !vm.bailout
+        && vm.delayed_oom.is_none()
+        && unsafe { (*vm.pending_cell).get() } == 0
+        && !crate::builtins::pcntl::interrupt_pending()
+        && vm.frames[fi].ip == ip + 1
+    {
+        return HYB_CONTINUE;
     }
     unsafe { post_op_check(vm, fi, oa, op, ip_u) }
 }
@@ -342,6 +378,573 @@ pub unsafe extern "C" fn phprs_hyb_init_method(
     }
     vm.frames[fi].ip = ip + 1;
     vm.op_init_method_call(fi, op);
+    unsafe { post_op_check(vm, fi, oa, op, ip_u) }
+}
+
+/// Specialized C-ABI callout for `InitStaticMethodCall` with direct `OpCache::StaticMethod` hit.
+pub unsafe extern "C" fn phprs_hyb_init_static_method(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    oa_ptr: *const OpArray,
+    ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    let oa = unsafe { &*oa_ptr };
+    let ip_u = ip as usize;
+    let op = unsafe { oa.ops.get_unchecked(ip_u) };
+    if op.ext & crate::opcode::PARENT_HOOK == 0
+        && matches!(op.op1, Operand::Const(_) | Operand::Unused)
+        && matches!(op.op2, Operand::Const(_))
+    {
+        let kind = op.ext & 0xff;
+        let hit = {
+            let frame = &vm.frames[fi];
+            let expected_ce_id = match op.op1 {
+                Operand::Const(_) => None,
+                Operand::Unused => match kind {
+                    crate::opcode::fetch_class::SELF => frame.scope.as_ref().map(|s| s.id),
+                    crate::opcode::fetch_class::PARENT => frame
+                        .scope
+                        .as_ref()
+                        .and_then(|s| s.parent.as_ref())
+                        .map(|p| p.id),
+                    _ => frame.called_scope.as_ref().map(|s| s.id),
+                },
+                _ => None,
+            };
+            let scope_id = frame.scope.as_ref().map(|s| s.id);
+            match &*oa.op_cache[ip_u].borrow() {
+                crate::opcode::OpCache::StaticMethod {
+                    ce_id,
+                    scope_id: cached_scope,
+                    ce,
+                    func,
+                } if *cached_scope == scope_id && expected_ce_id.is_none_or(|id| id == *ce_id) => {
+                    Some((ce.clone(), func.clone()))
+                }
+                _ => None,
+            }
+        };
+        if let Some((ce, func)) = hit {
+            if func.is_static() {
+                let mut c = vm.new_call(func);
+                if matches!(op.op1, Operand::Unused) && kind != crate::opcode::fetch_class::STATIC {
+                    if let Some(cs) = vm.frames[fi].called_scope.clone() {
+                        if cs.instance_of(&ce) {
+                            c.called_scope = Some(cs);
+                        } else {
+                            c.called_scope = Some(ce);
+                        }
+                    } else {
+                        c.called_scope = Some(ce);
+                    }
+                } else {
+                    c.called_scope = Some(ce);
+                }
+                vm.frames[fi].calls.push(c);
+                return HYB_CONTINUE;
+            } else if let Some(t) = vm.frames[fi].this.clone()
+                && t.ce().instance_of(&ce)
+            {
+                let mut c = vm.new_call(func);
+                c.called_scope = Some(t.ce().clone());
+                c.this = Some(t);
+                vm.frames[fi].calls.push(c);
+                return HYB_CONTINUE;
+            }
+        }
+    }
+    vm.frames[fi].ip = ip + 1;
+    vm.op_init_static_method_call(fi, op);
+    unsafe { post_op_check(vm, fi, oa, op, ip_u) }
+}
+
+/// Specialized C-ABI callout for plain `AssignObj` (`$this->p = $v` / `$o->p = $v`)
+/// with direct `OpCache::Prop` hit.
+pub unsafe extern "C" fn phprs_hyb_assign_obj(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    oa_ptr: *const OpArray,
+    ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    let oa = unsafe { &*oa_ptr };
+    let ip_u = ip as usize;
+    let op = unsafe { oa.ops.get_unchecked(ip_u) };
+    if op.ext == 0 && matches!(op.op2, Operand::Const(_)) {
+        let data = unsafe { oa.ops.get_unchecked(ip_u + 1).op1 };
+        // Verify OpCache::Prop + target object + value type by borrow BEFORE cloning/moving
+        // so a cache miss never clones+drops a ZObj (preserving exact Zend GC root order).
+        let can_fast = {
+            let frame = &vm.frames[fi];
+            let obj_ref = match op.op1 {
+                Operand::Unused => frame.this.as_ref(),
+                Operand::Cv(ci) => match unsafe { frame.slots.get_unchecked(ci as usize) } {
+                    Zval::Obj(o) => Some(o),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let val_ref = match data {
+                Operand::Const(ci) => Some(unsafe { oa.literals.get_unchecked(ci as usize) }),
+                Operand::Cv(si) | Operand::Tmp(si) => {
+                    let s = unsafe { frame.slots.get_unchecked(si as usize) };
+                    (!matches!(s, Zval::Undef | Zval::Ref(_))).then_some(s)
+                }
+                _ => None,
+            };
+            if let (Some(o), Some(vref)) = (obj_ref, val_ref)
+                && o.flags()
+                    & (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST)
+                    == 0
+            {
+                let scope_id = frame.scope.as_ref().map(|s| s.id);
+                match &*oa.op_cache[ip_u].borrow() {
+                    crate::opcode::OpCache::Prop {
+                        ce_id,
+                        scope_id: cached_scope,
+                        slot,
+                        info,
+                        write_ok: true,
+                    } if o.ce().id == *ce_id
+                        && *cached_scope == scope_id
+                        && info
+                            .ty
+                            .as_ref()
+                            .is_none_or(|t| crate::vm::calls::accepts_plain_value(t, vref)) =>
+                    {
+                        let slot = *slot;
+                        let props = o.props.borrow();
+                        let cur = &props[slot];
+                        let ok = !matches!(cur, Zval::Ref(_))
+                            && (!cur.is_undef()
+                                || o.ce().magic.set.is_none()
+                                || o.slot_flags.borrow()[slot] & crate::object::SLOT_UNSET == 0);
+                        ok.then_some(slot)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(slot) = can_fast {
+            let v = match data {
+                Operand::Const(ci) => unsafe { oa.literals.get_unchecked(ci as usize) }.clone(),
+                Operand::Cv(si) => {
+                    unsafe { vm.frames[fi].slots.get_unchecked(si as usize) }.clone()
+                }
+                Operand::Tmp(si) => {
+                    let s = unsafe { vm.frames[fi].slots.get_unchecked_mut(si as usize) };
+                    std::mem::replace(s, Zval::Undef)
+                }
+                _ => unreachable!(),
+            };
+            let (had_dtor_risk, res_val) = {
+                let frame = &vm.frames[fi];
+                let o = match op.op1 {
+                    Operand::Unused => frame.this.as_ref().unwrap(),
+                    Operand::Cv(ci) => match unsafe { frame.slots.get_unchecked(ci as usize) } {
+                        Zval::Obj(o) => o,
+                        _ => unreachable!(),
+                    },
+                    _ => unreachable!(),
+                };
+                {
+                    let mut sf = o.slot_flags.borrow_mut();
+                    let clear = crate::object::SLOT_UNSET | crate::object::SLOT_REINIT;
+                    if sf[slot] & clear != 0 {
+                        sf[slot] &= !clear;
+                    }
+                }
+                let mut props = o.props.borrow_mut();
+                let had_dtor_risk = matches!(
+                    props[slot],
+                    Zval::Arr(_) | Zval::Obj(_) | Zval::Ref(_) | Zval::Resource(_)
+                );
+                if op.result.is_unused() {
+                    let old = std::mem::replace(&mut props[slot], v);
+                    drop(props);
+                    drop(old);
+                    (had_dtor_risk, None)
+                } else {
+                    let old = std::mem::replace(&mut props[slot], v.clone());
+                    drop(props);
+                    drop(old);
+                    (had_dtor_risk, Some(v))
+                }
+            };
+            if let Some(res) = res_val {
+                let st = unsafe { store_result_fast(vm, fi, op.result, res, ip + 1) };
+                if st != HYB_CONTINUE {
+                    return st;
+                }
+            }
+            if had_dtor_risk
+                && (unsafe { (*vm.pending_cell).get() } & crate::mem::PENDING_DTORS != 0)
+            {
+                vm.frames[fi].ip = ip + 1;
+                vm.run_dtors();
+                if vm.exception.is_some() || vm.exiting || vm.bailout || vm.frames.len() != fi + 1 {
+                    return HYB_EXIT;
+                }
+            }
+            return HYB_CONTINUE;
+        }
+    }
+    vm.frames[fi].ip = ip + 1;
+    vm.op_assign_obj(fi, op, ip_u);
+    unsafe { post_op_check(vm, fi, oa, op, ip_u) }
+}
+
+/// Specialized C-ABI callout for `IssetIsEmptyDimObj` on plain `Zval::Arr`.
+pub unsafe extern "C" fn phprs_hyb_isset_dim(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    oa_ptr: *const OpArray,
+    ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    let oa = unsafe { &*oa_ptr };
+    let ip_u = ip as usize;
+    let op = unsafe { oa.ops.get_unchecked(ip_u) };
+    let is_empty = (op.ext & 1) != 0;
+    if let Operand::Cv(ai) = op.op1
+        && let Zval::Arr(a) = unsafe { vm.frames[fi].slots.get_unchecked(ai as usize) }
+    {
+        let key_ref = match op.op2 {
+            Operand::Const(ki) => Some(unsafe { oa.literals.get_unchecked(ki as usize) }),
+            Operand::Cv(ki) => Some(unsafe { vm.frames[fi].slots.get_unchecked(ki as usize) }),
+            _ => None,
+        };
+        let hit = match key_ref {
+            Some(Zval::Long(idx)) => Some(a.get_int(*idx)),
+            Some(Zval::Str(name)) => Some(match crate::array::numeric_key(name) {
+                Some(idx) => a.get_int(idx),
+                None => a.get_str(name),
+            }),
+            _ => None,
+        };
+        if let Some(found) = hit {
+            let r = match found {
+                Some(Zval::Ref(rf)) => {
+                    let v = rf.get();
+                    if is_empty {
+                        !crate::vm::ops::truthy(&v)
+                    } else {
+                        !v.is_null()
+                    }
+                }
+                Some(v) => {
+                    if is_empty {
+                        !crate::vm::ops::truthy(v)
+                    } else {
+                        !v.is_null()
+                    }
+                }
+                None => is_empty,
+            };
+            return unsafe { store_result_fast(vm, fi, op.result, Zval::Bool(r), ip + 1) };
+        }
+    }
+    vm.frames[fi].ip = ip + 1;
+    vm.dispatch(fi, op, ip_u);
+    unsafe { post_op_check(vm, fi, oa, op, ip_u) }
+}
+
+/// Specialized C-ABI callout for `IssetIsEmptyPropObj` with direct `OpCache::Prop` hit.
+pub unsafe extern "C" fn phprs_hyb_isset_prop(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    oa_ptr: *const OpArray,
+    ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    let oa = unsafe { &*oa_ptr };
+    let ip_u = ip as usize;
+    let op = unsafe { oa.ops.get_unchecked(ip_u) };
+    let is_empty = (op.ext & 1) != 0;
+    if matches!(op.op2, Operand::Const(_)) {
+        let cached_res = {
+            let frame = &vm.frames[fi];
+            let obj_ref = match op.op1 {
+                Operand::Unused => frame.this.as_ref(),
+                Operand::Cv(ci) => match unsafe { frame.slots.get_unchecked(ci as usize) } {
+                    Zval::Obj(o) => Some(o),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(o) = obj_ref
+                && o.flags()
+                    & (crate::object::oflags::LAZY_PROXY | crate::object::oflags::LAZY_GHOST)
+                    == 0
+            {
+                let scope_id = frame.scope.as_ref().map(|s| s.id);
+                match &*oa.op_cache[ip_u].borrow() {
+                    crate::opcode::OpCache::Prop {
+                        ce_id,
+                        scope_id: cached_scope,
+                        slot,
+                        ..
+                    } if o.ce().id == *ce_id && *cached_scope == scope_id => {
+                        let props = o.props.borrow();
+                        let v = &props[*slot];
+                        if !v.is_undef() {
+                            let d = v.deref();
+                            Some(if is_empty {
+                                !crate::vm::ops::truthy(&d)
+                            } else {
+                                !d.is_null()
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(r) = cached_res {
+            return unsafe { store_result_fast(vm, fi, op.result, Zval::Bool(r), ip + 1) };
+        }
+    }
+    vm.frames[fi].ip = ip + 1;
+    vm.dispatch(fi, op, ip_u);
+    unsafe { post_op_check(vm, fi, oa, op, ip_u) }
+}
+
+/// Specialized C-ABI callout for `FetchConstant` with direct `OpCache::Const` hit.
+pub unsafe extern "C" fn phprs_hyb_fetch_const(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    oa_ptr: *const OpArray,
+    ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    let oa = unsafe { &*oa_ptr };
+    let ip_u = ip as usize;
+    let op = unsafe { oa.ops.get_unchecked(ip_u) };
+    let cached = match &*oa.op_cache[ip_u].borrow() {
+        crate::opcode::OpCache::Const(v) => Some(v.clone()),
+        _ => None,
+    };
+    if let Some(v) = cached {
+        return unsafe { store_result_fast(vm, fi, op.result, v, ip + 1) };
+    }
+    vm.frames[fi].ip = ip + 1;
+    vm.dispatch(fi, op, ip_u);
+    unsafe { post_op_check(vm, fi, oa, op, ip_u) }
+}
+
+/// Specialized C-ABI callout for `FetchClassConstant` with direct `OpCache` hit.
+pub unsafe extern "C" fn phprs_hyb_fetch_class_const(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    oa_ptr: *const OpArray,
+    ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    let oa = unsafe { &*oa_ptr };
+    let ip_u = ip as usize;
+    let op = unsafe { oa.ops.get_unchecked(ip_u) };
+    if matches!(op.op1, Operand::Const(_) | Operand::Unused) && matches!(op.op2, Operand::Const(_))
+    {
+        let kind = op.ext & 0xff;
+        let cached_val = {
+            let frame = &vm.frames[fi];
+            let scope_id = frame.scope.as_ref().map(|s| s.id);
+            match &*oa.op_cache[ip_u].borrow() {
+                crate::opcode::OpCache::StaticClassConst {
+                    scope_id: cached_scope,
+                    c,
+                } if *cached_scope == scope_id => {
+                    let v = c.value.borrow();
+                    (!v.is_undef()).then(|| v.clone())
+                }
+                crate::opcode::OpCache::ClassConst {
+                    ce_id,
+                    scope_id: cached_scope,
+                    c,
+                } if *cached_scope == scope_id => {
+                    let cur_ce_id = match kind {
+                        crate::opcode::fetch_class::SELF => frame.scope.as_ref().map(|s| s.id),
+                        crate::opcode::fetch_class::PARENT => frame
+                            .scope
+                            .as_ref()
+                            .and_then(|s| s.parent.as_ref())
+                            .map(|p| p.id),
+                        _ => frame.called_scope.as_ref().map(|s| s.id),
+                    };
+                    if cur_ce_id == Some(*ce_id) {
+                        let v = c.value.borrow();
+                        (!v.is_undef()).then(|| v.clone())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(v) = cached_val {
+            return unsafe { store_result_fast(vm, fi, op.result, v, ip + 1) };
+        }
+    }
+    vm.frames[fi].ip = ip + 1;
+    vm.dispatch(fi, op, ip_u);
+    unsafe { post_op_check(vm, fi, oa, op, ip_u) }
+}
+
+/// Specialized C-ABI callout for `InitArray` / `AddArrayElement` on plain by-value elements.
+pub unsafe extern "C" fn phprs_hyb_init_add_array(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    oa_ptr: *const OpArray,
+    ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    let oa = unsafe { &*oa_ptr };
+    let ip_u = ip as usize;
+    let op = unsafe { oa.ops.get_unchecked(ip_u) };
+    if op.code == Opcode::InitArray && op.op1.is_unused() {
+        let st = unsafe { store_result_fast(vm, fi, op.result, Zval::new_arr(), ip + 1) };
+        if st != HYB_CONTINUE {
+            return st;
+        }
+        if unsafe { (*vm.pending_cell).get() } & crate::mem::PENDING_OVERFLOW == 0 {
+            return HYB_CONTINUE;
+        }
+        vm.frames[fi].ip = ip + 1;
+        return unsafe { post_op_check(vm, fi, oa, op, ip_u) };
+    }
+    if op.ext & 1 == 0
+        && let Operand::Tmp(t) = op.result
+        && (op.code == Opcode::InitArray
+            || matches!(
+                unsafe { vm.frames[fi].slots.get_unchecked(t as usize) },
+                Zval::Arr(_)
+            ))
+    {
+        let key_opt: Option<Option<crate::array::Key>> = match op.op2 {
+            Operand::Unused => Some(None),
+            Operand::Const(ki) => match unsafe { oa.literals.get_unchecked(ki as usize) } {
+                Zval::Long(n) => Some(Some(crate::array::Key::Int(*n))),
+                Zval::Str(s) => Some(Some(crate::array::Key::from_zstr(s))),
+                _ => None,
+            },
+            Operand::Cv(ki) => match unsafe { vm.frames[fi].slots.get_unchecked(ki as usize) } {
+                Zval::Long(n) => Some(Some(crate::array::Key::Int(*n))),
+                Zval::Str(s) => Some(Some(crate::array::Key::from_zstr(s))),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(key) = key_opt {
+            let val_opt = match op.op1 {
+                Operand::Const(vi) => {
+                    Some(unsafe { oa.literals.get_unchecked(vi as usize) }.clone())
+                }
+                Operand::Cv(vi) => {
+                    match unsafe { vm.frames[fi].slots.get_unchecked(vi as usize) } {
+                        Zval::Undef | Zval::Ref(_) => None,
+                        v => Some(v.clone()),
+                    }
+                }
+                Operand::Tmp(vi) if vi != t => {
+                    let slot = unsafe { vm.frames[fi].slots.get_unchecked_mut(vi as usize) };
+                    if matches!(slot, Zval::Undef | Zval::Ref(_)) {
+                        None
+                    } else {
+                        Some(std::mem::replace(slot, Zval::Undef))
+                    }
+                }
+                _ => None,
+            };
+            if let Some(val) = val_opt {
+                if op.code == Opcode::InitArray {
+                    let mut arr = crate::array::ZArray::new();
+                    let ok = match key {
+                        Some(k) => {
+                            arr.set(k, val);
+                            true
+                        }
+                        None => arr.push(val).is_some(),
+                    };
+                    if ok {
+                        let st =
+                            unsafe { store_result_fast(vm, fi, op.result, Zval::arr(arr), ip + 1) };
+                        if st != HYB_CONTINUE {
+                            return st;
+                        }
+                        if unsafe { (*vm.pending_cell).get() } & crate::mem::PENDING_OVERFLOW == 0 {
+                            return HYB_CONTINUE;
+                        }
+                        vm.frames[fi].ip = ip + 1;
+                        return unsafe { post_op_check(vm, fi, oa, op, ip_u) };
+                    }
+                } else if let Zval::Arr(a) =
+                    unsafe { vm.frames[fi].slots.get_unchecked_mut(t as usize) }
+                {
+                    let a = std::rc::Rc::make_mut(a);
+                    let ok = match key {
+                        Some(k) => {
+                            a.set(k, val);
+                            true
+                        }
+                        None => a.push(val).is_some(),
+                    };
+                    if ok {
+                        if unsafe { (*vm.pending_cell).get() } & crate::mem::PENDING_OVERFLOW == 0 {
+                            return HYB_CONTINUE;
+                        }
+                        vm.frames[fi].ip = ip + 1;
+                        return unsafe { post_op_check(vm, fi, oa, op, ip_u) };
+                    }
+                    vm.frames[fi].ip = ip + 1;
+                    vm.plain_error(
+                        "Cannot add element to the array as the next element is already occupied",
+                    );
+                    return unsafe { post_op_check(vm, fi, oa, op, ip_u) };
+                } else if let Operand::Tmp(vi) = op.op1 {
+                    vm.frames[fi].slots[vi as usize] = val;
+                }
+            }
+        }
+    }
+    vm.frames[fi].ip = ip + 1;
+    vm.dispatch(fi, op, ip_u);
+    unsafe { post_op_check(vm, fi, oa, op, ip_u) }
+}
+
+/// Specialized C-ABI callout for `Count` on plain `Zval::Arr`.
+pub unsafe extern "C" fn phprs_hyb_count(
+    vm_ptr: *mut Vm,
+    fi: usize,
+    oa_ptr: *const OpArray,
+    ip: u32,
+) -> u32 {
+    let vm = unsafe { &mut *vm_ptr };
+    let oa = unsafe { &*oa_ptr };
+    let ip_u = ip as usize;
+    let op = unsafe { oa.ops.get_unchecked(ip_u) };
+    let size = match op.op1 {
+        Operand::Cv(i) => match unsafe { vm.frames[fi].slots.get_unchecked(i as usize) } {
+            Zval::Arr(a) => Some(a.len() as i64),
+            _ => None,
+        },
+        Operand::Const(i) => match unsafe { oa.literals.get_unchecked(i as usize) } {
+            Zval::Arr(a) => Some(a.len() as i64),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(n) = size {
+        return unsafe { store_result_fast(vm, fi, op.result, Zval::Long(n), ip + 1) };
+    }
+    vm.frames[fi].ip = ip + 1;
+    vm.dispatch(fi, op, ip_u);
     unsafe { post_op_check(vm, fi, oa, op, ip_u) }
 }
 
@@ -700,8 +1303,16 @@ struct HybridHelpers {
     do_fcall: FuncRef,
     init_fcall: FuncRef,
     init_method: FuncRef,
+    init_static_method: FuncRef,
     fetch_obj: FuncRef,
+    assign_obj: FuncRef,
     fetch_dim: FuncRef,
+    isset_dim: FuncRef,
+    isset_prop: FuncRef,
+    fetch_const: FuncRef,
+    fetch_class_const: FuncRef,
+    init_add_array: FuncRef,
+    count: FuncRef,
     concat: FuncRef,
     fe_fetch: FuncRef,
     copy_rc_slot: FuncRef,
@@ -736,8 +1347,16 @@ impl HybridHelpers {
             do_fcall: decl("phprs_hyb_do_fcall", &op_sig, Some(types::I32))?,
             init_fcall: decl("phprs_hyb_init_fcall", &op_sig, Some(types::I32))?,
             init_method: decl("phprs_hyb_init_method", &op_sig, Some(types::I32))?,
+            init_static_method: decl("phprs_hyb_init_static_method", &op_sig, Some(types::I32))?,
             fetch_obj: decl("phprs_hyb_fetch_obj", &op_sig, Some(types::I32))?,
+            assign_obj: decl("phprs_hyb_assign_obj", &op_sig, Some(types::I32))?,
             fetch_dim: decl("phprs_hyb_fetch_dim", &op_sig, Some(types::I32))?,
+            isset_dim: decl("phprs_hyb_isset_dim", &op_sig, Some(types::I32))?,
+            isset_prop: decl("phprs_hyb_isset_prop", &op_sig, Some(types::I32))?,
+            fetch_const: decl("phprs_hyb_fetch_const", &op_sig, Some(types::I32))?,
+            fetch_class_const: decl("phprs_hyb_fetch_class_const", &op_sig, Some(types::I32))?,
+            init_add_array: decl("phprs_hyb_init_add_array", &op_sig, Some(types::I32))?,
+            count: decl("phprs_hyb_count", &op_sig, Some(types::I32))?,
             concat: decl("phprs_hyb_concat", &op_sig, Some(types::I32))?,
             fe_fetch: decl("phprs_hyb_fe_fetch", &op_sig, Some(types::I32))?,
             copy_rc_slot: decl("phprs_hyb_copy_rc_slot", &[ptr_ty, ptr_ty], None)?,
@@ -869,6 +1488,7 @@ pub fn compile_hybrid_op_array(
     let entry_fn: HybridEntryFn = unsafe { std::mem::transmute(code_ptr) };
     Some(CompiledHybrid {
         entry_fn,
+        gen_id: 0,
         _code_owner: None,
     })
 }
@@ -1071,6 +1691,35 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
             self.b.ins().brif(plain, cont, &[], slow_blk, &[]);
             self.b.switch_to_block(cont);
         }
+    }
+
+    /// Guard that `dst` holds a plain scalar (`tag <= DOUBLE`) or a `Zval::Str`,
+    /// releasing any existing `Zval::Str` in-place (cannot throw or queue dtors).
+    /// Must ONLY be called after all source guards have succeeded and `dst` does
+    /// not alias the source slot.
+    fn prepare_dst_plain_or_str(&mut self, dst: u32, slow_blk: Block) {
+        let tag = self.load_slot_tag(dst);
+        let plain =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, tag, ztag::DOUBLE as i64);
+        let ready = self.b.create_block();
+        let chk_str = self.b.create_block();
+        self.b.ins().brif(plain, ready, &[], chk_str, &[]);
+
+        self.b.switch_to_block(chk_str);
+        let is_str = self.b.ins().icmp_imm_s(IntCC::Equal, tag, ztag::STR as i64);
+        let free_str = self.b.create_block();
+        self.b.ins().brif(is_str, free_str, &[], slow_blk, &[]);
+
+        self.b.switch_to_block(free_str);
+        let s_val = self.b.ins().iconst(types::I32, dst as i64);
+        self.b
+            .ins()
+            .call(self.helpers.free_str_slot, &[self.slots_ptr, s_val]);
+        self.b.ins().jump(ready, &[]);
+
+        self.b.switch_to_block(ready);
     }
 
     /// Try to emit a fast-path load of a plain integer operand into an `i64`.
@@ -1383,26 +2032,28 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
                     && let Operand::Cv(dst) = op.op1
                 {
                     let slow = self.b.create_block();
-                    // Guard target slot is plain (not Ref and not refcounted needing Drop).
-                    self.guard_dst_plain(op.op1, slow);
                     let handled = match op.op2 {
                         Operand::Const(c) => match self.oa.literals.get(c as usize) {
                             Some(Zval::Null) => {
+                                self.prepare_dst_plain_or_str(dst, slow);
                                 let t = self.b.ins().iconst(types::I8, ztag::NULL as i64);
                                 self.store_slot_tag(dst, t);
                                 true
                             }
                             Some(Zval::Bool(bv)) => {
+                                self.prepare_dst_plain_or_str(dst, slow);
                                 let b8 = self.b.ins().iconst(types::I8, *bv as i64);
                                 self.store_slot_bool(dst, b8);
                                 true
                             }
                             Some(Zval::Long(n)) => {
+                                self.prepare_dst_plain_or_str(dst, slow);
                                 let v = self.b.ins().iconst(types::I64, *n);
                                 self.store_slot_long(dst, v);
                                 true
                             }
                             Some(Zval::Double(d)) => {
+                                self.prepare_dst_plain_or_str(dst, slow);
                                 let t = self.b.ins().iconst(types::I8, ztag::DOUBLE as i64);
                                 let p = self.b.ins().iconst(types::I64, d.to_bits() as i64);
                                 self.store_slot_tag(dst, t);
@@ -1410,6 +2061,7 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
                                 true
                             }
                             Some(Zval::Str(_)) => {
+                                self.prepare_dst_plain_or_str(dst, slow);
                                 let src_p = self.b.ins().iadd_imm_s(self.lits_ptr, (c as i64) * 16);
                                 let dst_p =
                                     self.b.ins().iadd_imm_s(self.slots_ptr, (dst as i64) * 16);
@@ -1421,7 +2073,8 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
                             _ => false,
                         },
                         Operand::Tmp(src) => {
-                            // Zero-refcount 16-byte move for ANY non-Undef, non-Ref Tmp!
+                            // Zero-refcount 16-byte move for ANY non-Undef, non-Ref Tmp
+                            // into a plain scalar or Zval::Str CV slot!
                             let st = self.load_slot_tag(src);
                             let not_undef =
                                 self.b
@@ -1436,10 +2089,27 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
                             self.b.ins().brif(ok, move_blk, &[], slow, &[]);
                             self.b.switch_to_block(move_blk);
                             let sp = self.load_slot_pay(src);
+                            self.prepare_dst_plain_or_str(dst, slow);
                             self.store_slot_tag(dst, st);
                             self.store_slot_pay(dst, sp);
                             let undef = self.b.ins().iconst(types::I8, ztag::UNDEF as i64);
                             self.store_slot_tag(src, undef);
+                            true
+                        }
+                        Operand::Cv(src) if src == dst => {
+                            let st = self.load_slot_tag(src);
+                            let not_undef =
+                                self.b
+                                    .ins()
+                                    .icmp_imm_s(IntCC::NotEqual, st, ztag::UNDEF as i64);
+                            let not_ref =
+                                self.b
+                                    .ins()
+                                    .icmp_imm_s(IntCC::NotEqual, st, ztag::REF as i64);
+                            let ok = self.b.ins().band(not_undef, not_ref);
+                            let noop_blk = self.b.create_block();
+                            self.b.ins().brif(ok, noop_blk, &[], slow, &[]);
+                            self.b.switch_to_block(noop_blk);
                             true
                         }
                         Operand::Cv(src) => {
@@ -1449,18 +2119,41 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
                                 st,
                                 ztag::NULL as i64,
                             );
-                            let le_dbl = self.b.ins().icmp_imm_s(
+                            let le_obj = self.b.ins().icmp_imm_s(
+                                IntCC::UnsignedLessThanOrEqual,
+                                st,
+                                ztag::OBJ as i64,
+                            );
+                            let ok = self.b.ins().band(ge_null, le_obj);
+                            let copy_blk = self.b.create_block();
+                            self.b.ins().brif(ok, copy_blk, &[], slow, &[]);
+                            self.b.switch_to_block(copy_blk);
+                            self.prepare_dst_plain_or_str(dst, slow);
+                            let is_plain = self.b.ins().icmp_imm_s(
                                 IntCC::UnsignedLessThanOrEqual,
                                 st,
                                 ztag::DOUBLE as i64,
                             );
-                            let ok = self.b.ins().band(ge_null, le_dbl);
-                            let copy_blk = self.b.create_block();
-                            self.b.ins().brif(ok, copy_blk, &[], slow, &[]);
-                            self.b.switch_to_block(copy_blk);
+                            let plain_blk = self.b.create_block();
+                            let rc_blk = self.b.create_block();
+                            let done_blk = self.b.create_block();
+                            self.b.ins().brif(is_plain, plain_blk, &[], rc_blk, &[]);
+
+                            self.b.switch_to_block(plain_blk);
                             let sp = self.load_slot_pay(src);
                             self.store_slot_tag(dst, st);
                             self.store_slot_pay(dst, sp);
+                            self.b.ins().jump(done_blk, &[]);
+
+                            self.b.switch_to_block(rc_blk);
+                            let src_p = self.b.ins().iadd_imm_s(self.slots_ptr, (src as i64) * 16);
+                            let dst_p = self.b.ins().iadd_imm_s(self.slots_ptr, (dst as i64) * 16);
+                            self.b
+                                .ins()
+                                .call(self.helpers.copy_rc_slot, &[src_p, dst_p]);
+                            self.b.ins().jump(done_blk, &[]);
+
+                            self.b.switch_to_block(done_blk);
                             true
                         }
                         _ => false,
@@ -1474,6 +2167,51 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
                         self.b.switch_to_block(slow);
                         self.emit_callout(ip, self.helpers.exec_op, None);
                     }
+                } else {
+                    self.emit_callout(ip, self.helpers.exec_op, None);
+                }
+            }
+            CopyTmp => {
+                if let (Operand::Cv(src) | Operand::Tmp(src), Operand::Cv(dst) | Operand::Tmp(dst)) =
+                    (op.op1, op.result)
+                    && src != dst
+                {
+                    let slow = self.b.create_block();
+                    self.guard_dst_plain(op.result, slow);
+                    let st = self.load_slot_tag(src);
+                    let le_obj = self.b.ins().icmp_imm_s(
+                        IntCC::UnsignedLessThanOrEqual,
+                        st,
+                        ztag::OBJ as i64,
+                    );
+                    let ok_blk = self.b.create_block();
+                    self.b.ins().brif(le_obj, ok_blk, &[], slow, &[]);
+                    self.b.switch_to_block(ok_blk);
+                    let is_plain = self.b.ins().icmp_imm_s(
+                        IntCC::UnsignedLessThanOrEqual,
+                        st,
+                        ztag::DOUBLE as i64,
+                    );
+                    let plain_blk = self.b.create_block();
+                    let rc_blk = self.b.create_block();
+                    self.b.ins().brif(is_plain, plain_blk, &[], rc_blk, &[]);
+
+                    self.b.switch_to_block(plain_blk);
+                    let sp = self.load_slot_pay(src);
+                    self.store_slot_tag(dst, st);
+                    self.store_slot_pay(dst, sp);
+                    self.jump_next(ip);
+
+                    self.b.switch_to_block(rc_blk);
+                    let src_p = self.b.ins().iadd_imm_s(self.slots_ptr, (src as i64) * 16);
+                    let dst_p = self.b.ins().iadd_imm_s(self.slots_ptr, (dst as i64) * 16);
+                    self.b
+                        .ins()
+                        .call(self.helpers.copy_rc_slot, &[src_p, dst_p]);
+                    self.jump_next(ip);
+
+                    self.b.switch_to_block(slow);
+                    self.emit_callout(ip, self.helpers.exec_op, None);
                 } else {
                     self.emit_callout(ip, self.helpers.exec_op, None);
                 }
@@ -1898,11 +2636,35 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
             InitMethodCall => {
                 self.emit_callout(ip, self.helpers.init_method, None);
             }
+            InitStaticMethodCall => {
+                self.emit_callout(ip, self.helpers.init_static_method, None);
+            }
             FetchObjR | FetchObjIs => {
                 self.emit_callout(ip, self.helpers.fetch_obj, None);
             }
+            AssignObj => {
+                self.emit_callout(ip, self.helpers.assign_obj, None);
+            }
             FetchDimR | FetchDimIs | FetchDimFuncArg => {
                 self.emit_callout(ip, self.helpers.fetch_dim, None);
+            }
+            IssetIsEmptyDimObj => {
+                self.emit_callout(ip, self.helpers.isset_dim, None);
+            }
+            IssetIsEmptyPropObj => {
+                self.emit_callout(ip, self.helpers.isset_prop, None);
+            }
+            FetchConstant => {
+                self.emit_callout(ip, self.helpers.fetch_const, None);
+            }
+            FetchClassConstant => {
+                self.emit_callout(ip, self.helpers.fetch_class_const, None);
+            }
+            InitArray | AddArrayElement => {
+                self.emit_callout(ip, self.helpers.init_add_array, None);
+            }
+            Count => {
+                self.emit_callout(ip, self.helpers.count, None);
             }
             Concat => {
                 self.emit_callout(ip, self.helpers.concat, None);
@@ -1926,6 +2688,62 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
                     &[self.vm_ptr, self.fi_val, self.oa_ptr, ip_val],
                 );
                 self.b.ins().jump(self.exit_block, &[]);
+            }
+            JmpNull => {
+                if let Operand::Cv(s) | Operand::Tmp(s) = op.op1 {
+                    let slow = self.b.create_block();
+                    let tag = self.load_slot_tag(s);
+                    let ge_bool = self.b.ins().icmp_imm_s(
+                        IntCC::UnsignedGreaterThanOrEqual,
+                        tag,
+                        ztag::BOOL as i64,
+                    );
+                    let not_ref = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::NotEqual, tag, ztag::REF as i64);
+                    let non_null = self.b.ins().band(ge_bool, not_ref);
+                    let fall_blk = self.b.create_block();
+                    let maybe_null = self.b.create_block();
+                    self.b.ins().brif(non_null, fall_blk, &[], maybe_null, &[]);
+
+                    self.b.switch_to_block(fall_blk);
+                    self.jump_next(ip);
+
+                    self.b.switch_to_block(maybe_null);
+                    let is_null = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, tag, ztag::NULL as i64);
+                    let null_blk = self.b.create_block();
+                    self.b.ins().brif(is_null, null_blk, &[], slow, &[]);
+
+                    self.b.switch_to_block(null_blk);
+                    self.guard_dst_plain(op.result, slow);
+                    self.clear_tmp_if_tmp(op.op1);
+                    if let Operand::Cv(d) | Operand::Tmp(d) = op.result {
+                        match op.ext & 3 {
+                            crate::compile::expr::SC_ISSET => {
+                                let z0 = self.b.ins().iconst(types::I8, 0);
+                                self.store_slot_bool(d, z0);
+                            }
+                            crate::compile::expr::SC_EMPTY => {
+                                let z1 = self.b.ins().iconst(types::I8, 1);
+                                self.store_slot_bool(d, z1);
+                            }
+                            _ => {
+                                let nt = self.b.ins().iconst(types::I8, ztag::NULL as i64);
+                                self.store_slot_tag(d, nt);
+                            }
+                        }
+                    }
+                    self.jump_to(ip, op.jmp as usize);
+
+                    self.b.switch_to_block(slow);
+                    self.emit_callout(ip, self.helpers.exec_op, Some(op.jmp as usize));
+                } else {
+                    self.emit_callout(ip, self.helpers.exec_op, Some(op.jmp as usize));
+                }
             }
             Coalesce => {
                 if let (Operand::Cv(s) | Operand::Tmp(s), Operand::Cv(d) | Operand::Tmp(d)) =
@@ -1987,7 +2805,7 @@ impl<'a, 'b> HybridLowerer<'a, 'b> {
             FeFetchR | FeFetchRw => {
                 self.emit_callout(ip, self.helpers.fe_fetch, Some(op.jmp as usize));
             }
-            FeResetR | FeResetRw | JmpSet | JmpNull | FastCall => {
+            FeResetR | FeResetRw | JmpSet | FastCall => {
                 self.emit_callout(ip, self.helpers.exec_op, Some(op.jmp as usize));
             }
             _ => {

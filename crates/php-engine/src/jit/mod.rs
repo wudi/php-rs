@@ -71,7 +71,7 @@ pub const DEOPT_BREAKER_MIN_DEOPTS: u32 = 16;
 pub const DEOPT_BREAKER_RATIO: u32 = 8;
 
 /// Cap entries in the thread-persistent worker JIT cache.
-const MAX_PERSISTENT_CACHE_ENTRIES: usize = 512;
+const MAX_PERSISTENT_CACHE_ENTRIES: usize = 2048;
 
 /// Normal completion of a JIT function or OSR loop exit.
 pub const STATUS_OK: u32 = 0;
@@ -83,11 +83,33 @@ pub const STATUS_DEOPT: u32 = 1;
 pub const STATUS_FALLBACK_ENTRY: u32 = 2;
 
 static NEXT_VM_ID: AtomicU64 = AtomicU64::new(1);
+static PROCESS_JIT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static GLOBAL_JIT_COMPILES: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_JIT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_JIT_EXECS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_JIT_DEOPTS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_JIT_SHARED_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_HYBRID_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub fn current_process_jit_gen() -> u64 {
+    PROCESS_JIT_GENERATION.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn has_shared_hybrids() -> bool {
+    GLOBAL_HYBRID_ENTRIES.load(Ordering::Relaxed) > 0
+}
+
+#[inline]
+pub fn record_hybrid_execs(n: u64) {
+    GLOBAL_JIT_EXECS.fetch_add(n, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn record_hybrid_cache_hit() {
+    GLOBAL_JIT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Process-wide aggregate JIT metrics (updated once per VM teardown with zero
 /// hot-loop overhead; exposed via `php-rs serve --metrics`).
@@ -119,7 +141,9 @@ pub fn clear_process_jit_cache() {
     let _pause = crate::mem::pause();
     let mut guard = PROCESS_JIT.write().unwrap_or_else(|e| e.into_inner());
     guard.take();
+    PROCESS_JIT_GENERATION.fetch_add(1, Ordering::Relaxed);
     GLOBAL_JIT_SHARED_ENTRIES.store(0, Ordering::Relaxed);
+    GLOBAL_HYBRID_ENTRIES.store(0, Ordering::Relaxed);
 }
 
 /// Unboxed scalar type tracked by the JIT.
@@ -542,11 +566,17 @@ pub enum HybridJitState {
 }
 
 /// Per-`OpArray` JIT metadata, scoped to one `Vm` instance via `vm_id`.
+///
+/// VM-independent Tier-11 Hybrid state (`hybrid_hits`, `tier1_succeeded`, and
+/// `PROCESS_JIT`-backed `CompiledHybrid` handles stamped with `gen_id`) persists
+/// across requests on preloaded `OpArray`s so multi-request servers accumulate
+/// hotness and reuse native code without recompiling or re-looking up.
 #[derive(Default)]
 pub struct OpArrayJit {
     pub vm_id: u64,
     pub call_count: u32,
     pub hybrid_hits: u32,
+    pub tier1_succeeded: bool,
     pub has_backedge: Option<bool>,
     pub fingerprint: Option<u64>,
     pub func_specs: Vec<FuncSpecEntry>,
@@ -571,6 +601,7 @@ impl std::fmt::Debug for OpArrayJit {
             .field("vm_id", &self.vm_id)
             .field("call_count", &self.call_count)
             .field("hybrid_hits", &self.hybrid_hits)
+            .field("tier1_succeeded", &self.tier1_succeeded)
             .field("func_specs", &self.func_specs.len())
             .field("loops", &self.loops.len())
             .finish()
@@ -583,10 +614,16 @@ impl OpArrayJit {
         if self.vm_id != vm_id {
             self.vm_id = vm_id;
             self.call_count = 0;
-            self.hybrid_hits = 0;
             self.func_specs.clear();
             self.loops.clear();
-            self.hybrid = HybridJitState::Unprofiled;
+            match &self.hybrid {
+                HybridJitState::Compiled(c)
+                    if c.gen_id != 0 && c.gen_id == current_process_jit_gen() => {}
+                HybridJitState::Unsupported => {}
+                _ => {
+                    self.hybrid = HybridJitState::Unprofiled;
+                }
+            }
         }
     }
 
@@ -859,6 +896,7 @@ impl JitRuntime {
             self.stats.cache_hits += 1;
             return Some(Arc::new(hybrid::CompiledHybrid {
                 entry_fn: shared.entry_fn,
+                gen_id: shared.gen_id,
                 _code_owner: Some(shared.code_owner),
             }));
         }
@@ -870,6 +908,7 @@ impl JitRuntime {
             }
             return Some(Arc::new(hybrid::CompiledHybrid {
                 entry_fn: shared.entry_fn,
+                gen_id: shared.gen_id,
                 _code_owner: Some(shared.code_owner),
             }));
         }
@@ -882,6 +921,17 @@ impl JitRuntime {
         self.stats.hybrid_compiled += 1;
         Some(compiled)
     }
+}
+
+/// Fast lock-free-on-empty lookup of an already-compiled Tier-11 Hybrid artifact
+/// in `PROCESS_JIT` without constructing a per-VM `JitRuntime`.
+pub fn lookup_shared_hybrid(oa_fp: u64) -> Option<Arc<hybrid::CompiledHybrid>> {
+    let shared = persistent_lookup_hybrid(oa_fp)?;
+    Some(Arc::new(hybrid::CompiledHybrid {
+        entry_fn: shared.entry_fn,
+        gen_id: shared.gen_id,
+        _code_owner: Some(shared.code_owner),
+    }))
 }
 
 impl Drop for JitRuntime {
@@ -1039,10 +1089,12 @@ fn bind_shared_loop(shared: SharedLoopCode, plan: &analyze::LoopPlan) -> Arc<Com
 #[derive(Clone)]
 struct SharedHybridCode {
     entry_fn: hybrid::HybridEntryFn,
+    gen_id: u64,
     code_owner: SharedCodeOwner,
 }
 
 struct ProcessJitGen {
+    gen_id: u64,
     /// Optimizing (`opt_level = "speed"`) compiler for Tier-1..10 unboxed kernels.
     compiler: Arc<Mutex<SendCompilerState>>,
     /// Fast-baseline (`opt_level = "none"`) compiler for Tier-11 Hybrid functions (~6-8x faster compile).
@@ -1278,6 +1330,7 @@ fn get_or_init_process_jit() -> Option<Arc<ProcessJitGen>> {
     let (module, ctx) = build_jit_module("speed")?;
     let (h_module, h_ctx) = build_jit_module("none")?;
     let generation = Arc::new(ProcessJitGen {
+        gen_id: current_process_jit_gen(),
         compiler: Arc::new(Mutex::new(SendCompilerState {
             module,
             ctx,
@@ -1477,6 +1530,7 @@ fn persistent_compile_hybrid(oa_fp: u64, oa: &OpArray) -> Option<(SharedHybridCo
     let compiled = hybrid::compile_hybrid_op_array(module, ctx, fb_ctx, oa, id)?;
     let shared = SharedHybridCode {
         entry_fn: compiled.entry_fn,
+        gen_id: generation.gen_id,
         code_owner: SharedCodeOwner(generation.hybrid_compiler.clone()),
     };
     let mut map = generation
@@ -1485,6 +1539,7 @@ fn persistent_compile_hybrid(oa_fp: u64, oa: &OpArray) -> Option<(SharedHybridCo
         .unwrap_or_else(|e| e.into_inner());
     map.insert(oa_fp, shared.clone());
     GLOBAL_JIT_SHARED_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    GLOBAL_HYBRID_ENTRIES.fetch_add(1, Ordering::Relaxed);
     Some((shared, false))
 }
 

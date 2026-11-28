@@ -1063,11 +1063,12 @@ impl Vm {
     }
 
     /// Common positional, by-value sends need neither name resolution nor a
-    /// retained callee handle: cloning an initialized CV/literal cannot reenter
-    /// PHP. References, undefined CVs and temporary/path operands use op_send.
+    /// retained callee handle: cloning an initialized CV/literal or moving a
+    /// non-Ref temporary cannot reenter PHP. References, undefined CVs and path
+    /// operands use `op_send`.
     #[inline(always)]
     pub(crate) fn try_send_value(&mut self, fi: usize, op: &Op) -> bool {
-        if op.op2 != Operand::Unused || op.ext & SEND_FROM_CALL != 0 || self.exception.is_some() {
+        if op.op2 != Operand::Unused || self.exception.is_some() {
             return false;
         }
         let frame = &mut self.frames[fi];
@@ -1079,11 +1080,26 @@ impl Vm {
             return false;
         }
         let value = match op.op1 {
-            Operand::Cv(i) => match &frame.slots[i as usize] {
+            Operand::Cv(i) => match unsafe { frame.slots.get_unchecked(i as usize) } {
                 Zval::Undef | Zval::Ref(_) => return false,
                 v => v.clone(),
             },
-            Operand::Const(i) => frame.oa.as_ref().unwrap().literals[i as usize].clone(),
+            Operand::Tmp(i) => {
+                let slot = unsafe { frame.slots.get_unchecked_mut(i as usize) };
+                if matches!(slot, Zval::Undef | Zval::Ref(_)) {
+                    return false;
+                }
+                std::mem::replace(slot, Zval::Undef)
+            }
+            Operand::Const(i) => unsafe {
+                frame
+                    .oa
+                    .as_ref()
+                    .unwrap_unchecked()
+                    .literals
+                    .get_unchecked(i as usize)
+                    .clone()
+            },
             _ => return false,
         };
         call.args.push(value);

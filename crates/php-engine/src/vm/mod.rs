@@ -637,6 +637,10 @@ pub struct Vm {
     /// Lazily-created Cranelift JIT runtime (None until a hot loop/function triggers).
     #[cfg(feature = "jit")]
     pub(crate) jit_runtime: Option<Box<crate::jit::JitRuntime>>,
+    /// Per-request count of Tier-11 Hybrid JIT entries (flushed on VM drop without
+    /// forcing a `JitRuntime` allocation when reusing pre-attached `PROCESS_JIT` code).
+    #[cfg(feature = "jit")]
+    pub(crate) jit_hybrid_execs: u64,
     /// Bounded free-lists of reusable per-frame slot/argument and pending-call
     /// buffers to eliminate per-call `malloc`/`realloc`/`free` churn.
     pub(crate) zval_buf_pool: Vec<Vec<Zval>>,
@@ -782,6 +786,15 @@ impl Drop for Vm {
         self.timer.shutdown();
         crate::builtins::fiber::abandon_suspended(self);
         self.extension_states.close();
+        #[cfg(feature = "jit")]
+        if self.jit_hybrid_execs > 0 {
+            if let Some(rt) = self.jit_runtime.as_deref_mut() {
+                rt.stats.hybrid_entries += self.jit_hybrid_execs;
+            } else {
+                crate::jit::record_hybrid_execs(self.jit_hybrid_execs);
+            }
+            self.jit_hybrid_execs = 0;
+        }
     }
 }
 
@@ -953,6 +966,8 @@ impl Vm {
             jit_vm_id: crate::jit::next_vm_id(),
             #[cfg(feature = "jit")]
             jit_runtime: None,
+            #[cfg(feature = "jit")]
+            jit_hybrid_execs: 0,
             zval_buf_pool: (0..32).map(|_| Vec::with_capacity(16)).collect(),
             call_vec_pool: (0..16).map(|_| Vec::with_capacity(4)).collect(),
             pending_cell: crate::mem::vm_pending_cell_ptr(),

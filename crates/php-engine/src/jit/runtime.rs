@@ -61,6 +61,7 @@ impl Vm {
         let mut entry_fn: Option<HybridEntryFn> = None;
         let mut should_compile = false;
         let mut oa_fp = 0u64;
+        let mut shared_attach_hit = false;
         {
             let mut jit = oa.jit.borrow_mut();
             jit.ensure_vm(self.jit_vm_id);
@@ -68,26 +69,50 @@ impl Vm {
                 HybridJitState::Compiled(c) => entry_fn = Some(c.entry_fn),
                 HybridJitState::Unsupported => return false,
                 HybridJitState::Unprofiled => {
+                    if jit.tier1_succeeded && !force_compile {
+                        return false;
+                    }
                     let has_loop = jit.op_array_has_backedge(oa);
-                    let threshold = if has_loop {
-                        HYBRID_LOOP_FUNC_THRESHOLD
-                    } else {
-                        HYBRID_JIT_THRESHOLD
-                    };
-                    if force_compile || {
-                        jit.hybrid_hits = jit.hybrid_hits.saturating_add(1);
-                        jit.hybrid_hits >= threshold
-                    } {
-                        if !is_hybrid_profitable(oa) {
+                    jit.hybrid_hits = jit.hybrid_hits.saturating_add(1);
+                    // Cross-worker fast attach: if another worker already compiled this
+                    // OpArray into PROCESS_JIT, attach immediately on the first hit.
+                    if !force_compile && jit.hybrid_hits == 1 && super::has_shared_hybrids() {
+                        if !is_hybrid_profitable(oa, has_loop) {
                             jit.hybrid = HybridJitState::Unsupported;
                             return false;
                         }
-                        should_compile = true;
-                        oa_fp = jit.fingerprint(oa);
-                    } else {
-                        return false;
+                        let fp = jit.fingerprint(oa);
+                        if let Some(c) = super::lookup_shared_hybrid(fp) {
+                            entry_fn = Some(c.entry_fn);
+                            jit.hybrid = HybridJitState::Compiled(c);
+                            shared_attach_hit = true;
+                        }
+                    }
+                    if entry_fn.is_none() {
+                        let threshold = if has_loop {
+                            HYBRID_LOOP_FUNC_THRESHOLD
+                        } else {
+                            HYBRID_JIT_THRESHOLD
+                        };
+                        if force_compile || jit.hybrid_hits >= threshold {
+                            if !is_hybrid_profitable(oa, has_loop) {
+                                jit.hybrid = HybridJitState::Unsupported;
+                                return false;
+                            }
+                            should_compile = true;
+                            oa_fp = jit.fingerprint(oa);
+                        } else {
+                            return false;
+                        }
                     }
                 }
+            }
+        }
+        if shared_attach_hit {
+            if let Some(rt) = self.jit_runtime.as_deref_mut() {
+                rt.stats.cache_hits += 1;
+            } else {
+                super::record_hybrid_cache_hit();
             }
         }
 
@@ -112,9 +137,7 @@ impl Vm {
         let Some(f) = entry_fn else {
             return false;
         };
-        if let Some(rt) = self.jit_runtime.as_deref_mut() {
-            rt.stats.hybrid_entries += 1;
-        }
+        self.jit_hybrid_execs += 1;
         let entry_ip = self.frames[fi].ip;
         let slots_ptr = self.frames[fi].slots.as_mut_ptr();
         let lits_ptr = oa.literals.as_ptr();
@@ -621,6 +644,7 @@ impl Vm {
             if jit.func_specs.len() < MAX_FUNC_SPECIALIZATIONS {
                 match res {
                     Some(c) => {
+                        jit.tier1_succeeded = true;
                         jit.func_specs.push(FuncSpecEntry {
                             this_class_id: this_cid,
                             param_tys: arg_tys.clone(),
