@@ -39,13 +39,7 @@ default = [
     "password-argon2",
     "jit",
 ]
-jit = [
-    "dep:cranelift-codegen",
-    "dep:cranelift-frontend",
-    "dep:cranelift-jit",
-    "dep:cranelift-module",
-    "dep:cranelift-native",
-]
+jit = []
 password-argon2 = []
 native-openssl = ["dep:openssl", "dep:openssl-sys"]
 ext-openssl = ["native-openssl"]
@@ -126,11 +120,6 @@ num-traits = "0.2.19"
 bzip2-sys = { version = "0.1.13", optional = true }
 openssl = { version = "0.10.81", optional = true }
 openssl-sys = { version = "0.9.117", optional = true }
-cranelift-codegen = { version = "0.138", optional = true }
-cranelift-frontend = { version = "0.138", optional = true }
-cranelift-jit = { version = "0.138", optional = true }
-cranelift-module = { version = "0.138", optional = true }
-cranelift-native = { version = "0.138", optional = true }
 # raw SQLite bindings only (the prebuilt 3.14 bindings, no bundled build); the
 # library itself is the system one — build.rs points the linker at Homebrew's
 # so SQLite3::version() reports what the reference PHP links

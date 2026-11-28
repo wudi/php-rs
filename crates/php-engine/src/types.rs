@@ -1,6 +1,8 @@
 //! Declared types (`zend_type`): a builtin type mask plus class names /
 //! intersection groups.
 
+#![forbid(unsafe_code)]
+
 use crate::zval::ZStr;
 
 pub mod mask {

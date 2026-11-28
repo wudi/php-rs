@@ -1,4 +1,4 @@
-//! Checked leaf functions for read-only string intrinsics.
+//! Checked string intrinsics and concatenation.
 
 #![forbid(unsafe_code)]
 
@@ -61,6 +61,58 @@ pub(super) fn concat(dst: i64, left: (i64, ValTy), right: (i64, ValTy)) -> Optio
     left.bytes(|left| right.bytes(|right| string_owner::write_parts(dst, &[left, right], true)))
 }
 
+pub(super) fn query_arity(kind: BuiltinIntrinsicKind) -> Option<usize> {
+    use BuiltinIntrinsicKind::*;
+    match kind {
+        Strlen | Ord => Some(1),
+        StrStartsWith | StrEndsWith | StrContains | Strcmp => Some(2),
+        _ => None,
+    }
+}
+
+pub(super) fn query_summary(kind: BuiltinIntrinsicKind, word: i64) -> Option<i64> {
+    let length = string_summary::length(word);
+    match kind {
+        BuiltinIntrinsicKind::Strlen => Some(length as i64),
+        BuiltinIntrinsicKind::Ord if length == 1 => {
+            Some(i64::from(string_summary::first_byte(word)))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn query_owned(
+    kind: BuiltinIntrinsicKind,
+    first: i64,
+    second: Option<i64>,
+) -> Option<i64> {
+    use BuiltinIntrinsicKind::*;
+    match (kind, second) {
+        (Strlen, None) => {
+            let length = helpers::phprs_jit_str_length(first);
+            (length >= 0).then_some(length)
+        }
+        (Ord, None) if helpers::phprs_jit_str_length(first) == 1 => {
+            let byte = helpers::phprs_jit_str_first(first);
+            (byte >= 0).then_some(byte)
+        }
+        (Strcmp, Some(second)) => {
+            let result = helpers::phprs_jit_str_cmp(first, second);
+            (result != i64::MIN).then_some(result)
+        }
+        (StrContains | StrStartsWith | StrEndsWith, Some(second)) => {
+            let result = match kind {
+                StrContains => helpers::phprs_jit_str_contains(first, second),
+                StrStartsWith => helpers::phprs_jit_str_starts_with(first, second),
+                StrEndsWith => helpers::phprs_jit_str_ends_with(first, second),
+                _ => unreachable!("string predicate"),
+            };
+            (result <= 1).then_some(i64::from(result))
+        }
+        _ => None,
+    }
+}
+
 enum Argument {
     Parameter(usize),
     Literal(u32),
@@ -115,12 +167,7 @@ impl Function {
         let [call] = plan.builtin_intrinsics.as_slice() else {
             return None;
         };
-        use BuiltinIntrinsicKind::*;
-        let arity = match call.kind {
-            Strlen | Ord => 1,
-            StrStartsWith | StrEndsWith | StrContains | Strcmp => 2,
-            _ => return None,
-        };
+        let arity = query_arity(call.kind)?;
         if plan.ret_ty != Some(ValTy::Scalar(call.ret_ty))
             || plan.ret_widen_float
             || !plan.self_calls.is_empty()
@@ -201,37 +248,11 @@ impl Function {
     }
 
     pub(super) fn execute(&self, slots: &[i64; MAX_JIT_SLOTS]) -> Result<i64, u32> {
-        use BuiltinIntrinsicKind::*;
         let first = self.first.read(slots);
         if let Some(second) = &self.second {
-            let second = second.read(slots);
-            if self.kind == Strcmp {
-                let result = helpers::phprs_jit_str_cmp(first, second);
-                return if result == i64::MIN {
-                    Err(self.resume_ip)
-                } else {
-                    Ok(result)
-                };
-            }
-            let result = match self.kind {
-                StrContains => helpers::phprs_jit_str_contains(first, second),
-                StrStartsWith => helpers::phprs_jit_str_starts_with(first, second),
-                StrEndsWith => helpers::phprs_jit_str_ends_with(first, second),
-                _ => unreachable!("binary string query"),
-            };
-            return if result <= 1 {
-                Ok(i64::from(result))
-            } else {
-                Err(self.resume_ip)
-            };
+            return query_owned(self.kind, first, Some(second.read(slots))).ok_or(self.resume_ip);
         }
 
-        let length = string_summary::length(first);
-        match self.kind {
-            Strlen => Ok(length as i64),
-            Ord if length == 1 => Ok(i64::from(string_summary::first_byte(first))),
-            Ord => Err(self.resume_ip),
-            _ => unreachable!("unary string query"),
-        }
+        query_summary(self.kind, first).ok_or(self.resume_ip)
     }
 }

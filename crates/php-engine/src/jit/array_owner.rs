@@ -1,5 +1,5 @@
-//! Execution-local array owners. Native code carries checked words, never
-//! addresses of Rust arrays. Input owners move in and back out without cloning;
+//! Execution-local array owners addressed by checked words. Input owners
+//! move in and back out without cloning;
 //! foreach entries alone retain the PHP snapshot required by FE_RESET_R.
 #![forbid(unsafe_code)]
 
@@ -12,7 +12,6 @@ const INPUTS: usize = super::MAX_JIT_SLOTS;
 const ENTRIES: usize = INPUTS + super::MAX_JIT_ITERS;
 struct State {
     owners: [Option<ArrayHandle>; ENTRIES],
-    failed: bool,
 }
 thread_local! {
     static CURRENT: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -25,7 +24,6 @@ impl Scope {
     pub(super) fn enter() -> Self {
         let state = State {
             owners: std::array::from_fn(|_| None),
-            failed: false,
         };
         let previous = {
             // First TLS destructor registration is excluded Rust metadata.
@@ -116,16 +114,6 @@ pub(super) fn assoc_set(word: i64, key: &[u8], hash: u64, value: Zval) -> bool {
         |array| array.jit_assoc_set_scalar(key, hash, value),
     )
 }
-pub(super) fn fail() {
-    CURRENT.with(|cell| {
-        if let Some(state) = cell.borrow_mut().as_mut() {
-            state.failed = true;
-        }
-    });
-}
-pub(super) fn failed() -> bool {
-    CURRENT.with(|cell| cell.borrow().as_ref().is_none_or(|state| state.failed))
-}
 pub(super) fn reset_iter(word: i64, iid: u32) -> Option<i64> {
     let iid = usize::try_from(iid).ok()?;
     if iid >= super::MAX_JIT_ITERS {
@@ -207,10 +195,7 @@ mod tests {
         {
             let _inner = Scope::enter();
             assert!(with(input, ZArray::len).is_none());
-            fail();
-            assert!(failed());
         }
-        assert!(!failed());
         assert_eq!(with(input, ZArray::len), Some(1));
         assert!(packed_set(input, 0, Zval::Long(3)));
         drop(outer);

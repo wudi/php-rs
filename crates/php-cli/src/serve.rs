@@ -6,7 +6,7 @@
 //!   idle timeout eviction, static files, and optional zero-VM health checks).
 //! - `W` dedicated PHP worker threads pull parsed requests from a bounded
 //!   `Condvar` work queue, each owning its own thread-local `PreloadSnapshot`,
-//!   Cranelift `PROCESS_JIT` code cache, and per-request `Vm` / `RequestGuard`.
+//!   `PROCESS_JIT` code cache, and per-request `Vm` / `RequestGuard`.
 //! - Workers eagerly warm up `--preload` before the server begins accepting
 //!   traffic, and wake the I/O poller in ~1–2 µs via a non-blocking self-pipe.
 
@@ -1707,13 +1707,13 @@ fn format_prometheus_metrics(shared: &SharedState, active_conns: u64) -> String 
         hydrate_us as f64 / 1_000_000.0
     );
 
-    // Cranelift JIT aggregate telemetry
+    // JIT aggregate telemetry
     #[cfg(feature = "jit")]
     {
         let jit = php_engine::jit::global_stats();
         let _ = writeln!(
             out,
-            "# HELP phprs_jit_compilations_total Total Cranelift JIT function and loop compilations.\n\
+            "# HELP phprs_jit_compilations_total Total JIT function and loop compilations.\n\
              # TYPE phprs_jit_compilations_total counter\n\
              phprs_jit_compilations_total {}\n\
              # HELP phprs_jit_cache_hits_total Process-wide shared JIT code cache hits.\n\
@@ -1722,7 +1722,7 @@ fn format_prometheus_metrics(shared: &SharedState, active_conns: u64) -> String 
              # HELP phprs_jit_shared_cache_entries Current entries in the process-wide shared JIT code cache.\n\
              # TYPE phprs_jit_shared_cache_entries gauge\n\
              phprs_jit_shared_cache_entries {}\n\
-             # HELP phprs_jit_executions_total Total native JIT function and OSR loop executions.\n\
+             # HELP phprs_jit_executions_total Total JIT function and OSR loop executions.\n\
              # TYPE phprs_jit_executions_total counter\n\
              phprs_jit_executions_total {}\n\
              # HELP phprs_jit_deopts_total Total JIT deoptimizations back to interpreter.\n\

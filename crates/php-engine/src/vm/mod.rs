@@ -643,7 +643,7 @@ pub struct VmState {
     /// `auto_globals_jit` superglobals the compiler has referenced
     /// (`zend_is_auto_global`): created when the main frame starts
     jit_globals: std::cell::RefCell<Vec<Vec<u8>>>,
-    /// Whether the built-in Cranelift Tier-1 native JIT compiler is active.
+    /// Whether checked compilation of hot PHP code is enabled.
     #[cfg(feature = "jit")]
     pub jit_enabled: bool,
     /// Print JIT compilation & execution summary on VM drop.
@@ -652,7 +652,7 @@ pub struct VmState {
     /// Unique monotonic ID scoping per-`OpArray` JIT caches to this `Vm`.
     #[cfg(feature = "jit")]
     pub(crate) jit_vm_id: u64,
-    /// Lazily-created Cranelift JIT runtime (None until a hot loop/function triggers).
+    /// JIT state created when a function or loop reaches its compile threshold.
     #[cfg(feature = "jit")]
     pub(crate) jit_runtime: Option<Box<crate::jit::JitRuntime>>,
 }

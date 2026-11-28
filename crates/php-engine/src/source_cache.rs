@@ -5,6 +5,8 @@
 //! permission checks). No constants, class IDs, functions or runtime values
 //! enter this cache: binding and compilation run against the current VM.
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 

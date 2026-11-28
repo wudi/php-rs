@@ -11,6 +11,8 @@
 //! When `Vm::sandbox` is `None` (default `php -n`), every check is a single
 //! predicted `None` branch with zero runtime or memory overhead.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::path::Path;
 

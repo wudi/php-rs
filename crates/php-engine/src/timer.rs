@@ -21,6 +21,8 @@
 //! loop published. Upgrade if a test needs the soft message to land
 //! mid-builtin.
 
+#![deny(unsafe_code)]
+
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -308,6 +310,10 @@ fn directive(vm: &crate::vm::Vm, name: &[u8]) -> i64 {
 
 /// `zend_timeout_handler`'s hard branch (zend_execute_API.c:1518): report on
 /// fd 2 and `_exit(124)`, skipping every buffer.
+#[allow(
+    unsafe_code,
+    reason = "hard timeout writes to the OS descriptor and skips buffered shutdown"
+)]
 fn hard_exit(shared: &Shared) -> ! {
     let file = String::from_utf8_lossy(&shared.file.lock().unwrap()).into_owned();
     let file = if file.is_empty() || file.starts_with('[') {

@@ -3,7 +3,10 @@
 //! Definitions can be shared between workers. Request state and retained PHP
 //! values belong to one VM and cannot be sent to another thread.
 
+#![deny(unsafe_code)]
+
 pub mod declarations;
+#[allow(unsafe_code, reason = "dynamic C extension loading and callbacks")]
 pub mod native;
 mod process;
 pub use crate::builtins::BuiltinClass as NativeClassHandlers;

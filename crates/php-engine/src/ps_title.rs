@@ -11,6 +11,8 @@
 //! add a Linux PS_USE_CLOBBER_ARGV path if a Linux reference becomes the
 //! target.
 
+#![deny(unsafe_code)]
+
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,6 +43,7 @@ static PS_BUFFER_SIZE: AtomicUsize = AtomicUsize::new(0);
 static PS_BUFFER_CUR_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// `save_ps_args`: called once, before anything reads argv or environ.
+#[allow(unsafe_code, reason = "capture the Darwin process argument storage")]
 pub fn save_ps_args() {
     #[cfg(target_os = "macos")]
     unsafe {
@@ -49,6 +52,10 @@ pub fn save_ps_args() {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "read and relocate the Darwin argv and environment storage"
+)]
 unsafe fn save_ps_args_darwin() {
     unsafe extern "C" {
         fn _NSGetArgv() -> *mut *mut *mut libc::c_char;
@@ -145,6 +152,10 @@ fn is_ps_title_available_full() -> PsTitleStatus {
 }
 
 /// `set_ps_title`: the length check runs first, exactly as in C.
+#[allow(
+    unsafe_code,
+    reason = "update the process title buffer supplied by Darwin"
+)]
 pub fn set_ps_title(title: &[u8]) -> PsTitleStatus {
     if title.len() >= PS_BUFFER_SIZE.load(Ordering::SeqCst) {
         return PsTitleStatus::TooLong;
@@ -172,6 +183,10 @@ pub fn set_ps_title(title: &[u8]) -> PsTitleStatus {
 }
 
 /// `get_ps_title`.
+#[allow(
+    unsafe_code,
+    reason = "read the process title buffer supplied by Darwin"
+)]
 pub fn get_ps_title() -> Result<Vec<u8>, PsTitleStatus> {
     let rc = is_ps_title_available_full();
     if rc != PsTitleStatus::Success {

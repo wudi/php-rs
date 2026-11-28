@@ -199,11 +199,11 @@ pub struct Cli {
     #[arg(long = "pdo-pool", action = ArgAction::SetTrue)]
     pub pdo_pool: bool,
 
-    /// Disable the built-in Cranelift Tier-1 native JIT compiler
+    /// Disable the checked compilation of hot PHP code
     #[arg(long = "no-jit", action = ArgAction::SetTrue)]
     pub no_jit: bool,
 
-    /// Print Cranelift JIT compilation and execution statistics to stderr
+    /// Print JIT compilation and execution statistics to stderr
     #[arg(long = "jit-stats", action = ArgAction::SetTrue)]
     pub jit_stats: bool,
 

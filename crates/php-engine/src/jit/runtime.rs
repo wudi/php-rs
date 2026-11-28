@@ -1,4 +1,4 @@
-//! VM runtime trampolines for Tier-1 / Tier-2 / Tier-3 JIT function calls and loop OSR.
+//! VM entry and resume logic for compiled functions and loop regions.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,14 +12,13 @@ use crate::vm::{Call, Frame, Vm, fflags};
 use crate::zval::{ZStr, Zval};
 
 use super::{
-    CompiledFunc, CompiledLoop, FUNC_JIT_THRESHOLD, FuncJitState, FunctionEntry, JitCtx,
-    JitIterBuf, JitRuntime, LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS,
-    STATUS_DEOPT, STATUS_FALLBACK_ENTRY, STATUS_OK, ValTy,
+    CompiledFunc, CompiledLoop, FUNC_JIT_THRESHOLD, FuncJitState, JitCtx, JitIterBuf, JitRuntime,
+    LOOP_OSR_THRESHOLD, LoopCacheEntry, LoopJitState, MAX_JIT_SLOTS, STATUS_DEOPT,
+    STATUS_FALLBACK_ENTRY, STATUS_OK, ValTy,
 };
 
-/// Cap native recursive JIT call depth so deep/infinite recursion bails out
-/// cleanly to the interpreter long before exhausting the OS thread stack.
-const MAX_NATIVE_REC_DEPTH: i32 = 512;
+/// Limit the private frame storage used by compiled recursive calls.
+const MAX_CHECKED_REC_DEPTH: i32 = 512;
 
 impl Vm<'_> {
     fn jit_builtin_targets(
@@ -106,7 +105,7 @@ impl Vm<'_> {
             }
         }
 
-        // 2. Analyze BEFORE touching Cranelift, with PHP heap accounting paused.
+        // 2. Analyze using the current request types, with PHP heap accounting paused.
         if should_compile {
             let _pause = crate::mem::pause();
             let frame_scope = self.frames[fi].scope.as_ref().map(|c| c.id);
@@ -172,7 +171,7 @@ impl Vm<'_> {
         let strings = if cl.uses_string_owners {
             let Some(scope) = super::string_owner::Scope::enter_with_inlines(
                 &oa.literals,
-                &cl._inlined_oas,
+                &cl.inlined_oas,
                 cl.total_str_bufs,
                 self.precision,
             ) else {
@@ -351,26 +350,16 @@ impl Vm<'_> {
 
         // 4. Execute the compiled loop.
         let poll = self.timer.jit_poll_scope();
-        let target_ip = match &cl.entry {
-            super::LoopEntry::Native(entry) => {
-                // SAFETY: buf holds MAX_JIT_SLOTS entries and ctx remains live.
-                // Owner words resolve within their execution scopes.
-                unsafe { entry(buf.as_mut_ptr(), &mut ctx) }
-            }
-            super::LoopEntry::Scalar(code) => {
-                let ip = match code.execute(&mut buf, &mut ctx, || {
-                    super::helpers::phprs_jit_interrupt_requested() != 0
-                }) {
-                    Ok(target) => target,
-                    Err(resume) => {
-                        ctx.status = STATUS_DEOPT;
-                        resume
-                    }
-                };
-                ctx.resume_ip = ip;
-                ip
+        let target_ip = match cl.entry.execute(&mut buf, &mut ctx, || {
+            super::helpers::phprs_jit_interrupt_requested() != 0
+        }) {
+            Ok(target) => target,
+            Err(resume) => {
+                ctx.status = STATUS_DEOPT;
+                resume
             }
         };
+        ctx.resume_ip = target_ip;
         drop(poll);
         drop(objects);
 
@@ -544,7 +533,7 @@ impl Vm<'_> {
             }
         }
 
-        // 2. Analyze BEFORE touching Cranelift, with PHP heap accounting paused.
+        // 2. Analyze using the current request types, with PHP heap accounting paused.
         if should_compile {
             let _pause = crate::mem::pause();
             let allow_self_call = call.this.is_none()
@@ -608,7 +597,7 @@ impl Vm<'_> {
         let strings = if cf.uses_string_owners {
             Some(super::string_owner::Scope::enter_with_inlines(
                 &oa.literals,
-                &cf._inlined_oas,
+                &cf.inlined_oas,
                 cf.total_str_bufs,
                 self.precision,
             )?)
@@ -708,30 +697,21 @@ impl Vm<'_> {
                 .get_or_insert_with(super::object_owner::Scope::enter)
                 .pin_this(receiver)
         });
-        let mut ctx = JitCtx::new(this_word, MAX_NATIVE_REC_DEPTH);
+        let mut ctx = JitCtx::new(this_word, MAX_CHECKED_REC_DEPTH);
         ctx.class_ids = cf.class_ids;
         let poll = self.timer.jit_poll_scope();
-        let raw_ret = match &cf.entry {
-            FunctionEntry::Native(entry) => {
-                // SAFETY: buf holds MAX_JIT_SLOTS entries and ctx remains live.
-                // Owner words resolve within their execution scopes.
-                unsafe { entry(buf.as_mut_ptr(), &mut ctx) }
+        let raw_ret = match cf.entry.execute(&mut buf, &mut ctx, || {
+            super::helpers::phprs_jit_interrupt_requested() != 0
+        }) {
+            Ok(value) => value,
+            Err(_) if cf.is_recursive => {
+                ctx.status = STATUS_FALLBACK_ENTRY;
+                0
             }
-            FunctionEntry::ScalarLeaf(function) => {
-                match function.execute(&mut buf, &mut ctx, || {
-                    super::helpers::phprs_jit_interrupt_requested() != 0
-                }) {
-                    Ok(value) => value,
-                    Err(_) if cf.is_recursive => {
-                        ctx.status = STATUS_FALLBACK_ENTRY;
-                        0
-                    }
-                    Err(ip) => {
-                        ctx.status = STATUS_DEOPT;
-                        ctx.resume_ip = ip;
-                        0
-                    }
-                }
+            Err(ip) => {
+                ctx.status = STATUS_DEOPT;
+                ctx.resume_ip = ip;
+                0
             }
         };
         drop(poll);
@@ -760,7 +740,8 @@ impl Vm<'_> {
                 let val = match cf.ret_ty {
                     Some(ValTy::Scalar(ty)) => ty.decode_zval(raw_ret),
                     Some(ValTy::Str) => Zval::Str(
-                        super::string_owner::value(raw_ret).expect("admitted native string result"),
+                        super::string_owner::value(raw_ret)
+                            .expect("admitted checked string result"),
                     ),
                     Some(_) | None => Zval::Null,
                 };
@@ -968,9 +949,7 @@ mod tests {
                 let LoopJitState::Compiled(code) = &entry.state else {
                     panic!("integer loop did not compile");
                 };
-                let crate::jit::LoopEntry::Scalar(code) = &code.entry else {
-                    panic!("expected the checked integer loop");
-                };
+                let code = &code.entry;
                 assert!(code.uses_accumulation());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.func_entries, 0);
@@ -1007,9 +986,7 @@ mod tests {
                 let FuncJitState::Compiled(code) = &state.func else {
                     panic!("forward integer function did not compile");
                 };
-                let super::FunctionEntry::ScalarLeaf(code) = &code.entry else {
-                    panic!("expected checked function code");
-                };
+                let code = &code.entry;
                 assert!(code.uses_blocks());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 0);
@@ -1040,10 +1017,9 @@ mod tests {
                         panic!("expected user opcodes");
                     };
                     let state = ops.jit.borrow();
-                    let FuncJitState::Compiled(code) = &state.func else {
+                    let FuncJitState::Compiled(_) = &state.func else {
                         panic!("float function did not compile");
                     };
-                    assert!(matches!(&code.entry, super::FunctionEntry::ScalarLeaf(_)));
                 }
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.deopts, 1);
@@ -1071,9 +1047,7 @@ mod tests {
                 let FuncJitState::Compiled(compiled) = &state.func else {
                     panic!("branching loop function did not compile");
                 };
-                let super::FunctionEntry::ScalarLeaf(code) = &compiled.entry else {
-                    panic!("expected checked function code");
-                };
+                let code = &compiled.entry;
                 assert!(code.uses_branch_accumulator());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 0);
@@ -1117,9 +1091,7 @@ mod tests {
                 let FuncJitState::Compiled(compiled) = &state.func else {
                     panic!("mixed numeric loop did not compile");
                 };
-                let super::FunctionEntry::ScalarLeaf(code) = &compiled.entry else {
-                    panic!("expected checked mixed numeric loop");
-                };
+                let code = &compiled.entry;
                 assert!(code.uses_blocks());
 
                 let divide = vm.functions.get(b"mixed_division".as_slice()).unwrap();
@@ -1127,13 +1099,10 @@ mod tests {
                     panic!("expected user opcodes");
                 };
                 let state = ops.jit.borrow();
-                let FuncJitState::Compiled(compiled) = &state.func else {
+                let FuncJitState::Compiled(_) = &state.func else {
                     panic!("mixed numeric division did not compile");
                 };
-                assert!(matches!(
-                    &compiled.entry,
-                    super::FunctionEntry::ScalarLeaf(_)
-                ));
+
                 assert_eq!(vm.jit_runtime.as_ref().unwrap().stats.deopts, 1);
             }
             vm.take_output()
@@ -1167,9 +1136,7 @@ mod tests {
                     let FuncJitState::Compiled(compiled) = &state.func else {
                         panic!("string leaf did not compile");
                     };
-                    let super::FunctionEntry::ScalarLeaf(code) = &compiled.entry else {
-                        panic!("expected checked string code for {:?}", name);
-                    };
+                    let code = &compiled.entry;
                     assert!(code.uses_string_intrinsic());
                     let needs_owners = name != b"checked_length" && name != b"checked_first_byte";
                     assert_eq!(compiled.uses_string_owners, needs_owners);
@@ -1203,14 +1170,9 @@ mod tests {
                         panic!("expected user opcodes");
                     };
                     let state = ops.jit.borrow();
-                    let FuncJitState::Compiled(compiled) = &state.func else {
+                    let FuncJitState::Compiled(_) = &state.func else {
                         panic!("numeric function did not compile: {:?}", name);
                     };
-                    assert!(
-                        matches!(&compiled.entry, super::FunctionEntry::ScalarLeaf(_)),
-                        "expected checked numeric intrinsic: {:?}",
-                        name
-                    );
                 }
                 assert_eq!(vm.jit_runtime.as_ref().unwrap().stats.deopts, 3);
             }
@@ -1243,11 +1205,6 @@ mod tests {
                     let FuncJitState::Compiled(compiled) = &state.func else {
                         panic!("read-only array function did not compile: {:?}", name);
                     };
-                    assert!(
-                        matches!(&compiled.entry, super::FunctionEntry::ScalarLeaf(_)),
-                        "expected checked array code for {:?}",
-                        name
-                    );
                     assert_eq!(compiled.arr_write_mask, 0);
                 }
                 let sum = vm.functions.get(b"checked_packed_sum".as_slice()).unwrap();
@@ -1261,9 +1218,7 @@ mod tests {
                 let LoopJitState::Compiled(compiled) = &entry.state else {
                     panic!("packed-array OSR loop did not compile");
                 };
-                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
-                    panic!("expected checked packed-array OSR code");
-                };
+                let code = &compiled.entry;
                 assert!(code.uses_blocks());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 1);
@@ -1297,11 +1252,6 @@ mod tests {
                     let FuncJitState::Compiled(compiled) = &state.func else {
                         panic!("packed write did not compile: {:?}", name);
                     };
-                    assert!(
-                        matches!(&compiled.entry, super::FunctionEntry::ScalarLeaf(_)),
-                        "expected checked packed writer: {:?}",
-                        name
-                    );
                     assert_ne!(compiled.arr_write_mask, 0);
                 }
                 let increment = vm
@@ -1318,9 +1268,7 @@ mod tests {
                 let LoopJitState::Compiled(compiled) = &entry.state else {
                     panic!("packed write OSR did not compile");
                 };
-                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
-                    panic!("expected checked packed write OSR");
-                };
+                let code = &compiled.entry;
                 assert!(code.uses_blocks());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 1);
@@ -1354,11 +1302,6 @@ mod tests {
                     let FuncJitState::Compiled(compiled) = &state.func else {
                         panic!("associative operation did not compile: {:?}", name);
                     };
-                    assert!(
-                        matches!(&compiled.entry, super::FunctionEntry::ScalarLeaf(_)),
-                        "expected checked associative array code for {:?}",
-                        name
-                    );
                     assert!(compiled.uses_string_owners);
                 }
                 let sum = vm.functions.get(b"checked_assoc_loop".as_slice()).unwrap();
@@ -1372,9 +1315,7 @@ mod tests {
                 let LoopJitState::Compiled(compiled) = &entry.state else {
                     panic!("associative array OSR did not compile");
                 };
-                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
-                    panic!("expected checked associative array OSR");
-                };
+                let code = &compiled.entry;
                 assert!(compiled.uses_string_owners && code.uses_blocks());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 1);
@@ -1403,10 +1344,7 @@ mod tests {
                     let FuncJitState::Compiled(compiled) = &state.func else {
                         panic!("declared property function did not compile");
                     };
-                    assert!(matches!(
-                        &compiled.entry,
-                        super::FunctionEntry::ScalarLeaf(_)
-                    ));
+
                     assert!(compiled.uses_objects);
                 };
                 check(
@@ -1442,9 +1380,7 @@ mod tests {
                 let LoopJitState::Compiled(compiled) = &entry.state else {
                     panic!("declared property OSR did not compile");
                 };
-                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
-                    panic!("expected checked property OSR");
-                };
+                let code = &compiled.entry;
                 assert!(compiled.uses_objects && code.uses_blocks());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 1);
@@ -1476,9 +1412,7 @@ mod tests {
                 let LoopJitState::Compiled(compiled) = &entry.state else {
                     panic!("foreach OSR did not compile");
                 };
-                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
-                    panic!("expected checked foreach OSR");
-                };
+                let code = &compiled.entry;
                 assert!(code.uses_blocks());
                 let [snapshot] = compiled.fe_iters.as_slice() else {
                     panic!("expected one live foreach snapshot");
@@ -1515,9 +1449,7 @@ mod tests {
                     let FuncJitState::Compiled(compiled) = &state.func else {
                         panic!("whole foreach function did not compile");
                     };
-                    let super::FunctionEntry::ScalarLeaf(code) = &compiled.entry else {
-                        panic!("expected checked whole foreach");
-                    };
+                    let code = &compiled.entry;
                     assert!(code.uses_blocks());
                     let [snapshot] = compiled.fe_iters.as_slice() else {
                         panic!("expected one foreach snapshot");
@@ -1557,14 +1489,9 @@ mod tests {
                         panic!("expected user opcodes");
                     };
                     let state = ops.jit.borrow();
-                    let FuncJitState::Compiled(compiled) = &state.func else {
+                    let FuncJitState::Compiled(_) = &state.func else {
                         panic!("scalar operator function did not compile: {:?}", name);
                     };
-                    assert!(
-                        matches!(&compiled.entry, super::FunctionEntry::ScalarLeaf(_)),
-                        "expected checked scalar operators: {:?}",
-                        name
-                    );
                 }
                 assert_eq!(vm.jit_runtime.as_ref().unwrap().stats.deopts, 3);
             }
@@ -1594,9 +1521,7 @@ mod tests {
                 let FuncJitState::Compiled(wrapper) = &state.func else {
                     panic!("scalar wrapper did not compile");
                 };
-                let super::FunctionEntry::ScalarLeaf(wrapper) = &wrapper.entry else {
-                    panic!("expected checked scalar caller");
-                };
+                let wrapper = &wrapper.entry;
                 assert!(wrapper.uses_inlines());
 
                 let caller = vm.functions.get(b"checked_inline_osr".as_slice()).unwrap();
@@ -1610,9 +1535,7 @@ mod tests {
                 let LoopJitState::Compiled(compiled) = &entry.state else {
                     panic!("scalar helper OSR did not compile");
                 };
-                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
-                    panic!("expected checked scalar OSR caller");
-                };
+                let code = &compiled.entry;
                 assert!(code.uses_inlines());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert!(stats.func_entries >= 2);
@@ -1648,9 +1571,7 @@ mod tests {
                 let LoopJitState::Compiled(compiled) = &entry.state else {
                     panic!("method inlining did not compile");
                 };
-                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
-                    panic!("expected checked method caller");
-                };
+                let code = &compiled.entry;
                 assert!(code.uses_inlines() && compiled.uses_objects);
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 3);
@@ -1684,9 +1605,7 @@ mod tests {
                     let FuncJitState::Compiled(compiled) = &state.func else {
                         panic!("recursive scalar function did not compile");
                     };
-                    let super::FunctionEntry::ScalarLeaf(code) = &compiled.entry else {
-                        panic!("expected checked recursive code");
-                    };
+                    let code = &compiled.entry;
                     assert!(compiled.is_recursive);
                     if name == b"checked_recursive_fib" {
                         let mut slots = [0; super::MAX_JIT_SLOTS];
@@ -1739,9 +1658,7 @@ mod tests {
                     let LoopJitState::Compiled(compiled) = &entry.state else {
                         panic!("mutating method did not compile");
                     };
-                    let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
-                        panic!("expected checked mutating method caller");
-                    };
+                    let code = &compiled.entry;
                     assert!(code.uses_inlines() && compiled.uses_objects);
                 }
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
@@ -1775,10 +1692,7 @@ mod tests {
                     let FuncJitState::Compiled(compiled) = &state.func else {
                         panic!("string append did not compile");
                     };
-                    assert!(matches!(
-                        &compiled.entry,
-                        super::FunctionEntry::ScalarLeaf(_)
-                    ));
+
                     assert!(compiled.uses_string_owners && !compiled.str_buf_slots.is_empty());
                     assert_eq!(compiled.ret_ty, Some(ValTy::Str));
                 }
@@ -1808,10 +1722,7 @@ mod tests {
                 let FuncJitState::Compiled(compiled) = &state.func else {
                     panic!("rope function did not compile");
                 };
-                assert!(matches!(
-                    &compiled.entry,
-                    super::FunctionEntry::ScalarLeaf(_)
-                ));
+
                 assert!(compiled.uses_string_owners);
 
                 let function = vm.functions.get(b"checked_rope_osr".as_slice()).unwrap();
@@ -1825,9 +1736,7 @@ mod tests {
                 let LoopJitState::Compiled(compiled) = &entry.state else {
                     panic!("rope OSR did not compile");
                 };
-                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
-                    panic!("expected checked rope OSR");
-                };
+                let code = &compiled.entry;
                 assert!(compiled.uses_string_owners && code.uses_blocks());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 1);
@@ -1859,11 +1768,68 @@ mod tests {
                 let FuncJitState::Compiled(compiled) = &state.func else {
                     panic!("string concat did not compile");
                 };
-                assert!(matches!(
-                    &compiled.entry,
-                    super::FunctionEntry::ScalarLeaf(_)
-                ));
+
                 assert!(compiled.uses_string_owners && !compiled.str_buf_slots.is_empty());
+                assert_eq!(vm.jit_runtime.as_ref().unwrap().stats.deopts, 1);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
+    fn checked_string_queries_use_current_owned_bytes_and_replay_the_call() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_string_queries.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let function = vm
+                    .functions
+                    .get(b"checked_string_queries".as_slice())
+                    .unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let FuncJitState::Compiled(compiled) = &state.func else {
+                    panic!("string queries did not compile");
+                };
+
+                assert!(compiled.uses_string_owners && !compiled.str_buf_slots.is_empty());
+                assert_eq!(vm.jit_runtime.as_ref().unwrap().stats.deopts, 1);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
+    fn checked_inline_preparation_replays_before_sending_arguments() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_inline_arguments.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let function = vm
+                    .functions
+                    .get(b"checked_prepare_arguments".as_slice())
+                    .unwrap();
+                let FuncBody::User(ops) = &function.body else {
+                    panic!("expected user opcodes");
+                };
+                let state = ops.jit.borrow();
+                let FuncJitState::Compiled(compiled) = &state.func else {
+                    panic!("argument preparation did not compile");
+                };
+
+                assert!(compiled.entry.uses_inlines());
                 assert_eq!(vm.jit_runtime.as_ref().unwrap().stats.deopts, 1);
             }
             vm.take_output()
@@ -1890,9 +1856,7 @@ mod tests {
                 let FuncJitState::Compiled(code) = &state.func else {
                     panic!("counting function did not compile");
                 };
-                let super::FunctionEntry::ScalarLeaf(code) = &code.entry else {
-                    panic!("expected checked function code");
-                };
+                let code = &code.entry;
                 assert!(code.uses_counted_loop());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.loop_osr_entries, 0);
@@ -1924,9 +1888,7 @@ mod tests {
                 let LoopJitState::Compiled(compiled) = &entry.state else {
                     panic!("branching OSR loop did not compile");
                 };
-                let crate::jit::LoopEntry::Scalar(code) = &compiled.entry else {
-                    panic!("expected checked scalar OSR code");
-                };
+                let code = &compiled.entry;
                 assert!(code.uses_blocks());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert_eq!(stats.func_entries, 0);
@@ -1964,9 +1926,7 @@ mod tests {
         let LoopJitState::Compiled(code) = &entry.state else {
             panic!("integer counter did not compile");
         };
-        let crate::jit::LoopEntry::Scalar(code) = &code.entry else {
-            panic!("expected the checked integer loop");
-        };
+        let code = &code.entry;
         assert!(code.uses_counter());
         assert_eq!(vm.jit_runtime.as_ref().unwrap().stats.loop_osr_entries, 1);
     }
@@ -1986,10 +1946,10 @@ mod tests {
                     panic!("expected user opcodes");
                 };
                 let state = ops.jit.borrow();
-                let FuncJitState::Compiled(code) = &state.func else {
+                let FuncJitState::Compiled(_) = &state.func else {
                     panic!("bitwise leaf did not compile");
                 };
-                assert!(matches!(&code.entry, super::FunctionEntry::ScalarLeaf(_)));
+
                 assert!(vm.jit_runtime.as_ref().unwrap().stats.func_entries > 1);
             }
             vm.take_output()
@@ -2012,10 +1972,10 @@ mod tests {
                     panic!("expected user opcodes");
                 };
                 let state = ops.jit.borrow();
-                let FuncJitState::Compiled(code) = &state.func else {
+                let FuncJitState::Compiled(_) = &state.func else {
                     panic!("branching leaf did not compile");
                 };
-                assert!(matches!(&code.entry, super::FunctionEntry::ScalarLeaf(_)));
+
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert!(stats.func_entries > 2);
                 assert_eq!(stats.deopts, 2);
@@ -2050,10 +2010,10 @@ mod tests {
                     panic!("expected user opcodes");
                 };
                 let state = ops.jit.borrow();
-                let FuncJitState::Compiled(code) = &state.func else {
+                let FuncJitState::Compiled(_) = &state.func else {
                     panic!("arithmetic leaf did not compile");
                 };
-                assert!(matches!(&code.entry, super::FunctionEntry::ScalarLeaf(_)));
+
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert!(stats.func_entries > 1);
                 assert_eq!(stats.deopts, 1);
@@ -2198,7 +2158,7 @@ var_dump($sum);
                 let FuncJitState::Compiled(compiled) = &jit.func else {
                     panic!("native caller required");
                 };
-                assert!(compiled._inlined_oas.len() >= 2);
+                assert!(compiled.inlined_oas.len() >= 2);
                 assert!(compiled.total_str_bufs > compiled.str_buf_slots.len());
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert!(
@@ -2269,7 +2229,7 @@ var_dump($sum);
     }
 
     #[test]
-    fn native_string_summaries_cover_binary_osr_and_deopt_without_owner_views() {
+    fn checked_string_summaries_cover_binary_osr_and_deopt_without_owner_views() {
         fn run_strings(enabled: bool) -> (Vec<u8>, JitStats) {
             let _request = RequestGuard::begin();
             let mut vm = Vm::new();
@@ -2329,7 +2289,7 @@ var_dump($sum);
     }
 
     #[test]
-    fn retained_code_survives_compiler_unwind_and_process_cache_clear() {
+    fn retained_checked_code_survives_process_cache_clear() {
         struct Fixture(std::path::PathBuf);
         impl Drop for Fixture {
             fn drop(&mut self) {
@@ -2384,12 +2344,6 @@ for ($i = 0; $i < 40; $i++) { reload_code_owner($i); }
         };
         let before = vm.jit_runtime.as_ref().unwrap().stats.func_entries;
         assert!(before > 0);
-        assert!(matches!(&compiled.entry, super::FunctionEntry::Native(_)));
-        let owner = compiled
-            ._code_owner
-            .as_ref()
-            .expect("shared code must pin its compiler");
-        assert!(owner.0.fail_for_test());
         crate::jit::clear_process_jit_cache();
         assert_eq!(
             vm.run_main_in_request(fixture.0.join("reuse.php").to_str().unwrap()),

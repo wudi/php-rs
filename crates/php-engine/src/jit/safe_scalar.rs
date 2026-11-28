@@ -10,7 +10,7 @@ use super::{
         AssocAccess, BuiltinArg, BuiltinIntrinsicKind, BuiltinIntrinsicSite, FuncPlan,
         InlinedFuncSite, InlinedMethodSite, LoopPlan, PropAccess, SelfCallSite,
     },
-    array_owner, helpers, object_owner, safe_string, string_owner,
+    array_owner, helpers, object_owner, safe_string, string_owner, string_summary,
 };
 use crate::compile::expr::{CAST_DOUBLE, CAST_STRING};
 use crate::opcode::{OpArray, Opcode, Operand};
@@ -23,6 +23,7 @@ const BOOLEAN: ValTy = ValTy::Scalar(ScalarTy::Bool);
 #[derive(Clone, Copy)]
 enum Word {
     Slot(usize),
+    WidenIntSlot(usize),
     Literal(i64),
     StringLiteral(u32),
 }
@@ -36,8 +37,13 @@ impl Word {
     fn typed(oa: &OpArray, slots: Slots<'_>, operand: Operand) -> Option<(Self, ValTy)> {
         if let Operand::Const(index) = operand {
             let literal = oa.literals.get(index as usize)?;
-            if matches!(literal, crate::zval::Zval::Str(_)) {
-                return Some((Self::StringLiteral(index), ValTy::Str));
+            if let crate::zval::Zval::Str(value) = literal {
+                let word = if slots.summary_strings {
+                    Self::Literal(string_summary::encode(value.as_bytes(), 1)?)
+                } else {
+                    Self::StringLiteral(index)
+                };
+                return Some((word, ValTy::Str));
             }
             let ty = ScalarTy::from_zval(literal)?;
             return Some((Self::Literal(ty.encode_zval(literal)?), ValTy::Scalar(ty)));
@@ -49,6 +55,7 @@ impl Word {
     fn read(self, slots: &[i64; MAX_JIT_SLOTS]) -> i64 {
         match self {
             Self::Slot(index) => slots[index],
+            Self::WidenIntSlot(index) => (slots[index] as f64).to_bits() as i64,
             Self::Literal(value) => value,
             Self::StringLiteral(index) => helpers::phprs_jit_lit_str_word(index),
         }
@@ -67,9 +74,49 @@ struct Slots<'a> {
     prop_accesses: &'a HashMap<usize, PropAccess>,
     fe_iter_index: &'a HashMap<u32, usize>,
     str_buf_index: &'a HashMap<u32, usize>,
+    str_buf_offset: usize,
+    summary_strings: bool,
 }
 
 impl Slots<'_> {
+    fn can_summarize_strings(self, oa: &OpArray, reachable: &[usize]) -> bool {
+        self.str_buf_index.is_empty()
+            && self.assoc_accesses.is_empty()
+            && self.inlined.is_empty()
+            && self
+                .builtins
+                .iter()
+                .all(|site| safe_string::query_arity(site.kind) != Some(2))
+            && reachable.iter().all(|&ip| {
+                let op = &oa.ops[ip];
+                if matches!(op.code, Opcode::Recv | Opcode::RecvInit) {
+                    return true;
+                }
+                let is_string = |operand| {
+                    Word::typed(oa, self, operand).is_some_and(|(_, ty)| ty == ValTy::Str)
+                };
+                !is_string(op.result)
+                    && !(matches!(op.code, Opcode::Assign | Opcode::AssignOp) && is_string(op.op1))
+                    && !(matches!(op.code, Opcode::IsIdentical | Opcode::IsNotIdentical)
+                        && is_string(op.op1)
+                        && is_string(op.op2))
+            })
+    }
+
+    fn uses_string_owners(self, oa: &OpArray, reachable: &[usize]) -> bool {
+        !self.summary_strings && (
+            self.types.iter().any(|&(_, ty)| ty == ValTy::Str)
+                || self.builtins.iter().any(|site| safe_string::query_arity(site.kind).is_some())
+                || reachable.iter().any(|&ip| {
+                    let op = &oa.ops[ip];
+                    [op.op1, op.op2].iter().any(|operand| {
+                        matches!(*operand, Operand::Const(index)
+                            if matches!(oa.literals.get(index as usize), Some(crate::zval::Zval::Str(_))))
+                    })
+                })
+        )
+    }
+
     fn find(self, operand: Operand, ty: ValTy) -> Option<usize> {
         let (index, actual) = self.typed(operand)?;
         (actual == ty).then_some(index)
@@ -264,17 +311,33 @@ impl Comparison {
 }
 
 #[derive(Clone, Copy)]
-enum NumericBuiltin {
+enum Builtin {
     AbsInt(Word),
     IntDiv(Word, Word),
+    IntMinMax {
+        left: Word,
+        right: Word,
+        minimum: bool,
+    },
+    FloatPair {
+        kind: BuiltinIntrinsicKind,
+        left: (Word, FloatInput),
+        right: (Word, FloatInput),
+    },
     Float {
         kind: BuiltinIntrinsicKind,
         argument: Word,
         encoding: FloatInput,
     },
+    String {
+        kind: BuiltinIntrinsicKind,
+        first: Word,
+        second: Option<Word>,
+        summary: bool,
+    },
 }
 
-impl NumericBuiltin {
+impl Builtin {
     fn compile(oa: &OpArray, slots: Slots<'_>, site: &BuiltinIntrinsicSite) -> Option<Self> {
         let read = |&(ip, arg, ty): &(usize, BuiltinArg, ValTy)| {
             let BuiltinArg::Direct(arg) = arg else {
@@ -294,6 +357,31 @@ impl NumericBuiltin {
         };
         use BuiltinIntrinsicKind::*;
         match (site.kind, site.arg_ops.as_slice()) {
+            (Strlen | Ord, [first]) => {
+                let (first, ValTy::Str) = read(first)? else {
+                    return None;
+                };
+                Some(Self::String {
+                    kind: site.kind,
+                    first,
+                    second: None,
+                    summary: slots.summary_strings,
+                })
+            }
+            (StrStartsWith | StrEndsWith | StrContains | Strcmp, [first, second]) => {
+                let (first, ValTy::Str) = read(first)? else {
+                    return None;
+                };
+                let (second, ValTy::Str) = read(second)? else {
+                    return None;
+                };
+                Some(Self::String {
+                    kind: site.kind,
+                    first,
+                    second: Some(second),
+                    summary: false,
+                })
+            }
             (Intdiv, [left, right]) => {
                 let (left, INTEGER) = read(left)? else {
                     return None;
@@ -303,7 +391,26 @@ impl NumericBuiltin {
                 };
                 Some(Self::IntDiv(left, right))
             }
-            (Abs | Sqrt | IsNan | IsFinite | IsInfinite, [argument]) => {
+            (Min | Max | Fmod, [left, right]) => {
+                let (left, left_ty) = read(left)?;
+                let (right, right_ty) = read(right)?;
+                if site.kind != Fmod && left_ty == INTEGER && right_ty == INTEGER {
+                    return Some(Self::IntMinMax {
+                        left,
+                        right,
+                        minimum: site.kind == Min,
+                    });
+                }
+                Some(Self::FloatPair {
+                    kind: site.kind,
+                    left: (left, FloatInput::for_type(left_ty)?),
+                    right: (right, FloatInput::for_type(right_ty)?),
+                })
+            }
+            (
+                Abs | Sqrt | Floor | Ceil | Sin | Cos | Exp | Log | IsNan | IsFinite | IsInfinite,
+                [argument],
+            ) => {
                 let (argument, ty) = read(argument)?;
                 if site.kind == Abs && ty == INTEGER {
                     return Some(Self::AbsInt(argument));
@@ -319,7 +426,16 @@ impl NumericBuiltin {
     }
 
     fn can_deopt(self) -> bool {
-        matches!(self, Self::AbsInt(_) | Self::IntDiv(..))
+        matches!(
+            self,
+            Self::AbsInt(_)
+                | Self::IntDiv(..)
+                | Self::String { .. }
+                | Self::FloatPair {
+                    kind: BuiltinIntrinsicKind::Min | BuiltinIntrinsicKind::Max,
+                    ..
+                }
+        )
     }
 
     fn execute(self, slots: &[i64; MAX_JIT_SLOTS]) -> Option<i64> {
@@ -327,6 +443,60 @@ impl NumericBuiltin {
         match self {
             Self::AbsInt(value) => value.read(slots).checked_abs(),
             Self::IntDiv(left, right) => left.read(slots).checked_div(right.read(slots)),
+            Self::IntMinMax {
+                left,
+                right,
+                minimum,
+            } => {
+                let left = left.read(slots);
+                let right = right.read(slots);
+                Some(if minimum {
+                    left.min(right)
+                } else {
+                    left.max(right)
+                })
+            }
+            Self::FloatPair {
+                kind,
+                left: (left, left_encoding),
+                right: (right, right_encoding),
+            } => {
+                let left = left_encoding.decode(left.read(slots));
+                let right = right_encoding.decode(right.read(slots));
+                let value = match kind {
+                    Fmod => left % right,
+                    Min | Max if left.is_nan() || right.is_nan() => return None,
+                    Min => {
+                        if left <= right {
+                            left
+                        } else {
+                            right
+                        }
+                    }
+                    Max => {
+                        if left >= right {
+                            left
+                        } else {
+                            right
+                        }
+                    }
+                    _ => unreachable!("checked binary numeric intrinsic"),
+                };
+                Some(value.to_bits() as i64)
+            }
+            Self::String {
+                kind,
+                first,
+                second,
+                summary,
+            } => {
+                let first = first.read(slots);
+                if summary {
+                    safe_string::query_summary(kind, first)
+                } else {
+                    safe_string::query_owned(kind, first, second.map(|word| word.read(slots)))
+                }
+            }
             Self::Float {
                 kind,
                 argument,
@@ -336,6 +506,12 @@ impl NumericBuiltin {
                 Some(match kind {
                     Abs => value.abs().to_bits() as i64,
                     Sqrt => value.sqrt().to_bits() as i64,
+                    Floor => value.floor().to_bits() as i64,
+                    Ceil => value.ceil().to_bits() as i64,
+                    Sin => value.sin().to_bits() as i64,
+                    Cos => value.cos().to_bits() as i64,
+                    Exp => value.exp().to_bits() as i64,
+                    Log => value.ln().to_bits() as i64,
                     IsNan => i64::from(value.is_nan()),
                     IsFinite => i64::from(value.is_finite()),
                     IsInfinite => i64::from(value.is_infinite()),
@@ -353,8 +529,8 @@ enum ArrayKey {
 }
 
 impl ArrayKey {
-    fn read(self, array: i64, slots: &[i64; MAX_JIT_SLOTS], element: ScalarTy) -> Option<i64> {
-        let value = match self {
+    fn value(self, array: i64, slots: &[i64; MAX_JIT_SLOTS]) -> Option<crate::zval::Zval> {
+        match self {
             Self::Index(index) => {
                 let index = usize::try_from(index.read(slots)).ok()?;
                 array_owner::with(array, |owner| owner.jit_packed_get(index)).flatten()
@@ -363,8 +539,11 @@ impl ArrayKey {
                 array_owner::with(array, |owner| owner.jit_get_str_hashed(key, hash)).flatten()
             })
             .flatten(),
-        }?;
-        element.encode_zval(&value)
+        }
+    }
+
+    fn read(self, array: i64, slots: &[i64; MAX_JIT_SLOTS], element: ScalarTy) -> Option<i64> {
+        element.encode_zval(&self.value(array, slots)?)
     }
 
     fn write(self, array: i64, slots: &[i64; MAX_JIT_SLOTS], value: crate::zval::Zval) -> bool {
@@ -385,12 +564,12 @@ fn array_access(
     ip: usize,
     base: Operand,
     offset: Operand,
-) -> Option<(Word, ArrayKey, ScalarTy)> {
+) -> Option<(Word, ArrayKey, ValTy)> {
     let (array, ty) = Word::typed(oa, slots, base)?;
     let (key, element) = match ty {
         ValTy::PackedArr(element) => (
             ArrayKey::Index(Word::from_operand(oa, slots, offset, INTEGER)?),
-            element,
+            ValTy::Scalar(element),
         ),
         ValTy::AssocArr => {
             let access = slots.assoc_accesses.get(&ip)?;
@@ -402,7 +581,7 @@ fn array_access(
                     index: access.lit_idx,
                     hash: access.key_hash,
                 },
-                access.ty.as_scalar()?,
+                access.ty,
             )
         }
         _ => return None,
@@ -511,10 +690,15 @@ fn paired_data(oa: &OpArray, ips: &mut impl Iterator<Item = usize>, ip: usize) -
 struct InlineCall {
     body: InlineBody,
     args: Vec<Word>,
+    preparation: Vec<Step>,
 }
 
 enum InlineBody {
-    Function(Function),
+    Function {
+        code: Function,
+        literals: Option<u32>,
+        parameters: Vec<StringTarget>,
+    },
     Method {
         receiver: Word,
         class_slot: u8,
@@ -525,38 +709,66 @@ enum InlineBody {
 
 impl InlineCall {
     fn compile(oa: &OpArray, slots: Slots<'_>, site: &InlinedFuncSite) -> Option<Self> {
-        // The analyzer admits only acyclic helpers with no backward edges.
-        // Restrict the compiled helper to scalar state so retrying it at its
-        // original call cannot replay any side effect.
-        if site.plan.uses_objects
-            || site.plan.this_class_id.is_some()
-            || !site.plan.fe_iters.is_empty()
-            || !site.plan.inlined_funcs.is_empty()
-            || !site.plan.ret_ty?.is_scalar()
-            || site.plan.slots.iter().any(|&(_, ty)| !ty.is_scalar())
+        // The analyzer admits only acyclic helpers without observable writes.
+        let plan = &site.plan;
+        if plan.uses_objects
+            || plan.this_class_id.is_some()
+            || !plan.fe_iters.is_empty()
+            || !plan.inlined_funcs.is_empty()
+            || !plan.self_calls.is_empty()
+            || plan.arr_write_mask != 0
         {
             return None;
         }
         let args = site
             .arg_ops
             .iter()
-            .map(|&(_, operand, ty)| {
-                if !ty.is_scalar() {
-                    return None;
-                }
-                Word::from_operand(oa, slots, operand, ty)
+            .map(|&(_, operand, ty)| Word::from_operand(oa, slots, operand, ty))
+            .collect::<Option<Vec<_>>>()?;
+        let offset = slots.str_buf_index.len();
+        let parameters = plan
+            .param_tys
+            .iter()
+            .enumerate()
+            .filter(|&(index, &ty)| {
+                ty == ValTy::Str && plan.str_buf_index.contains_key(&(index as u32))
+            })
+            .map(|(index, _)| {
+                let buffer = *plan.str_buf_index.get(&(index as u32))?;
+                Some(StringTarget {
+                    slot: index,
+                    buffer: Some(u32::try_from(offset.checked_add(buffer)?).ok()?),
+                })
             })
             .collect::<Option<Vec<_>>>()?;
+        let code = Function::compile_at(&site.callee_oa, plan, Some(offset))?;
         Some(Self {
-            body: InlineBody::Function(Function::compile(&site.callee_oa, &site.plan)?),
+            body: InlineBody::Function {
+                code,
+                parameters,
+                literals: site.lit_slot.map(|slot| u32::from(slot) + 1),
+            },
+            preparation: Self::prepare_arguments(
+                oa,
+                slots,
+                site.init_ip,
+                site.do_fcall_ip,
+                &site.arg_ops,
+            )?,
             args,
         })
     }
 
-    fn compile_method(oa: &OpArray, slots: Slots<'_>, site: &InlinedMethodSite) -> Option<Self> {
-        if site.ret_widen_float {
-            return None;
+    fn uses_string_owners(&self) -> bool {
+        match &self.body {
+            InlineBody::Function { code, literals, .. } => {
+                literals.is_some() || code.uses_string_owners()
+            }
+            InlineBody::Method { .. } => false,
         }
+    }
+
+    fn compile_method(oa: &OpArray, slots: Slots<'_>, site: &InlinedMethodSite) -> Option<Self> {
         let (receiver, ValTy::Obj(_)) = Word::typed(oa, slots, site.obj_op)? else {
             return None;
         };
@@ -592,9 +804,11 @@ impl InlineCall {
                 prop_accesses: &site.prop_accesses,
                 fe_iter_index: &HashMap::new(),
                 str_buf_index: &HashMap::new(),
+                str_buf_offset: 0,
+                summary_strings: false,
             },
             &reachable,
-            ValTy::Scalar(site.ret_ty?),
+            ReturnContract::function(site.ret_ty.map(ValTy::Scalar), site.ret_widen_float),
         )?;
         let writes = path
             .steps
@@ -611,17 +825,119 @@ impl InlineCall {
                 path,
                 writes_property: writes == 1,
             },
+            preparation: Self::prepare_arguments(
+                oa,
+                slots,
+                site.init_ip,
+                site.do_fcall_ip,
+                &site.arg_ops,
+            )?,
             args,
         })
     }
 
-    fn execute(&self, slots: &[i64; MAX_JIT_SLOTS], ctx: &mut JitCtx) -> Option<i64> {
+    fn prepare_arguments<T>(
+        oa: &OpArray,
+        slots: Slots<'_>,
+        init_ip: usize,
+        call_ip: usize,
+        sends: &[(usize, Operand, T)],
+    ) -> Option<Vec<Step>> {
+        let mut pending = sends.iter().peekable();
+        let mut evaluation = Vec::new();
+        for ip in init_ip.checked_add(1)?..call_ip {
+            let op = oa.ops.get(ip)?;
+            if pending.peek().is_some_and(|send| send.0 == ip) {
+                pending.next();
+                continue;
+            }
+            // These operations can update private temporaries and can fail
+            // guards. They cannot call PHP or change a caller-owned value.
+            if !matches!(
+                op.code,
+                Opcode::Add
+                    | Opcode::Sub
+                    | Opcode::Mul
+                    | Opcode::Div
+                    | Opcode::Mod
+                    | Opcode::Sl
+                    | Opcode::Sr
+                    | Opcode::BwAnd
+                    | Opcode::BwOr
+                    | Opcode::BwXor
+                    | Opcode::BwNot
+                    | Opcode::IsIdentical
+                    | Opcode::IsNotIdentical
+                    | Opcode::IsEqual
+                    | Opcode::IsNotEqual
+                    | Opcode::IsSmaller
+                    | Opcode::IsSmallerOrEqual
+                    | Opcode::Spaceship
+                    | Opcode::Bool
+                    | Opcode::BoolNot
+            ) || !matches!(op.result, Operand::Tmp(_))
+            {
+                return None;
+            }
+            evaluation.push(ip);
+        }
+        if pending.next().is_some() {
+            return None;
+        }
+        // A previously sent temporary must keep its value while subsequent
+        // arguments are prepared. Distinct PHP expression results normally
+        // have their own TMPs, but the verified region must prove this.
+        for &(send_ip, operand, _) in sends {
+            if evaluation
+                .iter()
+                .any(|&ip| ip > send_ip && oa.ops[ip].result == operand)
+            {
+                return None;
+            }
+        }
+        steps(oa, slots, &evaluation)
+    }
+
+    fn execute(&self, slots: &mut [i64; MAX_JIT_SLOTS], ctx: &mut JitCtx) -> Option<i64> {
+        if self.preparation.is_empty() {
+            return self.execute_with_arguments(slots, ctx);
+        }
+        // Preserve the state at INIT_CALL until preparation and the helper
+        // both succeed. Any guard failure can replay the entire PHP call.
+        let mut staged = *slots;
+        run_steps(&self.preparation, &mut staged, ctx, &[]).ok()?;
+        let result = self.execute_with_arguments(&staged, ctx)?;
+        *slots = staged;
+        Some(result)
+    }
+
+    fn execute_with_arguments(
+        &self,
+        slots: &[i64; MAX_JIT_SLOTS],
+        ctx: &mut JitCtx,
+    ) -> Option<i64> {
         let mut local = [0; MAX_JIT_SLOTS];
         for (target, argument) in local.iter_mut().zip(&self.args) {
             *target = argument.read(slots);
         }
         match &self.body {
-            InlineBody::Function(function) => function.execute(&mut local, ctx, || false).ok(),
+            InlineBody::Function {
+                code,
+                literals,
+                parameters,
+            } => {
+                for &target in parameters {
+                    target.copy(local[target.slot], &mut local)?;
+                }
+                if let Some(table) = literals {
+                    string_owner::switch_literals(*table)?;
+                }
+                let result = code.execute(&mut local, ctx, || false).ok();
+                if literals.is_some() {
+                    string_owner::switch_literals(0)?;
+                }
+                result
+            }
             InlineBody::Method {
                 receiver,
                 class_slot,
@@ -664,6 +980,20 @@ fn direct_call_result(
     (call.code == Opcode::DoFcall).then_some(call.result)
 }
 
+fn inlined_call_result(
+    oa: &OpArray,
+    ips: &mut impl Iterator<Item = usize>,
+    init_ip: usize,
+    call_ip: usize,
+) -> Option<Operand> {
+    let count = call_ip.checked_sub(init_ip)?;
+    if !ips.take(count).eq(init_ip.checked_add(1)?..=call_ip) {
+        return None;
+    }
+    let call = oa.ops.get(call_ip)?;
+    (call.code == Opcode::DoFcall).then_some(call.result)
+}
+
 #[derive(Clone, Copy)]
 struct StringTarget {
     slot: usize,
@@ -679,7 +1009,7 @@ impl StringTarget {
         let buffer = slots
             .str_buf_index
             .get(&php_slot)
-            .map(|&index| u32::try_from(index))
+            .map(|&index| u32::try_from(index + slots.str_buf_offset))
             .transpose()
             .ok()?;
         Some(Self { slot, buffer })
@@ -738,6 +1068,69 @@ impl StringTarget {
 }
 
 #[derive(Clone, Copy)]
+enum InlineTarget {
+    Scalar(usize),
+    String(StringTarget),
+    Discard,
+}
+
+impl InlineTarget {
+    fn compile(slots: Slots<'_>, result: Operand, ty: Option<ValTy>) -> Option<Self> {
+        if result.is_unused() {
+            return Some(Self::Discard);
+        }
+        let ty = ty?;
+        if ty == ValTy::Str {
+            let target = StringTarget::compile(slots, result)?;
+            target.buffer?;
+            Some(Self::String(target))
+        } else {
+            Some(Self::Scalar(slots.find(result, ty)?))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Truth {
+    word: Word,
+    ty: ValTy,
+    summary: bool,
+}
+
+impl Truth {
+    fn compile(oa: &OpArray, slots: Slots<'_>, operand: Operand) -> Option<Self> {
+        let (word, ty) = Word::typed(oa, slots, operand)?;
+        if !ty.is_scalar() && ty != ValTy::Str {
+            return None;
+        }
+        Some(Self {
+            word,
+            ty,
+            summary: slots.summary_strings,
+        })
+    }
+
+    fn read(self, slots: &[i64; MAX_JIT_SLOTS]) -> Option<bool> {
+        let word = self.word.read(slots);
+        match self.ty {
+            INTEGER | BOOLEAN => Some(word != 0),
+            FLOAT => {
+                let value = f64::from_bits(word as u64);
+                (!value.is_nan()).then_some(value != 0.0)
+            }
+            ValTy::Str if self.summary => {
+                let length = string_summary::length(word);
+                Some(length != 0 && (length != 1 || string_summary::first_byte(word) != b'0'))
+            }
+            ValTy::Str => {
+                string_owner::with_bytes(word, |bytes| !bytes.is_empty() && bytes != b"0")
+            }
+            _ => unreachable!("admitted truth operand"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Step {
     Assign {
         target: usize,
@@ -771,17 +1164,34 @@ enum Step {
         left: (Word, FloatInput),
         right: (Word, FloatInput),
     },
+    CompareString {
+        target: usize,
+        left: Word,
+        right: Word,
+        invert: bool,
+        resume_ip: u32,
+    },
+    Truth {
+        target: usize,
+        input: Truth,
+        invert: bool,
+        resume_ip: u32,
+    },
+    BitNot {
+        target: usize,
+        value: Word,
+    },
     CastIntToFloat {
         target: usize,
         value: Word,
     },
     Builtin {
         target: usize,
-        function: NumericBuiltin,
+        function: Builtin,
         resume_ip: u32,
     },
     Inline {
-        target: usize,
+        target: InlineTarget,
         index: usize,
         resume_ip: u32,
     },
@@ -822,6 +1232,19 @@ enum Step {
         array: Word,
         key: ArrayKey,
         element: ScalarTy,
+        resume_ip: u32,
+    },
+    ReadStringArray {
+        target: StringTarget,
+        array: Word,
+        key: ArrayKey,
+        resume_ip: u32,
+    },
+    IssetArray {
+        target: usize,
+        array: Word,
+        lit_index: u32,
+        hash: u64,
         resume_ip: u32,
     },
     WriteArray {
@@ -873,8 +1296,12 @@ impl Step {
             | Self::AppendString { resume_ip, .. }
             | Self::ResetString { resume_ip, .. }
             | Self::ConcatString { resume_ip, .. }
+            | Self::CompareString { resume_ip, .. }
+            | Self::Truth { resume_ip, .. }
             | Self::CountArray { resume_ip, .. }
             | Self::ReadArray { resume_ip, .. }
+            | Self::ReadStringArray { resume_ip, .. }
+            | Self::IssetArray { resume_ip, .. }
             | Self::WriteArray { resume_ip, .. }
             | Self::ReadProperty { resume_ip, .. }
             | Self::WriteProperty { resume_ip, .. }
@@ -921,15 +1348,9 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                 .iter()
                 .enumerate()
                 .find(|(_, site)| site.init_ip == ip)?;
-            let result = direct_call_result(
-                oa,
-                &mut ips,
-                ip,
-                call.do_fcall_ip,
-                call.arg_ops.iter().map(|arg| arg.0),
-            )?;
+            let result = inlined_call_result(oa, &mut ips, ip, call.do_fcall_ip)?;
             steps.push(Step::Inline {
-                target: slots.find(result, ValTy::Scalar(call.ret_ty?))?,
+                target: InlineTarget::compile(slots, result, call.ret_ty.map(ValTy::Scalar))?,
                 index: slots.inlined.len().checked_add(index)?,
                 resume_ip: u32::try_from(ip).ok()?,
             });
@@ -947,7 +1368,7 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                 )?;
                 steps.push(Step::Builtin {
                     target: slots.find(result, ValTy::Scalar(call.ret_ty))?,
-                    function: NumericBuiltin::compile(oa, slots, call)?,
+                    function: Builtin::compile(oa, slots, call)?,
                     resume_ip,
                 });
             } else {
@@ -956,15 +1377,10 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     .iter()
                     .enumerate()
                     .find(|(_, site)| site.init_ip == ip)?;
-                let result = direct_call_result(
-                    oa,
-                    &mut ips,
-                    ip,
-                    call.do_fcall_ip,
-                    call.arg_ops.iter().map(|arg| arg.0),
-                )?;
+                let result = inlined_call_result(oa, &mut ips, ip, call.do_fcall_ip)?;
+                let target = InlineTarget::compile(slots, result, call.plan.ret_ty)?;
                 steps.push(Step::Inline {
-                    target: slots.find(result, call.plan.ret_ty?)?,
+                    target,
                     index,
                     resume_ip,
                 });
@@ -1132,17 +1548,53 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     }
                 }
             }
+            Opcode::Bool | Opcode::BoolNot | Opcode::Cast
+                if op.code != Opcode::Cast || op.ext == crate::compile::expr::CAST_BOOL =>
+            {
+                Step::Truth {
+                    target: slots.find(op.result, BOOLEAN)?,
+                    input: Truth::compile(oa, slots, op.op1)?,
+                    invert: op.code == Opcode::BoolNot,
+                    resume_ip: u32::try_from(ip).ok()?,
+                }
+            }
+            Opcode::BwNot => Step::BitNot {
+                target: slots.find(op.result, INTEGER)?,
+                value: Word::from_operand(oa, slots, op.op1, INTEGER)?,
+            },
+            Opcode::Cast if op.ext == crate::compile::expr::CAST_LONG => {
+                let (value, ty) = read(op.op1)?;
+                if !matches!(ty, INTEGER | BOOLEAN) {
+                    return None;
+                }
+                Step::Assign {
+                    target: slots.find(op.result, INTEGER)?,
+                    result: None,
+                    source: value,
+                }
+            }
             Opcode::Cast if op.ext == CAST_DOUBLE => {
                 let target = slots.find(op.result, FLOAT)?;
                 let (value, ty) = read(op.op1)?;
                 match ty {
-                    INTEGER => Step::CastIntToFloat { target, value },
+                    INTEGER | BOOLEAN => Step::CastIntToFloat { target, value },
                     FLOAT => Step::Assign {
                         target,
                         result: None,
                         source: value,
                     },
                     _ => return None,
+                }
+            }
+            Opcode::VerifyReturnType if op.op1.is_unused() => continue,
+            Opcode::VerifyReturnType
+                if !op.result.is_unused()
+                    && slots.find(op.result, FLOAT).is_some()
+                    && read(op.op1)?.1 == INTEGER =>
+            {
+                Step::CastIntToFloat {
+                    target: slots.find(op.result, FLOAT)?,
+                    value: Word::from_operand(oa, slots, op.op1, INTEGER)?,
                 }
             }
             Opcode::VerifyReturnType | Opcode::QmAssign | Opcode::CopyTmp => {
@@ -1174,9 +1626,9 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
             Opcode::AssignDim | Opcode::AssignDimOp
                 if op.result.is_unused() && matches!(op.op1, Operand::Cv(_)) =>
             {
-                let (array, key, element) = array_access(oa, slots, ip, op.op1, op.op2)?;
+                let (array, key, ty) = array_access(oa, slots, ip, op.op1, op.op2)?;
+                let element = ty.as_scalar()?;
                 let data = paired_data(oa, &mut ips, ip)?;
-                let ty = ValTy::Scalar(element);
                 let operation = if op.code == Opcode::AssignDimOp {
                     Some(Arithmetic::from_opcode(
                         opcode_from_ext(op.ext),
@@ -1258,6 +1710,24 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     resume_ip: u32::try_from(ip).ok()?,
                 }
             }
+            Opcode::TypeCheck => {
+                use crate::types::mask;
+                let (_, ty) = read(op.op1)?;
+                let type_mask = match ty {
+                    INTEGER => mask::LONG,
+                    FLOAT => mask::DOUBLE,
+                    BOOLEAN => mask::BOOL,
+                    ValTy::PackedArr(_) | ValTy::AssocArr => mask::ARRAY,
+                    ValTy::Obj(_) => mask::OBJECT,
+                    ValTy::Str => mask::STRING,
+                    ValTy::FeIter(_) => return None,
+                };
+                Step::Assign {
+                    target: slots.find(op.result, BOOLEAN)?,
+                    result: None,
+                    source: Word::Literal(i64::from(op.ext & type_mask != 0)),
+                }
+            }
             Opcode::Count if op.ext <= 1 && matches!(op.op1, Operand::Cv(_)) => {
                 let (array, ty) = read(op.op1)?;
                 if !matches!(ty, ValTy::PackedArr(_) | ValTy::AssocArr) {
@@ -1270,12 +1740,36 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                 }
             }
             Opcode::FetchDimR if matches!(op.op1, Operand::Cv(_)) => {
-                let (array, key, element) = array_access(oa, slots, ip, op.op1, op.op2)?;
-                Step::ReadArray {
-                    target: slots.find(op.result, ValTy::Scalar(element))?,
+                let (array, key, ty) = array_access(oa, slots, ip, op.op1, op.op2)?;
+                let resume_ip = u32::try_from(ip).ok()?;
+                if ty == ValTy::Str {
+                    Step::ReadStringArray {
+                        target: StringTarget::compile(slots, op.result)?,
+                        array,
+                        key,
+                        resume_ip,
+                    }
+                } else {
+                    Step::ReadArray {
+                        target: slots.find(op.result, ty)?,
+                        array,
+                        key,
+                        element: ty.as_scalar()?,
+                        resume_ip,
+                    }
+                }
+            }
+            Opcode::IssetIsEmptyDimObj if op.ext & 1 == 0 => {
+                let (array, ArrayKey::Literal { index, hash }, _) =
+                    array_access(oa, slots, ip, op.op1, op.op2)?
+                else {
+                    return None;
+                };
+                Step::IssetArray {
+                    target: slots.find(op.result, BOOLEAN)?,
                     array,
-                    key,
-                    element,
+                    lit_index: index,
+                    hash,
                     resume_ip: u32::try_from(ip).ok()?,
                 }
             }
@@ -1288,7 +1782,9 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
             | Opcode::Spaceship => {
                 let (left, left_ty) = read(op.op1)?;
                 let (right, right_ty) = read(op.op2)?;
-                if !left_ty.is_scalar() || !right_ty.is_scalar() {
+                let strict = matches!(op.code, Opcode::IsIdentical | Opcode::IsNotIdentical);
+                let supported = |ty: ValTy| ty.is_scalar() || strict && ty == ValTy::Str;
+                if !supported(left_ty) || !supported(right_ty) {
                     return None;
                 }
                 let target = slots.find(
@@ -1299,9 +1795,7 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                         BOOLEAN
                     },
                 )?;
-                if matches!(op.code, Opcode::IsIdentical | Opcode::IsNotIdentical)
-                    && left_ty != right_ty
-                {
+                if strict && left_ty != right_ty {
                     steps.push(Step::Assign {
                         target,
                         result: None,
@@ -1318,6 +1812,13 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     _ => return None,
                 };
                 match (left_ty, right_ty) {
+                    (ValTy::Str, ValTy::Str) => Step::CompareString {
+                        target,
+                        left,
+                        right,
+                        invert: op.code == Opcode::IsNotIdentical,
+                        resume_ip: u32::try_from(ip).ok()?,
+                    },
                     (INTEGER, INTEGER) | (BOOLEAN, BOOLEAN) => Step::Compare {
                         target,
                         condition,
@@ -1351,13 +1852,58 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
     Some(steps)
 }
 
+#[derive(Clone, Copy)]
+enum ReturnContract {
+    Value(ValTy),
+    WidenFloat,
+    Void,
+    Loop,
+}
+
+impl ReturnContract {
+    fn function(ty: Option<ValTy>, widen: bool) -> Self {
+        match ty {
+            Some(FLOAT) if widen => Self::WidenFloat,
+            Some(ty) => Self::Value(ty),
+            None => Self::Void,
+        }
+    }
+
+    fn compile(self, oa: &OpArray, slots: Slots<'_>, operand: Operand) -> Option<Word> {
+        match self {
+            Self::Value(ty) => Word::from_operand(oa, slots, operand, ty),
+            Self::WidenFloat => match Word::typed(oa, slots, operand)? {
+                (value, FLOAT) => Some(value),
+                (Word::Slot(slot), INTEGER) => Some(Word::WidenIntSlot(slot)),
+                (Word::Literal(value), INTEGER) => {
+                    Some(Word::Literal((value as f64).to_bits() as i64))
+                }
+                _ => None,
+            },
+            Self::Void
+                if operand.is_unused()
+                    || matches!(operand, Operand::Const(index)
+                    if matches!(oa.literals.get(index as usize), Some(crate::zval::Zval::Null))) =>
+            {
+                Some(Word::Literal(0))
+            }
+            Self::Void | Self::Loop => None,
+        }
+    }
+}
+
 struct ReturnPath {
     steps: Vec<Step>,
     result: Word,
 }
 
 impl ReturnPath {
-    fn compile(oa: &OpArray, slots: Slots<'_>, ips: &[usize], ret_ty: ValTy) -> Option<Self> {
+    fn compile(
+        oa: &OpArray,
+        slots: Slots<'_>,
+        ips: &[usize],
+        contract: ReturnContract,
+    ) -> Option<Self> {
         let (&return_ip, body) = ips.split_last()?;
         let &first = ips.first()?;
         if !ips.iter().copied().eq(first..=return_ip) {
@@ -1369,7 +1915,7 @@ impl ReturnPath {
         }
         Some(Self {
             steps: steps(oa, slots, body)?,
-            result: Word::from_operand(oa, slots, ret.op1, ret_ty)?,
+            result: contract.compile(oa, slots, ret.op1)?,
         })
     }
 
@@ -1472,6 +2018,13 @@ enum BlockExit {
         when_zero: BlockTarget,
         otherwise: BlockTarget,
     },
+    TruthBranch {
+        input: Truth,
+        output: Option<usize>,
+        when_zero: BlockTarget,
+        otherwise: BlockTarget,
+        resume_ip: u32,
+    },
     ResetIterator {
         iterator: usize,
         source: Word,
@@ -1493,10 +2046,38 @@ enum BlockExit {
 impl BlockExit {
     fn deopt_ip(&self) -> Option<u32> {
         match *self {
-            Self::ResetIterator { resume_ip, .. } | Self::Fetch { resume_ip, .. } => {
-                Some(resume_ip)
-            }
+            Self::TruthBranch { resume_ip, .. }
+            | Self::ResetIterator { resume_ip, .. }
+            | Self::Fetch { resume_ip, .. } => Some(resume_ip),
             _ => None,
+        }
+    }
+
+    fn branch(&self, slots: &mut [i64; MAX_JIT_SLOTS]) -> Result<BlockTarget, u32> {
+        match *self {
+            Self::Branch {
+                condition,
+                when_zero,
+                otherwise,
+            } => Ok(if condition.read(slots) == 0 {
+                when_zero
+            } else {
+                otherwise
+            }),
+            Self::TruthBranch {
+                input,
+                output,
+                when_zero,
+                otherwise,
+                resume_ip,
+            } => {
+                let value = input.read(slots).ok_or(resume_ip)?;
+                if let Some(target) = output {
+                    slots[target] = i64::from(value);
+                }
+                Ok(if value { otherwise } else { when_zero })
+            }
+            _ => unreachable!("condition branch"),
         }
     }
 }
@@ -1517,7 +2098,7 @@ impl BlockFunction {
         oa: &OpArray,
         slots: Slots<'_>,
         reachable: &[usize],
-        ret_ty: Option<ValTy>,
+        contract: ReturnContract,
         exits: &[(u32, u64)],
     ) -> Option<Self> {
         let mut starts = vec![*reachable.first()?];
@@ -1528,6 +2109,8 @@ impl BlockFunction {
                 Opcode::Jmp
                 | Opcode::JmpZ
                 | Opcode::JmpNz
+                | Opcode::JmpZEx
+                | Opcode::JmpNzEx
                 | Opcode::FeResetR
                 | Opcode::FeFetchR => {
                     let target = op.jmp as usize;
@@ -1579,26 +2162,40 @@ impl BlockFunction {
             let (body, exit) = match op.code {
                 Opcode::Return => (
                     body,
-                    BlockExit::Return(Word::from_operand(oa, slots, op.op1, ret_ty?)?),
+                    BlockExit::Return(contract.compile(oa, slots, op.op1)?),
                 ),
                 Opcode::Jmp => (body, BlockExit::Jump(target_at(op.jmp as usize)?)),
-                Opcode::JmpZ | Opcode::JmpNz => {
-                    let condition = Word::from_operand(oa, slots, op.op1, BOOLEAN)?;
+                Opcode::JmpZ | Opcode::JmpNz | Opcode::JmpZEx | Opcode::JmpNzEx => {
+                    let input = Truth::compile(oa, slots, op.op1)?;
                     let target = target_at(op.jmp as usize)?;
                     let fallthrough = target_at(tail.checked_add(1)?)?;
-                    let (when_zero, otherwise) = if op.code == Opcode::JmpZ {
+                    let (when_zero, otherwise) = if matches!(op.code, Opcode::JmpZ | Opcode::JmpZEx)
+                    {
                         (target, fallthrough)
                     } else {
                         (fallthrough, target)
                     };
-                    (
-                        body,
+                    let output = if matches!(op.code, Opcode::JmpZEx | Opcode::JmpNzEx) {
+                        Some(slots.find(op.result, BOOLEAN)?)
+                    } else {
+                        None
+                    };
+                    let exit = if input.ty == BOOLEAN && output.is_none() {
                         BlockExit::Branch {
-                            condition,
+                            condition: input.word,
                             when_zero,
                             otherwise,
-                        },
-                    )
+                        }
+                    } else {
+                        BlockExit::TruthBranch {
+                            input,
+                            output,
+                            when_zero,
+                            otherwise,
+                            resume_ip: u32::try_from(tail).ok()?,
+                        }
+                    };
+                    (body, exit)
                 }
                 Opcode::FeResetR => {
                     let Operand::Tmp(iter_slot) = op.result else {
@@ -1689,16 +2286,8 @@ impl BlockFunction {
             let next = match block.exit {
                 BlockExit::Return(word) => return Ok(BlockResult::Returned(word.read(slots))),
                 BlockExit::Jump(target) => target,
-                BlockExit::Branch {
-                    condition,
-                    when_zero,
-                    otherwise,
-                } => {
-                    if condition.read(slots) == 0 {
-                        when_zero
-                    } else {
-                        otherwise
-                    }
+                BlockExit::Branch { .. } | BlockExit::TruthBranch { .. } => {
+                    block.exit.branch(slots)?
                 }
                 BlockExit::ResetIterator {
                     iterator,
@@ -1795,7 +2384,12 @@ impl CountedFunction {
             initial_check: *loop_steps.last()?,
             counter: CounterLoop::compile(&loop_steps, condition)?,
             header_ip,
-            suffix: ReturnPath::compile(oa, slots, reachable.get(backedge + 1..)?, INTEGER)?,
+            suffix: ReturnPath::compile(
+                oa,
+                slots,
+                reachable.get(backedge + 1..)?,
+                ReturnContract::Value(INTEGER),
+            )?,
         })
     }
 
@@ -1825,6 +2419,7 @@ impl CountedFunction {
 struct RecursiveFunction {
     graph: BlockFunction,
     arguments: Vec<Vec<Word>>,
+    parameters: Vec<usize>,
 }
 
 struct RecursiveFrame {
@@ -1857,10 +2452,12 @@ impl RecursiveFunction {
             || plan.uses_objects
             || !plan.fe_iters.is_empty()
             || plan.slots.iter().any(|&(_, ty)| !ty.is_scalar())
+            || slots.uses_string_owners(oa, reachable)
         {
             return None;
         }
-        let graph = BlockFunction::compile(oa, slots, reachable, Some(ret_ty), &[])?;
+        let graph =
+            BlockFunction::compile(oa, slots, reachable, ReturnContract::Value(ret_ty), &[])?;
         // The first checked recursion implementation polls at function
         // entry and admits only bodies without loops.
         if !graph.poll_targets.is_empty() {
@@ -1883,7 +2480,17 @@ impl RecursiveFunction {
                     .collect::<Option<Vec<_>>>()
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(Self { graph, arguments })
+        let parameters = plan
+            .param_tys
+            .iter()
+            .enumerate()
+            .map(|(index, &ty)| slots.find(Operand::Cv(u32::try_from(index).ok()?), ty))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            graph,
+            arguments,
+            parameters,
+        })
     }
 
     fn execute(
@@ -1902,9 +2509,9 @@ impl RecursiveFunction {
             Vec::with_capacity(limit.min(16))
         };
         frames.push(RecursiveFrame::new(*slots, None));
+        let mut depth = 1;
         loop {
-            let depth = frames.len();
-            let frame = frames.last_mut().expect("active recursive frame");
+            let frame = &mut frames[depth - 1];
             let block = &self.graph.blocks[frame.block];
             if let Some(step) = block.steps.get(frame.step) {
                 frame.step += 1;
@@ -1912,15 +2519,26 @@ impl RecursiveFunction {
                     if depth >= limit || poll_taken_edge(&mut countdown, &mut interrupted) {
                         return Err(0);
                     }
-                    let mut local = [0; MAX_JIT_SLOTS];
-                    for (target, argument) in local.iter_mut().zip(&self.arguments[index]) {
-                        *target = argument.read(&frame.slots);
+                    if depth == frames.len() {
+                        if depth == frames.capacity() {
+                            let _jit_metadata = crate::mem::pause();
+                            frames.reserve(1);
+                        }
+                        frames.push(RecursiveFrame::new([0; MAX_JIT_SLOTS], None));
                     }
-                    if frames.len() == frames.capacity() {
-                        let _jit_metadata = crate::mem::pause();
-                        frames.reserve(1);
+                    let (active, spare) = frames.split_at_mut(depth);
+                    let caller = &active[depth - 1];
+                    let callee = &mut spare[0];
+                    // The analyzer requires a definition on every path to a
+                    // read. Only the parameter slots are live on entry.
+                    for (&parameter, argument) in self.parameters.iter().zip(&self.arguments[index])
+                    {
+                        callee.slots[parameter] = argument.read(&caller.slots);
                     }
-                    frames.push(RecursiveFrame::new(local, Some(target)));
+                    callee.block = 0;
+                    callee.step = 0;
+                    callee.return_slot = Some(target);
+                    depth += 1;
                 } else {
                     run_steps(std::slice::from_ref(step), &mut frame.slots, ctx, &[])?;
                 }
@@ -1931,24 +2549,16 @@ impl RecursiveFunction {
                 BlockExit::Return(value) => {
                     let value = value.read(&frame.slots);
                     let target = frame.return_slot;
-                    frames.pop();
                     if let Some(target) = target {
-                        frames.last_mut().expect("recursive caller").slots[target] = value;
+                        depth -= 1;
+                        frames[depth - 1].slots[target] = value;
                         continue;
                     }
                     return Ok(value);
                 }
                 BlockExit::Jump(next) => next,
-                BlockExit::Branch {
-                    condition,
-                    when_zero,
-                    otherwise,
-                } => {
-                    if condition.read(&frame.slots) == 0 {
-                        when_zero
-                    } else {
-                        otherwise
-                    }
+                BlockExit::Branch { .. } | BlockExit::TruthBranch { .. } => {
+                    block.exit.branch(&mut frame.slots)?
                 }
                 _ => unreachable!("recursive scalar graph"),
             };
@@ -1969,16 +2579,21 @@ pub(super) struct Function {
 
 impl Function {
     pub(super) fn compile(oa: &OpArray, plan: &FuncPlan) -> Option<Self> {
-        if let Some(code) = safe_string::Function::compile(oa, plan) {
+        Self::compile_at(oa, plan, None)
+    }
+
+    fn compile_at(oa: &OpArray, plan: &FuncPlan, offset: Option<usize>) -> Option<Self> {
+        if offset.is_none()
+            && let Some(code) = safe_string::Function::compile(oa, plan)
+        {
             return Some(Self {
                 owns_strings: code.uses_string_owners(),
                 body: Body::String(code),
                 inlined: Vec::new(),
             });
         }
-        let ret_ty = plan.ret_ty?;
-        if plan.ret_widen_float
-            || (ret_ty != ValTy::Str && !ret_ty.is_scalar())
+        let ret_ty = plan.ret_ty;
+        if ret_ty.is_some_and(|ty| ty != ValTy::Str && !ty.is_scalar())
             || !plan.slots.iter().all(|&(slot, ty)| {
                 ty.is_scalar()
                     || ty == ValTy::Str
@@ -1991,12 +2606,11 @@ impl Function {
                 .iter()
                 .enumerate()
                 .all(|(index, &ty)| plan.slots.get(index) == Some(&(index as u32, ty)))
-            || !plan.inlined_oas.is_empty()
             || plan.fe_iters.iter().any(|iter| iter.arr_php_slot.is_none())
         {
             return None;
         }
-        let slots = Slots {
+        let mut slots = Slots {
             types: &plan.slots,
             index: &plan.slot_index,
             builtins: &plan.builtin_intrinsics,
@@ -2007,30 +2621,45 @@ impl Function {
             prop_accesses: &plan.prop_accesses,
             fe_iter_index: &plan.fe_iter_index,
             str_buf_index: &plan.str_buf_index,
+            str_buf_offset: offset.unwrap_or(0),
+            summary_strings: false,
         };
         let reachable = &plan.reachable;
+        slots.summary_strings = offset.is_none()
+            && ret_ty != Some(ValTy::Str)
+            && slots.can_summarize_strings(oa, reachable);
         if reachable.first() != Some(&0) {
             return None;
         }
         if !plan.self_calls.is_empty() {
+            if plan.ret_widen_float {
+                return None;
+            }
             return Some(Self {
                 body: Body::Recursive(RecursiveFunction::compile(
-                    oa, slots, plan, reachable, ret_ty,
+                    oa, slots, plan, reachable, ret_ty?,
                 )?),
                 inlined: Vec::new(),
                 owns_strings: false,
             });
         }
-        let body = Self::compile_simple(oa, slots, reachable, ret_ty).or_else(|| {
-            BlockFunction::compile(oa, slots, reachable, Some(ret_ty), &[]).map(Body::Blocks)
+        let contract = ReturnContract::function(ret_ty, plan.ret_widen_float);
+        let body = match contract {
+            ReturnContract::Value(ty) => Self::compile_simple(oa, slots, reachable, ty),
+            _ => None,
+        }
+        .or_else(|| {
+            BlockFunction::compile(oa, slots, reachable, contract, &[]).map(Body::Blocks)
         })?;
         let inlined = plan
             .inlined_funcs
             .iter()
             .map(|site| InlineCall::compile(oa, slots, site))
             .collect::<Option<Vec<_>>>()?;
-        let owns_strings =
-            ret_ty == ValTy::Str || plan.slots.iter().any(|&(_, ty)| ty == ValTy::Str);
+        let owns_strings = ret_ty == Some(ValTy::Str)
+            || slots.uses_string_owners(oa, reachable)
+            || !plan.assoc_accesses.is_empty()
+            || inlined.iter().any(InlineCall::uses_string_owners);
         Some(Self {
             body,
             inlined,
@@ -2049,7 +2678,8 @@ impl Function {
             matches!(op.code, Opcode::Jmp | Opcode::JmpZ | Opcode::JmpNz).then_some((index, ip, op))
         });
         let Some((branch_index, branch_ip, branch)) = branch else {
-            return ReturnPath::compile(oa, slots, reachable, ret_ty).map(Body::Straight);
+            return ReturnPath::compile(oa, slots, reachable, ReturnContract::Value(ret_ty))
+                .map(Body::Straight);
         };
         if branch.code == Opcode::Jmp && ret_ty == INTEGER {
             return CountedFunction::compile(oa, slots, reachable, branch_ip).map(Body::Counted);
@@ -2070,9 +2700,14 @@ impl Function {
             oa,
             slots,
             &reachable[branch_index + 1..target_index],
-            ret_ty,
+            ReturnContract::Value(ret_ty),
         )?;
-        let target = ReturnPath::compile(oa, slots, &reachable[target_index..], ret_ty)?;
+        let target = ReturnPath::compile(
+            oa,
+            slots,
+            &reachable[target_index..],
+            ReturnContract::Value(ret_ty),
+        )?;
         let (when_zero, otherwise) = if branch.code == Opcode::JmpZ {
             (target, fallthrough)
         } else {
@@ -2273,6 +2908,28 @@ fn run_steps(
                     right_encoding.decode(right.read(slots)),
                 );
             }
+            Step::CompareString {
+                target,
+                left,
+                right,
+                invert,
+                resume_ip,
+            } => {
+                let equal = helpers::phprs_jit_str_eq(left.read(slots), right.read(slots));
+                if equal > 1 {
+                    return Err(resume_ip);
+                }
+                slots[target] = i64::from((equal != 0) ^ invert);
+            }
+            Step::Truth {
+                target,
+                input,
+                invert,
+                resume_ip,
+            } => {
+                slots[target] = i64::from(input.read(slots).ok_or(resume_ip)? ^ invert);
+            }
+            Step::BitNot { target, value } => slots[target] = !value.read(slots),
             Step::CastIntToFloat { target, value } => {
                 slots[target] = (value.read(slots) as f64).to_bits() as i64;
             }
@@ -2332,7 +2989,12 @@ fn run_steps(
                 resume_ip,
             } => {
                 let helper = inlined.get(index).ok_or(resume_ip)?;
-                slots[target] = helper.execute(slots, ctx).ok_or(resume_ip)?;
+                let value = helper.execute(slots, ctx).ok_or(resume_ip)?;
+                match target {
+                    InlineTarget::Scalar(target) => slots[target] = value,
+                    InlineTarget::String(target) => target.copy(value, slots).ok_or(resume_ip)?,
+                    InlineTarget::Discard => {}
+                }
             }
             Step::CountArray {
                 target,
@@ -2352,6 +3014,32 @@ fn run_steps(
                 slots[target] = key
                     .read(array.read(slots), slots, element)
                     .ok_or(resume_ip)?;
+            }
+            Step::ReadStringArray {
+                target,
+                array,
+                key,
+                resume_ip,
+            } => {
+                let Some(crate::zval::Zval::Str(value)) = key.value(array.read(slots), slots)
+                else {
+                    return Err(resume_ip);
+                };
+                let word = string_owner::pin(value).ok_or(resume_ip)?;
+                target.copy(word, slots).ok_or(resume_ip)?;
+            }
+            Step::IssetArray {
+                target,
+                array,
+                lit_index,
+                hash,
+                resume_ip,
+            } => {
+                let value = helpers::phprs_jit_assoc_isset(array.read(slots), lit_index, hash);
+                if value > 1 {
+                    return Err(resume_ip);
+                }
+                slots[target] = i64::from(value);
             }
             Step::WriteArray {
                 array,
@@ -2946,11 +3634,10 @@ impl Loop {
                 .iter()
                 .any(|&(ip, _)| ip as usize <= plan.backedge_ip)
             || plan.fe_iters.iter().any(|iter| iter.arr_php_slot.is_some())
-            || !plan.inlined_oas.is_empty()
         {
             return None;
         }
-        let slots = Slots {
+        let mut slots = Slots {
             types: &plan.slots,
             index: &plan.slot_index,
             builtins: &plan.builtin_intrinsics,
@@ -2961,12 +3648,21 @@ impl Loop {
             prop_accesses: &plan.prop_accesses,
             fe_iter_index: &plan.fe_iter_index,
             str_buf_index: &plan.str_buf_index,
+            str_buf_offset: 0,
+            summary_strings: false,
         };
+        slots.summary_strings = slots.can_summarize_strings(oa, &plan.reachable);
         let body = LinearLoop::compile(oa, plan, slots)
             .map(LoopBody::Linear)
             .or_else(|| {
-                BlockFunction::compile(oa, slots, &plan.reachable, None, &plan.exits)
-                    .map(LoopBody::Blocks)
+                BlockFunction::compile(
+                    oa,
+                    slots,
+                    &plan.reachable,
+                    ReturnContract::Loop,
+                    &plan.exits,
+                )
+                .map(LoopBody::Blocks)
             })?;
         let mut inlined = plan
             .inlined_funcs
@@ -2976,7 +3672,8 @@ impl Loop {
         for site in &plan.inlined_methods {
             inlined.push(InlineCall::compile_method(oa, slots, site)?);
         }
-        let owns_strings = plan.slots.iter().any(|&(_, ty)| ty == ValTy::Str);
+        let owns_strings = slots.uses_string_owners(oa, &plan.reachable)
+            || inlined.iter().any(InlineCall::uses_string_owners);
         Some(Self {
             body,
             inlined,

@@ -1,4 +1,7 @@
 //! PHP's POSIX glob flags and byte-oriented path expansion.
+
+#![forbid(unsafe_code)]
+
 use std::ffi::{CStr, OsStr};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;

@@ -397,7 +397,7 @@ pub struct OpArray {
     /// half-constructed object. `start` is the op after the `NEW`, `call` the
     /// `DO_FCALL` that finishes it, `end` the op after the temp's last read.
     pub new_live: Vec<NewLive>,
-    /// Per-OpArray Tier-1 Cranelift JIT cache (runtime-only, not serialized).
+    /// Per-OpArray compiled code cache, used only at runtime.
     #[cfg(feature = "jit")]
     pub jit: std::cell::RefCell<crate::jit::OpArrayJit>,
 }

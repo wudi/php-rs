@@ -51,6 +51,8 @@
 //! `stream_set_timeout` bounds it, and `stream_set_blocking($h, false)` makes a
 //! read return "" instead of parking — the same three outcomes as the C.
 
+#![deny(unsafe_code)]
+
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
@@ -130,6 +132,10 @@ thread_local! {
 /// tokio registration that woke the parent's reader, so re-adopt it on the
 /// child's runtime. TLS streams are left alone (their rustls state cannot be
 /// rebuilt from an fd).
+#[allow(
+    unsafe_code,
+    reason = "adopt the inherited socket descriptor after fork"
+)]
 pub fn reopen_in_child(sock: &mut Sock) {
     use std::os::unix::io::FromRawFd;
     let fd = sock.fd();
@@ -328,6 +334,7 @@ pub fn resolve_error(host: &[u8]) -> String {
 
 /// Ask libc for the EAI code and its text; Rust's resolver hides both and the
 /// reference prints exactly `gai_strerror`'s wording.
+#[allow(unsafe_code, reason = "query and release libc resolver diagnostics")]
 fn gai_strerror(host: &str) -> String {
     use std::ffi::{CStr, CString};
     let Ok(c) = CString::new(host) else {
@@ -451,6 +458,7 @@ impl Sock {
 /// `PHP_STREAM_OPTION_CHECK_LIVENESS` with a zero timeout (xp_socket.c:342):
 /// with `MSG_DONTWAIT` available PHP skips the poll and peeks one byte. A
 /// closed peer or a queued socket error means the persistent stream is dead.
+#[allow(unsafe_code, reason = "peek one byte through the OS socket ABI")]
 pub fn check_liveness(sock: &Sock) -> bool {
     let fd = sock.fd();
     if fd == -1 {
@@ -478,6 +486,7 @@ pub fn check_liveness(sock: &Sock) -> bool {
 
 /// `poll(2)` the fd.  `None` timeout waits forever — that is PHP's `tv_sec ==
 /// -1`, not "no wait".  Returns whether it became ready.
+#[allow(unsafe_code, reason = "poll the OS descriptor")]
 pub fn poll_ready(
     fd: std::os::unix::io::RawFd,
     write: bool,
@@ -550,6 +559,7 @@ pub fn tcp_connect(
 }
 
 /// `setsockopt(IPPROTO_TCP, TCP_NODELAY, 1)` on a connected socket.
+#[allow(unsafe_code, reason = "set the TCP socket option through libc")]
 pub fn set_nodelay(s: &Sock) {
     use std::os::unix::io::AsRawFd;
     if let Sock::Tcp(t) = s {
@@ -568,6 +578,7 @@ pub fn set_nodelay(s: &Sock) {
 
 /// `STREAM_CLIENT_ASYNC_CONNECT`: a non-blocking `connect` that reports
 /// success for EINPROGRESS and lets the later read/write surface the error.
+#[allow(unsafe_code, reason = "create and adopt a nonblocking OS socket")]
 pub fn tcp_connect_async(host: &[u8], port: u16) -> Result<TcpStream, (i32, String)> {
     use std::os::unix::io::FromRawFd;
     let Some(addr) = resolve(host, port).into_iter().next() else {
@@ -676,6 +687,10 @@ pub fn unix_connect(
 }
 
 /// Turn a raw fd into a tokio socket (`stream_socket_pair`).
+#[allow(
+    unsafe_code,
+    reason = "adopt a descriptor returned by the OS socket-pair call"
+)]
 pub fn adopt_fd(fd: std::os::unix::io::RawFd) -> Option<Sock> {
     use std::os::unix::io::FromRawFd;
     let _enter = handle().enter();
@@ -700,6 +715,7 @@ pub fn connect(
 
 /// `connect` with the `socket.tcp_nodelay` option (xp_socket.c:813 sets
 /// STREAM_SOCKOP_TCP_NODELAY before connecting).
+#[allow(unsafe_code, reason = "create and configure an OS UDP socket")]
 pub fn connect_opt(
     family: Family,
     host: &[u8],
@@ -970,6 +986,7 @@ pub struct NetSocket {
 
 impl NetSocket {
     /// CHECK_LIVENESS must not consume data or block, even for blocking streams.
+    #[allow(unsafe_code, reason = "query the OS socket without consuming data")]
     pub fn check_eof(&mut self) -> bool {
         if matches!(self.sock, Sock::Tcp(_) | Sock::Unix(_)) {
             let mut byte = 0u8;
@@ -1128,6 +1145,7 @@ impl NetSocket {
     /// (xp_socket.c:275) is a bare `sendto`/`send`.  Our fds are non-blocking,
     /// so a blocking stream polls for writability and retries like
     /// `php_sockop_write`; a non-blocking one returns the transient errno.
+    #[allow(unsafe_code, reason = "send a byte slice through the OS socket ABI")]
     pub fn send_to(&mut self, data: &[u8], addr: &[u8]) -> Result<usize, i32> {
         let (host, port) = parse_host_port(addr, false).map_err(|_| libc::EINVAL)?;
         let fd = self.sock.fd();
@@ -1235,6 +1253,7 @@ impl NetSocket {
     }
 
     /// `stream_socket_shutdown`; `how` is STREAM_SHUT_*.
+    #[allow(unsafe_code, reason = "shut down the OS socket")]
     pub fn shutdown(&mut self, how: i64) -> bool {
         let sh = match how {
             0 => libc::SHUT_RD,

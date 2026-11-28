@@ -1,5 +1,4 @@
-//! Fast C-ABI runtime helpers invoked from Cranelift Tier-2 JIT code for
-//! packed `ZArray` indexing and typed `ZObject` property access.
+//! Guarded array, object and string operations used by compiled PHP code.
 //!
 //! Every helper performs strict safety & semantic guards (packed flag, bounds,
 //! `ClassId`, lazy/frozen/unset flags, scalar type tag, signed overflow) and
@@ -8,168 +7,11 @@
 
 #![forbid(unsafe_code)]
 
-use cranelift_jit::JITBuilder;
-
 use crate::object::{ZObject, oflags};
 use crate::zval::Zval;
 
 const OBJ_UNSAFE_FLAGS: u32 =
     oflags::LAZY_UNINIT | oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::PROPS_FROZEN;
-
-/// Register all Tier-2 JIT helper symbols on a `JITBuilder`.
-pub fn register_symbols(builder: &mut JITBuilder) {
-    builder.symbol(
-        "phprs_jit_interrupt_requested",
-        phprs_jit_interrupt_requested as *const u8,
-    );
-    builder.symbol("phprs_jit_arr_len", phprs_jit_arr_len as *const u8);
-    builder.symbol(
-        "phprs_jit_array_failed",
-        phprs_jit_array_failed as *const u8,
-    );
-    builder.symbol("phprs_jit_iter_reset", phprs_jit_iter_reset as *const u8);
-    builder.symbol("phprs_jit_iter_free", phprs_jit_iter_free as *const u8);
-    builder.symbol("phprs_jit_arr_get_int", phprs_jit_arr_get_int as *const u8);
-    builder.symbol(
-        "phprs_jit_arr_get_float",
-        phprs_jit_arr_get_float as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_arr_get_bool",
-        phprs_jit_arr_get_bool as *const u8,
-    );
-    builder.symbol("phprs_jit_arr_set_int", phprs_jit_arr_set_int as *const u8);
-    builder.symbol(
-        "phprs_jit_arr_set_float",
-        phprs_jit_arr_set_float as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_arr_set_bool",
-        phprs_jit_arr_set_bool as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_object_failed",
-        phprs_jit_object_failed as *const u8,
-    );
-    builder.symbol("phprs_jit_obj_get_int", phprs_jit_obj_get_int as *const u8);
-    builder.symbol(
-        "phprs_jit_obj_get_float",
-        phprs_jit_obj_get_float as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_obj_get_bool",
-        phprs_jit_obj_get_bool as *const u8,
-    );
-    builder.symbol("phprs_jit_obj_set_int", phprs_jit_obj_set_int as *const u8);
-    builder.symbol(
-        "phprs_jit_obj_set_float",
-        phprs_jit_obj_set_float as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_obj_set_bool",
-        phprs_jit_obj_set_bool as *const u8,
-    );
-    builder.symbol("phprs_jit_obj_add_int", phprs_jit_obj_add_int as *const u8);
-    // Tier-4 native builtin intrinsic helpers
-    builder.symbol("phprs_jit_fmod", phprs_jit_fmod as *const u8);
-    builder.symbol("phprs_jit_sin", phprs_jit_sin as *const u8);
-    builder.symbol("phprs_jit_cos", phprs_jit_cos as *const u8);
-    builder.symbol("phprs_jit_exp", phprs_jit_exp as *const u8);
-    builder.symbol("phprs_jit_log", phprs_jit_log as *const u8);
-    // Tier-5 string & associative array literal-key helpers
-    builder.symbol(
-        "phprs_jit_lit_str_word",
-        phprs_jit_lit_str_word as *const u8,
-    );
-    builder.symbol("phprs_jit_str_eq", phprs_jit_str_eq as *const u8);
-    builder.symbol("phprs_jit_str_cmp", phprs_jit_str_cmp as *const u8);
-    builder.symbol(
-        "phprs_jit_str_starts_with",
-        phprs_jit_str_starts_with as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_str_ends_with",
-        phprs_jit_str_ends_with as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_str_contains",
-        phprs_jit_str_contains as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_assoc_get_int",
-        phprs_jit_assoc_get_int as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_assoc_get_float",
-        phprs_jit_assoc_get_float as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_assoc_get_bool",
-        phprs_jit_assoc_get_bool as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_assoc_get_str",
-        phprs_jit_assoc_get_str as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_assoc_set_int",
-        phprs_jit_assoc_set_int as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_assoc_set_float",
-        phprs_jit_assoc_set_float as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_assoc_set_bool",
-        phprs_jit_assoc_set_bool as *const u8,
-    );
-    builder.symbol("phprs_jit_assoc_isset", phprs_jit_assoc_isset as *const u8);
-    builder.symbol(
-        "phprs_jit_literal_table",
-        phprs_jit_literal_table as *const u8,
-    );
-    builder.symbol("phprs_jit_str_length", phprs_jit_str_length as *const u8);
-    builder.symbol("phprs_jit_str_first", phprs_jit_str_first as *const u8);
-    builder.symbol("phprs_jit_str_truthy", phprs_jit_str_truthy as *const u8);
-    builder.symbol("phprs_jit_str_assign", phprs_jit_str_assign as *const u8);
-    // Tier-7 mutable string buffer, Concat, Rope, and (string) cast helpers
-    builder.symbol(
-        "phprs_jit_str_buf_word",
-        phprs_jit_str_buf_word as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_str_reset_str",
-        phprs_jit_str_reset_str as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_str_reset_int",
-        phprs_jit_str_reset_int as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_str_reset_float",
-        phprs_jit_str_reset_float as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_str_reset_bool",
-        phprs_jit_str_reset_bool as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_str_append_str",
-        phprs_jit_str_append_str as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_str_append_int",
-        phprs_jit_str_append_int as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_str_append_float",
-        phprs_jit_str_append_float as *const u8,
-    );
-    builder.symbol(
-        "phprs_jit_str_append_bool",
-        phprs_jit_str_append_bool as *const u8,
-    );
-}
 
 #[inline]
 fn is_plain_overwritable(v: &Zval) -> bool {
@@ -179,151 +21,35 @@ fn is_plain_overwritable(v: &Zval) -> bool {
     )
 }
 
-pub extern "C" fn phprs_jit_interrupt_requested() -> u8 {
+pub fn phprs_jit_interrupt_requested() -> u8 {
     u8::from(crate::builtins::pcntl::interrupt_requested() || crate::timer::jit_timeout_pending())
 }
 
-/// Array metadata uses checked execution-local owners.
-pub extern "C" fn phprs_jit_arr_len(arr: i64) -> i64 {
-    super::array_owner::with(arr, |array| array.len() as i64).unwrap_or(-1)
-}
-pub extern "C" fn phprs_jit_array_failed() -> u32 {
-    super::array_owner::failed() as u32
-}
-pub extern "C" fn phprs_jit_iter_reset(arr: i64, iid: u32) -> i64 {
-    super::array_owner::reset_iter(arr, iid).unwrap_or(0)
-}
-pub extern "C" fn phprs_jit_iter_free(arr: i64) -> u32 {
-    (!super::array_owner::free_iter(arr)) as u32
-}
-
-/// `fmod($a, $b)`.
-pub extern "C" fn phprs_jit_fmod(a: f64, b: f64) -> f64 {
-    a % b
-}
-
-/// `sin($x)`.
-pub extern "C" fn phprs_jit_sin(x: f64) -> f64 {
-    x.sin()
-}
-
-/// `cos($x)`.
-pub extern "C" fn phprs_jit_cos(x: f64) -> f64 {
-    x.cos()
-}
-
-/// `exp($x)`.
-pub extern "C" fn phprs_jit_exp(x: f64) -> f64 {
-    x.exp()
-}
-
-/// `log($x)` (natural logarithm, 1-arg form).
-pub extern "C" fn phprs_jit_log(x: f64) -> f64 {
-    x.ln()
-}
-
-/// Resolve an admitted literal in the current execution's owned string table.
-pub extern "C" fn phprs_jit_literal_table(table: u32) -> u32 {
-    super::string_owner::switch_literals(table).is_none() as u32
-}
-pub extern "C" fn phprs_jit_lit_str_word(lit_idx: u32) -> i64 {
+pub fn phprs_jit_lit_str_word(lit_idx: u32) -> i64 {
     super::string_owner::literal(lit_idx).unwrap_or(0)
 }
-pub extern "C" fn phprs_jit_str_eq(a: i64, b: i64) -> u8 {
+pub fn phprs_jit_str_eq(a: i64, b: i64) -> u8 {
     super::string_owner::with_pair(a, b, |a, b| (a == b) as u8).unwrap_or(2)
 }
-pub extern "C" fn phprs_jit_str_cmp(a: i64, b: i64) -> i64 {
+pub fn phprs_jit_str_cmp(a: i64, b: i64) -> i64 {
     super::string_owner::with_pair(a, b, |a, b| {
         crate::builtins::string::bin_ncmp(a, b, usize::MAX)
     })
     .unwrap_or(i64::MIN)
 }
-pub extern "C" fn phprs_jit_str_starts_with(a: i64, b: i64) -> u8 {
+pub fn phprs_jit_str_starts_with(a: i64, b: i64) -> u8 {
     super::string_owner::with_pair(a, b, |a, b| a.starts_with(b) as u8).unwrap_or(2)
 }
-pub extern "C" fn phprs_jit_str_ends_with(a: i64, b: i64) -> u8 {
+pub fn phprs_jit_str_ends_with(a: i64, b: i64) -> u8 {
     super::string_owner::with_pair(a, b, |a, b| a.ends_with(b) as u8).unwrap_or(2)
 }
-pub extern "C" fn phprs_jit_str_contains(a: i64, b: i64) -> u8 {
+pub fn phprs_jit_str_contains(a: i64, b: i64) -> u8 {
     super::string_owner::with_pair(a, b, |a, b| memchr::memmem::find(a, b).is_some() as u8)
         .unwrap_or(2)
 }
 
 // Arrays and keys resolve through independent execution-local safe scopes.
-pub extern "C" fn phprs_jit_assoc_get_int(arr: i64, lit: u32, hash: u64) -> i64 {
-    let value = super::string_owner::with_literal(lit, |key| {
-        super::array_owner::with(arr, |array| array.jit_get_str_hashed(key, hash)).flatten()
-    })
-    .flatten();
-    if let Some(Zval::Long(n)) = value {
-        return n;
-    }
-    super::array_owner::fail();
-    0
-}
-pub extern "C" fn phprs_jit_assoc_get_float(arr: i64, lit: u32, hash: u64) -> f64 {
-    let value = super::string_owner::with_literal(lit, |key| {
-        super::array_owner::with(arr, |array| array.jit_get_str_hashed(key, hash)).flatten()
-    })
-    .flatten();
-    if let Some(Zval::Double(n)) = value {
-        return n;
-    }
-    super::array_owner::fail();
-    0.0
-}
-pub extern "C" fn phprs_jit_assoc_get_bool(arr: i64, lit: u32, hash: u64) -> u8 {
-    let value = super::string_owner::with_literal(lit, |key| {
-        super::array_owner::with(arr, |array| array.jit_get_str_hashed(key, hash)).flatten()
-    })
-    .flatten();
-    if let Some(Zval::Bool(n)) = value {
-        return n as u8;
-    }
-    super::array_owner::fail();
-    0
-}
-pub extern "C" fn phprs_jit_assoc_get_str(arr: i64, lit: u32, hash: u64) -> i64 {
-    let value = super::string_owner::with_literal(lit, |key| {
-        super::array_owner::with(arr, |array| array.jit_get_str_hashed(key, hash)).flatten()
-    })
-    .flatten();
-    if let Some(Zval::Str(n)) = value {
-        if let Some(word) = super::string_owner::pin(n) {
-            return word;
-        }
-    }
-    super::array_owner::fail();
-    0
-}
-pub extern "C" fn phprs_jit_assoc_set_int(arr: i64, lit: u32, hash: u64, val: i64) -> u32 {
-    if crate::mem::overflow_pending() {
-        return 1;
-    }
-    let ok = super::string_owner::with_literal(lit, |key| {
-        super::array_owner::assoc_set(arr, key, hash, Zval::Long(val))
-    });
-    u32::from(ok != Some(true))
-}
-pub extern "C" fn phprs_jit_assoc_set_float(arr: i64, lit: u32, hash: u64, val: f64) -> u32 {
-    if crate::mem::overflow_pending() {
-        return 1;
-    }
-    let ok = super::string_owner::with_literal(lit, |key| {
-        super::array_owner::assoc_set(arr, key, hash, Zval::Double(val))
-    });
-    u32::from(ok != Some(true))
-}
-pub extern "C" fn phprs_jit_assoc_set_bool(arr: i64, lit: u32, hash: u64, val: u8) -> u32 {
-    if crate::mem::overflow_pending() {
-        return 1;
-    }
-    let ok = super::string_owner::with_literal(lit, |key| {
-        super::array_owner::assoc_set(arr, key, hash, Zval::Bool(val != 0))
-    });
-    u32::from(ok != Some(true))
-}
-pub extern "C" fn phprs_jit_assoc_isset(arr: i64, lit: u32, hash: u64) -> u8 {
+pub fn phprs_jit_assoc_isset(arr: i64, lit: u32, hash: u64) -> u8 {
     super::string_owner::with_literal(lit, |key| {
         super::array_owner::with(arr, |array| array.jit_assoc_isset(key, hash))
     })
@@ -331,59 +57,6 @@ pub extern "C" fn phprs_jit_assoc_isset(arr: i64, lit: u32, hash: u64) -> u8 {
     .map(u8::from)
     .unwrap_or(2)
 }
-pub extern "C" fn phprs_jit_arr_get_int(arr: i64, idx: i64) -> i64 {
-    if let Ok(idx) = usize::try_from(idx)
-        && let Some(Some(Zval::Long(n))) =
-            super::array_owner::with(arr, |array| array.jit_packed_get(idx))
-    {
-        return n;
-    }
-    super::array_owner::fail();
-    0
-}
-pub extern "C" fn phprs_jit_arr_set_int(arr: i64, idx: i64, val: i64) -> u32 {
-    if crate::mem::overflow_pending() {
-        return 1;
-    }
-    u32::from(!super::array_owner::packed_set(arr, idx, Zval::Long(val)))
-}
-pub extern "C" fn phprs_jit_arr_get_float(arr: i64, idx: i64) -> f64 {
-    if let Ok(idx) = usize::try_from(idx)
-        && let Some(Some(Zval::Double(n))) =
-            super::array_owner::with(arr, |array| array.jit_packed_get(idx))
-    {
-        return n;
-    }
-    super::array_owner::fail();
-    0.0
-}
-pub extern "C" fn phprs_jit_arr_set_float(arr: i64, idx: i64, val: f64) -> u32 {
-    if crate::mem::overflow_pending() {
-        return 1;
-    }
-    u32::from(!super::array_owner::packed_set(arr, idx, Zval::Double(val)))
-}
-pub extern "C" fn phprs_jit_arr_get_bool(arr: i64, idx: i64) -> u8 {
-    if let Ok(idx) = usize::try_from(idx)
-        && let Some(Some(Zval::Bool(n))) =
-            super::array_owner::with(arr, |array| array.jit_packed_get(idx))
-    {
-        return n as u8;
-    }
-    super::array_owner::fail();
-    0
-}
-pub extern "C" fn phprs_jit_arr_set_bool(arr: i64, idx: i64, val: u8) -> u32 {
-    if crate::mem::overflow_pending() {
-        return 1;
-    }
-    u32::from(!super::array_owner::packed_set(
-        arr,
-        idx,
-        Zval::Bool(val != 0),
-    ))
-}
-
 #[inline]
 fn obj_slot_safe(obj: &ZObject, class_id: u32, slot: u32) -> bool {
     if obj.ce.id != class_id || (obj.flags.get() & OBJ_UNSAFE_FLAGS) != 0 {
@@ -395,7 +68,7 @@ fn obj_slot_safe(obj: &ZObject, class_id: u32, slot: u32) -> bool {
     sflags.get(slot as usize).copied().unwrap_or(0) == 0
 }
 
-pub extern "C" fn phprs_jit_object_failed() -> u32 {
+pub fn phprs_jit_object_failed() -> u32 {
     super::object_owner::failed() as u32
 }
 
@@ -419,19 +92,19 @@ fn obj_get<T: Default>(
     T::default()
 }
 
-pub extern "C" fn phprs_jit_obj_get_int(word: i64, class_id: u32, slot: u32) -> i64 {
+pub fn phprs_jit_obj_get_int(word: i64, class_id: u32, slot: u32) -> i64 {
     obj_get(word, class_id, slot, |value| match value {
         Zval::Long(n) => Some(*n),
         _ => None,
     })
 }
-pub extern "C" fn phprs_jit_obj_get_float(word: i64, class_id: u32, slot: u32) -> f64 {
+pub fn phprs_jit_obj_get_float(word: i64, class_id: u32, slot: u32) -> f64 {
     obj_get(word, class_id, slot, |value| match value {
         Zval::Double(n) => Some(*n),
         _ => None,
     })
 }
-pub extern "C" fn phprs_jit_obj_get_bool(word: i64, class_id: u32, slot: u32) -> u8 {
+pub fn phprs_jit_obj_get_bool(word: i64, class_id: u32, slot: u32) -> u8 {
     obj_get(word, class_id, slot, |value| match value {
         Zval::Bool(n) => Some(u8::from(*n)),
         _ => None,
@@ -464,18 +137,19 @@ fn obj_set(word: i64, class_id: u32, slot: u32, value: Zval) -> u32 {
     })
 }
 
-pub extern "C" fn phprs_jit_obj_set_int(word: i64, class_id: u32, slot: u32, val: i64) -> u32 {
+pub fn phprs_jit_obj_set_int(word: i64, class_id: u32, slot: u32, val: i64) -> u32 {
     obj_set(word, class_id, slot, Zval::Long(val))
 }
-pub extern "C" fn phprs_jit_obj_set_float(word: i64, class_id: u32, slot: u32, val: f64) -> u32 {
+pub fn phprs_jit_obj_set_float(word: i64, class_id: u32, slot: u32, val: f64) -> u32 {
     obj_set(word, class_id, slot, Zval::Double(val))
 }
-pub extern "C" fn phprs_jit_obj_set_bool(word: i64, class_id: u32, slot: u32, val: u8) -> u32 {
+pub fn phprs_jit_obj_set_bool(word: i64, class_id: u32, slot: u32, val: u8) -> u32 {
     obj_set(word, class_id, slot, Zval::Bool(val != 0))
 }
 
 /// Check overflow and type before changing the property so deopt can replay it.
-pub extern "C" fn phprs_jit_obj_add_int(word: i64, class_id: u32, slot: u32, delta: i64) -> u32 {
+#[cfg(test)]
+pub fn phprs_jit_obj_add_int(word: i64, class_id: u32, slot: u32, delta: i64) -> u32 {
     obj_update(word, class_id, slot, |value| {
         let Zval::Long(current) = value else {
             return None;
@@ -487,21 +161,17 @@ pub extern "C" fn phprs_jit_obj_add_int(word: i64, class_id: u32, slot: u32, del
 
 // ---- Checked execution-local mutable string words ----------------------------
 
-pub extern "C" fn phprs_jit_str_buf_word(id: u32) -> i64 {
+pub fn phprs_jit_str_buf_word(id: u32) -> i64 {
     super::string_owner::buffer_word(id as usize).unwrap_or(0)
 }
-pub extern "C" fn phprs_jit_str_length(word: i64) -> i64 {
+pub fn phprs_jit_str_length(word: i64) -> i64 {
     super::string_owner::with_bytes(word, |bytes| bytes.len() as i64).unwrap_or(-1)
 }
-pub extern "C" fn phprs_jit_str_first(word: i64) -> i64 {
+pub fn phprs_jit_str_first(word: i64) -> i64 {
     super::string_owner::with_bytes(word, |bytes| {
         bytes.first().copied().map(i64::from).unwrap_or(0)
     })
     .unwrap_or(-1)
-}
-pub extern "C" fn phprs_jit_str_truthy(word: i64) -> u8 {
-    super::string_owner::with_bytes(word, |bytes| (!bytes.is_empty() && bytes != b"0") as u8)
-        .unwrap_or(2)
 }
 fn update_bytes(dst: i64, bytes: &[u8], reset: bool) -> u32 {
     if crate::mem::overflow_pending() {
@@ -525,33 +195,33 @@ fn update_float(dst: i64, val: f64, reset: bool) -> u32 {
     let formatted = crate::vm::fmt::format_double_prec(val, precision);
     update_bytes(dst, formatted.as_bytes(), reset)
 }
-pub extern "C" fn phprs_jit_str_assign(dst: i64, src: i64) -> u32 {
+pub fn phprs_jit_str_assign(dst: i64, src: i64) -> u32 {
     if crate::mem::overflow_pending() {
         return 1;
     }
     super::string_owner::assign(dst, src).is_none() as u32
 }
-pub extern "C" fn phprs_jit_str_reset_str(dst: i64, src: i64) -> u32 {
+pub fn phprs_jit_str_reset_str(dst: i64, src: i64) -> u32 {
     update_string(dst, src, true)
 }
-pub extern "C" fn phprs_jit_str_append_str(dst: i64, src: i64) -> u32 {
+pub fn phprs_jit_str_append_str(dst: i64, src: i64) -> u32 {
     update_string(dst, src, false)
 }
-pub extern "C" fn phprs_jit_str_reset_int(dst: i64, val: i64) -> u32 {
+pub fn phprs_jit_str_reset_int(dst: i64, val: i64) -> u32 {
     update_bytes(dst, itoa::Buffer::new().format(val).as_bytes(), true)
 }
-pub extern "C" fn phprs_jit_str_append_int(dst: i64, val: i64) -> u32 {
+pub fn phprs_jit_str_append_int(dst: i64, val: i64) -> u32 {
     update_bytes(dst, itoa::Buffer::new().format(val).as_bytes(), false)
 }
-pub extern "C" fn phprs_jit_str_reset_float(dst: i64, val: f64) -> u32 {
+pub fn phprs_jit_str_reset_float(dst: i64, val: f64) -> u32 {
     update_float(dst, val, true)
 }
-pub extern "C" fn phprs_jit_str_append_float(dst: i64, val: f64) -> u32 {
+pub fn phprs_jit_str_append_float(dst: i64, val: f64) -> u32 {
     update_float(dst, val, false)
 }
-pub extern "C" fn phprs_jit_str_reset_bool(dst: i64, val: u8) -> u32 {
+pub fn phprs_jit_str_reset_bool(dst: i64, val: u8) -> u32 {
     update_bytes(dst, if val != 0 { b"1" } else { b"" }, true)
 }
-pub extern "C" fn phprs_jit_str_append_bool(dst: i64, val: u8) -> u32 {
+pub fn phprs_jit_str_append_bool(dst: i64, val: u8) -> u32 {
     update_bytes(dst, if val != 0 { b"1" } else { b"" }, false)
 }
