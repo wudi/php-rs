@@ -1863,16 +1863,18 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         return Some(e);
     }
     Some(match &*o.extra.borrow() {
-        Extra::Closure(c) => Extra::Closure(Box::new(crate::vm::closure::ClosureData {
-            func: c.func.clone(),
-            this: c.this.clone(),
-            scope: c.scope.clone(),
-            called_scope: c.called_scope.clone(),
-            statics: std::rc::Rc::new(std::cell::RefCell::new(c.statics.borrow().clone())),
-            fake: c.fake,
-            magic_name: c.magic_name.clone(),
-            extra_named: false,
-        })),
+        Extra::Closure(c) => Extra::Closure(crate::vm::closure::ClosurePayload::boxed(
+            crate::vm::closure::ClosureData {
+                func: c.func.clone(),
+                this: c.this.clone(),
+                scope: c.scope.clone(),
+                called_scope: c.called_scope.clone(),
+                statics: c.statics.duplicate(),
+                fake: c.fake,
+                magic_name: c.magic_name.clone(),
+                extra_named: false,
+            },
+        )),
         _ => Extra::None,
     })
 }

@@ -573,7 +573,7 @@ fn clone_statics(src: &crate::vm::closure::Statics, fake: bool) -> crate::vm::cl
     if fake {
         return src.clone();
     }
-    Rc::new(std::cell::RefCell::new(src.borrow().clone()))
+    src.duplicate()
 }
 
 fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zval>) -> Zval {

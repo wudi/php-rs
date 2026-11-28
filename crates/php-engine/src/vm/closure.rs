@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
+use std::fmt;
+use std::ops::Deref;
 use std::rc::Rc;
 
 use super::{Call, Frame, Vm};
@@ -12,15 +14,65 @@ use crate::compile::stmt::{
     STATIC_ASSIGN_INIT, STATIC_BIND_IMPLICIT, STATIC_BIND_REF, STATIC_IDX_MASK, STATIC_INIT_OR_JMP,
 };
 use crate::func::{Func, FuncBody, ParamInfo, acc};
+use crate::heap_allocation::FixedHeader;
 use crate::object::{Extra, ZObj};
 use crate::opcode::{Op, Operand};
 use crate::types::{TypeDecl, mask};
+use crate::value_buffer::ValueBuffer;
 use crate::zval::{ZStr, Zval};
+
+// Keep the old Rc request while charging the slot buffer independently.
+const STATICS_REQUEST: usize = size_of::<RefCell<Vec<Zval>>>() + 2 * size_of::<usize>();
+
+struct StaticVariables {
+    values: RefCell<ValueBuffer>,
+    _allocation: FixedHeader<STATICS_REQUEST>,
+}
 
 /// Static variable storage: `op_array.static_variables_ptr`. A real closure
 /// duplicates the function's table; a fake closure shares it with the
 /// function it was made from (zend_create_closure_ex).
-pub type Statics = Rc<RefCell<Vec<Zval>>>;
+#[derive(Clone)]
+pub struct Statics(Rc<StaticVariables>);
+
+impl Statics {
+    fn new(values: ValueBuffer) -> Self {
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
+        Self(Rc::new(StaticVariables {
+            values: RefCell::new(values),
+            _allocation: allocation,
+        }))
+    }
+
+    pub(crate) fn duplicate(&self) -> Self {
+        Self::new(self.borrow().clone())
+    }
+
+    pub(crate) fn identity(&self) -> usize {
+        Rc::as_ptr(&self.0) as usize
+    }
+}
+
+impl Default for Statics {
+    fn default() -> Self {
+        Self::new(ValueBuffer::new())
+    }
+}
+
+impl fmt::Debug for Statics {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0.values, formatter)
+    }
+}
+
+impl Deref for Statics {
+    type Target = RefCell<ValueBuffer>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.values
+    }
+}
 
 pub struct ClosureData {
     pub func: Rc<Func>,
@@ -36,6 +88,38 @@ pub struct ClosureData {
     /// `Closure::fromCallable` of a magic method: the wrapper cannot forward
     /// a named argument (`zend_closure_call_magic` passes no named_params)
     pub extra_named: bool,
+}
+
+const CLOSURE_REQUEST: usize = 64;
+
+pub struct ClosurePayload {
+    data: ClosureData,
+    _allocation: FixedHeader<CLOSURE_REQUEST>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<Statics>() == size_of::<usize>());
+    assert!(size_of::<ClosureData>() == CLOSURE_REQUEST);
+};
+
+impl ClosurePayload {
+    pub(crate) fn boxed(data: ClosureData) -> Box<Self> {
+        let allocation = FixedHeader::new();
+        let _physical = allocation.physical_scope();
+        Box::new(Self {
+            data,
+            _allocation: allocation,
+        })
+    }
+}
+
+impl Deref for ClosurePayload {
+    type Target = ClosureData;
+
+    fn deref(&self) -> &ClosureData {
+        &self.data
+    }
 }
 
 /// The line a closure was defined on, which a `use ($undefined)` warning
@@ -69,7 +153,7 @@ impl Vm<'_> {
             func: Rc::new(f),
             ..data
         };
-        ZObj::new(ce, Vec::new(), Extra::Closure(Box::new(data)))
+        ZObj::new(ce, Vec::new(), Extra::Closure(ClosurePayload::boxed(data)))
     }
 
     /// `zend_create_closure_ex`'s static-variable table: a real closure
@@ -81,7 +165,7 @@ impl Vm<'_> {
             return if fake {
                 f.statics.clone()
             } else {
-                Rc::new(RefCell::new(Vec::new()))
+                Statics::default()
             };
         };
         if fake {
@@ -90,7 +174,7 @@ impl Vm<'_> {
             }
             return f.statics.clone();
         }
-        let mut v = Vec::with_capacity(oa.statics.len());
+        let mut v = ValueBuffer::with_capacity(oa.statics.len());
         for d in &oa.statics {
             let init =
                 d.init.as_ref().filter(|_| !d.bound).and_then(|e| {
@@ -98,7 +182,7 @@ impl Vm<'_> {
                 });
             v.push(init.unwrap_or(Zval::Undef));
         }
-        Rc::new(RefCell::new(v))
+        Statics::new(v)
     }
 
     /// DECLARE_LAMBDA_FUNCTION.
@@ -462,7 +546,7 @@ impl Vm<'_> {
         &mut self,
         fi: usize,
         cv: u32,
-        st: &RefCell<Vec<Zval>>,
+        st: &RefCell<ValueBuffer>,
         idx: usize,
         ext: u32,
     ) {

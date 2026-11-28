@@ -18,6 +18,7 @@ use crate::constexpr::{CArrayItem, CClass, CExpr, NameAttr};
 use crate::func::{AttrDecl, Func, FuncBody, ParamInfo};
 use crate::opcode::{NewLive, Op, OpArray, StaticVarDecl, TryCatch};
 use crate::types::{TypeClass, TypeDecl};
+use crate::vm::closure::Statics;
 use crate::zval::{StringHandle, StringTable, ZStr, Zval};
 use php_ast::{BinOp, CastKind, ClassKind};
 
@@ -553,7 +554,7 @@ impl Freeze {
                 })
             })
             .collect::<Option<_>>()?;
-        let storage_ptr = Rc::as_ptr(&f.statics) as usize;
+        let storage_ptr = f.statics.identity();
         let static_storage = *self.static_storage.entry(storage_ptr).or_insert_with(|| {
             let id = self.template.static_storage_count;
             self.template.static_storage_count += 1;
@@ -745,7 +746,7 @@ impl Freeze {
 
 struct Thaw<'a> {
     bindings: &'a [ZStr],
-    static_storage: Vec<Rc<std::cell::RefCell<Vec<Zval>>>>,
+    static_storage: Vec<Statics>,
     callable_caches: Vec<Rc<std::cell::RefCell<Option<Rc<Func>>>>>,
     template: &'a Template,
     strings: StringTable,

@@ -166,7 +166,7 @@ pub struct Func {
     /// property hook owner: (property name, is_set)
     pub hook: Option<(ZStr, bool)>,
     /// static variable storage (shared by inherited copies, fresh for trait copies)
-    pub statics: Rc<std::cell::RefCell<Vec<Zval>>>,
+    pub statics: crate::vm::closure::Statics,
 }
 
 impl Func {

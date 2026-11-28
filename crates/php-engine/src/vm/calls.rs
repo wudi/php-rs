@@ -50,7 +50,7 @@ fn pass_func() -> Rc<Func> {
         line_end: 0,
         trait_scope: None,
         hook: None,
-        statics: Rc::new(std::cell::RefCell::new(Vec::new())),
+        statics: Default::default(),
     })
 }
 

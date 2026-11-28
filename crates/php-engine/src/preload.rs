@@ -298,7 +298,7 @@ fn collect_op_arrays(
 
 /// Remap a `Func` if it has `static` variables, preserving shared identity
 /// (`Rc::ptr_eq`) for inherited methods within the same request while ensuring
-/// a fresh `RefCell<Vec<Zval>>` per request.
+/// a fresh static table per request.
 fn hydrate_func(f: &Rc<Func>, remap: &mut HashMap<*const Func, Rc<Func>>) -> Rc<Func> {
     if !func_has_statics(f) {
         return f.clone();
@@ -308,7 +308,7 @@ fn hydrate_func(f: &Rc<Func>, remap: &mut HashMap<*const Func, Rc<Func>>) -> Rc<
         return existing.clone();
     }
     let mut cloned = (**f).clone();
-    cloned.statics = Rc::new(RefCell::new(Vec::new()));
+    cloned.statics = Default::default();
     let fresh = Rc::new(cloned);
     remap.insert(key, fresh.clone());
     fresh

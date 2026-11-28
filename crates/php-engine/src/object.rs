@@ -176,7 +176,7 @@ macro_rules! native_leaf {
 /// Builtin per-object state.
 pub enum Extra {
     None,
-    Closure(Box<crate::vm::closure::ClosureData>),
+    Closure(Box<crate::vm::closure::ClosurePayload>),
     Generator(Box<crate::vm::generator::GeneratorData>),
     Native(Box<dyn NativeData>),
 }

@@ -5547,6 +5547,52 @@ account for 48, 120 and 40 modeled bytes, respectively. One 16-byte capture
 slot adds 24 modeled bytes. These measurements identify the next owners to
 migrate before changing the normal allocator registration.
 
+The wider allocator experiment compares 9439 PHPT verdicts for the same
+normal and no-hook builds. Twenty change. Zend changes from 5270/32/130/0
+to 5265/36/130/1, standard from 3279/108/520/5 to 3277/110/520/5, and output
+from 75/0/20/0 to 74/1/20/0, in pass/fail/skip/stale order. The no-hook
+Zend repeats confirm the two missing `SplFixedArray` fatals, a recursive
+Fiber timeout in `gh19983`, and a differing named-argument backtrace OOM
+diagnostic. The hard-limit compilation fixture exits 137 in PHP while the
+experimental run exits 0, which the runner reports as stale. Other changed
+verdicts include known random fixtures and further file, string and output
+OOM cases. Production allocator interception stays enabled.
+
+Checkpoint 82 tracks the closure payload and function static-variable table
+with their original allocation requests. The table keeps a pointer-sized
+shared handle and uses an owned value buffer for its slots. Real closures
+still duplicate variable tables, and fake closures still share their source
+function's table. Template binding and preload hydration keep the table
+identity and request lifetime they previously used.
+
+The regular build keeps the exact heap traces for 25000 objects, empty
+closures and single-capture closures in both JIT modes. Without interception,
+the empty-closure gap falls from 5468736 to 3268496 bytes and the
+single-capture gap falls from 6068736 to 3268496 bytes. After 25000 shutdown
+registrations, the experimental live usage rises from 9887936 to 12088176
+bytes, compared with 15618816 in the normal build. Both builds still
+match the pinned shutdown comparison with two fatals and exit status 255.
+The experimental DOM and all 13 focused URL/output cases remain exact.
+The 353 macOS heap-shadow tests pass. The normal allocator source and
+executable are restored after the experiment.
+On macOS, all 689 closure, static-variable and reflection PHPT verdicts
+match the preceding build (677 passed, four failed, eight skipped).
+1046 workspace tests pass (two ignored) after rebuilding the minimal
+runtime profile. The reduced configuration, all 1141 CLI cases and 284
+HTTP comparisons pass. In seven alternating JIT-disabled trials of 50000
+capturing closure creations and calls, the median is 21.920 → 23.650 ms
+(+7.9%).
+The optimized Linux build passes 13 focused comparisons in both modes,
+the three exact heap traces, both shutdown fatals, 353 optimized shadow
+tests and 284 HTTP comparisons.
+
+A direct comparison of cloned and rebound real closures finds a pre-existing
+sharing difference in both builds. PHP copies a sole-owned reference's value
+when it duplicates the static table. The implementations share that reference
+and advance the original counter. Explicitly shared captures and first-class
+callable static tables agree in the same probe. This case is queued for a
+focused correction.
+
 If that prototype cannot express the required lifetimes safely, make suspension
 an explicit execution result and introduce owned
 continuations for calls, callbacks, diagnostics, destructors and GC. A continuation
