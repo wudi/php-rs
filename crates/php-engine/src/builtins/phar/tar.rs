@@ -389,13 +389,13 @@ pub fn flush_tar_stub(
             None if e.is_dir => Vec::new(),
             None => entry_content(existing, &e, &a.fname).unwrap_or_default(),
         };
-        write_header(&mut out, &e.filename, e.flags, &content, &e)?;
-        let start = out.len() - content.len();
+        let start = out.len() + BLOCK;
+        let checksum = write_header(&mut out, &e.filename, e.flags, &content, &e);
         if let Some(x) = a.find_mut(&e.filename) {
             x.offset = start as u64;
             x.uncompressed_filesize = content.len() as u32;
             x.compressed_filesize = content.len() as u32;
-            x.crc32 = crc32fast::hash(&content);
+            x.crc32 = checksum;
             x.is_modified = false;
         }
     }
@@ -406,22 +406,11 @@ pub fn flush_tar_stub(
         // tar.c writes an 8-byte header: flags, then the signature length
         blob.extend_from_slice(&(digest.len() as u32).to_le_bytes());
         blob.extend_from_slice(&digest);
-        let mut hdr = [0u8; BLOCK];
-        write_name(&mut hdr, b".phar/signature.bin");
-        tar_octal(&mut hdr[100..108], 0o644);
-        tar_octal(&mut hdr[108..116], 0);
-        tar_octal(&mut hdr[116..124], 0);
-        tar_octal(&mut hdr[124..136], blob.len() as u64);
-        tar_octal(&mut hdr[136..148], now as u64);
-        hdr[156] = TAR_FILE;
-        hdr[257..263].copy_from_slice(b"ustar\0");
-        hdr[263..265].copy_from_slice(b"00");
-        hdr[148..156].copy_from_slice(b"        ");
-        let sum = checksum(&hdr, BLOCK);
-        tar_octal(&mut hdr[148..156], sum as u64);
-        out.extend_from_slice(&hdr);
-        out.extend_from_slice(&blob);
-        out.resize(out.len() + pad_to(blob.len()), 0);
+        let signature = Entry {
+            timestamp: now,
+            ..Entry::default()
+        };
+        write_header(&mut out, b".phar/signature.bin", 0o644, &blob, &signature);
         a.sig_flags = sig_flags;
         a.signature = Some(signature_hex(&digest));
     }
@@ -475,18 +464,10 @@ fn write_name(hdr: &mut [u8; BLOCK], name: &[u8]) {
     }
 }
 
-fn write_header(
-    out: &mut Vec<u8>,
-    name: &[u8],
-    flags: u32,
-    content: &[u8],
-    e: &Entry,
-) -> Result<(), String> {
+fn write_header(out: &mut Vec<u8>, name: &[u8], flags: u32, content: &[u8], e: &Entry) -> u32 {
     let mut hdr = [0u8; BLOCK];
     write_name(&mut hdr, name);
     tar_octal(&mut hdr[100..108], (flags & PHAR_ENT_PERM_MASK) as u64);
-    tar_octal(&mut hdr[108..116], 0);
-    tar_octal(&mut hdr[116..124], 0);
     tar_octal(&mut hdr[124..136], content.len() as u64);
     tar_octal(&mut hdr[136..148], e.timestamp as u64);
     hdr[156] = if e.is_dir {
@@ -506,10 +487,11 @@ fn write_header(
     hdr[148..156].copy_from_slice(b"        ");
     let sum = checksum(&hdr, BLOCK);
     tar_octal(&mut hdr[148..156], sum as u64);
+    hdr[155] = b' ';
     out.extend_from_slice(&hdr);
     if !content.is_empty() {
         out.extend_from_slice(content);
         out.resize(out.len() + pad_to(content.len()), 0);
     }
-    Ok(())
+    sum
 }

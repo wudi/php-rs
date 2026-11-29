@@ -1143,12 +1143,17 @@ and `pharfileinfo_compression.phpt` now pass against PHP 8.5.14-dev.
 The local ZIP case verifies actual gzip compression and decompression,
 payload preservation, and metadata changes on explicit directories.
 
-`pharfileinfo_construct.phpt` now rejects the invalid archive. Its first
-remaining difference is the parser diagnostic for a four-byte input:
-PHP reports `truncated entry`, and php-rs reports a missing halt marker.
-The pinned reader checks for a short input before searching for that marker.
-TAR entry checksums also merit a separate comparison with the native header
-checksum used by php-src.
+`pharfileinfo_construct.phpt` now passes. The native Phar scanner checks
+for short reads before looking for the halt marker and retains overlap
+across 1024-byte reads. TAR writers expose the emitted header checksum on
+the live entry and readers return zero after reopening, as in php-src.
+Both interpreters reopened TAR archives produced by either writer with
+identical entry data and checksum state.
+
+Seven focused upstream tests and all 16 local Phar cases matched output and
+exit status. `tar/phar_convert_phar2.phpt` still differs in
+`isCompressed()` after converting to an executable native Phar with
+whole-file gzip compression.
 
 ### Other entries from the original baseline
 
