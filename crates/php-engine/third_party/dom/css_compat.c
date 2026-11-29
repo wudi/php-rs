@@ -174,19 +174,10 @@ static lxb_css_selector_list_t *css_parse_selector(lxb_css_parser_t *parser,
 int php_dom_shim_css_query(xmlNodePtr root, const char *sel, size_t len, int quirks,
                            int mode, php_dom_css_nodes *out, char *errbuf, size_t errlen)
 {
-    lxb_selectors_opt_t options;
-    switch (mode) {
-        case 0:
-            options = LXB_SELECTORS_OPT_DEFAULT;
-            break;
-        case 1:
-        case 2:
-        case 3:
-            options = LXB_SELECTORS_OPT_MATCH_FIRST;
-            break;
-        default:
-            return 2;
+    if (mode < 0 || mode > 3) {
+        return 2;
     }
+    lxb_selectors_opt_t options = LXB_SELECTORS_OPT_MATCH_FIRST;
     if (quirks) {
         options |= LXB_SELECTORS_OPT_QUIRKS_MODE;
     }
