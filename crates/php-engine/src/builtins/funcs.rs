@@ -815,6 +815,10 @@ fn closure_from_callable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if o.ce().lcname.as_bytes() == b"closure" {
             return cb;
         }
+        if super::ffi::is_callable_pointer(o) {
+            vm.type_error("Failed to create closure from callable");
+            return Zval::Null;
+        }
     }
     // `zend_create_closure_from_callable`: the resolution is done with
     // IS_CALLABLE_SUPPRESS_DEPRECATIONS and its own diagnostics

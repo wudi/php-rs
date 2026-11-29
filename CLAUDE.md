@@ -598,14 +598,37 @@ search path is inferred from the reference installation.
 and implements wildcard selection and ordered parent inheritance. Its reported
 regex follows `browscap_convert_pattern`, including PHP's exact escaping.
 
-`builtins/ffi.rs` is a deliberately limited CData subset: empty `FFI::cdef()`,
-`FFI::new()` for `int`/`signed int`/`int32_t` scalars and one-dimensional arrays,
-integer indexing, and array/pointer addition and subtraction by an integer.
-Shared Rust storage keeps pointer views alive and bounds-checks access. Native
-library calls, C declarations, CType operations, persistent/unowned allocation
-semantics and the remaining FFI surface are not implemented. This is not a full
-FFI extension or a native-call ABI implementation. The standard-library FFI
-regressions and `standard_ffi_integer_views.php` exercise the implemented subset.
+`builtins/ffi.rs`, `ffi_types.rs` and `ffi_declarations.rs` implement CData
+allocation and CType reflection for primitives, enums, fixed-size arrays,
+pointer views, structs and unions. A scope keeps typedefs, named types and
+enumerators from `FFI::cdef()`, preserves equivalent typedef redeclarations,
+and rejects conflicting declarations. Integer constant expressions can set enum
+values and array bounds. Member writes and indexing enforce const qualifiers.
+Forward declarations and recursive fields share a record tag. Exported
+CType and CData values keep the layout table alive, and fields refer to their
+tags so recursive declarations do not create ownership cycles.
+Array types distinguish fixed bounds, incomplete bounds, and prototype VLA
+bounds. A trailing flexible member contributes alignment and shares the
+backing allocation with the rest of its record.
+Integer bit fields use Zend's packed and unpacked record layout. Field views
+read and update the field's bit range in the backing allocation.
+Members, nested arrays, `addr()`, `cast()` and byte
+operations share bounds-checked native-endian storage in `ffi_memory.rs`.
+Pointer-valued slots carry allocation provenance, which survives aggregate
+copies and is invalidated by overlapping writes. `FFI::free()` releases
+manually managed storage. Function declarations share CType metadata with
+the libffi call path in `ffi_native.rs`. `FFI::cdef()` and `FFI::load()`
+resolve native symbols from the process or an explicit library. Declared
+global variables expose typed views over the symbol's declared span, and the
+views retain the loaded library. The call bridge handles scalar, pointer and
+variadic arguments. Declared functions, typed C function-pointer variables and
+function pointers returned by native calls can be invoked as CData callables.
+FFI request startup
+loads `ffi.preload` headers and binds named scopes for `FFI::scope()`.
+The VM iterates fixed C arrays over their live storage and exposes CData views
+for by-reference elements. The remaining work includes callbacks, by-value
+aggregates and external pointer storage. Differential cases under
+`tests/cases/ffi/` exercise these storage, iteration and binding paths.
 
 The GC root buffer is persistent bookkeeping (`zend_gc.c` uses
 `pemalloc(..., 1)`), so its allocation is excluded from the request heap counter.

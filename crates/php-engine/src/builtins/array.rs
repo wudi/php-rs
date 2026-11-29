@@ -85,7 +85,7 @@ fn count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     match &v {
         Zval::Arr(a) => {
-            if mode == 1 {
+            return if mode == 1 {
                 let mut seen = Vec::new();
                 let n = count_rec(vm, a, &mut seen);
                 if n < 0 {
@@ -94,9 +94,12 @@ fn count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 Zval::Long(n)
             } else {
                 Zval::Long(a.len() as i64)
-            }
+            };
         }
         Zval::Obj(o) => {
+            if let Some(value) = super::ffi::count(vm, o) {
+                return value.map_or(Zval::Null, Zval::Long);
+            }
             if o.ce().is_subclass_of_name(b"countable") {
                 let r = vm.call_method_by_name(&v, b"count", vec![]);
                 return match r {
@@ -104,20 +107,14 @@ fn count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     None => Zval::Null,
                 };
             }
-            vm.type_error(format!(
-                "count(): Argument #1 ($value) must be of type Countable|array, {} given",
-                v.value_name()
-            ));
-            Zval::Null
         }
-        other => {
-            vm.type_error(format!(
-                "count(): Argument #1 ($value) must be of type Countable|array, {} given",
-                other.value_name()
-            ));
-            Zval::Null
-        }
+        _ => {}
     }
+    vm.arg_type_error(
+        1,
+        &format!("must be of type Countable|array, {} given", v.value_name()),
+    );
+    Zval::Null
 }
 
 fn array_keys(vm: &mut Vm, args: &mut CallArgs) -> Zval {

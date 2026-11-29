@@ -3326,6 +3326,11 @@ pub static CLASS_CONSTANTS: &[(&str, &str, ConstVal)] = &[
     ("collator", "TERTIARY", ConstVal::Int(2)),
     ("collator", "UPPER_FIRST", ConstVal::Int(25)),
     (
+        "ffi",
+        "__BIGGEST_ALIGNMENT__",
+        ConstVal::Int(super::ffi::BIGGEST_ALIGNMENT as i64),
+    ),
+    (
         "filesystemiterator",
         "CURRENT_AS_FILEINFO",
         ConstVal::Int(0),

@@ -112,6 +112,14 @@ pub enum FeIter {
         first: bool,
         h: IterHandle,
     },
+    CData {
+        obj: ZObj,
+        current: Option<Zval>,
+        pos: usize,
+        len: usize,
+        by_ref: bool,
+        h: IterHandle,
+    },
     /// PDO's C iterator: no user-visible InternalIterator wrapper.
     Pdo {
         obj: ZObj,
@@ -242,6 +250,23 @@ impl Vm<'_> {
                 }
             }
             Zval::Obj(o) => {
+                if o.ce().lcname.as_bytes() == b"ffi\\cdata" {
+                    if let Some(len) = crate::builtins::ffi::iteration_len(self, &o) {
+                        self.set_iter(
+                            fi,
+                            slot,
+                            FeIter::CData {
+                                obj: o,
+                                current: None,
+                                pos: 0,
+                                len,
+                                by_ref,
+                                h: IterHandle::take(),
+                            },
+                        );
+                    }
+                    return;
+                }
                 #[cfg(feature = "ext-parallel")]
                 if o.ce().lcname.as_bytes() == b"parallel\\events" && o.ce().builtin.is_some() {
                     use crate::builtins::parallel::events;
@@ -787,6 +812,24 @@ impl Vm<'_> {
     /// Advance an iterator: Some((key, value)) or None at the end.
     fn fe_next(&mut self, fi: usize, it: &mut FeIter, _no_key: bool) -> Option<(Zval, Zval)> {
         match it {
+            FeIter::CData {
+                obj,
+                current,
+                pos,
+                len,
+                by_ref,
+                ..
+            } => {
+                if *pos >= *len {
+                    return None;
+                }
+                *current = None;
+                let key = *pos as i64;
+                let value = crate::builtins::ffi::iteration_value(self, obj, key, *by_ref)?;
+                *current = Some(value.clone());
+                *pos += 1;
+                Some((Zval::Long(key), value))
+            }
             FeIter::Arr { arr, pos } => {
                 let p = arr.valid_pos(*pos);
                 let (k, v) = arr.entry_at(p)?;

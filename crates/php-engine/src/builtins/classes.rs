@@ -132,6 +132,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::bcmath::NUMBER,
     &super::gmp::GMP,
     &super::ffi::FFI,
+    &super::ffi::CTYPE,
     &super::session::SESSION_HANDLER,
     #[cfg(feature = "ext-zip")]
     &super::zip::ZIP_ARCHIVE,
@@ -533,8 +534,13 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
             }
             // a variadic by-reference parameter is always ZPP's `*`/`+`
             // packing, which does not warn about a literal
-            for p in &mut f.params {
-                if p.variadic && p.by_ref {
+            for (index, p) in f.params.iter_mut().enumerate() {
+                if lc == b"ffi"
+                    && super::ffi::prefers_reference(f.name.to_ascii_lowercase().as_bytes(), index)
+                {
+                    p.by_ref = true;
+                    p.prefer_ref = true;
+                } else if p.variadic && p.by_ref {
                     p.prefer_ref = true;
                 }
             }
@@ -592,6 +598,9 @@ fn is_reflection_class(ce: &crate::class::ClassEntry) -> bool {
 /// `zend_closure_get_method`: a closure object answers `__invoke` from its
 /// own function, which the class table does not contain.
 pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<FuncRef> {
+    if o.ce().lcname.as_bytes() == b"ffi" {
+        return super::ffi::get_method(vm, o, name);
+    }
     if o.ce().lcname.as_bytes() == b"closure" && name.as_bytes().eq_ignore_ascii_case(b"__invoke") {
         return super::reflection::closure_invoke_func(o);
     }
@@ -600,6 +609,9 @@ pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<FuncRef> {
 }
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
+    if let Some(value) = super::ffi::read_property(vm, o, _name) {
+        return Some(value);
+    }
     #[cfg(feature = "ext-parallel")]
     if super::parallel::deny_access(vm, o, "properties") {
         return Some(Zval::Undef);
@@ -659,6 +671,18 @@ pub(crate) fn property_location_hook(
     _name: &ZStr,
     _mode: crate::vm::paths::FetchMode,
 ) -> Option<crate::vm::paths::Loc> {
+    use crate::vm::paths::{FetchMode, Loc};
+    if o.ce().lcname.as_bytes() == b"ffi"
+        && matches!(_mode, FetchMode::W | FetchMode::Rw | FetchMode::IncDec)
+    {
+        return super::ffi::property_lvalue(_vm, o, _name).map(|value| {
+            if _vm.exception.is_some() {
+                Loc::Err
+            } else {
+                Loc::Temp(value)
+            }
+        });
+    }
     #[cfg(feature = "ext-libxml")]
     let (vm, name, mode) = (_vm, _name, _mode);
     if !o.ce().has_internal_handlers {
@@ -717,6 +741,9 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 }
 
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    if let Some(value) = super::ffi::write_property(vm, o, _name, _v) {
+        return Some(value);
+    }
     #[cfg(feature = "ext-parallel")]
     if super::parallel::deny_access(vm, o, "properties") {
         return Some(None);
@@ -1065,6 +1092,9 @@ fn closure_compare(x: &ZObj, y: &ZObj) -> i32 {
 }
 
 pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
+    if let Some(result) = super::ffi::compare(vm, a, b) {
+        return Some(result);
+    }
     #[cfg(feature = "ext-parallel")]
     if let Some(result) = super::parallel::compare(a, b) {
         return Some(result);
@@ -1160,6 +1190,9 @@ pub fn c_unserialize(vm: &mut Vm, o: &ZObj, buf: &[u8]) -> Option<bool> {
 }
 
 pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
+    if let Some(value) = super::ffi::object_cast_string(_vm, _o) {
+        return Some(value);
+    }
     // sxe_object_cast: `zend_std_cast_object_tostring` first, so a subclass's
     // own `__toString` wins over the element text
     #[cfg(feature = "ext-libxml")]
@@ -1489,6 +1522,16 @@ pub fn dim_write_fetch_hook(
     d: Option<&Zval>,
     mode: crate::vm::paths::FetchMode,
 ) -> Option<Zval> {
+    if mode == crate::vm::paths::FetchMode::Ref
+        && let Some(value) = super::ffi::dim_lvalue(vm, o, d)
+    {
+        return Some(value);
+    }
+    if let Some(d) = d
+        && let Some(value) = super::ffi::dim_read(vm, o, d)
+    {
+        return Some(value);
+    }
     #[cfg(feature = "ext-parallel")]
     if super::parallel::deny_access(vm, o, "dimensions") {
         return Some(Zval::Undef);

@@ -1368,6 +1368,15 @@ impl Vm<'_> {
         };
         match v {
             Zval::Obj(o) => {
+                if mode == FetchMode::Ref
+                    && let Some(value) = crate::builtins::ffi::property_lvalue(self, &o, &name)
+                {
+                    return if self.exception.is_some() {
+                        Loc::Err
+                    } else {
+                        Loc::Temp(value)
+                    };
+                }
                 // Hold the extra keep until the fetch returns. A deprecation
                 // handler has to be able to drop the last user reference
                 // (`dynamic_prop_deprecation_002`).

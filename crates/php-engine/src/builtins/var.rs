@@ -35,8 +35,9 @@ pub(crate) fn debug_props(
         let count = props.len();
         return (props, Some(count));
     }
-    if let Some(props) = super::ffi::debug_props(o) {
-        return (props, None);
+    if let Some(props) = super::ffi::debug_props(vm, o) {
+        let count = props.len();
+        return (props, Some(count));
     }
     if let Some(f) = o.ce().magic.debug_info.clone() {
         let r = vm.call_method_func(o.clone(), f, vec![]);
@@ -1127,7 +1128,7 @@ fn is_iterable(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
 fn is_countable(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| match v {
         Zval::Arr(_) => true,
-        Zval::Obj(o) => o.ce().is_subclass_of_name(b"countable"),
+        Zval::Obj(o) => super::ffi::is_countable(o) || o.ce().is_subclass_of_name(b"countable"),
         _ => false,
     })
 }

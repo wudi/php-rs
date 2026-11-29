@@ -214,6 +214,7 @@ impl BuiltinClass {
 
 /// Per-extension mutable state.
 pub struct ExtState {
+    pub(crate) ffi: ffi::State,
     pub json_last_error: i64,
     /// arrays/objects being encoded (GC_PROTECT_RECURSION)
     pub json_protect: Vec<usize>,
@@ -378,6 +379,7 @@ pub struct ExtState {
 impl Default for ExtState {
     fn default() -> Self {
         ExtState {
+            ffi: Default::default(),
             json_last_error: 0,
             json_protect: Vec::new(),
             json_guard: Vec::new(),
@@ -501,6 +503,8 @@ pub fn zpp_arg_override(
         2 | 3 if eq(b"strtr") => mask::STRING,
         // only its own strict check may report the type
         1 | 2 if eq(b"hash_equals") => mask::MIXED,
+        // count() also accepts internal objects with a count_elements handler.
+        1 if func.scope.is_none() && (eq(b"count") || eq(b"sizeof")) => mask::MIXED,
         // TokenList checks each raw variadic argument before changing the set.
         _ if (eq(b"add") || eq(b"remove"))
             && func.scope.is_some_and(|s| {

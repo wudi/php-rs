@@ -566,6 +566,7 @@ fn ini_get_all(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             } else if n.as_slice() == b"sqlite3.extension_dir"
                 || n.as_slice() == b"hard_timeout"
                 || n.as_slice() == b"ldap.max_links"
+                || matches!(n.as_slice(), b"ffi.enable" | b"ffi.preload")
                 || pgsql_system_ini(&n)
             {
                 4 // PHP_INI_SYSTEM
@@ -739,6 +740,8 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("mysqlnd.collect_statistics", "0"),
     ("mysqlnd.collect_memory_statistics", "0"),
     ("ldap.max_links", "-1"),
+    ("ffi.enable", "preload"),
+    ("ffi.preload", ""),
 ];
 
 pub(crate) fn pgsql_system_ini(name: &[u8]) -> bool {
@@ -1469,7 +1472,8 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
         return Zval::Bool(false);
     }
     // PHP_INI_SYSTEM: only the ini file / -d at startup may set it
-    if !startup && pgsql_system_ini(&n) {
+    if !startup && (pgsql_system_ini(&n) || matches!(n.as_slice(), b"ffi.enable" | b"ffi.preload"))
+    {
         return Zval::Bool(false);
     }
     // ext/session's handlers run before the value is stored and may refuse it

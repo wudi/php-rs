@@ -1427,7 +1427,11 @@ fn build_trace_arg(vm: &Vm, s: &mut Vec<u8>, v: &Zval) {
                 s.extend_from_slice(b", ");
             } else {
                 s.extend_from_slice(b"Object(");
-                s.extend_from_slice(crate::zval::prefix_nul(o.class_name().as_bytes()));
+                if let Some(name) = crate::builtins::ffi::debug_name(o) {
+                    s.extend_from_slice(name.as_bytes());
+                } else {
+                    s.extend_from_slice(crate::zval::prefix_nul(o.class_name().as_bytes()));
+                }
                 s.extend_from_slice(b"), ");
             }
         }

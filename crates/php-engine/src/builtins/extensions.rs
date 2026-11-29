@@ -335,7 +335,7 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
         .with_install(4, super::mbregex::register)
         .with_tables(&[super::mbstring::FUNCS, super::mbregex::FUNCS]),
     ExtensionDefinition::builtin("SPL"),
-    ExtensionDefinition::builtin("FFI"),
+    ExtensionDefinition::builtin("FFI").with_request_hooks(Some(super::ffi::rinit), None),
     ExtensionDefinition::builtin("fileinfo").with_tables(&[super::fileinfo::FUNCS]),
     ExtensionDefinition::builtin("filter").with_tables(&[super::filter::FUNCS]),
     ExtensionDefinition::builtin("ftp")

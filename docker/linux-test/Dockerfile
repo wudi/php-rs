@@ -19,7 +19,7 @@ RUN rustup component add rustfmt
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential pkg-config cmake perl clang python3 \
-    libssl-dev zlib1g-dev libbz2-dev \
+    libssl-dev zlib1g-dev libbz2-dev libffi-dev \
     libxml2-dev libxslt1-dev libicu-dev \
     libcurl4-openssl-dev libzip-dev libsqlite3-dev \
     libsodium-dev libargon2-dev libgd-dev \

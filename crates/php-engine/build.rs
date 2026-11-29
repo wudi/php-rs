@@ -437,6 +437,11 @@ fn build_pdo_mysql() {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=shim/ffi_call.c");
+    cc::Build::new()
+        .file("shim/ffi_call.c")
+        .compile("php_rs_ffi_call");
+    println!("cargo:rustc-link-lib=ffi");
     build_timelib();
     if std::env::var_os("CARGO_FEATURE_EXT_LIBXML").is_some() {
         build_xml();

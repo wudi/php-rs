@@ -2689,6 +2689,11 @@ fn array_count(value: &Zval) -> Option<i64> {
 /// handle to Countable::count(); the opcode retains any TMP/VAR separately.
 /// The normal count() builtin keeps its own argument/frame lifetime policy.
 fn count_value(vm: &mut Vm, value: Zval, name: &str) -> Option<i64> {
+    if let Zval::Obj(object) = &value
+        && let Some(count) = crate::builtins::ffi::count(vm, object)
+    {
+        return count;
+    }
     match value {
         Zval::Arr(a) => Some(a.len() as i64),
         Zval::Obj(o) if o.ce().is_subclass_of_name(b"countable") => {

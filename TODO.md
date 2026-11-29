@@ -1017,9 +1017,37 @@ Open clusters, largest first:
   Build the pinned fixture and validate repeat load and unload with its
   upstream CGI test and a sanitizer build on Linux. The other two PHPTs
   exercise OPcache and follow the project's OPcache scope.
-- `tidy`, `snmp`, `ldap`, `dba`, `odbc`, `ffi`, `ftp`, `shmop`, `sysvmsg`,
+### FFI checkpoint (2026-11-29)
+
+The PHP 8.5.14-dev differential run for `ext/ffi/tests` reports 74 passed,
+17 failed, 19 skipped and 0 stale. The local FFI cases cover declarations,
+recursive records, flexible arrays, bit fields, allocation ownership, preload,
+and real shared libraries with C variables and callable function pointers.
+Function-pointer coverage includes exported functions, native variable slots,
+native return values, and passing a C function pointer back to C.
+
+To resume, build `target/release/php-rs` and run
+`python3 -I scripts/phpt.py -j 3 -t 30 -o target/ffi-resume.fail target/php-reference-8.5.14-dev/ext/ffi/tests`.
+Use `tests/cases/ffi/native_function_pointers.php` for a standalone comparison
+against the pinned `php -n` binary.
+
+- `100.phpt` and `101.phpt` need the process ABI exports `get_zend_version`,
+  `zend_hash_func`, `zend_str_tolower`, and the `zend_printf` function-pointer
+  slot. The shared-library case exercises the underlying call mechanism.
+  The Zend output bridge should route process-ABI output through the VM.
+- PHP closures assigned to C function-pointer storage need libffi closures
+  and VM ownership through invocation and teardown. By-value aggregates
+  also need ABI layout and marshaling in both directions.
+- Remaining work includes external data pointer backing, CData temporary
+  handle numbering in `addr_in_lval.phpt`, and platform-dependent loader
+  diagnostics in `ffi_load_error.phpt`. Capture first differences with the
+  pinned runner before grouping the remaining failures.
+
+### Other entries from the original baseline
+
+- `tidy`, `snmp`, `ldap`, `dba`, `odbc`, `ftp`, `shmop`, `sysvmsg`,
   `sysvsem`, `sysvshm`, `readline`: each small-to-medium; all dylibs are present
-  in `otool -L /opt/homebrew/bin/php`. Measured today: `ffi` 1/86, `ldap` 0/57,
+  in `otool -L /opt/homebrew/bin/php`. At the original baseline, `ldap` 0/57,
   `tidy` 1/48, `dba` 1/34, `snmp` 0/5, `odbc` 0/3, and `sysvsem` 1, `sysvshm` 1,
   `sysvmsg` 0, `shmop` 0. `ftp` (65/0) and `readline` (15/0) are already green.
   `gettext` is 18/19; the last is `gettext_phpinfo` (the `include_path`/registry
