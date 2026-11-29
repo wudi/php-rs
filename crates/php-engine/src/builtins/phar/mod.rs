@@ -782,12 +782,11 @@ fn parse_pharfile(
     capabilities: Capabilities,
 ) -> Result<Archive, String> {
     let mut off = halt_offset;
+    if all.len().saturating_sub(off) < 3 {
+        return Err(map_corrupt(fname, "truncated manifest at stub end"));
+    }
     // " ?>" / " ?>\r" / " ?>\r\n" after the token are part of the stub
-    if all.len() >= off + 3
-        && matches!(all[off], b' ' | b'\n')
-        && all[off + 1] == b'?'
-        && all[off + 2] == b'>'
-    {
+    if matches!(all[off], b' ' | b'\n') && all[off + 1] == b'?' && all[off + 2] == b'>' {
         off += 3;
         match all.get(off) {
             None => return Err(map_corrupt(fname, "truncated manifest at stub end")),
