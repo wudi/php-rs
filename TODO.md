@@ -1111,6 +1111,20 @@ The GD palette conversion and PDO SQLite callback PHPT group went from
 The local cases cover actual image conversion at the upper bound and
 round trips through bound parameters, scalar functions, and aggregates.
 
+### Phar directory lookup checkpoint (2026-11-29)
+
+Archive subscripting accepts a trailing slash when retrieving entries and
+passes the original spelling to custom info constructors. `offsetExists()`
+checks the exact key and recognizes virtual directories when the info class
+extends `PharFileInfo`. `getContent()` reports the entry and archive names
+when called on an explicit or virtual directory.
+
+Three pinned tests now pass: `tar/dir.phpt`, `zip/dir.phpt`, and
+`phar_oo_getcontents.phpt`. Native `dir.phpt` advances through the lookup
+and directory operations to a separate discrepancy in the warning for
+`mkdir()` on a truncated archive. Compare URL parsing and archive-opening
+error propagation in the stream wrapper before changing the warning format.
+
 ### Other entries from the original baseline
 
 - `tidy`, `snmp`, `ldap`, `dba`, `odbc`, `ftp`, `shmop`, `sysvmsg`,

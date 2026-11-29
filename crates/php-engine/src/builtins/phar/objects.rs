@@ -921,10 +921,12 @@ fn offset_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         None => {
             let phar_info =
                 with_fs(&this_obj(vm).unwrap(), |d| d.info_class.to_string()).unwrap_or_default();
-            if phar_info != "pharfileinfo" {
-                return Zval::Bool(false);
-            }
-            Zval::Bool(ar.virtual_dirs.contains(&name))
+            Zval::Bool(
+                ar.virtual_dirs.contains(&name)
+                    && vm
+                        .find_class(phar_info.as_bytes())
+                        .is_some_and(|ce| ce.is_subclass_of_name(b"pharfileinfo")),
+            )
         }
     }
 }
@@ -934,9 +936,13 @@ fn offset_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let name = bytes(vm, args, 0);
+    let entry_name = name.strip_suffix(b"/").unwrap_or(&name);
     let (exists, virt) = {
         let ar = a.borrow();
-        (ar.find(&name).is_some(), ar.virtual_dirs.contains(&name))
+        (
+            ar.find(entry_name).is_some(),
+            ar.virtual_dirs.contains(entry_name),
+        )
     };
     if !exists && !virt {
         throw_bad(vm, format!("Entry {} does not exist", e(&name)));
@@ -2287,10 +2293,20 @@ fn fi_get_content(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
-    if let Some(e) = a.borrow().find(&n)
-        && e.is_dir
-    {
-        vm.throw_error("BadMethodCallException", "Cannot get content of directory");
+    let directory = {
+        let ar = a.borrow();
+        ar.find(&n)
+            .map_or_else(|| ar.virtual_dirs.contains(&n), |entry| entry.is_dir)
+    };
+    if directory {
+        throw_bad(
+            vm,
+            format!(
+                "phar error: Cannot retrieve contents, \"{}\" in phar \"{}\" is a directory",
+                e(&n),
+                e(&a.borrow().fname)
+            ),
+        );
         return Zval::Null;
     }
     match entry_raw(&a, &n) {
