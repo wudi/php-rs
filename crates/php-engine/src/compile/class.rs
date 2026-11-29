@@ -2647,7 +2647,10 @@ impl<'e> Compiler<'e> {
     fn inherited_methods_can_early_bind(&self, parent: &[u8], child: &ClassDecl) -> bool {
         // A variance dependency needs class types on at least one side of a
         // typed override. New methods never contribute to this decision.
-        let relevant = |ty: &Option<TypeDecl>| ty.as_ref().is_some_and(TypeDecl::has_classes);
+        let relevant = |ty: &Option<TypeDecl>| {
+            ty.as_ref()
+                .is_some_and(|t| t.has_classes() || t.mask & mask::OBJECT != 0)
+        };
         let overrides: Vec<_> = child
             .methods
             .iter()
@@ -2696,6 +2699,8 @@ impl<'e> Compiler<'e> {
             matches_declared_types()
                 || sub.is_never()
                 || sup.is_mixed()
+                || !sub.has_classes()
+                || (!sup.has_classes() && sup.mask & mask::OBJECT == 0)
                 || (self.type_resolves(sub) && self.type_resolves(sup))
         };
         let mut parameters_ready = true;

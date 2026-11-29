@@ -899,6 +899,25 @@ mod tests {
         ));
         let (early, _) = run(&env, name, source, false).unwrap();
         assert_eq!(early.classes.len(), 1);
+
+        env.0.replace(parent_method(
+            b"<?php class ParentType { function method(Missing $value) {} }",
+        ));
+        let (deferred, _) = run(
+            &env,
+            b"cache-inherited-parameter.php",
+            b"<?php class ChildType extends ParentType { function method(object $value) {} }",
+            false,
+        )
+        .unwrap();
+        assert!(deferred.classes.is_empty());
+        assert!(
+            deferred
+                .main
+                .ops
+                .iter()
+                .any(|op| op.code == Opcode::DeclareClass)
+        );
     }
 
     #[test]
