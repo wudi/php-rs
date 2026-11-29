@@ -1400,7 +1400,9 @@ pub fn flush_phar_stub(
         out.extend_from_slice(b"GBMB");
     }
     arch.halt_offset = halt_offset as u64;
-    arch.flags = global_flags;
+    // The on-disk manifest only carries entry flags. The live archive also
+    // remembers the compression wrapper around that manifest.
+    arch.flags = global_flags | arch.compression;
     arch.version = format!("{}.{}.{}", ver >> 12, (ver >> 8) & 0xF, (ver >> 4) & 0xF);
     arch.is_brandnew = false;
     Ok(out)
@@ -1736,6 +1738,15 @@ pub fn archive_image(fname: &[u8], compression: u32) -> Result<Vec<u8>, String> 
     })
 }
 
+fn encode_archive_image(image: Vec<u8>, flags: u32) -> Result<Vec<u8>, String> {
+    let codec = match flags & PHAR_FILE_COMPRESSION_MASK {
+        PHAR_FILE_COMPRESSED_GZ => compression::Codec::Gzip,
+        PHAR_FILE_COMPRESSED_BZ2 => compression::Codec::Bzip2,
+        _ => return Ok(image),
+    };
+    compression::compress(codec, &image)
+}
+
 /// Write `data` to `fname`.
 pub fn write_file(fname: &[u8], data: &[u8]) -> std::io::Result<()> {
     std::fs::write(std::ffi::OsStr::new(&bytes_to_str(fname)), data)
@@ -1961,8 +1972,11 @@ pub fn open_or_create(
 
 /// Write the archive back to disk (`phar_flush`).
 pub fn flush(vm: &mut Vm, a: &Rc<RefCell<Archive>>) -> Result<(), String> {
-    let fname = a.borrow().fname.clone();
-    let existing = read_file(&fname).unwrap_or_default();
+    let (fname, compression) = {
+        let arch = a.borrow();
+        (arch.fname.clone(), arch.compression)
+    };
+    let existing = archive_image(&fname, compression)?;
     let out = {
         let mut arch = a.borrow_mut();
         if arch.is_zip {
@@ -1976,6 +1990,7 @@ pub fn flush(vm: &mut Vm, a: &Rc<RefCell<Archive>>) -> Result<(), String> {
     if a.borrow().donotflush {
         return Ok(());
     }
+    let out = encode_archive_image(out, compression)?;
     // `phar->is_modified` is never cleared by `phar_flush`, so `getModified()`
     // keeps reporting true for the rest of the request
     write_file(&fname, &out)

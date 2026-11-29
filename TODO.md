@@ -1151,9 +1151,21 @@ Both interpreters reopened TAR archives produced by either writer with
 identical entry data and checksum state.
 
 Seven focused upstream tests and all 16 local Phar cases matched output and
-exit status. `tar/phar_convert_phar2.phpt` still differs in
-`isCompressed()` after converting to an executable native Phar with
-whole-file gzip compression.
+exit status.
+
+### Phar whole-archive compression checkpoint (2026-11-29)
+
+Native manifest writes preserve the live archive's compression flag.
+Conversion, ordinary flushes and stub replacement use the same whole-file
+encoder, and an archive rewrite reads untouched payloads from the decoded
+image. The local compression case rewrites gzip and bzip2 native and TAR
+archives in a fresh process, including buffering, stream flush and stub
+replacement, then reopens the result.
+
+The three upstream TAR conversion cases `phar_convert_phar{2,3,4}.phpt`
+now pass. `phar_decompress.phpt` still differs when an extension is supplied
+to `decompress()`: it is the first argument, while the shared compression
+handler reads it from the second slot.
 
 ### Other entries from the original baseline
 

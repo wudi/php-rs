@@ -561,7 +561,8 @@ fn apply_stub(vm: &mut Vm, a: &Rc<RefCell<Archive>>, stub: &[u8]) {
             super::flush_phar_stub(&mut ar, &raw, Some(stub))
         }
     };
-    let out = match out {
+    let out = match out.and_then(|image| super::encode_archive_image(image, a.borrow().compression))
+    {
         Ok(o) => o,
         Err(m) => {
             throw_phar(vm, m);
@@ -1695,31 +1696,13 @@ fn convert_archive(
     } else {
         super::flush_phar(&mut copy, &[])
     };
-    let mut body = match body {
+    let body = match body.and_then(|image| super::encode_archive_image(image, flags)) {
         Ok(b) => b,
         Err(m) => {
             throw_bad(vm, m);
             return Zval::Null;
         }
     };
-    // Whole-archive compression wraps the finished image. Capability checks
-    // above reject unavailable providers before mutating the source archive.
-    let codec = if flags & PHAR_FILE_COMPRESSED_GZ != 0 {
-        Some(super::compression::Codec::Gzip)
-    } else if flags & PHAR_FILE_COMPRESSED_BZ2 != 0 {
-        Some(super::compression::Codec::Bzip2)
-    } else {
-        None
-    };
-    if let Some(codec) = codec {
-        body = match super::compression::compress(codec, &body) {
-            Ok(body) => body,
-            Err(message) => {
-                throw_bad(vm, message);
-                return Zval::Null;
-            }
-        };
-    }
     if let Err(err) = super::write_file(&newpath, &body) {
         throw_bad(
             vm,
