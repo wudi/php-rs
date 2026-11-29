@@ -1845,6 +1845,7 @@ fn parse_str_into(vm: &mut Vm, input: &[u8], target: &mut ZArray) {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum DataKind {
     Get,
+    Post,
     Cookie,
     String,
 }
@@ -1868,6 +1869,12 @@ pub(crate) fn treat_data(vm: &mut Vm, input: &[u8], target: &mut ZArray, kind: D
         })
         .unwrap_or(1000);
     let mut count = 0i64;
+    let source = match kind {
+        DataKind::Get => Some(super::filter::FormSource::Get),
+        DataKind::Post => Some(super::filter::FormSource::Post),
+        DataKind::Cookie => Some(super::filter::FormSource::Cookie),
+        DataKind::String => None,
+    };
     let cookie = kind == DataKind::Cookie;
     for pair in input.split(|&c| seps.contains(&c)) {
         if pair.is_empty() {
@@ -1905,18 +1912,24 @@ pub(crate) fn treat_data(vm: &mut Vm, input: &[u8], target: &mut ZArray, kind: D
         } else {
             url_decode(name, true)
         };
-        // PARSE_STRING runs the value through filter.default
-        let value = match kind {
-            DataKind::String => super::filter::sapi_filter_string(vm, value),
-            _ => value,
-        };
-        register_variable(target, &name, &Zval::Str(ZStr::new(value)), 0);
+        if let Some(source) = source {
+            super::filter::register_form_input(
+                vm,
+                source,
+                target,
+                &name,
+                Zval::Str(ZStr::new(value)),
+            );
+        } else {
+            let value = super::filter::sapi_filter_string(vm, value);
+            register_variable(target, &name, &Zval::Str(ZStr::new(value)), 0);
+        }
     }
 }
 
 /// `sapi_handle_post` for `application/x-www-form-urlencoded`.
 pub(crate) fn handle_post_urlencoded(vm: &mut Vm, body: &[u8], target: &mut ZArray) {
-    treat_data(vm, body, target, DataKind::String);
+    treat_data(vm, body, target, DataKind::Post);
 }
 
 /// `rfc1867_post_handler`: fill `$_POST` (plain parts) and `$_FILES` (parts
@@ -2001,7 +2014,13 @@ pub(crate) fn handle_post_multipart(
         let Some(name) = name else { continue };
         let Some(filename) = filename else {
             // a plain form field: safe_php_register_variable
-            register_variable(post, &name, &Zval::Str(ZStr::new(value.to_vec())), 0);
+            super::filter::register_form_input(
+                vm,
+                super::filter::FormSource::Post,
+                post,
+                &name,
+                Zval::Str(ZStr::from_slice(value)),
+            );
             continue;
         };
         // a file part: write the bytes out, then build the $_FILES entry; an

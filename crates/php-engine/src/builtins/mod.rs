@@ -221,6 +221,8 @@ pub struct ExtState {
     /// JsonSerializable objects inside jsonSerialize() (ZEND_GUARD JSON)
     pub json_guard: Vec<usize>,
     pub preg_last_error: i64,
+    /// Original GET, POST and Cookie inputs, independent of user superglobals.
+    pub(crate) filter_form_inputs: [Option<crate::array::ArrayHandle>; 3],
     /// mbstring's current internal encoding (MBSTRG(current_internal_encoding))
     pub mb_internal: Option<&'static mb_tables::Info>,
     /// mbstring's current language name (MBSTRG(language))
@@ -384,6 +386,7 @@ impl Default for ExtState {
             json_protect: Vec::new(),
             json_guard: Vec::new(),
             preg_last_error: 0,
+            filter_form_inputs: Default::default(),
             mb_internal: None,
             mb_language: None,
             #[cfg(feature = "ext-mbstring")]

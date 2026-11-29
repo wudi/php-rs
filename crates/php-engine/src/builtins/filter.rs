@@ -77,6 +77,13 @@ const INPUT_COOKIE: i64 = 2;
 const INPUT_ENV: i64 = 4;
 const INPUT_SERVER: i64 = 5;
 
+#[derive(Clone, Copy)]
+pub(crate) enum FormSource {
+    Post = INPUT_POST as isize,
+    Get = INPUT_GET as isize,
+    Cookie = INPUT_COOKIE as isize,
+}
+
 /// `PHP_FILTER_ID_EXISTS`
 fn id_exists(id: i64) -> bool {
     (SANITIZE_ALL..=SANITIZE_LAST).contains(&id)
@@ -1516,14 +1523,41 @@ fn filter_array_handler(
 
 // ---- the seven functions -------------------------------------------------------------------
 
-/// `php_filter_get_storage`. The storage is the SAPI's raw array, which for
-/// GET/POST/cookie is not the superglobal: `filter.default` has already
-/// rewritten that one.
+/// Register a SAPI value in both the filter extension and the superglobal.
+pub(crate) fn register_form_input(
+    vm: &mut Vm,
+    source: FormSource,
+    target: &mut ZArray,
+    name: &[u8],
+    mut value: Zval,
+) {
+    if matches!(source, FormSource::Cookie) && target.contains_key(&Key::from_bytes(name)) {
+        return;
+    }
+    if vm.extension_registry().builtin_enabled(b"filter") {
+        let raw = vm.ext.filter_form_inputs[source as usize]
+            .get_or_insert_with(|| ArrayHandle::new(ZArray::new()));
+        super::string::register_variable(ArrayHandle::make_mut(raw), name, &value, 0);
+        let filter = default_filter(vm);
+        if filter != FILTER_DEFAULT && matches!(&value, Zval::Str(s) if !s.is_empty()) {
+            let ctx = Ctx {
+                flags: default_filter_flags(vm),
+                options: None,
+            };
+            zval_filter(vm, &mut value, filter, &ctx);
+        }
+    }
+    super::string::register_variable(target, name, &value, 0);
+}
+
+/// `php_filter_get_storage`.
 fn get_storage(vm: &mut Vm, arg: i64) -> Result<Option<Zval>, ()> {
     let slot: &[u8] = match arg {
-        INPUT_GET => b"_GET",
-        INPUT_POST => b"_POST",
-        INPUT_COOKIE => b"_COOKIE",
+        INPUT_GET | INPUT_POST | INPUT_COOKIE => {
+            return Ok(vm.ext.filter_form_inputs[arg as usize]
+                .clone()
+                .map(Zval::Arr));
+        }
         INPUT_SERVER => b"_SERVER",
         INPUT_ENV => b"_ENV",
         _ => {
