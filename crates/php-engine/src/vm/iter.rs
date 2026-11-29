@@ -151,7 +151,7 @@ pub enum FeIter {
     Iter {
         obj: ZObj,
         first: bool,
-        h: IterHandle,
+        h: Option<IterHandle>,
     },
     /// Generator
     Gen {
@@ -402,8 +402,9 @@ impl Vm<'_> {
                     return;
                 }
                 if o.ce().is_subclass_of_name(b"traversable") {
+                    let native_period = crate::builtins::datetime::uses_native_period_iterator(&o);
                     // `date_object_period_get_iterator`: no by-reference iteration
-                    if by_ref && o.ce().is_subclass_of_name(b"dateperiod") {
+                    if by_ref && native_period {
                         self.throw_error(
                             "Error",
                             "An iterator cannot be used with foreach by reference",
@@ -446,7 +447,12 @@ impl Vm<'_> {
                     if crate::builtins::spl_iterators::fe_precheck(self, &o, by_ref) {
                         return;
                     }
-                    let Some(it) = self.get_iterator(&o) else {
+                    let it = if native_period {
+                        crate::builtins::datetime::native_period_iterator(self, o)
+                    } else {
+                        self.get_iterator(&o)
+                    };
+                    let Some(it) = it else {
                         return;
                     };
                     // every object iterator rejects by-reference foreach
@@ -555,7 +561,7 @@ impl Vm<'_> {
                     // then whatever rewind() allocates. SimpleXML's rewind()
                     // builds the first view, and var_dump prints handles, so
                     // the order is observable.
-                    let h = IterHandle::take();
+                    let h = (!native_period).then(IterHandle::take);
                     call_iterator_method(self, &it, b"rewind");
                     if self.exception.is_some() {
                         return;

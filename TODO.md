@@ -1071,6 +1071,23 @@ can resolve duplicate IDs and ignore detached elements. With
 after the first mutation, matching the reference. The expanded check
 covered 101 upstream PHPTs and 62 local DOM cases with no failures.
 
+### DatePeriod iterator checkpoint (2026-11-29)
+
+Native `foreach` uses one iterator handle and preserves subclass
+`getIterator()` overrides. The iterator retains its current result until
+another fetch, advancement, or rewind. Iteration returns the base date class,
+while `getStartDate()` and `getEndDate()` preserve the original start class.
+
+Against PHP 8.5.14-dev (`50207d1f5ad`), the DatePeriod group went from
+19 passed and 2 failed to 21 passed. The two fixed cases are
+`DatePeriod_serialize-004.phpt` and `bug53437_var0.phpt`. The local
+`datetime/dateperiod_iterator.php` case checks derived dates, weak references,
+method overrides, and iteration by reference through an override.
+
+Follow up on native dispatch for `yield from $period` and
+`iterator_to_array($period)`. Their dates match the reference, but
+`spl_object_id()` still differs across the two interpreters.
+
 ### Other entries from the original baseline
 
 - `tidy`, `snmp`, `ldap`, `dba`, `odbc`, `ftp`, `shmop`, `sysvmsg`,
