@@ -3653,6 +3653,11 @@ pub fn uses_native_period_iterator(o: &ZObj) -> bool {
             .is_some_and(|method| matches!(method.body, crate::func::FuncBody::Builtin(_)))
 }
 
+pub fn is_native_period_iterator(o: &ZObj) -> bool {
+    o.native(|state: &mut PeriodIterData| state.period.is_some() && state._wrapper.is_none())
+        .unwrap_or(false)
+}
+
 /// The native foreach wrapper uses a single object-store slot.
 pub fn native_period_iterator(vm: &mut Vm, period: ZObj) -> Option<ZObj> {
     let ce = class_or_none(vm, b"InternalIterator")?;

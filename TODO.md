@@ -1084,9 +1084,20 @@ Against PHP 8.5.14-dev (`50207d1f5ad`), the DatePeriod group went from
 `datetime/dateperiod_iterator.php` case checks derived dates, weak references,
 method overrides, and iteration by reference through an override.
 
-Follow up on native dispatch for `yield from $period` and
-`iterator_to_array($period)`. Their dates match the reference, but
-`spl_object_id()` still differs across the two interpreters.
+`yield from`, `iterator_to_array()`, and IteratorAggregate chains now resolve
+DatePeriod through its native iterator. The generator wrapper takes its
+object-store slot before its first resume. The local
+`datetime/dateperiod_iterator_consumers.php` checks keys, yielded dates,
+object IDs, and overrides. The upstream DatePeriod group still passes all
+21 tests. The Zend generators group stayed at 186 passed and one
+allocator-dependent failure (`gh9801.phpt`).
+
+One mixed-lifetime probe still differs. Construct a DatePeriod in a helper
+with inline DateTime and DateInterval arguments, delegate through a temporary
+generator in `foreach`, unset the last date and the period, then call
+`iterator_to_array()` on a new period. The yielded IDs agree. The collected
+IDs are `5 3 4` in PHP and `5 2 4` in php-rs. Follow up on the release
+order of the temporary generator and its iterator.
 
 ### Other entries from the original baseline
 

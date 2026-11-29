@@ -308,6 +308,7 @@ impl Vm<'_> {
                         );
                         return;
                     }
+                    let h = IterHandle::take();
                     if Self::gen_state(&o) != GenState::Created && Self::gen_mark_advanced_peek(&o)
                     {
                         self.throw_error(
@@ -330,7 +331,7 @@ impl Vm<'_> {
                         FeIter::Gen {
                             obj: o,
                             first: true,
-                            h: IterHandle::take(),
+                            h,
                         },
                     );
                     return;
@@ -402,9 +403,8 @@ impl Vm<'_> {
                     return;
                 }
                 if o.ce().is_subclass_of_name(b"traversable") {
-                    let native_period = crate::builtins::datetime::uses_native_period_iterator(&o);
                     // `date_object_period_get_iterator`: no by-reference iteration
-                    if by_ref && native_period {
+                    if by_ref && crate::builtins::datetime::uses_native_period_iterator(&o) {
                         self.throw_error(
                             "Error",
                             "An iterator cannot be used with foreach by reference",
@@ -447,12 +447,7 @@ impl Vm<'_> {
                     if crate::builtins::spl_iterators::fe_precheck(self, &o, by_ref) {
                         return;
                     }
-                    let it = if native_period {
-                        crate::builtins::datetime::native_period_iterator(self, o)
-                    } else {
-                        self.get_iterator(&o)
-                    };
-                    let Some(it) = it else {
+                    let Some(it) = self.get_iterator(&o) else {
                         return;
                     };
                     // every object iterator rejects by-reference foreach
@@ -486,6 +481,9 @@ impl Vm<'_> {
                             );
                             return;
                         }
+                        // zend_generator_get_iterator allocates before rewind
+                        // can resume the generator and create its first value.
+                        let h = IterHandle::take();
                         if Self::gen_state(&it) != GenState::Created
                             && Self::gen_mark_advanced_peek(&it)
                         {
@@ -506,7 +504,7 @@ impl Vm<'_> {
                             FeIter::Gen {
                                 obj: it,
                                 first: true,
-                                h: IterHandle::take(),
+                                h,
                             },
                         );
                         return;
@@ -561,7 +559,8 @@ impl Vm<'_> {
                     // then whatever rewind() allocates. SimpleXML's rewind()
                     // builds the first view, and var_dump prints handles, so
                     // the order is observable.
-                    let h = (!native_period).then(IterHandle::take);
+                    let h = (!crate::builtins::datetime::is_native_period_iterator(&it))
+                        .then(IterHandle::take);
                     call_iterator_method(self, &it, b"rewind");
                     if self.exception.is_some() {
                         return;
