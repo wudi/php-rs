@@ -1130,6 +1130,26 @@ The pinned `dir.phpt`, `mkdir.phpt`, `tar/dir.phpt`, `zip/dir.phpt`,
 Local cases check the diagnostic boundary, directory creation and removal,
 and preservation of archive bytes and regular file entries on failure.
 
+### PharFileInfo checkpoint (2026-11-29)
+
+`PharFileInfo` resolves its archive and entry during construction. CRC
+queries reject directories and unchecked entries, and a successful stream
+read marks an entry checked. Virtual directories reject metadata mutations.
+Entry compression uses PHP's argument checks and short-circuits when the
+entry already has the requested compression state.
+
+The original `pharfileinfo_getcrc32.phpt`, `pharfileinfo_setmetadata.phpt`,
+and `pharfileinfo_compression.phpt` now pass against PHP 8.5.14-dev.
+The local ZIP case verifies actual gzip compression and decompression,
+payload preservation, and metadata changes on explicit directories.
+
+`pharfileinfo_construct.phpt` now rejects the invalid archive. Its first
+remaining difference is the parser diagnostic for a four-byte input:
+PHP reports `truncated entry`, and php-rs reports a missing halt marker.
+The pinned reader checks for a short input before searching for that marker.
+TAR entry checksums also merit a separate comparison with the native header
+checksum used by php-src.
+
 ### Other entries from the original baseline
 
 - `tidy`, `snmp`, `ldap`, `dba`, `odbc`, `ftp`, `shmop`, `sysvmsg`,

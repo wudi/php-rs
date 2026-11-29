@@ -286,6 +286,9 @@ pub fn open(
         }
         _ => None,
     };
+    if !is_write && let Some(entry) = a.borrow_mut().find_mut(&name) {
+        entry.is_crc_checked = true;
+    }
     let stream = super::stream::PharStream {
         archive: a.clone(),
         raw,

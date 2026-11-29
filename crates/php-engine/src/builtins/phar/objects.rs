@@ -2387,11 +2387,17 @@ fn fi_get_crc32(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
-    let crc = a.borrow().find(&n).map(|e| e.crc32);
-    match crc {
-        Some(c) => Zval::Long(c as i64),
-        None => Zval::Bool(false),
+    let archive = a.borrow();
+    let entry = archive.find(&n);
+    if entry.map_or_else(|| archive.virtual_dirs.contains(&n), |entry| entry.is_dir) {
+        throw_bad(vm, "Phar entry is a directory, does not have a CRC");
+        return Zval::Null;
     }
+    if let Some(entry) = entry.filter(|entry| entry.is_crc_checked) {
+        return Zval::Long(i64::from(entry.crc32));
+    }
+    throw_bad(vm, "Phar entry was not CRC checked");
+    Zval::Null
 }
 
 fn fi_is_crc_checked(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
@@ -2416,8 +2422,20 @@ fn fi_is_compressed(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let flags = a.borrow().find(&n).map(|e| e.flags).unwrap_or(0);
     if has_arg(args, 0) && !arg(args, 0).is_null() {
-        let want = crate::vm::ops::to_long(&arg(args, 0)) as u32;
-        return Zval::Bool(flags & PHAR_ENT_COMPRESSION_MASK == (want & PHAR_ENT_COMPRESSION_MASK));
+        let method = crate::vm::ops::to_long(&arg(args, 0));
+        return match method {
+            9021976 => Zval::Bool(flags & PHAR_ENT_COMPRESSION_MASK != 0),
+            method if method == i64::from(PHAR_ENT_COMPRESSED_GZ) => {
+                Zval::Bool(flags & PHAR_ENT_COMPRESSED_GZ != 0)
+            }
+            method if method == i64::from(PHAR_ENT_COMPRESSED_BZ2) => {
+                Zval::Bool(flags & PHAR_ENT_COMPRESSED_BZ2 != 0)
+            }
+            _ => {
+                throw_bad(vm, "Unknown compression type specified");
+                Zval::Null
+            }
+        };
     }
     Zval::Bool(flags & PHAR_ENT_COMPRESSION_MASK != PHAR_ENT_COMPRESSED_NONE)
 }
@@ -2452,7 +2470,17 @@ fn fi_set_metadata(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     if readonly(vm) && !a.borrow().is_data {
-        throw_unexpected(vm, "Cannot set metadata, phar is read-only");
+        throw_bad(
+            vm,
+            "Write operations disabled by the php.ini setting phar.readonly",
+        );
+        return Zval::Null;
+    }
+    if a.borrow().find(&n).is_none() {
+        throw_bad(
+            vm,
+            "Phar entry is a temporary directory (not an actual entry in the archive), cannot set metadata",
+        );
         return Zval::Null;
     }
     let v = arg(args, 0);
@@ -2473,14 +2501,27 @@ fn fi_del_metadata(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     if readonly(vm) && !a.borrow().is_data {
-        throw_unexpected(vm, "Cannot delete metadata, phar is read-only");
+        throw_bad(
+            vm,
+            "Write operations disabled by the php.ini setting phar.readonly",
+        );
         return Zval::Null;
     }
-    if let Some(e) = a.borrow_mut().find_mut(&n) {
-        e.metadata = None;
-        e.is_modified = true;
+    {
+        let mut archive = a.borrow_mut();
+        let Some(entry) = archive.find_mut(&n) else {
+            throw_bad(
+                vm,
+                "Phar entry is a temporary directory (not an actual entry in the archive), cannot delete metadata",
+            );
+            return Zval::Null;
+        };
+        if entry.metadata.take().is_none() {
+            return Zval::Bool(true);
+        }
+        entry.is_modified = true;
+        archive.is_modified = true;
     }
-    a.borrow_mut().is_modified = true;
     do_flush(vm, &a);
     Zval::Bool(true)
 }
@@ -2515,28 +2556,37 @@ fn fi_compress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let method = crate::vm::ops::to_long(&arg(args, 0));
-    if readonly(vm) && !a.borrow().is_data {
-        throw_bad(vm, "Phar is readonly, cannot change compression");
-        return Zval::Null;
-    }
-    if a.borrow().is_tar {
-        throw_bad(
-            vm,
-            "Cannot compress with Gzip compression, tar archives cannot compress individual files, use compress() to compress the whole archive",
-        );
-        return Zval::Null;
-    }
+    let current = {
+        let archive = a.borrow();
+        let entry = archive.find(&n);
+        if archive.is_tar && entry.is_some() {
+            throw_bad(
+                vm,
+                "Cannot compress with Gzip compression, not possible with tar-based phar archives",
+            );
+            return Zval::Null;
+        }
+        if entry.map_or_else(|| archive.virtual_dirs.contains(&n), |entry| entry.is_dir) {
+            throw_bad(vm, "Phar entry is a directory, cannot set compression");
+            return Zval::Null;
+        }
+        if readonly(vm) && !archive.is_data {
+            throw_bad(vm, "Phar is readonly, cannot change compression");
+            return Zval::Null;
+        }
+        entry.map_or(0, Entry::compression)
+    };
     let flags = match method {
         x if x == PHAR_ENT_COMPRESSED_GZ as i64 => PHAR_ENT_COMPRESSED_GZ,
         x if x == PHAR_ENT_COMPRESSED_BZ2 as i64 => PHAR_ENT_COMPRESSED_BZ2,
         _ => {
-            throw_bad(
-                vm,
-                "Unknown compression specified, please pass one of Phar::GZ or Phar::BZ2",
-            );
+            throw_bad(vm, "Unknown compression type specified");
             return Zval::Null;
         }
     };
+    if current == flags {
+        return Zval::Bool(true);
+    }
     let missing = match flags {
         PHAR_ENT_COMPRESSED_GZ if !super::zlib_loaded(vm) => {
             Some("Cannot compress with gzip compression, zlib extension is not enabled")
@@ -2548,12 +2598,6 @@ fn fi_compress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     if let Some(message) = missing {
         throw_bad(vm, message);
-        return Zval::Null;
-    }
-    if let Some(e) = a.borrow_mut().find_mut(&n)
-        && e.is_dir
-    {
-        throw_bad(vm, "Cannot compress directory, no file to compress");
         return Zval::Null;
     }
     if let Err(m) = set_entry_compression(&a, &n, Some(flags)) {
@@ -2568,15 +2612,34 @@ fn fi_decompress(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
-    if readonly(vm) && !a.borrow().is_data {
-        throw_bad(vm, "Phar is readonly, cannot change compression");
-        return Zval::Null;
-    }
-    if let Some(e) = a.borrow_mut().find_mut(&n)
-        && e.is_dir
     {
-        throw_bad(vm, "Cannot compress directory, no file to decompress");
-        return Zval::Null;
+        let archive = a.borrow();
+        let entry = archive.find(&n);
+        if entry.map_or_else(|| archive.virtual_dirs.contains(&n), |entry| entry.is_dir) {
+            throw_bad(vm, "Phar entry is a directory, cannot set compression");
+            return Zval::Null;
+        }
+        let compression = entry.map_or(0, Entry::compression);
+        if compression == 0 {
+            return Zval::Bool(true);
+        }
+        if readonly(vm) && !archive.is_data {
+            throw_bad(vm, "Phar is readonly, cannot decompress");
+            return Zval::Null;
+        }
+        let unavailable = match compression {
+            PHAR_ENT_COMPRESSED_GZ if !super::zlib_loaded(vm) => {
+                Some("Cannot decompress Gzip-compressed file, zlib extension is not enabled")
+            }
+            PHAR_ENT_COMPRESSED_BZ2 if !super::bz2_loaded(vm) => {
+                Some("Cannot decompress Bzip2-compressed file, bz2 extension is not enabled")
+            }
+            _ => None,
+        };
+        if let Some(message) = unavailable {
+            throw_bad(vm, message);
+            return Zval::Null;
+        }
     }
     if let Err(m) = set_entry_compression(&a, &n, None) {
         throw_phar(vm, m);
@@ -2619,6 +2682,61 @@ fn fi_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if path.contains(&0) {
         vm.value_error(
             "PharFileInfo::__construct(): Argument #1 ($filename) must not contain any null bytes",
+        );
+        return Zval::Null;
+    }
+    if this_name(vm).is_some() {
+        throw_bad(vm, "Cannot call constructor twice");
+        return Zval::Null;
+    }
+    let parsed = path
+        .starts_with(b"phar://")
+        .then(|| pstream::split_url(vm, &path))
+        .flatten();
+    let Some((arch, entry)) = parsed else {
+        vm.throw_error(
+            "RuntimeException",
+            format!(
+                "'{}' is not a valid phar archive URL (must have at least phar://filename.phar)",
+                e(&path)
+            ),
+        );
+        return Zval::Null;
+    };
+    let a = match pstream::archive_for(vm, &arch) {
+        Ok(a) => a,
+        Err(reason) => {
+            vm.throw_error(
+                "RuntimeException",
+                format!("Cannot open phar file '{}': {reason}", e(&path)),
+            );
+            return Zval::Null;
+        }
+    };
+    let name = entry.strip_prefix(b"/").unwrap_or(&entry);
+    if path_is_magic_phar(name) {
+        vm.throw_error(
+            "RuntimeException",
+            format!(
+                "Cannot access phar file entry '{}' in archive '{}', phar error: cannot directly access magic \".phar\" directory or files within it",
+                e(&entry),
+                e(&arch)
+            ),
+        );
+        return Zval::Null;
+    }
+    let exists = {
+        let ar = a.borrow();
+        ar.find(name).is_some() || ar.virtual_dirs.contains(name)
+    };
+    if !exists {
+        vm.throw_error(
+            "RuntimeException",
+            format!(
+                "Cannot access phar file entry '{}' in archive '{}'",
+                e(&entry),
+                e(&arch)
+            ),
         );
         return Zval::Null;
     }
