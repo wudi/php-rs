@@ -172,6 +172,10 @@ pub fn demand_string(request: usize) -> bool {
     }
     demand(request)
 }
+
+pub(crate) fn demand_string_bytes(length: usize) -> bool {
+    demand_string(length.saturating_add(ZEND_OVERHEAD))
+}
 /// Lowering the limit below the live real heap fails.
 pub fn set_limit(value: usize) -> bool {
     #[cfg(all(test, feature = "heap-accounting-shadow"))]

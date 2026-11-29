@@ -1200,13 +1200,16 @@ impl<'a> Parser<'a> {
             return None;
         }
         let len = len as usize;
-        let s: Vec<u8> = if !big {
-            let s = self.buf[cur..cur + len].to_vec();
-            cur += len;
-            s
-        } else {
+        let payload_start = cur;
+        let bytes = if big {
+            if crate::mem::overflow_pending() || crate::mem::demand_string_bytes(len) {
+                return None;
+            }
             let end = cur + maxlen as usize;
-            let mut out = Vec::with_capacity(len);
+            let mut out = ByteBuffer::with_capacity(len);
+            if crate::mem::overflow_pending() {
+                return None;
+            }
             for _ in 0..len {
                 if cur >= end {
                     return None;
@@ -1230,7 +1233,10 @@ impl<'a> Parser<'a> {
                 }
                 cur += 1;
             }
-            out
+            Some(out)
+        } else {
+            cur += len;
+            None
         };
         if self.at(cur) != b'"' {
             *p = cur;
@@ -1241,16 +1247,22 @@ impl<'a> Parser<'a> {
             return None;
         }
         *p = cur + 2;
-        if big {
+        let s = if let Some(bytes) = bytes {
+            let s = ZStr::from_buffer(bytes);
+            if crate::mem::overflow_pending() {
+                return None;
+            }
             vm.deprecated("unserialize(): Unserializing the 'S' format is deprecated");
-        }
-        // `zend_string_finit_fast` interns one-byte strings; the deprecated
-        // `S:` form allocates with `unserialize_str` instead
-        Some(Zval::Str(if big {
-            ZStr::new(s)
+            s
         } else {
-            ZStr::finit_fast(s)
-        }))
+            // zend_string_finit_fast reuses permanent empty and byte strings.
+            match &self.buf[payload_start..cur] {
+                [] => ZStr::interned_empty(),
+                [byte] => ZStr::one_byte(*byte),
+                plain => ZStr::try_from_slice(plain)?,
+            }
+        };
+        Some(Zval::Str(s))
     }
 
     fn depth_enter(&self, vm: &mut Vm) -> bool {
@@ -1564,11 +1576,17 @@ impl<'a> Parser<'a> {
     }
 
     /// Class lookup for O:/C: (allowed_classes, autoload, callback).
-    fn lookup_class(&self, vm: &mut Vm, name: &[u8]) -> Result<(Rc<ClassEntry>, bool), ()> {
-        let lc = name.to_ascii_lowercase();
+    fn lookup_class(&self, vm: &mut Vm, name: &ZStr) -> Result<(Rc<ClassEntry>, bool), ()> {
+        let lc = if name.iter().any(u8::is_ascii_uppercase) {
+            let mut lc = ZStr::try_from_slice(name).ok_or(())?;
+            lc.make_mut().make_ascii_lowercase();
+            lc
+        } else {
+            name.clone()
+        };
         let allowed = match &self.st.borrow().allowed {
             None => true,
-            Some(set) => !set.is_empty() && set.contains(&lc),
+            Some(set) => set.contains(lc.as_bytes()),
         };
         if !allowed {
             if !valid_class_name(name) {
@@ -1576,7 +1594,7 @@ impl<'a> Parser<'a> {
             }
             return Ok((vm.find_class_noload(INCOMPLETE_CLASS).unwrap(), true));
         }
-        if let Some(ce) = vm.classes.get(lc.as_slice()).cloned() {
+        if let Some(ce) = vm.classes.get(lc.as_bytes()).cloned() {
             if ce.flags & cflags::ANON == 0 {
                 return Ok((ce, false));
             }
@@ -1587,6 +1605,7 @@ impl<'a> Parser<'a> {
         vm.ext.serialize_lock += 1;
         let ce = vm.find_class(name);
         vm.ext.serialize_lock -= 1;
+        drop(lc);
         if vm.exception.is_some() {
             return Err(());
         }
@@ -1604,7 +1623,7 @@ impl<'a> Parser<'a> {
         vm.ext.serialize_lock += 1;
         let cbv = Zval::Str(cb.clone());
         if vm.is_callable(&cbv, None) {
-            let _ = vm.call_value(&cbv, vec![Zval::Str(ZStr::from_slice(name))]);
+            let _ = vm.call_value(&cbv, vec![Zval::Str(name.clone())]);
         } else if vm.exception.is_none() {
             // the error handler or autoloader may have thrown during resolution;
             // let that pending exception win instead of chaining a second error
@@ -1663,7 +1682,10 @@ impl<'a> Parser<'a> {
         if name[0] == 0 || name[0] == b'\\' {
             return false;
         }
-        let (ce, incomplete) = match self.lookup_class(vm, name) {
+        let Some(name) = ZStr::try_from_slice(name) else {
+            return false;
+        };
+        let (ce, incomplete) = match self.lookup_class(vm, &name) {
             Ok(x) => x,
             Err(()) => return false,
         };
@@ -1716,10 +1738,15 @@ impl<'a> Parser<'a> {
         let Some(o) = vm.instantiate(&ce) else {
             return false;
         };
+        if crate::mem::overflow_pending() {
+            return false;
+        }
         rval.set(Zval::Obj(o.clone()));
         self.st.borrow_mut().created.insert(o.as_ptr() as usize);
         if incomplete {
             store_class_name(&o, name);
+        } else {
+            drop(name);
         }
         self.object_common(vm, p, &o, elements, has_unserialize)
     }
@@ -2075,13 +2102,10 @@ fn deref_cell(v: &Zval) -> Zval {
 }
 
 /// `php_store_class_name`.
-fn store_class_name(o: &ZObj, name: &[u8]) {
+fn store_class_name(o: &ZObj, name: ZStr) {
     let mut d = o.dyn_props.borrow_mut();
     let d = d.get_or_insert_with(|| BoxArray::new(ZArray::new()));
-    d.set(
-        Key::Str(ZStr::from_slice(MAGIC_MEMBER)),
-        Zval::Str(ZStr::from_slice(name)),
-    );
+    d.set(Key::Str(ZStr::from_slice(MAGIC_MEMBER)), Zval::Str(name));
 }
 
 /// `php_unserialize_with_options`.
@@ -2187,7 +2211,7 @@ pub fn unserialize_with_options(
         for e in st.borrow_mut().entries[orig_len..].iter_mut() {
             *e = None;
         }
-        if vm.exception.is_none() {
+        if vm.exception.is_none() && !crate::mem::overflow_pending() {
             vm.warn(format!(
                 "{fname}(): Error at offset {p} of {} bytes",
                 buf.len()

@@ -157,6 +157,13 @@ impl ZStr {
     pub fn from_slice(b: &[u8]) -> ZStr {
         Self::from_buffer(ByteBuffer::from_slice(b))
     }
+    pub(crate) fn try_from_slice(bytes: &[u8]) -> Option<Self> {
+        if crate::mem::overflow_pending() || crate::mem::demand_string_bytes(bytes.len()) {
+            return None;
+        }
+        let string = Self::from_slice(bytes);
+        (!crate::mem::overflow_pending()).then_some(string)
+    }
     pub fn empty() -> ZStr {
         thread_local!(static EMPTY: ZStr = ZStr::with_flags(Vec::new(), true, false));
         EMPTY.with(|e| e.clone())
