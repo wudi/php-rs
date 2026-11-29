@@ -10,6 +10,7 @@ use pcre2_sys::*;
 
 use super::{arg, has_arg};
 use crate::array::{FastIndexMap, Key, ZArray};
+use crate::byte_buffer::ByteBuffer;
 use crate::func::BuiltinFn;
 use crate::vm::Vm;
 use crate::vm::ops::to_long;
@@ -1071,6 +1072,23 @@ enum Repl<'a> {
     Func(&'a crate::vm::Call, i64),
 }
 
+fn append_replacement(out: &mut ByteBuffer, piece: &[u8], replacement: &[u8]) -> Option<()> {
+    let required = out.len() + piece.len() + replacement.len();
+    if required >= out.capacity() {
+        let capacity = required.saturating_mul(2);
+        if out.capacity() == 0 && crate::mem::demand_string_bytes(capacity) {
+            return None;
+        }
+        out.reserve_exact(capacity - out.len());
+        if crate::mem::overflow_pending() {
+            return None;
+        }
+    }
+    out.extend_from_slice(piece);
+    out.extend_from_slice(replacement);
+    Some(())
+}
+
 /// `php_pcre_replace_impl` / `php_pcre_replace_func_impl`. None on error.
 fn replace_impl(
     vm: &mut Vm,
@@ -1092,7 +1110,7 @@ fn replace_impl(
     vm.ext.preg_last_error = PHP_PCRE_NO_ERROR;
     let mut m = Matcher::new(vm, pce, s);
     let options = if pce.utf() { 0 } else { PCRE2_NO_UTF_CHECK };
-    let mut result: Option<Vec<u8>> = None;
+    let mut result: Option<ByteBuffer> = None;
     let mut start_offset: usize = 0;
     let mut last_end: usize = 0;
     let mut count = m.first(0, options);
@@ -1119,12 +1137,11 @@ fn replace_impl(
                 let piece_bytes = &s[piece..ov[0].max(piece)];
                 match repl {
                     Repl::Str(r) if literal_replacement => {
-                        let out = result.get_or_insert_with(Vec::new);
-                        out.extend_from_slice(piece_bytes);
-                        out.extend_from_slice(r);
+                        let out = result.get_or_insert_with(ByteBuffer::new);
+                        append_replacement(out, piece_bytes, r)?;
                     }
                     Repl::Str(r) => {
-                        let out = result.get_or_insert_with(Vec::new);
+                        let out = result.get_or_insert_with(ByteBuffer::new);
                         out.extend_from_slice(piece_bytes);
                         let mut w = 0;
                         let mut walk_last = 0u8;
@@ -1132,7 +1149,7 @@ fn replace_impl(
                             let c = r[w];
                             if c == b'\\' || c == b'$' {
                                 if walk_last == b'\\' {
-                                    out.pop();
+                                    out.truncate(out.len().saturating_sub(1));
                                     out.push(c);
                                     w += 1;
                                     walk_last = 0;
@@ -1178,9 +1195,8 @@ fn replace_impl(
                         };
                         match r {
                             Some(st) if vm.exception.is_none() => {
-                                let out = result.get_or_insert_with(Vec::new);
-                                out.extend_from_slice(piece_bytes);
-                                out.extend_from_slice(&st);
+                                let out = result.get_or_insert_with(ByteBuffer::new);
+                                append_replacement(out, piece_bytes, &st)?;
                             }
                             _ => {
                                 handle_exec_error(vm, count);
@@ -1189,6 +1205,9 @@ fn replace_impl(
                         }
                     }
                 };
+                if crate::mem::overflow_pending() {
+                    return None;
+                }
                 limit -= 1;
                 start_offset = ov[1];
                 last_end = ov[1];
@@ -1221,7 +1240,11 @@ fn replace_impl(
                 None => Some(subject.clone()),
                 Some(mut r) => {
                     r.extend_from_slice(&s[last_end..]);
-                    Some(ZStr::new(r))
+                    if crate::mem::overflow_pending() {
+                        return None;
+                    }
+                    r.shrink_to_fit();
+                    Some(ZStr::from_buffer(r))
                 }
             };
         }
