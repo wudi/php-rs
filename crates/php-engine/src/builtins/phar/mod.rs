@@ -683,6 +683,8 @@ fn corrupt(fname: &[u8], why: &str) -> String {
     )
 }
 
+const PHAR_HALT_MARKER: &[u8] = b"__HALT_COMPILER();";
+
 /// `phar_open_from_fp`'s scan for `__HALT_COMPILER();`, then
 /// `phar_parse_pharfile`. `fname` is the expanded archive name.
 pub fn parse(
@@ -691,6 +693,9 @@ pub fn parse(
     alias: Option<&[u8]>,
     capabilities: Capabilities,
 ) -> Result<Archive, String> {
+    if all.len() < PHAR_HALT_MARKER.len() {
+        return Err(map_corrupt(fname, "truncated entry"));
+    }
     // the whole-file compression wrappers are peeled first
     if all.starts_with(&[0x1f, 0x8b, 0x08]) || all.starts_with(b"BZh") {
         let gzip = all[0] == 0x1f;
@@ -721,7 +726,9 @@ pub fn parse(
             })?
         };
         // the wrapper hides the container: detect it again on the raw bytes
-        let mut a = if raw.starts_with(b"PK\x03\x04") {
+        let mut a = if raw.len() < PHAR_HALT_MARKER.len() {
+            return Err(map_corrupt(fname, "truncated entry"));
+        } else if raw.starts_with(b"PK\x03\x04") {
             zipfmt::parse_zipfile(&raw, fname, alias, capabilities)?
         } else if raw.len() >= 512 && tar::is_tar(&raw, fname) {
             tar::parse_tarfile(&raw, fname, alias)?
@@ -754,15 +761,26 @@ fn parse_uncompressed(
     alias: Option<&[u8]>,
     capabilities: Capabilities,
 ) -> Result<Archive, String> {
-    const TOKEN: &[u8] = b"__HALT_COMPILER();";
-    let Some(pos) = find_ci(all, TOKEN) else {
-        return Err(map_corrupt(fname, "__HALT_COMPILER(); not found"));
-    };
-    // phar_open_from_fp adds the match's position within the read window
-    // (which starts `tokenlen` bytes into the buffer), so this is the offset
-    // just after the token
-    let halt_offset = pos + TOKEN.len();
-    parse_pharfile(all, fname, alias, halt_offset, capabilities)
+    const READ_SIZE: usize = 1024;
+    let marker_len = PHAR_HALT_MARKER.len();
+    let mut offset = 0usize;
+    loop {
+        let end = (offset + READ_SIZE).min(all.len());
+        let read_len = end - offset;
+        if read_len < marker_len {
+            return Err(map_corrupt(fname, "truncated entry"));
+        }
+        // phar_open_from_fp carries one marker's worth of overlap from
+        // the previous read so a marker can straddle the read boundary.
+        let start = offset.saturating_sub(marker_len);
+        if let Some(pos) = find_ci(&all[start..end], PHAR_HALT_MARKER) {
+            return parse_pharfile(all, fname, alias, start + pos + marker_len, capabilities);
+        }
+        if read_len < READ_SIZE {
+            return Err(map_corrupt(fname, "__HALT_COMPILER(); not found"));
+        }
+        offset = end;
+    }
 }
 
 /// `php_memnistr`.
