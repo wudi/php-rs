@@ -1099,6 +1099,18 @@ generator in `foreach`, unset the last date and the period, then call
 IDs are `5 3 4` in PHP and `5 2 4` in php-rs. Follow up on the release
 order of the temporary generator and its iterator.
 
+### GD and PDO SQLite checkpoint (2026-11-29)
+
+`imagetruecolortopalette()` accepts the inclusive range 1 through
+`INT_MAX` and reports the same argument error as the reference.
+PDO SQLite scalar and aggregate callbacks receive the full signed 64-bit
+INTEGER value, including `PHP_INT_MIN` and `PHP_INT_MAX`.
+
+The GD palette conversion and PDO SQLite callback PHPT group went from
+11 passed and 3 failed to 14 passed against PHP 8.5.14-dev (`50207d1f5ad`).
+The local cases cover actual image conversion at the upper bound and
+round trips through bound parameters, scalar functions, and aggregates.
+
 ### Other entries from the original baseline
 
 - `tidy`, `snmp`, `ldap`, `dba`, `odbc`, `ftp`, `shmop`, `sysvmsg`,

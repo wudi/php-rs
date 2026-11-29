@@ -982,8 +982,7 @@ unsafe fn value_to_zval(v: *mut ffi::sqlite3_value) -> Zval {
     }
     unsafe {
         match ffi::sqlite3_value_type(v) {
-            // do_callback uses the 32-bit accessor (sqlite_driver.c:406)
-            ffi::SQLITE_INTEGER => Zval::Long(ffi::sqlite3_value_int(v) as i64),
+            ffi::SQLITE_INTEGER => Zval::Long(ffi::sqlite3_value_int64(v)),
             ffi::SQLITE_FLOAT => Zval::Double(ffi::sqlite3_value_double(v)),
             ffi::SQLITE_NULL => Zval::Null,
             _ => {
