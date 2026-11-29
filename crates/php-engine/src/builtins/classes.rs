@@ -413,6 +413,126 @@ fn resolve_handler(
     None
 }
 
+fn stub_class_declaration(lc: &[u8]) -> Option<crate::compile::ClassDeclRef> {
+    let src = stubs::class_stub(lc)?;
+    let mut code = b"<?php ".to_vec();
+    code.extend_from_slice(src.as_bytes());
+    let prog = match php_parser::parse(&code) {
+        Ok(p) => p,
+        Err(e) => {
+            if std::env::var("PHPRS_DEBUG").is_ok() {
+                eprintln!(
+                    "stub parse error for {}: {} line {}",
+                    String::from_utf8_lossy(lc),
+                    e.message,
+                    e.line
+                );
+            }
+            return None;
+        }
+    };
+    let env = crate::vm::StubEnv;
+    let (cf, _) = match crate::compile::compile(&env, &prog, b"", &code, false, true) {
+        Ok(x) => x,
+        Err(e) => {
+            if std::env::var("PHPRS_DEBUG").is_ok() {
+                eprintln!(
+                    "stub compile error for {}: {} line {}",
+                    String::from_utf8_lossy(lc),
+                    e.msg,
+                    e.line
+                );
+            }
+            return None;
+        }
+    };
+    cf.classes
+        .into_iter()
+        .next()
+        .or_else(|| cf.main.classes.first().cloned())
+}
+
+/// Inspect builtin declarations without adding any classes to the request.
+pub(crate) fn inherited_methods(
+    registry: &super::extensions::ExtensionRegistry,
+    linked: impl Fn(&[u8]) -> Option<Rc<ClassEntry>>,
+    class: &[u8],
+    names: &[&[u8]],
+) -> Vec<Option<FuncRef>> {
+    fn fill(
+        registry: &super::extensions::ExtensionRegistry,
+        linked: &impl Fn(&[u8]) -> Option<Rc<ClassEntry>>,
+        class: &[u8],
+        names: &[&[u8]],
+        methods: &mut [Option<FuncRef>],
+        visited: &mut std::collections::HashSet<Vec<u8>>,
+    ) {
+        if methods.iter().all(Option::is_some) || !visited.insert(class.to_vec()) {
+            return;
+        }
+        if let Some(ce) = linked(class) {
+            for (&name, result) in names.iter().zip(methods) {
+                if result.is_none() {
+                    *result = ce
+                        .methods
+                        .get(name.to_ascii_lowercase().as_slice())
+                        .cloned();
+                }
+            }
+            return;
+        }
+        let declaration = if let Some(definition) = registry.class_definition(class) {
+            crate::extension::declarations::compile_class(definition).ok()
+        } else if !registry.symbol_available(class) {
+            None
+        } else if let Some(alias) = stubs::class_alias(class) {
+            fill(registry, linked, alias.as_bytes(), names, methods, visited);
+            return;
+        } else {
+            stub_class_declaration(class)
+        };
+        let Some(declaration) = declaration else {
+            return;
+        };
+        for (&name, result) in names.iter().zip(methods.iter_mut()) {
+            if result.is_none() {
+                *result = declaration
+                    .methods
+                    .iter()
+                    .find(|m| m.name.eq_ignore_ascii_case(name))
+                    .cloned();
+            }
+        }
+        for ancestor in declaration
+            .traits
+            .iter()
+            .chain(&declaration.parent)
+            .chain(&declaration.interfaces)
+        {
+            fill(
+                registry,
+                linked,
+                ancestor.to_ascii_lowercase().as_bytes(),
+                names,
+                methods,
+                visited,
+            );
+        }
+    }
+
+    let _metadata = crate::mem::pause();
+    let mut methods = vec![None; names.len()];
+    fill(
+        registry,
+        &linked,
+        class,
+        names,
+        &mut methods,
+        &mut Default::default(),
+    );
+    methods
+}
+
 /// Compile and declare a builtin class from its stub.
 pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     if let Some(definition) = vm.extension_registry().class_definition(lc) {
@@ -456,44 +576,7 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         vm.classes.insert(ZStr::from_slice(lc), ce.clone());
         return Some(ce);
     }
-    let src = stubs::class_stub(lc)?;
-    let mut code = b"<?php ".to_vec();
-    code.extend_from_slice(src.as_bytes());
-    let prog = match php_parser::parse(&code) {
-        Ok(p) => p,
-        Err(e) => {
-            if std::env::var("PHPRS_DEBUG").is_ok() {
-                eprintln!(
-                    "stub parse error for {}: {} line {}",
-                    String::from_utf8_lossy(lc),
-                    e.message,
-                    e.line
-                );
-            }
-            return None;
-        }
-    };
-    let env = crate::vm::StubEnv;
-    let _ = &vm;
-    let (cf, _) = match crate::compile::compile(&env, &prog, b"", &code, false, true) {
-        Ok(x) => x,
-        Err(e) => {
-            if std::env::var("PHPRS_DEBUG").is_ok() {
-                eprintln!(
-                    "stub compile error for {}: {} line {}",
-                    String::from_utf8_lossy(lc),
-                    e.msg,
-                    e.line
-                );
-            }
-            return None;
-        }
-    };
-    let decl = cf
-        .classes
-        .into_iter()
-        .next()
-        .or_else(|| cf.main.classes.first().cloned())?;
+    let decl = stub_class_declaration(lc)?;
     let mut d = (*decl).clone();
     d.flags |= cflags::INTERNAL;
     if lc == b"pdo" {

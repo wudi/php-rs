@@ -16,7 +16,9 @@ use php_ast::retained::{Footprint, Measure, retained_bytes};
 use serde::{Deserialize, Serialize};
 
 use crate::compile::{CResult, CompileEnv, CompiledFile, template::Template};
+use crate::func::{Func, FuncRef, acc};
 use crate::opcode::{OpArray, Opcode, Operand};
+use crate::types::{TypeClass, TypeDecl};
 use crate::zval::{ZStr, Zval};
 
 /// Execution shape of a compiled file's top-level `main` op array.
@@ -177,6 +179,9 @@ impl CompileEnv for PrecompileEnv<'_> {
                 && (crate::builtins::stubs::class_stub(lcname).is_some()
                     || crate::builtins::stubs::class_alias(lcname).is_some()))
     }
+    fn inherited_methods(&self, class: &[u8], names: &[&[u8]]) -> Vec<Option<FuncRef>> {
+        crate::builtins::classes::inherited_methods(&self.ctx.extensions, |_| None, class, names)
+    }
     fn function_exists(&self, lcname: &[u8]) -> bool {
         self.ctx.builtin_fns.contains(lcname)
     }
@@ -236,6 +241,63 @@ impl Scalar {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum TypeMemberRead {
+    Name(Vec<u8>),
+    Intersection(Vec<Vec<u8>>),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct TypeRead {
+    mask: u32,
+    members: Vec<TypeMemberRead>,
+}
+
+impl From<&TypeDecl> for TypeRead {
+    fn from(ty: &TypeDecl) -> Self {
+        Self {
+            mask: ty.mask,
+            members: ty
+                .classes
+                .iter()
+                .map(|member| match member {
+                    TypeClass::Name(n) => TypeMemberRead::Name(n.to_vec()),
+                    TypeClass::Inter(ns) => {
+                        TypeMemberRead::Intersection(ns.iter().map(|n| n.to_vec()).collect())
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct MethodRead {
+    flags: u32,
+    required: u32,
+    variadic: bool,
+    returns_ref: bool,
+    params: Vec<(Option<TypeRead>, bool)>,
+    return_type: Option<TypeRead>,
+}
+
+impl From<&Func> for MethodRead {
+    fn from(method: &Func) -> Self {
+        Self {
+            flags: method.flags & (acc::PRIVATE | acc::CTOR | acc::ABSTRACT),
+            required: method.required,
+            variadic: method.is_variadic(),
+            returns_ref: method.returns_ref(),
+            params: method
+                .params
+                .iter()
+                .map(|p| (p.ty.as_ref().map(TypeRead::from), p.by_ref))
+                .collect(),
+            return_type: method.ret_type.as_ref().map(TypeRead::from),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Read {
     Class(Vec<u8>, bool),
     Function(Vec<u8>, bool),
@@ -244,6 +306,7 @@ enum Read {
     Constant(Vec<u8>, Option<Scalar>),
     Stub(bool),
     Multibyte(bool),
+    InheritedMethods(Vec<u8>, Vec<Vec<u8>>, Vec<Option<MethodRead>>),
 }
 
 impl Read {
@@ -264,6 +327,13 @@ impl Read {
             },
             Self::Stub(v) => env.is_stub() == *v,
             Self::Multibyte(v) => env.multibyte() == *v,
+            Self::InheritedMethods(class, names, expected) => {
+                let names: Vec<_> = names.iter().map(Vec::as_slice).collect();
+                env.inherited_methods(class, &names)
+                    .iter()
+                    .map(|f| f.as_deref().map(MethodRead::from))
+                    .eq(expected.iter().cloned())
+            }
         }
     }
 }
@@ -288,6 +358,20 @@ impl CompileEnv for Recorder<'_> {
         let v = self.env.class_exists(n);
         self.record(|| Read::Class(n.to_vec(), v));
         v
+    }
+    fn inherited_methods(&self, class: &[u8], names: &[&[u8]]) -> Vec<Option<FuncRef>> {
+        let methods = self.env.inherited_methods(class, names);
+        self.record(|| {
+            Read::InheritedMethods(
+                class.to_vec(),
+                names.iter().map(|n| n.to_vec()).collect(),
+                methods
+                    .iter()
+                    .map(|f| f.as_deref().map(MethodRead::from))
+                    .collect(),
+            )
+        });
+        methods
     }
     fn function_exists(&self, n: &[u8]) -> bool {
         let v = self.env.function_exists(n);
@@ -413,7 +497,34 @@ impl Measure for Read {
                 name.measure(heap);
                 value.measure(heap);
             }
+            Self::InheritedMethods(class, names, methods) => {
+                class.measure(heap);
+                names.measure(heap);
+                methods.measure(heap);
+            }
             Self::Stub(_) | Self::Multibyte(_) => {}
+        }
+    }
+}
+
+impl Measure for MethodRead {
+    fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
+        self.params.measure(heap);
+        self.return_type.measure(heap);
+    }
+}
+
+impl Measure for TypeRead {
+    fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
+        self.members.measure(heap);
+    }
+}
+
+impl Measure for TypeMemberRead {
+    fn measure<'tree>(&'tree self, heap: &mut Footprint<'tree>) {
+        match self {
+            Self::Name(name) => name.measure(heap),
+            Self::Intersection(names) => names.measure(heap),
         }
     }
 }
@@ -734,6 +845,60 @@ mod tests {
                 .iter()
                 .any(|op| op.code == crate::opcode::Opcode::TypeCheck)
         );
+    }
+
+    #[test]
+    fn inherited_signature_is_a_compile_dependency() {
+        struct ParentEnv(RefCell<FuncRef>);
+        impl CompileEnv for ParentEnv {
+            fn class_exists(&self, name: &[u8]) -> bool {
+                matches!(name, b"parenttype" | b"knownresult")
+            }
+            fn function_exists(&self, _: &[u8]) -> bool {
+                false
+            }
+            fn inherited_methods(&self, class: &[u8], names: &[&[u8]]) -> Vec<Option<FuncRef>> {
+                assert_eq!(class, b"parenttype");
+                assert_eq!(names, [b"method"]);
+                vec![Some(self.0.borrow().clone())]
+            }
+        }
+        let parent_method = |src: &[u8]| {
+            let ast = php_parser::parse(src).unwrap();
+            let (file, _) =
+                crate::compile::compile(&Env::default(), &ast, b"parent.php", src, false, false)
+                    .unwrap();
+            file.classes[0].methods[0].clone()
+        };
+        let env = ParentEnv(RefCell::new(parent_method(
+            b"<?php class ParentType { function method(): mixed {} }",
+        )));
+        let name = b"cache-inherited-signature.php";
+        let source = b"<?php class ChildType extends ParentType { function method(): Missing {} }";
+        let (early, _) = run(&env, name, source, false).unwrap();
+        let entry = lookup(name, source, false).unwrap();
+        assert_eq!(early.classes.len(), 1);
+        run(&env, name, source, false).unwrap();
+        assert!(Arc::ptr_eq(&entry, &lookup(name, source, false).unwrap()));
+
+        env.0.replace(parent_method(
+            b"<?php class ParentType { function method(): KnownResult {} }",
+        ));
+        let (deferred, _) = run(&env, name, source, false).unwrap();
+        assert!(deferred.classes.is_empty());
+        assert!(
+            deferred
+                .main
+                .ops
+                .iter()
+                .any(|op| op.code == Opcode::DeclareClass)
+        );
+        assert!(!Arc::ptr_eq(&entry, &lookup(name, source, false).unwrap()));
+        env.0.replace(parent_method(
+            b"<?php class ParentType { function method(): MISSING|Other {} }",
+        ));
+        let (early, _) = run(&env, name, source, false).unwrap();
+        assert_eq!(early.classes.len(), 1);
     }
 
     #[test]

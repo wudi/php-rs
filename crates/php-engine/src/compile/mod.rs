@@ -50,6 +50,10 @@ pub type CResult<T> = Result<T, CompileError>;
 pub trait CompileEnv {
     /// Is a class with this (lowercased) name already declared?
     fn class_exists(&self, lcname: &[u8]) -> bool;
+    /// Parent prototypes needed for early inheritance checks, in lookup order.
+    fn inherited_methods(&self, _class: &[u8], names: &[&[u8]]) -> Vec<Option<FuncRef>> {
+        vec![None; names.len()]
+    }
     /// Is a function with this lowercased name already declared?
     fn function_exists(&self, lcname: &[u8]) -> bool;
     /// Only internal functions may use dedicated VM builtin opcodes. A disabled

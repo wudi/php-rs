@@ -749,6 +749,14 @@ impl crate::compile::CompileEnv for Env<'_> {
         self.vm.classes.contains_key(lcname)
             || crate::builtins::classes::is_builtin_class(self.vm, lcname)
     }
+    fn inherited_methods(&self, class: &[u8], names: &[&[u8]]) -> Vec<Option<FuncRef>> {
+        crate::builtins::classes::inherited_methods(
+            self.vm.extension_registry(),
+            |name| self.vm.classes.get(name).cloned(),
+            class,
+            names,
+        )
+    }
     fn function_exists(&self, lcname: &[u8]) -> bool {
         self.vm.functions.contains_key(lcname)
             || self.vm.builtin_fns.contains_key(lcname)
