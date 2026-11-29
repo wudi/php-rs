@@ -1163,9 +1163,9 @@ archives in a fresh process, including buffering, stream flush and stub
 replacement, then reopens the result.
 
 The three upstream TAR conversion cases `phar_convert_phar{2,3,4}.phpt`
-now pass. `phar_decompress.phpt` still differs when an extension is supplied
-to `decompress()`: it is the first argument, while the shared compression
-handler reads it from the second slot.
+and `phar_decompress.phpt` now pass. `decompress()` reads its optional
+extension from the first argument and reports a decompression error for
+ZIP archives. All 18 local Phar cases matched output and exit status.
 
 ### Other entries from the original baseline
 

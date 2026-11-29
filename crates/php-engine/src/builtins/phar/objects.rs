@@ -1470,10 +1470,12 @@ fn whole_archive_compression(vm: &mut Vm, args: &mut CallArgs, compress: bool) -
         return Zval::Null;
     }
     if a.borrow().is_zip {
-        throw_unexpected(
-            vm,
-            "Cannot compress zip-based archives with whole-archive compression",
-        );
+        let message = if compress {
+            "Cannot compress zip-based archives with whole-archive compression"
+        } else {
+            "Cannot decompress zip-based archives with whole-archive compression"
+        };
+        throw_unexpected(vm, message);
         return Zval::Null;
     }
     let mut flags = 0u32;
@@ -1492,8 +1494,9 @@ fn whole_archive_compression(vm: &mut Vm, args: &mut CallArgs, compress: bool) -
             }
         };
     }
-    let ext = if has_arg(args, 1) && !arg(args, 1).is_null() {
-        Some(bytes(vm, args, 1))
+    let extension_arg = usize::from(compress);
+    let ext = if has_arg(args, extension_arg) && !arg(args, extension_arg).is_null() {
+        Some(bytes(vm, args, extension_arg))
     } else {
         None
     };
