@@ -305,18 +305,21 @@ impl ArrayBody {
         // storage, while preserving nNextFreeElement. Keep iterator metadata
         // separate from that new buffer's capacity/lifetime.
         let empty = self.n_live == 0;
+        let entries = self.data.iter().map(|b| Bucket {
+            key: ArraySlot::new(b.key.clone()),
+            val: if b.val.is_hole() {
+                ArraySlot::hole()
+            } else {
+                ArraySlot::new(dup_bucket_val(source, &b.val))
+            },
+        });
         ArrayBody {
             data: if empty {
                 OwnedVec::new()
+            } else if self.is_packed() {
+                OwnedVec::from_packed_iter(self.bucket_capacity(), entries)
             } else {
-                OwnedVec::from_exact_iter(self.data.iter().map(|b| Bucket {
-                    key: ArraySlot::new(b.key.clone()),
-                    val: if b.val.is_hole() {
-                        ArraySlot::hole()
-                    } else {
-                        ArraySlot::new(dup_bucket_val(source, &b.val))
-                    },
-                }))
+                OwnedVec::from_exact_iter(entries)
             },
             index: if empty { None } else { self.index.clone() },
             n_live: self.n_live,
@@ -551,8 +554,10 @@ impl ArrayBody {
 
     pub fn with_capacity(n: usize) -> ArrayBody {
         let mut a = ArrayBody::new();
-        a.data = OwnedVec::with_capacity(n);
-        a.set_bucket_capacity(n.max(8));
+        a.set_bucket_capacity(n);
+        if n != 0 {
+            a.data = OwnedVec::with_packed_capacity(a.bucket_capacity());
+        }
         a
     }
 
@@ -562,16 +567,33 @@ impl ArrayBody {
     }
 
     fn from_values(vals: impl ExactSizeIterator<Item = Zval>) -> ArrayBody {
+        Self::from_packed_values(0, vals)
+    }
+
+    fn from_packed_values(
+        start: usize,
+        mut vals: impl ExactSizeIterator<Item = Zval>,
+    ) -> ArrayBody {
         let n = vals.len();
-        let data = OwnedVec::from_exact_iter(vals.enumerate().map(|(i, v)| Bucket {
-            key: ArraySlot::new(Key::Int(i as i64)),
-            val: ArraySlot::new(v),
-        }));
+        let used = start + n;
+        let capacity_shift = Self::capacity_shift(used);
+        let capacity = if used == 0 { 0 } else { 1 << capacity_shift };
+        let data = OwnedVec::from_packed_iter(
+            capacity,
+            (0..used).map(|i| Bucket {
+                key: ArraySlot::new(Key::Int(i as i64)),
+                val: if i < start {
+                    ArraySlot::hole()
+                } else {
+                    ArraySlot::new(vals.next().expect("packed value"))
+                },
+            }),
+        );
         ArrayBody {
             data,
             index: None,
             n_live: n as u32,
-            next_free: n as i64,
+            next_free: used as i64,
             next_free_present: n > 0,
             ip: 0,
             generation: 0,
@@ -584,9 +606,7 @@ impl ArrayBody {
             splice_map: CursorMap::default(),
             copy_src: None,
             bucket_storage: None,
-            storage_flags: Cell::new(
-                (Self::capacity_shift(n.max(8)) << 1) | if n > 0 { 0x80 } else { 0 },
-            ),
+            storage_flags: Cell::new((capacity_shift << 1) | if n > 0 { 0x80 } else { 0 }),
         }
     }
 
@@ -613,6 +633,14 @@ impl ArrayBody {
         if required > self.bucket_capacity() {
             self.bucket_storage = None;
             self.set_bucket_capacity(required);
+        }
+        if self.is_packed() {
+            let capacity = self.bucket_capacity();
+            if self.data.capacity() == 0 {
+                self.data = OwnedVec::with_packed_capacity(capacity);
+            } else if capacity > self.data.capacity() {
+                self.data.reserve_exact(capacity - self.data.len());
+            }
         }
     }
 
@@ -744,12 +772,16 @@ impl ArrayBody {
     /// HashTable stays the same object, only bucket positions move, so a
     /// foreach cursor relocates instead of restarting (Zend/zend_hash.c:3250).
     pub fn inherit_identity(&mut self, old: &ArrayBody, reuse_buffer: bool) {
-        if reuse_buffer && self.is_packed() == old.is_packed() {
-            self.bucket_storage = old.bucket_storage.clone();
+        if self.is_packed() && self.data.capacity() != 0 {
+            self.grow_bucket_capacity(old.bucket_capacity());
         } else {
-            self.bucket_storage = None;
+            self.set_bucket_capacity(old.bucket_capacity());
         }
-        self.set_bucket_capacity(old.bucket_capacity());
+        self.bucket_storage = if reuse_buffer && self.is_packed() == old.is_packed() {
+            old.bucket_storage.clone()
+        } else {
+            None
+        };
         self.iter_id = old.iter_id;
         self.generation = old.generation.wrapping_add(1);
         self.foreach_offset = old.foreach_offset;
@@ -967,6 +999,13 @@ impl ArrayBody {
                 None => self.data.len() as u32,
             };
         }
+        if self.data.is_packed_buffer() {
+            // Conversion replaces Zend's packed allocation with mixed
+            // buckets. Allocate before releasing the source buffer.
+            let mut mixed = OwnedVec::with_capacity(self.data.capacity());
+            mixed.extend_owned(std::mem::take(&mut self.data));
+            self.data = mixed;
+        }
         let mut ix = HashIndex::with_capacity(self.data.len().max(8));
         for (p, b) in self.data.iter().enumerate() {
             ix.insert_unique(hash_key(&b.key), p as u32, |_| 0);
@@ -995,6 +1034,17 @@ impl ArrayBody {
             return;
         }
         let ip = self.ip as usize;
+        if self.is_packed() {
+            // Reuse the packed allocation and preserve the position of the
+            // first live bucket at or after the old internal pointer.
+            self.ip = self.data[..ip.min(self.data.len())]
+                .iter()
+                .filter(|b| !b.val.is_undef())
+                .count() as u32;
+            self.data.retain(|b| !b.val.is_undef());
+            self.generation = self.generation.wrapping_add(1);
+            return;
+        }
         let mut new_ip = None;
         let mut out = OwnedVec::with_capacity(self.n_live as usize);
         for (p, b) in std::mem::take(&mut self.data).into_iter().enumerate() {

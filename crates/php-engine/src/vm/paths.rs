@@ -1734,6 +1734,9 @@ impl Vm<'_> {
                 return;
             }
         }
+        // The offset and RHS have been evaluated. Release the guard before
+        // writing so a uniquely owned string can be changed in place.
+        drop(held_str);
         // `zend_handle_fetch_obj_flags`' FETCH_DIM_WRITE: a NULL/false/undef
         // container is promoted to an array, which a typed property (or a
         // reference held by one) may forbid

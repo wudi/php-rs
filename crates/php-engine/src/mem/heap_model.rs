@@ -287,7 +287,10 @@ impl Model {
                 }
             };
         }
-        if request > MAX_SMALL && CHUNK > self.values[LIMIT_I].saturating_sub(self.real_usage()) {
+        if request > MAX_SMALL
+            && pages_for(request) > self.values[FREE_PAGES_I]
+            && CHUNK > self.values[LIMIT_I].saturating_sub(self.real_usage())
+        {
             self.record_overflow(CHUNK);
             return true;
         }

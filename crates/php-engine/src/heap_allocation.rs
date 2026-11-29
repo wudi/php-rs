@@ -130,16 +130,22 @@ impl BufferAllocation {
         }
     }
     pub(crate) fn new() -> Self {
-        Self::new_kind(crate::mem::next_is_raw())
+        Self::new_kind(if crate::mem::next_is_raw() { 3 } else { 2 })
     }
     pub(crate) fn new_raw() -> Self {
-        Self::new_kind(true)
+        Self::new_kind(3)
     }
-    fn new_kind(raw: bool) -> Self {
+    pub(crate) fn new_packed_buckets() -> Self {
+        Self::new_kind(4)
+    }
+    pub(crate) fn is_packed_buckets(&self) -> bool {
+        self.state & 255 == 4
+    }
+    fn new_kind(kind: u64) -> Self {
         let state = if crate::mem::accounting_paused() {
             1
         } else {
-            (epoch() << 8) | if raw { 3 } else { 2 }
+            (epoch() << 8) | kind
         };
         Self {
             state,
@@ -147,7 +153,11 @@ impl BufferAllocation {
         }
     }
     pub(crate) fn physical_scope(&self) -> crate::mem::OwnedAllocationScope {
-        crate::mem::owned_allocation_kind_scope(self.state > 1, self.state & 255 == 3)
+        if self.is_packed_buckets() {
+            crate::mem::owned_packed_bucket_scope()
+        } else {
+            crate::mem::owned_allocation_kind_scope(self.state > 1, self.state & 255 == 3)
+        }
     }
     fn active(&self) -> bool {
         self.state > 1 && self.state >> 8 == epoch()
@@ -166,7 +176,16 @@ impl BufferAllocation {
         if !self.active() || old_size == new_size {
             return;
         }
-        let raw = self.state & 255 == 3;
+        let kind = self.state & 255;
+        let raw = kind == 3 || kind == 4;
+        let (old_size, new_size) = if kind == 4 {
+            // Rust retains the key slot for safe borrows even though Zend's
+            // packed allocation stores just each zval and two hash slots.
+            let request = |bytes| if bytes == 0 { 0 } else { bytes / 2 + 8 };
+            (request(old_size), request(new_size))
+        } else {
+            (old_size, new_size)
+        };
         if old_size == 0 {
             crate::mem::note_alloc_kind(new_size, raw, new);
         } else if new_size == 0 {

@@ -284,9 +284,10 @@ fn lint_and_parse_errors_start_and_close_the_request_once() {
 #[test]
 fn startup_allocations_remain_charged_after_compilation() {
     fn start(vm: &mut Vm) {
+        let bytes = php_engine::byte_buffer::ByteBuffer::repeat(b"x", 1_000_000);
         vm.extension_state(b"log")
             .unwrap()
-            .retain(Zval::Str(ZStr::new(vec![b'x'; 1_000_000])))
+            .retain(Zval::Str(ZStr::from_buffer(bytes)))
             .unwrap();
     }
     let _request = RequestGuard::begin();

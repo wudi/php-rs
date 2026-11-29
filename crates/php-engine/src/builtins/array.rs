@@ -664,13 +664,6 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::arr(out);
     }
     let n = arrays.iter().map(|a| a.len()).max().unwrap_or(0);
-    // array.c:5255: ZVAL_COPY keeps a reference, so the row does too
-    let lists = OwnedRows::from_exact_iter(
-        arrays
-            .iter()
-            .map(|a| a.map_entries_owned(|_, value| value.clone())),
-    );
-    let mut out = ZArray::new();
     let call = if cb.is_null() {
         None
     } else {
@@ -680,14 +673,40 @@ fn array_map(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             None => return Zval::Null,
         }
     };
-    for i in 0..n {
-        let row = lists.copy_padded_column(i);
+    if n != 0 && crate::mem::demand_raw(table_request(n as u64, true)) {
+        return Zval::Null;
+    }
+    let mut out = ZArray::with_capacity(n);
+    let mut positions = OwnedVec::from_exact_iter(std::iter::repeat_n(0, arrays.len()));
+    for _ in 0..n {
+        if crate::mem::overflow_pending() {
+            return Zval::Null;
+        }
+        // The input handles keep the tables alive across callbacks. Read the
+        // next live value in each table, retaining PHP references in the row.
+        let row = arrays.iter().zip(&mut positions).map(|(array, position)| {
+            let current = array.valid_pos(*position);
+            array
+                .query_entry_at(current, |_, value| {
+                    *position = current + 1;
+                    value.clone()
+                })
+                .unwrap_or_else(|| {
+                    *position = current;
+                    Zval::Null
+                })
+        });
         match &call {
             None => {
-                out.push(Zval::arr(ZArray::from_owned_list(row)));
+                let mut values = ZArray::with_capacity(arrays.len());
+                for value in row {
+                    values.push(value);
+                }
+                out.push(Zval::arr(values));
             }
             Some(c) => {
-                let Some(r) = vm.invoke_call_values(clone_call(c), row) else {
+                let Some(r) = vm.invoke_call_values(clone_call(c), OwnedVec::from_exact_iter(row))
+                else {
                     return Zval::Null;
                 };
                 out.push(r);
@@ -1303,10 +1322,13 @@ fn array_fill(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // `array_finit_size_packed`/`_mixed` request the whole bucket array before
     // storing anything (zend_hash.c:152/179), so a limit smaller than that one
     // request aborts on entry instead of after millions of inserts.
-    if crate::mem::demand(table_request(size as u64, packed)) {
+    if crate::mem::demand_raw(table_request(size as u64, packed)) {
         return Zval::Null;
     }
     let v = arg(args, 2);
+    if packed {
+        return Zval::arr(ZArray::filled_packed(start as usize, n as usize, v));
+    }
     let mut out = ZArray::new();
     for i in 0..n {
         out.set(Key::Int(start + i), v.clone());
@@ -1383,15 +1405,29 @@ fn array_chunk(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     let preserve = has_arg(args, 2) && truthy(&arg(args, 2));
-    let mut out = ZArray::new();
+    if a.is_empty() {
+        return Zval::new_arr();
+    }
+    let size = (size as usize).min(a.len());
+    let count = a.len().div_ceil(size);
+    if crate::mem::demand_raw(table_request(count as u64, true)) {
+        return Zval::Null;
+    }
+    let mut out = ZArray::with_capacity(count);
     let mut cur = ZArray::new();
     for (k, v) in a.iter() {
+        if cur.is_empty() {
+            if crate::mem::overflow_pending() {
+                return Zval::Null;
+            }
+            cur = ZArray::with_capacity(size);
+        }
         if preserve {
             cur.set(k.clone(), v.clone());
         } else {
             cur.push(v.clone());
         }
-        if cur.len() as i64 == size {
+        if cur.len() == size {
             out.push(Zval::arr(std::mem::take(&mut cur)));
         }
     }

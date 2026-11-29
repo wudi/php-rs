@@ -245,6 +245,13 @@ pub(crate) fn owned_header_scope(owned: bool, request: usize) -> OwnedAllocation
     scope
 }
 
+pub(crate) fn owned_packed_bucket_scope() -> OwnedAllocationScope {
+    let scope = owned_allocation_kind_scope(true, true);
+    #[cfg(test)]
+    allocation_observer::observe_packed_buckets();
+    scope
+}
+
 /// The first soft trip, with the file/line and limit captured when it
 /// happened (`EG(delayed_oom)`: Zend stores the error in the heap, then an
 /// interrupt reports it after the allocating opcode has finished).

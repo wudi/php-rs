@@ -86,6 +86,13 @@ impl<T> OwnedVec<T> {
     }
 
     fn track<R>(&mut self, operation: impl FnOnce(&mut Vec<T>) -> R) -> R {
+        if self.bytes() == 0 {
+            self.allocation = BufferAllocation::new();
+        }
+        self.track_allocation(operation)
+    }
+
+    fn track_allocation<R>(&mut self, operation: impl FnOnce(&mut Vec<T>) -> R) -> R {
         struct Update<'a, T> {
             owner: &'a mut OwnedVec<T>,
             pointer: usize,
@@ -102,9 +109,6 @@ impl<T> OwnedVec<T> {
             }
         }
         let bytes = self.bytes();
-        if bytes == 0 {
-            self.allocation = BufferAllocation::new();
-        }
         let _physical = if bytes == 0 {
             self.allocation.physical_scope()
         } else {
@@ -220,6 +224,36 @@ impl<T> OwnedVec<T> {
         Self::reusable_as::<U>();
         let (values, lease) = self.into_parts();
         Self::reused(values.into_iter().map(map).collect(), lease)
+    }
+}
+
+impl OwnedVec<crate::array::Bucket> {
+    pub(crate) fn is_packed_buffer(&self) -> bool {
+        self.allocation.is_packed_buckets()
+    }
+
+    pub(crate) fn with_packed_capacity(capacity: usize) -> Self {
+        if capacity == 0 {
+            return Self::new();
+        }
+        let mut buckets = Self {
+            values: Vec::new(),
+            allocation: BufferAllocation::new_packed_buckets(),
+        };
+        buckets.track_allocation(|values| values.reserve_exact(capacity));
+        buckets
+    }
+
+    pub(crate) fn from_packed_iter(
+        capacity: usize,
+        iter: impl ExactSizeIterator<Item = crate::array::Bucket>,
+    ) -> Self {
+        debug_assert!(capacity >= iter.len());
+        let mut buckets = Self::with_packed_capacity(capacity);
+        if capacity != 0 {
+            buckets.track(|values| values.extend(iter));
+        }
+        buckets
     }
 }
 
@@ -491,27 +525,6 @@ impl<T> OwnedRows<T> {
             owner: Some(owner),
         };
         operation(restore.owner.as_mut().unwrap())
-    }
-}
-
-impl OwnedRows<crate::zval::Zval> {
-    pub(crate) fn copy_padded_column(&self, column: usize) -> OwnedVec<crate::zval::Zval> {
-        let allocation = BufferAllocation::new();
-        let values: Vec<_> = {
-            // Slice/map preallocates the buffer before projection. Copying
-            // existing Zval handles and inserting Null do not allocate.
-            let _physical = allocation.physical_scope();
-            self.iter()
-                .map(|row| row.get(column).cloned().unwrap_or(crate::zval::Zval::Null))
-                .collect()
-        };
-        allocation.changed(
-            0,
-            0,
-            values.as_ptr() as usize,
-            values.capacity() * size_of::<crate::zval::Zval>(),
-        );
-        OwnedVec { values, allocation }
     }
 }
 
