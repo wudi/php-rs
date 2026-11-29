@@ -12,7 +12,7 @@ use super::pcre::Pce;
 use super::{BuiltinClass, arg, has_arg, this_obj};
 use crate::array::{Key, ZArray};
 use crate::class::{ClassEntry, class_by_id};
-use crate::object::{Extra, IterHandle, ZObj};
+use crate::object::{Extra, IterHandle, ZObj, oflags};
 use crate::vm::Vm;
 use crate::vm::ops::{to_long, truthy};
 use crate::zval::{ZStr, Zval};
@@ -38,7 +38,6 @@ const REGIT_MODE_MAX: i64 = 5;
 
 const RIT_SELF_FIRST: i64 = 1;
 const RIT_CHILD_FIRST: i64 = 2;
-const RIT_CATCH_GET_CHILD: i64 = CIT_CATCH_GET_CHILD;
 
 const RTIT_BYPASS_CURRENT: i64 = 4;
 const RTIT_BYPASS_KEY: i64 = 8;
@@ -890,6 +889,21 @@ fn limit_get_position(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 
 // ---- CachingIterator ------------------------------------------------------------------------
 
+fn iterator_interrupted(vm: &Vm) -> bool {
+    vm.exception.is_some() || vm.exiting || vm.bailout
+}
+
+/// `spl_can_catch_exception`: preserve request and fiber exits.
+fn can_catch_child_exception(vm: &Vm, flags: i64) -> bool {
+    flags & CIT_CATCH_GET_CHILD != 0
+        && !vm.exiting
+        && !vm.bailout
+        && vm
+            .exception
+            .as_ref()
+            .is_some_and(|ex| ex.flags() & oflags::GRACEFUL_EXIT == 0)
+}
+
 /// `spl_caching_it_next`.
 fn caching_next(vm: &mut Vm, this: &ZObj) {
     let more = with_dit(this, |d| dit_fetch(vm, d, true)).unwrap_or(false);
@@ -919,16 +933,16 @@ fn caching_next(vm: &mut Vm, this: &ZObj) {
         let inner = with_dit(this, |d| inner_of(d)).flatten();
         if let Some((io, ice)) = inner {
             let has = call_inner(vm, &io, &ice, b"haschildren");
-            if vm.exception.is_some() {
-                if flags & CIT_CATCH_GET_CHILD != 0 {
+            if iterator_interrupted(vm) {
+                if can_catch_child_exception(vm, flags) {
                     vm.exception = None;
                 } else {
                     return;
                 }
             } else if has.is_some_and(|v| truthy(&v)) {
                 let children = call_inner(vm, &io, &ice, b"getchildren");
-                if vm.exception.is_some() {
-                    if flags & CIT_CATCH_GET_CHILD != 0 {
+                if iterator_interrupted(vm) {
+                    if can_catch_child_exception(vm, flags) {
                         vm.exception = None;
                     } else {
                         return;
@@ -938,8 +952,8 @@ fn caching_next(vm: &mut Vm, this: &ZObj) {
                         return;
                     };
                     let n = make_child(vm, &ce, vec![children, Zval::Long(flags & CIT_PUBLIC)]);
-                    if vm.exception.is_some() {
-                        if flags & CIT_CATCH_GET_CHILD != 0 {
+                    if iterator_interrupted(vm) {
+                        if can_catch_child_exception(vm, flags) {
                             vm.exception = None;
                         } else {
                             return;
@@ -1875,8 +1889,8 @@ fn cur_level(o: &ZObj) -> i32 {
     with_rii(o, |r| r.level).unwrap_or(0)
 }
 
-fn catch_child(o: &ZObj) -> bool {
-    with_rii(o, |r| r.flags).unwrap_or(0) & RIT_CATCH_GET_CHILD != 0
+fn catch_child(vm: &Vm, o: &ZObj) -> bool {
+    can_catch_child_exception(vm, with_rii(o, |r| r.flags).unwrap_or(0))
 }
 
 /// `spl_recursive_it_valid_ex`.
@@ -1908,7 +1922,7 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
     if !sub_ready(vm, o) {
         return;
     }
-    'outer: while vm.exception.is_none() {
+    'outer: while !iterator_interrupted(vm) {
         let Some(state) = cur_state(o) else { return };
         match state {
             RS_NEXT | RS_START | RS_TEST => {
@@ -1916,8 +1930,8 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                     if let Some(io) = with_rii(o, |r| sub_at(r, r.level)).flatten() {
                         call_own(vm, &io, b"next");
                     }
-                    if vm.exception.is_some() {
-                        if !catch_child(o) {
+                    if iterator_interrupted(vm) {
+                        if !catch_child(vm, o) {
                             return;
                         }
                         vm.exception = None;
@@ -1959,8 +1973,8 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                         let end_children = with_rii(o, |r| r.hook(b"endchildren")).unwrap();
                         if end_children {
                             call_hook(vm, o, b"endchildren");
-                            if vm.exception.is_some() {
-                                if !catch_child(o) {
+                            if iterator_interrupted(vm) {
+                                if !catch_child(vm, o) {
                                     return;
                                 }
                                 vm.exception = None;
@@ -2006,8 +2020,8 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                 } else {
                     call_sub(vm, o, b"haschildren")
                 };
-                if vm.exception.is_some() {
-                    if !catch_child(o) {
+                if iterator_interrupted(vm) {
+                    if !catch_child(vm, o) {
                         set_state(o, RS_NEXT);
                         return;
                     }
@@ -2036,8 +2050,8 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                     call_hook(vm, o, b"nextelement");
                 }
                 set_state(o, RS_NEXT);
-                if vm.exception.is_some() {
-                    if !catch_child(o) {
+                if iterator_interrupted(vm) {
+                    if !catch_child(vm, o) {
                         return;
                     }
                     vm.exception = None;
@@ -2066,8 +2080,8 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                 } else {
                     call_sub(vm, o, b"getchildren")
                 };
-                if vm.exception.is_some() {
-                    if !catch_child(o) {
+                if iterator_interrupted(vm) {
+                    if !catch_child(vm, o) {
                         return;
                     }
                     vm.exception = None;
@@ -2107,8 +2121,8 @@ fn rii_move_forward(vm: &mut Vm, o: &ZObj) {
                 call_own(vm, &child, b"rewind");
                 if with_rii(o, |r| r.hook(b"beginchildren")).unwrap() {
                     call_hook(vm, o, b"beginchildren");
-                    if vm.exception.is_some() {
-                        if !catch_child(o) {
+                    if iterator_interrupted(vm) {
+                        if !catch_child(vm, o) {
                             return;
                         }
                         vm.exception = None;
@@ -2135,7 +2149,7 @@ fn rii_rewind_ex(vm: &mut Vm, o: &ZObj) {
             }
             r.level -= 1;
         });
-        if vm.exception.is_none() && end_children {
+        if !iterator_interrupted(vm) && end_children {
             call_hook(vm, o, b"endchildren");
         }
     }
@@ -2144,7 +2158,7 @@ fn rii_rewind_ex(vm: &mut Vm, o: &ZObj) {
         call_own(vm, &io, b"rewind");
     }
     let (begin, in_iter) = with_rii(o, |r| (r.hook(b"beginiteration"), r.in_iteration)).unwrap();
-    if vm.exception.is_none() && begin && !in_iter {
+    if !iterator_interrupted(vm) && begin && !in_iter {
         call_hook(vm, o, b"beginiteration");
     }
     with_rii(o, |r| r.in_iteration = true);
