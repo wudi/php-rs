@@ -1609,7 +1609,7 @@ pub fn split_fname(
     state: &PharState,
     filename: &[u8],
     executable: i32,
-    for_create: bool,
+    for_create: i32,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     let fname = if filename.len() >= 7 && filename[..7].eq_ignore_ascii_case(b"phar://") {
         &filename[7..]
@@ -1619,7 +1619,7 @@ pub fn split_fname(
     if fname.contains(&0) || fname.is_empty() {
         return None;
     }
-    let info = detect_ext(state, fname, executable, for_create as i32, false);
+    let info = detect_ext(state, fname, executable, for_create, false);
     // `ext_len == -1` means an alias matched: the whole string is the archive
     let (arch_len, ext_start) = if info.ok {
         (

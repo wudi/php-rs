@@ -1119,11 +1119,16 @@ checks the exact key and recognizes virtual directories when the info class
 extends `PharFileInfo`. `getContent()` reports the entry and archive names
 when called on an explicit or virtual directory.
 
-Three pinned tests now pass: `tar/dir.phpt`, `zip/dir.phpt`, and
-`phar_oo_getcontents.phpt`. Native `dir.phpt` advances through the lookup
-and directory operations to a separate discrepancy in the warning for
-`mkdir()` on a truncated archive. Compare URL parsing and archive-opening
-error propagation in the stream wrapper before changing the warning format.
+Native manifest parsing distinguishes a truncated stub end from an
+incomplete manifest length. The directory wrapper reports archive-opening
+errors directly. `rmdir()` checks that an entry exists and is an empty
+directory before changing the archive. `addEmptyDir()` accepts an existing
+directory and normalizes a leading or trailing slash.
+
+The pinned `dir.phpt`, `mkdir.phpt`, `tar/dir.phpt`, `zip/dir.phpt`,
+`phar_oo_getcontents.phpt`, `005.phpt`, and `006.phpt` all pass.
+Local cases check the diagnostic boundary, directory creation and removal,
+and preservation of archive bytes and regular file entries on failure.
 
 ### Other entries from the original baseline
 

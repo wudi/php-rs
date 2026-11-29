@@ -139,7 +139,7 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // `phar_split_fname`: the archive part, for RecursiveDirectoryIterator
     vm.ext.phar.cwd = vm.cwd.as_bytes().to_vec();
     let (arch, entry, split) =
-        match super::split_fname(&vm.ext.phar, &fname, if is_data { 0 } else { 1 }, true) {
+        match super::split_fname(&vm.ext.phar, &fname, if is_data { 0 } else { 1 }, 1) {
             Some((a, e)) => (a, e, true),
             None => (fname.clone(), b"/".to_vec(), false),
         };
@@ -359,7 +359,7 @@ fn unlink_archive(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let (file, _) = vm.current_location();
     if file.as_bytes().starts_with(b"phar://")
-        && let Some((arch, _)) = super::split_fname(&vm.ext.phar, file.as_bytes(), 2, false)
+        && let Some((arch, _)) = super::split_fname(&vm.ext.phar, file.as_bytes(), 2, 0)
         && arch == a.borrow().fname
     {
         throw_phar(
@@ -1145,22 +1145,51 @@ fn add_empty_dir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         throw_bad(vm, "Cannot create a directory in magic \".phar\" directory");
         return Zval::Null;
     }
+    let entry_name = name.strip_prefix(b"/").unwrap_or(&name);
+    let entry_name = entry_name.strip_suffix(b"/").unwrap_or(entry_name);
     {
         let mut ar = a.borrow_mut();
-        if ar.find(&name).is_some() {
-            drop(ar);
-            throw_phar(
+        let error = if readonly(vm) && !ar.is_data {
+            Some(format!(
+                "phar error: file \"{}\" in phar \"{}\" cannot be opened for writing, disabled by ini setting",
+                e(&name),
+                e(&ar.fname)
+            ))
+        } else if entry_name.is_empty() {
+            Some(format!(
+                "phar error: file \"\" in phar \"{}\" must not be empty",
+                e(&ar.fname)
+            ))
+        } else if let Err(reason) = path_check(entry_name) {
+            Some(format!(
+                "phar error: invalid path \"{}\" contains {reason}",
+                e(entry_name)
+            ))
+        } else if ar.find(entry_name).is_some_and(|entry| !entry.is_dir) {
+            Some(format!(
+                "phar error: unable to add new entry \"{}\" to phar \"{}\"",
+                e(entry_name),
+                e(&ar.fname)
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = error {
+            throw_bad(
                 vm,
                 format!(
-                    "Unable to add newly converted phar \"{}\" to the list of phars",
+                    "Directory {} does not exist and cannot be created: {reason}",
                     e(&name)
                 ),
             );
             return Zval::Null;
         }
-        ar.add_virtual_dirs(&name);
+        if ar.find(entry_name).is_some() || ar.virtual_dirs.contains(entry_name) {
+            return Zval::Null;
+        }
+        ar.add_virtual_dirs(entry_name);
         ar.manifest.push(Entry {
-            filename: name.clone(),
+            filename: entry_name.to_vec(),
             is_dir: true,
             flags: super::PHAR_ENT_PERM_DEF_DIR,
             is_crc_checked: true,

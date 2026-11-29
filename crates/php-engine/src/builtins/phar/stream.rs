@@ -34,7 +34,7 @@ pub fn parse_url(vm: &mut Vm, url: &[u8], mode: &[u8], quiet: bool) -> Result<Ph
     }
     let for_create = if mode.first() == Some(&b'w') { 2 } else { 0 };
     vm.ext.phar.cwd = vm.cwd.as_bytes().to_vec();
-    let split = super::split_fname(&vm.ext.phar, url, 2, for_create == 2);
+    let split = super::split_fname(&vm.ext.phar, url, 2, for_create);
     let Some((arch, entry)) = split else {
         // the two distinct messages phar_split_fname's caller picks between
         if let Some(host) = host_only(url) {
@@ -79,6 +79,17 @@ pub fn archive_for(vm: &mut Vm, arch: &[u8]) -> Result<Rc<RefCell<Archive>>, Str
         return Ok(a);
     }
     super::open_from_filename(vm, arch, None)
+}
+
+fn archive_for_write(vm: &mut Vm, arch: &[u8]) -> Result<Rc<RefCell<Archive>>, String> {
+    if let Some(archive) = vm.ext.phar.get(arch) {
+        return Ok(archive);
+    }
+    let absolute = fs::abs_path(vm, arch);
+    if fs::check_open_basedir(vm, &absolute) || !crate::sandbox::check_fs(vm, &absolute, true) {
+        return Err("Operation not permitted".to_owned());
+    }
+    super::open_or_create(vm, &absolute, None, false, true)
 }
 
 /// `phar_get_entry_data`: the entry under `path` (no leading slash).
@@ -655,36 +666,76 @@ pub fn unlink(vm: &mut Vm, url: &[u8]) -> Result<(), String> {
 
 /// `phar_wrapper_mkdir`.
 pub fn mkdir(vm: &mut Vm, url: &[u8]) -> Result<(), String> {
-    let parsed = parse_url(vm, url, b"w", false)?;
-    let path = parsed
-        .path
-        .strip_prefix(b"/")
-        .unwrap_or(&parsed.path)
-        .to_vec();
-    let a = archive_for(vm, &parsed.arch)?;
-    if readonly(vm) && !a.borrow().is_data {
+    vm.ext.phar.cwd = vm.cwd.as_bytes().to_vec();
+    let Some((arch, _)) = super::split_fname(&vm.ext.phar, url, 2, 2) else {
+        return Err(format!(
+            "phar error: cannot create directory \"{}\", no phar archive specified",
+            String::from_utf8_lossy(url)
+        ));
+    };
+    if readonly(vm)
+        && !vm
+            .ext
+            .phar
+            .get(&arch)
+            .is_some_and(|archive| archive.borrow().is_data)
+    {
         return Err(format!(
             "phar error: cannot create directory \"{}\", write operations disabled",
             String::from_utf8_lossy(url)
         ));
     }
+    let existing = archive_for(vm, &arch).ok();
+    let parsed = parse_url(vm, url, b"w", false)?;
+    if existing
+        .as_ref()
+        .is_some_and(|archive| archive.borrow().is_data)
+    {
+        return Err(format!(
+            "Cannot create phar '{}', file extension (or combination) not recognised or the directory does not exist",
+            String::from_utf8_lossy(&parsed.arch)
+        ));
+    }
+    let path = parsed.path.strip_prefix(b"/").unwrap_or(&parsed.path);
+    let name = String::from_utf8_lossy(path);
+    let arch = String::from_utf8_lossy(&parsed.arch);
+    let error = |reason: &str| {
+        format!("phar error: cannot create directory \"{name}\" in phar \"{arch}\", {reason}")
+    };
+    if path.is_empty() {
+        return Err(error("phar error: invalid path \"\" must not be empty"));
+    }
+    if path_is_magic_phar(path) {
+        return Err(error(
+            "phar error: cannot directly access magic \".phar\" directory or files within it",
+        ));
+    }
+    if let Err(reason) = path_check(path) {
+        return Err(error(&format!(
+            "phar error: invalid path \"{name}\" contains {reason}"
+        )));
+    }
+    let a = match existing {
+        Some(archive) => archive,
+        None => archive_for_write(vm, &parsed.arch)?,
+    };
     {
         let mut ar = a.borrow_mut();
-        if ar.find(&path).is_some() || ar.virtual_dirs.contains(&path) {
-            return Err(format!(
-                "phar error: cannot create directory \"{}\" in phar \"{}\", directory already exists",
-                String::from_utf8_lossy(&path),
-                String::from_utf8_lossy(&parsed.arch)
-            ));
+        if ar.find(path).is_some_and(|entry| !entry.is_dir) {
+            return Err(error(&format!(
+                "phar error: path \"{name}\" exists and is a not a directory"
+            )));
         }
-        ar.add_virtual_dirs(&path);
+        if ar.find(path).is_some() || ar.virtual_dirs.contains(path) {
+            return Err(error("directory already exists"));
+        }
+        ar.add_virtual_dirs(path);
         ar.manifest.push(super::Entry {
-            filename: path.clone(),
+            filename: path.to_vec(),
             is_dir: true,
             flags: super::PHAR_ENT_PERM_DEF_DIR,
             is_crc_checked: true,
             is_modified: true,
-            timestamp: now(),
             ..super::Entry::default()
         });
         ar.is_modified = true;
@@ -694,34 +745,71 @@ pub fn mkdir(vm: &mut Vm, url: &[u8]) -> Result<(), String> {
 
 /// `phar_wrapper_rmdir`.
 pub fn rmdir(vm: &mut Vm, url: &[u8]) -> Result<(), String> {
-    let parsed = parse_url(vm, url, b"w", false)?;
-    let path = parsed
-        .path
-        .strip_prefix(b"/")
-        .unwrap_or(&parsed.path)
-        .to_vec();
-    let a = archive_for(vm, &parsed.arch)?;
-    if readonly(vm) && !a.borrow().is_data {
-        return Err(
-            "phar error: write operations disabled by the php.ini setting phar.readonly".into(),
-        );
+    vm.ext.phar.cwd = vm.cwd.as_bytes().to_vec();
+    let Some((arch, _)) = super::split_fname(&vm.ext.phar, url, 2, 2) else {
+        return Err(format!(
+            "phar error: cannot remove directory \"{}\", no phar archive specified, or phar archive does not exist",
+            String::from_utf8_lossy(url)
+        ));
+    };
+    let existing = archive_for(vm, &arch).ok();
+    let is_data = existing.as_ref().is_some_and(|a| a.borrow().is_data);
+    if readonly(vm) && !is_data {
+        return Err(format!(
+            "phar error: cannot rmdir directory \"{}\", write operations disabled",
+            String::from_utf8_lossy(url)
+        ));
     }
+    let parsed = parse_url(vm, url, b"w", false)?;
+    if is_data {
+        return Err(format!(
+            "Cannot create phar '{}', file extension (or combination) not recognised or the directory does not exist",
+            String::from_utf8_lossy(&parsed.arch)
+        ));
+    }
+    let path = parsed.path.strip_prefix(b"/").unwrap_or(&parsed.path);
+    let name = String::from_utf8_lossy(path);
+    let arch = String::from_utf8_lossy(&parsed.arch);
+    let error = |reason: &str| {
+        format!("phar error: cannot remove directory \"{name}\" in phar \"{arch}\", {reason}")
+    };
+    if path_is_magic_phar(path) {
+        return Err(error(
+            "phar error: cannot directly access magic \".phar\" directory or files within it",
+        ));
+    }
+    if let Err(reason) = path_check(path) {
+        return Err(error(&format!(
+            "phar error: invalid path \"{name}\" contains {reason}"
+        )));
+    }
+    let a = match existing {
+        Some(archive) => archive,
+        None => archive_for_write(vm, &parsed.arch)?,
+    };
     {
         let mut ar = a.borrow_mut();
-        let mut prefix = path.clone();
+        if ar.find(path).is_some_and(|entry| !entry.is_dir) {
+            return Err(error(&format!(
+                "phar error: path \"{name}\" exists and is a not a directory"
+            )));
+        }
+        if ar.find(path).is_none() && !ar.virtual_dirs.contains(path) {
+            return Err(error("directory does not exist"));
+        }
+        let mut prefix = path.to_vec();
         prefix.push(b'/');
-        let nonempty = ar
-            .live_entries()
-            .any(|e| e.filename != path && e.filename.starts_with(&prefix));
+        let nonempty = ar.live_entries().any(|e| e.filename.starts_with(&prefix))
+            || ar.virtual_dirs.iter().any(|dir| dir.starts_with(&prefix));
         if nonempty {
-            return Err(format!(
-                "phar error: cannot remove directory \"{}\" in phar \"{}\", directory is not empty",
-                String::from_utf8_lossy(&path),
-                String::from_utf8_lossy(&parsed.arch)
-            ));
+            return Err("phar error: Directory not empty".to_owned());
+        }
+        if ar.find(path).is_none() {
+            ar.virtual_dirs.remove(path);
+            return Ok(());
         }
         ar.manifest.retain(|e| e.filename != path);
-        ar.virtual_dirs.remove(&path);
+        ar.virtual_dirs.remove(path);
         ar.is_modified = true;
     }
     flush(vm, &a)
@@ -795,7 +883,7 @@ pub fn entry_url(a: &Archive, name: &[u8]) -> ZStr {
 /// `(archive, entry)` for a `phar://` URL, without opening anything.
 pub fn split_url(vm: &mut Vm, url: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     vm.ext.phar.cwd = vm.cwd.as_bytes().to_vec();
-    super::split_fname(&vm.ext.phar, url, 2, false)
+    super::split_fname(&vm.ext.phar, url, 2, 0)
 }
 
 /// The `Zval` form of `Phar::getSignature()`.
