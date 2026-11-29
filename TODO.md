@@ -1043,6 +1043,32 @@ against the pinned `php -n` binary.
   diagnostics in `ffi_load_error.phpt`. Capture first differences with the
   pinned runner before grouping the remaining failures.
 
+### Modern DOM selector and template checkpoint (2026-11-29)
+
+`querySelectorAll()` uses Lexbor's per-node first-match option to return one
+entry per matching element in document order. The HTML parser keeps typed ID
+attributes in template contents outside the document's XPath ID table, both
+on initial load and when replacing a template's `innerHTML`. The local cases
+exercise overlapping selector groups, nested templates, duplicate IDs shared
+with visible content, and ID indexing for ordinary `innerHTML` insertions.
+
+Against PHP 8.5.14-dev (`50207d1f5ad`), the two suites went from 59 passed
+and 2 failed to 61 passed. Only `gh24260.phpt` and `gh23334.phpt` changed
+verdict. Both local cases match merged output and exit status.
+
+To resume, build the release CLI and run the pinned DOM suites:
+
+```bash
+python3 -I scripts/phpt.py -j 4 -t 30 \
+  target/php-reference-8.5.14-dev/ext/dom/tests/modern/css_selectors \
+  target/php-reference-8.5.14-dev/ext/dom/tests/modern/html/interactions
+```
+
+Follow up on `Dom\\HTML_NO_DEFAULT_NS`: the reference excludes template
+content from `getElementById()` immediately after parsing and can find it
+after a tree mutation. Compare lookup against the parser's ID cache and
+against the live tree walk after cache invalidation.
+
 ### Other entries from the original baseline
 
 - `tidy`, `snmp`, `ldap`, `dba`, `odbc`, `ftp`, `shmop`, `sysvmsg`,

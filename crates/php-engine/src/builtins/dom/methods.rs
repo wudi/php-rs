@@ -4228,7 +4228,7 @@ pub fn element_insert_adjacent_html(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         } else {
             target
         };
-        html5::parse_fragment(doc, context, &bytes)
+        html5::parse_fragment(doc, context, &bytes, false)
     } else {
         super::parse_xml_fragment(doc, target, &bytes)
     };

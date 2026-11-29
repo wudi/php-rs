@@ -59,6 +59,7 @@ pub fn parse(
         parsed,
         parsed.root(),
         Some(options & NO_DEFAULT_NS == 0),
+        false,
     )
     .is_none()
     {
@@ -383,6 +384,7 @@ pub(super) fn parse_fragment(
     doc: ffi::xmlDocPtr,
     context: ffi::xmlNodePtr,
     bytes: &[u8],
+    in_template: bool,
 ) -> Option<ffi::xmlNodePtr> {
     let uri = super::node_ns_href(context);
     let name = if context.is_null() {
@@ -417,7 +419,7 @@ pub(super) fn parse_fragment(
     if fragment.is_null() {
         return None;
     }
-    if materialize(doc, fragment, &parsed, root, Some(true)).is_none() {
+    if materialize(doc, fragment, &parsed, root, Some(true), in_template).is_none() {
         unsafe { ffi::xmlFreeNode(fragment) };
         return None;
     }
@@ -433,7 +435,7 @@ pub(super) fn materialize_xml_fragment(
     if fragment.is_null() {
         return None;
     }
-    if materialize(doc, fragment, parsed, root, None).is_none() {
+    if materialize(doc, fragment, parsed, root, None, false).is_none() {
         unsafe { ffi::xmlFreeNode(fragment) };
         return None;
     }
@@ -446,18 +448,20 @@ fn materialize(
     parsed: &Document,
     root: xmloxide::tree::NodeId,
     html_default_namespace: Option<bool>,
+    in_template: bool,
 ) -> Option<()> {
     let xml_namespace = unsafe { ffi::xmlSearchNs(doc, doc.cast(), cstr(b"xml").as_ptr()) };
     if xml_namespace.is_null() {
         return None;
     }
     let mut namespaces = HashMap::new();
-    let mut stack = vec![(target, parsed.children(root))];
-    while let Some((parent, children)) = stack.last_mut() {
+    let mut stack = vec![(target, parsed.children(root), in_template)];
+    while let Some((parent, children, in_template)) = stack.last_mut() {
         let Some(id) = children.next() else {
             stack.pop();
             continue;
         };
+        let mut child_in_template = *in_template;
         let node = match &parsed.node(id).kind {
             NodeKind::Element {
                 name,
@@ -525,19 +529,28 @@ fn materialize(
                     if attr.is_null() {
                         return None;
                     }
-                    // `html5_parser.c`: a namespace-less `id` is registered in
-                    // the document's ID table; a duplicate keeps the marking.
-                    if ns.is_null()
-                        && attribute.name == "id"
-                        && unsafe { ffi::xmlAddID(std::ptr::null_mut(), doc, value.as_ptr(), attr) }
-                            .is_null()
-                    {
-                        unsafe { ffi::php_dom_shim_attr_set_atype(attr, 2) };
+                    if ns.is_null() && attribute.name == "id" {
+                        unsafe {
+                            if *in_template {
+                                // xmlNewNsProp can register HTML IDs itself.
+                                ffi::xmlRemoveID(doc, attr);
+                                ffi::php_dom_shim_attr_set_atype(attr, 2);
+                            } else if ffi::xmlAddID(std::ptr::null_mut(), doc, value.as_ptr(), attr)
+                                .is_null()
+                            {
+                                ffi::php_dom_shim_attr_set_atype(attr, 2);
+                            }
+                        }
                     }
                 }
                 // `html5_parser.c`: a template's children go into a detached
                 // fragment, not the element. XML fragments keep them direct.
-                if html && !foreign && full_name == "template" {
+                let is_template = html_default_namespace.is_some()
+                    && uri.is_none()
+                    && prefix.is_none()
+                    && name == "template";
+                child_in_template |= is_template;
+                if html && is_template {
                     let content = super::ensure_templated_content(node);
                     if content.is_null() {
                         return None;
@@ -601,7 +614,7 @@ fn materialize(
             }
             _ => return None,
         };
-        stack.push((node, parsed.children(id)));
+        stack.push((node, parsed.children(id), child_in_template));
     }
     Some(())
 }

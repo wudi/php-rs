@@ -1614,13 +1614,14 @@ fn replace_html_fragment(
     let Some(bytes) = zstr_bytes_try(vm, value) else {
         return;
     };
-    let Some(fragment) = html5::parse_fragment(doc, parent, &bytes) else {
+    let in_template = !outer && is_html_template(node);
+    let Some(fragment) = html5::parse_fragment(doc, parent, &bytes, in_template) else {
         node::throw_err(vm, owner, node::DomErr::InvalidState);
         return;
     };
     // `dom_element_inner_html_write` step 4: a template's new children belong
     // to its templated content, not the element.
-    let target = if !outer && is_html_template(node) {
+    let target = if in_template {
         let content = ensure_templated_content(node);
         if content.is_null() {
             unsafe { ffi::xmlFreeNode(fragment) };
