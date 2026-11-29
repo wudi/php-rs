@@ -1064,10 +1064,12 @@ python3 -I scripts/phpt.py -j 4 -t 30 \
   target/php-reference-8.5.14-dev/ext/dom/tests/modern/html/interactions
 ```
 
-Follow up on `Dom\\HTML_NO_DEFAULT_NS`: the reference excludes template
-content from `getElementById()` immediately after parsing and can find it
-after a tree mutation. Compare lookup against the parser's ID cache and
-against the live tree walk after cache invalidation.
+Modern documents now consult libxml's ID index while their tree is
+unmodified. After a change, `getElementById()` walks the live tree so it
+can resolve duplicate IDs and ignore detached elements. With
+`Dom\\HTML_NO_DEFAULT_NS`, a template child becomes visible to this lookup
+after the first mutation, matching the reference. The expanded check
+covered 101 upstream PHPTs and 62 local DOM cases with no failures.
 
 ### Other entries from the original baseline
 

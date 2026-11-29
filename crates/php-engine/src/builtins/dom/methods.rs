@@ -2443,10 +2443,12 @@ pub fn doc_get_element_by_id(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     };
     let id = arg_bytes(vm, a, 0);
     let c = cstr(&id);
-    if docref_of(&o).is_some_and(|doc| doc.modification_nr.get() == 1)
-        && unsafe { ffi::php_dom_shim_doc_type(docp) } == XML_DOCUMENT_NODE
-        && !unsafe { ffi::php_dom_shim_doc_int_subset(docp) }.is_null()
-    {
+    if docref_of(&o).is_some_and(|doc| {
+        doc.modification_nr.get() == 1
+            && (doc.modern.get()
+                || (unsafe { ffi::php_dom_shim_doc_type(docp) } == XML_DOCUMENT_NODE
+                    && !unsafe { ffi::php_dom_shim_doc_int_subset(docp) }.is_null()))
+    }) {
         let attr = unsafe { ffi::xmlGetID(docp, c.as_ptr()) };
         let element = unsafe { ffi::php_dom_shim_attr_parent(attr) };
         return create_related_opt(vm, element, &o);
