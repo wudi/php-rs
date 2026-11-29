@@ -2854,6 +2854,13 @@ fn session_regenerate_id(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     }
     handler_close(vm);
+    if vm.ext.session.status != Status::Active {
+        warn_str(
+            vm,
+            "Session ID cannot be regenerated because the save handler closed the session",
+        );
+        return Zval::Bool(false);
+    }
     vm.ext.session.session_vars = None;
     vm.ext.session.id = None;
     if !handler_open(vm) {
