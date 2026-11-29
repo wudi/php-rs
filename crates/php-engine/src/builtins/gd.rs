@@ -1139,11 +1139,8 @@ fn imagetruecolortopalette(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         0
     };
     let ncolors = crate::vm::ops::to_long(&arg(args, 2));
-    if ncolors <= 0 || ncolors >= i32::MAX as i64 {
-        vm.arg_value_error(
-            3,
-            &format!("must be greater than 0 and less than {}", i32::MAX),
-        );
+    if ncolors <= 0 || ncolors > i32::MAX as i64 {
+        vm.arg_value_error(3, &format!("must be between 1 and {}", i32::MAX));
         return Zval::Null;
     }
     let res = unsafe { gdImageTrueColorToPalette(im, dither, ncolors as c_int) };
