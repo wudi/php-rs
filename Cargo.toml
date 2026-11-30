@@ -11,11 +11,12 @@ license = "MIT"
 # php-engine incrementally (ini_eval's word match collapses every arm into the
 # `false` arm, emptying every `-d` value), while the same source built without
 # incremental is correct.
-# Cross-crate optimization reduces VM/helper overhead in production workloads.
-# Keep the same optimized code generation for tests and performance measurements.
+# Cross-crate LTO generates invalid code in the optimized engine unit-test
+# binary on arm64 macOS with rustc 1.97.1. Keep tests and production builds on
+# the same release profile.
 [profile.release]
 incremental = false
-lto = "thin"
+lto = false
 codegen-units = 1
 
 # Retain the historical benchmark profile name with the production settings.

@@ -61,9 +61,10 @@ case, compare `target/release/php-rs --run x.php` with `php -n x.php` directly. 
 `rustfmt.toml` (edition 2024).
 
 `[profile.release]` sets `incremental = false` on purpose: rustc 1.97.1 miscompiles php-engine
-incrementally (emptying every `-d` value). Do not re-enable it. Release uses ThinLTO
-and one codegen unit; `dist` inherits the same settings. This keeps the tested production binary and benchmark code generation
-aligned (phase 5 measurements in `docs/wordpress-performance.md`). CI (`.github/workflows/php-ls.yml`)
+incrementally (emptying every `-d` value). Release uses one codegen unit and disables
+cross-crate LTO because it can produce invalid code in optimized engine unit tests on arm64 macOS.
+`dist` inherits the same settings, so the release tests and benchmarks use the same
+profile. CI (`.github/workflows/php-ls.yml`)
 only builds and tests `php-ls` on Linux with `-Dwarnings`. The engine links macOS-only native
 libraries, so the workspace build, `cargo test` and the differential suites run only locally.
 

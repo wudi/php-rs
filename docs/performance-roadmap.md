@@ -86,13 +86,14 @@ target/php-reference-8.5.14-dev/sapi/cli/php`; its `/opt/homebrew/bin/php`
 default does not start here), workspace `cargo test` 1,084 passed, and zero
 release warnings.
 
-Known pre-existing test issues, reproduced on the parent commit:
+On arm64 macOS with rustc 1.97.1, the ThinLTO release build of
+`cargo test --release -p php-engine --lib` reported impossible out-of-bounds
+indices in `crypt_vectors` and `rejects_conflicting_native_handlers`, then
+trapped in a fileinfo test. Full LTO also failed. Cross-crate LTO is disabled
+in the release profile, and all 349 engine unit tests pass with that profile.
 
-- `cargo test --release -p php-engine --lib` fails `crypt_vectors` and
-  `rejects_conflicting_native_handlers` with impossible out-of-bounds indices
-  and then aborts. The same tests pass in the default (debug) profile.
-- The bundle test uses `target/runtime/php-rs-runtime` when present. A stale
-  stub fails it; rebuild with `cargo build --profile runtime -p php-runtime`.
+The bundle test uses `target/runtime/php-rs-runtime` when present. Rebuild a
+stale stub with `cargo build --profile runtime -p php-runtime`.
 
 ## Next
 
