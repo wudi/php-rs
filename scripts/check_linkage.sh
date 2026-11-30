@@ -6,6 +6,8 @@
 #     Homebrew libcurl 8.22.0, which silently changed curl_version())
 # The recorded "current version" is the version at link time, so a mismatch there
 # is only a note; a different *path* for the same library name is a failure.
+# ext/odbc and PDO_ODBC link Homebrew unixODBC (`libodbc.2.dylib`), the same
+# path the reference PHP records. A path mismatch for libodbc is a failure.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${1:-$ROOT/target/release/php-rs}"

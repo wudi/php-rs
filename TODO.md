@@ -122,9 +122,12 @@ it. Two shapes recur and are worth fixing once:
 - **errno text on a direct `include`/`fopen` of a directory**: the reference says
   `Inappropriate ioctl for device`, ours `No such file or directory`
   (`file/bug35740.phpt`).
-- **http tests compare `resource(N)` ids** (ours allocates fewer resources before
-  the stream), which is a resource-table accounting gap, not an HTTP bug
-  (`http/bug38802.phpt`).
+- **`ext/standard/tests/http` ephemeral Host:port** (25 differential fails as of
+  2026-11-30): each side starts its own loopback listener, so `Host:` /
+  `Location:` / warning URLs differ only by port. After normalizing
+  `[::1]|127.0.0.1|localhost` ports, all 25 match byte-for-byte including
+  `resource(N)` ids (`bug38802.phpt` etc.). Not HTTP bugs — same class as soap
+  `php_cli_server` and mysqli fake-server port cases.
 
 ### Post-baseline Zip verification
 

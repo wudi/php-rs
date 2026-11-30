@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://schemas.xmlsoap.org/wsdl/"
+             xmlns:tns="urn:inventory:document"
+             xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+             xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+             targetNamespace="urn:inventory:document">
+  <types>
+    <xsd:schema targetNamespace="urn:inventory:document" elementFormDefault="qualified">
+      <xsd:element name="quoteRequest">
+        <xsd:complexType><xsd:sequence>
+          <xsd:element name="sku" type="xsd:string"/>
+          <xsd:element name="quantity" type="xsd:int"/>
+          <xsd:element name="coupon" type="xsd:string" minOccurs="0"/>
+        </xsd:sequence></xsd:complexType>
+      </xsd:element>
+      <xsd:element name="quoteResponse" type="tns:Quote"/>
+      <xsd:complexType name="Quote"><xsd:sequence>
+        <xsd:element name="total" type="xsd:double"/>
+        <xsd:element name="available" type="xsd:boolean"/>
+      </xsd:sequence></xsd:complexType>
+      <xsd:element name="echoRequest" type="xsd:int"/>
+      <xsd:element name="echoResponse" type="xsd:int"/>
+    </xsd:schema>
+  </types>
+  <message name="QuoteInput"><part name="parameters" element="tns:quoteRequest"/></message>
+  <message name="QuoteOutput"><part name="parameters" element="tns:quoteResponse"/></message>
+  <message name="EchoInput"><part name="value" element="tns:echoRequest"/></message>
+  <message name="EchoOutput"><part name="value" element="tns:echoResponse"/></message>
+  <portType name="Inventory">
+    <operation name="quote"><input message="tns:QuoteInput"/><output message="tns:QuoteOutput"/></operation>
+    <operation name="echoValue"><input message="tns:EchoInput"/><output message="tns:EchoOutput"/></operation>
+  </portType>
+  <binding name="InventoryBinding" type="tns:Inventory">
+    <soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <operation name="quote">
+      <soap:operation soapAction="urn:inventory:document#quote"/>
+      <input><soap:body use="literal"/></input><output><soap:body use="literal"/></output>
+    </operation>
+    <operation name="echoValue">
+      <soap:operation soapAction="urn:inventory:document#echoValue"/>
+      <input><soap:body use="literal"/></input><output><soap:body use="literal"/></output>
+    </operation>
+  </binding>
+  <service name="InventoryService"><port name="InventoryPort" binding="tns:InventoryBinding">
+    <soap:address location="http://localhost/inventory"/>
+  </port></service>
+</definitions>

@@ -12,7 +12,7 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -25,6 +25,7 @@ mod compression;
 pub mod objects;
 pub mod stream;
 pub mod tar;
+mod web;
 pub mod zipfmt;
 
 /// `PHP_PHAR_API_VERSION`.
@@ -93,6 +94,8 @@ pub struct Entry {
     pub is_zip: bool,
     pub is_tar: bool,
     pub inode: u16,
+    /// `phar_entry_info.fileinfo_lock_count`: live `PharFileInfo` holders.
+    pub fileinfo_lock_count: u32,
     /// new or modified contents (always uncompressed)
     pub content: Option<Vec<u8>>,
     /// tar symlink target, when the entry is a link
@@ -102,6 +105,11 @@ pub struct Entry {
 impl Entry {
     pub fn compression(&self) -> u32 {
         self.flags & PHAR_ENT_COMPRESSION_MASK
+    }
+
+    /// `phar_entry_can_remove`: no open entry streams and no PharFileInfo hold.
+    pub fn can_remove(&self) -> bool {
+        self.fileinfo_lock_count == 0
     }
 }
 
@@ -130,6 +138,11 @@ impl Manifest {
             index
         });
         by_name.get(name).map(|&slot| &self.entries[slot])
+    }
+
+    /// Lookup that still sees `is_deleted` entries (url_stat / PharFileInfo).
+    fn find_any(&self, name: &[u8]) -> Option<&Entry> {
+        self.entries.iter().rev().find(|e| e.filename == name)
     }
 }
 
@@ -163,11 +176,12 @@ pub struct Archive {
     pub fname: Vec<u8>,
     pub alias: Vec<u8>,
     pub is_temporary_alias: bool,
-    /// `alias` was given or stored, not just copied from `fname`; Zend's
-    /// `getAlias` compares pointers and only reports the former
-    pub alias_explicit: bool,
     pub manifest: Manifest,
+    /// Live wrapper streams grouped by entry, independent of manifest rewrites.
+    pub(crate) open_entries: HashMap<Vec<u8>, std::rc::Weak<()>>,
     pub virtual_dirs: HashSet<Vec<u8>>,
+    /// Request-local entries backed by the filesystem.
+    pub mounts: BTreeMap<Vec<u8>, Mount>,
     pub flags: u32,
     pub halt_offset: u64,
     pub version: String,
@@ -183,6 +197,9 @@ pub struct Archive {
     pub donotflush: bool,
     /// archive-level metadata (raw serialized)
     pub metadata: Option<ZStr>,
+    /// Live value from `setMetadata` (`phar_metadata_tracker.val`). When set,
+    /// `getMetadata()` with no options returns this instead of re-unserializing.
+    pub metadata_val: Option<crate::zval::Zval>,
     pub min_timestamp: u32,
     pub max_timestamp: u32,
     pub ext_len: usize,
@@ -190,6 +207,37 @@ pub struct Archive {
     pub compression: u32,
     /// The native PHAR's open file, which may outlive a rename of its path.
     backing_file: Option<File>,
+    /// In-memory archive image kept while `donotflush` defers the disk write
+    /// (`phar->fp = pass.filefp` in zip.c / tar.c / phar.c).
+    deferred_image: Option<Rc<Vec<u8>>>,
+}
+
+#[derive(Clone)]
+pub struct Mount {
+    pub target: MountTarget,
+    pub is_dir: bool,
+}
+
+#[derive(Clone)]
+pub enum MountTarget {
+    Local(Vec<u8>),
+    Archive { path: Vec<u8>, entry: Vec<u8> },
+}
+
+impl MountTarget {
+    fn join(&self, suffix: &[u8]) -> Self {
+        match self {
+            Self::Local(path) => Self::Local([path, suffix].concat()),
+            Self::Archive { path, entry } => Self::Archive {
+                path: path.clone(),
+                entry: if entry.is_empty() {
+                    suffix.strip_prefix(b"/").unwrap_or(suffix).to_vec()
+                } else {
+                    [entry, suffix].concat()
+                },
+            },
+        }
+    }
 }
 
 impl Archive {
@@ -198,9 +246,10 @@ impl Archive {
             fname,
             alias: Vec::new(),
             is_temporary_alias: true,
-            alias_explicit: false,
             manifest: Manifest::default(),
+            open_entries: HashMap::new(),
             virtual_dirs: HashSet::new(),
+            mounts: BTreeMap::new(),
             flags: 0,
             halt_offset: 0,
             version: API_VERSION.to_string(),
@@ -214,11 +263,13 @@ impl Archive {
             is_brandnew: false,
             donotflush: false,
             metadata: None,
+            metadata_val: None,
             min_timestamp: 0,
             max_timestamp: 0,
             ext_len: 0,
             compression: 0,
             backing_file: None,
+            deferred_image: None,
         }
     }
 
@@ -243,14 +294,108 @@ impl Archive {
         self.manifest.find(name)
     }
 
+    /// Include deleted entries still held by a `PharFileInfo` (gh17808).
+    pub fn find_any(&self, name: &[u8]) -> Option<&Entry> {
+        self.manifest.find_any(name)
+    }
+
     pub fn find_mut(&mut self, name: &[u8]) -> Option<&mut Entry> {
         self.manifest
             .iter_mut()
             .find(|e| !e.is_deleted && e.filename == name)
     }
 
+    /// Drop deleted entries that Zend's `phar_entry_can_remove` would free.
+    pub fn purge_removable_deleted(&mut self) {
+        let open = &self.open_entries;
+        self.manifest.retain(|e| {
+            if !e.is_deleted {
+                return true;
+            }
+            if !e.can_remove() {
+                return true;
+            }
+            open.get(&e.filename)
+                .is_some_and(|handles| handles.strong_count() > 0)
+        });
+    }
+
+    /// `phar_get_link_location`: resolve a relative link against the entry's
+    /// directory, or strip a leading `/` from an absolute one.
+    fn link_location(&self, entry: &Entry) -> Option<Vec<u8>> {
+        let link = entry.link.as_ref()?;
+        if link.first() == Some(&b'/') {
+            return Some(link[1..].to_vec());
+        }
+        match entry.filename.iter().rposition(|&c| c == b'/') {
+            Some(i) => {
+                let mut out = entry.filename[..i].to_vec();
+                out.push(b'/');
+                out.extend_from_slice(link);
+                Some(out)
+            }
+            None => Some(link.clone()),
+        }
+    }
+
+    /// `phar_follow_one_link`.
+    fn follow_one_link<'a>(&'a self, entry: &'a Entry) -> Option<&'a Entry> {
+        let link = entry.link.as_ref()?;
+        if let Some(found) = self.find(link) {
+            return Some(found);
+        }
+        let loc = self.link_location(entry)?;
+        self.find(&loc)
+    }
+
+    /// `phar_get_link_source`: follow symlink/hardlink chains with Floyd cycle
+    /// detection. Returns `None` on a cycle; a non-link entry returns itself.
+    pub fn link_source<'a>(&'a self, entry: &'a Entry) -> Option<&'a Entry> {
+        if entry.link.is_none() {
+            return Some(entry);
+        }
+        let mut slow = entry;
+        let mut fast = entry;
+        loop {
+            fast = self.follow_one_link(fast)?;
+            if fast.link.is_none() {
+                return Some(fast);
+            }
+            fast = self.follow_one_link(fast)?;
+            if fast.link.is_none() {
+                return Some(fast);
+            }
+            slow = self.follow_one_link(slow)?;
+            if std::ptr::eq(slow, fast) {
+                return None;
+            }
+        }
+    }
+
+    /// Entry used for content reads: follow links, falling back to the entry
+    /// itself when the chain is broken or circular (phar_object.c:4937-4941).
+    pub fn content_entry<'a>(&'a self, entry: &'a Entry) -> &'a Entry {
+        self.link_source(entry).unwrap_or(entry)
+    }
+
     pub fn live_entries(&self) -> impl Iterator<Item = &Entry> {
         self.manifest.iter().filter(|e| !e.is_deleted)
+    }
+
+    fn mounted_target(&self, name: &[u8]) -> Option<MountTarget> {
+        if self.mounts.is_empty() || self.find(name).is_some() || path_is_magic_phar(name) {
+            return None;
+        }
+        let mut prefix = name;
+        loop {
+            if let Some(mount) = self.mounts.get(prefix)
+                && (prefix == name || mount.is_dir)
+            {
+                return Some(mount.target.join(&name[prefix.len()..]));
+            }
+            let end = prefix.iter().rposition(|&byte| byte == b'/')?;
+            prefix = &prefix[..end];
+        }
     }
 
     /// `phar_add_virtual_dirs`: every directory prefix of `filename`.
@@ -311,6 +456,12 @@ struct CachedImage {
 pub struct PharState {
     /// `phar_fname_map`, in insertion order
     pub archives: Vec<Rc<RefCell<Archive>>>,
+    runtime_aliases: HashMap<Vec<u8>, std::rc::Weak<RefCell<Archive>>>,
+    pub intercepted: bool,
+    pub server_variables: u8,
+    pub server_global_used: std::cell::Cell<bool>,
+    /// Directory of the first archive entry opened for inclusion in this request.
+    pub entry_directory: Option<Vec<u8>>,
     /// `phar.readonly` as set at startup (`readonly_orig`)
     pub readonly_orig: bool,
     pub require_hash_orig: bool,
@@ -322,7 +473,16 @@ pub struct PharState {
 }
 
 impl PharState {
+    pub(crate) fn has_mounts(&self) -> bool {
+        self.archives.iter().any(|a| !a.borrow().mounts.is_empty())
+    }
+
     fn stream_image(&mut self, archive: &Archive) -> Result<Rc<Vec<u8>>, String> {
+        // A deferred flush keeps the rebuilt bytes in-memory until stopBuffering
+        // writes them (zip.c:1513 — `phar->fp = pass.filefp`).
+        if let Some(bytes) = &archive.deferred_image {
+            return Ok(bytes.clone());
+        }
         let metadata = match &archive.backing_file {
             Some(file) => file.metadata(),
             None => std::fs::metadata(std::ffi::OsStr::new(&bytes_to_str(&archive.fname))),
@@ -341,7 +501,21 @@ impl PharState {
 
         let bytes = Rc::new(match &archive.backing_file {
             Some(file) => read_open_image(file).unwrap_or_default(),
-            None => archive_image(&archive.fname, archive.compression)?,
+            None => {
+                // `phar_open_archive_fp`: reopen by name after delref closed the
+                // fp. A missing file is a hard error for stub includes (bug77432),
+                // but a brand-new archive has no path yet (create_path_error).
+                match try_archive_image(&archive.fname, archive.compression)? {
+                    Some(raw) => raw,
+                    None if archive.is_brandnew => Vec::new(),
+                    None => {
+                        return Err(format!(
+                            "phar error: could not reopen phar \"{}\"",
+                            String::from_utf8_lossy(&archive.fname)
+                        ));
+                    }
+                }
+            }
         });
         self.stream_image = version
             .filter(|_| !bytes.is_empty())
@@ -384,6 +558,32 @@ impl PharState {
             .iter()
             .find(|a| !a.borrow().alias.is_empty() && a.borrow().alias == alias)
             .cloned()
+            .or_else(|| {
+                let archive = self.runtime_aliases.get(alias)?.upgrade()?;
+                self.archives
+                    .iter()
+                    .any(|a| Rc::ptr_eq(a, &archive))
+                    .then_some(archive)
+            })
+    }
+
+    fn register_runtime_alias(
+        &mut self,
+        archive: &Rc<RefCell<Archive>>,
+        alias: &[u8],
+    ) -> Result<(), String> {
+        let entry = archive.borrow();
+        if !entry.is_temporary_alias && entry.alias != alias {
+            return Err(alias_taken(alias, &entry.fname, &entry.fname));
+        }
+        if let Some(existing) = self.lookup_alias(alias)
+            && !Rc::ptr_eq(&existing, archive)
+        {
+            return Err(alias_taken(alias, &existing.borrow().fname, &entry.fname));
+        }
+        self.runtime_aliases
+            .insert(alias.to_vec(), Rc::downgrade(archive));
+        Ok(())
     }
 
     /// `phar_get_archive`: by filename, then by alias, then by realpath.
@@ -483,8 +683,9 @@ pub(crate) fn put32(out: &mut Vec<u8>, v: u32) {
 // ---- phar_path_check ---------------------------------------------------------------------
 
 /// `phar_path_check` (phar_path_check.re): the first illegal construct, as the
-/// `.re` scanner reports it.
-pub fn path_check(path: &[u8]) -> Result<(), &'static str> {
+/// `.re` scanner reports it. On success, returns the accepted length: a `?`
+/// truncates the path (`pcr_use_query`), matching util.c's shortened `*len`.
+pub fn path_check(path: &[u8]) -> Result<usize, &'static str> {
     if path == b"." {
         return Err("current directory reference");
     }
@@ -511,10 +712,11 @@ pub fn path_check(path: &[u8]) -> Result<(), &'static str> {
         match c {
             b'\\' => return Err("back-slash"),
             b'*' => return Err("star"),
-            b'?' => return Ok(()),
+            // `?` ends the entry name; bytes after it are a query string.
+            b'?' => return Ok(i),
             0 => {
                 // END: a trailing '/' is consumed by the scanner
-                return Ok(());
+                return Ok(i);
             }
             _ => {}
         }
@@ -529,7 +731,12 @@ pub fn path_check(path: &[u8]) -> Result<(), &'static str> {
             None => return Err("illegal character"),
         }
     }
-    Ok(())
+    Ok(path.len())
+}
+
+/// Accepted entry path after `phar_path_check` (query/`?` truncated).
+pub fn checked_path(path: &[u8]) -> Result<&[u8], &'static str> {
+    path_check(path).map(|n| &path[..n])
 }
 
 /// Length of a well-formed UTF-8 sequence starting at `i` (the `.re` UTF8
@@ -561,7 +768,7 @@ fn utf8_len(b: &[u8], i: usize) -> Option<usize> {
 }
 
 /// `phar_path_is_magic_phar_ex` (phar_internal.h:385): `.phar` as the first
-/// path segment.
+/// path segment. A following `\` counts like `/`.
 pub fn path_is_magic_phar(path: &[u8]) -> bool {
     let p = if path.first() == Some(&b'/') {
         &path[1..]
@@ -573,7 +780,7 @@ pub fn path_is_magic_phar(path: &[u8]) -> bool {
     }
     match p.get(5) {
         None => true,
-        Some(b'/') => true,
+        Some(b'/') | Some(b'\\') => true,
         _ => false,
     }
 }
@@ -607,7 +814,93 @@ pub fn sig_name(flags: u32) -> String {
     }
 }
 
-/// `phar_create_signature`: the raw digest for `sig_flags`, or an error string.
+/// Digest algorithm for an OpenSSL phar signature flag.
+fn openssl_md(flags: u32) -> Option<&'static str> {
+    match flags {
+        PHAR_SIG_OPENSSL => Some("SHA1"),
+        PHAR_SIG_OPENSSL_SHA256 => Some("SHA256"),
+        PHAR_SIG_OPENSSL_SHA512 => Some("SHA512"),
+        _ => None,
+    }
+}
+
+/// `PHAR_G(openssl_privatekey)` for `phar_create_signature`.
+pub fn set_openssl_privatekey(key: Option<Vec<u8>>) {
+    OPENSSL_PRIVATEKEY.with(|c| *c.borrow_mut() = key);
+}
+
+fn openssl_privatekey() -> Option<Vec<u8>> {
+    OPENSSL_PRIVATEKEY.with(|c| c.borrow().clone())
+}
+
+#[cfg(feature = "ext-openssl")]
+fn openssl_sign_bytes(flags: u32, data: &[u8], key_pem: &[u8]) -> Result<Vec<u8>, String> {
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::PKey;
+    use openssl::sign::Signer;
+    let md_name = openssl_md(flags).ok_or_else(|| "unable to process private key".to_string())?;
+    let md = MessageDigest::from_name(md_name)
+        .ok_or_else(|| "unable to process private key".to_string())?;
+    let pkey = PKey::private_key_from_pem(key_pem)
+        .map_err(|_| "unable to process private key".to_string())?;
+    let mut signer =
+        Signer::new(md, &pkey).map_err(|_| "unable to process private key".to_string())?;
+    signer
+        .update(data)
+        .map_err(|_| "unable to process private key".to_string())?;
+    signer
+        .sign_to_vec()
+        .map_err(|_| "unable to process private key".to_string())
+}
+
+#[cfg(not(feature = "ext-openssl"))]
+fn openssl_sign_bytes(_flags: u32, _data: &[u8], _key_pem: &[u8]) -> Result<Vec<u8>, String> {
+    Err("unable to process private key".into())
+}
+
+#[cfg(feature = "ext-openssl")]
+fn openssl_verify_bytes(flags: u32, data: &[u8], sig: &[u8], pub_pem: &[u8]) -> Result<(), String> {
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::PKey;
+    use openssl::sign::Verifier;
+    let md_name =
+        openssl_md(flags).ok_or_else(|| "openssl signature could not be verified".to_string())?;
+    let md = MessageDigest::from_name(md_name)
+        .ok_or_else(|| "openssl signature could not be verified".to_string())?;
+    let pkey = PKey::public_key_from_pem(pub_pem)
+        .map_err(|_| "openssl signature could not be processed".to_string())?;
+    let mut verifier = Verifier::new(md, &pkey)
+        .map_err(|_| "openssl signature could not be verified".to_string())?;
+    verifier
+        .update(data)
+        .map_err(|_| "openssl signature could not be verified".to_string())?;
+    match verifier.verify(sig) {
+        Ok(true) => Ok(()),
+        _ => Err("openssl signature could not be verified".into()),
+    }
+}
+
+#[cfg(not(feature = "ext-openssl"))]
+fn openssl_verify_bytes(
+    _flags: u32,
+    _data: &[u8],
+    _sig: &[u8],
+    _pub_pem: &[u8],
+) -> Result<(), String> {
+    Err("openssl not loaded".into())
+}
+
+/// Load `fname.pubkey` for OpenSSL verification (`phar_verify_signature`).
+fn read_pubkey(fname: &[u8]) -> Result<Vec<u8>, String> {
+    let mut path = fname.to_vec();
+    path.extend_from_slice(b".pubkey");
+    match std::fs::read(bytes_to_str(&path)) {
+        Ok(buf) if !buf.is_empty() => Ok(buf),
+        _ => Err("openssl public key could not be read".into()),
+    }
+}
+
+/// `phar_create_signature`: the raw digest/signature for `sig_flags`.
 pub fn create_signature(flags: u32, data: &[u8]) -> Result<Vec<u8>, String> {
     match flags {
         PHAR_SIG_MD5 => Ok(crate::builtins::hash::md5_digest(data).to_vec()),
@@ -616,10 +909,14 @@ pub fn create_signature(flags: u32, data: &[u8]) -> Result<Vec<u8>, String> {
             use sha2::Digest;
             Ok(sha2::Sha512::digest(data).to_vec())
         }
-        // the default arm re-tags SHA-256, as phar_create_signature does
         PHAR_SIG_OPENSSL | PHAR_SIG_OPENSSL_SHA256 | PHAR_SIG_OPENSSL_SHA512 => {
-            Err("unable to process private key".into())
+            let key = openssl_privatekey().unwrap_or_default();
+            if key.is_empty() {
+                return Err("unable to process private key".into());
+            }
+            openssl_sign_bytes(flags, data, &key)
         }
+        // the default arm re-tags SHA-256, as phar_create_signature does
         _ => {
             use sha2::Digest;
             Ok(sha2::Sha256::digest(data).to_vec())
@@ -633,8 +930,17 @@ pub fn verify_signature(
     all: &[u8],
     end_of_phar: usize,
     sig: &[u8],
+    fname: &[u8],
 ) -> Result<Vec<u8>, String> {
     let body = &all[..end_of_phar.min(all.len())];
+    match flags {
+        PHAR_SIG_OPENSSL | PHAR_SIG_OPENSSL_SHA256 | PHAR_SIG_OPENSSL_SHA512 => {
+            let pubkey = read_pubkey(fname)?;
+            openssl_verify_bytes(flags, body, sig, &pubkey)?;
+            return Ok(hex_upper(sig));
+        }
+        _ => {}
+    }
     let digest = match flags {
         PHAR_SIG_MD5 => crate::builtins::hash::md5_digest(body).to_vec(),
         PHAR_SIG_SHA1 => crate::builtins::hash::sha1_digest(body).to_vec(),
@@ -645,9 +951,6 @@ pub fn verify_signature(
         PHAR_SIG_SHA512 => {
             use sha2::Digest;
             sha2::Sha512::digest(body).to_vec()
-        }
-        PHAR_SIG_OPENSSL | PHAR_SIG_OPENSSL_SHA256 | PHAR_SIG_OPENSSL_SHA512 => {
-            return Err("openssl signature could not be verified".into());
         }
         _ => return Err("broken or unsupported signature".into()),
     };
@@ -693,13 +996,31 @@ pub fn parse(
     alias: Option<&[u8]>,
     capabilities: Capabilities,
 ) -> Result<Archive, String> {
-    if all.len() < PHAR_HALT_MARKER.len() {
-        return Err(map_corrupt(fname, "truncated entry"));
-    }
-    // the whole-file compression wrappers are peeled first
-    if all.starts_with(&[0x1f, 0x8b, 0x08]) || all.starts_with(b"BZh") {
-        let gzip = all[0] == 0x1f;
-        if (gzip && !capabilities.zlib) || (!gzip && !capabilities.bz2) {
+    // phar.c: recursion_count starts at 3; a gzip/bzip quine fails on the
+    // third peel with "unable to decompress …" (no "to temporary file").
+    // Initial None is only a placeholder until the first decompress write.
+    #[allow(unused_assignments)]
+    let mut owned: Option<Vec<u8>> = None;
+    let mut compression = 0u32;
+    let mut recursion = 3u32;
+    loop {
+        let raw = owned.as_deref().unwrap_or(all);
+        if raw.len() < PHAR_HALT_MARKER.len() {
+            return Err(map_corrupt(fname, "truncated entry"));
+        }
+        let gzip = raw.starts_with(&[0x1f, 0x8b, 0x08]);
+        let bzip = raw.starts_with(b"BZh");
+        if !gzip && !bzip {
+            break;
+        }
+        if recursion == 0 {
+            let format = if gzip { "gzipped" } else { "bzipped" };
+            return Err(format!(
+                "unable to decompress {format} phar archive \"{}\"",
+                String::from_utf8_lossy(fname)
+            ));
+        }
+        if (gzip && !capabilities.zlib) || (bzip && !capabilities.bz2) {
             let (format, extension) = if gzip {
                 ("gzipped", "zlib")
             } else {
@@ -710,48 +1031,44 @@ pub fn parse(
                 String::from_utf8_lossy(fname)
             ));
         }
-        let raw = if gzip {
-            compression::decompress(compression::Codec::Gzip, all).ok_or_else(|| {
+        let next = if gzip {
+            compression::decompress(compression::Codec::Gzip, raw).ok_or_else(|| {
                 format!(
                     "unable to decompress gzipped phar archive \"{}\"",
                     String::from_utf8_lossy(fname)
                 )
             })?
         } else {
-            compression::decompress(compression::Codec::Bzip2, all).ok_or_else(|| {
+            compression::decompress(compression::Codec::Bzip2, raw).ok_or_else(|| {
                 format!(
                     "unable to decompress bzipped phar archive \"{}\"",
                     String::from_utf8_lossy(fname)
                 )
             })?
         };
-        // the wrapper hides the container: detect it again on the raw bytes
-        let mut a = if raw.len() < PHAR_HALT_MARKER.len() {
-            return Err(map_corrupt(fname, "truncated entry"));
-        } else if raw.starts_with(b"PK\x03\x04") {
-            zipfmt::parse_zipfile(&raw, fname, alias, capabilities)?
-        } else if raw.len() >= 512 && tar::is_tar(&raw, fname) {
-            tar::parse_tarfile(&raw, fname, alias)?
-        } else {
-            parse_uncompressed(&raw, fname, alias, capabilities)?
-        };
-        a.compression = if all[0] == 0x1f {
+        compression = if gzip {
             PHAR_FILE_COMPRESSED_GZ
         } else {
             PHAR_FILE_COMPRESSED_BZ2
         };
+        recursion -= 1;
+        owned = Some(next);
+    }
+    let raw = owned.as_deref().unwrap_or(all);
+    let mut a = if raw.starts_with(b"PK\x03\x04") {
+        zipfmt::parse_zipfile(raw, fname, alias, capabilities)?
+    } else if raw.len() >= 512 && tar::is_tar(raw, fname) {
+        tar::parse_tarfile(raw, fname, alias)?
+    } else {
+        parse_uncompressed(raw, fname, alias, capabilities)?
+    };
+    if compression != 0 {
+        a.compression = compression;
         // `myphar->flags = compression` (tar.c:293), OR'd into the manifest
         // flags for the phar format (phar.c:845)
         a.flags |= a.compression;
-        return Ok(a);
     }
-    if all.starts_with(b"PK\x03\x04") {
-        return zipfmt::parse_zipfile(all, fname, alias, capabilities);
-    }
-    if all.len() >= 512 && tar::is_tar(all, fname) {
-        return tar::parse_tarfile(all, fname, alias);
-    }
-    parse_uncompressed(all, fname, alias, capabilities)
+    Ok(a)
 }
 
 /// Locate `__HALT_COMPILER();` and parse the manifest that follows.
@@ -904,12 +1221,10 @@ fn parse_pharfile(
         }
         arch.alias = implicit.to_vec();
         arch.is_temporary_alias = false;
-        arch.alias_explicit = true;
         p += tmp_len;
     } else if let Some(a) = alias.filter(|a| !a.is_empty()) {
         arch.alias = a.to_vec();
         arch.is_temporary_alias = true;
-        arch.alias_explicit = true;
     } else {
         arch.alias = fname.to_vec();
         arch.is_temporary_alias = true;
@@ -1038,7 +1353,7 @@ fn parse_pharfile(
 }
 
 /// `PHAR_G(require_hash)` as the last `parse` call's VM saw it.
-fn state_require_hash() -> bool {
+pub(crate) fn state_require_hash() -> bool {
     CURRENT_REQUIRE_HASH.with(|c| c.get())
 }
 
@@ -1046,6 +1361,8 @@ thread_local! {
     /// the `phar.require_hash` value the parsers consult (the VM refreshes it
     /// on every entry point)
     static CURRENT_REQUIRE_HASH: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// `PHAR_G(openssl_privatekey)` for the next `phar_create_signature`
+    static OPENSSL_PRIVATEKEY: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
 }
 
 /// Record the live `phar.require_hash` for the parsers.
@@ -1079,7 +1396,7 @@ fn read_signature(all: &[u8], fname: &[u8]) -> Result<(u32, Vec<u8>), String> {
     }
     let sig = &all[n - tail..n - tail + sig_len];
     let end_of_phar = n - tail;
-    let digest = verify_signature(sig_flags, all, end_of_phar, sig).map_err(|e| {
+    let digest = verify_signature(sig_flags, all, end_of_phar, sig, fname).map_err(|e| {
         let prefix = match sig_flags {
             PHAR_SIG_SHA512 => " SHA512 signature could not be verified: ",
             PHAR_SIG_SHA256 => " SHA256 signature could not be verified: ",
@@ -1093,11 +1410,31 @@ fn read_signature(all: &[u8], fname: &[u8]) -> Result<(u32, Vec<u8>), String> {
 }
 
 /// `phar_set_inode` (phar_internal.h:413): the low 16 bits of Zend's string
-/// hash over `archive + entry name`.
+/// hash over `archive +` a `memcpy` from the `zend_string*` object itself
+/// (not `ZSTR_VAL`). For a 1-byte name that copies the refcount byte (`1`),
+/// which is what 020/021.phpt observe.
 pub fn inode_of(fname: &[u8], name: &[u8]) -> u16 {
-    let mut tmp = Vec::with_capacity(fname.len() + name.len());
-    tmp.extend_from_slice(fname);
-    tmp.extend_from_slice(name);
+    // Layout of `zend_string` on 64-bit: gc(8) + h(8) + len(8) + val[].
+    let mut header = [0u8; 24];
+    header[0] = 1; // refcount
+    // IS_STRING type_info low byte; remaining GC bits stay 0 for this probe.
+    header[4] = 6;
+    let len = name.len() as u64;
+    header[16..24].copy_from_slice(&len.to_ne_bytes());
+    let total = fname.len().saturating_add(name.len()).min(1024); // MAXPATHLEN
+    let mut tmp = Vec::with_capacity(total);
+    let take_fname = fname.len().min(total);
+    tmp.extend_from_slice(&fname[..take_fname]);
+    let remain = total - tmp.len();
+    if remain > 0 {
+        let from_header = remain.min(header.len());
+        tmp.extend_from_slice(&header[..from_header]);
+        if remain > from_header {
+            // Past the header: bytes come from val[], i.e. the name itself.
+            let from_val = remain - from_header;
+            tmp.extend_from_slice(&name[..from_val.min(name.len())]);
+        }
+    }
     zend_hash_func(&tmp) as u16
 }
 
@@ -1248,7 +1585,8 @@ pub fn flush_phar_stub(
     arch.halt_offset = out.len() as u64;
     let halt_offset = out.len();
 
-    arch.virtual_dirs.clear();
+    // Keep empty virtual directories across flush (rmdir.phpt). Tar/zip flush
+    // never clears them either; rmdir is what removes a vacated parent.
     // serialize metadata for every live entry
     let mut entries: Vec<&mut Entry> = arch.manifest.iter_mut().filter(|e| !e.is_deleted).collect();
     let mut has_dirs = false;
@@ -1301,7 +1639,14 @@ pub fn flush_phar_stub(
         // 4 (name length) + name + 24 (the six fixed fields) + metadata
         manifest_len += 4 + name_len + 24 + md;
     }
-    let mut manifest = Vec::with_capacity(manifest_len);
+    // bug #65028 — if the length's low byte is CR/LF, the reader treats it as
+    // stub padding; bump the length and append one pad byte after the entries.
+    let mut manifest_pad = false;
+    if matches!(manifest_len as u32 & 0xff, 0x0d | 0x0a) {
+        manifest_len += 1;
+        manifest_pad = true;
+    }
+    let mut manifest = Vec::with_capacity(manifest_len + 4);
     put32(&mut manifest, manifest_len as u32);
     put32(
         &mut manifest,
@@ -1342,7 +1687,16 @@ pub fn flush_phar_stub(
             e.timestamp = now;
         }
         put32(&mut manifest, e.uncompressed_filesize);
-        put32(&mut manifest, e.timestamp);
+        // The native manifest gives a wrapper-created directory an on-disk
+        // timestamp even though its in-memory entry still reports zero.
+        put32(
+            &mut manifest,
+            if e.is_dir && e.timestamp == 0 {
+                now
+            } else {
+                e.timestamp
+            },
+        );
         put32(&mut manifest, e.compressed_filesize);
         put32(&mut manifest, e.crc32);
         put32(&mut manifest, e.flags);
@@ -1351,29 +1705,67 @@ pub fn flush_phar_stub(
         if let Some(m) = &md {
             manifest.extend_from_slice(m);
         }
-        // `phar_flush_ex` reads unchanged entries through the old offsets
-        // before re-pointing them, and the rebuilt image stays live as the
-        // archive's stream, so the contents are kept here too: a buffered
-        // (`donotflush`) flush discards the image it just built
-        let pending = if e.is_dir {
-            None
-        } else {
-            let data = match &e.content {
-                Some(c) => c.clone(),
-                None => entry_content(all, e, &arch.fname)?,
-            };
-            e.content = Some(data.clone());
-            Some(data)
-        };
-        e.offset = data_offset;
+        // Unmodified entries copy their on-disk span as-is (phar.c:2776/3056)
+        // without re-checking CRC — required when the path was overwritten
+        // under a cached manifest (gh13833). Modified / in-memory entries are
+        // re-encoded. A missing source image cannot seek (bug13786).
         e.header_offset = 0;
-        e.is_modified = false;
-        if let Some(data) = pending {
-            let stored = compress_for(e.flags, &data)?;
-            e.compressed_filesize = stored.len() as u32;
+        if e.is_dir {
+            e.offset = data_offset;
+            e.is_modified = false;
+            continue;
+        }
+        if e.content.is_none() && !e.is_modified {
+            // Missing oldfile → seek failure (bug13786). An open but shorter
+            // replacement (gh13833) still seeks; copy whatever remains without
+            // CRC. When the span is valid, also cache uncompressed bytes so a
+            // later buffered compress/getContent does not re-read a stale path
+            // (phar_copy.phpt).
+            if all.is_empty() {
+                return Err(format!(
+                    "unable to seek to start of file \"{}\" while creating new phar \"{}\"",
+                    String::from_utf8_lossy(&e.filename),
+                    String::from_utf8_lossy(&arch.fname)
+                ));
+            }
+            if let Ok(data) = entry_content(all, e, &arch.fname) {
+                e.content = Some(data);
+            }
+            let start = e.offset as usize;
+            let len = e.compressed_filesize as usize;
+            let stored = if start >= all.len() {
+                Vec::new()
+            } else {
+                all[start..(start + len).min(all.len())].to_vec()
+            };
+            e.offset = data_offset;
+            e.is_modified = false;
             data_offset += stored.len() as u64;
             body.extend_from_slice(&stored);
+            continue;
         }
+        let data = match &e.content {
+            Some(c) => c.clone(),
+            None => entry_content(all, e, &arch.fname).map_err(|_| {
+                format!(
+                    "unable to seek to start of file \"{}\" while creating new phar \"{}\"",
+                    String::from_utf8_lossy(&e.filename),
+                    String::from_utf8_lossy(&arch.fname)
+                )
+            })?,
+        };
+        // Keep bytes for a buffered (`donotflush`) flush that discards the
+        // image it just built; disk flushes clear content afterwards.
+        e.content = Some(data.clone());
+        e.offset = data_offset;
+        e.is_modified = false;
+        let stored = compress_for(e.flags, &data)?;
+        e.compressed_filesize = stored.len() as u32;
+        data_offset += stored.len() as u64;
+        body.extend_from_slice(&stored);
+    }
+    if manifest_pad {
+        manifest.push(0);
     }
     debug_assert_eq!(manifest.len(), manifest_len + 4);
     out.extend_from_slice(&manifest);
@@ -1489,9 +1881,12 @@ fn analyze_path(
     if for_create == 0 {
         return false;
     }
-    // creating: the directory has to exist
+    // creating: the parent must exist and be a directory (phar.c:1897-1901);
+    // a plain file at that path (e.g. `foo.phar/.bad`) is not a valid parent
     match name.iter().rposition(|&c| c == b'/') {
-        Some(i) => std::fs::metadata(std::ffi::OsStr::new(&bytes_to_str(&name[..i]))).is_ok(),
+        Some(i) => std::fs::metadata(std::ffi::OsStr::new(&bytes_to_str(&name[..i])))
+            .map(|m| m.is_dir())
+            .unwrap_or(false),
         None => false,
     }
 }
@@ -1616,9 +2011,17 @@ pub fn detect_ext(
                     .iter()
                     .position(|&c| c == b'.')
                     .map(|j| p + 1 + j);
-                if pos.is_none() {
-                    return fail;
+                if pos.is_some() {
+                    // Zend clears ext_str before the next attempt
+                    continue;
                 }
+                // last attempt failed: keep ext_str so split_fname's caller
+                // can tell "invalid url" from "no directory" (phar.c:2147-2159)
+                return ExtInfo {
+                    ext_start: p,
+                    ext_len: ext_len as isize,
+                    ok: false,
+                };
             }
         }
     }
@@ -1717,25 +2120,41 @@ fn open_image(fname: &[u8]) -> Option<File> {
 fn read_open_image(mut file: &File) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     file.seek(SeekFrom::Start(0)).ok()?;
-    file.read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    // A directory fd opens but cannot be read (EISDIR). Zend still hands the
+    // short buffer to the parser, which reports `truncated entry` (gh20732).
+    match file.read_to_end(&mut bytes) {
+        Ok(_) => Some(bytes),
+        Err(_) => Some(Vec::new()),
+    }
 }
 
 /// The bytes entry offsets refer to. A whole-archive compressed file is
 /// decompressed once on open in Zend, so its offsets index this image.
 pub fn archive_image(fname: &[u8], compression: u32) -> Result<Vec<u8>, String> {
-    let raw = read_file(fname).unwrap_or_default();
+    match try_archive_image(fname, compression)? {
+        Some(raw) => Ok(raw),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Like `archive_image`, but `None` when the path cannot be opened at all.
+pub fn try_archive_image(fname: &[u8], compression: u32) -> Result<Option<Vec<u8>>, String> {
+    let Some(raw) = read_file(fname) else {
+        return Ok(None);
+    };
     let (codec, format) = match compression {
         PHAR_FILE_COMPRESSED_GZ => (compression::Codec::Gzip, "gzipped"),
         PHAR_FILE_COMPRESSED_BZ2 => (compression::Codec::Bzip2, "bzipped"),
-        _ => return Ok(raw),
+        _ => return Ok(Some(raw)),
     };
-    compression::decompress(codec, &raw).ok_or_else(|| {
-        format!(
-            "unable to decompress {format} phar archive \"{}\"",
-            String::from_utf8_lossy(fname)
-        )
-    })
+    compression::decompress(codec, &raw)
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "unable to decompress {format} phar archive \"{}\"",
+                String::from_utf8_lossy(fname)
+            )
+        })
 }
 
 fn encode_archive_image(image: Vec<u8>, flags: u32) -> Result<Vec<u8>, String> {
@@ -1763,21 +2182,38 @@ pub fn register(vm: &mut Vm) {
     set_require_hash(rh);
 }
 
-/// `phar_ini_modify_handler` for `phar.readonly`: the setting cannot be turned
-/// off at runtime when it was on at startup, and every open non-data archive's
-/// write bit follows it (`phar_set_writeable_bit`).
-pub fn ini_handler(vm: &mut Vm, readonly: bool, startup: bool) -> bool {
+/// `phar_ini_modify_handler` for `phar.readonly` / `phar.require_hash`: neither
+/// can be turned off at runtime when it was on at startup. Readonly also
+/// updates every open non-data archive's write bit (`phar_set_writeable_bit`).
+pub fn ini_handler(vm: &mut Vm, name: &[u8], value: bool, startup: bool) -> bool {
+    let is_readonly = name == b"phar.readonly";
     if startup {
-        vm.ext.phar.readonly_orig = readonly;
+        if is_readonly {
+            vm.ext.phar.readonly_orig = value;
+        } else {
+            vm.ext.phar.require_hash_orig = value;
+            vm.ext.phar.require_hash = value;
+            set_require_hash(value);
+        }
         return true;
     }
-    if vm.ext.phar.readonly_orig && !readonly {
+    let orig = if is_readonly {
+        vm.ext.phar.readonly_orig
+    } else {
+        vm.ext.phar.require_hash_orig
+    };
+    if orig && !value {
         return false;
     }
-    for a in &vm.ext.phar.archives {
-        if !a.borrow().is_data {
-            a.borrow_mut().is_writeable = !readonly;
+    if is_readonly {
+        for a in &vm.ext.phar.archives {
+            if !a.borrow().is_data {
+                a.borrow_mut().is_writeable = !value;
+            }
         }
+    } else {
+        vm.ext.phar.require_hash = value;
+        set_require_hash(value);
     }
     true
 }
@@ -1792,6 +2228,72 @@ fn alias_taken(alias: &[u8], existing: &[u8], fname: &[u8]) -> String {
     )
 }
 
+/// `phar_free_alias`: drop an unreferenced archive so its alias can be reused.
+/// Returns true when the archive was removed from the fname map.
+pub(crate) fn free_alias(vm: &mut Vm, archive: &Rc<RefCell<Archive>>) -> bool {
+    // Callers pass a lookup clone, so an unreferenced archive is held only by
+    // the fname map and that temporary (strong_count == 2). A Phar object or
+    // open stream pushes the count to 3+, matching Zend's `phar->refcount`
+    // check (util.c:1004).
+    if Rc::strong_count(archive) > 2 {
+        return false;
+    }
+    let fname = archive.borrow().fname.clone();
+    vm.ext.phar.archives.retain(|x| !Rc::ptr_eq(x, archive));
+    vm.ext
+        .phar
+        .runtime_aliases
+        .retain(|_, weak| weak.upgrade().is_some_and(|a| a.borrow().fname != fname));
+    true
+}
+
+/// Bind `alias` onto an already-open archive, as `phar_get_archive` does when
+/// loadPhar/mapPhar reuses a fname-map entry.
+fn bind_alias_on_open(
+    vm: &mut Vm,
+    archive: &Rc<RefCell<Archive>>,
+    alias: &[u8],
+    fname: &[u8],
+) -> Result<(), String> {
+    {
+        let ar = archive.borrow();
+        if !ar.is_temporary_alias && ar.alias != alias {
+            return Err(alias_taken(alias, &ar.fname, fname));
+        }
+    }
+    if let Some(existing) = vm.ext.phar.lookup_alias(alias)
+        && !Rc::ptr_eq(&existing, archive)
+    {
+        let existing_fname = existing.borrow().fname.clone();
+        // util.c:1076 — free succeeds clears the error but still FAILURE.
+        if free_alias(vm, &existing) {
+            return Err(String::new());
+        }
+        return Err(alias_taken(alias, &existing_fname, fname));
+    }
+    archive.borrow_mut().alias = alias.to_vec();
+    archive.borrow_mut().is_temporary_alias = false;
+    Ok(())
+}
+
+/// phar.c:596 — a cached tar/zip opened as Phar must still carry a stub when
+/// `phar.readonly=1`, otherwise stream/dir opens reject it.
+fn reject_stubless_readonly(vm: &Vm, a: &Rc<RefCell<Archive>>, shown: &[u8]) -> Result<(), String> {
+    if !a.borrow().is_data
+        && a.borrow().halt_offset == 0
+        && !a.borrow().is_brandnew
+        && (a.borrow().is_tar || a.borrow().is_zip)
+        && readonly(vm)
+        && a.borrow().find(b".phar/stub.php").is_none()
+    {
+        return Err(format!(
+            "'{}' is not a phar archive. Use PharData::__construct() for a standard zip or tar archive",
+            String::from_utf8_lossy(shown)
+        ));
+    }
+    Ok(())
+}
+
 /// `phar_open_from_filename`: reuse a cached archive, otherwise parse the file.
 pub fn open_from_filename(
     vm: &mut Vm,
@@ -1799,8 +2301,43 @@ pub fn open_from_filename(
     alias: Option<&[u8]>,
 ) -> Result<Rc<RefCell<Archive>>, String> {
     set_require_hash(vm.ini_on(b"phar.require_hash"));
+    let explicit = alias.filter(|a| !a.is_empty());
+    // Resolve by the caller's name first so an alias host like
+    // `phar://alias.phar/file` still hits `phar_get_archive` before path
+    // expansion turns the alias into a cwd-relative file path.
     if let Some(a) = vm.ext.phar.get(fname) {
+        // Clone the fname before any nested borrow_mut (bind_alias_on_open);
+        // a temporary `a.borrow()` in the call args would live for the whole
+        // statement and panic on RefCell reborrow.
+        let shown = a.borrow().fname.clone();
+        reject_stubless_readonly(vm, &a, &shown)?;
+        if let Some(al) = explicit {
+            bind_alias_on_open(vm, &a, al, &shown)?;
+        }
         return Ok(a);
+    }
+    // `php_stream_open_wrapper`'s `actual` path (phar.c:1486-1490)
+    let expanded =
+        crate::builtins::fs::expand_filepath(vm, fname, None).unwrap_or_else(|| fname.to_vec());
+    let fname = expanded.as_slice();
+    if let Some(a) = vm.ext.phar.get(fname) {
+        reject_stubless_readonly(vm, &a, fname)?;
+        if let Some(al) = explicit {
+            bind_alias_on_open(vm, &a, al, fname)?;
+        }
+        return Ok(a);
+    }
+    // An explicit alias already owned by another live archive cannot be
+    // overloaded (util.c:1070-1082), even before we parse the new file.
+    if let Some(al) = explicit
+        && let Some(existing) = vm.ext.phar.lookup_alias(al)
+        && existing.borrow().fname != fname
+    {
+        let existing_fname = existing.borrow().fname.clone();
+        if free_alias(vm, &existing) {
+            return Err(String::new());
+        }
+        return Err(alias_taken(al, &existing_fname, fname));
     }
     let Some((all, version, file)) = read_versioned_image(fname) else {
         return Err(format!(
@@ -1809,6 +2346,33 @@ pub fn open_from_filename(
         ));
     };
     let mut a = parse(&all, fname, alias, Capabilities::of(vm))?;
+    // Manifest alias (or the explicit one parse applied) may collide too.
+    if !a.alias.is_empty()
+        && let Some(existing) = vm.ext.phar.lookup_alias(&a.alias)
+        && existing.borrow().fname != fname
+    {
+        let existing_fname = existing.borrow().fname.clone();
+        if !free_alias(vm, &existing) {
+            let f = String::from_utf8_lossy(fname);
+            return Err(match (a.is_tar, a.is_zip) {
+                (true, _) => format!(
+                    "phar error: Unable to add tar-based phar \"{f}\", alias is already in use"
+                ),
+                (_, true) => format!(
+                    "phar error: Unable to add zip-based phar \"{f}\" with {} alias, alias is already in use",
+                    if a.is_temporary_alias {
+                        "explicit"
+                    } else {
+                        "implicit"
+                    }
+                ),
+                _ => format!(
+                    "Cannot open archive \"{f}\", alias is already in use by existing archive"
+                ),
+            });
+        }
+        let _ = existing_fname;
+    }
     a.open_backing_stream(vm, Some(file));
     vm.ext.phar.prime_stream_image(&a, all, version);
     let rc = Rc::new(RefCell::new(a));
@@ -1826,27 +2390,34 @@ pub fn open_or_create(
 ) -> Result<Rc<RefCell<Archive>>, String> {
     set_require_hash(vm.ini_on(b"phar.require_hash"));
     let is_executable = if is_data { 0 } else { 1 };
-    let info = detect_ext(&vm.ext.phar, fname, is_executable, 0, true);
+    // detect_ext indexes into the caller's path; keep it for the extension
+    // slice below even after we expand for the stored archive name
+    let requested = fname;
+    let info = detect_ext(&vm.ext.phar, requested, is_executable, 0, true);
     let info = if info.ok {
         info
     } else {
-        let create = detect_ext(&vm.ext.phar, fname, is_executable, 1, true);
+        let create = detect_ext(&vm.ext.phar, requested, is_executable, 1, true);
         if !create.ok {
             return Err(if create.ext_len == -2 {
                 format!(
                     "Cannot create a phar archive from a URL like \"{}\". Phar objects can only be created from local files",
-                    String::from_utf8_lossy(fname)
+                    String::from_utf8_lossy(requested)
                 )
             } else {
                 format!(
                     "Cannot create phar '{}', file extension (or combination) not recognised or the directory does not exist",
-                    String::from_utf8_lossy(fname)
+                    String::from_utf8_lossy(requested)
                 )
             });
         }
         create
     };
-    let _ = info;
+    // `php_stream_open_wrapper`'s `actual` path (phar.c:1486-1490): existing
+    // and brand-new archives both store the expanded name in error text.
+    let full = crate::builtins::fs::expand_filepath(vm, requested, None)
+        .unwrap_or_else(|| requested.to_vec());
+    let fname = full.as_slice();
     // `phar_get_archive`'s alias branch: an alias that names a different
     // archive cannot be overloaded (util.c:1071)
     let explicit = alias.filter(|a| !a.is_empty());
@@ -1885,31 +2456,65 @@ pub fn open_or_create(
         return Ok(a);
     }
     if let Some((all, version, file)) = read_versioned_image(fname) {
+        // Extension intent for `phar_open_or_create_{tar,zip}`: a regular
+        // phar sitting under a .tar/.zip name must be refused.
+        let ext_start = info.ext_start.min(fname.len());
+        let ext_len = (info.ext_len.max(0) as usize).min(fname.len().saturating_sub(ext_start));
+        let ext = &fname[ext_start..ext_start + ext_len];
+        let ext_has = |c: u8, tail: &[u8]| {
+            ext.iter()
+                .position(|&x| x == c)
+                .is_some_and(|i| ext.len() - i >= 3 && &ext[i + 1..i + 3] == tail)
+        };
+        let wants_zip = ext_has(b'z', b"ip");
+        let wants_tar = !wants_zip && ext_has(b't', b"ar");
         return match parse(&all, fname, alias, Capabilities::of(vm)) {
             Ok(mut a) => {
+                if wants_zip && !a.is_zip {
+                    return Err(format!(
+                        "phar zip error: phar \"{}\" already exists as a regular phar and must be deleted from disk prior to creating as a zip-based phar",
+                        String::from_utf8_lossy(fname)
+                    ));
+                }
+                if wants_tar && !a.is_tar {
+                    return Err(format!(
+                        "phar tar error: \"{}\" already exists as a regular phar and must be deleted from disk prior to creating as a tar-based phar",
+                        String::from_utf8_lossy(fname)
+                    ));
+                }
                 // `phar_open_from_fp` cannot take an alias another live archive
                 // already answers to (phar.c:1292)
                 if let Some(ex) = vm.ext.phar.lookup_alias(&a.alias)
                     && ex.borrow().fname != fname
-                    && Rc::strong_count(&ex) > 1
                 {
-                    let f = String::from_utf8_lossy(fname);
-                    return Err(match (a.is_tar, a.is_zip) {
-                        (true, _) => format!(
-                            "phar error: Unable to add tar-based phar \"{f}\", alias is already in use"
-                        ),
-                        (_, true) => format!(
-                            "phar error: Unable to add zip-based phar \"{f}\" with {} alias, alias is already in use",
-                            if alias.is_some() {
-                                "explicit"
-                            } else {
-                                "implicit"
-                            }
-                        ),
-                        _ => format!(
-                            "Cannot open archive \"{f}\", alias is already in use by existing archive"
-                        ),
-                    });
+                    // zip.c: "implicit" = alias from `.phar/alias.txt`,
+                    // "explicit" = constructor/loadPhar alias argument.
+                    let kind = if a.is_temporary_alias {
+                        "explicit"
+                    } else {
+                        "implicit"
+                    };
+                    if !free_alias(vm, &ex) {
+                        let f = String::from_utf8_lossy(fname);
+                        return Err(match (a.is_tar, a.is_zip) {
+                            (true, _) => format!(
+                                "phar error: Unable to add tar-based phar \"{f}\", alias is already in use"
+                            ),
+                            (_, true) => format!(
+                                "phar error: Unable to add zip-based phar \"{f}\" with {kind} alias, alias is already in use"
+                            ),
+                            _ => format!(
+                                "Cannot open archive \"{f}\", alias is already in use by existing archive"
+                            ),
+                        });
+                    }
+                }
+                // tar.c / zip.c `phar_open_or_create_*`: the caller's
+                // is_data flag overwrites the stub-derived value so a Phar
+                // can open a stubless .phar.tar and fail later in the SPL
+                // directory constructor (phar_object.c:1239 mirrors this).
+                if a.is_tar || a.is_zip {
+                    a.is_data = is_data;
                 }
                 a.open_backing_stream(vm, Some(file));
                 vm.ext.phar.prime_stream_image(&a, all, version);
@@ -1933,14 +2538,16 @@ pub fn open_or_create(
         return Err(String::new());
     }
     // brand new archive
-    let full =
-        crate::builtins::fs::expand_filepath(vm, fname, None).unwrap_or_else(|| fname.to_vec());
     let mut a = Archive::new(full.clone());
     a.is_writeable = true;
     a.is_brandnew = true;
     a.ext_len = ext_len_of(&full);
-    // the extension picks the container, as phar_open_or_create_filename does
-    let ext = &fname[info.ext_start..info.ext_start + info.ext_len.max(0) as usize];
+    // the extension picks the container, as phar_open_or_create_filename does;
+    // detect_ext indexes into the pre-expansion name, so map through `full`
+    // when the caller's relative path was expanded above
+    let ext_start = info.ext_start.min(full.len());
+    let ext_len = (info.ext_len.max(0) as usize).min(full.len().saturating_sub(ext_start));
+    let ext = &full[ext_start..ext_start + ext_len];
     let ext_has = |c: u8, tail: &[u8]| {
         ext.iter()
             .position(|&x| x == c)
@@ -1957,7 +2564,6 @@ pub fn open_or_create(
     } else {
         a.alias = alias.map(|x| x.to_vec()).unwrap_or_else(|| full.clone());
         a.is_temporary_alias = alias.is_none();
-        a.alias_explicit = alias.is_some();
         if let Some(al) = alias.filter(|a| !a.is_empty())
             && let Some(ex) = vm.ext.phar.lookup_alias(al)
         {
@@ -1972,29 +2578,86 @@ pub fn open_or_create(
 
 /// Write the archive back to disk (`phar_flush`).
 pub fn flush(vm: &mut Vm, a: &Rc<RefCell<Archive>>) -> Result<(), String> {
-    let (fname, compression) = {
+    // Brand-new archives with no live entries must not hit the disk
+    // (test_unset.phpt): setAlias/setMetadata alone stay in-memory until
+    // something actually adds a file, matching Zend's deferred create.
+    {
         let arch = a.borrow();
-        (arch.fname.clone(), arch.compression)
+        if arch.is_brandnew && arch.live_entries().next().is_none() {
+            return Ok(());
+        }
+    }
+    let (fname, compression, deferred) = {
+        let arch = a.borrow();
+        (
+            arch.fname.clone(),
+            arch.compression,
+            arch.deferred_image.clone(),
+        )
     };
-    let existing = archive_image(&fname, compression)?;
+    // Prefer the deferred in-memory image as the rebuild source when one
+    // exists (Zend's `phar->fp` after a buffered flush). Otherwise reopen the
+    // path like `phar_flush`'s `oldfile`; a missing file yields an empty
+    // buffer so entry copy reports seek/copy errors (bug13786 / gh24531).
+    let existing = match deferred {
+        Some(bytes) => (*bytes).clone(),
+        None => try_archive_image(&fname, compression)?.unwrap_or_default(),
+    };
     let out = {
         let mut arch = a.borrow_mut();
-        if arch.is_zip {
-            zipfmt::flush_zip(&mut arch, &existing)?
+        let built = if arch.is_zip {
+            zipfmt::flush_zip(&mut arch, &existing).map_err(|err| {
+                if err.contains("unable to copy contents of file")
+                    || err.contains("unable to seek to start of file")
+                {
+                    format!(
+                        "phar zip flush of \"{}\" failed: {err}",
+                        String::from_utf8_lossy(&fname)
+                    )
+                } else {
+                    err
+                }
+            })?
         } else if arch.is_tar {
             tar::flush_tar(&mut arch, &existing)?
         } else {
             flush_phar(&mut arch, &existing)?
-        }
+        };
+        arch.purge_removable_deleted();
+        built
     };
+    let out = encode_archive_image(out, compression)?;
     if a.borrow().donotflush {
+        // Defer the disk write but keep the rebuilt image for later reads /
+        // includes (zip.c:1513-1515).
+        a.borrow_mut().deferred_image = Some(Rc::new(out));
+        a.borrow_mut().is_brandnew = false;
         return Ok(());
     }
-    let out = encode_archive_image(out, compression)?;
+    a.borrow_mut().deferred_image = None;
     // `phar->is_modified` is never cleared by `phar_flush`, so `getModified()`
     // keeps reporting true for the rest of the request
     write_file(&fname, &out)
         .map_err(|e| format!("unable to open new phar \"{}\" for writing", e))?;
-    let _ = vm;
+    // Match Zend's post-flush `fp_type = PHAR_FP`: drop retained entry buffers
+    // so a later flush must read through the archive image (bug13786).
+    for entry in a.borrow_mut().manifest.iter_mut() {
+        entry.content = None;
+    }
+    // Invalidate any stale on-disk stream cache for this archive.
+    if vm
+        .ext
+        .phar
+        .stream_image
+        .as_ref()
+        .is_some_and(|image| image.filename == fname)
+    {
+        vm.ext.phar.stream_image = None;
+    }
+    // Re-open the backing fd on the file we just wrote (classic phars only).
+    if let Ok(mut arch) = a.try_borrow_mut() {
+        arch.backing_file = None;
+        arch.open_backing_stream(vm, open_image(&fname));
+    }
     Ok(())
 }

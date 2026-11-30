@@ -11,10 +11,12 @@ use crate::{
     zval::{ZStr, Zval},
 };
 use std::{
+    cell::Cell,
     collections::HashMap,
     ffi::{CStr, CString, c_int, c_uint, c_void},
     ptr::{self, NonNull},
     rc::Rc,
+    sync::Once,
 };
 
 pub(super) fn default_abi() -> i64 {
@@ -98,6 +100,7 @@ impl Scope {
         declarations: declarations::Scope,
         filename: Option<&[u8]>,
     ) -> Result<Self, BindError> {
+        ensure_process_abi();
         let library = filename
             .map(|filename| {
                 let error = |detail| BindError::Library {
@@ -244,9 +247,8 @@ pub(super) fn function_target(slot: &Address) -> Option<Address> {
         target.function_pointer()?;
         return Some(target);
     }
-    // A declared C global can be initialized or changed by native code.
-    // PHP-created pointer slots must already carry Address provenance.
-    let _storage_owner = slot.global_library()?;
+    // Remembered provenance covers closures, which dladdr cannot name.
+    // A copied function pointer (clone) still has the raw code bits.
     let address = NonNull::new(slot.pointer_bits()? as *mut c_void)?;
     let library = Library::containing(address)?;
     Some(Address::function(address, Some(library)))
@@ -380,6 +382,20 @@ fn pass(
     let input = scalar_input.as_ref().unwrap_or(value);
     if let Some(ty) = ty {
         if let Kind::Pointer(target) = &*ty.0 {
+            if matches!(&*target.0, Kind::Function(_)) && data.is_none() && !value.is_null() {
+                let Some(code) = create_callback(vm, &ty.child(target), value) else {
+                    return Err("");
+                };
+                let Some(pointer) = code.function_pointer() else {
+                    return Err("");
+                };
+                return Ok((
+                    15,
+                    Value {
+                        pointer: pointer.as_ptr(),
+                    },
+                ));
+            }
             return Ok((15, buffers.pointer(value, Some(target))?));
         }
         let scalar = ty
@@ -411,6 +427,14 @@ fn invoke(
     function: NonNull<c_void>,
     args: &Arguments,
 ) -> Zval {
+    if signature.result.record().is_some()
+        || signature
+            .parameters
+            .iter()
+            .any(|parameter| parameter.record().is_some())
+    {
+        return invoke_aggregate(vm, name, signature, function, args);
+    }
     let fixed = signature.parameters.len();
     let actual = args.len();
     if actual < fixed || (!signature.variadic && fixed != actual) {
@@ -444,7 +468,12 @@ fn invoke(
                 kinds.push(kind);
                 values.push(value);
             }
-            Err(message) => return error(vm, message),
+            Err(message) => {
+                if vm.exception.is_some() {
+                    return Zval::Null;
+                }
+                return error(vm, message);
+            }
         }
         if vm.exception.is_some() {
             return Zval::Null;
@@ -456,18 +485,22 @@ fn invoke(
         .collect();
     let mut result = Value { opaque: 0 };
     // SAFETY: backing arguments remain live and aligned. libffi implements the
-    // ABI described by the caller's C declaration.
-    let status = unsafe {
-        php_rs_ffi_call(
-            function.as_ptr(),
-            return_kind,
-            fixed as c_uint,
-            actual as c_uint,
-            c_int::from(signature.variadic),
-            kinds.as_ptr(),
-            locations.as_mut_ptr(),
-            ptr::from_mut(&mut result).cast(),
-        )
+    // ABI described by the caller's C declaration. The guard lets a callee
+    // reenter for zend_write or a PHP closure.
+    let status = {
+        let _guard = FfiGuard::enter(vm);
+        unsafe {
+            php_rs_ffi_call(
+                function.as_ptr(),
+                return_kind,
+                fixed as c_uint,
+                actual as c_uint,
+                c_int::from(signature.variadic),
+                kinds.as_ptr(),
+                locations.as_mut_ptr(),
+                ptr::from_mut(&mut result).cast(),
+            )
+        }
     };
     if status != 0 {
         return error(vm, "Cannot prepare callback CIF");
@@ -515,7 +548,13 @@ fn invoke(
                 {
                     object(vm, CData::pointer(signature.result.clone(), Some(address)))
                 } else {
-                    error(vm, "Unsupported external C pointer result")
+                    let Some(address) = NonNull::new(result.pointer.cast::<u8>()) else {
+                        return Zval::Null;
+                    };
+                    object(
+                        vm,
+                        CData::pointer(signature.result.clone(), Some(Address::external(address))),
+                    )
                 }
             }
             _ => unreachable!(),
@@ -582,3 +621,5 @@ pub(super) fn call(vm: &mut Vm, args: &mut Arguments) -> Zval {
         None => error(vm, format!("Attempt to call undefined C function '{name}'")),
     }
 }
+
+include!("ffi_abi.rs");

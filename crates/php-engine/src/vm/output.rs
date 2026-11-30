@@ -177,6 +177,13 @@ impl Vm<'_> {
         if let Some(cb) = self.header_callback.take() {
             self.call_value(&cb, Vec::new());
         }
+        // The CLI server writes headers to the client here. A reset peer
+        // makes that send fail, so the flag stays clear and the script
+        // continues only when `ignore_user_abort` is on.
+        if self.cli_client.is_some_and(super::output_fd::client_reset) {
+            self.abort_stdout();
+            return;
+        }
         self.headers_sent = true;
     }
 
@@ -218,20 +225,31 @@ impl Vm<'_> {
             // main/output.c:230: before a request activates output, a write
             // goes straight to stdout and sends no headers
             if self.stdout_is_closed() {
+                self.abort_stdout();
                 return;
             }
-            let _ = self.out.write_all(b);
-            let _ = self.out.flush();
+            if self.out.write_all(b).is_err() || self.out.flush().is_err() {
+                self.abort_stdout();
+            }
             return;
         }
         self.send_headers();
         if self.stdout_is_closed() {
+            self.abort_stdout();
             return;
         }
-        let _ = self.out.write_all(b);
-        // plain_wrapper writes are unbuffered: each output call is
-        // visible immediately (stderr/other processes interleave)
-        let _ = self.out.flush();
+        if self.out.write_all(b).is_err() || self.out.flush().is_err() {
+            self.abort_stdout();
+        }
+    }
+
+    /// `sapi_cli_ub_write`: a failed stdout write sets exit status 255 and,
+    /// unless `ignore_user_abort` is on, bails out (`php_handle_aborted_connection`).
+    fn abort_stdout(&mut self) {
+        self.exit_status = 255;
+        if !self.ini_on(b"ignore_user_abort") {
+            self.bailout = true;
+        }
     }
 
     /// `pclose(pager_pipe)`: run `cli.pager` under the shell, hand it what the
@@ -467,6 +485,16 @@ impl Vm<'_> {
         // the internal iconv handler converts internal -> output encoding
         if self.ob[level].name.as_bytes() == b"ob_iconv_handler" {
             return Some(crate::builtins::iconv::ob_handler(self, data));
+        }
+        #[cfg(feature = "ext-tidy")]
+        if self.ob[level].name.as_bytes() == b"ob_tidyhandler" {
+            let first = self.ob[level].flags & 0x100 == 0;
+            self.ob[level].flags |= 0x100;
+            return if first && mode & OB_FINAL != 0 && self.ext.tidy_clean_output {
+                crate::builtins::tidy::output_handler(self, data)
+            } else {
+                None
+            };
         }
         // "zlib output compression" / the ob_gzhandler alias (zlib.c:294)
         #[cfg(feature = "ext-zlib")]

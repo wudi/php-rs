@@ -41,7 +41,9 @@ fn bytes(vm: &mut Vm, args: &CallArgs, i: usize) -> Vec<u8> {
 }
 
 fn sval(v: &[u8]) -> String {
-    String::from_utf8_lossy(v).into_owned()
+    // PHP error text embeds path bytes as-is (latin1), not U+FFFD replacement
+    // (create_path_error.phpt).
+    v.iter().map(|&b| char::from(b)).collect()
 }
 
 fn e(fname: &[u8]) -> String {
@@ -72,14 +74,17 @@ fn throw_phar(vm: &mut Vm, msg: impl AsRef<str>) {
 /// the flags in force at that moment, so a caller that flips the flags
 /// (`compressFiles`, `decompressFiles`) must snapshot the data first.
 fn cache_contents(ar: &mut Archive, err: &mut Option<String>) {
-    let raw = match super::archive_image(&ar.fname, ar.compression) {
-        Ok(raw) => raw,
-        Err(message) => {
-            if err.is_none() {
-                *err = Some(message);
+    let raw = match &ar.deferred_image {
+        Some(bytes) => (**bytes).clone(),
+        None => match super::archive_image(&ar.fname, ar.compression) {
+            Ok(raw) => raw,
+            Err(message) => {
+                if err.is_none() {
+                    *err = Some(message);
+                }
+                return;
             }
-            return;
-        }
+        },
     };
     let fname = ar.fname.clone();
     for e in ar
@@ -136,17 +141,29 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         throw_bad(vm, "Cannot call constructor twice");
         return Zval::Null;
     }
-    // `phar_split_fname`: the archive part, for RecursiveDirectoryIterator
+    // `phar_split_fname`: the archive part, for RecursiveDirectoryIterator.
+    // phar_object.c:1152 uses for_create=2 so an existing file still matches.
     vm.ext.phar.cwd = vm.cwd.as_bytes().to_vec();
     let (arch, entry, split) =
-        match super::split_fname(&vm.ext.phar, &fname, if is_data { 0 } else { 1 }, 1) {
+        match super::split_fname(&vm.ext.phar, &fname, if is_data { 0 } else { 1 }, 2) {
             Some((a, e)) => (a, e, true),
             None => (fname.clone(), b"/".to_vec(), false),
         };
     // phar_split_fname resolves the archive path itself; when it failed the
-    // name is reported exactly as given (a relative or `phar://` string)
+    // name is reported exactly as given (a relative or `phar://` string).
+    // expand_filepath failure (e.g. PATH_MAX) becomes the empty-message
+    // constructor error (bug77396.phpt / phar_object.c:1185).
     let real = if split {
-        crate::builtins::fs::expand_filepath(vm, &arch, None).unwrap_or(arch.clone())
+        match crate::builtins::fs::expand_filepath(vm, &arch, None) {
+            Some(p) => p,
+            None => {
+                vm.throw_error(
+                    "UnexpectedValueException",
+                    "Phar creation or opening failed",
+                );
+                return Zval::Null;
+            }
+        }
     } else {
         arch
     };
@@ -187,26 +204,56 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
-    if !is_data && is_arch_data {
-        throw_unexpected(
-            vm,
-            "Phar class can only be used for executable tar and zip archives",
-        );
+    if (is_data && !is_arch_data) || (!is_data && is_arch_data) {
+        if is_data {
+            throw_unexpected(
+                vm,
+                "PharData class can only be used for non-executable tar and zip archives",
+            );
+        } else {
+            throw_unexpected(
+                vm,
+                "Phar class can only be used for executable tar and zip archives",
+            );
+        }
         return Zval::Null;
     }
+    // phar_object.c:1223-1228 — when split succeeded, append entry (even "/")
+    // so RDI opens `phar://archive/`; a failed split keeps bare `phar://archive`.
     let mut sub = b"phar://".to_vec();
     sub.extend_from_slice(&a.borrow().fname);
-    if entry != b"/" {
+    if split {
         sub.extend_from_slice(&entry);
     }
     with_fs(&o, |d| {
         d.phar = Some(a.clone());
     });
-    // the parent RecursiveDirectoryIterator constructor
-    spl_directory::fs_construct_on(vm, &o, &sub, flags, spl_directory::DIT_CTOR_FLAGS);
+    // zend_call_known_instance_method(RecursiveDirectoryIterator::__construct):
+    // call the parent Func so warnings say RDI, not Phar::__construct.
+    const SKIPDOTS_UNIX: i64 = 0x1000 | 0x2000;
+    let flags_val = flags.unwrap_or(SKIPDOTS_UNIX);
+    if let Some(ce) = vm.find_class(b"recursivedirectoryiterator")
+        && let Some(ctor) = ce.methods.get(b"__construct".as_slice())
+    {
+        vm.call_method_func(
+            o.clone(),
+            ctor.clone(),
+            vec![Zval::from(sub), Zval::Long(flags_val)],
+        );
+    } else {
+        spl_directory::fs_construct_on(
+            vm,
+            &o,
+            &sub,
+            Some(flags_val),
+            spl_directory::DIT_CTOR_FLAGS,
+        );
+    }
     if vm.exception.is_some() {
         return Zval::Null;
     }
+    // phar_object.c:1238 — the constructor's is_data wins over the parse
+    a.borrow_mut().is_data = is_data;
     with_fs(&o, |d| d.info_class = Rc::from("PharFileInfo"));
     Zval::Null
 }
@@ -308,24 +355,19 @@ pub fn default_stub(index: &[u8], web: &[u8]) -> ZStr {
 
 fn running(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let return_phar = !has_arg(args, 0) || crate::vm::ops::truthy(&arg(args, 0));
-    match pstream::current(vm) {
-        Some(a) => {
-            let ar = a.borrow();
-            if return_phar {
-                Zval::Str(ZStr::from_slice(&ar.fname))
-            } else {
-                let f = ar.fname.clone();
-                drop(ar);
-                let (file, _) = vm.current_location();
-                let name = file.as_bytes()[7..]
-                    .strip_prefix(f.as_slice())
-                    .unwrap_or(b"")
-                    .to_vec();
-                Zval::Str(ZStr::from_slice(&name))
-            }
+    let (file, _) = vm.current_location();
+    if file
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"phar://"))
+        && let Some((arch, _)) = pstream::split_url(vm, file.as_bytes())
+    {
+        if return_phar {
+            return Zval::Str(ZStr::from_slice(&file.as_bytes()[..arch.len() + 7]));
         }
-        None => Zval::from(""),
+        return Zval::Str(ZStr::new(arch));
     }
+    Zval::Str(ZStr::empty())
 }
 
 fn is_valid_phar_filename(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -371,6 +413,18 @@ fn unlink_archive(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
+    // open_from_filename clones into `a`; the fname map holds one more. A
+    // live Phar/PharFileInfo/stream pushes strong_count above 2 (free_alias).
+    if Rc::strong_count(&a) > 2 {
+        throw_phar(
+            vm,
+            format!(
+                "phar archive \"{}\" has open file handles or objects.  fclose() all file handles, and unset() all objects prior to calling unlinkArchive()",
+                e(&a.borrow().fname)
+            ),
+        );
+        return Zval::Null;
+    }
     let real = a.borrow().fname.clone();
     vm.ext.phar.archives.retain(|x| !Rc::ptr_eq(x, &a));
     let _ = std::fs::remove_file(std::ffi::OsStr::new(&sval(&real)));
@@ -386,6 +440,8 @@ fn load_phar(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     match super::open_from_filename(vm, &fname, alias.as_deref()) {
         Ok(_) => Zval::Bool(true),
+        // util.c:1076 — free_alias cleared the diagnostic; report false only
+        Err(msg) if msg.is_empty() => Zval::Bool(false),
         Err(msg) => {
             throw_phar(vm, msg);
             Zval::Null
@@ -403,8 +459,15 @@ fn map_phar(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let _ = args;
     let (file, _) = vm.current_location();
     let name = file.as_bytes().to_vec();
-    // `__COMPILER_HALT_OFFSET__` must be defined in this file
-    if vm.halt_offsets.get(&ZStr::from_slice(&name)).is_none() {
+    // `phar_open_executed_filename`: a zip/tar opened by `phar_compile_file`
+    // is already in the fname map, so the HALT check is skipped. Classic
+    // phars still require `__COMPILER_HALT_OFFSET__` before parsing.
+    let expanded =
+        crate::builtins::fs::expand_filepath(vm, &name, None).unwrap_or_else(|| name.clone());
+    if vm.ext.phar.get(&expanded).is_none()
+        && vm.halt_offsets.get(&ZStr::from_slice(&name)).is_none()
+        && vm.halt_offsets.get(&ZStr::from_slice(&expanded)).is_none()
+    {
         throw_phar(vm, "__HALT_COMPILER(); must be declared in a phar");
         return Zval::Null;
     }
@@ -418,24 +481,141 @@ fn map_phar(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn intercept_file_funcs(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
-    // the file functions already route `phar://` through the wrapper, so the
-    // interceptor has nothing left to install
-    let _ = vm;
+    vm.ext.phar.intercepted = true;
     Zval::Null
 }
 
-fn mount(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
-    let _ = vm;
-    Zval::Null
-}
+fn mount(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    use crate::builtins::{fs, streams};
+    use std::os::unix::ffi::OsStringExt;
 
-fn mung_server(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
-    let _ = vm;
-    Zval::Null
-}
+    let path = bytes(vm, args, 0);
+    let target = bytes(vm, args, 1);
+    for (i, value) in [path.as_slice(), target.as_slice()].into_iter().enumerate() {
+        if value.contains(&0) {
+            vm.arg_value_error(i + 1, "must not contain any null bytes");
+            return Zval::Null;
+        }
+    }
+    let (filename, _) = vm.current_location();
+    let filename = filename.as_bytes();
+    let is_phar = |name: &[u8]| name.starts_with(b"phar://");
+    let (arch, member, display) = if is_phar(filename) {
+        if is_phar(&path) {
+            throw_phar(
+                vm,
+                format!(
+                    "Can only mount internal paths within a phar archive, use a relative path instead of \"{}\"",
+                    e(&path)
+                ),
+            );
+            return Zval::Null;
+        }
+        let Some((arch, _)) = pstream::split_url(vm, filename) else {
+            return Zval::Null;
+        };
+        (
+            arch,
+            path.strip_prefix(b"/").unwrap_or(&path).to_vec(),
+            path,
+        )
+    } else if vm.ext.phar.get(filename).is_some()
+        || (filename.windows(5).any(|p| p == b".phar")
+            && vm.halt_offsets.get(&ZStr::from_slice(filename)).is_some()
+            && !fs::check_open_basedir(vm, filename)
+            && crate::sandbox::check_fs(vm, filename, false)
+            && pstream::archive_for(vm, filename).is_ok())
+    {
+        (
+            filename.to_vec(),
+            path.strip_prefix(b"/").unwrap_or(&path).to_vec(),
+            path,
+        )
+    } else if is_phar(&path)
+        && let Some((arch, entry)) = pstream::split_url(vm, &path)
+    {
+        (arch, entry[1..].to_vec(), entry)
+    } else {
+        throw_phar(
+            vm,
+            format!("Mounting of {} to {} failed", e(&path), e(&target)),
+        );
+        return Zval::Null;
+    };
 
-fn web_phar(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
-    let _ = vm;
+    let Some(archive) = vm.ext.phar.get(&arch) else {
+        throw_phar(
+            vm,
+            format!("{} is not a phar archive, cannot mount", e(&arch)),
+        );
+        return Zval::Null;
+    };
+    let archive_path = archive.borrow().fname.clone();
+    let duplicate = {
+        let ar = archive.borrow();
+        ar.find(&member).is_some() || ar.mounts.contains_key(&member)
+    };
+    let host = (|| {
+        if member.is_empty()
+            || path_check(&member).is_err()
+            || path_is_magic_phar(&member)
+            || target.is_empty()
+            || duplicate
+            || fs::check_open_basedir(vm, &archive_path)
+            || !crate::sandbox::check_fs(vm, &archive_path, false)
+        {
+            return None;
+        }
+        if mounted_entry_stat(vm, &archive, &member).is_some() || vm.exception.is_some() {
+            return None;
+        }
+        let source = if is_phar(&target) {
+            let (arch, member) = pstream::split_url(vm, &target)?;
+            let cached = vm.ext.phar.get(&arch);
+            let source_path = cached.as_ref().map_or_else(
+                || fs::abs_path(vm, &arch),
+                |archive| archive.borrow().fname.clone(),
+            );
+            if !pstream::mount_access(vm, &source_path, true) {
+                return None;
+            }
+            let source = pstream::archive_for(vm, &source_path).ok()?;
+            let entry = &member[1..];
+            let ar = source.borrow();
+            ar.mounted_target(entry)
+                .unwrap_or_else(|| super::MountTarget::Archive {
+                    path: source_path,
+                    entry: entry.to_vec(),
+                })
+        } else if streams::path_scheme(&target).is_none() {
+            let host = std::fs::canonicalize(fs::os_path(&fs::abs_path(vm, &target)))
+                .ok()?
+                .into_os_string()
+                .into_vec();
+            super::MountTarget::Local(host)
+        } else {
+            return None;
+        };
+        let stat = pstream::mounted_stat(vm, &source, true, true)?;
+        Some(super::Mount {
+            target: source,
+            is_dir: stat.mode & 0o170000 == 0o040000,
+        })
+    })();
+    if let Some(host) = host {
+        archive.borrow_mut().mounts.insert(member, host);
+        vm.ext.stat_cache.clear();
+    } else if vm.exception.is_none() {
+        throw_phar(
+            vm,
+            format!(
+                "Mounting of {} to {} within phar {} failed",
+                e(&display),
+                e(&target),
+                e(&arch)
+            ),
+        );
+    }
     Zval::Null
 }
 
@@ -450,11 +630,15 @@ fn get_stub(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let ar = a.borrow();
+    // Prefer deferred flush image while buffering (phar->fp before disk write).
+    let image = match &ar.deferred_image {
+        Some(bytes) => Ok((**bytes).clone()),
+        None => super::archive_image(&ar.fname, ar.compression),
+    };
     if ar.is_tar || ar.is_zip {
         let Some(stub) = ar.find(b".phar/stub.php") else {
             return Zval::Str(ZStr::empty());
         };
-        let image = super::archive_image(&ar.fname, ar.compression);
         let raw = match image {
             Ok(raw) => raw,
             Err(_) => {
@@ -472,7 +656,6 @@ fn get_stub(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
             }
         };
     }
-    let image = super::archive_image(&ar.fname, ar.compression);
     let raw = match image {
         Ok(raw) => raw,
         Err(_) => {
@@ -507,7 +690,8 @@ fn set_stub(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         throw_unexpected(vm, msg);
         return Zval::Null;
     }
-    // a resource argument is deprecated and reads the stream
+    // a resource argument is deprecated and reads the stream; anything else
+    // must be a string (phar_object.c:2889 — untyped stub param, ZPP "S").
     let stub = match arg(args, 0).deref() {
         Zval::Resource(_) => {
             vm.deprecated("Calling Phar::setStub(resource $stub, int $length) is deprecated");
@@ -529,7 +713,14 @@ fn set_stub(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 }
             }
         }
-        _ => bytes(vm, args, 0),
+        Zval::Str(s) => s.as_bytes().to_vec(),
+        other => {
+            vm.arg_type_error(
+                1,
+                &format!("must be of type string, {} given", other.type_name()),
+            );
+            return Zval::Null;
+        }
     };
     if vm.exception.is_some() {
         return Zval::Null;
@@ -543,35 +734,75 @@ fn set_stub(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// Write a stub through `phar_flush_ex(user_stub)`.
 fn apply_stub(vm: &mut Vm, a: &Rc<RefCell<Archive>>, stub: &[u8]) {
-    let image = super::archive_image(&a.borrow().fname, a.borrow().compression);
-    let raw = match image {
-        Ok(raw) => raw,
-        Err(message) => {
-            throw_phar(vm, message);
-            return;
-        }
+    apply_stub_ex(vm, a, Some(stub), false);
+}
+
+/// `phar_flush_ex` with an optional default-stub mark. Tar/zip default stubs
+/// are installed verbatim (no trailing ` ?>\r\n`); user stubs still go through
+/// the halt-compiler rewrite (tar.c:1082 / zip.c:1316).
+fn apply_stub_ex(
+    vm: &mut Vm,
+    a: &Rc<RefCell<Archive>>,
+    stub: Option<&[u8]>,
+    is_default_stub: bool,
+) {
+    // Prefer a deferred in-memory image (startBuffering) over the on-disk
+    // file, which may still be empty/stale for a brand-new archive.
+    let (fname, compression, deferred) = {
+        let ar = a.borrow();
+        (ar.fname.clone(), ar.compression, ar.deferred_image.clone())
+    };
+    let raw = match deferred {
+        Some(bytes) => (*bytes).clone(),
+        None => match super::archive_image(&fname, compression) {
+            Ok(raw) => raw,
+            Err(message) => {
+                throw_phar(vm, message);
+                return;
+            }
+        },
     };
     let out = {
         let mut ar = a.borrow_mut();
         if ar.is_zip {
-            super::zipfmt::flush_zip_stub(&mut ar, &raw, Some(stub))
+            if is_default_stub {
+                super::zipfmt::flush_zip_default_stub(&mut ar, &raw)
+            } else {
+                super::zipfmt::flush_zip_stub(&mut ar, &raw, stub)
+            }
         } else if ar.is_tar {
-            super::tar::flush_tar_stub(&mut ar, &raw, Some(stub))
+            if is_default_stub {
+                super::tar::flush_tar_default_stub(&mut ar, &raw)
+            } else {
+                super::tar::flush_tar_stub(&mut ar, &raw, stub)
+            }
         } else {
-            super::flush_phar_stub(&mut ar, &raw, Some(stub))
+            super::flush_phar_stub(&mut ar, &raw, stub)
         }
     };
-    let out = match out.and_then(|image| super::encode_archive_image(image, a.borrow().compression))
-    {
+    let out = match out.and_then(|image| super::encode_archive_image(image, compression)) {
         Ok(o) => o,
         Err(m) => {
             throw_phar(vm, m);
             return;
         }
     };
-    if let Err(err) = super::write_file(&a.borrow().fname, &out) {
-        throw_phar(vm, format!("unable to open new phar for writing: {err}"));
+    // phar_flush: when buffering, keep the rebuilt image and skip the disk write.
+    if a.borrow().donotflush {
+        a.borrow_mut().deferred_image = Some(std::rc::Rc::new(out));
+        a.borrow_mut().is_brandnew = false;
+        return;
     }
+    a.borrow_mut().deferred_image = None;
+    if let Err(err) = super::write_file(&fname, &out) {
+        throw_phar(vm, format!("unable to open new phar for writing: {err}"));
+        return;
+    }
+    // Same post-flush `PHAR_FP` policy as `flush()` (bug13786).
+    for entry in a.borrow_mut().manifest.iter_mut() {
+        entry.content = None;
+    }
+    a.borrow_mut().purge_removable_deleted();
 }
 
 fn get_signature(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
@@ -594,27 +825,20 @@ fn set_signature_algorithm(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         x if x == super::PHAR_SIG_MD5 as i64
             || x == super::PHAR_SIG_SHA1 as i64
             || x == super::PHAR_SIG_SHA256 as i64
-            || x == super::PHAR_SIG_SHA512 as i64 =>
-        {
-            a.borrow_mut().sig_flags = algo as u32;
-        }
-        x if x == super::PHAR_SIG_OPENSSL as i64
+            || x == super::PHAR_SIG_SHA512 as i64
+            || x == super::PHAR_SIG_OPENSSL as i64
             || x == super::PHAR_SIG_OPENSSL_SHA256 as i64
             || x == super::PHAR_SIG_OPENSSL_SHA512 as i64 =>
         {
-            if has_arg(args, 1) && !arg(args, 1).is_null() {
-                // the private key would be used by phar_create_signature
-                let key = bytes(vm, args, 1);
-                if key.is_empty() {
-                    throw_unexpected(vm, "Submitted private key is empty");
-                    return Zval::Null;
-                }
-            }
-            throw_unexpected(
-                vm,
-                "OpenSSL signature is not supported by this build of phar",
-            );
-            return Zval::Null;
+            // `PHAR_G(openssl_privatekey)` is updated for every accepted algo,
+            // including the hash ones (phar_object.c:3083)
+            let key = if has_arg(args, 1) && !arg(args, 1).is_null() {
+                Some(bytes(vm, args, 1))
+            } else {
+                None
+            };
+            super::set_openssl_privatekey(key);
+            a.borrow_mut().sig_flags = algo as u32;
         }
         _ => {
             throw_unexpected(vm, "Unknown signature algorithm specified");
@@ -639,12 +863,15 @@ fn is_file_format(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let t = crate::vm::ops::to_long(&arg(args, 0));
     let ar = a.borrow();
-    Zval::Bool(match t {
-        PHAR_FORMAT_TAR => ar.is_tar,
-        PHAR_FORMAT_ZIP => ar.is_zip,
-        PHAR_FORMAT_PHAR => !ar.is_tar && !ar.is_zip,
-        _ => false,
-    })
+    match t {
+        PHAR_FORMAT_TAR => Zval::Bool(ar.is_tar),
+        PHAR_FORMAT_ZIP => Zval::Bool(ar.is_zip),
+        PHAR_FORMAT_PHAR => Zval::Bool(!ar.is_tar && !ar.is_zip),
+        _ => {
+            throw_phar(vm, "Unknown file format specified");
+            Zval::Null
+        }
+    }
 }
 
 fn is_compressed(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
@@ -683,7 +910,7 @@ fn get_alias(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let ar = a.borrow();
-    if ar.alias_explicit && !ar.alias.is_empty() {
+    if !ar.alias.is_empty() {
         return Zval::Str(ZStr::from_slice(&ar.alias));
     }
     Zval::Null
@@ -726,17 +953,6 @@ fn set_alias(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if a.borrow().alias == new_alias {
         return Zval::Bool(true);
     }
-    if let Some(other) = vm.ext.phar.lookup_alias(&new_alias)
-        && !Rc::ptr_eq(&other, &a)
-    {
-        let msg = format!(
-            "alias \"{}\" is already used for archive \"{}\" and cannot be used for other archives",
-            e(&new_alias),
-            e(&other.borrow().fname)
-        );
-        throw_phar(vm, msg);
-        return Zval::Null;
-    }
     if !pstream::validate_alias(&new_alias) {
         let msg = format!(
             "Invalid alias \"{}\" specified for phar \"{}\"",
@@ -746,9 +962,23 @@ fn set_alias(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         throw_unexpected(vm, msg);
         return Zval::Null;
     }
+    if let Some(other) = vm.ext.phar.lookup_alias(&new_alias)
+        && !Rc::ptr_eq(&other, &a)
+    {
+        // phar_object.c:2745 — free an unreferenced owner first; only throw
+        // when something still holds the other archive open.
+        if !super::free_alias(vm, &other) {
+            let msg = format!(
+                "alias \"{}\" is already used for archive \"{}\" and cannot be used for other archives",
+                e(&new_alias),
+                e(&other.borrow().fname)
+            );
+            throw_phar(vm, msg);
+            return Zval::Null;
+        }
+    }
     a.borrow_mut().alias = new_alias;
     a.borrow_mut().is_temporary_alias = false;
-    a.borrow_mut().alias_explicit = true;
     a.borrow_mut().is_modified = true;
     do_flush(vm, &a);
     if vm.exception.is_some() {
@@ -789,7 +1019,8 @@ fn count(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
-    let n = a.borrow().live_entries().count();
+    let ar = a.borrow();
+    let n = ar.live_entries().count() + ar.mounts.len();
     Zval::Long(n as i64)
 }
 
@@ -832,18 +1063,25 @@ fn has_metadata(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
-    Zval::Bool(a.borrow().metadata.is_some())
+    let ar = a.borrow();
+    Zval::Bool(ar.metadata.is_some() || ar.metadata_val.is_some())
 }
 
 fn get_metadata(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
+    let opts = metadata_options(vm, args);
+    // phar_metadata_tracker_unserialize_or_copy: no options + live val → copy.
+    if opts.is_none()
+        && let Some(val) = a.borrow().metadata_val.clone()
+    {
+        return val;
+    }
     let raw = a.borrow().metadata.clone();
     let Some(raw) = raw else {
         return Zval::Null;
     };
-    let opts = metadata_options(vm, args);
     let v = crate::builtins::serialize::unserialize_with_options(
         vm,
         raw.as_bytes(),
@@ -860,8 +1098,11 @@ fn metadata_options(vm: &mut Vm, args: &mut CallArgs) -> Option<ArrayHandle> {
     if has_arg(args, 0) && !arg(args, 0).is_null() {
         let v = arg(args, 0);
         let _ = vm;
+        // phar.c: empty options hash is treated as "no options".
         if let Zval::Arr(a) = v {
-            return Some(a);
+            if a.len() > 0 {
+                return Some(a);
+            }
         }
     }
     None
@@ -883,6 +1124,9 @@ fn set_metadata(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     a.borrow_mut().metadata = Some(ser);
+    // Keep the live zval so a later getMetadata() with no options skips
+    // unserialize/wakeup (phar_metadata_write3.phpt).
+    a.borrow_mut().metadata_val = Some(v);
     a.borrow_mut().is_modified = true;
     do_flush(vm, &a);
     Zval::Null
@@ -899,10 +1143,11 @@ fn del_metadata(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
-    if a.borrow().metadata.is_none() {
+    if a.borrow().metadata.is_none() && a.borrow().metadata_val.is_none() {
         return Zval::Bool(true);
     }
     a.borrow_mut().metadata = None;
+    a.borrow_mut().metadata_val = None;
     a.borrow_mut().is_modified = true;
     do_flush(vm, &a);
     Zval::Bool(true)
@@ -912,7 +1157,14 @@ fn offset_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
-    let name = bytes(vm, args, 0);
+    let Some(name) = require_local_name(vm, args) else {
+        return Zval::Null;
+    };
+    // Zend looks up the raw key; a leading `/` does not match a normalized
+    // manifest entry (phar_magic_dir_prefix.phpt).
+    if mounted_entry_stat(vm, &a, &name).is_some() {
+        return Zval::Bool(true);
+    }
     let ar = a.borrow();
     match ar.find(&name) {
         Some(e) => {
@@ -932,11 +1184,31 @@ fn offset_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
+fn require_local_name(vm: &mut Vm, args: &mut CallArgs) -> Option<Vec<u8>> {
+    // Z_PARAM_PATH coerces int/float/null; only array/object TypeError
+    // (badparameters.phpt vs phar_oo_010.phpt / bug13786.phpt).
+    match arg(args, 0).deref() {
+        Zval::Arr(_) | Zval::Obj(_) => {
+            vm.arg_type_error(
+                1,
+                &format!(
+                    "must be of type string, {} given",
+                    arg(args, 0).deref().type_name()
+                ),
+            );
+            None
+        }
+        _ => Some(bytes(vm, args, 0)),
+    }
+}
+
 fn offset_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
-    let name = bytes(vm, args, 0);
+    let Some(name) = require_local_name(vm, args) else {
+        return Zval::Null;
+    };
     let entry_name = name.strip_suffix(b"/").unwrap_or(&name);
     let (exists, virt) = {
         let ar = a.borrow();
@@ -945,7 +1217,10 @@ fn offset_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             ar.virtual_dirs.contains(entry_name),
         )
     };
-    if !exists && !virt {
+    if !exists && !virt && mounted_entry_stat(vm, &a, entry_name).is_none() {
+        if vm.exception.is_some() {
+            return Zval::Null;
+        }
         throw_bad(vm, format!("Entry {} does not exist", e(&name)));
         return Zval::Null;
     }
@@ -999,7 +1274,14 @@ fn offset_set(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
-    let name = bytes(vm, args, 0);
+    let Some(name) = require_local_name(vm, args) else {
+        return Zval::Null;
+    };
+    // Z_PARAM_PATH rejects embedded NULs (create_path_error.phpt).
+    if name.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
+    }
     if readonly(vm) && !a.borrow().is_data {
         throw_bad(
             vm,
@@ -1036,21 +1318,24 @@ fn offset_set(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
-    // the value is either a stream resource or a string
-    let content = match arg(args, 1).deref() {
-        Zval::Resource(_) => {
-            let v = arg(args, 1);
-            match crate::builtins::streams::read_stream(vm, &v, None) {
-                Some(c) => c,
-                None => {
-                    throw_bad(vm, format!("Entry {} could not be written to", e(&name)));
-                    return Zval::Null;
-                }
+    if !validate_add_file(vm, &a, &name) {
+        return Zval::Null;
+    }
+    let value = arg(args, 1).deref();
+    let (content, mode) = if let Zval::Resource(resource) = &value {
+        let Some((content, mode)) = crate::resource::stream_of_resource(vm, resource)
+            .and_then(|mut stream| read_entry_source(vm, &mut stream))
+        else {
+            if vm.exception.is_none() {
+                throw_bad(vm, format!("Entry {} could not be written to", e(&name)));
             }
-        }
-        v => vm.zval_to_bytes_silent(&v),
+            return Zval::Null;
+        };
+        (content, mode)
+    } else {
+        (vm.zval_to_bytes_silent(&value), None)
     };
-    add_file(vm, &a, &name, &content);
+    add_file(vm, &a, &name, content, mode);
     Zval::Null
 }
 
@@ -1058,7 +1343,9 @@ fn offset_unset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
-    let name = bytes(vm, args, 0);
+    let Some(name) = require_local_name(vm, args) else {
+        return Zval::Null;
+    };
     if readonly(vm) && !a.borrow().is_data {
         throw_bad(
             vm,
@@ -1083,57 +1370,63 @@ fn offset_unset(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
-/// `phar_add_file`: create or replace `name` with `content`.
-fn add_file(vm: &mut Vm, a: &Rc<RefCell<Archive>>, name: &[u8], content: &[u8]) {
+fn validate_add_file(vm: &mut Vm, a: &Rc<RefCell<Archive>>, name: &[u8]) -> bool {
     if path_is_magic_phar(name) {
         throw_bad(vm, "Cannot create any files in magic \".phar\" directory");
-        return;
+        return false;
     }
-    let mut ar = a.borrow_mut();
-    if let Err(err) = path_check(name) {
-        drop(ar);
-        throw_bad(
-            vm,
+    let archive = a.borrow();
+    let member = e(name);
+    let archive_name = e(&archive.fname);
+    let reason = if readonly(vm) && !archive.is_data {
+        format!(
+            "phar error: file \"{member}\" in phar \"{archive_name}\" cannot be opened for writing, disabled by ini setting"
+        )
+    } else if name.is_empty() {
+        format!("phar error: file \"\" in phar \"{archive_name}\" must not be empty")
+    } else if let Err(reason) = path_check(name) {
+        format!("phar error: invalid path \"{member}\" contains {reason}")
+    } else {
+        // Use the query-truncated name for open/find checks.
+        let path = super::checked_path(name).unwrap_or(name);
+        if archive
+            .open_entries
+            .get(path)
+            .is_some_and(|open| open.strong_count() > 0)
+        {
             format!(
-                "Entry {} does not exist and cannot be created: {err}",
-                e(name)
-            ),
-        );
-        return;
-    }
-    let crc = crc32fast::hash(content);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as u32)
-        .unwrap_or(0);
-    match ar.find_mut(name) {
-        Some(e) => {
-            e.content = Some(content.to_vec());
-            e.uncompressed_filesize = content.len() as u32;
-            e.compressed_filesize = content.len() as u32;
-            e.crc32 = crc;
-            e.is_modified = true;
-            e.is_crc_checked = true;
+                "phar error: file \"{member}\" in phar \"{archive_name}\" cannot be opened for writing, readable file pointers are open"
+            )
+        } else if archive.find(path).is_some_and(|entry| entry.is_dir) {
+            format!("phar error: unable to add new entry \"{member}\" to phar \"{archive_name}\"")
+        } else {
+            return true;
         }
-        None => {
-            let flags = super::PHAR_ENT_PERM_DEF_FILE;
-            ar.add_virtual_dirs(name);
-            ar.manifest.push(Entry {
-                filename: name.to_vec(),
-                content: Some(content.to_vec()),
-                uncompressed_filesize: content.len() as u32,
-                compressed_filesize: content.len() as u32,
-                crc32: crc,
-                timestamp: now,
-                flags,
-                is_crc_checked: true,
-                is_modified: true,
-                ..Entry::default()
-            });
-        }
-    }
-    ar.is_modified = true;
-    drop(ar);
+    };
+    drop(archive);
+    throw_bad(
+        vm,
+        format!("Entry {member} does not exist and cannot be created: {reason}"),
+    );
+    false
+}
+
+fn entry_permissions(vm: &Vm, mode: Option<i64>) -> u32 {
+    mode.map_or_else(
+        || super::PHAR_ENT_PERM_DEF_FILE & !vm.ext.umask,
+        |mode| mode as u32 & super::PHAR_ENT_PERM_MASK,
+    )
+}
+
+/// `phar_add_file`: create or replace the entry and persist the updated archive.
+fn add_file(
+    vm: &mut Vm,
+    a: &Rc<RefCell<Archive>>,
+    name: &[u8],
+    content: Vec<u8>,
+    mode: Option<i64>,
+) {
+    add_file_quiet(a, name, content, entry_permissions(vm, mode));
     do_flush(vm, a);
 }
 
@@ -1146,6 +1439,8 @@ fn add_empty_dir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         throw_bad(vm, "Cannot create a directory in magic \".phar\" directory");
         return Zval::Null;
     }
+    // util.c strips one leading and one trailing slash; `addEmptyDir('/')`
+    // therefore inserts a single empty-name directory (bug77322.phpt).
     let entry_name = name.strip_prefix(b"/").unwrap_or(&name);
     let entry_name = entry_name.strip_suffix(b"/").unwrap_or(entry_name);
     {
@@ -1156,7 +1451,7 @@ fn add_empty_dir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 e(&name),
                 e(&ar.fname)
             ))
-        } else if entry_name.is_empty() {
+        } else if name.is_empty() {
             Some(format!(
                 "phar error: file \"\" in phar \"{}\" must not be empty",
                 e(&ar.fname)
@@ -1212,36 +1507,39 @@ fn now_secs() -> u32 {
 }
 
 fn add_file_php(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    use crate::builtins::{fs, streams};
+
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
     let fname = bytes(vm, args, 0);
-    if crate::builtins::fs::check_open_basedir(vm, &fname) {
-        throw_bad(
-            vm,
-            format!(
-                "phar error: unable to open file \"{}\" to add to phar archive, open_basedir restrictions prevent this",
-                e(&fname)
-            ),
+    let shown = e(&fname);
+    if streams::path_scheme(&fname).is_none() && fs::check_open_basedir(vm, &fname) {
+        vm.throw_error(
+            "RuntimeException",
+            format!("phar error: unable to open file \"{shown}\" to add to phar archive, open_basedir restrictions prevent this"),
         );
         return Zval::Null;
     }
-    let Some(content) = crate::builtins::streams::open_for_read(vm, &fname, "Phar::addFile") else {
-        throw_bad(
-            vm,
-            format!(
-                "phar error: unable to open file \"{}\" to add to phar archive",
-                e(&fname)
-            ),
-        );
+    let Some(stream) = streams::open_read_wrapped_ex(vm, &fname, "Phar::addFile", &None, false)
+    else {
+        if vm.exception.is_none() {
+            vm.throw_error(
+                "RuntimeException",
+                format!("phar error: unable to open file \"{shown}\" to add to phar archive"),
+            );
+        }
         return Zval::Null;
     };
     let local = if has_arg(args, 1) && !arg(args, 1).is_null() {
         bytes(vm, args, 1)
     } else {
-        fname.clone()
+        fname
     };
-    add_file(vm, &a, &local, &content);
+    let valid = validate_add_file(vm, &a, &local);
+    if let Some((content, mode)) = read_opened_entry(vm, stream, valid) {
+        add_file(vm, &a, &local, content, mode);
+    }
     Zval::Null
 }
 
@@ -1250,8 +1548,15 @@ fn add_from_string(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let name = bytes(vm, args, 0);
-    let content = bytes(vm, args, 1);
-    add_file(vm, &a, &name, &content);
+    // Z_PARAM_PATH rejects embedded NULs before path_check (bug64931.phpt).
+    if name.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
+    }
+    if validate_add_file(vm, &a, &name) {
+        let content = bytes(vm, args, 1);
+        add_file(vm, &a, &name, content, None);
+    }
     Zval::Null
 }
 
@@ -1259,6 +1564,22 @@ fn copy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
+    // Z_PARAM_PATH: array/object TypeError; numbers coerce (badparameters.phpt).
+    for (i, _) in [(1usize, 0usize), (2, 1)] {
+        match arg(args, i - 1).deref() {
+            Zval::Arr(_) | Zval::Obj(_) => {
+                vm.arg_type_error(
+                    i,
+                    &format!(
+                        "must be of type string, {} given",
+                        arg(args, i - 1).deref().type_name()
+                    ),
+                );
+                return Zval::Null;
+            }
+            _ => {}
+        }
+    }
     let from = bytes(vm, args, 0);
     let to = bytes(vm, args, 1);
     if readonly(vm) && !a.borrow().is_data {
@@ -1272,7 +1593,7 @@ fn copy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
-    if path_is_magic_phar(&from) || path_is_magic_phar(&to) {
+    if path_is_magic_phar(&from) {
         throw_unexpected(
             vm,
             format!(
@@ -1284,9 +1605,89 @@ fn copy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
-    let mut ar = a.borrow_mut();
-    let Some(old) = ar.find(&from).cloned() else {
-        drop(ar);
+    if path_is_magic_phar(&to) {
+        throw_unexpected(
+            vm,
+            format!(
+                "file \"{}\" cannot be copied to file \"{}\", cannot copy to Phar meta-file in {}",
+                e(&from),
+                e(&to),
+                e(&a.borrow().fname)
+            ),
+        );
+        return Zval::Null;
+    }
+    if let Err(reason) = path_check(&to) {
+        throw_unexpected(
+            vm,
+            format!(
+                "file \"{}\" contains invalid characters {reason}, cannot be copied from \"{}\" in phar {}",
+                e(&to),
+                e(&from),
+                e(&a.borrow().fname)
+            ),
+        );
+        return Zval::Null;
+    }
+    let (old, mount) = {
+        let ar = a.borrow();
+        (ar.find(&from).cloned(), ar.mounts.get(&from).cloned())
+    };
+    if old.is_none() && mount.is_some() {
+        // Mounts live outside the manifest; Phar::copy still duplicates them
+        // as real entries (gh25092.phpt).
+        let mount = mount.unwrap();
+        let content = match mount.target {
+            super::MountTarget::Local(path) => {
+                std::fs::read(crate::builtins::fs::os_path(&path)).unwrap_or_default()
+            }
+            super::MountTarget::Archive { path, entry } => {
+                let Some(source) = vm.ext.phar.get(&path) else {
+                    throw_unexpected(
+                        vm,
+                        format!(
+                            "file \"{}\" cannot be copied to file \"{}\", file does not exist in {}",
+                            e(&from),
+                            e(&to),
+                            e(&a.borrow().fname)
+                        ),
+                    );
+                    return Zval::Null;
+                };
+                let src = source.borrow();
+                let Some(ent) = src.find(&entry) else {
+                    throw_unexpected(
+                        vm,
+                        format!(
+                            "file \"{}\" cannot be copied to file \"{}\", file does not exist in {}",
+                            e(&from),
+                            e(&to),
+                            e(&a.borrow().fname)
+                        ),
+                    );
+                    return Zval::Null;
+                };
+                super::archive_image(&src.fname, src.compression)
+                    .and_then(|raw| super::entry_content(&raw, ent, &src.fname))
+                    .unwrap_or_default()
+            }
+        };
+        if a.borrow().find(&to).is_some() || a.borrow().mounts.contains_key(&to) {
+            throw_unexpected(
+                vm,
+                format!(
+                    "file \"{}\" cannot be copied to file \"{}\", file must not already exist in phar {}",
+                    e(&from),
+                    e(&to),
+                    e(&a.borrow().fname)
+                ),
+            );
+            return Zval::Null;
+        }
+        add_file(vm, &a, &to, content, None);
+        return Zval::Bool(true);
+    }
+    let Some(old) = old else {
         throw_unexpected(
             vm,
             format!(
@@ -1298,6 +1699,7 @@ fn copy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     };
+    let mut ar = a.borrow_mut();
     if ar.find(&to).is_some() {
         drop(ar);
         throw_unexpected(
@@ -1311,7 +1713,7 @@ fn copy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
-    let mut new = old.clone();
+    let mut new = old;
     new.filename = to.clone();
     new.is_modified = true;
     ar.add_virtual_dirs(&to);
@@ -1372,13 +1774,15 @@ fn compress_files(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
-    // any entry compressed the other way blocks the rewrite
-    let other = if flags == PHAR_ENT_COMPRESSED_GZ {
-        PHAR_ENT_COMPRESSED_BZ2
-    } else {
-        PHAR_ENT_COMPRESSED_GZ
-    };
-    if a.borrow().live_entries().any(|e| e.compression() == other) {
+    // `pharobj_cancompress`: only refuse when an entry's codec cannot be
+    // decompressed (the matching extension is missing). Switching GZ↔BZ2 is
+    // fine when both ext/zlib and ext/bz2 are loaded.
+    let can_decompress = a.borrow().live_entries().all(|e| match e.compression() {
+        PHAR_ENT_COMPRESSED_GZ => super::zlib_loaded(vm),
+        PHAR_ENT_COMPRESSED_BZ2 => super::bz2_loaded(vm),
+        _ => true,
+    });
+    if !can_decompress {
         let msg = if flags == PHAR_ENT_COMPRESSED_GZ {
             "Cannot compress all files as Gzip, some are compressed as bzip2 and cannot be decompressed"
         } else {
@@ -1543,17 +1947,19 @@ fn convert_archive(
         None => default_ext(is_zip, is_tar, is_data, flags),
     };
     if super::path_check(&ext).is_err() {
+        // phar_object.c prints the extension without a leading '.'
+        let shown = ext.strip_prefix(b".").unwrap_or(&ext);
         let msg = if is_data {
             format!(
                 "data phar converted from \"{}\" has invalid extension {}",
                 e(&src_fname),
-                e(&ext)
+                e(shown)
             )
         } else {
             format!(
                 "phar converted from \"{}\" has invalid extension {}",
                 e(&src_fname),
-                e(&ext)
+                e(shown)
             )
         };
         throw_bad(vm, msg);
@@ -1617,7 +2023,9 @@ fn convert_archive(
             return Zval::Null;
         }
     }
-    if !reused && super::read_file(&newpath).is_some() {
+    // Always refuse an on-disk target, even when reusing an empty fname-map
+    // entry (bug69958.phpt / phar_object.c:2150).
+    if super::read_file(&newpath).is_some() {
         throw_bad(
             vm,
             format!(
@@ -1627,16 +2035,23 @@ fn convert_archive(
         );
         return Zval::Null;
     }
+    let _ = reused;
     let info = super::detect_ext(&vm.ext.phar, &newpath, if is_data { 0 } else { 1 }, 1, true);
     if !info.ok {
+        // phar_object.c prints the extension without a leading '.'
+        let shown = ext.strip_prefix(b".").unwrap_or(&ext);
         let msg = if is_data {
             format!(
                 "data phar \"{}\" has invalid extension {}",
                 e(&newpath),
-                e(&ext)
+                e(shown)
             )
         } else {
-            format!("phar \"{}\" has invalid extension {}", e(&newpath), e(&ext))
+            format!(
+                "phar \"{}\" has invalid extension {}",
+                e(&newpath),
+                e(shown)
+            )
         };
         throw_bad(vm, msg);
         return Zval::Null;
@@ -1656,6 +2071,7 @@ fn convert_archive(
     copy.flags = flags;
     copy.compression = flags;
     copy.metadata = src_meta;
+    copy.metadata_val = None;
     copy.is_modified = true;
     copy.is_writeable = true;
     // no stub comes across: the flush writes the target container's default
@@ -1672,9 +2088,9 @@ fn convert_archive(
     } else {
         Vec::new()
     };
-    copy.alias_explicit = !copy.alias.is_empty();
     copy.is_temporary_alias = true;
     copy.manifest = source.borrow().manifest.clone();
+    copy.mounts = source.borrow().mounts.clone();
     // the magic entries belong to the old container; the flush regenerates
     copy.manifest.retain(|x| {
         x.filename != b".phar/alias.txt" && !(x.filename == b".phar/stub.php" && (is_tar || is_zip))
@@ -1936,9 +2352,26 @@ fn build_from_directory(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if vm.exception.is_some() {
         return Zval::Null;
     }
-    let mut out = crate::array::ZArray::new();
-    build_with_iterator(vm, &a, &Zval::Obj(rii), &dir, &pattern, &mut out);
-    Zval::arr(out)
+    let iter = if pattern.is_empty() {
+        rii
+    } else {
+        let Some(class) = vm.find_class(b"regexiterator") else {
+            return Zval::Null;
+        };
+        let Some(regex) = vm.instantiate(&class) else {
+            return Zval::Null;
+        };
+        vm.call_method_by_name(
+            &Zval::Obj(regex.clone()),
+            b"__construct",
+            vec![Zval::Obj(rii), Zval::from(pattern)],
+        );
+        if vm.exception.is_some() {
+            return Zval::Null;
+        }
+        regex
+    };
+    build_with_iterator(vm, &a, &iter, &dir)
 }
 
 fn build_from_iterator(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -1955,147 +2388,223 @@ fn build_from_iterator(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         Vec::new()
     };
-    let mut out = crate::array::ZArray::new();
-    build_with_iterator(vm, &a, &it, &base, &[], &mut out);
-    Zval::arr(out)
+    let Zval::Obj(iter) = it else {
+        return Zval::Null;
+    };
+    build_with_iterator(vm, &a, &iter, &base)
 }
 
-/// `phar_build` driven by a prepared iterator: every value is added under its
-/// key (or under its path relative to `base`).
 fn build_with_iterator(
     vm: &mut Vm,
-    a: &Rc<RefCell<Archive>>,
-    iter: &Zval,
+    archive: &Rc<RefCell<Archive>>,
+    iterator: &crate::object::ZObj,
     base: &[u8],
-    _pattern: &[u8],
-    out: &mut crate::array::ZArray,
-) {
-    // walk the iterator through the engine's foreach machinery
-    let Zval::Obj(io) = iter else {
-        return;
+) -> Zval {
+    use crate::builtins::{fs, streams};
+
+    let mut entries = crate::array::ZArray::new();
+    let class = format!("Iterator {}", iterator.ce().name.to_string_lossy());
+    let wants_key = |value: &Zval| match value.deref() {
+        Zval::Str(_) => base.is_empty(),
+        Zval::Resource(resource) => matches!(
+            *resource.kind.borrow(),
+            crate::resource::ResourceKind::Stream(_)
+        ),
+        _ => false,
     };
-    let mut items: Vec<(Key, Zval)> = Vec::new();
-    vm.iterate_object(io, &mut |_vm, k, v| {
-        let key = match k.deref() {
-            Zval::Str(s) => Key::Str(s),
-            Zval::Long(i) => Key::Int(i),
-            _ => Key::Int(0),
+    vm.iterate_object_with_key(iterator, wants_key, &mut |vm, key, value| {
+        let value = value.deref();
+        let key = key.deref();
+        let key = match &key {
+            Zval::Str(name) => Some(name.as_bytes()),
+            _ => None,
         };
-        items.push((key, v));
+        let bad_key = |vm: &mut Vm| {
+            throw_unexpected(vm, format!("{class} returned an invalid key (must return a string)"));
+        };
+        let (name, source, content, mode) = if let Zval::Resource(resource) = &value {
+            let Some(mut stream) = crate::resource::stream_of_resource(vm, resource) else {
+                throw_bad(vm, format!("{class} returned an invalid stream handle"));
+                return false;
+            };
+            let Some(name) = key else {
+                bad_key(vm);
+                return false;
+            };
+            if path_is_magic_phar(name) {
+                return true;
+            }
+            let Some((content, mode)) = read_entry_source(vm, &mut stream) else {
+                return false;
+            };
+            (name.to_vec(), b"[stream]".to_vec(), content, mode)
+        } else {
+            let pathname = match &value {
+                Zval::Str(path) => path.to_vec(),
+                Zval::Obj(info) if info.ce().is_subclass_of_name(b"splfileinfo") => {
+                    if base.is_empty() {
+                        throw_bad(vm, format!("{class} returns an SplFileInfo object, so base directory must be specified"));
+                        return false;
+                    }
+                    let Some(path) = with_fs(info, |data| data.file_name()).flatten()
+                        .and_then(|path| fs::expand_filepath(vm, path.as_bytes(), None))
+                    else {
+                        throw_unexpected(vm, "Could not resolve file path");
+                        return false;
+                    };
+                    if info.ce().is_subclass_of_name(b"directoryiterator")
+                        && fs::do_stat(vm, &path, 0)
+                            .is_some_and(|stat| stat.mode & libc::S_IFMT as i64 == libc::S_IFDIR as i64)
+                    {
+                        return true;
+                    }
+                    path
+                }
+                _ => {
+                    throw_unexpected(vm, format!("{class} returned an invalid value (must return a string, a stream, or an SplFileInfo object)"));
+                    return false;
+                }
+            };
+            let name = if base.is_empty() {
+                let Some(name) = key else {
+                    bad_key(vm);
+                    return false;
+                };
+                name
+            } else {
+                let Some(base) = fs::expand_filepath(vm, base, None) else {
+                    throw_unexpected(vm, "Could not resolve file path");
+                    return false;
+                };
+                let prefix = base.strip_suffix(b"/").unwrap_or(&base);
+                if pathname == prefix {
+                    return true;
+                }
+                let Some(name) = pathname.strip_prefix(prefix).and_then(|rest| rest.strip_prefix(b"/")) else {
+                    throw_unexpected(vm, format!(
+                        "{class} returned a path \"{}\" that is not in the base directory \"{}\"",
+                        e(&pathname), e(&base),
+                    ));
+                    return false;
+                };
+                name
+            };
+            if fs::check_open_basedir(vm, &pathname) {
+                throw_unexpected(vm, format!("{class} returned a path \"{}\" that open_basedir prevents opening", e(&pathname)));
+                return false;
+            }
+            if path_is_magic_phar(name) {
+                return true;
+            }
+            let function = vm.current_function_name();
+            let Some(stream) = streams::open_read_wrapped_ex(vm, &pathname, &function, &None, false) else {
+                if vm.exception.is_none() {
+                    throw_unexpected(vm, format!("{class} returned a file that could not be opened \"{}\"", e(&pathname)));
+                }
+                return false;
+            };
+            let content = read_opened_entry(vm, stream, true);
+            let Some((content, mode)) = content else {
+                return false;
+            };
+            let source = if streams::path_scheme(&pathname).is_some() {
+                pathname.clone()
+            } else {
+                fs::expand_filepath(vm, &pathname, None).unwrap_or_else(|| pathname.clone())
+            };
+            (name.to_vec(), source, content, mode)
+        };
+        if let Err(reason) = path_check(&name) {
+            throw_bad(vm, format!("Entry {} cannot be created: {reason}", e(&name)));
+            return false;
+        }
+        add_file_quiet(archive, &name, content, entry_permissions(vm, mode));
+        entries.set(Key::Str(ZStr::new(name)), Zval::from(source));
         true
     });
-    if vm.exception.is_some() {
-        return;
+    if vm.exception.is_some() || vm.exiting {
+        return Zval::Null;
     }
-    let base_abs = if base.is_empty() {
-        None
-    } else {
-        crate::builtins::fs::expand_filepath(vm, base, None)
-    };
-    for (k, v) in items {
-        let v = v.deref();
-        let k = k.clone();
-        if vm.exception.is_some() {
-            return;
+    do_flush(vm, archive);
+    Zval::arr(entries)
+}
+
+fn read_opened_entry(
+    vm: &mut Vm,
+    stream: crate::builtins::streams::OpenedRead,
+    read: bool,
+) -> Option<(Vec<u8>, Option<i64>)> {
+    use crate::builtins::streams::{OpenedRead, close_stream};
+
+    match stream {
+        OpenedRead::Plain(mut stream) => read.then(|| read_entry_source(vm, &mut stream)).flatten(),
+        OpenedRead::WithResource(resource) => {
+            let content = if read {
+                crate::resource::stream_of_resource(vm, &resource)
+                    .and_then(|mut stream| read_entry_source(vm, &mut stream))
+            } else {
+                None
+            };
+            close_stream(vm, &resource, false);
+            content
         }
-        let path = match &v {
-            Zval::Str(s) => s.to_vec(),
-            Zval::Obj(o) if o.ce().is_subclass_of_name(b"splfileinfo") => {
-                let p = with_fs(o, |d| d.file_name()).flatten();
-                let Some(p) = p else { continue };
-                p.as_bytes().to_vec()
-            }
-            _ => {
-                vm.throw_error(
-                    "UnexpectedValueException",
-                    "Iterator returned an invalid value (must return a string, a stream, or an SplFileInfo object)",
-                );
-                return;
-            }
-        };
-        let full = crate::builtins::fs::expand_filepath(vm, &path, None).unwrap_or(path.clone());
-        if full != path && !full.is_empty() {
-            // the resolved name is what gets read; the key stays whatever the
-            // iterator said unless a base directory re-maps it
-        }
-        let mut name = match (&base_abs, &k) {
-            (Some(b), _) => {
-                if let Some(rest) = full.strip_prefix(b.as_slice()) {
-                    rest.strip_prefix(b"/").unwrap_or(rest).to_vec()
-                } else {
-                    vm.throw_error(
-                        "UnexpectedValueException",
-                        format!(
-                            "Iterator returned a path \"{}\" that is not in the base directory \"{}\"",
-                            e(&full),
-                            e(b)
-                        ),
-                    );
-                    return;
-                }
-            }
-            (None, Key::Str(s)) => s.as_bytes().to_vec(),
-            (None, Key::Int(i)) => i.to_string().into_bytes(),
-        };
-        if name.is_empty() {
-            continue;
-        }
-        if path_is_magic_phar(&name) {
-            continue;
-        }
-        if let Ok(md) = std::fs::metadata(std::ffi::OsStr::new(&sval(&full)))
-            && md.is_dir()
-        {
-            continue;
-        }
-        let Some(content) =
-            crate::builtins::streams::open_for_read(vm, &full, "Phar::buildFromIterator")
-        else {
-            vm.throw_error(
-                "UnexpectedValueException",
-                format!(
-                    "Iterator returned a file that could not be opened \"{}\"",
-                    e(&full)
-                ),
-            );
-            return;
-        };
-        if name.last() == Some(&b'/') {
-            name.pop();
-        }
-        add_file_quiet(a, &name, &content);
-        out.push(Zval::Str(ZStr::from_slice(&full)));
     }
-    let _ = vm;
-    if flush(vm, a).is_err() {
-        return;
+}
+
+fn read_entry_source(
+    vm: &mut Vm,
+    stream: &mut crate::resource::Stream,
+) -> Option<(Vec<u8>, Option<i64>)> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.read_exact_up_to(8192, vm) {
+        if chunk.is_empty() {
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
     }
+    if vm.exception.is_some() || vm.exiting {
+        return None;
+    }
+    // phar_add_file keeps the bytes transferred even if the source read fails.
+    let mode = crate::builtins::fs::stat_open_stream(vm, stream).map(|stat| stat.mode);
+    Some((bytes, mode))
 }
 
 use crate::array::Key;
 
 /// `phar_add_file` without the flush (the build path flushes once at the end).
-fn add_file_quiet(a: &Rc<RefCell<Archive>>, name: &[u8], content: &[u8]) {
+/// Manifest keys never carry a leading `/` (`phar_fix_filepath` then strip).
+fn normalize_entry_name(name: &[u8]) -> Vec<u8> {
+    let fixed = super::fix_filepath(name, false);
+    fixed.strip_prefix(b"/").unwrap_or(&fixed).to_vec()
+}
+
+fn add_file_quiet(a: &Rc<RefCell<Archive>>, name: &[u8], content: Vec<u8>, flags: u32) {
+    let name = normalize_entry_name(name);
     let mut ar = a.borrow_mut();
-    let crc = crc32fast::hash(content);
-    match ar.find_mut(name) {
+    let size = content.len() as u32;
+    let crc = crc32fast::hash(&content);
+    match ar.find_mut(&name) {
         Some(e) => {
-            e.content = Some(content.to_vec());
-            e.uncompressed_filesize = content.len() as u32;
-            e.compressed_filesize = content.len() as u32;
+            e.content = Some(content);
+            e.uncompressed_filesize = size;
+            e.compressed_filesize = size;
             e.crc32 = crc;
             e.is_modified = true;
+            e.is_crc_checked = true;
+            e.flags = flags;
+            e.link = None;
         }
         None => {
-            ar.add_virtual_dirs(name);
+            ar.add_virtual_dirs(&name);
             ar.manifest.push(Entry {
-                filename: name.to_vec(),
-                content: Some(content.to_vec()),
-                uncompressed_filesize: content.len() as u32,
-                compressed_filesize: content.len() as u32,
+                filename: name,
+                content: Some(content),
+                uncompressed_filesize: size,
+                compressed_filesize: size,
                 crc32: crc,
                 timestamp: now_secs(),
-                flags: super::PHAR_ENT_PERM_DEF_FILE,
+                flags,
                 is_crc_checked: true,
                 is_modified: true,
                 ..Entry::default()
@@ -2111,10 +2620,6 @@ fn set_default_stub(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
-    if readonly(vm) && !a.borrow().is_data {
-        throw_unexpected(vm, "Cannot change stub, phar is read-only");
-        return Zval::Null;
-    }
     if a.borrow().is_data {
         let msg = if a.borrow().is_tar {
             "A Phar stub cannot be set in a plain tar archive"
@@ -2124,18 +2629,60 @@ fn set_default_stub(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         throw_unexpected(vm, msg);
         return Zval::Null;
     }
-    let index = if has_arg(args, 0) && !arg(args, 0).is_null() {
-        bytes(vm, args, 0)
+    let has_index = has_arg(args, 0) && !arg(args, 0).is_null();
+    let has_web = has_arg(args, 1) && !arg(args, 1).is_null();
+    // tar/zip reject a non-null index/web before the readonly check
+    // (phar_object.c:3000)
+    if (has_index || has_web) && (a.borrow().is_tar || a.borrow().is_zip) {
+        let argno = if has_index { 1 } else { 2 };
+        vm.arg_value_error(
+            argno,
+            "must be null for a tar- or zip-based phar stub, string given",
+        );
+        return Zval::Null;
+    }
+    if readonly(vm) && !a.borrow().is_data {
+        throw_unexpected(vm, "Cannot change stub: phar.readonly=1");
+        return Zval::Null;
+    }
+    if a.borrow().is_tar || a.borrow().is_zip {
+        // phar_flush_ex(..., /* is_default_stub */ true): install the short
+        // container stub without the user-stub halt rewrite.
+        apply_stub_ex(vm, &a, None, true);
     } else {
-        b"index.php".to_vec()
-    };
-    let web = if has_arg(args, 1) && !arg(args, 1).is_null() {
-        bytes(vm, args, 1)
-    } else {
-        b"index.php".to_vec()
-    };
-    let stub = default_stub(&index, &web);
-    apply_stub(vm, &a, stub.as_bytes());
+        let index = if has_index {
+            bytes(vm, args, 0)
+        } else {
+            b"index.php".to_vec()
+        };
+        let web = if has_web {
+            bytes(vm, args, 1)
+        } else {
+            b"index.php".to_vec()
+        };
+        if index.len() > 400 {
+            throw_unexpected(
+                vm,
+                format!(
+                    "Illegal filename passed in for stub creation, was {} characters long, and only 400 or less is allowed",
+                    index.len()
+                ),
+            );
+            return Zval::Null;
+        }
+        if web.len() > 400 {
+            throw_unexpected(
+                vm,
+                format!(
+                    "Illegal web filename passed in for stub creation, was {} characters long, and only 400 or less is allowed",
+                    web.len()
+                ),
+            );
+            return Zval::Null;
+        }
+        let stub = default_stub(&index, &web);
+        apply_stub(vm, &a, stub.as_bytes());
+    }
     if vm.exception.is_some() {
         return Zval::Null;
     }
@@ -2145,14 +2692,17 @@ fn set_default_stub(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 // ---- extractTo ---------------------------------------------------------------------------
 
 fn extract_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    use crate::builtins::fs;
+    use std::path::Path;
+
     let Some(a) = archive(vm) else {
         return Zval::Null;
     };
     let dest = bytes(vm, args, 0);
-    let files_arg = arg(args, 1);
+    let files = arg(args, 1);
     let overwrite = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
     let src = a.borrow().fname.clone();
-    if super::read_file(&src).is_none() {
+    if super::open_image(&src).is_none() {
         vm.throw_error(
             "InvalidArgumentException",
             format!("Invalid argument, {} cannot be found", e(&src)),
@@ -2166,8 +2716,28 @@ fn extract_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
-    let dest_path = std::ffi::OsStr::new(&sval(&dest)).to_owned();
-    match std::fs::metadata(&dest_path) {
+    // phar_object.c:4448 — reject before mkdir when the destination is too long.
+    let max_path = libc::PATH_MAX as usize;
+    if dest.len() >= max_path {
+        let shown = e(&dest[..dest.len().min(50)]);
+        vm.throw_error(
+            "InvalidArgumentException",
+            format!(
+                "Cannot extract to \"{shown}...\", destination directory is too long for filesystem"
+            ),
+        );
+        return Zval::Null;
+    }
+    let absolute = fs::abs_path(vm, &dest);
+    let path = Path::new(fs::os_path(&absolute));
+    if fs::check_open_basedir(vm, &absolute) {
+        vm.throw_error(
+            "RuntimeException",
+            format!("Unable to create path \"{}\" for extraction", e(&dest)),
+        );
+        return Zval::Null;
+    }
+    match std::fs::metadata(path) {
         Ok(md) if md.is_dir() => {}
         Ok(_) => {
             vm.throw_error(
@@ -2180,7 +2750,7 @@ fn extract_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
         Err(_) => {
-            if std::fs::create_dir_all(&dest_path).is_err() {
+            if std::fs::create_dir_all(path).is_err() {
                 vm.throw_error(
                     "RuntimeException",
                     format!("Unable to create path \"{}\" for extraction", e(&dest)),
@@ -2189,91 +2759,268 @@ fn extract_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
     }
-    // the selection: an array of names, a single name, or everything
-    let selected: Option<Vec<Vec<u8>>> = match &files_arg {
-        Zval::Null => None,
-        Zval::Arr(arr) => Some(
-            arr.values()
-                .filter_map(|v| {
-                    let v = v.deref();
-                    match v {
-                        Zval::Str(s) => Some(s.as_bytes().to_vec()),
-                        _ => None,
-                    }
-                })
-                .collect(),
-        ),
-        Zval::Str(s) => Some(vec![s.as_bytes().to_vec()]),
-        _ => None,
+    if matches!(&files, Zval::Arr(entries) if entries.is_empty()) {
+        return Zval::Bool(false);
+    }
+    let root = match path.canonicalize() {
+        Ok(root) => root,
+        Err(_) => {
+            vm.throw_error(
+                "RuntimeException",
+                format!("Unable to create path \"{}\" for extraction", e(&dest)),
+            );
+            return Zval::Null;
+        }
     };
-    let image = super::archive_image(&src, a.borrow().compression);
-    let raw = match image {
+    let raw = match super::archive_image(&src, a.borrow().compression) {
         Ok(raw) => raw,
         Err(message) => {
             throw_unexpected(vm, message);
             return Zval::Null;
         }
     };
-    let entries: Vec<Entry> = a.borrow().live_entries().cloned().collect();
-    for ent in &entries {
-        if let Some(sel) = &selected
-            && !sel.iter().any(|n| n == &ent.filename)
-        {
-            continue;
-        }
-        let target =
-            std::path::Path::new(&dest_path).join(std::ffi::OsStr::new(&sval(&ent.filename)));
-        if ent.is_dir {
-            let _ = std::fs::create_dir_all(&target);
-            continue;
-        }
-        if !overwrite && target.exists() {
-            vm.throw_error(
-                "UnexpectedValueException",
-                format!(
-                    "Could not extract \"{}\" to \"{}\", file exists and overwrite parameter is false",
-                    e(&ent.filename),
-                    e(&dest)
-                ),
-            );
-            return Zval::Null;
-        }
-        let content = match super::entry_content(&raw, ent, &src) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        if let Some(parent) = target.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if std::fs::write(&target, &content).is_err() {
-            vm.throw_error(
-                "PharException",
-                format!(
-                    "Could not extract \"{}\" to \"{}\"",
-                    e(&ent.filename),
-                    e(&dest)
-                ),
-            );
-            return Zval::Null;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = ent.flags & super::PHAR_ENT_PERM_MASK;
-            if std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).is_err() {
-                vm.throw_error(
-                    "PharException",
-                    format!(
-                        "Cannot extract \"{}\" to \"{}\", setting file permissions failed",
-                        e(&ent.filename),
-                        target.display()
-                    ),
+    let (entries, mount_keys): (Vec<Entry>, Vec<Vec<u8>>) = {
+        let ar = a.borrow();
+        (
+            ar.live_entries().cloned().collect(),
+            ar.mounts.keys().cloned().collect(),
+        )
+    };
+    let select = |vm: &mut Vm, name: Option<&[u8]>| {
+        let mut matched = false;
+        for ent in &entries {
+            let matches = match name {
+                None => true,
+                Some(prefix) if prefix.last() == Some(&b'/') => ent.filename.starts_with(prefix),
+                Some(name) => ent.filename == name,
+            };
+            if !matches {
+                continue;
+            }
+            matched = true;
+            if let Err(error) = extract_entry(vm, &src, &raw, &root, &dest, ent, overwrite) {
+                throw_phar(
+                    vm,
+                    format!("Extraction from phar \"{}\" failed: {error}", e(&src)),
                 );
-                return Zval::Null;
+                return false;
             }
         }
+        // Mounts count as found but write nothing (phar_object.c:4215).
+        // Extract-all deliberately skips them so they never appear on disk.
+        if let Some(name) = name {
+            let mount_hit = match name.last() == Some(&b'/') {
+                true => mount_keys.iter().any(|m| m.starts_with(name)),
+                false => mount_keys.iter().any(|m| m == name),
+            };
+            if mount_hit {
+                matched = true;
+            }
+        }
+        if let Some(name) = name
+            && !matched
+        {
+            throw_phar(
+                vm,
+                format!(
+                    "phar error: attempted to extract non-existent file or directory \"{}\" from phar \"{}\"",
+                    e(name),
+                    e(&src)
+                ),
+            );
+            return false;
+        }
+        true
+    };
+    match files {
+        Zval::Arr(requested) => {
+            for (_, entry) in requested.iter() {
+                let Zval::Str(entry) = entry.deref() else {
+                    vm.throw_error(
+                        "InvalidArgumentException",
+                        "Invalid argument, array of filenames to extract contains non-string value",
+                    );
+                    return Zval::Null;
+                };
+                if !select(vm, Some(entry.as_bytes())) {
+                    return Zval::Null;
+                }
+            }
+            Zval::Bool(true)
+        }
+        Zval::Str(name) if select(vm, Some(name.as_bytes())) => Zval::Bool(true),
+        Zval::Str(_) => Zval::Null,
+        _ if select(vm, None) => Zval::Bool(true),
+        _ => Zval::Null,
     }
-    Zval::Bool(true)
+}
+
+fn extract_entry(
+    vm: &mut Vm,
+    source: &[u8],
+    image: &[u8],
+    root: &std::path::Path,
+    dest: &[u8],
+    entry: &Entry,
+    overwrite: bool,
+) -> Result<(), String> {
+    use crate::builtins::fs;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::{Component, Path};
+
+    let name = &entry.filename;
+    if path_is_magic_phar(name) {
+        return Ok(());
+    }
+    // virtual_file_ex from cwd="/" collapses ".." and rejects overlong results
+    // (phar_object.c:4228). A leading "../" therefore lands inside `dest`.
+    let max_path = libc::PATH_MAX as usize;
+    let relative = {
+        let mut parts: Vec<&[u8]> = Vec::new();
+        for part in name.split(|&b| b == b'/') {
+            if part.is_empty() || part == b"." {
+                continue;
+            }
+            if part == b".." {
+                // virtual_file_ex from cwd="/" stays at root on surplus ".."
+                // (bug70019.phpt: "../file.txt" extracts as "file.txt").
+                let _ = parts.pop();
+                continue;
+            }
+            parts.push(part);
+        }
+        if parts.is_empty() {
+            return Err(format!("Cannot extract \"{}\", internal error", e(name)));
+        }
+        parts.join(&b'/')
+    };
+    let relative_path = Path::new(fs::os_path(&relative));
+    if relative_path
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(format!("Cannot extract \"{}\", internal error", e(name)));
+    }
+    let target = root.join(relative_path);
+    let display = format!("{}/{}", e(dest), e(&relative));
+    // virtual_file_ex rejects path_length >= MAXPATHLEN-1 with EINVAL
+    // (zend_virtual_cwd.c:1018, phar_object.c:4228-4231). Message uses the
+    // full destination path plus a literal "...", not a 50-byte truncation.
+    if name.len() >= max_path.saturating_sub(1) {
+        let entry_shown = if name.len() > 50 {
+            format!("{}...", e(&name[..50]))
+        } else {
+            e(name)
+        };
+        return Err(format!(
+            "Cannot extract \"{entry_shown}\" to \"{}...\", extracted filename is too long for filesystem",
+            e(dest)
+        ));
+    }
+    // After virtual resolve, spprintf("%s/%s") still rejects len >= MAXPATHLEN
+    // and truncates the fullpath to 50 bytes for the error (phar_object.c:4255).
+    let full_len = dest.len().saturating_add(1).saturating_add(relative.len());
+    if full_len >= max_path {
+        let entry_shown = if name.len() > 50 {
+            format!("{}...", e(&name[..50]))
+        } else {
+            e(name)
+        };
+        let fullpath = format!("{}/{}", e(dest), e(&relative));
+        let truncated = &fullpath[..fullpath.len().min(50)];
+        return Err(format!(
+            "Cannot extract \"{entry_shown}\" to \"{truncated}...\", extracted filename is too long for filesystem"
+        ));
+    }
+    // Resolve the deepest existing ancestor before creating the remaining tree.
+    if !target
+        .ancestors()
+        .find_map(|parent| parent.canonicalize().ok())
+        .is_some_and(|parent| parent.starts_with(root))
+    {
+        return Err(format!(
+            "Cannot extract \"{}\" to \"{display}\", internal error",
+            e(name)
+        ));
+    }
+    if fs::check_open_basedir(vm, target.as_os_str().as_bytes()) {
+        return Err(format!(
+            "Cannot extract \"{}\" to \"{display}\", openbasedir/safe mode restrictions in effect",
+            e(name)
+        ));
+    }
+    let exists = || {
+        format!(
+            "Cannot extract \"{}\" to \"{display}\", path already exists",
+            e(name)
+        )
+    };
+    if !overwrite && target.exists() {
+        return Err(exists());
+    }
+    let parent = target.parent().unwrap_or(root);
+    let mode = entry.flags & super::PHAR_ENT_PERM_MASK;
+    let dir_mode = if entry.is_dir { mode } else { 0o777 };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(dir_mode);
+    builder.create(parent).map_err(|_| {
+        let directory = name
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map_or(&[][..], |index| &name[..index]);
+        let display = if directory.is_empty() {
+            e(dest)
+        } else {
+            format!("{}/{}", e(dest), e(directory))
+        };
+        format!(
+            "Cannot extract \"{}\", could not create directory \"{display}\"",
+            e(name)
+        )
+    })?;
+    // The reference creates the containing directory for a standalone entry.
+    // For a regular file that directory is followed by a write of the entry.
+    if entry.is_dir {
+        return Ok(());
+    }
+    let content = super::entry_content(image, entry, source).map_err(|error| {
+        format!(
+            "Cannot extract \"{}\" to \"{display}\", unable to open internal file pointer: {error}",
+            e(name)
+        )
+    })?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(overwrite)
+        .truncate(overwrite)
+        .create_new(!overwrite)
+        .open(&target)
+        .map_err(|error| {
+            if !overwrite && error.kind() == std::io::ErrorKind::AlreadyExists {
+                exists()
+            } else {
+                format!(
+                    "Cannot extract \"{}\", could not open for writing \"{display}\"",
+                    e(name)
+                )
+            }
+        })?;
+    file.write_all(&content).map_err(|_| {
+        format!(
+            "Cannot extract \"{}\" to \"{display}\", copying contents failed",
+            e(name)
+        )
+    })?;
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(|_| {
+            format!(
+                "Cannot extract \"{}\" to \"{display}\", setting file permissions failed",
+                e(name)
+            )
+        })?;
+    Ok(())
 }
 
 // ---- PharFileInfo ------------------------------------------------------------------------
@@ -2295,11 +3042,46 @@ fn entry_of(vm: &mut Vm) -> Option<(Rc<RefCell<Archive>>, Vec<u8>)> {
     Some((a, entry))
 }
 
-fn entry_raw(a: &Rc<RefCell<Archive>>, name: &[u8]) -> Result<Vec<u8>, String> {
+fn mounted_entry_stat(
+    vm: &mut Vm,
+    a: &Rc<RefCell<Archive>>,
+    name: &[u8],
+) -> Option<pstream::PharStat> {
     let ar = a.borrow();
-    let raw = super::archive_image(&ar.fname, ar.compression)?;
+    let target = ar.mounted_target(name)?;
+    let writable = ar.is_writeable;
+    drop(ar);
+    pstream::mounted_stat(vm, &target, writable, false)
+}
+
+fn entry_raw(vm: &mut Vm, a: &Rc<RefCell<Archive>>, name: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mounted = a.borrow().mounted_target(name);
+    if let Some(target) = mounted {
+        use crate::resource::StreamData;
+        return match pstream::open_mount(vm, &target).map_err(|err| err.to_string())? {
+            StreamData::File(mut file) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)
+                    .map_err(|err| err.to_string())?;
+                Ok(bytes)
+            }
+            StreamData::Memory { buf, .. } => Ok(buf),
+            _ => unreachable!("mounts use file or memory streams"),
+        };
+    }
+    // Prefer deferred/backing image (stream_image) so a buffered flush's
+    // updated offsets are visible before stopBuffering writes the path
+    // (phar_copy.phpt). `archive_image` alone reads a stale on-disk file.
+    let raw = vm.ext.phar.stream_image(&a.borrow())?;
+    let ar = a.borrow();
     match ar.find(name) {
-        Some(entry) => super::entry_content(&raw, entry, &ar.fname),
+        // `PharFileInfo::getContent` follows symlink/hardlink chains
+        // (`phar_get_link_source`) before reading entry bytes.
+        Some(entry) => {
+            let entry = ar.content_entry(entry);
+            super::entry_content(&raw, entry, &ar.fname)
+        }
         None => Ok(Vec::new()),
     }
 }
@@ -2313,7 +3095,8 @@ fn fi_get_content(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
         ar.find(&n)
             .map_or_else(|| ar.virtual_dirs.contains(&n), |entry| entry.is_dir)
     };
-    if directory {
+    if directory || mounted_entry_stat(vm, &a, &n).is_some_and(|st| st.mode & 0o170000 == 0o040000)
+    {
         throw_bad(
             vm,
             format!(
@@ -2324,9 +3107,12 @@ fn fi_get_content(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
-    match entry_raw(&a, &n) {
+    match entry_raw(vm, &a, &n) {
         Ok(bytes) => Zval::Str(ZStr::new(bytes)),
         Err(message) => {
+            if vm.exception.is_some() {
+                return Zval::Null;
+            }
             let fname = a.borrow().fname.clone();
             throw_bad(
                 vm,
@@ -2346,12 +3132,17 @@ fn fi_get_size(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let size = a.borrow().find(&n).map(|e| e.uncompressed_filesize);
+    if let Some(stat) = mounted_entry_stat(vm, &a, &n) {
+        return Zval::Long(stat.size);
+    }
     match size {
         Some(s) => Zval::Long(s as i64),
-        None => match entry_raw(&a, &n) {
+        None => match entry_raw(vm, &a, &n) {
             Ok(bytes) => Zval::Long(bytes.len() as i64),
             Err(message) => {
-                throw_bad(vm, message);
+                if vm.exception.is_none() {
+                    throw_bad(vm, message);
+                }
                 Zval::Null
             }
         },
@@ -2398,7 +3189,13 @@ fn fi_get_phar_flags(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some((a, n)) = entry_of(vm) else {
         return Zval::Null;
     };
-    let flags = a.borrow().find(&n).map(|e| e.flags).unwrap_or(0);
+    // phar_object.c masks out the unix permission bits; only compression /
+    // other high flags remain (phar_oo_002.phpt expects 0 for plain files).
+    let flags = a
+        .borrow()
+        .find(&n)
+        .map(|e| e.flags & !super::PHAR_ENT_PERM_MASK)
+        .unwrap_or(0);
     Zval::Long(flags as i64)
 }
 
@@ -2528,11 +3325,31 @@ fn fi_chmod(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
-    if let Some(e) = a.borrow_mut().find_mut(&n) {
-        e.flags = (e.flags & !super::PHAR_ENT_PERM_MASK) | (perms & super::PHAR_ENT_PERM_MASK);
-        e.is_modified = true;
+    let virtual_dir = {
+        let mut ar = a.borrow_mut();
+        if let Some(entry) = ar.find_mut(&n) {
+            entry.flags =
+                (entry.flags & !super::PHAR_ENT_PERM_MASK) | (perms & super::PHAR_ENT_PERM_MASK);
+            entry.is_modified = true;
+            ar.is_modified = true;
+            false
+        } else {
+            ar.virtual_dirs.contains(&n)
+        }
+    };
+    if virtual_dir {
+        throw_phar(
+            vm,
+            format!(
+                "Phar entry \"{}\" is a temporary directory (not an actual entry in the archive), cannot chmod",
+                String::from_utf8_lossy(&n)
+            ),
+        );
+        return Zval::Null;
     }
-    a.borrow_mut().is_modified = true;
+    // phar_object.c:4759 clears BG(CurrentStatFile) so isWritable/isReadable
+    // see the new mode (phar_oo_iswriteable / 033*.phpt).
+    vm.ext.stat_cache.clear();
     do_flush(vm, &a);
     Zval::Null
 }
@@ -2586,7 +3403,7 @@ fn fi_compress(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         throw_bad(vm, message);
         return Zval::Null;
     }
-    if let Err(m) = set_entry_compression(&a, &n, Some(flags)) {
+    if let Err(m) = set_entry_compression(vm, &a, &n, Some(flags)) {
         throw_phar(vm, m);
         return Zval::Bool(false);
     }
@@ -2627,7 +3444,7 @@ fn fi_decompress(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
             return Zval::Null;
         }
     }
-    if let Err(m) = set_entry_compression(&a, &n, None) {
+    if let Err(m) = set_entry_compression(vm, &a, &n, None) {
         throw_phar(vm, m);
         return Zval::Bool(false);
     }
@@ -2638,12 +3455,13 @@ fn fi_decompress(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
 /// `PharFileInfo::compress`/`decompress`: snapshot the entry's contents under
 /// its current flags, then flip them (see `cache_contents`).
 fn set_entry_compression(
+    vm: &mut Vm,
     a: &Rc<RefCell<Archive>>,
     name: &[u8],
     flags: Option<u32>,
 ) -> Result<(), String> {
+    let raw = vm.ext.phar.stream_image(&a.borrow())?;
     let mut ar = a.borrow_mut();
-    let raw = super::archive_image(&ar.fname, ar.compression)?;
     let fname = ar.fname.clone();
     let Some(e) = ar.find_mut(name) else {
         return Ok(());
@@ -2715,7 +3533,7 @@ fn fi_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let ar = a.borrow();
         ar.find(name).is_some() || ar.virtual_dirs.contains(name)
     };
-    if !exists {
+    if !exists && mounted_entry_stat(vm, &a, name).is_none() {
         vm.throw_error(
             "RuntimeException",
             format!(
@@ -2727,6 +3545,19 @@ fn fi_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     spl_directory::info_construct_on(vm, &o, &path);
+    // Hold the archive so its alias stays locked (gh20302.phpt). Also bump
+    // `fileinfo_lock_count` so a deleted entry survives flush while this
+    // PharFileInfo lives (gh17808 / phar_entry_can_remove).
+    {
+        let mut ar = a.borrow_mut();
+        if let Some(entry) = ar.manifest.iter_mut().find(|e| e.filename == name) {
+            entry.fileinfo_lock_count = entry.fileinfo_lock_count.saturating_add(1);
+        }
+    }
+    with_fs(&o, |d| {
+        d.phar = Some(a);
+        d.phar_entry = Some(name.to_vec());
+    });
     Zval::Null
 }
 
@@ -2786,9 +3617,9 @@ const ARCHIVE_METHODS: &[(&str, BuiltinFn)] = &[
     ("mapphar", map_phar),
     ("running", running),
     ("mount", mount),
-    ("mungserver", mung_server),
+    ("mungserver", super::web::mung_server),
     ("unlinkarchive", unlink_archive),
-    ("webphar", web_phar),
+    ("webphar", super::web::web_phar),
 ];
 
 fn noop(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {

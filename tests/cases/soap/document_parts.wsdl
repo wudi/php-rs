@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://schemas.xmlsoap.org/wsdl/"
+             xmlns:a="urn:parts:alpha"
+             xmlns:b="urn:parts:beta"
+             xmlns:tns="urn:parts:service"
+             xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+             xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+             targetNamespace="urn:parts:service">
+  <types>
+    <xsd:schema targetNamespace="urn:parts:alpha" elementFormDefault="qualified">
+      <xsd:element name="value" type="xsd:string"/>
+      <xsd:element name="reply" type="xsd:int"/>
+    </xsd:schema>
+    <xsd:schema targetNamespace="urn:parts:beta" elementFormDefault="qualified">
+      <xsd:element name="value" type="xsd:int" nillable="true"/>
+      <xsd:element name="reply" type="xsd:boolean"/>
+      <xsd:element name="different" type="xsd:int"/>
+    </xsd:schema>
+  </types>
+  <message name="PingInput"/>
+  <message name="PingOutput"/>
+  <message name="MixInput">
+    <part name="count" element="b:value"/>
+    <part name="token" element="a:value"/>
+    <part name="ignored" type="xsd:string"/>
+  </message>
+  <message name="OtherMixInput">
+    <part name="token" element="a:value"/>
+    <part name="count" element="b:different"/>
+  </message>
+  <message name="MixOutput">
+    <part name="replyCode" element="a:reply"/>
+    <part name="accepted" element="b:reply"/>
+  </message>
+  <portType name="PartsPortType">
+    <operation name="ping"><input message="tns:PingInput"/><output message="tns:PingOutput"/></operation>
+    <operation name="otherMix"><input message="tns:OtherMixInput"/><output message="tns:MixOutput"/></operation>
+    <operation name="mix"><input message="tns:MixInput"/><output message="tns:MixOutput"/></operation>
+  </portType>
+  <binding name="PartsBinding" type="tns:PartsPortType">
+    <soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <operation name="ping">
+      <soap:operation soapAction="urn:parts:service#ping"/>
+      <input><soap:body use="literal"/></input><output><soap:body use="literal"/></output>
+    </operation>
+    <operation name="otherMix">
+      <soap:operation soapAction="urn:parts:service#otherMix"/>
+      <input><soap:body use="literal"/></input><output><soap:body use="literal"/></output>
+    </operation>
+    <operation name="mix">
+      <soap:operation soapAction="urn:parts:service#mix"/>
+      <input><soap:body use="literal" parts="token count"/></input><output><soap:body use="literal"/></output>
+    </operation>
+  </binding>
+  <service name="PartsService"><port name="PartsPort" binding="tns:PartsBinding">
+    <soap:address location="http://localhost/parts"/>
+  </port></service>
+</definitions>

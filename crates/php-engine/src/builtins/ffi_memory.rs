@@ -19,10 +19,18 @@ impl State {
     }
 
     pub(super) fn free(&mut self, address: &Address) {
-        address.storage.freed.set(true);
+        if address.storage.freed.replace(true) {
+            return;
+        }
         address.storage.pointers.borrow_mut().clear();
-        if let Backing::Owned(bytes) = &address.storage.backing {
-            *bytes.borrow_mut() = Vec::new();
+        match &address.storage.backing {
+            Backing::Owned(bytes) => *bytes.borrow_mut() = Vec::new(),
+            // libc allocations are not request-heap blocks. PHP's FFI::free
+            // releases them with free(), including pointers returned by malloc.
+            Backing::External { base } if address.offset == 0 => unsafe {
+                libc::free(base.as_ptr().cast());
+            },
+            Backing::External { .. } | Backing::Code { .. } | Backing::Global { .. } => {}
         }
         self.unowned.remove(&address.identity());
     }
@@ -47,6 +55,11 @@ enum Backing {
         writable: bool,
         _library: Option<Rc<Library>>,
     },
+    /// A pointer owned by libc (`malloc`) or another image. Reads and writes
+    /// cover exactly the requested size; `string()` uses a C string bound.
+    External {
+        base: NonNull<u8>,
+    },
 }
 
 impl Backing {
@@ -57,7 +70,7 @@ impl Backing {
                 (bytes.as_mut_ptr(), bytes.len())
             }
             Self::Global { base, len, .. } => (base.as_ptr(), *len),
-            Self::Code { base, .. } => (base.as_ptr(), 0),
+            Self::Code { base, .. } | Self::External { base } => (base.as_ptr(), 0),
         }
     }
 
@@ -71,6 +84,17 @@ impl Backing {
                 bytes.resize(size, 0);
                 // SAFETY: global storage is supplied by the bound native symbol.
                 // The declared span and library owner cover the synchronous copy.
+                unsafe {
+                    ptr::copy_nonoverlapping(base.as_ptr().add(start), bytes.as_mut_ptr(), size);
+                }
+                Some(f(&bytes))
+            }
+            Self::External { base } => {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(size).ok()?;
+                bytes.resize(size, 0);
+                // SAFETY: the caller declared this exact field or string span.
+                // External pointers have no allocation cap of our own.
                 unsafe {
                     ptr::copy_nonoverlapping(base.as_ptr().add(start), bytes.as_mut_ptr(), size);
                 }
@@ -108,6 +132,22 @@ impl Backing {
                     }
                 })
                 .is_some()
+            }
+            Self::External { base } => {
+                let Some(end) = start.checked_add(size) else {
+                    return false;
+                };
+                let _ = end;
+                let mut bytes = vec![0; size];
+                // SAFETY: read copies the declared span before the write.
+                unsafe {
+                    ptr::copy_nonoverlapping(base.as_ptr().add(start), bytes.as_mut_ptr(), size);
+                }
+                f(&mut bytes);
+                unsafe {
+                    ptr::copy_nonoverlapping(bytes.as_ptr(), base.as_ptr().add(start), size);
+                }
+                true
             }
             Self::Global { .. } | Self::Code { .. } => false,
         }
@@ -147,6 +187,10 @@ impl Address {
             return None;
         }
         let offset = usize::try_from(self.offset).ok()?;
+        if matches!(self.storage.backing, Backing::External { .. }) {
+            let (base, _) = self.storage.backing.span();
+            return Some(base.wrapping_add(offset).cast());
+        }
         let (base, len) = self.storage.backing.span();
         (offset <= len).then(|| base.wrapping_add(offset).cast())
     }
@@ -157,7 +201,7 @@ impl Address {
         }
         let (base, len) = self.storage.backing.span();
         let offset = (pointer as usize).checked_sub(base as usize)?;
-        if offset > len {
+        if !matches!(self.storage.backing, Backing::External { .. }) && offset > len {
             return None;
         }
         Some(Self {
@@ -211,6 +255,11 @@ impl Address {
         )
     }
 
+    /// A foreign address, such as a `malloc` result. `FFI::free` releases it.
+    pub(super) fn external(base: NonNull<u8>) -> Self {
+        Self::new(Backing::External { base }, true)
+    }
+
     pub(super) fn function(base: NonNull<std::ffi::c_void>, library: Option<Rc<Library>>) -> Self {
         Self::new(
             Backing::Code {
@@ -228,13 +277,6 @@ impl Address {
             return Some(base.cast());
         }
         None
-    }
-
-    pub(super) fn global_library(&self) -> Option<Option<Rc<Library>>> {
-        match &self.storage.backing {
-            Backing::Global { _library, .. } => Some(_library.clone()),
-            _ => None,
-        }
     }
 
     fn new(backing: Backing, manual: bool) -> Self {
@@ -278,8 +320,27 @@ impl Address {
         })
     }
 
+    /// External addresses have no declared end. Callers use a C string or an
+    /// explicit size instead of this span.
+    pub(super) fn unbounded(&self) -> bool {
+        !self.freed() && matches!(self.storage.backing, Backing::External { .. })
+    }
+
+    pub(super) fn c_string(&self) -> Option<Vec<u8>> {
+        let pointer = self.native_pointer()?.cast::<i8>();
+        if pointer.is_null() {
+            return None;
+        }
+        // SAFETY: unbounded char* values are NUL-terminated C strings.
+        Some(
+            unsafe { std::ffi::CStr::from_ptr(pointer) }
+                .to_bytes()
+                .to_vec(),
+        )
+    }
+
     pub(super) fn remaining(&self) -> Option<usize> {
-        if self.freed() {
+        if self.freed() || self.unbounded() {
             return None;
         }
         self.storage

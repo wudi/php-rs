@@ -121,6 +121,8 @@ pub struct BoundParam {
     pub name: Option<Vec<u8>>,
     pub is_param: bool,
     pub param_type: i64,
+    /// `bindParam` `$maxLength`. Zero means the driver picks the size.
+    pub max_value_len: i64,
     pub value: Zval,
     pub driver_params: Zval,
 }
@@ -1085,6 +1087,7 @@ fn create_driver_specific(
         "dblib" => vm.find_class_noload(b"pdo\\dblib"),
         "pgsql" => vm.find_class_noload(b"pdo\\pgsql"),
         "mysql" => vm.find_class_noload(b"pdo\\mysql"),
+        "odbc" => vm.find_class_noload(b"pdo\\odbc"),
         _ => None,
     };
     // `ce_based_on_called_object`: the called scope, when it is one of the
@@ -1097,6 +1100,7 @@ fn create_driver_specific(
             b"pdo\\dblib".as_slice(),
             b"pdo\\pgsql".as_slice(),
             b"pdo\\mysql".as_slice(),
+            b"pdo\\odbc".as_slice(),
         ]
         .iter()
         .filter_map(|lc| vm.find_class_noload(lc))
@@ -1167,6 +1171,10 @@ fn driver_open(_vm: &Vm, name: &str) -> Option<OpenFn> {
         #[cfg(feature = "ext-pdo-mysql")]
         "mysql" if _vm.extension_registry().builtin_enabled(b"pdo_mysql") => {
             Some(super::pdo_mysql::open)
+        }
+        #[cfg(feature = "ext-pdo-odbc")]
+        "odbc" if _vm.extension_registry().builtin_enabled(b"PDO_ODBC") => {
+            Some(super::pdo_odbc::open)
         }
         _ => None,
     }
@@ -2213,6 +2221,7 @@ fn get_available_drivers(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     for (module, driver) in [
         ("pdo_dblib", "dblib"),
         ("pdo_mysql", "mysql"),
+        ("PDO_ODBC", "odbc"),
         ("pdo_pgsql", "pgsql"),
         ("pdo_sqlite", "sqlite"),
     ] {
@@ -3981,11 +3990,17 @@ fn register_bound_param_fn(vm: &mut Vm, args: &mut CallArgs, is_param: bool) -> 
     } else {
         param::STR
     };
+    let max_value_len = if has_arg(args, 3) {
+        crate::vm::ops::to_long(&arg(args, 3).deref())
+    } else {
+        0
+    };
     let p = BoundParam {
         paramno,
         name,
         is_param,
         param_type,
+        max_value_len,
         value,
         driver_params: arg(args, 4),
     };
@@ -4030,6 +4045,7 @@ fn execute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 name,
                 is_param: true,
                 param_type: param::STR,
+                max_value_len: 0,
                 value: v.clone(),
                 driver_params: Zval::Null,
             };
@@ -4600,6 +4616,7 @@ pub fn constant_module(name: &[u8]) -> Option<&'static str> {
         (b"DBLIB_".as_slice(), "pdo_dblib"),
         (b"PGSQL_".as_slice(), "pdo_pgsql"),
         (b"MYSQL_".as_slice(), "pdo_mysql"),
+        (b"ODBC_".as_slice(), "PDO_ODBC"),
         (b"SQLITE_".as_slice(), "pdo_sqlite"),
     ]
     .into_iter()

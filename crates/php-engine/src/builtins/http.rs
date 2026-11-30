@@ -10,6 +10,7 @@ use super::uri::HttpParser;
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::builtins::string::url_encode;
+use crate::byte_buffer::ByteBuffer;
 use crate::func::BuiltinFn;
 use crate::net;
 use crate::object::ZObj;
@@ -202,6 +203,333 @@ struct HttpStream {
     /// the response body that arrived together with the headers
     rbuf: Vec<u8>,
     dechunk: Option<Dechunk>,
+    reused: bool,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct SoapOrigin {
+    scheme: Vec<u8>,
+    host: Vec<u8>,
+    port: u16,
+    nodelay: bool,
+    #[cfg(feature = "ext-openssl")]
+    tls: Option<Box<net::TlsOptions>>,
+}
+
+pub(crate) struct SoapConnection {
+    origin: SoapOrigin,
+    socket: net::NetSocket,
+}
+
+/// SOAP owns its traces and response cookies. It uses the HTTP transport
+/// without publishing the wrapper's response headers as PHP globals.
+#[derive(Default)]
+pub(crate) struct SoapExchange<'a> {
+    pub trace: bool,
+    pub keep_alive: bool,
+    pub want_response: bool,
+    pub sent: bool,
+    pub received_headers: bool,
+    pub status: i32,
+    pub write_failed: bool,
+    pub redirect_error: Option<&'static str>,
+    pub request_headers: Vec<u8>,
+    /// `get_http_headers` builds a smart_str; charge growth like zend_string.
+    pub response_headers: ByteBuffer,
+    /// Payload capacity already charged for `response_headers` (huge frealloc).
+    pub response_headers_charged: usize,
+    pub response_url: Vec<u8>,
+    pub redirect_headers: Option<&'a SoapRedirectHeaders<'a>>,
+    pub authenticate: Option<&'a SoapChallenge<'a>>,
+    pub connection: Option<SoapConnection>,
+    pub reused_connection: bool,
+    pub(super) framing: Option<SoapBody>,
+    pub(super) response_origin: Option<SoapOrigin>,
+    pub(super) remaining_redirects: i64,
+}
+
+type SoapRedirectHeaders<'a> = dyn Fn(&[u8], &[u8], &[u8]) -> Vec<u8> + 'a;
+type SoapChallenge<'a> = dyn Fn(&[u8], &[u8]) -> bool + 'a;
+
+pub(super) enum SoapBody {
+    Length(u64),
+    Chunked,
+    UntilClose,
+}
+
+#[cfg(feature = "ext-soap")]
+pub(crate) fn soap_request(
+    vm: &mut Vm,
+    path: &[u8],
+    context: Zval,
+    exchange: &mut SoapExchange<'_>,
+) -> Option<ZStr> {
+    let mode = b"rb";
+    let function = vm.current_function_name();
+    let ctx = Some(context);
+    exchange.reused_connection = exchange.connection.is_some();
+    let result = wrap(
+        vm,
+        path,
+        mode,
+        &ctx,
+        &function,
+        REDIRECT_MAX,
+        HEADER_INIT,
+        &mut ZArray::new(),
+        &mut Vec::new(),
+        &mut false,
+        Some(exchange),
+    )?;
+    let body = read_soap_response(
+        vm,
+        &exchange.response_url.clone(),
+        &ctx,
+        &function,
+        result,
+        exchange,
+    )?;
+    if exchange.want_response
+        && exchange.status == 401
+        && exchange
+            .authenticate
+            .is_some_and(|challenge| challenge(&exchange.response_url, &exchange.response_headers))
+    {
+        let retry_url = exchange.response_url.clone();
+        let result = wrap(
+            vm,
+            &retry_url,
+            mode,
+            &ctx,
+            &function,
+            exchange.remaining_redirects.max(1),
+            REDIRECTED | KEEP_METHOD,
+            &mut ZArray::new(),
+            &mut Vec::new(),
+            &mut false,
+            Some(exchange),
+        )?;
+        return read_soap_response(
+            vm,
+            &exchange.response_url.clone(),
+            &ctx,
+            &function,
+            result,
+            exchange,
+        );
+    }
+    Some(body)
+}
+
+fn read_soap_response(
+    vm: &mut Vm,
+    path: &[u8],
+    ctx: &Option<Zval>,
+    function: &str,
+    result: HttpStream,
+    exchange: &mut SoapExchange<'_>,
+) -> Option<ZStr> {
+    let mut opened = Opened::new(
+        StreamData::Net(result.sock),
+        Some("http"),
+        "tcp_socket/ssl",
+        b"rb",
+    );
+    opened.rbuf = result.rbuf;
+    opened.dechunk = result.dechunk;
+    opened.context = ctx.clone();
+    let mut stream = opened.into_stream(vm, path, true, false, function);
+    if !result.reused {
+        super::streams::burn_stream_id(vm, &stream);
+    }
+    if !exchange.want_response {
+        return Some(ZStr::empty());
+    }
+    let body = match exchange.framing.take()? {
+        SoapBody::Length(length) => read_soap_length(vm, &mut stream, length)?,
+        SoapBody::Chunked => read_soap_chunks(vm, &mut stream)?,
+        SoapBody::UntilClose => read_soap_until_close(vm, &mut stream)?,
+    };
+    if let Some(origin) = exchange.response_origin.take()
+        && stream.unread_bytes() == 0
+        && let StreamData::Net(socket) = stream.data
+    {
+        exchange.connection = Some(SoapConnection { origin, socket });
+    }
+    Some(ZStr::from_buffer(body))
+}
+
+/// `get_http_body` Content-Length branch: `zend_string_falloc(len, fallible)`.
+fn read_soap_length(
+    vm: &mut Vm,
+    stream: &mut crate::resource::Stream,
+    length: u64,
+) -> Option<ByteBuffer> {
+    if length == 0 {
+        return Some(ByteBuffer::new());
+    }
+    if length >= isize::MAX as u64 {
+        return None;
+    }
+    let len = length as usize;
+    // Preflight the zend_string request before reading; a 2 GiB Content-Length
+    // must trip memory_limit even when the peer sends an empty body.
+    if crate::mem::demand_string_bytes(len) {
+        return None;
+    }
+    let body = super::fs::read_body(vm, stream, 0, Some(length)).ok()?;
+    if body.len() as u64 != length {
+        return None;
+    }
+    Some(body)
+}
+
+fn read_soap_chunks(vm: &mut Vm, stream: &mut crate::resource::Stream) -> Option<ByteBuffer> {
+    let mut body = ByteBuffer::new();
+    loop {
+        stream.chunk_size = crate::resource::CHUNK_SIZE;
+        let line = stream.get_line(crate::resource::CHUNK_SIZE, vm)?;
+        if !line.ends_with(b"\n") {
+            return None;
+        }
+        let end = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+        let length = u32::from_str_radix(std::str::from_utf8(&line[..end]).ok()?, 16).ok()?;
+        if length == 0 {
+            while let Some(trailer) = stream.get_line(crate::resource::CHUNK_SIZE, vm) {
+                match trailer.as_slice() {
+                    b"\r\n" | b"\n" => return Some(body),
+                    [] => break,
+                    _ => {}
+                }
+            }
+            return None;
+        }
+        // php_http.c: zend_string_safe_falloc / falloc of the chunk size first.
+        if crate::mem::demand_string_bytes(length as usize) {
+            return None;
+        }
+        let chunk = super::fs::read_body(vm, stream, 0, Some(u64::from(length))).ok()?;
+        if chunk.len() != length as usize
+            || !matches!(stream.get_line(3, vm)?.as_slice(), b"\r\n" | b"\n")
+        {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+        if crate::mem::overflow_pending() {
+            return None;
+        }
+    }
+}
+
+/// `ZEND_MM_ALIGNED_SIZE(_ZSTR_STRUCT_SIZE(0))` overhead on a growing string.
+const SOAP_ZSTR_OVERHEAD: usize = 25;
+
+fn soap_align_page(n: usize) -> usize {
+    let page = crate::mem::real_page();
+    n.saturating_add(page - 1) & !(page - 1)
+}
+
+/// Page-aligned frealloc delta for a SOAP smart_str / zend_string buffer.
+fn soap_string_grow_delta(charged: usize, new_cap: usize) -> usize {
+    if new_cap <= charged {
+        return 0;
+    }
+    let old_req = charged.saturating_add(SOAP_ZSTR_OVERHEAD);
+    let new_req = new_cap.saturating_add(SOAP_ZSTR_OVERHEAD);
+    // Charge as huge from the first page so growth near memory_limit reports
+    // a page delta (16384 on Apple Silicon), not a fresh CHUNK (2097152).
+    let old_mapped = if charged == 0 {
+        0
+    } else {
+        soap_align_page(old_req)
+    };
+    soap_align_page(new_req).saturating_sub(old_mapped)
+}
+
+/// Preflight only (`zend_mm_check_limit`); does not charge.
+fn soap_string_grow_ok(charged: usize, new_cap: usize) -> bool {
+    if crate::mem::overflow_pending() {
+        return false;
+    }
+    let delta = soap_string_grow_delta(charged, new_cap);
+    delta == 0 || !crate::mem::demand_add(delta)
+}
+
+/// `zend_string_safe_frealloc` / smart_str growth for SOAP HTTP buffers.
+///
+/// Physical `Vec` realloc can lose Zend's in-place large-run identity and open
+/// a fresh 2 MiB chunk (wrong `tried to allocate`). Charge page-aligned huge
+/// deltas explicitly and keep the Rust buffer paused.
+fn soap_string_charge_to(charged: &mut usize, new_cap: usize) -> bool {
+    if new_cap <= *charged {
+        return true;
+    }
+    if crate::mem::overflow_pending() {
+        return false;
+    }
+    let delta = soap_string_grow_delta(*charged, new_cap);
+    if delta > 0 && crate::mem::note_huge_bytes(delta) {
+        return false;
+    }
+    *charged = new_cap;
+    !crate::mem::overflow_pending()
+}
+
+fn soap_string_release(charged: usize) {
+    if charged == 0 {
+        return;
+    }
+    let mapped = soap_align_page(charged.saturating_add(SOAP_ZSTR_OVERHEAD));
+    crate::mem::release_huge_bytes(mapped);
+}
+
+/// Grow a paused SOAP string buffer; charges like fallible zend_string frealloc.
+fn soap_buf_reserve(bytes: &mut Vec<u8>, charged: &mut usize, need: usize) -> bool {
+    if need >= isize::MAX as usize {
+        return false;
+    }
+    if need > *charged && !soap_string_charge_to(charged, need) {
+        return false;
+    }
+    let _pause = crate::mem::pause();
+    if bytes.capacity() < need {
+        bytes.reserve_exact(need - bytes.capacity());
+    }
+    true
+}
+
+/// `get_http_body` Connection: close branch — grow by 4096 with fallible frealloc.
+fn read_soap_until_close(vm: &mut Vm, stream: &mut crate::resource::Stream) -> Option<ByteBuffer> {
+    let mut bytes = Vec::new();
+    let mut charged = 0usize;
+    loop {
+        let grow_to = bytes.len().saturating_add(4096);
+        if !soap_buf_reserve(&mut bytes, &mut charged, grow_to) {
+            soap_string_release(charged);
+            return None;
+        }
+        // Zend writes into the falloc'd string; exclude the temporary OS read.
+        stream.chunk_size = 4096;
+        let chunk = {
+            let _pause = crate::mem::pause();
+            stream.read_some(4096, vm)
+        };
+        match chunk {
+            Some(chunk) if chunk.is_empty() => break,
+            Some(chunk) => {
+                let _pause = crate::mem::pause();
+                bytes.extend_from_slice(&chunk);
+            }
+            None => break,
+        }
+        if stream.eof(vm) {
+            break;
+        }
+    }
+    // Keep the frealloc charge for the live body string (legacy ByteBuffer
+    // does not release it; request shutdown clears the model).
+    let _ = charged;
+    Some(ByteBuffer::from(bytes))
 }
 
 /// `php_stream_url_wrap_http` (http_fopen_wrapper.c:1279).
@@ -228,6 +556,7 @@ pub(crate) fn open_http(
         &mut headers,
         &mut errors,
         &mut sent,
+        None,
     );
     // `if (!Z_ISUNDEF_P(headers))`: the array exists once the request was sent
     if sent {
@@ -270,6 +599,106 @@ fn set_local_var(vm: &mut Vm, name: &[u8], v: Zval) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn connect(
+    vm: &mut Vm,
+    host: &[u8],
+    port: u16,
+    timeout: Option<std::time::Duration>,
+    nodelay: bool,
+    use_ssl: bool,
+    fname: &str,
+    errors: &mut Vec<String>,
+    soap: bool,
+    #[cfg(feature = "ext-openssl")] tls: Option<&net::TlsOptions>,
+    // `(proxy host, proxy port, Proxy-Authorization line)` when the context
+    // routes the request through an HTTP proxy (http_fopen_wrapper.c:507).
+    #[cfg(feature = "ext-openssl")] proxy: Option<&(Vec<u8>, u16, Option<Vec<u8>>)>,
+) -> Option<net::NetSocket> {
+    // HTTPS through a proxy connects to the proxy plainly; the TLS handshake
+    // happens only after the CONNECT tunnel is up.
+    #[cfg(feature = "ext-openssl")]
+    let (conn_host, conn_port): (&[u8], u16) = match (use_ssl, proxy) {
+        (true, Some((h, p, _))) => (h.as_slice(), *p),
+        _ => (host, port),
+    };
+    #[cfg(not(feature = "ext-openssl"))]
+    let (conn_host, conn_port): (&[u8], u16) = (host, port);
+    let sock = match net::connect_opt(net::Family::Tcp, conn_host, conn_port, timeout, nodelay) {
+        Ok(s) => s,
+        Err((_, msg)) => {
+            // php_stream_xport_create allocates the socket stream before the
+            // connect, so the failed attempt still spends a resource id
+            crate::resource::burn_resource_id(vm);
+            // streams.c prints a resolution failure as its own warning first
+            if !soap && msg.starts_with("php_network_getaddresses:") {
+                vm.warn(format!("{fname}(): {msg}"));
+            }
+            errors.push(msg);
+            return None;
+        }
+    };
+    let sock = if use_ssl {
+        #[cfg(not(feature = "ext-openssl"))]
+        {
+            return None;
+        }
+        #[cfg(feature = "ext-openssl")]
+        {
+            let net::Sock::Tcp(s) = sock else {
+                unreachable!()
+            };
+            // http_fopen_wrapper.c:571: send the CONNECT request and drain the
+            // proxy's response before the handshake. A short write is fatal;
+            // the response status itself is not checked.
+            let s = if let Some((_, _, auth)) = proxy {
+                let mut tunnel = net::NetSocket::new(net::Sock::Tcp(s));
+                tunnel.timeout = timeout;
+                let established = proxy_connect(&mut tunnel, host, port, auth.as_deref());
+                let net::Sock::Tcp(s) = tunnel.sock else {
+                    unreachable!()
+                };
+                if !established {
+                    errors.push("Cannot connect to HTTPS server through proxy".into());
+                    return None;
+                }
+                s
+            } else {
+                s
+            };
+            let mut o = tls.expect("HTTPS initializes TLS options").clone();
+            // setup_crypto's verification step (cafile/capath) runs before the
+            // handshake; its failure is the connect failure
+            if !super::sockets::resolve_cafile(vm, &mut o) {
+                if !soap {
+                    proxy_crypto_failed(fname, vm, proxy.is_some(), errors);
+                }
+                return None;
+            }
+            let name = o.peer_name.clone().unwrap_or_else(|| {
+                String::from_utf8_lossy(host)
+                    .trim_end_matches('.')
+                    .to_string()
+            });
+            match net::tls_handshake(s, name.as_bytes(), &o, timeout) {
+                Ok(t) => net::Sock::Tls(Box::new(t)),
+                Err((_, _, msg)) => {
+                    if !soap {
+                        if !msg.is_empty() {
+                            vm.warn(format!("{fname}(): {msg}"));
+                        }
+                        proxy_crypto_failed(fname, vm, proxy.is_some(), errors);
+                    }
+                    return None;
+                }
+            }
+        }
+    } else {
+        sock
+    };
+    Some(net::NetSocket::new(sock))
+}
+
 /// `php_stream_url_wrap_http_ex`.
 #[allow(clippy::too_many_arguments)]
 fn wrap(
@@ -283,7 +712,12 @@ fn wrap(
     headers: &mut ZArray,
     errors: &mut Vec<String>,
     sent: &mut bool,
+    mut soap: Option<&mut SoapExchange<'_>>,
 ) -> Option<HttpStream> {
+    if let Some(exchange) = soap.as_deref_mut() {
+        exchange.sent = false;
+        exchange.received_headers = false;
+    }
     if redirect_max < 1 {
         errors.push("Redirection limit reached, aborting".into());
         return None;
@@ -332,6 +766,9 @@ fn wrap(
         return None;
     }
     let host = u.host.as_deref().unwrap_or_default();
+    if soap.is_some() && !crate::sandbox::check_net(vm, host) {
+        return None;
+    }
     let port = match u.port {
         Some(p) if p != 0 => p,
         _ => {
@@ -369,54 +806,96 @@ fn wrap(
         }
     };
 
+    // http_fopen_wrapper.c:507: a non-empty "proxy" option sends the request
+    // through that transport. HTTPS tunnels with an HTTP CONNECT first
+    // (http_fopen_wrapper.c:571) and pins the TLS peer name to the target host,
+    // so certificate checks and SNI use the origin rather than the proxy.
+    let proxy = match opt(vm, ctx, "proxy") {
+        Some(Zval::Str(s)) if !s.is_empty() => {
+            parse_proxy(s.as_bytes()).map(|(h, p)| (h, p, proxy_authorization(vm, ctx)))
+        }
+        _ => None,
+    };
+    #[cfg(feature = "ext-openssl")]
+    let reset_peer_name = if use_ssl && proxy.is_some() {
+        match ctx.as_ref() {
+            Some(c) if get_option(vm, c, "ssl", "peer_name").is_none() => {
+                super::context::set_option_in(
+                    vm,
+                    c,
+                    b"ssl",
+                    b"peer_name",
+                    &Zval::Str(ZStr::new(host.to_vec())),
+                );
+                true
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+
     // php_stream_xport_create(STREAM_XPORT_CLIENT | STREAM_XPORT_CONNECT)
     let nodelay = ctx.as_ref().is_some_and(|c| {
         crate::builtins::context::get_option_deref(c, "socket", "tcp_nodelay")
             .is_some_and(|v| truthy(&v))
     });
-    let sock = match net::connect_opt(net::Family::Tcp, &host, port, timeout, nodelay) {
-        Ok(s) => s,
-        Err((_, msg)) => {
-            // php_stream_xport_create allocates the socket stream before the
-            // connect, so the failed attempt still spends a resource id
-            crate::resource::burn_resource_id(vm);
-            // streams.c prints a resolution failure as its own warning first
-            if msg.starts_with("php_network_getaddresses:") {
-                vm.warn(format!("{fname}(): {msg}"));
-            }
-            errors.push(msg);
-            return None;
-        }
-    };
-    let sock = if use_ssl {
-        #[cfg(not(feature = "ext-openssl"))]
-        {
-            return None;
-        }
+    #[cfg(feature = "ext-openssl")]
+    let tls = use_ssl.then(|| super::sockets::tls_options(vm, ctx, false));
+    let can_reuse = proxy.is_none()
+        && soap.as_ref().is_some_and(|exchange| exchange.keep_alive)
+        && (!use_ssl
+            || !ctx.as_ref().is_some_and(|context| {
+                get_option(vm, context, "ssl", "peer_fingerprint").is_some()
+            }));
+    let origin = can_reuse.then(|| SoapOrigin {
+        scheme: scheme.to_vec(),
+        host: host.to_vec(),
+        port,
+        nodelay,
         #[cfg(feature = "ext-openssl")]
-        {
-            let net::Sock::Tcp(s) = sock else {
-                unreachable!()
-            };
-            let o = super::sockets::tls_options(vm, ctx, false);
-            let name = o.peer_name.clone().unwrap_or_else(|| {
-                String::from_utf8_lossy(&host)
-                    .trim_end_matches('.')
-                    .to_string()
-            });
-            match net::tls_handshake(s, name.as_bytes(), &o, timeout) {
-                Ok(t) => net::Sock::Tls(Box::new(t)),
-                Err((_, _, msg)) => {
-                    vm.warn(format!("{fname}(): {msg}"));
-                    vm.warn(format!("{fname}(): Failed to enable crypto"));
-                    return None;
-                }
-            }
-        }
+        tls: tls.clone().map(Box::new),
+    });
+    let cached = soap
+        .as_deref_mut()
+        .and_then(|exchange| exchange.connection.take())
+        .filter(|cached| origin.as_ref() == Some(&cached.origin))
+        .and_then(|mut cached| {
+            cached
+                .socket
+                .is_idle_http_connection()
+                .then_some(cached.socket)
+        });
+    let reused = cached.is_some();
+    if let Some(exchange) = soap.as_deref_mut() {
+        exchange.reused_connection &= reused;
+    }
+    let connected = if let Some(socket) = cached {
+        Some(socket)
     } else {
-        sock
+        connect(
+            vm,
+            host,
+            port,
+            timeout,
+            nodelay,
+            use_ssl,
+            fname,
+            errors,
+            soap.is_some(),
+            #[cfg(feature = "ext-openssl")]
+            tls.as_ref(),
+            #[cfg(feature = "ext-openssl")]
+            proxy.as_ref(),
+        )
     };
-    let mut sock = net::NetSocket::new(sock);
+    // The peer name was set only for the handshake; php-src removes it again
+    // before the request returns (http_fopen_wrapper.c:649).
+    #[cfg(feature = "ext-openssl")]
+    if reset_peer_name && let Some(c) = ctx.as_ref() {
+        super::context::unset_option_in(c, b"ssl", b"peer_name");
+    }
+    let mut sock = connected?;
     sock.timeout = timeout;
 
     // http_fopen_wrapper.c:649: the request is about to be sent
@@ -424,8 +903,16 @@ fn wrap(
 
     let redirect_max = if header_init {
         match opt(vm, ctx, "max_redirects") {
-            Some(v) => crate::vm::ops::to_long(&v),
-            None => redirect_max,
+            Some(value) if soap.is_none() => crate::vm::ops::to_long(&value),
+            Some(Zval::Long(limit)) => limit,
+            Some(Zval::Str(value)) => match crate::vm::ops::is_numeric_str(&value, true) {
+                Some(crate::vm::ops::NumInfo {
+                    num: crate::vm::ops::Num::Long(limit),
+                    ..
+                }) => limit,
+                _ => redirect_max,
+            },
+            _ => redirect_max,
         }
     } else {
         redirect_max
@@ -466,7 +953,18 @@ fn wrap(
 
     let mut have = 0u32;
     let mut user_headers: Option<Vec<u8>> = None;
-    if let Some(hv) = opt(vm, ctx, "header") {
+    let redirected_headers = soap
+        .as_ref()
+        .filter(|exchange| redirected && exchange.want_response)
+        .and_then(|exchange| {
+            let refresh = exchange.redirect_headers?;
+            Some(Zval::from(refresh(
+                &exchange.response_url,
+                &exchange.response_headers,
+                path,
+            )))
+        });
+    if let Some(hv) = redirected_headers.or_else(|| opt(vm, ctx, "header")) {
         let raw = match &hv {
             Zval::Arr(a) => {
                 let mut s = Vec::new();
@@ -482,7 +980,13 @@ fn wrap(
             _ => None,
         };
         if let Some(mut raw) = raw {
-            php_trim(&mut raw);
+            if soap.is_some() {
+                if raw.ends_with(b"\r\n") {
+                    raw.truncate(raw.len() - 2);
+                }
+            } else {
+                php_trim(&mut raw);
+            }
             if !raw.is_empty() {
                 let mut lc = raw.to_ascii_lowercase();
                 if !header_init && !keep_method {
@@ -515,7 +1019,8 @@ fn wrap(
     }
 
     // Authorization from the URL's userinfo
-    if have & H_AUTH == 0
+    if soap.is_none()
+        && have & H_AUTH == 0
         && let Some(user) = &u.user
     {
         // PHP decodes into fresh storage: URI components may be interned or
@@ -529,7 +1034,7 @@ fn wrap(
         req.extend_from_slice(&b64(&scratch));
         req.extend_from_slice(b"\r\n");
     }
-    if have & H_FROM == 0 {
+    if soap.is_none() && have & H_FROM == 0 {
         let from = ini_str(vm, "from");
         if !from.is_empty() {
             req.extend_from_slice(b"From: ");
@@ -546,7 +1051,11 @@ fn wrap(
         req.extend_from_slice(b"\r\n");
     }
     if have & H_CONNECTION == 0 {
-        req.extend_from_slice(b"Connection: close\r\n");
+        if soap.as_ref().is_some_and(|exchange| exchange.keep_alive) {
+            req.extend_from_slice(b"Connection: Keep-Alive\r\n");
+        } else {
+            req.extend_from_slice(b"Connection: close\r\n");
+        }
     }
     let ua = match opt(vm, ctx, "user_agent") {
         Some(Zval::Str(s)) => Some(s.as_bytes().to_vec()),
@@ -582,6 +1091,11 @@ fn wrap(
         req.extend_from_slice(uh);
         req.extend_from_slice(b"\r\n");
     }
+    let client_close = soap.is_some()
+        && have & H_CONNECTION != 0
+        && req
+            .split(|&c| c == b'\n')
+            .any(|line| starts_ci(line, b"Connection:") && header_has_token(&line[11..], b"close"));
     if (header_init || keep_method) && content.is_some() {
         let c = content.as_ref().unwrap();
         if have & H_CONTENT_LENGTH == 0 {
@@ -594,13 +1108,46 @@ fn wrap(
             ));
         }
         req.extend_from_slice(b"\r\n");
+        if let Some(exchange) = soap.as_deref_mut().filter(|exchange| exchange.trace) {
+            exchange.request_headers.clone_from(&req);
+        }
         req.extend_from_slice(c);
     } else {
         req.extend_from_slice(b"\r\n");
+        if let Some(exchange) = soap.as_deref_mut().filter(|exchange| exchange.trace) {
+            exchange.request_headers.clone_from(&req);
+        }
     }
 
-    let _ = sock.write(&req);
+    if let Some(exchange) = soap.as_deref_mut() {
+        let mut remaining = req.as_slice();
+        while !remaining.is_empty() {
+            match sock.write(remaining) {
+                Ok(written) if written > 0 => remaining = &remaining[written..],
+                _ => {
+                    exchange.write_failed = true;
+                    if !reused {
+                        crate::resource::burn_resource_id(vm);
+                    }
+                    return None;
+                }
+            }
+        }
+    } else {
+        let _ = sock.write(&req);
+    }
     *sent = true;
+    if let Some(exchange) = soap.as_deref_mut() {
+        exchange.sent = true;
+        if !exchange.trace && !exchange.want_response {
+            return Some(HttpStream {
+                sock,
+                rbuf: Vec::new(),
+                dechunk: None,
+                reused,
+            });
+        }
+    }
 
     // ---- response ----------------------------------------------------------
     let mut rd = Rd {
@@ -616,7 +1163,9 @@ fn wrap(
             // return NULL with no bytes and no fatal error, so this is the
             // plain "HTTP request failed!" -- never the socket's errno text.
             // The close still spends the stream's resource id.
-            crate::resource::burn_resource_id(vm);
+            if !reused {
+                crate::resource::burn_resource_id(vm);
+            }
             errors.push("HTTP request failed!".into());
             return None;
         }
@@ -651,16 +1200,55 @@ fn wrap(
     // the array entry loses one trailing \n and an optional \r; the raw line
     // (CRLF included) is what the failure message prints
     headers.push(Zval::Str(ZStr::new(trim_status(&raw_status))));
+    if let Some(exchange) = soap.as_deref_mut() {
+        exchange.received_headers = true;
+        exchange.status = code;
+        exchange.remaining_redirects = redirect_max;
+        exchange.response_url = path.to_vec();
+        soap_string_release(exchange.response_headers_charged);
+        exchange.response_headers_charged = 0;
+        exchange.response_headers = ByteBuffer::new();
+        let need = raw_status.len();
+        if !soap_string_charge_to(&mut exchange.response_headers_charged, need) {
+            return None;
+        }
+        {
+            let _pause = crate::mem::pause();
+            exchange.response_headers = ByteBuffer::from(raw_status.clone());
+        }
+        if crate::mem::overflow_pending() {
+            return None;
+        }
+    }
 
     let mut st = HState {
         follow_location: true,
         location: None,
         dechunk: None,
         file_size: 0,
+        has_content_length: false,
+        ambiguous_length: false,
+        has_transfer_encoding: false,
+        connection_close: false,
+        connection_keep_alive: false,
     };
     let mut pending: Option<Vec<u8>> = None;
+    let mut headers_complete = false;
     while !rd.eof {
-        let Some(mut line) = rd.line(None) else { break };
+        // Soap smart_str growth: page-delta check before the next line alloc
+        // can open a new chunk (oom_soapclient_response_headers).
+        if let Some(exchange) = soap.as_ref() {
+            let need = exchange.response_headers.len().saturating_add(4096);
+            if !soap_string_grow_ok(exchange.response_headers_charged, need) {
+                return None;
+            }
+        }
+        let Some(mut line) = ({
+            let _pause = soap.is_some().then(crate::mem::pause);
+            rd.line(None)
+        }) else {
+            break;
+        };
         let last_line = if line.first() == Some(&b'\r') {
             if line.get(1) != Some(&b'\n') {
                 errors.push("HTTP invalid header name (cannot start with CR character)!".into());
@@ -670,6 +1258,23 @@ fn wrap(
         } else {
             line.first() == Some(&b'\n')
         };
+        if !last_line && let Some(exchange) = soap.as_deref_mut() {
+            // php_http.c get_http_headers: smart_str_appends + ZEND_HAS_OOM.
+            let need = exchange.response_headers.len() + line.len();
+            if !soap_string_charge_to(&mut exchange.response_headers_charged, need) {
+                return None;
+            }
+            {
+                let _pause = crate::mem::pause();
+                let mut bytes =
+                    std::mem::replace(&mut exchange.response_headers, ByteBuffer::new()).to_vec();
+                bytes.extend_from_slice(&line);
+                exchange.response_headers = ByteBuffer::from(bytes);
+            }
+            if crate::mem::overflow_pending() {
+                return None;
+            }
+        }
         // the trim is in place before the line is parsed *and* stored
         let mut had_space = false;
         let mut trimmed_empty = false;
@@ -710,6 +1315,7 @@ fn wrap(
             }
         }
         if last_line {
+            headers_complete = true;
             break;
         }
         pending = Some(line);
@@ -722,77 +1328,141 @@ fn wrap(
         let _ = parse_header(&p, None, &mut st, ctx, vm, code, headers);
     }
 
-    if !reqok || (st.location.is_some() && st.follow_location) {
-        // a redirect is followed unless the caller said no, or asked to see
-        // the error and has no redirect budget left
-        if !st.follow_location || (ignore_errors && redirect_max <= 1) {
-            // fall through to the live stream
-        } else if let Some(loc) = st.location.take() {
-            // C closes the stream here and the recursive call allocates a new
-            // one, so every hop spends a resource id (zend_list.c registers the
-            // stream, never reuses the freed index)
-            crate::resource::burn_resource_id(vm);
-            notify(vm, ctx, 6, 0, Some(&loc), 0, 0, 0);
-            let new_path = redirect_path(&u, use_ssl, port, &loc);
-            let Some(new_u) = super::string::url_parse(&new_path) else {
-                errors.push(format!(
-                    "Invalid redirect URL! {}",
-                    String::from_utf8_lossy(&new_path)
-                ));
-                return None;
-            };
-            let default_port = if use_ssl { 443 } else { 80 };
-            let same_origin = u.scheme.is_some()
-                && new_u.scheme.is_some()
-                && eq_ci(u.scheme.as_ref().unwrap(), new_u.scheme.as_ref().unwrap())
-                && u.host.is_some()
-                && new_u.host.is_some()
-                && eq_ci(u.host.as_ref().unwrap(), new_u.host.as_ref().unwrap())
-                && u.port.filter(|&p| p != 0).unwrap_or(default_port)
-                    == new_u.port.filter(|&p| p != 0).unwrap_or(default_port);
-            let mut new_flags = REDIRECTED | (flags & STRIP_AUTH);
-            if !same_origin {
-                new_flags |= STRIP_AUTH;
-            }
-            if code == 307 || code == 308 {
-                new_flags |= KEEP_METHOD;
-            }
-            let s = wrap(
-                vm,
-                &new_path,
-                mode,
-                ctx,
-                fname,
-                redirect_max - 1,
-                new_flags,
-                headers,
-                errors,
-                sent,
-            );
-            // C falls through to `out:` with the nested stream, so this
-            // response's file size re-initialises the progress counters
-            if let Some(s) = s {
-                notify_progress_init(vm, ctx, 0, st.file_size);
-                if !s.rbuf.is_empty() {
-                    notify_progress_increment(vm, ctx, s.rbuf.len() as i64, 0);
-                }
-                return Some(s);
-            }
-            return None;
+    if let Some(exchange) = soap.as_deref_mut() {
+        let http11 = starts_ci(&raw_status, b"HTTP/1.1 ");
+        let http10 = starts_ci(&raw_status, b"HTTP/1.0 ");
+        let server_close = st.connection_close || (!http11 && !st.connection_keep_alive);
+        let no_body = matches!(code, 204 | 304);
+        let chunked = st.dechunk.take().is_some();
+        let sized = st.has_content_length && !st.has_transfer_encoding;
+        exchange.framing = if no_body {
+            Some(SoapBody::Length(0))
+        } else if chunked {
+            Some(SoapBody::Chunked)
+        } else if sized {
+            Some(SoapBody::Length(st.file_size as u64))
+        } else if server_close {
+            Some(SoapBody::UntilClose)
         } else {
-            // php_stream_close(stream) before the "request failed" message:
-            // the aborted connection still spends its resource id
-            crate::resource::burn_resource_id(vm);
-            errors.push(format!(
-                "HTTP request failed! {}",
-                String::from_utf8_lossy(&raw_status)
-            ));
-            return None;
+            None
+        };
+        if headers_complete
+            && (http11 || http10)
+            && !client_close
+            && !server_close
+            && code >= 200
+            && !st.ambiguous_length
+            && !(st.has_transfer_encoding && st.has_content_length)
+            && (no_body || chunked || sized)
+        {
+            exchange.response_origin = origin;
         }
     }
 
-    // the leftover read-ahead is the new buffer; the dechunk filter appended
-    // after the headers runs over it immediately
+    let soap_redirect =
+        soap.as_ref().is_some_and(|exchange| exchange.want_response) && (300..400).contains(&code);
+    let redirect = if soap.is_some() {
+        st.location
+            .as_deref()
+            .filter(|_| soap_redirect)
+            .and_then(|location| {
+                soap_redirect_path(&u, port, location).map(|path| (location, path))
+            })
+    } else if st.follow_location && !(ignore_errors && redirect_max <= 1) {
+        st.location
+            .as_deref()
+            .map(|location| (location, redirect_path(&u, use_ssl, port, location)))
+    } else {
+        None
+    };
+
+    if let Some((loc, new_path)) = redirect {
+        if let Some(exchange) = soap.as_deref_mut() {
+            let response = HttpStream {
+                rbuf: rd.buf[rd.pos..].to_vec(),
+                sock: rd.sock,
+                dechunk: None,
+                reused,
+            };
+            read_soap_response(vm, path, ctx, fname, response, exchange)?;
+            let next_limit = redirect_max.saturating_sub(1);
+            if next_limit < 1 {
+                exchange.redirect_error = Some("Redirection limit reached, aborting");
+                return None;
+            }
+        } else if !reused {
+            // The standard HTTP wrapper opens a new stream for every hop.
+            crate::resource::burn_resource_id(vm);
+        }
+        notify(vm, ctx, 6, 0, Some(loc), 0, 0, 0);
+        let Some(new_u) = super::string::url_parse(&new_path) else {
+            errors.push(format!(
+                "Invalid redirect URL! {}",
+                String::from_utf8_lossy(&new_path)
+            ));
+            return None;
+        };
+        if let Some(exchange) = soap.as_deref_mut() {
+            if new_u.host.is_none() {
+                exchange.redirect_error = Some("Unable to parse URL");
+                return None;
+            }
+            if !matches!(new_u.scheme.as_deref(), Some(b"http" | b"https")) {
+                exchange.redirect_error =
+                    Some("Unknown protocol. Only http and https are allowed.");
+                return None;
+            }
+        }
+        let default_port = if use_ssl { 443 } else { 80 };
+        let same_origin = u.scheme.is_some()
+            && new_u.scheme.is_some()
+            && eq_ci(u.scheme.as_ref().unwrap(), new_u.scheme.as_ref().unwrap())
+            && u.host.is_some()
+            && new_u.host.is_some()
+            && eq_ci(u.host.as_ref().unwrap(), new_u.host.as_ref().unwrap())
+            && u.port.filter(|&p| p != 0).unwrap_or(default_port)
+                == new_u.port.filter(|&p| p != 0).unwrap_or(default_port);
+        let mut new_flags = REDIRECTED | (flags & STRIP_AUTH);
+        if !same_origin {
+            new_flags |= STRIP_AUTH;
+        }
+        if soap.is_some() || code == 307 || code == 308 {
+            new_flags |= KEEP_METHOD;
+        }
+        let s = wrap(
+            vm,
+            &new_path,
+            mode,
+            ctx,
+            fname,
+            redirect_max.saturating_sub(1),
+            new_flags,
+            headers,
+            errors,
+            sent,
+            soap,
+        );
+        // C falls through to `out:` with the nested stream, so this
+        // response's file size re-initialises the progress counters
+        if let Some(s) = s {
+            notify_progress_init(vm, ctx, 0, st.file_size);
+            if !s.rbuf.is_empty() {
+                notify_progress_increment(vm, ctx, s.rbuf.len() as i64, 0);
+            }
+            return Some(s);
+        }
+        return None;
+    }
+    if soap.is_none() && !reqok && st.follow_location && !(ignore_errors && redirect_max <= 1) {
+        crate::resource::burn_resource_id(vm);
+        errors.push(format!(
+            "HTTP request failed! {}",
+            String::from_utf8_lossy(&raw_status)
+        ));
+        return None;
+    }
+
+    // The wrapper applies its dechunk filter to buffered response bytes.
     let mut rbuf = rd.buf[rd.pos..].to_vec();
     if let Some(f) = &mut st.dechunk {
         rbuf = f.feed(&rbuf);
@@ -805,6 +1475,7 @@ fn wrap(
         sock: rd.sock,
         rbuf,
         dechunk: st.dechunk,
+        reused,
     })
 }
 
@@ -815,6 +1486,11 @@ struct HState {
     dechunk: Option<Dechunk>,
     /// `header_info.file_size`: the last valid Content-Length
     file_size: i64,
+    has_content_length: bool,
+    ambiguous_length: bool,
+    has_transfer_encoding: bool,
+    connection_close: bool,
+    connection_keep_alive: bool,
 }
 
 enum Parsed {
@@ -879,31 +1555,69 @@ fn parse_header(
         notify(vm, ctx, 4, 0, Some(value), 0, 0, 0);
     } else if starts_ci(pending, b"Content-Length:") {
         // only digits, no sign, and nothing left over after them
-        if value.first().is_some_and(|c| c.is_ascii_digit()) {
-            let end = value
-                .iter()
-                .position(|c| !c.is_ascii_digit())
-                .unwrap_or(value.len());
-            if end == value.len() {
-                let n = std::str::from_utf8(&value[..end])
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .map_or(i64::MAX, |v| v.min(i64::MAX as u64) as i64);
-                st.file_size = n;
-                notify(vm, ctx, 5, 0, Some(pending), 0, 0, n);
-            }
+        if !value.is_empty() && value.iter().all(u8::is_ascii_digit) {
+            st.ambiguous_length |= st.has_content_length;
+            let n = std::str::from_utf8(value)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .map_or(i64::MAX, |v| v.min(i64::MAX as u64) as i64);
+            st.file_size = n;
+            st.has_content_length = true;
+            notify(vm, ctx, 5, 0, Some(pending), 0, 0, n);
+        } else {
+            st.ambiguous_length = true;
         }
-    } else if starts_ci(pending, b"Transfer-Encoding:") && starts_ci(value, b"Chunked") {
+    } else if starts_ci(pending, b"Transfer-Encoding:") {
+        st.ambiguous_length |= st.has_transfer_encoding;
+        st.has_transfer_encoding = true;
         let decode = opt(vm, ctx, "auto_decode").is_none_or(|v| truthy(&v));
-        if decode {
+        if decode && starts_ci(value, b"Chunked") {
+            st.ambiguous_length |= !value.eq_ignore_ascii_case(b"chunked");
             st.dechunk = Some(Dechunk::new());
             store = false;
         }
+    } else if starts_ci(pending, b"Connection:") {
+        st.connection_close |= header_has_token(value, b"close");
+        st.connection_keep_alive |= header_has_token(value, b"keep-alive");
     }
     if store {
         headers.push(Zval::Str(ZStr::new(pending.to_vec())));
     }
     Parsed::Done
+}
+
+fn header_has_token(value: &[u8], token: &[u8]) -> bool {
+    value
+        .split(|&b| b == b',')
+        .any(|part| part.trim_ascii().eq_ignore_ascii_case(token))
+}
+
+/// Resolve a SOAP Location using php_http.c's relative-path rules.
+fn soap_redirect_path(u: &super::string::UrlParts<'_>, port: u16, loc: &[u8]) -> Option<Vec<u8>> {
+    let target = fluent_uri::UriRef::parse(std::str::from_utf8(loc).ok()?).ok()?;
+    if target.scheme().is_some() || target.path().as_str().is_empty() {
+        return Some(loc.to_vec());
+    }
+    let scheme = u.scheme.as_deref()?;
+    if target.authority().is_some() {
+        return Some([scheme, b":", loc].concat());
+    }
+    let host = u.host.as_deref()?;
+    let mut path = [scheme, b"://", host].concat();
+    let default_port = if scheme == b"https" { 443 } else { 80 };
+    if port != default_port {
+        path.extend_from_slice(format!(":{port}").as_bytes());
+    }
+    if !loc.starts_with(b"/") {
+        let previous = u.path.as_deref().unwrap_or_default();
+        let dir = previous
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map_or(b"/".as_slice(), |slash| &previous[..=slash]);
+        path.extend_from_slice(dir);
+    }
+    path.extend_from_slice(loc);
+    Some(path)
 }
 
 /// The redirect target for a `Location` header (http_fopen_wrapper.c:1120).
@@ -1013,6 +1727,109 @@ fn ini_str(vm: &Vm, name: &str) -> String {
 
 fn opt(vm: &Vm, ctx: &Option<Zval>, name: &str) -> Option<Zval> {
     ctx.as_ref().and_then(|c| get_option(vm, c, "http", name))
+}
+
+/// "tcp://host:port" (or a bare "host:port") as php_stream_xport_create reads
+/// the proxy transport. `None` when it has no usable host and port.
+fn parse_proxy(addr: &[u8]) -> Option<(Vec<u8>, u16)> {
+    let rest = addr
+        .windows(3)
+        .position(|w| w == b"://")
+        .map_or(addr, |i| &addr[i + 3..]);
+    net::parse_host_port(rest, false).ok()
+}
+
+/// `php_stream_handle_proxy_authorization_header`: the first
+/// `Proxy-Authorization` line of the `http`/`header` option, without its
+/// trailing line break, or `None`.
+fn proxy_authorization(vm: &Vm, ctx: &Option<Zval>) -> Option<Vec<u8>> {
+    let blocks: Vec<Vec<u8>> = match opt(vm, ctx, "header")? {
+        Zval::Arr(a) => a
+            .iter()
+            .filter_map(|(_, v)| match &*v {
+                Zval::Str(s) => Some(s.as_bytes().to_vec()),
+                _ => None,
+            })
+            .collect(),
+        Zval::Str(s) if !s.is_empty() => vec![s.as_bytes().to_vec()],
+        _ => return None,
+    };
+    blocks.iter().find_map(|b| find_proxy_auth(b))
+}
+
+fn find_proxy_auth(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut s = 0;
+    while s < raw.len() {
+        while s < raw.len() && (raw[s] == b' ' || raw[s] == b'\t') {
+            s += 1;
+        }
+        let start = s;
+        while s < raw.len() && raw[s] != b':' && raw[s] != b'\r' && raw[s] != b'\n' {
+            s += 1;
+        }
+        if s < raw.len() && raw[s] == b':' {
+            let token_end = s + 1;
+            s = token_end;
+            while s < raw.len() && raw[s] != b'\r' && raw[s] != b'\n' {
+                s += 1;
+            }
+            if raw[start..token_end].eq_ignore_ascii_case(b"proxy-authorization:") {
+                return Some(raw[start..s].to_vec());
+            }
+        }
+        while s < raw.len() && (raw[s] == b'\r' || raw[s] == b'\n') {
+            s += 1;
+        }
+    }
+    None
+}
+
+/// http_fopen_wrapper.c:583: `CONNECT host:port HTTP/1.0`, the forwarded
+/// proxy authorization, then a blank line. `false` when the write is short —
+/// the response status is not examined, matching the C.
+#[cfg(feature = "ext-openssl")]
+fn proxy_connect(ns: &mut net::NetSocket, host: &[u8], port: u16, auth: Option<&[u8]>) -> bool {
+    let mut req = Vec::new();
+    req.extend_from_slice(b"CONNECT ");
+    req.extend_from_slice(host);
+    req.extend_from_slice(format!(":{port} HTTP/1.0\r\n").as_bytes());
+    if let Some(line) = auth {
+        req.extend_from_slice(line);
+        req.extend_from_slice(b"\r\n");
+    }
+    req.extend_from_slice(b"\r\n");
+    if ns.write(&req).unwrap_or(0) != req.len() {
+        return false;
+    }
+    // Stop at the first blank line and not one byte later. php_stream_gets
+    // returns at the newline, so a larger recv would swallow tunnel bytes the
+    // proxy may already have relayed (the TLS handshake) and desynchronize it.
+    let mut buf: Vec<u8> = Vec::new();
+    while !proxy_headers_done(&buf) && buf.len() < 65536 {
+        match ns.read(1) {
+            Ok(chunk) if chunk.is_empty() => break,
+            Ok(chunk) => buf.extend(chunk),
+            Err(_) => break,
+        }
+    }
+    true
+}
+
+/// The proxy's response ends at the first blank line (php_stream_gets loop).
+#[cfg(feature = "ext-openssl")]
+fn proxy_headers_done(buf: &[u8]) -> bool {
+    buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
+}
+
+/// A failed handshake on a proxied connection is the wrapper's "Cannot connect
+/// to HTTPS server through proxy"; a direct one is "Failed to enable crypto".
+#[cfg(feature = "ext-openssl")]
+fn proxy_crypto_failed(fname: &str, vm: &mut Vm, proxied: bool, errors: &mut Vec<String>) {
+    if proxied {
+        errors.push("Cannot connect to HTTPS server through proxy".into());
+    } else {
+        vm.warn(format!("{fname}(): Failed to enable crypto"));
+    }
 }
 
 fn truthy(v: &Zval) -> bool {
@@ -1473,18 +2290,92 @@ fn request_parse_body(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         Zval::Null
     };
-    if let Some(a) = opt.as_arr()
-        && !cache_request_parse_body_options(vm, &a)
-    {
+    let mut post_max_override: Option<i64> = None;
+    if let Some(a) = opt.as_arr() {
+        if !cache_request_parse_body_options(vm, &a) {
+            return Zval::Null;
+        }
+        for (k, v) in a.iter() {
+            let Key::Str(s) = &*k else { continue };
+            if !s.as_bytes().eq_ignore_ascii_case(b"post_max_size") {
+                continue;
+            }
+            let v = v.deref();
+            post_max_override = Some(match &v {
+                Zval::Long(n) => *n,
+                Zval::Str(s) => super::errfuncs::parse_quantity(s.as_bytes()).0,
+                _ => 0,
+            });
+        }
+    }
+    // `SG(request_info).content_type` comes from the SAPI request. CLI has
+    // none; FPM's CONTENT_TYPE is on the server request.
+    let Some(req) = vm.server_request.clone() else {
+        vm.throw_error(
+            "RequestParseBodyException",
+            "Request does not provide a content type",
+        );
+        return Zval::Null;
+    };
+    let ct = req
+        .headers
+        .iter()
+        .find(|(k, _)| k == b"content-type")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    if ct.is_empty() {
+        vm.throw_error(
+            "RequestParseBodyException",
+            "Request does not provide a content type",
+        );
         return Zval::Null;
     }
-    // `SG(request_info).content_type`: only a SAPI that took a request body
-    // has one, and this CLI never does.
-    vm.throw_error(
-        "RequestParseBodyException",
-        "Request does not provide a content type",
-    );
-    Zval::Null
+    let kind = ct
+        .split(|&b| b == b';')
+        .next()
+        .map(|m| m.trim_ascii().to_ascii_lowercase())
+        .unwrap_or_default();
+    if kind != b"application/x-www-form-urlencoded" && kind != b"multipart/form-data" {
+        vm.throw_error(
+            "RequestParseBodyException",
+            format!(
+                "Content-Type \"{}\" is not supported",
+                String::from_utf8_lossy(&ct)
+            ),
+        );
+        return Zval::Null;
+    }
+    let content_length = req
+        .server
+        .iter()
+        .find(|(k, _)| k == b"CONTENT_LENGTH")
+        .and_then(|(_, v)| std::str::from_utf8(v).ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(req.body.len() as i64);
+    let post_max = post_max_override.unwrap_or_else(|| {
+        vm.ini
+            .get(b"post_max_size".as_slice())
+            .map(|v| super::errfuncs::parse_quantity(v).0)
+            .unwrap_or(8 * 1024 * 1024)
+    });
+    if post_max > 0 && content_length > post_max {
+        vm.throw_error(
+            "RequestParseBodyException",
+            format!(
+                "POST Content-Length of {content_length} bytes exceeds the limit of {post_max} bytes"
+            ),
+        );
+        return Zval::Null;
+    }
+    let mut post = ZArray::new();
+    let mut files = ZArray::new();
+    let body = req.body.clone();
+    if kind == b"application/x-www-form-urlencoded" {
+        super::string::handle_post_urlencoded(vm, &body, &mut post);
+    } else {
+        super::string::handle_post_multipart(vm, &ct, &body, &mut post, &mut files);
+    }
+    Zval::arr(ZArray::from_list(vec![Zval::arr(post), Zval::arr(files)]))
 }
 
 /// `cache_request_parse_body_options` (http.c:279): reject the whole table

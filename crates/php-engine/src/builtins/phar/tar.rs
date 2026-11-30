@@ -7,8 +7,17 @@ use super::{
     Archive, Entry, PHAR_ENT_PERM_DEF_DIR, PHAR_ENT_PERM_DEF_FILE, PHAR_ENT_PERM_MASK,
     create_signature, entry_content, signature_hex,
 };
+use crate::zval::ZStr;
 
 const BLOCK: usize = 512;
+const ARCHIVE_METADATA: &[u8] = b".phar/.metadata.bin";
+const ENTRY_METADATA_PREFIX: &[u8] = b".phar/.metadata/";
+const ENTRY_METADATA_SUFFIX: &[u8] = b"/.metadata.bin";
+
+fn metadata_target(name: &[u8]) -> Option<&[u8]> {
+    name.strip_prefix(ENTRY_METADATA_PREFIX)?
+        .strip_suffix(ENTRY_METADATA_SUFFIX)
+}
 
 const TAR_FILE: u8 = b'0';
 const TAR_LINK: u8 = b'1';
@@ -45,6 +54,30 @@ fn tar_number(f: &[u8]) -> u64 {
         }
     }
     v
+}
+
+/// `phar_tar_size`: reject GNU base-256, trailing garbage, and sizes that
+/// cannot fit in a padded 512-byte block span (`UINT32_MAX - 511`).
+fn tar_size(f: &[u8]) -> Option<u32> {
+    let mut i = 0usize;
+    while i < f.len() && f[i] == b' ' {
+        i += 1;
+    }
+    if i < f.len() && f[i] & 0x80 != 0 {
+        return None;
+    }
+    let mut num: u64 = 0;
+    while i < f.len() && (b'0'..=b'7').contains(&f[i]) {
+        num = num.saturating_mul(8).saturating_add((f[i] - b'0') as u64);
+        i += 1;
+    }
+    while i < f.len() && (f[i] == b' ' || f[i] == 0) {
+        i += 1;
+    }
+    if i != f.len() || num > (u32::MAX as u64).saturating_sub(511) {
+        return None;
+    }
+    Some(num as u32)
 }
 
 /// `phar_tar_octal`: `width` octal digits, space padded.
@@ -97,11 +130,12 @@ fn cstr(field: &[u8]) -> &[u8] {
     &field[..end]
 }
 
-/// `phar_tar_type_has_data`.
+/// `phar_tar_type_has_data`: link/dir/special entries carry no payload block
+/// even when the size field is non-zero.
 fn type_has_data(t: u8) -> bool {
-    matches!(
+    !matches!(
         t,
-        0 | TAR_FILE | TAR_DIR | TAR_LINK | TAR_SYMLINK | TAR_GLOBAL_HDR | TAR_FILE_HDR
+        TAR_LINK | TAR_SYMLINK | TAR_DIR | b'3' | b'4' | b'6' // CHAR/BLOCK/FIFO
     )
 }
 
@@ -150,7 +184,13 @@ pub fn parse_tarfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
                 old = false;
             }
         }
-        let size = tar_number(&hdr[124..136]) as usize;
+        let Some(size_u32) = tar_size(&hdr[124..136]) else {
+            return Err(prefix(&format!(
+                "\"{}\" is a corrupted tar file (invalid entry size)",
+                String::from_utf8_lossy(fname)
+            )));
+        };
+        let size = size_u32 as usize;
         let typeflag = hdr[156];
         let name = cstr(&hdr[0..100]);
         let prefix_field = cstr(&hdr[345..500]);
@@ -182,12 +222,14 @@ pub fn parse_tarfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
             sig_flags = u32::from_le_bytes([sig[0], sig[1], sig[2], sig[3]]);
             let end_of_tar = pos;
             signature = Some(
-                super::verify_signature(sig_flags, all, end_of_tar, &sig[8..]).map_err(|e| {
-                    format!(
-                        "phar error: tar-based phar \"{}\" signature cannot be verified: {e}",
-                        String::from_utf8_lossy(fname)
-                    )
-                })?,
+                super::verify_signature(sig_flags, all, end_of_tar, &sig[8..], fname).map_err(
+                    |e| {
+                        format!(
+                            "phar error: tar-based phar \"{}\" signature cannot be verified: {e}",
+                            String::from_utf8_lossy(fname)
+                        )
+                    },
+                )?,
             );
             pos += BLOCK + ((size + 511) & !511);
             // nothing but zero blocks may follow
@@ -270,18 +312,83 @@ pub fn parse_tarfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
         if e.is_dir {
             e.flags |= PHAR_ENT_PERM_DEF_DIR;
         }
-        let linkname = cstr(&hdr[157..257]).to_vec();
-        if tar_type == TAR_LINK || tar_type == TAR_SYMLINK {
-            e.link = Some(linkname);
+        let linkname = cstr(&hdr[157..257]);
+        if tar_type == TAR_LINK {
+            // Hard links must already be in the manifest (tar.c:574-583).
+            if a.find(linkname).is_none() {
+                return Err(prefix(&format!(
+                    "\"{}\" is a corrupted tar file - hard link to non-existent file \"{}\"",
+                    String::from_utf8_lossy(fname),
+                    String::from_utf8_lossy(linkname)
+                )));
+            }
+            e.link = Some(linkname.to_vec());
+        } else if tar_type == TAR_SYMLINK {
+            e.link = Some(linkname.to_vec());
         }
         if e.filename == b".phar/alias.txt" && actual_alias.is_none() {
+            // tar.c:608-650 — aliases longer than one tar block are rejected
+            // before validate, and invalid characters get a truncated message
+            if size > 511 {
+                return Err(prefix(&format!(
+                    "tar-based phar \"{}\" has alias that is larger than 511 bytes, cannot process",
+                    String::from_utf8_lossy(fname)
+                )));
+            }
             let start = pos + BLOCK;
-            if size <= 511 && start + size <= totalsize {
-                actual_alias = Some(all[start..start + size].to_vec());
+            if start + size <= totalsize {
+                let al = all[start..start + size].to_vec();
+                if !super::stream::validate_alias(&al) {
+                    let shown = if al.len() > 50 {
+                        let mut s = al[..50].to_vec();
+                        s.extend_from_slice(b"...");
+                        String::from_utf8_lossy(&s).into_owned()
+                    } else {
+                        String::from_utf8_lossy(&al).into_owned()
+                    };
+                    return Err(prefix(&format!(
+                        "invalid alias \"{shown}\" in tar-based phar \"{}\"",
+                        String::from_utf8_lossy(fname)
+                    )));
+                }
+                actual_alias = Some(al);
             }
         }
         if !e.is_dir && size > 0 {
             e.content = None;
+            if e.filename == ARCHIVE_METADATA || metadata_target(&e.filename).is_some() {
+                let Some(data) = all[pos + BLOCK..].get(..size) else {
+                    return Err(prefix(&format!(
+                        "tar-based phar \"{}\" has invalid metadata in magic file \"{}\"",
+                        String::from_utf8_lossy(fname),
+                        String::from_utf8_lossy(&e.filename)
+                    )));
+                };
+                let data = ZStr::from_slice(data);
+                if e.filename == ARCHIVE_METADATA {
+                    // tar.c:226-229 — a second archive metadata record is
+                    // invalid (bug79503); do not overwrite and continue.
+                    if a.metadata.is_some() || a.metadata_val.is_some() {
+                        return Err(prefix(&format!(
+                            "tar-based phar \"{}\" has invalid metadata in magic file \"{}\"",
+                            String::from_utf8_lossy(fname),
+                            String::from_utf8_lossy(&e.filename)
+                        )));
+                    }
+                    a.metadata = Some(data);
+                } else if let Some(target_name) = metadata_target(&e.filename) {
+                    if let Some(target) = a.find_mut(target_name) {
+                        if target.metadata.is_some() {
+                            return Err(prefix(&format!(
+                                "tar-based phar \"{}\" has invalid metadata in magic file \"{}\"",
+                                String::from_utf8_lossy(fname),
+                                String::from_utf8_lossy(&e.filename)
+                            )));
+                        }
+                        target.metadata = Some(data);
+                    }
+                }
+            }
         }
         if first {
             a.min_timestamp = e.timestamp;
@@ -308,17 +415,22 @@ pub fn parse_tarfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
     }
     a.sig_flags = sig_flags;
     a.signature = signature;
+    // tar.c:695 — unsigned executable tars need a hash when require_hash is on
+    if !a.is_data && super::state_require_hash() && a.signature.is_none() {
+        return Err(format!(
+            "tar-based phar \"{}\" does not have a signature",
+            String::from_utf8_lossy(fname)
+        ));
+    }
     match actual_alias {
         Some(al) => {
             a.alias = al;
             a.is_temporary_alias = false;
-            a.alias_explicit = true;
         }
         None => match alias.filter(|x| !x.is_empty()) {
             Some(x) => {
                 a.alias = x.to_vec();
                 a.is_temporary_alias = true;
-                a.alias_explicit = true;
             }
             None => {
                 a.alias = fname.to_vec();
@@ -334,12 +446,23 @@ pub fn flush_tar(a: &mut Archive, existing: &[u8]) -> Result<Vec<u8>, String> {
     flush_tar_stub(a, existing, None)
 }
 
+const TAR_NEWSTUB: &[u8] = b"<?php // tar-based phar archive stub file\n__HALT_COMPILER();";
+
+/// `phar_tar_flush` with `is_default_stub`: write `NEWSTUB` verbatim.
+pub fn flush_tar_default_stub(a: &mut Archive, existing: &[u8]) -> Result<Vec<u8>, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(0);
+    upsert(a, b".phar/stub.php", TAR_NEWSTUB, now);
+    flush_tar_stub(a, existing, None)
+}
+
 pub fn flush_tar_stub(
     a: &mut Archive,
     existing: &[u8],
     stub: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
-    const NEWSTUB: &[u8] = b"<?php // tar-based phar archive stub file\n__HALT_COMPILER();";
     let mut out = Vec::new();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -348,14 +471,23 @@ pub fn flush_tar_stub(
 
     // an executable tar phar carries the default stub as `.phar/stub.php`
     if let Some(st) = stub {
-        upsert(a, b".phar/stub.php", st, now);
+        const HALT: &[u8] = b"__HALT_COMPILER();";
+        let Some(pos) = super::find_ci(st, HALT) else {
+            return Err(format!(
+                "illegal stub for tar-based phar \"{}\"",
+                String::from_utf8_lossy(&a.fname)
+            ));
+        };
+        let mut content = st[..pos + HALT.len()].to_vec();
+        content.extend_from_slice(b" ?>\r\n");
+        upsert(a, b".phar/stub.php", &content, now);
     } else if !a.is_data && a.find(b".phar/stub.php").is_none() {
         a.manifest.push(Entry {
             filename: b".phar/stub.php".to_vec(),
-            content: Some(NEWSTUB.to_vec()),
-            uncompressed_filesize: NEWSTUB.len() as u32,
-            compressed_filesize: NEWSTUB.len() as u32,
-            crc32: crc32fast::hash(NEWSTUB),
+            content: Some(TAR_NEWSTUB.to_vec()),
+            uncompressed_filesize: TAR_NEWSTUB.len() as u32,
+            compressed_filesize: TAR_NEWSTUB.len() as u32,
+            crc32: crc32fast::hash(TAR_NEWSTUB),
             timestamp: now,
             flags: PHAR_ENT_PERM_DEF_FILE,
             is_tar: true,
@@ -368,8 +500,24 @@ pub fn flush_tar_stub(
         let al = a.alias.clone();
         upsert(a, b".phar/alias.txt", &al, now);
     }
-    if let Some(m) = a.metadata.clone() {
-        upsert(a, b".phar/.metadata.bin", m.as_bytes(), now);
+    // The TAR format carries metadata in separate records. Generate them
+    // from the current names so a move or deletion also updates those records.
+    a.manifest
+        .retain(|e| e.filename != ARCHIVE_METADATA && metadata_target(&e.filename).is_none());
+    let mut metadata: Vec<_> = a
+        .live_entries()
+        .filter_map(|e| {
+            Some((
+                [ENTRY_METADATA_PREFIX, &e.filename, ENTRY_METADATA_SUFFIX].concat(),
+                e.metadata.clone()?,
+            ))
+        })
+        .collect();
+    if let Some(data) = a.metadata.clone() {
+        metadata.push((ARCHIVE_METADATA.to_vec(), data));
+    }
+    for (name, data) in metadata {
+        upsert(a, &name, data.as_bytes(), now);
     }
 
     let mut names: Vec<Vec<u8>> = a.live_entries().map(|e| e.filename.clone()).collect();
@@ -390,7 +538,7 @@ pub fn flush_tar_stub(
             None => entry_content(existing, &e, &a.fname).unwrap_or_default(),
         };
         let start = out.len() + BLOCK;
-        let checksum = write_header(&mut out, &e.filename, e.flags, &content, &e);
+        let checksum = write_header(&mut out, &e.filename, e.flags, &content, &e, &a.fname)?;
         if let Some(x) = a.find_mut(&e.filename) {
             x.offset = start as u64;
             x.uncompressed_filesize = content.len() as u32;
@@ -410,7 +558,14 @@ pub fn flush_tar_stub(
             timestamp: now,
             ..Entry::default()
         };
-        write_header(&mut out, b".phar/signature.bin", 0o644, &blob, &signature);
+        write_header(
+            &mut out,
+            b".phar/signature.bin",
+            0o644,
+            &blob,
+            &signature,
+            &a.fname,
+        )?;
         a.sig_flags = sig_flags;
         a.signature = Some(signature_hex(&digest));
     }
@@ -442,45 +597,67 @@ fn pad_to(len: usize) -> usize {
     (BLOCK - len % BLOCK) % BLOCK
 }
 
-fn write_name(hdr: &mut [u8; BLOCK], name: &[u8]) {
+fn write_name(hdr: &mut [u8; BLOCK], name: &[u8], fname: &[u8]) -> Result<(), String> {
     if name.len() <= 100 {
         hdr[..name.len()].copy_from_slice(name);
-    } else {
-        // split at a '/' so the prefix fits
-        let split = name.len() - 101;
-        let boundary = name[split..]
-            .iter()
-            .position(|&c| c == b'/')
-            .map(|i| split + i);
-        match boundary {
-            Some(b) if b <= 155 => {
-                hdr[345..345 + b].copy_from_slice(&name[..b]);
-                hdr[..name.len() - b - 1].copy_from_slice(&name[b + 1..]);
-            }
-            _ => {
-                hdr[..name.len().min(100)].copy_from_slice(&name[..name.len().min(100)]);
-            }
+        return Ok(());
+    }
+    if name.len() > 256 {
+        return Err(format!(
+            "tar-based phar \"{}\" cannot be created, filename \"{}\" is too long for tar file format",
+            String::from_utf8_lossy(fname),
+            String::from_utf8_lossy(name)
+        ));
+    }
+    // split at a '/' so the prefix fits (tar.c:820)
+    let split = name.len() - 101;
+    let boundary = name[split..]
+        .iter()
+        .position(|&c| c == b'/')
+        .map(|i| split + i);
+    match boundary {
+        Some(b) if b <= 155 => {
+            hdr[345..345 + b].copy_from_slice(&name[..b]);
+            hdr[..name.len() - b - 1].copy_from_slice(&name[b + 1..]);
+            Ok(())
         }
+        _ => Err(format!(
+            "tar-based phar \"{}\" cannot be created, filename \"{}\" is too long for tar file format",
+            String::from_utf8_lossy(fname),
+            String::from_utf8_lossy(name)
+        )),
     }
 }
 
-fn write_header(out: &mut Vec<u8>, name: &[u8], flags: u32, content: &[u8], e: &Entry) -> u32 {
+fn write_header(
+    out: &mut Vec<u8>,
+    name: &[u8],
+    flags: u32,
+    content: &[u8],
+    e: &Entry,
+    fname: &[u8],
+) -> Result<u32, String> {
     let mut hdr = [0u8; BLOCK];
-    write_name(&mut hdr, name);
+    write_name(&mut hdr, name, fname)?;
     tar_octal(&mut hdr[100..108], (flags & PHAR_ENT_PERM_MASK) as u64);
     tar_octal(&mut hdr[124..136], content.len() as u64);
     tar_octal(&mut hdr[136..148], e.timestamp as u64);
     hdr[156] = if e.is_dir {
         TAR_DIR
-    } else if let Some(l) = &e.link {
-        let _ = l;
+    } else if e.link.is_some() {
         TAR_SYMLINK
     } else {
         TAR_FILE
     };
     if let Some(l) = &e.link {
-        let n = l.len().min(100);
-        hdr[157..157 + n].copy_from_slice(&l[..n]);
+        if l.len() >= 100 {
+            return Err(format!(
+                "tar-based phar \"{}\" cannot be created, link \"{}\" is too long for format",
+                String::from_utf8_lossy(fname),
+                String::from_utf8_lossy(l)
+            ));
+        }
+        hdr[157..157 + l.len()].copy_from_slice(l);
     }
     hdr[257..263].copy_from_slice(b"ustar\0");
     hdr[263..265].copy_from_slice(b"00");
@@ -493,5 +670,5 @@ fn write_header(out: &mut Vec<u8>, name: &[u8], flags: u32, content: &[u8], e: &
         out.extend_from_slice(content);
         out.resize(out.len() + pad_to(content.len()), 0);
     }
-    sum
+    Ok(sum)
 }

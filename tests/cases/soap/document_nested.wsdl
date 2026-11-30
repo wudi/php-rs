@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://schemas.xmlsoap.org/wsdl/"
+             xmlns:tns="urn:inventory:document:nested"
+             xmlns:geo="urn:inventory:geography"
+             xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+             xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+             targetNamespace="urn:inventory:document:nested">
+  <types>
+    <xsd:schema targetNamespace="urn:inventory:document:nested" elementFormDefault="qualified">
+      <xsd:complexType name="Customer"><xsd:sequence>
+        <xsd:element name="name" type="xsd:string"/>
+        <xsd:element name="address" type="geo:Address"/>
+      </xsd:sequence></xsd:complexType>
+      <xsd:complexType name="Item"><xsd:sequence>
+        <xsd:element name="sku" type="xsd:string"/>
+        <xsd:element name="qty" type="xsd:int"/>
+      </xsd:sequence></xsd:complexType>
+      <xsd:complexType name="Order"><xsd:sequence>
+        <xsd:element name="id" type="xsd:string"/>
+        <xsd:element name="customer" type="tns:Customer"/>
+        <xsd:element name="items" type="tns:Item" maxOccurs="unbounded"/>
+      </xsd:sequence></xsd:complexType>
+      <xsd:element name="summarizeRequest"><xsd:complexType><xsd:sequence>
+        <xsd:element name="order" type="tns:Order"/>
+      </xsd:sequence></xsd:complexType></xsd:element>
+      <xsd:element name="summarizeResponse" type="xsd:string"/>
+    </xsd:schema>
+    <xsd:schema targetNamespace="urn:inventory:geography" elementFormDefault="qualified">
+      <xsd:complexType name="Address"><xsd:sequence>
+        <xsd:element name="city" type="xsd:string"/>
+        <xsd:element name="country" type="xsd:string"/>
+      </xsd:sequence></xsd:complexType>
+    </xsd:schema>
+  </types>
+  <message name="SummarizeInput"><part name="parameters" element="tns:summarizeRequest"/></message>
+  <message name="SummarizeOutput"><part name="parameters" element="tns:summarizeResponse"/></message>
+  <portType name="Inventory"><operation name="summarize"><input message="tns:SummarizeInput"/><output message="tns:SummarizeOutput"/></operation></portType>
+  <binding name="InventoryBinding" type="tns:Inventory">
+    <soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <operation name="summarize"><soap:operation soapAction="urn:inventory:document:nested#summarize"/><input><soap:body use="literal"/></input><output><soap:body use="literal"/></output></operation>
+  </binding>
+  <service name="InventoryService"><port name="InventoryPort" binding="tns:InventoryBinding"><soap:address location="http://localhost/inventory"/></port></service>
+</definitions>

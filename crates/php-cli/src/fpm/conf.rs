@@ -240,6 +240,9 @@ struct Parser {
     error: Option<String>,
     include: Option<String>,
     recursion: usize,
+    /// `--prefix` / `-p`, `fpm_globals.prefix`. Relative paths use it when
+    /// the pool has no prefix of its own.
+    cli_prefix: Option<String>,
 }
 
 /// One syntax error, reported by the caller as
@@ -732,10 +735,16 @@ fn parse_ini_line(line: &str) -> IniLine {
         return IniLine::Bad;
     };
     let mut key = raw_key.trim().to_string();
-    let mut value = unquote(raw_val.trim());
+    let raw_trimmed = raw_val.trim();
+    // single quotes suppress ${VAR} expansion (zend_ini_scanner)
+    let single_quoted = raw_trimmed.starts_with('\'');
+    let mut value = unquote(raw_trimmed);
     // an unquoted value ends at an inline comment marker preceded by space
-    if !is_quoted(raw_val.trim()) {
+    if !is_quoted(raw_trimmed) {
         value = strip_inline_comment(&value);
+    }
+    if !single_quoted {
+        value = expand_ini_env(&value);
     }
     let array = key.ends_with(']') && key.contains('[');
     if array {
@@ -745,6 +754,42 @@ fn parse_ini_line(line: &str) -> IniLine {
         return IniLine::Array(key, unquote(&idx), value);
     }
     IniLine::Entry(key, Some(value))
+}
+
+/// `zend_ini_get_var`: `${NAME}` and `${NAME:-fallback}` from the environment.
+/// An unset name with no fallback expands to an empty string.
+fn expand_ini_env(value: &str) -> String {
+    let b = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'$' && b.get(i + 1) == Some(&b'{') {
+            if let Some(rel) = b[i + 2..].iter().position(|&c| c == b'}') {
+                let inner = &value[i + 2..i + 2 + rel];
+                let (name, fallback) = inner
+                    .split_once(":-")
+                    .map(|(n, f)| (n, Some(f)))
+                    .unwrap_or((inner, None));
+                if !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    match std::env::var(name) {
+                        Ok(v) => out.push_str(&v),
+                        Err(_) => {
+                            if let Some(f) = fallback {
+                                out.push_str(f);
+                            }
+                        }
+                    }
+                    i = i + 2 + rel + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = value[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn is_quoted(v: &str) -> bool {
@@ -830,7 +875,7 @@ impl Parser {
 
     /// `fpm_conf_ini_parser_include`: glob expansion, no match is a warning.
     fn include_globs(&mut self, pattern: &str) -> R {
-        let full = evaluate_full_path(pattern, None, None, false);
+        let full = evaluate_full_path(pattern, None, self.cli_prefix.as_deref(), None, false);
         let paths = glob(pattern_of(&full));
         if paths.is_empty() {
             let msg = format!(
@@ -893,6 +938,7 @@ fn glob_match(pat: &str, name: &str) -> bool {
 fn evaluate_full_path(
     path: &str,
     pool_prefix: Option<&str>,
+    global_prefix: Option<&str>,
     default_prefix: Option<&str>,
     expand: bool,
 ) -> String {
@@ -903,8 +949,12 @@ fn evaluate_full_path(
     if expand && let Some(rest) = p.strip_prefix("$prefix") {
         p = rest.to_string();
     }
+    // `fpm_evaluate_full_path`: pool prefix, then `fpm_globals.prefix`
+    // (`--prefix`), then the caller's default, then the compiled PHP_PREFIX.
     let prefix = pool_prefix
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .or_else(|| global_prefix.filter(|s| !s.is_empty()).map(str::to_string))
         .or_else(|| std::env::var("PHP_PREFIX").ok())
         .or_else(|| default_prefix.map(str::to_string))
         .unwrap_or_else(|| "/usr/local/php".to_string());
@@ -947,6 +997,7 @@ pub fn load(
         error: None,
         include: None,
         recursion: 0,
+        cli_prefix: prefix.map(str::to_string),
     };
     let mut errors = Vec::new();
     if let Some(pid) = cli_pid {
@@ -1003,6 +1054,7 @@ fn post_process(
         g.pid = Some(evaluate_full_path(
             pid,
             None,
+            prefix,
             Some("/usr/local/php/var"),
             false,
         ));
@@ -1029,6 +1081,7 @@ fn post_process(
             g.error_log = Some(evaluate_full_path(
                 &log,
                 None,
+                prefix,
                 Some("/usr/local/php/var"),
                 false,
             ));
@@ -1050,7 +1103,7 @@ fn post_process(
         let prefix_dir = p.cfg.pools[i].prefix.clone();
         let name = p.cfg.pools[i].name.clone();
         if let Some(pf) = prefix_dir {
-            let pf = evaluate_full_path(&pf, None, None, false);
+            let pf = evaluate_full_path(&pf, None, prefix, None, false);
             if !std::path::Path::new(&pf).is_dir() {
                 errors.push(err(format!(
                     "[pool {}] the prefix '{}' does not exist or is not a directory",
@@ -1074,11 +1127,13 @@ fn post_process(
         let listen = p.cfg.pools[i].listen.clone();
         match listen {
             Some(l) if !l.is_empty() => {
-                if !l.starts_with('/') && !l.contains(':') {
+                // a bare port is an inet listen, not a relative socket path
+                let port_only = l.bytes().all(|b| b.is_ascii_digit());
+                if !l.starts_with('/') && !l.contains(':') && !port_only {
                     // a relative UDS path resolves against the pool prefix
                     let pf = p.cfg.pools[i].prefix.clone();
                     p.cfg.pools[i].listen =
-                        Some(evaluate_full_path(&l, pf.as_deref(), None, false));
+                        Some(evaluate_full_path(&l, pf.as_deref(), prefix, None, false));
                 }
             }
             _ => {
@@ -1297,7 +1352,16 @@ fn post_process(
         {
             let pf = p.cfg.pools[i].prefix.clone();
             let log = p.cfg.pools[i].access_log.clone().unwrap();
-            p.cfg.pools[i].access_log = Some(evaluate_full_path(&log, pf.as_deref(), None, false));
+            p.cfg.pools[i].access_log =
+                Some(evaluate_full_path(&log, pf.as_deref(), prefix, None, false));
+            // `fpm_log_open` creates the file at startup, before any request,
+            // so a prefixed access log exists for expectFile (main-global-prefix).
+            if let Some(log) = &p.cfg.pools[i].access_log {
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log);
+            }
             if p.cfg.pools[i].access_format.is_none() {
                 p.cfg.pools[i].access_format = Some("%R - %u %t \"%m %r\" %s".to_string());
             }
@@ -1310,7 +1374,8 @@ fn post_process(
         {
             let pf = p.cfg.pools[i].prefix.clone();
             let log = p.cfg.pools[i].slowlog.clone().unwrap();
-            p.cfg.pools[i].slowlog = Some(evaluate_full_path(&log, pf.as_deref(), None, false));
+            p.cfg.pools[i].slowlog =
+                Some(evaluate_full_path(&log, pf.as_deref(), prefix, None, false));
         }
         if p.cfg.pools[i].request_slowlog_timeout > 0 {
             if p.cfg.pools[i].slowlog.as_ref().is_none_or(|l| l.is_empty()) {
@@ -1357,7 +1422,7 @@ fn post_process(
         // chroot / chdir
         if let Some(chroot) = p.cfg.pools[i].chroot.clone().filter(|s| !s.is_empty()) {
             let pf = p.cfg.pools[i].prefix.clone();
-            let chroot = evaluate_full_path(&chroot, pf.as_deref(), None, true);
+            let chroot = evaluate_full_path(&chroot, pf.as_deref(), prefix, None, true);
             if !chroot.starts_with('/') {
                 errors.push(err(format!(
                     "[pool {}] the chroot path '{}' must start with a '/'",
@@ -1376,7 +1441,7 @@ fn post_process(
         }
         if let Some(chdir) = p.cfg.pools[i].chdir.clone().filter(|s| !s.is_empty()) {
             let pf = p.cfg.pools[i].prefix.clone();
-            let chdir = evaluate_full_path(&chdir, pf.as_deref(), None, false);
+            let chdir = evaluate_full_path(&chdir, pf.as_deref(), prefix, None, false);
             if !chdir.starts_with('/') {
                 errors.push(err(format!(
                     "[pool {}] the chdir path '{}' must start with a '/'",

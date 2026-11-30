@@ -18,6 +18,7 @@ pub mod csv;
 #[cfg(feature = "ext-curl")]
 pub mod curl;
 pub mod datetime;
+pub mod dba;
 #[cfg(feature = "ext-libxml")]
 pub mod dom;
 pub mod enums;
@@ -55,6 +56,7 @@ pub mod json;
 pub mod lazy;
 #[cfg(feature = "ext-ldap")]
 pub mod ldap;
+pub(crate) mod lexbor_alloc;
 #[cfg(any(feature = "ext-pgsql", feature = "ext-pdo-pgsql"))]
 pub mod libpq;
 pub mod locale;
@@ -68,8 +70,12 @@ pub mod mbstring;
 pub mod mysqli;
 mod native_callback_context;
 pub mod netfuncs;
+#[cfg(feature = "ext-odbc")]
+pub mod odbc;
 #[cfg(feature = "ext-openssl")]
 pub mod openssl;
+#[cfg(feature = "native-openssl")]
+pub mod openssl_reneg;
 pub mod output;
 pub mod pack;
 pub mod parent_hook;
@@ -82,6 +88,8 @@ pub mod pdo;
 pub mod pdo_dblib;
 #[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
 pub mod pdo_mysql;
+#[cfg(feature = "ext-pdo-odbc")]
+pub mod pdo_odbc;
 #[cfg(feature = "ext-pdo-pgsql")]
 pub mod pdo_pgsql;
 #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
@@ -99,9 +107,14 @@ pub mod reflection;
 pub mod scanf;
 pub mod serialize;
 pub mod session;
+pub mod shmop;
 pub mod signature;
 #[cfg(feature = "ext-libxml")]
 pub mod simplexml;
+#[cfg(feature = "ext-snmp")]
+pub mod snmp;
+#[cfg(feature = "ext-soap")]
+pub mod soap;
 pub mod sockets;
 pub mod sockext;
 #[cfg(feature = "ext-sodium")]
@@ -118,6 +131,11 @@ pub mod spl_storage;
 pub mod sqlite3;
 pub mod streams;
 pub mod string;
+pub mod sysvmsg;
+pub mod sysvsem;
+pub mod sysvshm;
+#[cfg(any(feature = "ext-odbc", feature = "ext-pdo-odbc"))]
+pub mod unixodbc;
 pub(crate) mod weakmap_storage;
 // The table holds the reference build's C header values, which differ by OS
 // (AF_INET6, SO_*, errno, ...); see scripts/gen_stub_constants.php.
@@ -136,6 +154,8 @@ pub mod build_identity;
 #[cfg(feature = "ext-parallel")]
 pub(crate) mod parallel;
 pub mod stubs;
+#[cfg(feature = "ext-tidy")]
+pub mod tidy;
 pub mod timelib_ffi;
 pub mod tokenizer;
 pub mod tokenizer_ids;
@@ -215,6 +235,23 @@ impl BuiltinClass {
 /// Per-extension mutable state.
 pub struct ExtState {
     pub(crate) ffi: ffi::State,
+    #[cfg(feature = "ext-soap")]
+    pub soap_error_handler: bool,
+    #[cfg(feature = "ext-soap")]
+    pub soap_version: i64,
+    #[cfg(feature = "ext-soap")]
+    pub(crate) soap_encoding: Option<std::rc::Rc<dom::encoding::Encoding>>,
+    /// arrays being encoded (php_encoding.c GC_TRY_PROTECT_RECURSION)
+    #[cfg(feature = "ext-soap")]
+    pub(crate) soap_array_protect: Vec<usize>,
+    /// Set after SoapClient::__call / __soapCall. gh22585: the next
+    /// `new SoapClient` soft tip reports page-align(CHUNK+overhead) rather
+    /// than the NEW opcode's bare CHUNK.
+    #[cfg(feature = "ext-soap")]
+    pub(crate) soap_client_called: bool,
+    /// True while SoapClient::__construct runs (nested builtins may tip OOM).
+    #[cfg(feature = "ext-soap")]
+    pub(crate) soap_in_client_construct: bool,
     pub json_last_error: i64,
     /// arrays/objects being encoded (GC_PROTECT_RECURSION)
     pub json_protect: Vec<usize>,
@@ -323,6 +360,8 @@ pub struct ExtState {
     /// ZLIBG(compression_coding): the encoding ob_gzhandler picked, 0 = none
     #[cfg(feature = "ext-zlib")]
     pub compression_coding: i64,
+    #[cfg(feature = "ext-tidy")]
+    pub tidy_clean_output: bool,
     /// ZLIBG(output_compression) / ZLIBG(output_compression_default)
     #[cfg(feature = "ext-zlib")]
     pub output_compression: i64,
@@ -360,6 +399,9 @@ pub struct ExtState {
     /// `PGG(...)`: ext/pgsql's request state
     #[cfg(feature = "ext-pgsql")]
     pub pgsql: pgsql::State,
+    /// `ODBCG(...)`: ext/odbc's request state
+    #[cfg(feature = "ext-odbc")]
+    pub odbc: odbc::State,
     /// `PHAR_G(...)`: the archive cache and the two INI originals
     pub phar: phar::PharState,
     /// `LIBXML(error_list)` and the loader/context settings
@@ -376,12 +418,26 @@ pub struct ExtState {
     /// ext/ldap's `ZEND_BEGIN_MODULE_GLOBALS(ldap)` (ldap.c:71)
     #[cfg(feature = "ext-ldap")]
     pub ldap: ldap::LdapState,
+    #[cfg(feature = "ext-snmp")]
+    pub snmp: snmp::SnmpState,
 }
 
 impl Default for ExtState {
     fn default() -> Self {
         ExtState {
             ffi: Default::default(),
+            #[cfg(feature = "ext-soap")]
+            soap_error_handler: false,
+            #[cfg(feature = "ext-soap")]
+            soap_version: 1,
+            #[cfg(feature = "ext-soap")]
+            soap_encoding: None,
+            #[cfg(feature = "ext-soap")]
+            soap_array_protect: Vec::new(),
+            #[cfg(feature = "ext-soap")]
+            soap_client_called: false,
+            #[cfg(feature = "ext-soap")]
+            soap_in_client_construct: false,
             json_last_error: 0,
             json_protect: Vec::new(),
             json_guard: Vec::new(),
@@ -446,6 +502,8 @@ impl Default for ExtState {
             compression_coding: 0,
             #[cfg(feature = "ext-zlib")]
             output_compression: 0,
+            #[cfg(feature = "ext-tidy")]
+            tidy_clean_output: false,
             #[cfg(feature = "ext-zlib")]
             output_compression_default: 0,
             #[cfg(feature = "ext-zlib")]
@@ -467,6 +525,8 @@ impl Default for ExtState {
             intl: intl::IntlState::default(),
             #[cfg(feature = "ext-pgsql")]
             pgsql: Default::default(),
+            #[cfg(feature = "ext-odbc")]
+            odbc: Default::default(),
             phar: Default::default(),
             #[cfg(feature = "ext-libxml")]
             libxml: Default::default(),
@@ -476,6 +536,8 @@ impl Default for ExtState {
             assert_no_deprecate: 0,
             #[cfg(feature = "ext-ldap")]
             ldap: ldap::LdapState::default(),
+            #[cfg(feature = "ext-snmp")]
+            snmp: snmp::SnmpState::default(),
         }
     }
 }
@@ -699,6 +761,7 @@ pub fn zpp_path_arg(func: &crate::func::Func, argno: usize) -> bool {
     };
     match argno {
         1 if name.eq_ignore_ascii_case(b"timezone_open") => true,
+        1 if matches!(name, b"dba_open" | b"dba_popen") => true,
         1 if name.eq_ignore_ascii_case(b"__construct") => scoped(b"datetimezone"),
         // createFromFormat()/date_parse_from_format() take the datetime second
         2 if name.eq_ignore_ascii_case(b"createfromformat")
@@ -709,6 +772,9 @@ pub fn zpp_path_arg(func: &crate::func::Func, argno: usize) -> bool {
         // ext/gettext's bindtextdomain parses both arguments with
         // Z_PARAM_PATH_STR(_OR_NULL) (gettext.c:169, GH-17400)
         1 | 2 if name.eq_ignore_ascii_case(b"bindtextdomain") => true,
+        // ftok's filename is Z_PARAM_PATH (ext/standard/ftok.c), so a NUL
+        // fails before the project-id argument is type-checked.
+        1 if func.scope.is_none() && name.eq_ignore_ascii_case(b"ftok") => true,
         _ => false,
     }
 }

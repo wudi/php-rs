@@ -101,7 +101,7 @@ pub fn highlight(vm: &Vm, src: &[u8]) -> Vec<u8> {
 
 /// `zend_strip`: whitespace runs collapse to one space, comments vanish, and
 /// an open/close tag keeps its trailing newline.
-fn strip(src: &[u8]) -> Vec<u8> {
+pub fn strip(src: &[u8]) -> Vec<u8> {
     use php_lexer::TokenKind as K;
     let toks = php_lexer::tokenize(src);
     let mut out = Vec::new();

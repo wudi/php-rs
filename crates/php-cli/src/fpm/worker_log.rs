@@ -25,11 +25,17 @@ const READ_SIZE: usize = 1023;
 /// Feed one worker's stderr (or stdout) through the pipe reader.
 pub fn emit(pool: &Pool, cfg: &PoolConfig, is_stdout: bool, data: &[u8], pipe_closed: bool) {
     let s = child_said(&pool.shared.log, cfg, data, is_stdout, pipe_closed);
-    for line in s.out.split_inclusive(|&b| b == b'\n') {
-        let text = String::from_utf8_lossy(line);
-        let text = text.strip_suffix('\n').unwrap_or(&text);
-        if !text.is_empty() {
-            pool.shared.log.raw(text);
+    if cfg.decorate_workers_output {
+        // The decorated lines already carry the timestamp and level the
+        // stream added, so they go through the log verbatim (no extra prefix).
+        pool.shared.log.raw_lines(&s.out);
+    } else {
+        for line in s.out.split_inclusive(|&b| b == b'\n') {
+            let text = String::from_utf8_lossy(line);
+            let text = text.strip_suffix('\n').unwrap_or(&text);
+            if !text.is_empty() {
+                pool.shared.log.raw(text);
+            }
         }
     }
 }
@@ -56,18 +62,22 @@ fn child_said(
     } else {
         String::new()
     };
-    s.msg_prefix = format!(
-        "[pool {}] child {} said into {}: ",
+    // `zlog_stream_set_msg_prefix` snprintfs into a 512-byte buffer and then
+    // keeps `min(written, min(511, log_limit/2))` bytes. A 600-byte pool name
+    // therefore stops at 511 (`[pool ` + 505 p's) before the opening quote.
+    let which = if is_stdout { "stdout" } else { "stderr" };
+    let full = format!(
+        "[pool {}] child {} said into {which}: ",
         cfg.name,
-        std::process::id(),
-        if is_stdout { "stdout" } else { "stderr" }
+        std::process::id()
     );
+    let cap = (512usize - 1).min(limit / 2);
+    let n = full.len().min(cap);
+    s.msg_prefix = String::from_utf8_lossy(&full.as_bytes()[..n]).into_owned();
     s.quote = decorate;
-    s.final_suffix = if pipe_closed {
-        ", pipe is closed".to_string()
-    } else {
-        String::new()
-    };
+    // The `, pipe is closed` suffix is attached only when the pipe hits EOF,
+    // after newlines and the flush marker have already closed their lines.
+    s.final_suffix = String::new();
     let mut cmd_pos = 0usize;
     for chunk in data.chunks(READ_SIZE) {
         let mut start = 0usize;
@@ -98,10 +108,11 @@ fn child_said(
                             pos = start - 1;
                         }
                     } else if chunk[pos..] == CMD_FLUSH[..chunk.len() - pos] {
-                        // the command straddles two reads
+                        // the command straddles two reads; `goto stdio_read`
+                        // skips the trailing copy, so `start` moves past it
                         cmd_pos = chunk.len() - pos;
                         s.append_bytes(&chunk[start..pos]);
-                        pos = chunk.len();
+                        start = chunk.len();
                         break;
                     }
                 }
@@ -114,8 +125,10 @@ fn child_said(
         }
     }
     if pipe_closed {
-        // `zlog_stream_finish` at the end of the read loop
-        s.finish();
+        s.final_suffix = ", pipe is closed".to_string();
     }
+    // a stream switch (stdout then stderr) and EOF both close a line that
+    // never saw a newline. The suffix is set only for the real close.
+    s.finish();
     s
 }

@@ -320,6 +320,24 @@ class PDO
     #[\Deprecated(since: '8.5', message: 'use Pdo\Sqlite::OPEN_CREATE instead')]
     public const int SQLITE_OPEN_CREATE = 4;
 
+    // Registered at MINIT by ext/pdo_odbc
+    // (REGISTER_PDO_ODBC_CLASS_CONST_LONG_DEPRECATED_ALIAS_85), not in
+    // pdo_dbh.stub.php. PDO_ATTR_DRIVER_SPECIFIC is 1000.
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Odbc::ATTR_USE_CURSOR_LIBRARY instead')]
+    public const int ODBC_ATTR_USE_CURSOR_LIBRARY = 1000;
+
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Odbc::ATTR_ASSUME_UTF8 instead')]
+    public const int ODBC_ATTR_ASSUME_UTF8 = 1001;
+
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Odbc::SQL_USE_IF_NEEDED instead')]
+    public const int ODBC_SQL_USE_IF_NEEDED = 0;
+
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Odbc::SQL_USE_DRIVER instead')]
+    public const int ODBC_SQL_USE_DRIVER = 2;
+
+    #[\Deprecated(since: '8.5', message: 'use Pdo\Odbc::SQL_USE_ODBC instead')]
+    public const int ODBC_SQL_USE_ODBC = 1;
+
     // Registered at MINIT by ext/pdo_pgsql (php_pdo.h
     // REGISTER_PDO_*_DEPRECATED_*), not declared in pdo_dbh.stub.php.
     #[\Deprecated(since: '8.5', message: 'use Pdo\Pgsql::ATTR_DISABLE_PREPARES instead')]

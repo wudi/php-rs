@@ -58,10 +58,13 @@ fn stub_enabled(module: &str) -> bool {
         "gettext" => "CARGO_FEATURE_EXT_GETTEXT",
         "intl" => "CARGO_FEATURE_EXT_INTL",
         "ldap" => "CARGO_FEATURE_EXT_LDAP",
+        "snmp" => "CARGO_FEATURE_EXT_SNMP",
         "libxml" => "CARGO_FEATURE_EXT_LIBXML",
         "mbstring" => "CARGO_FEATURE_EXT_MBSTRING",
         "mysqli" => "CARGO_FEATURE_EXT_MYSQLI",
         "openssl" => "CARGO_FEATURE_EXT_OPENSSL",
+        "odbc" => "CARGO_FEATURE_EXT_ODBC",
+        "PDO_ODBC" => "CARGO_FEATURE_EXT_PDO_ODBC",
         "pdo_dblib" => "CARGO_FEATURE_EXT_PDO_DBLIB",
         "pdo_mysql" => "CARGO_FEATURE_EXT_PDO_MYSQL",
         "pdo_pgsql" => "CARGO_FEATURE_EXT_PDO_PGSQL",
@@ -72,6 +75,7 @@ fn stub_enabled(module: &str) -> bool {
         "soap" => "CARGO_FEATURE_EXT_SOAP",
         "sodium" => "CARGO_FEATURE_EXT_SODIUM",
         "sqlite3" => "CARGO_FEATURE_EXT_SQLITE3",
+        "tidy" => "CARGO_FEATURE_EXT_TIDY",
         "xml" => "CARGO_FEATURE_EXT_XML",
         "xmlreader" => "CARGO_FEATURE_EXT_XMLREADER",
         "xmlwriter" => "CARGO_FEATURE_EXT_XMLWRITER",
@@ -381,6 +385,78 @@ fn xml_include_dir() -> String {
 /// instead, so `third_party/pdo_mysql/mysql_shim.c` reproduces the mysqlnd
 /// behaviour libmysql cannot express (binary-protocol rows as native zvals,
 /// server status words) and hands the wire formats back to Rust.
+/// ext/snmp's net-snmp bridge (`third_party/snmp/php_rs_snmp.c`). Links the
+/// same Homebrew `libnetsnmp` the reference PHP uses.
+fn build_snmp() {
+    let dir = Path::new("third_party/snmp");
+    let linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+    println!("cargo:rerun-if-env-changed=SNMP_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=SNMP_INCLUDE_DIR");
+    let snmp_inc = std::env::var("SNMP_INCLUDE_DIR")
+        .ok()
+        .filter(|p| Path::new(p).join("net-snmp/net-snmp-config.h").exists())
+        .or_else(|| {
+            let brew = "/opt/homebrew/opt/net-snmp/include";
+            Path::new(brew)
+                .join("net-snmp/net-snmp-config.h")
+                .exists()
+                .then(|| brew.to_string())
+        });
+    let snmp_lib = std::env::var("SNMP_LIB_DIR")
+        .ok()
+        .filter(|p| {
+            Path::new(p)
+                .join(if linux {
+                    "libnetsnmp.so"
+                } else {
+                    "libnetsnmp.dylib"
+                })
+                .exists()
+        })
+        .or_else(|| {
+            let brew = "/opt/homebrew/opt/net-snmp/lib";
+            Path::new(brew)
+                .join("libnetsnmp.dylib")
+                .exists()
+                .then(|| brew.to_string())
+        });
+    let mut b = cc::Build::new();
+    b.include(dir);
+    if let Some(ref inc) = snmp_inc {
+        b.include(inc);
+    }
+    // net-snmp headers pull OpenSSL types on Homebrew builds.
+    if !linux {
+        let ssl = "/opt/homebrew/opt/openssl@4/include";
+        if Path::new(ssl).exists() {
+            b.include(ssl);
+        } else {
+            let ssl3 = "/opt/homebrew/opt/openssl@3/include";
+            if Path::new(ssl3).exists() {
+                b.include(ssl3);
+            }
+        }
+    }
+    // php-src's configure sets this when `shutdown_snmp_logging` is in
+    // libnetsnmp (Homebrew net-snmp 5.9+); without it the shim falls back to
+    // the private `logh_head` symbol that is no longer exported.
+    b.define("HAVE_SHUTDOWN_SNMP_LOGGING", None);
+    b.file(dir.join("php_rs_snmp.c"));
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("php_rs_snmp.c").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join("php_rs_snmp.h").display()
+    );
+    b.warnings(false).opt_level(2).compile("php_rs_snmp");
+    if let Some(dir) = snmp_lib {
+        println!("cargo:rustc-link-search=native={dir}");
+    }
+    println!("cargo:rustc-link-lib=netsnmp");
+}
+
 fn build_pdo_mysql() {
     let dir = Path::new("third_party/pdo_mysql");
     println!("cargo:rerun-if-env-changed=MYSQL_INCLUDE_DIR");
@@ -457,6 +533,9 @@ fn main() {
         || std::env::var_os("CARGO_FEATURE_EXT_PDO_MYSQL").is_some()
     {
         build_pdo_mysql();
+    }
+    if std::env::var_os("CARGO_FEATURE_EXT_SNMP").is_some() {
+        build_snmp();
     }
     // dns_get_record/dns_get_mx use libresolv's res_search, like dns.c
     if cfg!(target_os = "macos") || cfg!(target_os = "linux") {
@@ -800,6 +879,19 @@ fn main() {
         }
     }
 
+    if std::env::var_os("CARGO_FEATURE_EXT_TIDY").is_some() {
+        println!("cargo:rerun-if-env-changed=TIDY_LIB_DIR");
+        if let Some(dir) = std::env::var_os("TIDY_LIB_DIR") {
+            println!(
+                "cargo:rustc-link-search=native={}",
+                Path::new(&dir).display()
+            );
+        } else if !linux {
+            println!("cargo:rustc-link-search=native=/opt/homebrew/opt/tidy-html5/lib");
+        }
+        println!("cargo:rustc-link-lib=tidy");
+    }
+
     if std::env::var_os("CARGO_FEATURE_EXT_ZIP").is_some() {
         println!("cargo:rerun-if-env-changed=ZIP_LIB_DIR");
         // libzip is not a system library on macOS; the reference PHP links
@@ -926,6 +1018,25 @@ fn main() {
             println!("cargo:rustc-link-search=native=/opt/homebrew/opt/freetds/lib");
         }
         println!("cargo:rustc-link-lib=sybdb");
+    }
+
+    if std::env::var_os("CARGO_FEATURE_EXT_ODBC").is_some()
+        || std::env::var_os("CARGO_FEATURE_EXT_PDO_ODBC").is_some()
+    {
+        // ext/odbc and ext/pdo_odbc share Homebrew unixODBC, the same
+        // libodbc.2.dylib the reference PHP links.
+        println!("cargo:rerun-if-env-changed=ODBC_LIB_DIR");
+        let odbc_lib = std::env::var("ODBC_LIB_DIR").ok().filter(|p| {
+            Path::new(p)
+                .join(if linux { "libodbc.so" } else { "libodbc.dylib" })
+                .exists()
+        });
+        if let Some(dir) = odbc_lib {
+            println!("cargo:rustc-link-search=native={dir}");
+        } else if !linux {
+            println!("cargo:rustc-link-search=native=/opt/homebrew/opt/unixodbc/lib");
+        }
+        println!("cargo:rustc-link-lib=odbc");
     }
 
     if std::env::var_os("CARGO_FEATURE_EXT_PGSQL").is_some()

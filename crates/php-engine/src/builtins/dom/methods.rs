@@ -2067,7 +2067,9 @@ fn write_file_with(
     else {
         return Zval::Bool(false);
     };
-    match write(vm, &mut stream) {
+    let written = write(vm, &mut stream);
+    crate::builtins::streams::close_owned_stream(vm, stream);
+    match written {
         Some(n) => Zval::Long(n as i64),
         None => Zval::Bool(false),
     }
@@ -4824,12 +4826,17 @@ pub fn xpath_quote(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         vm.arg_value_error(1, "must not contain any null bytes");
         return Zval::Null;
     }
+    // Simple quote forms allocate one fallible zend_string up front; the
+    // concat form grows through accounted buffers like Zend's smart_str.
     if (!bytes.contains(&b'\'') || !bytes.contains(&b'"'))
         && crate::mem::demand_string(bytes.len().saturating_add(2))
     {
         return Zval::Null;
     }
-    Zval::from(super::xpath::quote(bytes))
+    match super::xpath::quote(bytes) {
+        Some(out) => Zval::Str(crate::zval::ZStr::from_buffer(out)),
+        None => Zval::Null,
+    }
 }
 
 // ---- DOMImplementation ------------------------------------------------------------------------
@@ -5376,6 +5383,11 @@ fn modern_parse(vm: &mut Vm, a: &mut CallArgs, mode: LoadMode, html: bool) -> Zv
         }
     }
     let Some(docp) = parsed else {
+        // Fallible lexbor/libxml allocations leave a soft OOM for the FCALL
+        // interrupt; do not replace it with InvalidState / open failures.
+        if crate::mem::overflow_pending() {
+            return Zval::Null;
+        }
         if vm.exception.is_none() {
             if malformed {
                 // `DOM_DOCUMENT_MALFORMED` in `load_from_helper`

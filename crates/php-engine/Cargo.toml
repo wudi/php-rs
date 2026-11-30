@@ -24,13 +24,17 @@ default = [
     "ext-xsl",
     "ext-curl",
     "ext-zip",
+    "ext-tidy",
     "ext-intl",
     "ext-gd",
     "ext-sodium",
     "ext-gettext",
     "ext-ldap",
+    "ext-snmp",
     "ext-readline",
     "ext-pdo-dblib",
+    "ext-pdo-odbc",
+    "ext-odbc",
     "ext-pdo-pgsql",
     "ext-pgsql",
     "ext-sqlite3",
@@ -58,13 +62,17 @@ ext-xmlwriter = ["ext-libxml"]
 ext-xsl = ["ext-dom"]
 ext-curl = ["dep:curl", "dep:curl-sys"]
 ext-zip = []
+ext-tidy = []
 ext-intl = []
 ext-gd = []
 ext-sodium = []
 ext-gettext = []
 ext-ldap = []
+ext-snmp = []
 ext-readline = []
 ext-pdo-dblib = []
+ext-pdo-odbc = []
+ext-odbc = []
 ext-pdo-pgsql = []
 ext-pgsql = []
 ext-sqlite3 = ["dep:libsqlite3-sys"]

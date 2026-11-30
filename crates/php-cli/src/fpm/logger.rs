@@ -112,6 +112,20 @@ impl Log {
         self.launched.store(true, Ordering::Relaxed);
     }
 
+    /// Raw fd of the open error_log file, if any (`fpm_globals.error_log_fd`).
+    pub fn error_log_fd(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        self.sink
+            .lock()
+            .ok()
+            .and_then(|s| s.file.as_ref().map(|f| f.as_raw_fd()))
+    }
+
+    /// Whether the open error_log is already stderr (`/dev/stderr`).
+    pub fn error_log_is_stderr(&self) -> bool {
+        self.sink.lock().map(|s| s.is_stderr).unwrap_or(false)
+    }
+
     /// `fpm_stdio_open_error_log`: open (or reopen) the error log. A reopen
     /// keeps the same `File`, which just truncates nothing: `O_APPEND|O_CREAT`.
     pub fn open_error_log(&self, path: &str) -> std::io::Result<()> {
@@ -160,18 +174,37 @@ impl Log {
         }
         let to_file = self.write_to_file() && self.file_is_open();
         if to_file {
-            if let Ok(mut s) = self.sink.lock()
-                && let Some(f) = &mut s.file
-            {
-                let _ = f.write_all(line.as_bytes());
-            }
-            // `vzlog` echoes to stderr until `fpm_stdio_init_final`
-            if !self.launched.load(Ordering::Relaxed) && level >= level::NOTICE {
+            let is_stderr = if let Ok(mut s) = self.sink.lock() {
+                if let Some(f) = &mut s.file {
+                    let _ = f.write_all(line.as_bytes());
+                }
+                s.is_stderr
+            } else {
+                false
+            };
+            // `vzlog` echoes to stderr until `fpm_stdio_init_final`, but not
+            // when the error_log *is* stderr (gh-11086: daemonize + /dev/stderr).
+            if !is_stderr && !self.launched.load(Ordering::Relaxed) && level >= level::NOTICE {
                 let _ = std::io::stderr().write_all(line.as_bytes());
             }
             return;
         }
         let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+
+    /// A block of already-decorated worker-output lines: they carry their own
+    /// timestamp/level, so the bytes are written to the log as-is.
+    pub fn raw_lines(&self, data: &[u8]) {
+        let to_file = self.write_to_file() && self.file_is_open();
+        if to_file {
+            if let Ok(mut s) = self.sink.lock()
+                && let Some(f) = &mut s.file
+            {
+                let _ = f.write_all(data);
+            }
+            return;
+        }
+        let _ = std::io::stderr().write_all(data);
     }
 
     /// A line the worker wrote to its own stderr, passed through verbatim:

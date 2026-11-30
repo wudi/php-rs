@@ -78,9 +78,35 @@ pub(crate) fn check_open_basedir(vm: &mut Vm, path: &[u8]) -> bool {
     check_open_basedir_ex(vm, path, true)
 }
 
+/// `check_open_basedir` quoting `func` instead of the active frame. Include
+/// and require report themselves, not the caller that reached the opcode.
+pub(crate) fn check_open_basedir_named(vm: &mut Vm, path: &[u8], func: &str) -> bool {
+    match open_basedir_violation_named(vm, path, func) {
+        Some(msg) => {
+            vm.warn(msg);
+            true
+        }
+        None => false,
+    }
+}
+
 /// The warning `check_open_basedir` would emit, without emitting it (PDO
 /// chains it as the previous exception of the driver's own error).
 pub(crate) fn open_basedir_violation(vm: &Vm, path: &[u8]) -> Option<String> {
+    let func = vm.current_function_name();
+    open_basedir_violation_named(vm, path, &func)
+}
+
+/// Same check, with the docref name include/require use instead of the
+/// caller (`php_error_docref` during `ZEND_INCLUDE_OR_EVAL`).
+pub(crate) fn open_basedir_violation_named(vm: &Vm, path: &[u8], func: &str) -> Option<String> {
+    let detail = open_basedir_detail(vm, path)?;
+    Some(format!("{func}(): {detail}"))
+}
+
+/// The text after the `func(): ` prefix. `None` means the path is allowed
+/// (or open_basedir is empty).
+pub(crate) fn open_basedir_detail(vm: &Vm, path: &[u8]) -> Option<String> {
     // Prefer the expanded form left behind by ini_set().
     let bd = vm
         .open_basedir_expanded
@@ -89,10 +115,9 @@ pub(crate) fn open_basedir_violation(vm: &Vm, path: &[u8]) -> Option<String> {
         .or_else(|| vm.ini.get(b"open_basedir".as_slice()).map(ZStr::as_bytes))
         .filter(|value| !value.is_empty())?;
     let maxpathlen = libc::PATH_MAX as usize;
-    let f = vm.current_function_name();
     if path.len() > maxpathlen - 1 {
         return Some(format!(
-            "{f}(): File name is longer than the maximum allowed path length on this platform ({maxpathlen}): {}",
+            "File name is longer than the maximum allowed path length on this platform ({maxpathlen}): {}",
             String::from_utf8_lossy(path)
         ));
     }
@@ -118,7 +143,7 @@ pub(crate) fn open_basedir_violation(vm: &Vm, path: &[u8]) -> Option<String> {
         }
     }
     Some(format!(
-        "{f}(): open_basedir restriction in effect. File({}) is not within the allowed path(s): ({})",
+        "open_basedir restriction in effect. File({}) is not within the allowed path(s): ({})",
         String::from_utf8_lossy(path),
         String::from_utf8_lossy(bd)
     ))
@@ -425,33 +450,45 @@ fn realpath(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // path resolved earlier keeps its answer until the bucket expires or
     // clearstatcache(true, ...) drops it
     let now = crate::builtins::datetime::now_secs();
-    if let Some(entry) = vm.realpath_cache.get(full.as_ref()) {
-        if entry.expires >= now {
-            return Zval::Str(ZStr::new(entry.resolved.clone()));
-        }
+    let cached = vm
+        .realpath_cache
+        .get(full.as_ref())
+        .filter(|entry| entry.expires >= now)
+        .map(|entry| entry.resolved.clone());
+    let resolved = if let Some(resolved) = cached {
+        resolved
+    } else {
         vm.realpath_cache.shift_remove(full.as_ref());
-    }
-    if let Some(is_dir) = realpath_cached_parent(vm, &full, now) {
-        realpath_cache_store(vm, &full, &full, is_dir, realpath_cache_expiry(vm, now));
-        return Zval::Str(ZStr::from_slice(&full));
-    }
-    // zend_virtual_cwd.c:tsrm_realpath_r with CWD_REALPATH: every component is
-    // lstat'd, symlinks are read and re-resolved, and a trailing slash or a
-    // non-existent final component fails even when the target exists.
-    match tsrm_realpath_with_kind(&full) {
-        Some((p, is_dir)) => {
-            // Zend passes the same timestamp through the recursive walk.
-            let expires = realpath_cache_expiry(vm, now);
-            for prefix in realpath_prefixes(&p) {
-                realpath_cache_store(vm, prefix, prefix, true, expires);
+        if let Some(is_dir) = realpath_cached_parent(vm, &full, now) {
+            realpath_cache_store(vm, &full, &full, is_dir, realpath_cache_expiry(vm, now));
+            full.as_ref().to_vec()
+        } else {
+            // zend_virtual_cwd.c:tsrm_realpath_r with CWD_REALPATH: every component is
+            // lstat'd, symlinks are read and re-resolved, and a trailing slash or a
+            // non-existent final component fails even when the target exists.
+            match tsrm_realpath_with_kind(&full) {
+                Some((p, is_dir)) => {
+                    // Zend passes the same timestamp through the recursive walk.
+                    let expires = realpath_cache_expiry(vm, now);
+                    for prefix in realpath_prefixes(&p) {
+                        realpath_cache_store(vm, prefix, prefix, true, expires);
+                    }
+                    realpath_cache_store(vm, &full, &p, is_dir, expires);
+                    p
+                }
+                // with the cwd deleted, "." keeps its literal meaning (bug #77484)
+                None if matches!(path.as_ref(), b"." | b"./") => {
+                    return Zval::Str(ZStr::from("."));
+                }
+                None => return Zval::Bool(false),
             }
-            realpath_cache_store(vm, &full, &p, is_dir, expires);
-            Zval::Str(ZStr::new(p))
         }
-        // with the cwd deleted, "." keeps its literal meaning (bug #77484)
-        None if matches!(path.as_ref(), b"." | b"./") => Zval::Str(ZStr::from(".")),
-        None => Zval::Bool(false),
+    };
+    // file.c:2134: VCWD_REALPATH runs first, then the resolved path is checked.
+    if check_open_basedir(vm, &resolved) {
+        return Zval::Bool(false);
     }
+    Zval::Str(ZStr::new(resolved))
 }
 
 // Zend lstat's the final component before recursively resolving its parent.
@@ -537,14 +574,24 @@ fn file_get_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_value_error(1, "must not contain any null bytes");
         return Zval::Bool(false);
     }
-    if has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1)) {
+    let use_include_path = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
+    let intercepted = super::phar::stream::intercepted_file(vm, &path, use_include_path);
+    let intercepted_read = intercepted.is_some();
+    if let Some(archive_path) = intercepted {
+        path = archive_path;
+    } else if use_include_path {
         path = vm
             .resolve_include_path(vm.caller_frame_idx(), &path)
             .map(|p| p.as_os_str().as_bytes().to_vec())
             .unwrap_or(path);
     }
     let offset = if has_arg(args, 3) {
-        crate::vm::ops::to_long(&arg(args, 3))
+        let offset = crate::vm::ops::to_long(&arg(args, 3));
+        if intercepted_read {
+            offset.max(0)
+        } else {
+            offset
+        }
     } else {
         0
     };
@@ -608,7 +655,7 @@ fn finish_read(vm: &mut Vm, read: Result<ByteBuffer, ()>, offset: i64) -> Zval {
 
 /// The seek and read loop `file_get_contents` runs once the stream is open.
 /// `Err(())` is a failed seek, which the caller warns about after closing.
-fn read_body(
+pub(crate) fn read_body(
     vm: &mut Vm,
     s: &mut Stream,
     offset: i64,
@@ -709,102 +756,104 @@ fn file_put_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     else {
         return Zval::Bool(false);
     };
-    // LOCK_EX (2): best-effort exclusive lock around the write (file.c)
-    if flags & 2 != 0 {
-        use std::os::unix::io::AsRawFd;
-        if let StreamData::File(f) = &s.data {
-            let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+    let result = (|| {
+        // LOCK_EX (2): best-effort exclusive lock around the write (file.c)
+        if flags & 2 != 0 {
+            use std::os::unix::io::AsRawFd;
+            if let StreamData::File(f) = &s.data {
+                let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+            }
         }
-    }
-    // file.c:496 copies a stream payload to the end
-    if from_stream {
-        let Some(mut src) = stream_of(vm, &data_arg) else {
-            return Zval::Bool(false);
-        };
-        let mut total = 0i64;
-        let mut failed = false;
-        loop {
-            match src.read_some(8192, vm) {
-                Some(b) if b.is_empty() => break,
-                Some(b) => match crate::builtins::streams::write_stream(
-                    vm,
-                    &mut s,
-                    &b,
-                    "file_put_contents",
-                ) {
-                    Some(n) if n == b.len() => total += n as i64,
-                    _ => {
+        // file.c:496 copies a stream payload to the end
+        if from_stream {
+            let Some(mut src) = stream_of(vm, &data_arg) else {
+                return Zval::Bool(false);
+            };
+            let mut total = 0i64;
+            let mut failed = false;
+            loop {
+                match src.read_some(8192, vm) {
+                    Some(b) if b.is_empty() => break,
+                    Some(b) => match crate::builtins::streams::write_stream(
+                        vm,
+                        &mut s,
+                        &b,
+                        "file_put_contents",
+                    ) {
+                        Some(n) if n == b.len() => total += n as i64,
+                        _ => {
+                            failed = true;
+                            break;
+                        }
+                    },
+                    None => {
                         failed = true;
                         break;
                     }
-                },
+                }
+            }
+            drop(src);
+            return if failed {
+                Zval::Bool(false)
+            } else {
+                Zval::Long(total)
+            };
+        }
+        // file.c:549: the payload is stringified only after the file is open, so
+        // a failed __toString still truncates it and then returns false
+        let Some(pieces) = put_pieces(vm, &data_arg) else {
+            return Zval::Bool(false);
+        };
+        // file.c:495 writes a string in one php_stream_write and an array one
+        // element at a time, with its own warning for each failure shape
+        let is_arr = matches!(data_arg.deref(), Zval::Arr(_));
+        let mut total = 0i64;
+        let mut failed = false;
+        for piece in &pieces {
+            if piece.is_empty() {
+                continue;
+            }
+            match crate::builtins::streams::write_stream(vm, &mut s, piece, "file_put_contents") {
+                Some(n) if n == piece.len() => total += n as i64,
+                Some(n) if is_arr => {
+                    vm.warn(format!(
+                        "file_put_contents(): Failed to write {} bytes to {shown}",
+                        piece.len()
+                    ));
+                    let _ = n;
+                    failed = true;
+                    break;
+                }
+                Some(n) => {
+                    vm.warn(format!(
+                    "file_put_contents(): Only {n} of {} bytes written, possibly out of free disk space",
+                    piece.len()
+                ));
+                    failed = true;
+                    break;
+                }
                 None => {
+                    // php_stream_write reports -1 for an unwritable stream; the
+                    // array path warns per element, the string path does not
+                    if is_arr {
+                        vm.warn(format!(
+                            "file_put_contents(): Failed to write {} bytes to {shown}",
+                            piece.len()
+                        ));
+                    }
                     failed = true;
                     break;
                 }
             }
         }
-        drop(src);
-        return if failed {
+        if failed {
             Zval::Bool(false)
         } else {
             Zval::Long(total)
-        };
-    }
-    // file.c:549: the payload is stringified only after the file is open, so
-    // a failed __toString still truncates it and then returns false
-    let Some(pieces) = put_pieces(vm, &data_arg) else {
-        drop(s);
-        return Zval::Bool(false);
-    };
-    // file.c:495 writes a string in one php_stream_write and an array one
-    // element at a time, with its own warning for each failure shape
-    let is_arr = matches!(data_arg.deref(), Zval::Arr(_));
-    let mut total = 0i64;
-    let mut failed = false;
-    for piece in &pieces {
-        if piece.is_empty() {
-            continue;
         }
-        match crate::builtins::streams::write_stream(vm, &mut s, piece, "file_put_contents") {
-            Some(n) if n == piece.len() => total += n as i64,
-            Some(n) if is_arr => {
-                vm.warn(format!(
-                    "file_put_contents(): Failed to write {} bytes to {shown}",
-                    piece.len()
-                ));
-                let _ = n;
-                failed = true;
-                break;
-            }
-            Some(n) => {
-                vm.warn(format!(
-                    "file_put_contents(): Only {n} of {} bytes written, possibly out of free disk space",
-                    piece.len()
-                ));
-                failed = true;
-                break;
-            }
-            None => {
-                // php_stream_write reports -1 for an unwritable stream; the
-                // array path warns per element, the string path does not
-                if is_arr {
-                    vm.warn(format!(
-                        "file_put_contents(): Failed to write {} bytes to {shown}",
-                        piece.len()
-                    ));
-                }
-                failed = true;
-                break;
-            }
-        }
-    }
-    drop(s);
-    if failed {
-        Zval::Bool(false)
-    } else {
-        Zval::Long(total)
-    }
+    })();
+    crate::builtins::streams::close_owned_stream(vm, s);
+    result
 }
 
 /// The payload pieces file_put_contents writes (file.c:495): one per array
@@ -1175,7 +1224,10 @@ fn readfile(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     }
     // the second argument enables the include_path search (file.c:1866)
-    if has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1)) {
+    let use_include_path = has_arg(args, 1) && crate::vm::ops::truthy(&arg(args, 1));
+    if let Some(archive_path) = super::phar::stream::intercepted_file(vm, &path, use_include_path) {
+        path = archive_path;
+    } else if use_include_path {
         path = vm
             .resolve_include_path(vm.caller_frame_idx(), &path)
             .map(|p| p.as_os_str().as_bytes().to_vec())
@@ -1308,11 +1360,15 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
         return None;
     }
     let follow = flags & URL_STAT_LINK == 0;
+    let is_phar = path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://");
+    // A mounted path uses the caller's current filesystem permissions.
+    let cacheable = !is_phar || !vm.ext.phar.has_mounts();
     // filestat.c:1274: the cache is consulted before the wrapper runs;
     // php_stat keeps the stat and lstat results apart (BG(CurrentStatFile)
     // vs BG(CurrentLStatFile)), so look in its corresponding cache.
     let cache_index = usize::from(follow);
-    if let Some((cached_path, stat)) = &vm.ext.stat_cache.0[cache_index]
+    if cacheable
+        && let Some((cached_path, stat)) = &vm.ext.stat_cache.0[cache_index]
         && cached_path == path
     {
         return Some(*stat);
@@ -1323,7 +1379,7 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
         && let Some(bundle) = &vm.prx_bundle
     {
         bundle.stat_buf(path)?
-    } else if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
+    } else if is_phar {
         super::phar::stream::stat_buf(vm, path)?
     } else if crate::builtins::streams::path_scheme(path).is_some_and(|scheme| {
         scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps")
@@ -1342,11 +1398,11 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
         };
         stat_of(&metadata.ok()?)
     };
-    if !follow {
+    if cacheable && !follow {
         vm.ext.stat_cache.store(false, path, stat);
     }
     // lstat on a non-link also supplies the follow result.
-    if follow || stat.mode & 0o170000 != 0o120000 {
+    if cacheable && (follow || stat.mode & 0o170000 != 0o120000) {
         vm.ext.stat_cache.store(true, path, stat);
     }
     Some(stat)
@@ -1417,17 +1473,26 @@ impl StatBuf {
     }
 }
 
+fn stat_for_builtin(vm: &mut Vm, path: &[u8], flags: i64) -> Result<Option<StatBuf>, ()> {
+    if let Some(stat) = super::phar::stream::intercepted_stat(vm, path, false) {
+        return Ok(stat.map(|(stat, _)| stat));
+    }
+    if check_open_basedir(vm, path) {
+        return Err(());
+    }
+    Ok(do_stat(vm, path, flags))
+}
+
 fn stat_fn(name: &str, flags: i64) -> impl Fn(&mut Vm, &mut CallArgs) -> Zval {
     move |vm, args| {
         let path = path_bytes(vm, &arg(args, 0));
         if bad_stat_path(vm, name, &path) {
             return Zval::Bool(false);
         }
-        // filestat.c:181 — the plain-files wrapper checks open_basedir first
-        if check_open_basedir(vm, &path) {
+        let Ok(stat) = stat_for_builtin(vm, &path, flags) else {
             return Zval::Bool(false);
-        }
-        match do_stat(vm, &path, flags) {
+        };
+        match stat {
             Some(b) => arr(b.to_array()),
             None => {
                 // filestat.c:842: link operations say "Lstat failed for"
@@ -1559,18 +1624,17 @@ fn fstat(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
-    // a user wrapper answers through stream_stat (userspace.c:835); its array
-    // fills a zeroed statbuf, and a missing array is a failed stat
-    if let StreamData::User(us) = &mut s.data {
-        let Some(fields) = us.stat(vm) else {
-            return Zval::Bool(false);
-        };
-        return arr(fields_to_stat(&fields).to_array());
-    }
-    // php_stream_stat: no wops->stream_stat and no ops->stat fails silently
-    match stream_stat(&s) {
-        Some(b) => arr(b.to_array()),
+    match stat_open_stream(vm, &mut s) {
+        Some(stat) => arr(stat.to_array()),
         None => Zval::Bool(false),
+    }
+}
+
+pub(crate) fn stat_open_stream(vm: &mut Vm, s: &mut Stream) -> Option<StatBuf> {
+    // A user wrapper supplies the stat fields through stream_stat.
+    match &mut s.data {
+        StreamData::User(stream) => stream.stat(vm).map(|fields| fields_to_stat(&fields)),
+        _ => stream_stat(s),
     }
 }
 
@@ -1592,11 +1656,10 @@ fn stat_field(vm: &mut Vm, args: &mut CallArgs, name: &str, pick: fn(&StatBuf) -
     if bad_stat_path(vm, name, &path) {
         return Zval::Bool(false);
     }
-    // filestat.c:181 — the plain-files wrapper checks open_basedir first
-    if check_open_basedir(vm, &path) {
+    let Ok(stat) = stat_for_builtin(vm, &path, STAT_PLAIN) else {
         return Zval::Bool(false);
-    }
-    match do_stat(vm, &path, STAT_PLAIN) {
+    };
+    match stat {
         Some(b) => Zval::Long(pick(&b)),
         None => {
             vm.warn(format!(
@@ -1681,21 +1744,17 @@ fn file_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let c = cstring(&full);
         return Zval::Bool(unsafe { libc::access(c.as_ptr(), libc::F_OK) } == 0);
     }
-    // `php_stat`: an access check runs open_basedir on the unexpanded path
-    // before the wrapper stats it (filestat.c:759)
-    if check_open_basedir(vm, &path) {
-        return Zval::Bool(false);
+    // filestat.c:764: a plain file's FS_EXISTS is access(F_OK) and returns
+    // before the stat cache. A path removed after an earlier stat() is gone.
+    if !is_stream_path(&path) {
+        return Zval::Bool(able_check(vm, &path, libc::F_OK));
     }
-    Zval::Bool(do_stat(vm, &path, STAT_CHECK).is_some())
-}
-
-fn type_check(vm: &mut Vm, args: &mut CallArgs, want: fn(&StatBuf) -> bool) -> Zval {
-    let path = stat_path(vm, args);
-    // same access-check rule as file_exists (filestat.c:759)
-    if check_open_basedir(vm, &path) {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(do_stat(vm, &path, STAT_CHECK).is_some_and(|b| want(&b)))
+    Zval::Bool(
+        stat_for_builtin(vm, &path, STAT_CHECK)
+            .ok()
+            .flatten()
+            .is_some(),
+    )
 }
 
 const S_IFMT: i64 = 0o170000;
@@ -1704,13 +1763,29 @@ const S_IFDIR: i64 = 0o040000;
 const S_IFLNK: i64 = 0o120000;
 
 fn is_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    type_check(vm, args, |b| b.mode & S_IFMT == S_IFREG)
+    let path = stat_path(vm, args);
+    if let Some(stat) = super::phar::stream::intercepted_stat(vm, &path, true) {
+        return Zval::Bool(stat.is_some_and(|(stat, _)| stat.mode & S_IFDIR == 0));
+    }
+    if check_open_basedir(vm, &path) {
+        return Zval::Bool(false);
+    }
+    Zval::Bool(do_stat(vm, &path, STAT_CHECK).is_some_and(|b| b.mode & S_IFMT == S_IFREG))
 }
 fn is_dir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    type_check(vm, args, |b| b.mode & S_IFMT == S_IFDIR)
+    let path = stat_path(vm, args);
+    Zval::Bool(
+        stat_for_builtin(vm, &path, STAT_CHECK)
+            .ok()
+            .flatten()
+            .is_some_and(|b| b.mode & S_IFMT == S_IFDIR),
+    )
 }
 fn is_link(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = stat_path(vm, args);
+    if let Some(stat) = super::phar::stream::intercepted_stat(vm, &path, true) {
+        return Zval::Bool(stat.is_some_and(|(stat, _)| stat.mode & S_IFLNK == S_IFLNK));
+    }
     if check_open_basedir(vm, &path) {
         return Zval::Bool(false);
     }
@@ -1735,6 +1810,10 @@ pub(crate) fn able_check(vm: &mut Vm, path: &[u8], which: i32) -> bool {
     let Some(b) = do_stat(vm, path, STAT_CHECK) else {
         return false;
     };
+    stat_allows(&b, which)
+}
+
+fn stat_allows(b: &StatBuf, which: i32) -> bool {
     let mask = if b.uid as u32 == unsafe { libc::getuid() } {
         match which {
             libc::R_OK => 0o400,
@@ -1759,21 +1838,31 @@ pub(crate) fn able_check(vm: &mut Vm, path: &[u8], which: i32) -> bool {
 
 /// filestat.c:764: an empty or NUL-byte path is never accessible, silently
 /// (the R/W/X types are existence checks, so the NUL warning is skipped).
-fn able(vm: &mut Vm, args: &mut CallArgs, which: i32) -> Zval {
+fn able(vm: &mut Vm, args: &mut CallArgs, which: i32, intercept: bool) -> Zval {
     let path = stat_path(vm, args);
     if path.is_empty() || path.contains(&0) {
         return Zval::Bool(false);
     }
+    if intercept && let Some(stat) = super::phar::stream::intercepted_stat(vm, &path, false) {
+        return Zval::Bool(stat.is_some_and(|(stat, virtual_dir)| {
+            virtual_dir
+                || ((which != libc::X_OK || stat.mode & S_IFDIR == 0) && stat_allows(&stat, which))
+        }));
+    }
     Zval::Bool(able_check(vm, &path, which))
 }
 fn is_readable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    able(vm, args, libc::R_OK)
+    able(vm, args, libc::R_OK, true)
 }
 fn is_writable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    able(vm, args, libc::W_OK)
+    able(vm, args, libc::W_OK, true)
+}
+fn is_writeable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    // Phar replaces the is_writable handler, leaving this alias alone.
+    able(vm, args, libc::W_OK, false)
 }
 fn is_executable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
-    able(vm, args, libc::X_OK)
+    able(vm, args, libc::X_OK, true)
 }
 
 fn cstring(b: &[u8]) -> std::ffi::CString {
@@ -1785,10 +1874,10 @@ fn filetype(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if bad_stat_path(vm, "filetype", &path) {
         return Zval::Bool(false);
     }
-    if check_open_basedir(vm, &path) {
+    let Ok(stat) = stat_for_builtin(vm, &path, STAT_PLAIN | URL_STAT_LINK) else {
         return Zval::Bool(false);
-    }
-    match do_stat(vm, &path, STAT_PLAIN | URL_STAT_LINK) {
+    };
+    match stat {
         Some(b) => {
             let t = match b.mode & S_IFMT {
                 S_IFREG => "file",
@@ -2006,8 +2095,10 @@ fn unlink(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 vm.ext.stat_cache.clear();
                 Zval::Bool(true)
             }
-            Err(msg) => {
-                vm.warn(format!("unlink({}): {msg}", String::from_utf8_lossy(&path)));
+            Err(messages) => {
+                for msg in messages {
+                    vm.warn(format!("unlink(): {msg}"));
+                }
                 Zval::Bool(false)
             }
         };
@@ -2042,8 +2133,16 @@ fn rename_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Bool(false);
     }
-    // filestat.c:518 — both names are checked
-    if check_open_basedir(vm, &from) || check_open_basedir(vm, &to) {
+    let is_phar = |path: &[u8]| {
+        path.get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"phar://"))
+    };
+    let phar_registered = vm.ext.wrappers.iter().any(|w| w.as_bytes() == b"phar");
+    let (from_phar, to_phar) = (
+        phar_registered && is_phar(&from),
+        phar_registered && is_phar(&to),
+    );
+    if !from_phar && !to_phar && (check_open_basedir(vm, &from) || check_open_basedir(vm, &to)) {
         return Zval::Bool(false);
     }
     // an empty name reaches rename(2) as "" and fails ENOENT
@@ -2066,7 +2165,7 @@ fn rename_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         crate::builtins::streams::user_wrapper_class(vm, &from),
         crate::builtins::streams::user_wrapper_class(vm, &to),
     );
-    if fc != tc && (fc.is_some() || tc.is_some()) {
+    if (fc != tc && (fc.is_some() || tc.is_some())) || from_phar != to_phar {
         vm.warn("rename(): Cannot rename a file across wrapper types");
         return Zval::Bool(false);
     }
@@ -2080,6 +2179,20 @@ fn rename_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         ],
     ) {
         return Zval::Bool(ok);
+    }
+    if from_phar {
+        return match super::phar::stream::rename(vm, &from, &to) {
+            Ok(()) => {
+                vm.ext.stat_cache.clear();
+                Zval::Bool(true)
+            }
+            Err(error) => {
+                if vm.exception.is_none() {
+                    vm.warn(format!("rename(): {error}"));
+                }
+                Zval::Bool(false)
+            }
+        };
     }
     match std::fs::rename(os_path(&abs_path(vm, &from)), os_path(&abs_path(vm, &to))) {
         Ok(()) => {
@@ -2164,17 +2277,19 @@ fn copy_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     else {
         return Zval::Bool(false);
     };
-    loop {
+    let succeeded = loop {
         match src.read_exact_up_to(8192, vm) {
-            Some(b) if b.is_empty() => return Zval::Bool(true),
+            Some(b) if b.is_empty() => break true,
             Some(b) => {
                 if dst.write(&b, vm).is_none() {
-                    return Zval::Bool(false);
+                    break false;
                 }
             }
-            None => return Zval::Bool(false),
+            None => break false,
         }
-    }
+    };
+    crate::builtins::streams::close_owned_stream(vm, dst);
+    Zval::Bool(succeeded)
 }
 
 /// `php_stream_locate_url_wrapper`'s warning for a scheme no wrapper claims
@@ -2572,7 +2687,15 @@ pub(crate) fn expand_filepath(vm: &Vm, path: &[u8], relative_to: Option<&[u8]>) 
         }
         None => abs_path(vm, path),
     };
-    expand_kept_tail(&full, 0)
+    // zend_virtual_cwd rejects results that do not fit MAXPATHLEN (bug77396).
+    if full.len() >= libc::PATH_MAX as usize {
+        return None;
+    }
+    let out = expand_kept_tail(&full, 0)?;
+    if out.len() >= libc::PATH_MAX as usize {
+        return None;
+    }
+    Some(out)
 }
 
 /// The `CWD_FILEPATH` walk of `tsrm_realpath_r` (zend_virtual_cwd.c:489):
@@ -2980,18 +3103,57 @@ fn is_user_dir(v: &Zval) -> bool {
 }
 
 /// `php_plain_files_dirstream_rewind` (plain_wrapper.c:1098): every seek on a
-/// plain directory stream rewinds it and reports success.
+/// plain directory stream rewinds it and reports success. Phar dirs are
+/// seekable and must not take this path (027.phpt).
 pub(crate) fn dir_stream_rewind(v: &Zval) -> bool {
     let Zval::Resource(r) = v else { return false };
     if is_user_dir(v) {
         return false;
     }
     with_dirs(|d| match d.get_mut(&r.id) {
-        Some(dir) => {
+        Some(dir) if !dir.seekable => {
             dir.pos = 0;
             true
         }
-        None => false,
+        _ => false,
+    })
+}
+
+/// `phar_dir_seek` (dirstream.c:58): SEEK_END is entry-count relative; a
+/// negative absolute offset fails without moving the reported position
+/// (027.phpt). Returns (ok, new_offset).
+pub(crate) fn dir_stream_seek(v: &Zval, offset: i64, whence: i64) -> Option<(bool, i64)> {
+    let Zval::Resource(r) = v else { return None };
+    with_dirs(|d| {
+        let dir = d.get_mut(&r.id)?;
+        if !dir.seekable {
+            return None;
+        }
+        let len = dir.names.len() as i64;
+        let mut off = offset;
+        if whence == 2 {
+            // SEEK_END → SEEK_SET at count+offset
+            off = len + offset;
+        }
+        // Leave pos alone on failure so ftell still reports the prior offset.
+        if off < 0 {
+            return Some((false, dir.pos as i64));
+        }
+        dir.pos = 0;
+        let mut at = 0i64;
+        while at < off && dir.pos < dir.names.len() {
+            dir.pos += 1;
+            at += 1;
+        }
+        Some((true, at))
+    })
+}
+
+pub(crate) fn dir_stream_tell(v: &Zval) -> Option<i64> {
+    let Zval::Resource(r) = v else { return None };
+    with_dirs(|d| {
+        let dir = d.get(&r.id)?;
+        dir.seekable.then_some(dir.pos as i64)
     })
 }
 
@@ -3146,6 +3308,10 @@ fn dir_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// A directory handle is a stream resource (resource.rs has no dir variant on
 /// this branch); its entries live in `dir_table`, keyed by the resource id.
 fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
+    dir_resource_ex(vm, names, false)
+}
+
+fn dir_resource_ex(vm: &mut Vm, names: Vec<Vec<u8>>, seekable: bool) -> Zval {
     let z = make_resource(
         vm,
         ResourceKind::Stream(Stream {
@@ -3162,9 +3328,9 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
             eof: false,
             position: 0,
             // dir.c: php_stream_opendir's stream is the plain-file wrapper's
-            // "dir" ops (plain_wrapper.c:1340)
-            stream_type: "dir",
-            wrapper_type: Some("plainfile"),
+            // "dir" ops (plain_wrapper.c:1340). Phar dirs use "phar" instead.
+            stream_type: if seekable { "phar_dir" } else { "dir" },
+            wrapper_type: Some(if seekable { "phar" } else { "plainfile" }),
             wrapper_data: None,
             rbuf: Vec::new(),
             readbuflen: 0,
@@ -3183,7 +3349,16 @@ fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
     let Zval::Resource(r) = &z else {
         unreachable!()
     };
-    with_dirs(|d| d.insert(r.id, DirData { names, pos: 0 }));
+    with_dirs(|d| {
+        d.insert(
+            r.id,
+            DirData {
+                names,
+                pos: 0,
+                seekable,
+            },
+        )
+    });
     z
 }
 
@@ -3195,6 +3370,13 @@ fn opendir_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// `php_stream_opendir` does, plus its entries.
 fn opendir(vm: &mut Vm, args: &mut CallArgs, fname: &str) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
+    let redirected = if fname == "opendir" {
+        super::phar::stream::intercepted_dir(vm, &path)
+    } else {
+        None
+    };
+    let intercepted = redirected.is_some();
+    let path = redirected.unwrap_or(path);
     // the plain-files dir opener rejects the path and leaves errno=EPERM;
     // php_stream_opendir then reports the failed open (streams.c:2254). The
     // glob wrapper opens with STREAM_DISABLE_OPEN_BASEDIR and filters the
@@ -3297,17 +3479,17 @@ fn opendir(vm: &mut Vm, args: &mut CallArgs, fname: &str) -> Zval {
             None => Err("No such file or directory".to_string()),
         }
     } else if lower.starts_with(b"phar://") {
-        match super::phar::stream::read_dir(vm, &path) {
-            Some(n) => Ok(n),
-            None => Err("phar url is unknown".to_string()),
-        }
+        super::phar::stream::open_dir(vm, &path)
     } else {
         names
     };
+    let phar_dir = lower.starts_with(b"phar://");
     match names {
         Ok(names) => {
-            let z = dir_resource(vm, names);
-            set_default_dir(&z);
+            let z = dir_resource_ex(vm, names, phar_dir);
+            if !intercepted {
+                set_default_dir(&z);
+            }
             z
         }
         Err(text) => {
@@ -3323,6 +3505,8 @@ fn opendir(vm: &mut Vm, args: &mut CallArgs, fname: &str) -> Zval {
 struct DirData {
     names: Vec<Vec<u8>>,
     pos: usize,
+    /// Phar dirstreams implement real seek (dirstream.c); plain dirs only rewind.
+    seekable: bool,
 }
 
 fn readdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -3346,6 +3530,11 @@ fn readdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         let name = d.names[d.pos].clone();
         d.pos += 1;
+        // php_stream_dirent.d_name is MAXPATHLEN bytes; phar_dir_read returns 0
+        // (readdir false) when the name does not fit, after advancing (GHSA-jqcx).
+        if name.len() >= libc::PATH_MAX as usize {
+            return Zval::Bool(false);
+        }
         Zval::Str(ZStr::new(name))
     })
 }
@@ -3813,11 +4002,65 @@ fn fscanf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+/// Path `libc::ftok` should stat. PHP's `chdir` updates the process cwd;
+/// this engine keeps that directory in `vm.cwd`, so a relative pathname is
+/// joined first. The key depends only on device and inode.
+fn ftok_syscall_path(vm: &Vm, path: &[u8]) -> Vec<u8> {
+    if path.starts_with(b"/") {
+        return path.to_vec();
+    }
+    let mut out = vm.cwd.as_bytes().to_vec();
+    if !out.ends_with(b"/") {
+        out.push(b'/');
+    }
+    out.extend_from_slice(path);
+    out
+}
+
+/// `ext/standard/ftok.c` — pathname + project id → System V IPC key.
+fn ftok(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    let Zval::Str(pathname) = arg(args, 0) else {
+        return Zval::Null;
+    };
+    let Zval::Str(proj) = arg(args, 1) else {
+        return Zval::Null;
+    };
+    let path_bytes = pathname.as_bytes();
+    // Z_PARAM_PATH also rejects NUL during ZPP (zpp_path_arg). This covers a
+    // string produced by coercion, which is checked only after that pass.
+    if path_bytes.contains(&0) {
+        vm.arg_value_error(1, "must not contain any null bytes");
+        return Zval::Null;
+    }
+    // zend_argument_must_not_be_empty_error(1)
+    if path_bytes.is_empty() {
+        vm.arg_value_error(1, "must not be empty");
+        return Zval::Null;
+    }
+    if proj.len() != 1 {
+        vm.arg_value_error(2, "must be a single character");
+        return Zval::Null;
+    }
+    if check_open_basedir(vm, path_bytes) {
+        return Zval::Long(-1);
+    }
+    let id = i32::from(proj.as_bytes()[0]);
+    let path = cstring(&ftok_syscall_path(vm, path_bytes));
+    let key = unsafe { libc::ftok(path.as_ptr(), id) };
+    if key == -1 {
+        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        vm.warn(format!("ftok(): ftok() failed - {}", os_error_text(code)));
+    }
+    // key_t is a signed 32-bit int; PHP returns it as zend_long.
+    Zval::Long(i64::from(key))
+}
+
 pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("basename", basename),
     ("dirname", dirname),
     ("pathinfo", pathinfo),
     ("realpath", realpath),
+    ("ftok", ftok),
     ("realpath_cache_get", realpath_cache_get),
     ("realpath_cache_size", realpath_cache_size),
     ("file_get_contents", file_get_contents),
@@ -3841,7 +4084,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("is_link", is_link),
     ("is_readable", is_readable),
     ("is_writable", is_writable),
-    ("is_writeable", is_writable),
+    ("is_writeable", is_writeable),
     ("is_executable", is_executable),
     ("stat", stat),
     ("lstat", lstat),

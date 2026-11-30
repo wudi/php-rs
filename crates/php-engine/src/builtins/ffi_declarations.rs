@@ -282,6 +282,12 @@ impl<'a> Parser<'a> {
                     Some("inline" | "__inline" | "__inline__" | "_Noreturn") => {
                         self.position += 1;
                     }
+                    Some(
+                        "__cdecl" | "__stdcall" | "__fastcall" | "__thiscall" | "__vectorcall"
+                        | "__pascal",
+                    ) => {
+                        self.position += 1;
+                    }
                     Some(token @ ("typedef" | "extern" | "static" | "auto" | "register")) => {
                         if *current != StorageClass::Default {
                             return Err(self.error(&format!("unexpected '{token}'")));
@@ -342,6 +348,9 @@ impl<'a> Parser<'a> {
                 break;
             }
             words.push(self.identifier().unwrap());
+        }
+        if matches!(self.peek(), Some("_Complex" | "__complex" | "__complex__")) {
+            return Err(self.error("Unsupported type _Complex"));
         }
         // C permits integer specifiers in any order. Normalize their
         // spelling before resolving the ABI type.
@@ -476,6 +485,14 @@ impl<'a> Parser<'a> {
         let mut pointers = Vec::new();
         while self.eat("*") {
             pointers.push(Modifier::Pointer(self.qualifiers()));
+        }
+        while matches!(
+            self.peek(),
+            Some(
+                "__cdecl" | "__stdcall" | "__fastcall" | "__thiscall" | "__vectorcall" | "__pascal"
+            )
+        ) {
+            self.position += 1;
         }
         let grouping = self.peek() == Some("(")
             && !self.tokens.get(self.position + 1).is_some_and(|token| {

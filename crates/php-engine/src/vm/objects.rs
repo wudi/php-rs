@@ -2570,9 +2570,12 @@ impl Vm<'_> {
         if !self.init_statics(ce) {
             return None;
         }
+        // `zend_std_get_static_property`: visibility is checked before the
+        // static flag, so a private instance property says "cannot access"
+        // rather than "undeclared static".
         let info = match ce.props.get(name) {
-            Some(i) if i.is_static() => i.clone(),
-            _ => {
+            Some(i) => i.clone(),
+            None => {
                 if !silent {
                     self.plain_error(format!(
                         "Access to undeclared static property {}::${}",
@@ -2602,6 +2605,16 @@ impl Vm<'_> {
                 }
                 return None;
             }
+        }
+        if !info.is_static() {
+            if !silent {
+                self.plain_error(format!(
+                    "Access to undeclared static property {}::${}",
+                    ce.name.c_str(),
+                    String::from_utf8_lossy(name)
+                ));
+            }
+            return None;
         }
         if ce.flags & cflags::TRAIT != 0 && !self.const_eval_silent {
             // zend_std_read_static_property: a trait has no class storage of

@@ -24,6 +24,7 @@ use std::{
     ffi::{CString, OsStr},
     os::unix::ffi::OsStrExt,
     path::Path,
+    ptr::NonNull,
 };
 use types::{ArrayExtent, BitField, Enumeration, Field, Kind, Record, Scalar, Type};
 
@@ -31,6 +32,17 @@ use types::{ArrayExtent, BitField, Enumeration, Field, Kind, Record, Scalar, Typ
 pub(crate) struct State {
     memory: memory::State,
     scopes: HashMap<String, native::Scope>,
+    callbacks: Vec<Box<native::Callback>>,
+}
+
+impl State {
+    pub(crate) fn release_callbacks(&mut self) {
+        self.callbacks.clear();
+    }
+}
+
+pub(crate) fn write_through_hook(vm: &mut Vm, bytes: &[u8]) -> bool {
+    native::write_through_hook(vm, bytes)
 }
 
 #[derive(Clone)]
@@ -82,6 +94,32 @@ fn data(value: &Zval) -> Option<CData> {
 
 fn object_data(object: &ZObj) -> Option<CData> {
     object.native(|data: &mut CData| data.clone())
+}
+
+/// `zend_ffi_cdata_clone_obj`: copy the bytes into a new owned allocation.
+pub(crate) fn clone_cdata(vm: &mut Vm, object: &ZObj) -> Option<Extra> {
+    let Some(data) = object_data(object) else {
+        return Some(Extra::None);
+    };
+    if data.address.freed() {
+        error(vm, "Use after free()");
+        return None;
+    }
+    let size = data.ty.size();
+    let Some(address) = Address::allocate(size, false) else {
+        error(vm, "Unable to allocate C data");
+        return None;
+    };
+    if let Some(block) = data.address.snapshot(size) {
+        address.copy_from(&block);
+    }
+    Some(Extra::Native(Box::new(CData {
+        address,
+        ty: data.ty,
+        owns: true,
+        retained: data.retained,
+        bits: data.bits,
+    })))
 }
 
 pub(crate) fn iteration_len(vm: &mut Vm, object: &ZObj) -> Option<usize> {
@@ -635,9 +673,10 @@ impl CData {
         let address = address
             .shifted(i, ty.size())
             .ok_or("C array index out of bounds")?;
-        if address
-            .remaining()
-            .is_none_or(|remaining| remaining < ty.size())
+        if !address.unbounded()
+            && address
+                .remaining()
+                .is_none_or(|remaining| remaining < ty.size())
         {
             return Err("C array index out of bounds");
         }
@@ -713,6 +752,14 @@ impl CData {
             if value.is_null() {
                 return self.address.set_pointer(None);
             }
+            if matches!(&*target_type.0, Kind::Function(_)) && data(value).is_none() {
+                return native::assign_callback(
+                    vm,
+                    &self.address,
+                    &self.ty.child(target_type),
+                    value,
+                );
+            }
             let Some(source) = data(value) else {
                 return false;
             };
@@ -750,7 +797,6 @@ impl CData {
         {
             return self.address.copy_from(&block);
         }
-        use crate::vm::ops::{to_double, to_long};
         let mut bytes = [0; 8];
         match self.ty.scalar() {
             Some(Scalar::Char) => match value {
@@ -759,13 +805,16 @@ impl CData {
             },
             Some(Scalar::Bool) => bytes[0] = u8::from(vm.is_true(value)),
             Some(Scalar::Float) => {
-                bytes[..4].copy_from_slice(&(to_double(value) as f32).to_ne_bytes())
+                bytes[..4].copy_from_slice(&(vm.to_double_cast(value) as f32).to_ne_bytes())
             }
             Some(Scalar::Double | Scalar::LongDouble) if size == 8 => {
-                bytes = to_double(value).to_ne_bytes()
+                bytes = vm.to_double_cast(value).to_ne_bytes()
             }
             Some(scalar) if !matches!(scalar, Scalar::Void | Scalar::LongDouble) => {
-                let value = to_long(value);
+                let value = vm.to_long_cast(value);
+                if vm.exception.is_some() {
+                    return false;
+                }
                 match size {
                     1 => bytes[0] = value as u8,
                     2 => bytes[..2].copy_from_slice(&(value as i16).to_ne_bytes()),
@@ -965,7 +1014,16 @@ pub fn write_property(
     if object.ce().lcname.as_bytes() != b"ffi\\cdata" {
         return None;
     }
-    let data = object.native(|data: &mut CData| data.clone())?;
+    let Some(data) = object.native(|data: &mut CData| data.clone()) else {
+        error(
+            vm,
+            format!(
+                "Attempt to assign field '{}' to uninitialized FFI\\CData object",
+                name.to_string_lossy()
+            ),
+        );
+        return Some(None);
+    };
     match data.property(name, true) {
         Ok(field) if field.write(vm, value) => return Some(Some(value.clone())),
         Ok(field) => assignment_error(vm, &field, value),
@@ -1074,6 +1132,14 @@ pub fn operation(vm: &mut Vm, code: Opcode, a: &Zval, b: &Zval) -> Option<Zval> 
 }
 
 pub fn compare(vm: &mut Vm, left: &Zval, right: &Zval) -> Option<i32> {
+    let is_ffi = |value: &Zval| match value.deref() {
+        Zval::Obj(object) => object.ce().lcname.as_bytes() == b"ffi",
+        _ => false,
+    };
+    if is_ffi(left) || is_ffi(right) {
+        error(vm, "Cannot compare FFI objects");
+        return Some(1);
+    }
     let left = data(left)?;
     let right = data(right)?;
     if !left.pointer_type() || !right.pointer_type() {
@@ -1134,21 +1200,31 @@ pub fn debug_props(vm: &mut Vm, object: &ZObj) -> Option<Vec<(Key, Zval, Option<
             data.scalar().unwrap_or(Zval::Null),
             None,
         )],
-        Kind::Record(_) => data
-            .ty
-            .record()
-            .into_iter()
-            .flat_map(|record| &record.fields)
-            .filter(|field| !field.name.is_empty())
-            .map(|field| {
-                (
-                    Key::from_bytes(field.name.as_bytes()),
-                    CData::field_view(&data.address, &data.ty, field)
-                        .map_or(Zval::Null, |value| value.read(vm)),
-                    None,
-                )
-            })
-            .collect(),
+        Kind::Record(_) => {
+            let is_union = data.ty.record().is_some_and(|record| record.union);
+            data.ty
+                .record()
+                .into_iter()
+                .flat_map(|record| &record.fields)
+                .filter(|field| !field.name.is_empty())
+                .map(|field| {
+                    let value = if is_union && matches!(&*field.ty.0, Kind::Pointer(_)) {
+                        // Union debug prints the pointer bits (`%p`), not a
+                        // followed pointer. A zero pattern is NULL.
+                        CData::field_view(&data.address, &data.ty, field)
+                            .and_then(|view| view.address.pointer_bits())
+                            .filter(|bits| *bits != 0)
+                            .map_or(Zval::Null, |bits| {
+                                Zval::Str(ZStr::from_slice(format!("0x{bits:x}").as_bytes()))
+                            })
+                    } else {
+                        CData::field_view(&data.address, &data.ty, field)
+                            .map_or(Zval::Null, |value| value.read(vm))
+                    };
+                    (Key::from_bytes(field.name.as_bytes()), value, None)
+                })
+                .collect()
+        }
         Kind::Function(_) => Vec::new(),
     })
 }
@@ -1310,8 +1386,15 @@ fn cast(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let value = arg(args, 1);
-    if matches!(&*ty.0, Kind::Pointer(_)) && matches!(value, Zval::Null | Zval::Long(0)) {
-        return object(vm, CData::pointer(ty, None));
+    if let Kind::Pointer(_) = &*ty.0
+        && let Some(bits) = match &value {
+            Zval::Null => Some(0),
+            Zval::Long(bits) => Some(*bits as usize),
+            _ => None,
+        }
+    {
+        let target = NonNull::new(bits as *mut u8).map(Address::external);
+        return object(vm, CData::pointer(ty, target));
     }
     let Some(data) = data(&value) else {
         return error(vm, "Cannot cast this value to CData");
@@ -1383,6 +1466,12 @@ fn string(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             Ok(address) => address,
             Err(message) => return error(vm, message),
         };
+        if address.unbounded() {
+            return address.c_string().map_or_else(
+                || error(vm, "attempt to read over data boundary"),
+                |bytes| Zval::Str(ZStr::from_slice(&bytes)),
+            );
+        }
         let size = if data.pointer_type() || data.ty.size() == 0 {
             address.remaining().unwrap_or(0)
         } else {

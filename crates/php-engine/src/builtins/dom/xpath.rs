@@ -449,23 +449,73 @@ pub fn register_php_function_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
+/// Zend `smart_str` string-header + NUL overhead counted in growth steps.
+const SMART_STR_OVERHEAD: usize = 25;
+
+/// Grow like `zend_smart_str.c`: 256-byte first block, then 4096-byte steps
+/// that include the zend_string header so the OOM size stays a chunk request.
+fn smart_str_reserve(buf: &mut crate::byte_buffer::ByteBuffer, additional: usize) {
+    let required = buf.len() + additional;
+    let capacity = buf.capacity();
+    if required <= capacity || crate::mem::overflow_pending() {
+        return;
+    }
+    let request = if capacity == 0 && required <= 256 - SMART_STR_OVERHEAD {
+        256
+    } else {
+        (required + SMART_STR_OVERHEAD).next_multiple_of(4096)
+    };
+    if capacity == 0 && crate::mem::demand_string(request) {
+        return;
+    }
+    buf.reserve_exact(request - SMART_STR_OVERHEAD - buf.len());
+}
+
+fn smart_str_extend(buf: &mut crate::byte_buffer::ByteBuffer, bytes: &[u8]) {
+    smart_str_reserve(buf, bytes.len());
+    if !crate::mem::overflow_pending() {
+        buf.extend_from_slice(bytes);
+    }
+}
+
+fn smart_str_push(buf: &mut crate::byte_buffer::ByteBuffer, byte: u8) {
+    smart_str_extend(buf, &[byte]);
+}
+
 /// `DOMXPath::quote`: pick a quoting form that does not collide.
-pub fn quote(s: &[u8]) -> Vec<u8> {
+///
+/// The concat path mirrors Zend's `smart_str` growth so a huge mixed-quote
+/// input trips `memory_limit` with the same chunk-sized request.
+pub fn quote(s: &[u8]) -> Option<crate::byte_buffer::ByteBuffer> {
+    use crate::byte_buffer::ByteBuffer;
+
     if !s.contains(&b'\'') {
-        let mut v = b"'".to_vec();
-        v.extend_from_slice(s);
-        v.push(b'\'');
-        return v;
+        let mut out = ByteBuffer::with_capacity(s.len().saturating_add(2));
+        if crate::mem::overflow_pending() {
+            return None;
+        }
+        out.push(b'\'');
+        out.extend_from_slice(s);
+        out.push(b'\'');
+        return (!crate::mem::overflow_pending()).then_some(out);
     }
     if !s.contains(&b'"') {
-        let mut v = b"\"".to_vec();
-        v.extend_from_slice(s);
-        v.push(b'"');
-        return v;
+        let mut out = ByteBuffer::with_capacity(s.len().saturating_add(2));
+        if crate::mem::overflow_pending() {
+            return None;
+        }
+        out.push(b'"');
+        out.extend_from_slice(s);
+        out.push(b'"');
+        return (!crate::mem::overflow_pending()).then_some(out);
     }
-    let mut out = b"concat(".to_vec();
+    let mut out = ByteBuffer::new();
+    smart_str_extend(&mut out, b"concat(");
     let mut remaining = s;
     while !remaining.is_empty() {
+        if crate::mem::overflow_pending() {
+            return None;
+        }
         let single = remaining
             .iter()
             .position(|&c| c == b'\'')
@@ -479,16 +529,16 @@ pub fn quote(s: &[u8]) -> Vec<u8> {
         } else {
             (b'"', double)
         };
-        out.push(quote);
-        out.extend_from_slice(&remaining[..length]);
-        out.extend_from_slice(&[quote, b',']);
-        if crate::mem::overflow_pending() {
-            return Vec::new();
-        }
+        smart_str_push(&mut out, quote);
+        smart_str_extend(&mut out, &remaining[..length]);
+        smart_str_extend(&mut out, &[quote, b',']);
         remaining = &remaining[length..];
     }
+    if crate::mem::overflow_pending() {
+        return None;
+    }
     *out.last_mut().expect("nonempty concat output") = b')';
-    out
+    Some(out)
 }
 
 // ---- DOMImplementation ------------------------------------------------------------------------

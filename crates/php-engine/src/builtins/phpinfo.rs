@@ -8,8 +8,8 @@
 //! build's own `phpinfo(INFO_MODULES)` output.
 //!
 //! Divergences from the reference build, all deliberate:
-//! * Only the modules php-rs implements get a section, so `PDO drivers` lists
-//!   what we ship (no `odbc`) and `Additional Modules` is empty.
+//! * Only the modules php-rs implements get a section, so `Additional Modules`
+//!   is empty. `PDO drivers` includes `odbc` when PDO_ODBC is built.
 //! * `Build Date`, `Build System`, `Build Provider` and `Configure Command`,
 //!   along with `extension_dir` and the install-path constants, come from the
 //!   reference build (`build_identity`, generated per platform). php-rs has no
@@ -688,6 +688,14 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["Schema support", "enabled"]
         ]
     );
+    #[cfg(feature = "ext-snmp")]
+    section!(
+        "snmp",
+        [
+            ["NET-SNMP Support", "enabled"],
+            ["NET-SNMP Version", super::snmp::lib_version()]
+        ]
+    );
     section!("sockets", [["Sockets Support", "enabled"]]);
     #[cfg(feature = "ext-sodium")]
     section!(
@@ -1175,7 +1183,7 @@ fn timezone_database_version() -> String {
         .into_owned()
 }
 
-fn date_rows(vm: &Vm) -> Vec<Vec<String>> {
+pub(super) fn date_rows(vm: &Vm) -> Vec<Vec<String>> {
     let tzdb = timezone_database_version();
     let tz = String::from_utf8_lossy(&vm.ext.date_timezone).into_owned();
     vec![
@@ -1638,6 +1646,27 @@ fn custom_extension_section(module: &super::extensions::ExtensionDefinition) -> 
         module: module.name,
         tables: vec![Table::Rows(rows)],
     }
+}
+
+/// `--ri <name>`: one module's MINFO block plus its INI table.
+pub(crate) fn print_named_module(vm: &mut Vm, name: &str) -> bool {
+    let sections = sections(vm);
+    let Some(section) = sections
+        .iter()
+        .find(|s| s.module.eq_ignore_ascii_case(name))
+    else {
+        return false;
+    };
+    let text = vm.sapi_name != "cli-server";
+    let mut printer = Printer {
+        out: Vec::new(),
+        text,
+        vm,
+    };
+    print_module_section(&mut printer, section);
+    let out = std::mem::take(&mut printer.out);
+    printer.vm.output_write(&out);
+    true
 }
 
 pub(crate) fn print_custom_extension(vm: &mut Vm, name: &[u8]) {

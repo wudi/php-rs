@@ -327,7 +327,7 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     ExtensionDefinition::builtin("ctype"),
     #[cfg(feature = "ext-curl")]
     ExtensionDefinition::builtin("curl").with_tables(&[super::curl::FUNCS]),
-    ExtensionDefinition::builtin("dba"),
+    ExtensionDefinition::builtin("dba").with_tables(&[super::dba::FUNCS]),
     ExtensionDefinition::builtin("uri"),
     ExtensionDefinition::builtin("json").with_tables(&[super::json::FUNCS]),
     #[cfg(feature = "ext-mbstring")]
@@ -413,7 +413,8 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     ExtensionDefinition::builtin("mysqlnd").with_version(super::mysqli::mysqlnd_version),
     #[cfg(feature = "ext-mysqli")]
     ExtensionDefinition::builtin("mysqli").with_tables(&[super::mysqli::FUNCS]),
-    ExtensionDefinition::builtin("odbc"),
+    #[cfg(feature = "ext-odbc")]
+    ExtensionDefinition::builtin("odbc").with_tables(&[super::odbc::FUNCS]),
     ExtensionDefinition::builtin("Zend OPcache").with_zend_extension(),
     ExtensionDefinition::builtin("pcntl")
         .with_request_hooks(None, Some(super::pcntl::rshutdown))
@@ -423,6 +424,7 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     ExtensionDefinition::builtin("pdo_dblib"),
     #[cfg(feature = "ext-pdo-mysql")]
     ExtensionDefinition::builtin("pdo_mysql"),
+    #[cfg(feature = "ext-pdo-odbc")]
     ExtensionDefinition::builtin("PDO_ODBC"),
     #[cfg(feature = "ext-pdo-pgsql")]
     ExtensionDefinition::builtin("pdo_pgsql"),
@@ -441,22 +443,26 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     ExtensionDefinition::builtin("exif")
         .with_install(7, super::exif::register)
         .with_tables(&[super::exif::FUNCS]),
-    ExtensionDefinition::builtin("shmop"),
+    ExtensionDefinition::builtin("shmop").with_tables(&[super::shmop::FUNCS]),
     #[cfg(feature = "ext-simplexml")]
     ExtensionDefinition::builtin("SimpleXML").with_tables(&[super::simplexml::FUNCS]),
+    #[cfg(feature = "ext-snmp")]
+    ExtensionDefinition::builtin("snmp").with_tables(&[super::snmp::FUNCS]),
+    #[cfg(not(feature = "ext-snmp"))]
     ExtensionDefinition::builtin("snmp"),
     #[cfg(feature = "ext-soap")]
-    ExtensionDefinition::builtin("soap"),
+    ExtensionDefinition::builtin("soap").with_tables(&[super::soap::FUNCS]),
     ExtensionDefinition::builtin("sockets")
         .with_tables(&[super::sockets::FUNCS, super::sockext::FUNCS]),
     #[cfg(feature = "ext-sodium")]
     ExtensionDefinition::builtin("sodium")
         .with_install(12, super::sodium::register)
         .with_tables(&[super::sodium::FUNCS]),
-    ExtensionDefinition::builtin("sysvmsg"),
-    ExtensionDefinition::builtin("sysvsem"),
-    ExtensionDefinition::builtin("sysvshm"),
-    ExtensionDefinition::builtin("tidy"),
+    ExtensionDefinition::builtin("sysvmsg").with_tables(&[super::sysvmsg::FUNCS]),
+    ExtensionDefinition::builtin("sysvsem").with_tables(&[super::sysvsem::FUNCS]),
+    ExtensionDefinition::builtin("sysvshm").with_tables(&[super::sysvshm::FUNCS]),
+    #[cfg(feature = "ext-tidy")]
+    ExtensionDefinition::builtin("tidy").with_tables(&[super::tidy::FUNCS]),
     ExtensionDefinition::builtin("tokenizer").with_tables(&[super::tokenizer::FUNCS]),
     #[cfg(feature = "ext-dom")]
     ExtensionDefinition::builtin("dom")

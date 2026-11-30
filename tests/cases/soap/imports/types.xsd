@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schema xmlns="http://www.w3.org/2001/XMLSchema"
+        targetNamespace="urn:inventory:types">
+  <include schemaLocation="definitions/stock.xsd"/>
+  <element name="stockSku" type="string"/>
+</schema>

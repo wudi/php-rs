@@ -1625,10 +1625,9 @@ fn write_image_bytes(vm: &mut Vm, file_arg: Option<&Zval>, bytes: &[u8], fn_name
             else {
                 return Zval::Bool(false);
             };
-            match crate::builtins::streams::write_stream(vm, &mut stream, bytes, fn_name) {
-                Some(n) if n == bytes.len() => Zval::Bool(true),
-                _ => Zval::Bool(false),
-            }
+            let written = crate::builtins::streams::write_stream(vm, &mut stream, bytes, fn_name);
+            crate::builtins::streams::close_owned_stream(vm, stream);
+            Zval::Bool(written == Some(bytes.len()))
         }
         Some(z @ Zval::Resource(_)) => {
             if let Some(mut stream) = crate::resource::stream_of(vm, z) {

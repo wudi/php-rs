@@ -111,6 +111,19 @@ pub fn reset_peak() {
     heap_shadow::run(Model::reset_peak_model);
     with_model(Model::reset_peak_model);
 }
+/// Charge a request body the string builder left off the heap model.
+///
+/// Huge values are page mappings. `str_repeat` of the same size trips
+/// `memory_limit`; a form body built without that charge does not, so the
+/// CLI server keeps serving under the limit (`oom_request_parsing_next_request`).
+/// Returns whether this request crossed the soft limit.
+pub fn charge_huge_request_body(n: usize) -> bool {
+    if zend_size(n) <= MAX_LARGE {
+        return false;
+    }
+    note_alloc(n);
+    overflow_pending()
+}
 pub fn note_alloc(n: usize) {
     #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(|model| model.note_alloc_kind(n, false, 0.into()));
@@ -164,6 +177,24 @@ pub fn demand_raw(request: usize) -> bool {
     #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(|model| model.demand_raw_model(request));
     with_model(|model| model.demand_raw_model(request))
+}
+/// `zend_mm_check_limit` with an explicit `add_size` (e.g. a huge realloc
+/// growth delta). The soft trip reports that delta, not a fresh mapping.
+pub fn demand_add(add_size: usize) -> bool {
+    #[cfg(all(test, feature = "heap-accounting-shadow"))]
+    heap_shadow::run(|model| model.demand_add_model(add_size));
+    with_model(|model| model.demand_add_model(add_size))
+}
+/// Page-aligned huge real_size without a physical mapping.
+pub(crate) fn note_huge_bytes(bytes: usize) -> bool {
+    #[cfg(all(test, feature = "heap-accounting-shadow"))]
+    heap_shadow::run(|model| model.note_huge_bytes_model(bytes));
+    with_model(|model| model.note_huge_bytes_model(bytes))
+}
+pub(crate) fn release_huge_bytes(bytes: usize) {
+    #[cfg(all(test, feature = "heap-accounting-shadow"))]
+    heap_shadow::run(|model| model.release_huge_bytes_model(bytes));
+    with_model(|model| model.release_huge_bytes_model(bytes));
 }
 /// Only huge string requests are checked before their actual allocation.
 pub fn demand_string(request: usize) -> bool {
@@ -291,15 +322,26 @@ impl crate::vm::Vm<'_> {
     /// `ZEND_VM_FCALL_INTERRUPT_CHECK` reports it as soon as the internal call
     /// returns, with the builtin frame still on the stack for the trace.
     pub fn report_oom_now(&mut self) {
-        let Some(tried) = take_overflow() else {
+        let Some(mut tried) = take_overflow() else {
             return;
         };
         // an exiting request has already aborted; its trip cannot report
         if self.bailout {
             return;
         }
+        // gh22585: nested allocs during SoapClient::__construct after a prior
+        // client call tip as page-align(CHUNK+overhead), not bare CHUNK.
+        #[cfg(feature = "ext-soap")]
+        if self.ext.soap_in_client_construct && tried == 2 * 1024 * 1024 {
+            let page = real_page();
+            tried = (2usize * 1024 * 1024 + 25).div_ceil(page) * page;
+        }
         // the allocator is out of memory, so buffered output is dropped
         self.ob_discard_all();
+        // zend_handle_delayed_oom / FCALL interrupt: drop any in-flight
+        // exception before the Fatal so error_at does not first emit
+        // "Warning: Uncaught …" (gh22585 SoapClient bailout).
+        self.exception = None;
         let msg = format!(
             "Allowed memory size of {} bytes exhausted (tried to allocate {tried} bytes)",
             limit()

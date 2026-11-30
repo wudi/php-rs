@@ -897,7 +897,7 @@ fn session_vars(vm: &Vm) -> Option<Zval> {
     matches!(v, Zval::Arr(_)).then_some(v)
 }
 
-fn get_session_var(vm: &Vm, key: &[u8]) -> Option<Zval> {
+pub(crate) fn get_session_var(vm: &Vm, key: &[u8]) -> Option<Zval> {
     let Zval::Arr(a) = session_vars(vm)? else {
         return None;
     };
@@ -905,7 +905,7 @@ fn get_session_var(vm: &Vm, key: &[u8]) -> Option<Zval> {
 }
 
 /// `php_set_session_var`: update the entry of the shared `$_SESSION` array.
-fn set_session_var(vm: &mut Vm, name: &[u8], val: Zval) {
+pub(crate) fn set_session_var(vm: &mut Vm, name: &[u8], val: Zval) {
     let Some(r) = vm.ext.session.http_session_vars.clone() else {
         return;
     };
@@ -1140,10 +1140,31 @@ fn normalize_vars(vm: &mut Vm, u: &crate::builtins::serialize::SeqUnser) {
 fn cancel_decode(vm: &mut Vm) {
     session_destroy(vm);
     track_init(vm);
-    warn_str(
-        vm,
-        "Failed to decode session object. Session has been destroyed",
-    );
+    warn_decode_failed(vm);
+}
+
+/// Warning from `php_session_cancel_decode` / the `zend_catch` arm of
+/// `php_session_decode` (session.c:290–309). After a bailout Zend clears
+/// `EG(current_execute_data)`, so `php_error_docref(NULL, …)` prints
+/// `Unknown:` (no `()`), at `Unknown` line 0 — independent of
+/// `fatal_error_backtraces`. Lift `bailout` briefly so the printer runs.
+fn warn_decode_failed(vm: &mut Vm) {
+    let text = "Failed to decode session object. Session has been destroyed";
+    if !vm.bailout {
+        warn_str(vm, text);
+        return;
+    }
+    let saved = std::mem::replace(&mut vm.bailout, false);
+    match &vm.ext.session.error_prefix {
+        Some(_) => perr(vm, crate::vm::errors::E::WARNING, text),
+        None => vm.error_at_bytes(
+            crate::vm::errors::E::WARNING,
+            format!("Unknown: {text}").as_bytes(),
+            ZStr::from("Unknown"),
+            0,
+        ),
+    }
+    vm.bailout |= saved;
 }
 
 /// `php_session_decode`; a failure destroys the session (`cancel_decode`).
@@ -1160,35 +1181,11 @@ fn session_decode(vm: &mut Vm, data: &[u8]) -> bool {
     }
     // `zend_catch` around the serializer (session.c:298): a bailout while the
     // data is decoded still cancels the session and reports the warning while
-    // unwinding. With fatal_error_backtraces on, the fatal's own "Stack trace"
-    // has already printed, so php_error_cb reports this one without a location
-    // and the message carries the "Unknown" docref itself.
+    // unwinding — same `Unknown:` docref as `php_session_cancel_decode`.
     if vm.bailout && vm.ext.session.status == Status::Active {
         session_destroy(vm);
         track_init(vm);
-        let text = "Failed to decode session object. Session has been destroyed";
-        // error_at_bytes refuses to run once a bailout is in flight; Zend's
-        // handler runs during the unwind, so lift the flag for this message
-        let saved = std::mem::replace(&mut vm.bailout, false);
-        match &vm.ext.session.error_prefix {
-            Some(_) => perr(vm, crate::vm::errors::E::WARNING, text),
-            None if vm.fatal_traces() => vm.error_at_bytes(
-                crate::vm::errors::E::WARNING,
-                format!("Unknown: {text}").as_bytes(),
-                ZStr::from("Unknown"),
-                0,
-            ),
-            None => {
-                let msg = format!("{}(): {text}", vm.current_function_name());
-                vm.error_at(
-                    crate::vm::errors::E::WARNING,
-                    &msg,
-                    ZStr::from("Unknown"),
-                    0,
-                );
-            }
-        }
-        vm.bailout |= saved;
+        warn_decode_failed(vm);
     }
     true
 }
@@ -1587,9 +1584,6 @@ fn files_write(vm: &mut Vm, key: &[u8], val: &[u8]) -> bool {
     if fd < 0 {
         return false;
     }
-    if val.len() < d.st_size {
-        unsafe { libc::ftruncate(fd, 0) };
-    }
     let n = unsafe { libc::pwrite(fd, val.as_ptr() as *const libc::c_void, val.len(), 0) };
     if n != val.len() as isize {
         if n == -1 {
@@ -1601,6 +1595,10 @@ fn files_write(vm: &mut Vm, key: &[u8], val: &[u8]) -> bool {
         }
         return false;
     }
+    if val.len() < d.st_size {
+        unsafe { libc::ftruncate(fd, val.len() as libc::off_t) };
+    }
+    d.st_size = val.len();
     true
 }
 

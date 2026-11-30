@@ -2286,7 +2286,9 @@ impl Vm<'_> {
 
     /// Echo raw bytes to the output layer.
     pub fn echo_bytes(&mut self, b: &[u8]) {
-        self.output_write(b);
+        if !crate::builtins::ffi::write_through_hook(self, b) {
+            self.output_write(b);
+        }
     }
 }
 

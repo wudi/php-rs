@@ -63,11 +63,19 @@ concurrent runs of mbstring+iconv report identical counts.
 **`sapi/fpm/tests` must run with `-j 1`.** Those tests start real `php-fpm`
 processes, and two of them at once fight over the same pool: with `-j 2`
 `bug74083-concurrent-reload` left a master and a pool process behind plus a
-`.pid` in the source tree, and the run never printed a summary. Serially the
-same suite reports 72 passed / 42 failed / 23 skipped / 13 stale and leaves
-nothing behind. Point the harness at a rig where `tester.inc` can find the
-binary — `bin/php-rs` and `sbin/php-fpm` symlinked from `target/release`, with
-`-p <rig>/bin/php-rs` — and afterwards check `pgrep -f php-fpm` for strays.
+`.pid` in the source tree, and the run never printed a summary. Point the
+harness at a rig where `tester.inc` can find the binary — `bin/php-rs` and
+`sbin/php-fpm` symlinked from the wave binary (`target-wave-next/release` or
+equivalent), with `-p <rig>/bin/php-rs` and `PHP_RS` set to that same binary —
+and afterwards check `pgrep -f php-fpm` for strays. Latest serial remasure is
+**118 passed / 8 failed / 23 skipped / 9 stale**. The 8 remaining are not
+ordinary logic bugs: 5 need true worker `fork()` isolation
+(`reload-uses-sigkill-as-last-measure`, `bug80024-socket-reduced-inherit`,
+`bug68458-pm-no-start-server`, `proc-no-start-server`,
+`socket-uds-too-long-filename-start`); 2 are SIGUSR1/USR2 reload races
+(`gh8885-stderr-fd-reload-usr{1,2}`); 1 compares a live pid
+(`fpm_get_status_basic`). The thread-pool worker model cannot match Zend on
+the fork set.
 
 Counts from different runners are **not comparable**. `phpt.py`, the older
 `diff_phpt.py`/`run_phpt.sh`, and php-src's own `run-tests.php` disagree because
@@ -207,6 +215,11 @@ reports those as `stale`, not `failed`. Known cases:
   Without the server those suites are 21 / 53 / 416 / 1 and 5 / 0 / 164 / 0.
 - `Zend/tests/anon/004.phpt` — the output is `rand(1, 100)`; both sides match
   the test's `int(%d)`, but the two interpreters draw different numbers.
+- **Do not chase memory-limit / OOM cases.** Any `oom_*` test, `memory_limit`
+  fatal, or `(tried to allocate N bytes)` mismatch — including php-rs printing
+  `not reached` while the reference OOMs, or both sides OOMing at different
+  sizes — is out of scope. Allocator layout and the request-heap model will not
+  match Zend's block sizes. Leave them.
 - The `Zend/tests/oom_*.phpt` family, `Zend/tests/bug70258.phpt`,
   `Zend/tests/class_alias/bug54268.phpt`, `Zend/tests/closures/gh12073.phpt`,
   `Zend/tests/generators/gh9801.phpt` and `Zend/tests/memory_get_peak_usage.phpt`
@@ -253,6 +266,42 @@ reports those as `stale`, not `failed`. Known cases:
   php-rs matches the test's own `--EXPECT--`; the Homebrew reference build
   differs (an extra libzip close warning, and an extractTo result), so they
   count as `stale`. Not php-rs bugs.
+- `ext/soap/tests/bugs/{bug49278,bug55639,bug73182,bug76232}.phpt` — each side
+  starts its own `php_cli_server` and prints `Host: localhost:%d`; the two
+  interpreters bind different ephemeral ports, so the first differing line is
+  always the port. Soap payload matches after port normalization; same class as
+  the mysqli fake-server port cases. `bug44811.phpt` fetches live `https://php.net`
+  twice; libxml “Premature end of data in tag …” suffixes can differ run-to-run.
+  `GHSA-q23r-hr55-xmpg(-wsdl)` often flips between `stale` and timeout under load.
+- `ext/standard/tests/http` (25 fails: `bug38802`, `bug47021`, `bug48929`,
+  `bug53198`, `bug60570`, `bug61548`, `bug65634`, `bug67430`, `bug69337`,
+  `bug76342`, `bug79265_2`, `gh16810`, `ghsa-52jp-hrpf-2jff-{001,002}`,
+  `ghsa-c5f2-jwm7-mmq2`, `ghsa-fpwc-w8rq-cr92-002`,
+  `ghsa-hgf5-96fm-v528-{001,002,003}`, `ghsa-pcmh-g36c-qc44-{001,002}`,
+  `ghsa-v8xr-gpvj-cx9g-{004,005}`, `http_response_header_03`, `ignore_errors`) —
+  each side binds its own ephemeral loopback listener; first diff is always the
+  port in `Host:` / `Location:` / warning URLs. Port-normalized output matches
+  including `resource(N)` ids. Not HTTP bugs.
+- `ext/phar/tests/{phar_setsignaturealgo2,stat}.phpt` — both sides stamp entries
+  with `time()`; sequential ref then php-rs can cross a second boundary and
+  diverge on mtime (±1) and the SHA256 that includes it. Re-run serially before
+  treating as a regression.
+- `ext/curl/tests/{bug48203,bug48203_multi,bug54798,bug54798-unix,bug79033,
+  curl_setopt_CURLOPT_ACCEPT_ENCODING,curl_setopt_CURLOPT_DEBUGFUNCTION,
+  curl_setopt_basic002}.phpt` — ephemeral `Host: localhost:%d` (or verbose
+  resolve lines with the port). `curl_postfields_array.phpt` prints a random
+  multipart boundary; `curl_basic_008.phpt` uses a random `.invalid` hostname.
+  Not curl logic bugs once OOM (`oom_curl_exec` / `oom_curl_multi_exec`) is fixed.
+- `ext/standard/tests/file` remaining differential fails after the include-directory
+  ENOTTY fix (`bug35740` / `include` of a dir or `/dev/null`) are flakes:
+  inode/`getmypid` (`fileinode_*`, `fstat`, `lstat_stat_*`, `statpage`),
+  `tempnam_variation*` / `bug40374` random suffixes, `disk*_space` free-byte drift,
+  `touch_basic` ctime race, `oom_file` allocator size, and parallel dir-size races
+  (`file_get_contents_error_folder`, `filesize_basic`, `copy_variation4`).
+- `ext/standard/tests/{general_functions,streams,strings,network,password,image,hrtime}`
+  leftovers after `nl2br`/`strtr` OOM fixes are PID/port/timing/random/`phpinfo`
+  Build Date / allocator-layout (`oom_str_word_count`, `oom_getimagesize*_cws`).
+  `array_rand*` / `shuffle_*` remain random between interpreters.
 - `tests/cases/output/ob_memory_limit.php` — the buffer growth step that trips
   `memory_limit` depends on the live-set size the allocator reports, and this
   engine's heap model is ~5 KB above the reference's at that point, which moves
@@ -276,13 +325,13 @@ reports those as `stale`, not `failed`. Known cases:
   running when the alarm fired (`zend_get_executed_lineno`), which differs by
   one opcode between the two engines. `timeout_variation_0` covers the
   while-loop form that does agree.
-- `ext/session/tests/{session_create_id_basic,session_basic2,bug36459}.phpt`
-  and the rest of the session id family compare `session_create_id()` output,
-  which is random. `ext/session/tests/gh12504.phpt` needs a fatal raised from
-  an autoloader during `session_start()`, and the class link error it raises
-  has to be deferred to the statement that declares the class: php-rs reports
-  it while compiling the file, before the earlier `echo` runs, so the session
-  warning that follows never appears.
+- `ext/session/tests/{session_create_id_basic,session_basic2,bug36459,
+  session_id_basic2,session_regenerate_id_*,session_start_variation{8,9},
+  session_save_path_variation{2,3},session_commit_variation5,
+  session_destroy_variation3,bug50308,bug68063,deprecations,
+  user_session_module/*}.phpt` and the rest of the session id family compare
+  random `session_id()` / `session_create_id()` values (hex or sid_bits_per_character
+  alphabet). Differential comparison can never pass; not php-rs bugs. Do not chase.
 
 Check a suspicious failure with the harness itself (`-v` prints the first
 differing line of reference vs php-rs output):

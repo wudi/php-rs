@@ -27,6 +27,10 @@ pub enum Mode {
     Lint,
     Highlight,
     Strip,
+    /// `--rf` / `--rc` / `--re` / `--rz` / `--ri`
+    Reflect,
+    /// `--ini` and `--ini=diff`
+    Ini,
 }
 
 /// What the option scan decided: the mode, and the inputs that mode runs.
@@ -42,6 +46,8 @@ pub struct Scan {
     /// `-d name=value` in command-line order.
     pub ini: Vec<(String, String)>,
     pub hide: bool,
+    /// Argument of a reflection or `--ini` mode (`--ini=diff` stores `diff`).
+    pub query: Option<String>,
     /// The reference's mode-conflict message, reported on stdout with exit 1.
     pub param_error: Option<&'static str>,
 }
@@ -165,6 +171,37 @@ impl Scan {
                 self.mode = Mode::Strip;
             }
             'H' => self.hide = true,
+            // `--ri` (php_cli.c case 14). It replaces the mode and does not conflict.
+            'M' => {
+                self.mode = Mode::Reflect;
+                self.query = Some(format!("ri:{}", arg.unwrap_or_default()));
+            }
+            '\u{10}' => {
+                self.mode = Mode::Reflect;
+                self.query = Some(format!("rf:{}", arg.unwrap_or_default()));
+            }
+            '\u{11}' => {
+                self.mode = Mode::Reflect;
+                self.query = Some(format!("rc:{}", arg.unwrap_or_default()));
+            }
+            '\u{12}' => {
+                self.mode = Mode::Reflect;
+                self.query = Some(format!("re:{}", arg.unwrap_or_default()));
+            }
+            '\u{13}' => {
+                self.mode = Mode::Reflect;
+                self.query = Some(format!("rz:{}", arg.unwrap_or_default()));
+            }
+            // `--ini` takes an optional argument only when attached (`--ini=diff`).
+            '\u{15}' => {
+                let value = arg.unwrap_or_default();
+                if value.is_empty() || value == "diff" {
+                    self.mode = Mode::Ini;
+                    self.query = Some(value);
+                } else {
+                    self.param_error = Some("Unknown argument for --ini");
+                }
+            }
             // 'C'/'q'/'e' are accepted and ignored, as in the reference
             _ => {}
         }
@@ -299,7 +336,6 @@ pub fn lint(path: Option<&str>, ini: &[(String, String)]) -> ExitCode {
 /// (the line, newline stripped) and `$argi` (its 1-based number) set.
 /// `-E` runs even after the loop stopped on a fatal error or a non-zero exit.
 pub fn run_stdin(s: &Scan, args: &[String]) -> ExitCode {
-    use std::io::BufRead;
     // php_cli.c:900: `-F <file>` names the program too (`php_self`)
     let self_name = s
         .script_file
@@ -319,16 +355,29 @@ pub fn run_stdin(s: &Scan, args: &[String]) -> ExitCode {
         vm.repl_eval_named(code.as_bytes(), b"Command line begin code");
         finish_iteration(&mut vm);
     }
-    let stdin = std::io::stdin();
     let mut n = 0i64;
-    for line in stdin.lock().split(b'\n') {
-        let Ok(line) = line else { break };
+    loop {
         if vm.exit_status != 0 {
+            break;
+        }
+        // Drop the stdin lock before the script runs. `-F` code may
+        // `fread(STDIN)`, and `Stdin` is one process-wide buffer: holding the
+        // lock across `repl_eval` deadlocks that read (010.phpt).
+        let mut text = Vec::new();
+        let read = {
+            let mut stdin = std::io::stdin().lock();
+            use std::io::BufRead as _;
+            stdin.read_until(b'\n', &mut text)
+        };
+        let Ok(nread) = read else { break };
+        if nread == 0 {
             break;
         }
         n += 1;
         // the reference strips trailing \n and \r
-        let mut text = line;
+        if text.last() == Some(&b'\n') {
+            text.pop();
+        }
         while text.last().is_some_and(|&b| b == b'\r') {
             text.pop();
         }

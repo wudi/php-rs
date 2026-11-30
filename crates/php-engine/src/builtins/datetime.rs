@@ -241,7 +241,7 @@ impl TzRef {
             abbr: cstr_bytes(t.tz_abbr),
         }
     }
-    /// The name `DateTimeZone::getName()` / `e` report.
+    /// The name `DateTimeZone::getName()` and `var_dump` report.
     fn name(&self) -> Vec<u8> {
         match self.kind {
             tl::TIMELIB_ZONETYPE_ID => {
@@ -252,12 +252,27 @@ impl TzRef {
                 }
             }
             tl::TIMELIB_ZONETYPE_ABBR => self.abbr.clone(),
-            _ => offset_name(self.offset),
+            _ => date_create_tz_offset_str(self.offset),
         }
     }
 }
 
-/// `date_create_tz_offset_str`: `+05:00` / `+05:00:01`.
+/// `date_create_tz_offset_str` in the pinned php-src. `snprintf` writes into
+/// `sizeof("+05:00")` or `sizeof("+05:00:01")` and the zend_string length is
+/// the untruncated return value, so a 100-hour offset is `"+100:3\0"`.
+/// Format `e` uses a 97-byte buffer and keeps the full text (`offset_name`).
+fn date_create_tz_offset_str(offset: i64) -> Vec<u8> {
+    let full = offset_name(offset);
+    let size = if offset % 60 == 0 { 7 } else { 10 };
+    if full.len() < size {
+        return full;
+    }
+    let mut out = full[..size - 1].to_vec();
+    out.push(0);
+    out
+}
+
+/// Full offset text (`+05:00` / `+05:00:01`), as `date_format`'s `e` prints it.
 fn offset_name(offset: i64) -> Vec<u8> {
     let secs = offset % 60;
     let sign = if offset < 0 { '-' } else { '+' };

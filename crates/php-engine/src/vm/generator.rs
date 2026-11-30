@@ -1134,6 +1134,16 @@ impl Vm<'_> {
 
     /// Iterate any Traversable, calling `f(vm, key, value)`; stop when it returns false.
     pub fn iterate_object(&mut self, o: &ZObj, f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool) {
+        self.iterate_object_with_key(o, |_| true, f);
+    }
+
+    /// A consumer may need the current value without calling a user-defined `key()`.
+    pub(crate) fn iterate_object_with_key(
+        &mut self,
+        o: &ZObj,
+        wants_key: impl Fn(&Zval) -> bool,
+        f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool,
+    ) {
         let Some(it) = self.get_iterator(o) else {
             return;
         };
@@ -1191,9 +1201,12 @@ impl Vm<'_> {
             if self.exception.is_some() {
                 return;
             }
-            let k = self
-                .call_traversable_method(&it, b"key")
-                .unwrap_or(Zval::Null);
+            let k = if wants_key(&v) {
+                self.call_traversable_method(&it, b"key")
+                    .unwrap_or(Zval::Null)
+            } else {
+                Zval::Null
+            };
             if self.exception.is_some() {
                 return;
             }

@@ -1039,6 +1039,11 @@ struct Parser<'a, 'b, 'stack> {
     section_key: Option<Key>,
     /// `process_sections`
     sections: bool,
+    /// `php_ini_parser_cb`: PATH/HOST sections divert their entries out of the
+    /// global hash. CLI never applies those sections, so the diverted entries
+    /// are dropped.
+    sapi_sections: bool,
+    skip_entries: bool,
     root: ZArray,
     extensions: Option<Vec<Vec<u8>>>,
     peeked: Option<PE>,
@@ -1356,8 +1361,14 @@ impl<'a, 'b, 'stack> Parser<'a, 'b, 'stack> {
 
     /// `php_ini_parser_cb_with_sections` (ZEND_INI_PARSER_SECTION). Without
     /// `process_sections` the header is a no-op and its entries stay at the
-    /// top level (`php_simple_ini_parser_cb`).
+    /// top level (`php_simple_ini_parser_cb`). The SAPI loader
+    /// (`php_ini_parser_cb`) instead diverts a PATH/HOST section with a
+    /// non-empty key and leaves `active_ini_hash` there for every later entry.
     fn begin_section(&mut self, name: V) {
+        if self.sapi_sections {
+            self.note_sapi_section(&name.s);
+            return;
+        }
         if !self.sections {
             return;
         }
@@ -1366,8 +1377,39 @@ impl<'a, 'b, 'stack> Parser<'a, 'b, 'stack> {
         self.section_key = Some(k);
     }
 
+    /// A PATH/HOST header whose key survives the same trim as `php_ini.c`.
+    /// A later non-special header does not restore the global hash.
+    fn note_sapi_section(&mut self, name: &[u8]) {
+        let prefix = if name.len() >= 4 && name[..4].eq_ignore_ascii_case(b"PATH") {
+            Some(4)
+        } else if name.len() >= 4 && name[..4].eq_ignore_ascii_case(b"HOST") {
+            Some(4)
+        } else {
+            None
+        };
+        let Some(prefix) = prefix else {
+            return;
+        };
+        let mut key = &name[prefix..];
+        while key.last().is_some_and(|&c| c == b'/' || c == b'\\') {
+            key = &key[..key.len() - 1];
+        }
+        while key
+            .first()
+            .is_some_and(|&c| c == b'=' || c == b' ' || c == b'\t')
+        {
+            key = &key[1..];
+        }
+        if !key.is_empty() {
+            self.skip_entries = true;
+        }
+    }
+
     /// `ZEND_INI_PARSER_ENTRY`
     fn entry(&mut self, name: Vec<u8>, v: V) {
+        if self.skip_entries {
+            return;
+        }
         let val = self.zval(v);
         if name.eq_ignore_ascii_case(b"extension") {
             if let (Some(extensions), Zval::Str(value)) = (&mut self.extensions, &val) {
@@ -1379,6 +1421,9 @@ impl<'a, 'b, 'stack> Parser<'a, 'b, 'stack> {
 
     /// `ZEND_INI_PARSER_POP_ENTRY`
     fn pop_entry(&mut self, name: Vec<u8>, off: V, v: V) {
+        if self.skip_entries {
+            return;
+        }
         let val = self.zval(v);
         let key = if name.len() > 1 && name[0] == b'0' {
             Key::Str(ZStr::from_slice(&name))
@@ -1459,7 +1504,13 @@ pub fn parse(
     mode: i64,
     filename: Option<&str>,
 ) -> Option<ZArray> {
-    parse_impl(vm, src, sections, mode, filename, false).map(|(root, _)| root)
+    parse_impl(vm, src, sections, mode, filename, false, false).map(|(root, _)| root)
+}
+
+/// The main `php.ini` loader (`php_ini_parser_cb`): entries under a PATH or
+/// HOST section stay out of the global hash. CLI does not apply those sections.
+pub fn parse_sapi(vm: &mut Vm, src: &[u8], filename: Option<&str>) -> Option<ZArray> {
+    parse_impl(vm, src, false, NORMAL, filename, false, true).map(|(root, _)| root)
 }
 
 /// Startup parser events preserve repeated extension= entries. PHP's public
@@ -1469,7 +1520,7 @@ pub fn parse_startup(
     src: &[u8],
     filename: Option<&str>,
 ) -> Option<(ZArray, Vec<Vec<u8>>)> {
-    parse_impl(vm, src, false, NORMAL, filename, true)
+    parse_impl(vm, src, false, NORMAL, filename, true, true)
 }
 
 fn parse_impl(
@@ -1479,6 +1530,7 @@ fn parse_impl(
     mode: i64,
     filename: Option<&str>,
     extensions: bool,
+    sapi_sections: bool,
 ) -> Option<(ZArray, Vec<Vec<u8>>)> {
     if !matches!(mode, NORMAL | RAW | TYPED) {
         vm.warn("Invalid scanner mode");
@@ -1490,6 +1542,8 @@ fn parse_impl(
         mode,
         section_key: None,
         sections,
+        sapi_sections,
+        skip_entries: false,
         root: ZArray::new(),
         extensions: extensions.then(Vec::new),
         peeked: None,

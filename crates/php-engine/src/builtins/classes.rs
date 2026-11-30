@@ -39,6 +39,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::classobj::OVERRIDE,
     &super::classobj::DEPRECATED,
     &super::classobj::NODISCARD,
+    &super::dba::CONNECTION,
     &super::fiber::FIBER,
     &super::fiber::FIBER_ERROR,
     &super::spl_array::ARRAY_OBJECT,
@@ -133,7 +134,27 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::gmp::GMP,
     &super::ffi::FFI,
     &super::ffi::CTYPE,
+    #[cfg(feature = "ext-soap")]
+    &super::soap::SOAP_FAULT,
+    #[cfg(feature = "ext-soap")]
+    &super::soap::SOAP_CLIENT,
+    #[cfg(feature = "ext-soap")]
+    &super::soap::SOAP_SERVER,
+    #[cfg(feature = "ext-soap")]
+    &super::soap::SOAP_HEADER,
+    #[cfg(feature = "ext-soap")]
+    &super::soap::SOAP_PARAM,
+    #[cfg(feature = "ext-soap")]
+    &super::soap::SOAP_VAR,
+    #[cfg(feature = "ext-tidy")]
+    &super::tidy::TIDY,
+    #[cfg(feature = "ext-tidy")]
+    &super::tidy::NODE,
     &super::session::SESSION_HANDLER,
+    &super::shmop::SHMOP,
+    &super::sysvmsg::QUEUE,
+    &super::sysvsem::SEMAPHORE,
+    &super::sysvshm::SHARED_MEMORY,
     #[cfg(feature = "ext-zip")]
     &super::zip::ZIP_ARCHIVE,
     &super::ftp::CONNECTION,
@@ -163,6 +184,8 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::pdo_dblib::PDO_DBLIB,
     #[cfg(feature = "ext-pdo-pgsql")]
     &super::pdo_pgsql::PDO_PGSQL,
+    #[cfg(feature = "ext-pdo-odbc")]
+    &super::pdo_odbc::PDO_ODBC,
     #[cfg(feature = "ext-mysqli")]
     &super::mysqli::MYSQLI,
     #[cfg(feature = "ext-mysqli")]
@@ -193,6 +216,10 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::pgsql::PG_SQL_RESULT,
     #[cfg(feature = "ext-pgsql")]
     &super::pgsql::PG_SQL_LOB,
+    #[cfg(feature = "ext-odbc")]
+    &super::odbc::ODBC_CONNECTION,
+    #[cfg(feature = "ext-odbc")]
+    &super::odbc::ODBC_RESULT,
     #[cfg(feature = "ext-dom")]
     &super::dom::registry::DOM_NODE,
     #[cfg(feature = "ext-dom")]
@@ -297,6 +324,8 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::ldap::RESULT,
     #[cfg(feature = "ext-ldap")]
     &super::ldap::RESULT_ENTRY,
+    #[cfg(feature = "ext-snmp")]
+    &super::snmp::SNMP_CLASS,
 ];
 
 fn registry() -> &'static [&'static BuiltinClass] {
@@ -535,6 +564,9 @@ pub(crate) fn inherited_methods(
 
 /// Compile and declare a builtin class from its stub.
 pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
+    // Internal class entries are persistent in Zend (registered in MINIT), so
+    // their lazy materialization here must not show up in memory_get_usage().
+    let _persistent = crate::mem::pause();
     if let Some(definition) = vm.extension_registry().class_definition(lc) {
         let mut declaration = crate::extension::declarations::compile_class(definition)
             .expect("registry validated native class declaration");
@@ -736,6 +768,10 @@ pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Opt
     if let Some(v) = super::datetime::read_property(vm, o, _name) {
         return Some(v);
     }
+    #[cfg(feature = "ext-snmp")]
+    if let Some(v) = super::snmp::read_property(vm, o, _name) {
+        return Some(v);
+    }
     if let Some(v) = super::spl_array::read_property(vm, o, _name, _is) {
         return Some(v);
     }
@@ -766,11 +802,15 @@ pub(crate) fn property_location_hook(
             }
         });
     }
-    #[cfg(feature = "ext-libxml")]
-    let (vm, name, mode) = (_vm, _name, _mode);
     if !o.ce().has_internal_handlers {
         return None;
     }
+    #[cfg(feature = "ext-snmp")]
+    if let Some(loc) = super::snmp::property_location(_vm, o, _name, _mode) {
+        return Some(loc);
+    }
+    #[cfg(feature = "ext-libxml")]
+    let (vm, name, mode) = (_vm, _name, _mode);
     #[cfg(feature = "ext-libxml")]
     if let Some(l) = super::simplexml::properties::property_location(vm, o, name, mode) {
         return Some(l);
@@ -791,7 +831,10 @@ pub(crate) fn property_location_hook(
         return super::xsl::property_location(vm, o, name, mode);
     }
     #[cfg(not(feature = "ext-xsl"))]
-    None
+    {
+        let _ = (_vm, o, _name, _mode);
+        None
+    }
 }
 
 /// `get_property_ptr_ptr`: `None` = the default slot/dynamic location.
@@ -867,6 +910,10 @@ pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Op
         return Some(None);
     }
     if let Some(r) = super::datetime::write_property(vm, o, _name, _v) {
+        return Some(r);
+    }
+    #[cfg(feature = "ext-snmp")]
+    if let Some(r) = super::snmp::write_property(vm, o, _name, _v) {
         return Some(r);
     }
     if super::spl_array::write_property(vm, o, _name, _v).is_some() {
@@ -953,6 +1000,10 @@ pub fn property_exists_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<bool> 
     if super::zip::has_property(vm, o, name, false) == Some(true) {
         return Some(true);
     }
+    #[cfg(feature = "ext-snmp")]
+    if super::snmp::has_property(vm, o, name, false) == Some(true) {
+        return Some(true);
+    }
     if super::datetime::read_property(vm, o, name).is_some() {
         return Some(true);
     }
@@ -983,6 +1034,10 @@ pub fn isset_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _empty: bool) ->
     // read fails (a closed link, an unfetched result)
     #[cfg(feature = "ext-mysqli")]
     if let Some(r) = super::mysqli::has_property(vm, o, _name, _empty) {
+        return Some(r);
+    }
+    #[cfg(feature = "ext-snmp")]
+    if let Some(r) = super::snmp::has_property(vm, o, _name, _empty) {
         return Some(r);
     }
     if let Some(r) = super::bcmath::number_isset_property(vm, o, _name, _empty) {
@@ -1034,6 +1089,17 @@ pub enum NumWant {
 
 pub fn object_cast_number(vm: &mut Vm, o: &ZObj, want: NumWant) -> Option<Zval> {
     let lc = o.ce().lcname.as_bytes();
+    #[cfg(feature = "ext-tidy")]
+    if super::tidy::is_document(o) {
+        return Some(match want {
+            NumWant::Long | NumWant::Number => Zval::Long(0),
+            NumWant::Double => Zval::Double(0.0),
+            NumWant::Bool => Zval::Bool(true),
+        });
+    }
+    if lc == b"dba\\connection" && want == NumWant::Long {
+        return Some(Zval::Long(o.handle() as i64));
+    }
     // curl_cast_object: IS_LONG is the object handle
     #[cfg(feature = "ext-curl")]
     if want == NumWant::Long
@@ -1219,9 +1285,15 @@ pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
             if x.ce().lcname.as_bytes() == b"closure" {
                 return Some(closure_compare(x, y));
             }
-            // zend_objects_not_comparable: Socket / AddressInfo / PDO objects
+            // zend_objects_not_comparable: Socket / AddressInfo / PDO / SysV objects
             let lc = x.ce().lcname.as_bytes();
-            if lc == b"socket" || lc == b"addressinfo" || super::pdo::not_comparable(x) {
+            if lc == b"socket"
+                || lc == b"addressinfo"
+                || lc == b"sysvmessagequeue"
+                || lc == b"sysvsemaphore"
+                || lc == b"sysvsharedmemory"
+                || super::pdo::not_comparable(x)
+            {
                 return Some(1);
             }
             // spl_object_storage_compare_objects: only the exact class
@@ -1276,6 +1348,12 @@ pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
     if let Some(value) = super::ffi::object_cast_string(_vm, _o) {
         return Some(value);
     }
+    #[cfg(feature = "ext-tidy")]
+    if super::tidy::is_document(_o)
+        && let Some(value) = super::tidy::cast_string(_vm, _o)
+    {
+        return Some(Some(value));
+    }
     // sxe_object_cast: `zend_std_cast_object_tostring` first, so a subclass's
     // own `__toString` wins over the element text
     #[cfg(feature = "ext-libxml")]
@@ -1297,6 +1375,10 @@ pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
 }
 
 pub fn has_string_cast(o: &ZObj) -> bool {
+    #[cfg(feature = "ext-tidy")]
+    if super::tidy::is_document(o) {
+        return true;
+    }
     let lc = o.ce().lcname.as_bytes();
     lc == b"gmp" || lc == b"simplexmlelement" || lc == b"simplexmliterator"
 }
@@ -1372,6 +1454,10 @@ pub fn object_properties_hook(
     // through to `zend_std_get_properties_for` (declared + dynamic slots).
     #[cfg(feature = "ext-mysqli")]
     if for_debug && let Some(a) = super::mysqli::object_properties(vm, o) {
+        return Some(a);
+    }
+    #[cfg(feature = "ext-snmp")]
+    if let Some(a) = super::snmp::object_properties(vm, o) {
         return Some(a);
     }
     if let Some(a) = super::bcmath::number_properties(vm, o, for_debug) {
@@ -1888,6 +1974,9 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
 }
 
 pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    if o.ce().lcname.as_bytes() == b"ffi\\cdata" {
+        return super::ffi::clone_cdata(vm, o);
+    }
     if let Some(definition) = o.ce().builtin.and_then(|handlers| {
         vm.extension_registry()
             .class_definition(handlers.name.as_bytes())
@@ -1921,6 +2010,10 @@ pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
     }
     #[cfg(feature = "ext-curl")]
     if let Some(e) = super::curl::clone_data(vm, o) {
+        return Some(e);
+    }
+    #[cfg(feature = "ext-soap")]
+    if let Some(e) = super::soap::clone_client_transport(o) {
         return Some(e);
     }
     #[cfg(feature = "ext-libxml")]

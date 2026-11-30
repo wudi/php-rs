@@ -1271,8 +1271,11 @@ impl<'a> Parser<'a> {
             (st.max_depth, st.cur_depth)
         };
         if max > 0 && cur >= max {
+            // php_error_docref uses the active function name (Phar::getMetadata,
+            // unserialize, …), not a hard-coded "unserialize()".
+            let who = active_function_name(vm);
             vm.warn(format!(
-                "unserialize(): Maximum depth of {max} exceeded. The depth limit can be changed using the max_depth unserialize() option or the unserialize_max_depth ini setting"
+                "{who}(): Maximum depth of {max} exceeded. The depth limit can be changed using the max_depth unserialize() option or the unserialize_max_depth ini setting"
             ));
             return false;
         }
@@ -1971,11 +1974,21 @@ impl<'a> Parser<'a> {
                     Zval::Long(i) => ZStr::from(i.to_string()),
                     _ => return false,
                 };
-                // php_zip_get_properties re-inserts the handler's value on
-                // every access, so a serialized value never sticks and is not
-                // type-checked either (var_unserializer.re:825)
+                // php_zip_get_properties / php_snmp_get_properties re-insert
+                // the handler's value on every access, so a serialized value
+                // never sticks and is not type-checked either
+                // (var_unserializer.re:825). Still unserialize into a scratch
+                // cell so nested `R:` refs stay alive (bug72479).
                 #[cfg(feature = "ext-zip")]
                 if super::zip::is_handler_prop(o, &key) {
+                    let cell = self.new_cell(Zval::Null);
+                    if !self.unser(vm, p, &cell) {
+                        return false;
+                    }
+                    continue;
+                }
+                #[cfg(feature = "ext-snmp")]
+                if super::snmp::is_handler_prop_key(o, &key) {
                     let cell = self.new_cell(Zval::Null);
                     if !self.unser(vm, p, &cell) {
                         return false;
@@ -2067,6 +2080,16 @@ impl<'a> Parser<'a> {
                     return false;
                 }
                 if let Some(info) = typed {
+                    // SNMP handlers are re-read from native state. The payload
+                    // still has to land so an `R:` inside it stays alive
+                    // (bug72479); the typed-bool check would reject that array.
+                    #[cfg(feature = "ext-snmp")]
+                    if super::snmp::is_handler_prop_key(o, &key) {
+                        if !self.sep_ok(p, elements) {
+                            return false;
+                        }
+                        continue;
+                    }
                     if !self.verify_typed(vm, &info, &cell) {
                         o.props.borrow_mut()[info.slot as usize] = Zval::Undef;
                         return false;

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://schemas.xmlsoap.org/wsdl/"
+             xmlns:binding="urn:inventory:binding"
+             xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+             targetNamespace="urn:inventory:service">
+  <import namespace="urn:inventory:binding" location="definitions/binding.wsdl"/>
+  <service name="Inventory"><port name="InventoryPort" binding="binding:Inventory">
+    <soap:address location="http://localhost/inventory"/>
+  </port></service>
+</definitions>

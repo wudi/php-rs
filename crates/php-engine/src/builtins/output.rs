@@ -23,6 +23,23 @@ fn ob_start(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         None
     };
+    #[cfg(feature = "ext-tidy")]
+    if vm.extension_registry().find(b"tidy").is_some()
+        && matches!(cb.as_ref(), Some(Zval::Str(name)) if name.as_bytes().eq_ignore_ascii_case(b"ob_tidyhandler"))
+    {
+        if to_long(&arg(args, 1)).max(0) != 0 {
+            vm.warn("ob_start(): Cannot use a chunk size for ob_tidyhandler");
+            vm.notice("ob_start(): Failed to create buffer");
+            return Zval::Bool(false);
+        }
+        let flags = if has_arg(args, 2) {
+            to_long(&arg(args, 2))
+        } else {
+            112
+        };
+        super::tidy::start_output(vm, flags);
+        return Zval::Bool(true);
+    }
     let mut name = ZStr::from("default output handler");
     // ob_iconv_handler is an internal handler alias, not a callable
     let internal_iconv = matches!(cb.as_ref(), Some(Zval::Str(s))
@@ -266,6 +283,11 @@ fn ob_flush(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 
 fn flush(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     use std::io::Write;
+    // `sapi_cgibin_flush` calls `sapi_send_headers` before flushing, so
+    // `headers_sent()` is true even when the buffer is empty (GH-12385).
+    if vm.sapi_name == "fpm-fcgi" {
+        vm.send_headers();
+    }
     let _ = vm.out.flush();
     Zval::Null
 }

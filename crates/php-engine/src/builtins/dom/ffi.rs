@@ -389,6 +389,7 @@ unsafe extern "C" {
     pub fn xmlGetLineNo(node: *const xmlNode) -> c_long;
     pub fn xmlIsBlankNode(node: *const xmlNode) -> c_int;
     pub fn xmlBufferCreate() -> *mut xmlBuffer;
+    pub fn xmlBufferAdd(buf: *mut xmlBuffer, data: *const xmlChar, len: c_int) -> c_int;
     pub fn xmlBufferFree(buf: *mut xmlBuffer);
     pub fn xmlBufferContent(buf: *const xmlBuffer) -> *const xmlChar;
     pub fn xmlBufferLength(buf: *const xmlBuffer) -> c_int;
@@ -480,6 +481,16 @@ unsafe extern "C" {
     pub fn xmlFindCharEncodingHandler(name: *const c_char) -> *mut c_void;
     pub fn xmlSwitchToEncoding(ctxt: *mut xmlParserCtxt, handler: *mut c_void) -> c_int;
     pub fn xmlCharEncCloseFunc(handler: *mut c_void) -> c_int;
+    pub fn xmlCharEncInFunc(
+        handler: *mut c_void,
+        out: *mut xmlBuffer,
+        input: *mut xmlBuffer,
+    ) -> c_int;
+    pub fn xmlCharEncOutFunc(
+        handler: *mut c_void,
+        out: *mut xmlBuffer,
+        input: *mut xmlBuffer,
+    ) -> c_int;
     pub fn xmlCanonicPath(path: *const xmlChar) -> *mut xmlChar;
     pub fn htmlNewDoc(uri: *const xmlChar, external_id: *const xmlChar) -> xmlDocPtr;
     pub fn htmlCtxtUseOptions(ctxt: xmlParserCtxtPtr, options: c_int) -> c_int;
@@ -759,11 +770,13 @@ unsafe extern "C" {
         error_count: *mut usize,
         lines: *mut *mut PhpDomHtmlNodeLine,
         line_count: *mut usize,
+        document: *mut *mut c_void,
     ) -> c_int;
     pub fn php_dom_shim_html_diagnostics_free(
         errors: *mut PhpDomHtmlError,
         lines: *mut PhpDomHtmlNodeLine,
     );
+    pub fn php_dom_shim_html_document_destroy(document: *mut c_void);
     pub fn php_dom_shim_node_set_source_line(node: xmlNodePtr, line: usize);
 
     // ---- the shim (third_party/dom/dom_compat.c) ----
@@ -1163,6 +1176,7 @@ unsafe extern "C" {
         system_id: *const xmlChar,
     ) -> xmlNodePtr;
     pub fn php_dom_shim_free_notation(node: xmlNodePtr);
+    pub fn php_dom_shim_unlink_entity_decl(entity: xmlEntityPtr);
     pub fn php_dom_shim_free_entity(node: xmlNodePtr);
     pub fn php_dom_shim_dtd_unlink_entities(dtd: xmlDtdPtr);
     pub fn php_dom_shim_sync_entity_ref(reference: xmlNodePtr) -> xmlNodePtr;

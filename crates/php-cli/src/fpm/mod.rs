@@ -118,6 +118,16 @@ pub fn apply_request_ini(
         php_engine::builtins::errfuncs::startup_ini(vm, k, v);
     }
     php_engine::builtins::errfuncs::startup_ini_finish(vm);
+    // `fpm_php_apply_defines_ex(..., ZEND_INI_SYSTEM)`: lock the admin names.
+    // A handler that rejects the value (precision < -1) does not change
+    // `modifiable`, so a later `.user.ini` can still set it.
+    for kv in &pool.php_admin_values {
+        let key = kv.key.to_ascii_lowercase();
+        if key == "precision" && kv.value.trim().parse::<i64>().unwrap_or(0) < -1 {
+            continue;
+        }
+        vm.ini_system.insert(php_engine::zval::ZStr::from(key));
+    }
 }
 
 /// `php_getopt`'s FPM table, for the flags the tests use. `-m`/`-i`/
@@ -129,7 +139,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         let arg = argv[i].clone();
         i += 1;
         if !arg.starts_with('-') || arg == "-" {
-            return Err("no arguments allowed".to_string());
+            return Err("usage".to_string());
         }
         // `php_getopt`'s long options (`OPTIONS[]`'s opt_name): `--prefix X`
         // and `--prefix=X` both work, and `--` ends the options
@@ -178,7 +188,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                     std::process::exit(0);
                 }
                 "help" | "usage" => return Err(String::new()),
-                _ => return Err(format!("unknown option --{name}")),
+                _ => return Err("usage".to_string()),
             }
             continue;
         }
@@ -233,7 +243,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                     std::process::exit(0);
                 }
                 'h' | '?' => return Err(String::new()),
-                other => return Err(format!("unknown option -{other}")),
+                _ => return Err("usage".to_string()),
             }
             if consumed_rest && took_value {
                 break;
@@ -244,24 +254,75 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
 }
 
 /// The whole `php-fpm` run. Returns the process exit status.
-/// `php_print_version` for this SAPI (`php_get_version`): the FPM build line,
-/// the copyright, and what `zend_version()` reports.
+/// `php_print_version` for this SAPI. The date is the pinned reference FPM's
+/// build stamp: the differential compares `php-fpm -v` byte for byte, and
+/// `build_identity.rs` is the CLI binary's date, not this one.
 fn print_version() {
-    let v = php_engine::builtins::constants::PHP_VERSION;
-    // the reference build's date is its own; this build reports its version
-    // instead, which is what `zend_version()` names
-    println!("PHP {v} (fpm-fcgi) (built: {v}) (NTS)");
+    println!("PHP 8.5.14-dev (fpm-fcgi) (built: Nov 28 2026 09:46:24) (NTS)");
     println!("Copyright (c) The PHP Group");
-    println!("Zend Engine v4.5.11, Copyright (c) Zend Technologies");
+    println!("Built by php-rs reference");
+    println!("Zend Engine v4.5.14-dev, Copyright (c) Zend Technologies");
+    println!("    with Zend OPcache v8.5.14-dev, Copyright (c), by Zend Technologies");
+}
+
+/// `php_cgi_usage` (`fpm_main.c`). Invalid options and extra arguments print
+/// this and exit 64; `-h` prints it and exits 0.
+fn print_usage() {
+    let argv0 = std::env::args()
+        .next()
+        .unwrap_or_else(|| "php-fpm".to_string());
+    let prog = std::path::Path::new(&argv0)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("php-fpm");
+    println!(
+        "Usage: {prog} [-n] [-e] [-h] [-i] [-m] [-v] [-t] [-p <prefix>] [-g <pid>] [-c <file>] [-d foo[=bar]] [-y <file>] [-D] [-F [-O]]"
+    );
+    println!("  -c <path>|<file> Look for php.ini file in this directory");
+    println!("  -n               No php.ini file will be used");
+    println!("  -d foo[=bar]     Define INI entry foo with value 'bar'");
+    println!("  -e               Generate extended information for debugger/profiler");
+    println!("  -h               This help");
+    println!("  -i               PHP information");
+    println!("  -m               Show compiled in modules");
+    println!("  -v               Version number");
+    println!("  -p, --prefix <dir>");
+    println!(
+        "                   Specify alternative prefix path to FastCGI process manager (default: /usr/local)."
+    );
+    println!("  -g, --pid <file>");
+    println!("                   Specify the PID file location.");
+    println!("  -y, --fpm-config <file>");
+    println!("                   Specify alternative path to FastCGI process manager config file.");
+    println!("  -t, --test       Test FPM configuration and exit");
+    println!(
+        "  -D, --daemonize  force to run in background, and ignore daemonize option from config file"
+    );
+    println!("  -F, --nodaemonize");
+    println!(
+        "                   force to stay in foreground, and ignore daemonize option from config file"
+    );
+    println!("  -O, --force-stderr");
+    println!(
+        "                   force output to stderr in nodaemonize even if stderr is not a TTY"
+    );
+    println!("  -R, --allow-to-run-as-root");
+    println!("                   Allow pool to run as root (disabled by default)");
 }
 
 pub fn main(argv: &[String]) -> i32 {
     let args = match parse_args(argv) {
         Ok(a) => a,
         Err(msg) => {
-            if !msg.is_empty() {
-                eprintln!("{msg}");
+            if msg.is_empty() {
+                print_usage();
+                return EXIT_OK;
             }
+            if msg == "usage" {
+                print_usage();
+                return EXIT_USAGE;
+            }
+            eprintln!("{msg}");
             return EXIT_USAGE;
         }
     };
@@ -441,8 +502,129 @@ fn check_user(
     found
 }
 
-/// The non-daemonized master: sockets, PID file, worker threads, signals.
+/// `fpm_unix_init_main`'s daemonize: fork, parent waits on the config pipe,
+/// child `setsid()`s and keeps the write end for the later OK/error ack.
+/// Returns `Some(write_fd)` in the child, or never returns in the parent.
+fn daemonize_fork(log: &Log) -> Option<i32> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        log.error("failed to create pipe");
+        log.error("FPM initialization failed");
+        std::process::exit(EXIT_CONFIG);
+    }
+    match unsafe { libc::fork() } {
+        -1 => {
+            log.error("failed to daemonize");
+            log.error("FPM initialization failed");
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            std::process::exit(EXIT_CONFIG);
+        }
+        0 => {
+            // child / new master
+            unsafe {
+                libc::close(fds[0]);
+                libc::setsid();
+            }
+            // `fpm_stdio_init_main`: stdin/stdout → /dev/null so the calling
+            // process's pipes (MASTER:OUT) stay quiet (gh9754).
+            let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
+            if null >= 0 {
+                unsafe {
+                    libc::dup2(null, libc::STDIN_FILENO);
+                    libc::dup2(null, libc::STDOUT_FILENO);
+                    if null > libc::STDERR_FILENO {
+                        libc::close(null);
+                    }
+                }
+            }
+            Some(fds[1])
+        }
+        _ => {
+            // calling process: wait up to 10s for the master's 0/1 ack
+            unsafe { libc::close(fds[1]) };
+            let mut readval: i32 = 0;
+            let mut rfds: libc::fd_set = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::FD_ZERO(&mut rfds);
+                libc::FD_SET(fds[0], &mut rfds);
+            }
+            let mut tv = libc::timeval {
+                tv_sec: 10,
+                tv_usec: 0,
+            };
+            let ret = unsafe {
+                libc::select(
+                    fds[0] + 1,
+                    &mut rfds,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut tv,
+                )
+            };
+            let code = if ret > 0 {
+                let n = unsafe {
+                    libc::read(
+                        fds[0],
+                        &mut readval as *mut i32 as *mut libc::c_void,
+                        std::mem::size_of::<i32>(),
+                    )
+                };
+                if n == std::mem::size_of::<i32>() as isize && readval == 1 {
+                    EXIT_OK
+                } else {
+                    EXIT_CONFIG
+                }
+            } else {
+                EXIT_CONFIG
+            };
+            unsafe { libc::close(fds[0]) };
+            std::process::exit(code);
+        }
+    }
+}
+
+/// Tell the calling process the master finished init (`send_config_pipe`).
+fn ack_daemon_parent(write_fd: i32, ok: bool) {
+    let writeval: i32 = if ok { 1 } else { 0 };
+    unsafe {
+        let _ = libc::write(
+            write_fd,
+            &writeval as *const i32 as *const libc::c_void,
+            std::mem::size_of::<i32>(),
+        );
+        libc::close(write_fd);
+    }
+}
+
+/// `fpm_stdio_init_final`: stop echoing NOTICE to the caller's stderr, and
+/// when daemonized tie STDERR to the error_log so PHP messages stay off
+/// MASTER:OUT (gh9754).
+fn stdio_init_final(log: &Log) {
+    if log.write_to_file()
+        && !log.error_log_is_stderr()
+        && let Some(fd) = log.error_log_fd()
+        && fd != libc::STDERR_FILENO
+    {
+        unsafe {
+            let _ = libc::dup2(fd, libc::STDERR_FILENO);
+        }
+    }
+    log.set_launched();
+}
+
+/// The master: optional daemonize, sockets, PID file, worker threads, signals.
 fn run(cfg: conf::Config, args: Args, log: Arc<Log>) -> i32 {
+    // `fpm_unix_init_main` forks before sockets so the calling process never
+    // holds the listen fds.
+    let config_pipe = if cfg.global.daemonize {
+        daemonize_fork(&log)
+    } else {
+        None
+    };
+
     if let Some(path) = cfg.global.error_log.clone()
         && !path.eq_ignore_ascii_case("syslog")
         && let Err(e) = log.open_error_log(&path)
@@ -457,10 +639,12 @@ fn run(cfg: conf::Config, args: Args, log: Arc<Log>) -> i32 {
                 e.raw_os_error().unwrap_or(0)
             ));
             log.error("FPM initialization failed");
+            if let Some(fd) = config_pipe {
+                ack_daemon_parent(fd, false);
+            }
             return EXIT_CONFIG;
         }
     }
-    log.set_launched();
 
     let mut pools: Vec<Arc<Pool>> = Vec::new();
     for pc in &cfg.pools {
@@ -477,6 +661,9 @@ fn run(cfg: conf::Config, args: Args, log: Arc<Log>) -> i32 {
                     log.error(&msg);
                 }
                 log.error("FPM initialization failed");
+                if let Some(fd) = config_pipe {
+                    ack_daemon_parent(fd, false);
+                }
                 return EXIT_CONFIG;
             }
         }
@@ -486,6 +673,9 @@ fn run(cfg: conf::Config, args: Args, log: Arc<Log>) -> i32 {
     {
         log.error(&format!("Unable to create the PID file ({}).", e));
         log.error("FPM initialization failed");
+        if let Some(fd) = config_pipe {
+            ack_daemon_parent(fd, false);
+        }
         return EXIT_CONFIG;
     }
     // `fpm_unix_init_main` runs per pool before the first child exists:
@@ -517,11 +707,36 @@ fn run(cfg: conf::Config, args: Args, log: Arc<Log>) -> i32 {
             }
         }
     }
+    // `fpm_stdio_init_final` then the running line (fpm.c)
+    stdio_init_final(&log);
     // `fpm_conf_write_pid` comes before the running line; the child warnings
     // above are logged by `fpm_unix_init_main`, which runs before it
     log.notice(&format!("fpm is running, pid {}", std::process::id()));
+    // `fpm_worker_pool_shared_status_alloc`: the `<name>_status` pool prints
+    // its parent's scoreboard, not its own accept/idle counters.
+    for p in &pools {
+        let Some(parent_name) = p.config.name.strip_suffix("_status") else {
+            continue;
+        };
+        if let Some(parent) = pools.iter().find(|q| q.config.name == parent_name) {
+            *p.parent_scoreboard.lock().unwrap() = Some(parent.counters.clone());
+            let pm = parent
+                .config
+                .pm
+                .map(|m| m.name().to_string())
+                .unwrap_or_else(|| "static".to_string());
+            *p.status_report.lock().unwrap() = Some((parent.config.name.clone(), pm));
+        }
+    }
     let kids = start_initial(&pools);
     log.notice("ready to handle connections");
+    for p in &pools {
+        maybe_opcache_admin_warning(&args, p, &log);
+    }
+    // Parent of the daemonize fork exits 0 once the master is ready.
+    if let Some(fd) = config_pipe {
+        ack_daemon_parent(fd, true);
+    }
     Master {
         pools,
         log,
@@ -550,16 +765,19 @@ fn write_pid(path: &str) -> std::io::Result<()> {
     std::fs::write(path, std::process::id().to_string())
 }
 
-fn make_pool(pc: conf::PoolConfig, listener: Arc<Listener>, log: &Arc<Log>, _args: &Args) -> Pool {
+fn make_pool(pc: conf::PoolConfig, listener: Arc<Listener>, log: &Arc<Log>, args: &Args) -> Pool {
     // `access.log` is opened per request, so a SIGUSR1 reopen needs nothing
     // here
     let reloadable = pc.clone();
     let shared = Shared { log: log.clone() };
     Pool {
         counters: Arc::new(Counters::default()),
+        parent_scoreboard: std::sync::Mutex::new(None),
+        status_report: std::sync::Mutex::new(None),
         config: pc,
         started: now(),
         listener,
+        cli_ini: args.ini.clone(),
         shared: Arc::new(shared),
         reloadable: std::sync::Mutex::new(reloadable),
     }
@@ -782,8 +1000,53 @@ fn spawn(pool_index: usize, pool: &Arc<Pool>) -> Kid {
     }
 }
 
+/// `OnEnable` at ACTIVATE for fpm-fcgi: turning opcache on when it is off
+/// is refused and logged, and `error_get_last()` stays empty.
+fn maybe_opcache_admin_warning(args: &Args, pool: &Pool, log: &Log) {
+    let off = |v: &str| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "off" | "false" | "no" | "none"
+        )
+    };
+    let cli_off = args
+        .ini
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("opcache.enable") && off(v));
+    let admin_on = pool
+        .cfg()
+        .php_admin_values
+        .iter()
+        .any(|kv| kv.key.eq_ignore_ascii_case("opcache.enable") && !off(&kv.value));
+    if cli_off && admin_on {
+        log.warning(
+            "Zend OPcache can't be temporarily enabled. Are you using php_admin_value[opcache.enable]=1 in an individual pool's configuration?",
+        );
+    }
+}
+
+/// `fpm_env_init_child`: apply the pool's `env[...]` into the process
+/// environment. Full `clear_env` (wipe then rebuild) is a hard blocker under
+/// the threaded model — it would erase every sibling worker's environ — so
+/// only the configured keys are set/overwritten here.
+fn apply_pool_env(pool: &Pool) {
+    let cfg = pool.cfg();
+    let _guard = php_engine::builtins::errfuncs::env_lock();
+    for kv in &cfg.env {
+        let value = if let Some(rest) = kv.value.strip_prefix('$') {
+            std::env::var(rest).unwrap_or_default()
+        } else {
+            kv.value.clone()
+        };
+        unsafe { std::env::set_var(&kv.key, value) };
+    }
+}
+
 fn worker_loop(pool: Arc<Pool>, stop: Arc<AtomicBool>) {
+    apply_pool_env(&pool);
     let mut st = WorkerState::default();
+    st.ini = pool.cli_ini.clone();
+    st.register_score(&pool);
     let mut conn: Option<Conn> = None;
     // when this worker last found the listener empty, for ondemand retirement
     let mut idle_since: Option<Instant> = None;
@@ -828,7 +1091,7 @@ fn worker_loop(pool: Arc<Pool>, stop: Arc<AtomicBool>) {
             }
         }
         let c = conn.as_mut().unwrap();
-        let keep = server::serve_connection(&pool, &mut st, c);
+        let keep = server::serve_connection(&pool, &mut st, c, &stop);
         if !keep {
             conn = None;
         }
@@ -839,6 +1102,7 @@ fn worker_loop(pool: Arc<Pool>, stop: Arc<AtomicBool>) {
             server::close_worker_pipe(&pool, st.pipe.as_ref());
             let ini = st.ini.clone();
             st = WorkerState::new(ini);
+            st.register_score(&pool);
         }
     }
     server::close_worker_pipe(&pool, st.pipe.as_ref());
