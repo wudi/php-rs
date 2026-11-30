@@ -1770,6 +1770,13 @@ fn open_php(
         // php://input is its own "Input" op set over a temp stream; the
         // cli-server SAPI seeds it with the request body
         b"input" => {
+            // A worker creates its request body lazily on the first open.
+            #[cfg(feature = "ext-parallel")]
+            if let Some(opened) = &mut vm.parallel_input_opened
+                && !std::mem::replace(opened, true)
+            {
+                vm.next_resource_id += 2;
+            }
             let buf = vm
                 .server_request
                 .as_ref()
@@ -1822,15 +1829,30 @@ fn open_php(
             return None;
         }
         use std::os::unix::io::FromRawFd;
-        // SAFETY: fd is a fresh dup() we now own
+        // SAFETY: fd is a fresh dup() we now own.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        #[cfg(feature = "ext-parallel")]
+        if let Some(family) = crate::net::listener_family(&file) {
+            let socket = match crate::net::adopt_listener(file, family) {
+                Ok(socket) => socket,
+                Err(error) => {
+                    vm.warn(format!("{fname}({shown}): Failed to open stream: {error}"));
+                    return None;
+                }
+            };
+            let label = socket.label();
+            return Some(
+                Opened::new(
+                    StreamData::Net(crate::net::NetSocket::new(socket)),
+                    Some("PHP"),
+                    label,
+                    mode,
+                )
+                .mode_ignored(),
+            );
+        }
         return Some(
-            Opened::new(
-                StreamData::File(unsafe { std::fs::File::from_raw_fd(fd) }),
-                Some("PHP"),
-                "STDIO",
-                mode,
-            )
-            .mode_ignored(),
+            Opened::new(StreamData::File(file), Some("PHP"), "STDIO", mode).mode_ignored(),
         );
     }
     if lower.starts_with(b"filter/") {
@@ -3408,6 +3430,11 @@ fn bucket_object(vm: &mut Vm, buf: Vec<u8>) -> Zval {
 
 /// The three stdio constants, allocated as stream resources 1, 2, 3.
 pub fn register_stdio(vm: &mut Vm) {
+    // CLI registers its descriptor constants outside general request startup.
+    #[cfg(feature = "ext-parallel")]
+    if vm.parallel_input_opened.is_some() {
+        return;
+    }
     let stdio = [
         ("STDIN", StreamData::Stdin, true, false, "php://stdin"),
         ("STDOUT", StreamData::Stdout, false, true, "php://stdout"),

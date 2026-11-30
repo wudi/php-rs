@@ -133,6 +133,8 @@ pub mod build_identity;
 #[cfg(target_os = "linux")]
 #[path = "build_identity_linux.rs"]
 pub mod build_identity;
+#[cfg(feature = "ext-parallel")]
+pub(crate) mod parallel;
 pub mod stubs;
 pub mod timelib_ffi;
 pub mod tokenizer;

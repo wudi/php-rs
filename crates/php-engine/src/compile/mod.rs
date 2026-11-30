@@ -773,7 +773,7 @@ impl<'e> Compiler<'e> {
         let n = self.lit(Zval::Null);
         let is_gen = self.cur().is_generator;
         let by_ref = self.cur().returns_ref;
-        self.emit(
+        self.emit_ext(
             if is_gen {
                 Opcode::GeneratorReturn
             } else if by_ref {
@@ -784,6 +784,7 @@ impl<'e> Compiler<'e> {
             n,
             Operand::Unused,
             Operand::Unused,
+            crate::opcode::IMPLICIT_RETURN,
         );
     }
 

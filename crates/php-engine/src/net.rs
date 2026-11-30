@@ -700,6 +700,83 @@ pub fn adopt_fd(fd: std::os::unix::io::RawFd) -> Option<Sock> {
     TcpStream::from_std(std).ok().map(Sock::Tcp)
 }
 
+/// A php://fd stream over a listening socket retains its accept operation.
+#[cfg(feature = "ext-parallel")]
+#[allow(
+    unsafe_code,
+    reason = "inspect the socket type and local address of a live descriptor"
+)]
+pub(crate) fn listener_family(file: &std::fs::File) -> Option<Family> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    let mut listening: libc::c_int = 0;
+    let mut len = std::mem::size_of_val(&listening) as libc::socklen_t;
+    let status = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            (&mut listening as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    let mut address = std::mem::MaybeUninit::<libc::sockaddr_storage>::zeroed();
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    if status != 0 {
+        // Darwin does not implement SO_ACCEPTCONN. Only a stream socket
+        // without a peer can be a listener.
+        let mut kind: libc::c_int = 0;
+        let mut kind_len = std::mem::size_of_val(&kind) as libc::socklen_t;
+        let status = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut kind as *mut libc::c_int).cast(),
+                &mut kind_len,
+            )
+        };
+        if status != 0 || kind != libc::SOCK_STREAM {
+            return None;
+        }
+        let peer = unsafe { libc::getpeername(fd, address.as_mut_ptr().cast(), &mut len) };
+        if peer == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOTCONN) {
+            return None;
+        }
+        len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    } else if listening == 0 {
+        return None;
+    }
+    let status = unsafe { libc::getsockname(fd, address.as_mut_ptr().cast(), &mut len) };
+    if status != 0 {
+        return None;
+    }
+    match unsafe { address.assume_init() }.ss_family as libc::c_int {
+        libc::AF_INET | libc::AF_INET6 => Some(Family::Tcp),
+        libc::AF_UNIX => Some(Family::Unix),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "ext-parallel")]
+pub(crate) fn adopt_listener(file: std::fs::File, family: Family) -> std::io::Result<Sock> {
+    let _enter = handle().enter();
+    let fd: std::os::fd::OwnedFd = file.into();
+    match family {
+        Family::Tcp => {
+            let socket = std::net::TcpListener::from(fd);
+            socket.set_nonblocking(true)?;
+            TcpListener::from_std(socket).map(Sock::ListenerTcp)
+        }
+        Family::Unix => {
+            let socket = std::os::unix::net::UnixListener::from(fd);
+            socket.set_nonblocking(true)?;
+            UnixListener::from_std(socket).map(Sock::ListenerUnix)
+        }
+        Family::Udp | Family::UnixDgram => unreachable!("only stream sockets can listen"),
+    }
+}
+
 /// Client-side connect for one transport (`STREAM_XPORT_CONNECT`).  The
 /// error text is `php_socket_error_str`, i.e. plain `strerror`, except for a
 /// resolution failure, which carries the `php_network_getaddresses` text the

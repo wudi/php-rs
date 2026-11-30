@@ -442,6 +442,12 @@ pub struct VmState {
     pub exit_status: i32,
     /// fatal error raised: stop executing
     pub bailout: bool,
+    #[cfg(feature = "ext-parallel")]
+    pub(crate) parallel_channels: std::sync::Arc<crate::builtins::parallel::Channels>,
+    #[cfg(feature = "ext-parallel")]
+    pub(crate) parallel_input_opened: Option<bool>,
+    #[cfg(feature = "ext-parallel")]
+    pub(crate) parallel_interrupt: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// `EG(delayed_oom)`: the soft memory limit was crossed, but Zend keeps
     /// running until the main script or a PHP call reaches its interrupt.
     pub delayed_oom: Option<crate::mem::DelayedOom>,
@@ -908,6 +914,22 @@ impl Vm<'_> {
         sapi: &'static str,
         extensions: std::sync::Arc<crate::builtins::extensions::ExtensionRegistry>,
     ) -> Result<Vm<'static>, crate::builtins::extensions::RegistryError> {
+        Self::build_request(sapi, extensions, false)
+    }
+
+    #[cfg(feature = "ext-parallel")]
+    pub(crate) fn parallel_worker(
+        sapi: &'static str,
+        extensions: std::sync::Arc<crate::builtins::extensions::ExtensionRegistry>,
+    ) -> Result<Vm<'static>, crate::builtins::extensions::RegistryError> {
+        Self::build_request(sapi, extensions, true)
+    }
+
+    fn build_request(
+        sapi: &'static str,
+        extensions: std::sync::Arc<crate::builtins::extensions::ExtensionRegistry>,
+        _parallel_worker: bool,
+    ) -> Result<Vm<'static>, crate::builtins::extensions::RegistryError> {
         if !extensions.builtin_enabled(b"Core") {
             return Err(crate::builtins::extensions::RegistryError::MissingCore);
         }
@@ -948,6 +970,12 @@ impl Vm<'_> {
             exiting: false,
             exit_status: 0,
             bailout: false,
+            #[cfg(feature = "ext-parallel")]
+            parallel_channels: Default::default(),
+            #[cfg(feature = "ext-parallel")]
+            parallel_input_opened: _parallel_worker.then_some(false),
+            #[cfg(feature = "ext-parallel")]
+            parallel_interrupt: None,
             delayed_oom: None,
             safepoint: crate::safepoint::handle(),
             direct_mode: false,
@@ -2286,6 +2314,35 @@ impl Vm<'_> {
 
     fn include_path_str(&self) -> String {
         String::from_utf8_lossy(&self.include_path).into_owned()
+    }
+
+    #[cfg(feature = "ext-parallel")]
+    pub(crate) fn parallel_bootstrap_file(&mut self, path: &[u8]) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+
+        let Some(path) = self.resolve_include_path(0, path) else {
+            self.error_at(
+                E::WARNING,
+                "Unknown: Failed to open stream: No such file or directory",
+                ZStr::from("Unknown"),
+                0,
+            );
+            return false;
+        };
+        let bytes = path.as_os_str().as_bytes();
+        if !crate::sandbox::check_fs(self, bytes, false)
+            || crate::builtins::fs::check_open_basedir(self, bytes)
+        {
+            return false;
+        }
+        let Ok(source) = std::fs::read(&path) else {
+            return false;
+        };
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let filename = ZStr::from_slice(path.as_os_str().as_bytes());
+        self.included.insert(filename.clone());
+        self.included_order.push(filename.clone());
+        self.exec_include(0, &source, &filename, false).is_some()
     }
 
     /// zlib RINIT: `zlib.output_compression` starts the internal handler,    /// then `zlib.output_handler` (if any) goes on top of it (zlib.c:1389).

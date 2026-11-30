@@ -242,6 +242,7 @@ pub(crate) struct Template {
 
 #[derive(Default)]
 struct Freeze {
+    discard_runtime_caches: bool,
     bindings: HashMap<usize, usize>,
     static_storage: HashMap<usize, Id>,
     callable_caches: HashMap<usize, Id>,
@@ -275,6 +276,21 @@ macro_rules! finish_node {
 }
 
 impl Template {
+    #[cfg(feature = "ext-parallel")]
+    pub(crate) fn freeze_task(function: &FuncRef) -> Option<(Self, usize)> {
+        let mut freeze = Freeze {
+            discard_runtime_caches: true,
+            ..Freeze::default()
+        };
+        let id = freeze.function(function)?;
+        Some((freeze.template, id))
+    }
+
+    #[cfg(feature = "ext-parallel")]
+    pub(crate) fn instantiate_task(&self, id: usize) -> FuncRef {
+        self.thaw(&[]).function(id)
+    }
+
     pub(crate) fn has_hoisted(&self) -> bool {
         !self.hoisted_functions.is_empty() || !self.hoisted_classes.is_empty()
     }
@@ -299,7 +315,20 @@ impl Template {
     }
 
     pub(crate) fn instantiate(&self, bindings: &[ZStr]) -> CompiledFile {
-        let mut t = Thaw {
+        let mut t = self.thaw(bindings);
+        CompiledFile {
+            main: t.code(self.main),
+            functions: self
+                .hoisted_functions
+                .iter()
+                .map(|&i| t.function(i))
+                .collect(),
+            classes: self.hoisted_classes.iter().map(|&i| t.class(i)).collect(),
+        }
+    }
+
+    fn thaw<'a>(&'a self, bindings: &'a [ZStr]) -> Thaw<'a> {
+        Thaw {
             bindings,
             template: self,
             static_storage: (0..self.static_storage_count)
@@ -313,15 +342,6 @@ impl Template {
             code: vec![None; self.code.len()],
             functions: vec![None; self.functions.len()],
             classes: vec![None; self.classes.len()],
-        };
-        CompiledFile {
-            main: t.code(self.main),
-            functions: self
-                .hoisted_functions
-                .iter()
-                .map(|&i| t.function(i))
-                .collect(),
-            classes: self.hoisted_classes.iter().map(|&i| t.class(i)).collect(),
         }
     }
 }
@@ -364,13 +384,14 @@ impl Freeze {
     fn array(&mut self, a: &ArrayHandle) -> Option<Id> {
         // Only fresh constant arrays are supported. In particular, do not
         // silently discard holes or a runtime foreach/cursor history.
-        if a.used() != a.len()
-            || a.ip() != 0
-            || a.generation() != 0
-            || a.foreach_epoch() != 0
-            || a.shrink_gen() != 0
-            || a.splice_gen() != 0
-            || a.copy_src().is_some()
+        if !self.discard_runtime_caches
+            && (a.used() != a.len()
+                || a.ip() != 0
+                || a.generation() != 0
+                || a.foreach_epoch() != 0
+                || a.shrink_gen() != 0
+                || a.splice_gen() != 0
+                || a.copy_src().is_some())
         {
             return None;
         }
@@ -529,7 +550,9 @@ impl Freeze {
             .collect()
     }
     fn function(&mut self, f: &FuncRef) -> Option<Id> {
-        if f.scope.is_some() || f.trait_scope.is_some() || !f.statics.borrow().is_empty() {
+        if !self.discard_runtime_caches
+            && (f.scope.is_some() || f.trait_scope.is_some() || !f.statics.borrow().is_empty())
+        {
             return None;
         }
         let ptr = begin_node!(self, functions, f);
@@ -578,7 +601,7 @@ impl Freeze {
         finish_node!(self, functions, ptr, value)
     }
     fn code(&mut self, o: &OpArrayRef) -> Option<Id> {
-        if o.fn_cache.iter().any(|c| c.borrow().is_some()) {
+        if !self.discard_runtime_caches && o.fn_cache.iter().any(|c| c.borrow().is_some()) {
             return None;
         }
         let ptr = begin_node!(self, code, o);
