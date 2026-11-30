@@ -303,7 +303,7 @@ pub struct Constant {
 /// original registration positions stay recorded in `order`.
 #[derive(Default)]
 pub struct BuiltinConstants {
-    pub map: HashMap<ZStr, Constant>,
+    pub map: crate::array::FastHashMap<ZStr, Constant>,
     pub order: Vec<ZStr>,
     pub has_stdio: bool,
 }
@@ -394,11 +394,11 @@ pub struct VmState {
     pub(crate) request_identity: u64,
     pub(crate) abandoning: bool,
     pub frames: FrameStack,
-    pub functions: HashMap<ZStr, FuncRef>,
+    pub functions: crate::array::FastHashMap<ZStr, FuncRef>,
     pub(crate) preload_request: Option<Box<crate::preload::RequestState>>,
     /// user functions in declaration order (get_defined_functions)
     pub user_function_order: Vec<ZStr>,
-    pub classes: HashMap<ZStr, Rc<ClassEntry>>,
+    pub classes: crate::array::FastHashMap<ZStr, Rc<ClassEntry>>,
     /// classes mid-link (name -> reserved id): only their parent and interfaces
     /// are known, but `instanceof` checks still need to find them
     pub linking: HashMap<ZStr, crate::class::ClassId>,
@@ -421,7 +421,7 @@ pub struct VmState {
     /// Shared immutable builtin constants (pure scalars/strings, O(1) Rc clone per request).
     pub builtin_constants: Rc<BuiltinConstants>,
     /// Per-request mutable/user constants (plus `STDIN`/`STDOUT`/`STDERR` resources).
-    pub constants: HashMap<ZStr, Constant>,
+    pub constants: crate::array::FastHashMap<ZStr, Constant>,
     pub constant_order: Vec<ZStr>,
     /// evaluating a builtin class's constant AST: constant fetches are silent
     pub const_eval_silent: bool,
@@ -445,6 +445,8 @@ pub struct VmState {
     /// `EG(delayed_oom)`: the soft memory limit was crossed, but Zend keeps
     /// running until the main script or a PHP call reaches its interrupt.
     pub delayed_oom: Option<crate::mem::DelayedOom>,
+    /// This thread's `safepoint` word, polled after every opcode.
+    pub(crate) safepoint: crate::safepoint::Flags,
     /// `php -r` uses zend_eval_string: it has no zend_execute_script hook at
     /// its end, so an OOM left pending by the eval body is not reported
     pub direct_mode: bool,
@@ -522,11 +524,11 @@ pub struct VmState {
     pub exception_param_max_len: i64,
     pub included: HashSet<ZStr>,
     pub included_order: Vec<ZStr>,
-    pub ini: HashMap<ZStr, ZStr>,
+    pub ini: crate::array::FastHashMap<ZStr, ZStr>,
     /// the startup configuration hash (`PG(configuration_hash)`): what
     /// `-d` and the ini file defined, which `get_cfg_var` reads. Runtime
     /// `ini_set` does not touch it.
-    pub cfg: HashMap<ZStr, Zval>,
+    pub cfg: crate::array::FastHashMap<ZStr, Zval>,
     pub ini_loaded_file: Option<ZStr>,
     /// Original SAPI User-Agent, before userland $_SERVER copy-on-write.
     pub request_user_agent: Option<ZStr>,
@@ -596,7 +598,8 @@ pub struct VmState {
     /// (`zend_assign_to_property_reference`'s prop_info)
     pub ref_prop: Option<crate::class::PropInfoRef>,
     /// lowercase builtin function name -> handler (shared Rc, COW on `disable_functions`)
-    pub builtin_fns: Rc<HashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>>,
+    pub builtin_fns:
+        Rc<crate::array::FastHashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>>,
     pub cwd: ZStr,
     /// `PG(open_basedir)` as the checks see it: the expanded form
     /// `OnUpdateBaseDir` stored, or None when the ini entry is authoritative
@@ -924,10 +927,10 @@ impl Vm<'_> {
             request_identity,
             abandoning: false,
             frames: FrameStack::new(),
-            functions: HashMap::new(),
+            functions: Default::default(),
             preload_request: None,
             user_function_order: Vec::new(),
-            classes: HashMap::new(),
+            classes: Default::default(),
             linking: HashMap::new(),
             delayed_autoloads: Vec::new(),
             delayed_obligations: HashMap::new(),
@@ -935,7 +938,7 @@ impl Vm<'_> {
             unlinked_uses: std::collections::HashSet::new(),
             class_order: Vec::new(),
             builtin_constants: Rc::new(BuiltinConstants::default()),
-            constants: HashMap::new(),
+            constants: Default::default(),
             constant_order: Vec::new(),
             const_eval_silent: false,
             deprecating: Vec::new(),
@@ -946,6 +949,7 @@ impl Vm<'_> {
             exit_status: 0,
             bailout: false,
             delayed_oom: None,
+            safepoint: crate::safepoint::handle(),
             direct_mode: false,
             oom_unwind: false,
             ob: Vec::new(),
@@ -983,8 +987,8 @@ impl Vm<'_> {
             exception_param_max_len: 15,
             included: HashSet::new(),
             included_order: Vec::new(),
-            ini: HashMap::new(),
-            cfg: HashMap::new(),
+            ini: Default::default(),
+            cfg: Default::default(),
             ini_loaded_file: None,
             request_user_agent: None,
             ini_scanned_files: None,
@@ -1019,7 +1023,7 @@ impl Vm<'_> {
             last_fatal_trace: None,
             error_throw: None,
             ref_prop: None,
-            builtin_fns: Rc::new(HashMap::new()),
+            builtin_fns: Rc::new(Default::default()),
             cwd: ZStr::empty(),
             open_basedir_expanded: None,
             argv: Vec::new(),

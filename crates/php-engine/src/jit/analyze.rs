@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::array::FastHashMap;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -575,7 +576,7 @@ fn resolve_prop_access(
 fn resolve_named_func(
     oa: &OpArray,
     op: &Op,
-    functions: &HashMap<ZStr, FuncRef>,
+    functions: &FastHashMap<ZStr, FuncRef>,
 ) -> Option<FuncRef> {
     let Operand::Const(c) = op.op2 else {
         return None;
@@ -599,8 +600,8 @@ fn resolve_named_func(
 fn resolve_builtin_name(
     oa: &OpArray,
     op: &Op,
-    functions: &HashMap<ZStr, FuncRef>,
-    builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
+    functions: &FastHashMap<ZStr, FuncRef>,
+    builtin_fns: &FastHashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<(Vec<u8>, bool)> {
     let is_non_builtin_override = |lc: &ZStr| {
         functions.get(lc).is_some_and(|f| match &f.body {
@@ -666,8 +667,8 @@ pub fn analyze_loop(
     frame_iters: &[(u32, FeIter)],
     frame_this: Option<&ZObj>,
     frame_scope: Option<ClassId>,
-    functions: &HashMap<ZStr, FuncRef>,
-    builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
+    functions: &FastHashMap<ZStr, FuncRef>,
+    builtin_fns: &FastHashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<LoopPlan> {
     if header_ip > backedge_ip || backedge_ip >= oa.ops.len() {
         return None;
@@ -1155,8 +1156,8 @@ pub fn analyze_function(
     arg_tys: &[ValTy],
     arg_vals: &[Zval],
     allow_self_call: bool,
-    functions: &HashMap<ZStr, FuncRef>,
-    builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
+    functions: &FastHashMap<ZStr, FuncRef>,
+    builtin_fns: &FastHashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<FuncPlan> {
     analyze_function_impl(
         oa,
@@ -1180,8 +1181,8 @@ fn analyze_function_impl(
     arg_vals: Option<&[Zval]>,
     allow_self_call: bool,
     inlining_stack: &[&OpArray],
-    functions: &HashMap<ZStr, FuncRef>,
-    builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
+    functions: &FastHashMap<ZStr, FuncRef>,
+    builtin_fns: &FastHashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<FuncPlan> {
     if oa.ops.is_empty() || oa.ops.len() > 512 {
         return None;
@@ -1792,8 +1793,8 @@ fn match_loop_calls(
     reachable: &[usize],
     frame_slots: &[Zval],
     frame_scope: Option<ClassId>,
-    functions: &HashMap<ZStr, FuncRef>,
-    builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
+    functions: &FastHashMap<ZStr, FuncRef>,
+    builtin_fns: &FastHashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<(
     Vec<RawInlinedMethod>,
     Vec<PendingFuncCall>,
@@ -2057,8 +2058,8 @@ fn match_func_calls(
     self_lcname: Option<&[u8]>,
     expected_self_arity: usize,
     inlining_stack: &[&OpArray],
-    functions: &HashMap<ZStr, FuncRef>,
-    builtin_fns: &HashMap<Cow<'static, [u8]>, BuiltinFn>,
+    functions: &FastHashMap<ZStr, FuncRef>,
+    builtin_fns: &FastHashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<(
     Vec<SelfCallSite>,
     Vec<PendingFuncCall>,
@@ -2463,8 +2464,8 @@ fn finalize_inlined_method(
     let empty_inlined_do = HashMap::new();
     let empty_func_do = HashMap::new();
     let empty_builtin_do = HashMap::new();
-    let empty_fns = HashMap::new();
-    let empty_bfns = HashMap::new();
+    let empty_fns = FastHashMap::default();
+    let empty_bfns = FastHashMap::default();
     let mut unused_resolved = HashMap::new();
     let mut unused_builtins = HashMap::new();
     let empty_assoc = HashMap::new();
@@ -2866,8 +2867,8 @@ struct InferCtx<'a> {
     func_do_fcalls: &'a HashMap<usize, usize>,
     pending_builtins: &'a [PendingBuiltinCall],
     builtin_do_fcalls: &'a HashMap<usize, usize>,
-    functions: &'a HashMap<ZStr, FuncRef>,
-    builtin_fns: &'a HashMap<Cow<'static, [u8]>, BuiltinFn>,
+    functions: &'a FastHashMap<ZStr, FuncRef>,
+    builtin_fns: &'a FastHashMap<Cow<'static, [u8]>, BuiltinFn>,
 }
 
 fn operand_ty(oa: &OpArray, o: Operand, states: &HashMap<u32, SlotState>) -> Option<ValTy> {

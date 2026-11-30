@@ -429,7 +429,7 @@ impl Drop for ZObj {
                 .set(self.0.flags.get() | oflags::DESTRUCTOR_CALLED);
             let rc = self.0.clone();
             if DTOR_QUEUE.try_with(|q| q.borrow_mut().push(rc)).is_ok() {
-                let _ = DTOR_PENDING.try_with(|p| p.set(true));
+                crate::safepoint::assign(crate::safepoint::DTORS, true);
             }
         } else if Rc::strong_count(&self.0) > 1 {
             crate::vm::gc::possible_root(&self.0);
@@ -700,26 +700,23 @@ impl std::ops::Deref for ZObj {
     }
 }
 
-// Set whenever a destructor is queued; read on every VM op. Thread-local
-// because the object store is: a worker thread must never drain another
-// worker's queue (one `Vm` per thread).
-thread_local! {
-    static DTOR_PENDING: Cell<bool> = const { Cell::new(false) };
-}
+// `safepoint::DTORS` is set whenever a destructor is queued; read on every VM
+// op. Thread-local because the object store is: a worker thread must never
+// drain another worker's queue (one `Vm` per thread).
 
 /// Ask the VM to stop at the next safepoint (destructors / GC).
 #[inline]
 pub fn request_safepoint() {
-    DTOR_PENDING.with(|p| p.set(true));
+    crate::safepoint::assign(crate::safepoint::DTORS, true);
 }
 
 #[inline]
 pub fn dtors_pending() -> bool {
-    DTOR_PENDING.with(|p| p.get())
+    crate::safepoint::test(crate::safepoint::DTORS)
 }
 
 pub fn take_dtor_queue() -> Vec<Rc<ZObject>> {
-    DTOR_PENDING.with(|p| p.set(false));
+    crate::safepoint::assign(crate::safepoint::DTORS, false);
     DTOR_QUEUE.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
@@ -785,7 +782,7 @@ pub fn reset_store() {
     DEFERRED_HANDLES.with(|d| d.borrow_mut().clear());
     NO_DTORS.with(|n| n.set(false));
     NO_REUSE.with(|n| n.set(false));
-    DTOR_PENDING.with(|p| p.set(false));
+    crate::safepoint::assign(crate::safepoint::DTORS, false);
 }
 
 /// `zend_iterator_init` takes a handle from the store for the C-level iterator

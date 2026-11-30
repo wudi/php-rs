@@ -360,7 +360,7 @@ impl Vm<'_> {
             // zval_ptr_dtor runs a destructor synchronously at the op that
             // frees the zval, even with an exception pending (it is chained);
             // ours is queued, so drain it before the pending check
-            if crate::object::dtors_pending() {
+            if self.safepoint.get() & crate::safepoint::DTORS != 0 {
                 self.run_dtors();
                 if self.exception.is_some()
                     || self.exiting
@@ -392,7 +392,7 @@ impl Vm<'_> {
                     return;
                 }
             }
-            if crate::mem::overflow_pending() {
+            if self.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
                 self.memory_overflow();
                 // Zend's hybrid VM has no interrupt check between ordinary
                 // opcodes: a VM allocation's OOM stays pending until a PHP

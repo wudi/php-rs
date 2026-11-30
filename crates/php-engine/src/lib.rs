@@ -33,6 +33,7 @@ pub mod ps_title;
 mod read_pin;
 mod reference_identity;
 pub mod resource;
+pub mod safepoint;
 pub mod sandbox;
 pub mod shared_store;
 mod slot;

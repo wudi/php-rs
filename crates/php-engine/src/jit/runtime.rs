@@ -23,7 +23,7 @@ const MAX_CHECKED_REC_DEPTH: i32 = 512;
 impl Vm<'_> {
     fn jit_builtin_targets(
         &self,
-    ) -> Rc<std::collections::HashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>>
+    ) -> Rc<crate::array::FastHashMap<std::borrow::Cow<'static, [u8]>, crate::func::BuiltinFn>>
     {
         // Intrinsics implement bundled PHP behavior, never an arbitrary host
         // function registered under the same name. The usual builtin-only

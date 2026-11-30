@@ -23,27 +23,33 @@ mod heap_shadow;
 #[cfg(all(test, feature = "heap-accounting-shadow"))]
 pub use heap_shadow::{AccountingState, accounting_comparison};
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 
 thread_local! {
-    static OWNER_MODEL: Cell<Model> = const { Cell::new(Model::new()) };
+    static OWNER_MODEL: RefCell<Model> = const { RefCell::new(Model::new()) };
 }
 
-// Model arithmetic neither allocates nor calls PHP. Work on one explicit bank;
-// no operation changes which bank another function or allocator hook observes.
+// Model arithmetic neither allocates nor calls PHP, and never reenters the
+// bank, so the exclusive borrow cannot conflict. Work on one explicit bank in
+// place: copying the whole model in and out of a Cell on every accounting
+// call and every interpreter safepoint read was measurable per opcode.
+// The overflow slot is mirrored into the VM's safepoint word whenever an
+// operation changes it, so the dispatch loop polls one plain load.
 fn with_model<R>(operation: impl FnOnce(&mut Model) -> R) -> R {
-    struct Commit(Model);
-    impl Drop for Commit {
-        fn drop(&mut self) {
-            OWNER_MODEL.with(|bank| bank.set(self.0));
+    OWNER_MODEL.with(|bank| {
+        let mut model = bank.borrow_mut();
+        let before = model.values[OVERFLOW_I];
+        let result = operation(&mut model);
+        let after = model.values[OVERFLOW_I];
+        if (before == 0) != (after == 0) {
+            crate::safepoint::assign(crate::safepoint::OVERFLOW, after != 0);
         }
-    }
-    let mut model = Commit(OWNER_MODEL.with(Cell::get));
-    operation(&mut model.0)
+        result
+    })
 }
 fn read_model<R>(operation: impl FnOnce(&Model) -> R) -> R {
-    OWNER_MODEL.with(|bank| operation(&bank.get()))
+    OWNER_MODEL.with(|bank| operation(&bank.borrow()))
 }
 
 // The OS page-size query is a genuine external ABI operation; the model itself

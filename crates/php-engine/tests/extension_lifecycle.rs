@@ -286,7 +286,10 @@ fn startup_allocations_remain_charged_after_compilation() {
     fn start(vm: &mut Vm) {
         vm.extension_state(b"log")
             .unwrap()
-            .retain(Zval::Str(ZStr::new(vec![b'x'; 1_000_000])))
+            // `from_slice` charges an owned ByteBuffer; a raw `Vec` input is
+            // only observed by the test-only allocator hook, which integration
+            // tests do not link.
+            .retain(Zval::Str(ZStr::from_slice(&vec![b'x'; 1_000_000])))
             .unwrap();
     }
     let _request = RequestGuard::begin();
