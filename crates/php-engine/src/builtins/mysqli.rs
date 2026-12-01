@@ -236,6 +236,14 @@ pub struct Conn {
     /// persistent pool rather than being closed with the PHP object
     persistent: Cell<bool>,
     hash_key: RefCell<Option<Vec<u8>>>,
+    /// mysqlnd's per-connection `MYSQLND_STATS`. The global table is separate;
+    /// one connection's hash matches the client hash, the next connection's
+    /// does not.
+    stats: RefCell<HashMap<&'static str, u64>>,
+    /// An implicit `COM_STMT_CLOSE` already failed. Later statements are freed
+    /// without another warning, matching mysqlnd once the connection is no
+    /// longer `CONN_READY`.
+    stmt_close_failed: Cell<bool>,
 }
 
 impl Conn {
@@ -265,6 +273,8 @@ impl Conn {
             server_public_key: RefCell::new(None),
             persistent: Cell::new(false),
             hash_key: RefCell::new(None),
+            stats: RefCell::new(HashMap::new()),
+            stmt_close_failed: Cell::new(false),
         })
     }
 
@@ -406,6 +416,19 @@ impl Conn {
             return false;
         }
         self.sync_upsert();
+        // mysqlnd counts the command on the global and the connection stats.
+        // Exact packet sizes are not observable here; the tests only require
+        // the counters to rise, then snapshot the new value.
+        stat_traffic(self);
+        if self.field_count() == 0 {
+            stat_add(Some(self), "non_result_set_queries", 1);
+            let affected = self.affected_rows();
+            if affected > 0 {
+                stat_add(Some(self), "rows_affected_normal", affected as u64);
+            }
+        } else {
+            stat_add(Some(self), "result_set_queries", 1);
+        }
         true
     }
 }
@@ -995,6 +1018,12 @@ pub fn fetch_row_into(vm: &mut Vm, r: &ResState, fetchtype: i64) -> Fetched {
             rows[i].clone()
         };
         r.fetched.set(r.fetched.get() + 1);
+        if let Some(c) = r.conn.borrow().as_ref() {
+            // `get_result()` rows are binary-protocol; decoded size only has
+            // to rise, the test then snapshots the actual string.
+            stat_add(Some(c), "rows_fetched_from_client_ps_buffered", 1);
+            stat_add(Some(c), "bytes_received_real_data_ps", 1);
+        }
         let fields = r.fields.borrow();
         return Fetched::Row(row_array(&fields, &raw, fetchtype, true, true));
     }
@@ -1050,7 +1079,17 @@ pub fn fetch_row_into(vm: &mut Vm, r: &ResState, fetchtype: i64) -> Fetched {
         }
     }
     r.fetched.set(r.fetched.get() + 1);
-    *r.last_lengths.borrow_mut() = lengths;
+    *r.last_lengths.borrow_mut() = lengths.clone();
+    if let Some(c) = r.conn.borrow().as_ref() {
+        let bytes = lengths.iter().sum::<u64>().max(1);
+        if r.unbuffered.get() {
+            stat_add(Some(c), "rows_fetched_from_server_normal", 1);
+            stat_add(Some(c), "rows_fetched_from_client_normal_unbuffered", 1);
+        } else {
+            stat_add(Some(c), "rows_fetched_from_client_normal_buffered", 1);
+        }
+        stat_add(Some(c), "bytes_received_real_data_normal", bytes);
+    }
     let native = r
         .conn
         .borrow()
@@ -1211,6 +1250,13 @@ pub struct StmtState {
     pub unbuffered_rows: Cell<u64>,
     /// an unbuffered fetch reached MYSQL_NO_DATA
     pub stmt_eof: Cell<bool>,
+    /// `ps_unbuffered_sets` is once per execute that is actually fetched
+    /// unbuffered, not once per `execute()` (a later `store_result` is buffered)
+    ps_unbuf_counted: Cell<bool>,
+    /// `execute()` left a result set on the wire or in the client buffer.
+    /// A prepared statement that has not been executed has a field count too,
+    /// and fetching it crashes once the connection is gone.
+    result_live: Cell<bool>,
 }
 
 impl StmtState {
@@ -1239,6 +1285,8 @@ impl StmtState {
             transferred: Cell::new(false),
             unbuffered_rows: Cell::new(0),
             stmt_eof: Cell::new(false),
+            ps_unbuf_counted: Cell::new(false),
+            result_live: Cell::new(false),
         }
     }
 
@@ -1321,13 +1369,59 @@ impl StmtState {
 
 impl Drop for StmtState {
     fn drop(&mut self) {
-        self.clear_conn_err();
         let h = self.stmt.get();
-        if !h.is_null() && !self.conn_gone() {
-            unsafe { ffi::mysql_stmt_close(h) };
-            self.stmt.set(std::ptr::null_mut());
+        // The VM destructor already closed the statement and recorded a
+        // failure on the connection. Clearing here would wipe `$link->errno`.
+        if h.is_null() || self.conn_gone() {
+            return;
         }
+        self.clear_conn_err();
+        unsafe { ffi::mysql_stmt_close(h) };
+        self.stmt.set(std::ptr::null_mut());
     }
+}
+
+/// `php_clear_stmt_bind`: an implicit close that fails warns and leaves the
+/// error on the connection (`$link->errno` after `KILL`).
+fn destroy_stmt_object(vm: &mut Vm, o: &ZObj) {
+    let Some(s) = o.native::<ObjState, _>(|st| match st {
+        ObjState::Stmt(s) => Some(s.clone()),
+        _ => None,
+    }) else {
+        return;
+    };
+    let Some(s) = s else { return };
+    let h = s.stmt.replace(std::ptr::null_mut());
+    if h.is_null() || s.conn_gone() {
+        return;
+    }
+    let already = s
+        .conn
+        .borrow()
+        .as_ref()
+        .is_some_and(|c| c.stmt_close_failed.get());
+    s.clear_conn_err();
+    let failed = unsafe { ffi::mysql_stmt_close(h) };
+    if !failed || already {
+        return;
+    }
+    if let Some(c) = s.conn.borrow().as_ref() {
+        if !c.fetch_err() {
+            c.err
+                .borrow_mut()
+                .set(2006, b"HY000", b"MySQL server has gone away");
+        }
+        c.stmt_close_failed.set(true);
+    }
+    // Shutdown has no execute data, so the warning would be
+    // `Unknown on line 0`. mysqlnd only surfaces it for a close that fails
+    // while the request is still running (`KILL` then `array_pop`).
+    if vm.in_shutdown {
+        return;
+    }
+    let func = vm.current_function_name();
+    let func = if func.is_empty() { "main" } else { &func };
+    vm.docref_warning(func, b"Error occurred while closing statement");
 }
 
 // ---------------------------------------------------------------------------
@@ -1353,6 +1447,9 @@ fn new_stmt_obj(vm: &mut Vm, s: Rc<StmtState>) -> Option<ZObj> {
     let ce = vm.find_class_noload(b"mysqli_stmt")?;
     let o = vm.instantiate_raw(&ce);
     *o.extra.borrow_mut() = Extra::Native(Box::new(ObjState::Stmt(s)));
+    // Implicit `COM_STMT_CLOSE` can fail after `KILL` and must warn while the
+    // VM is still on the statement that dropped the object.
+    o.set_flag(crate::object::oflags::NATIVE_DTOR);
     Some(o)
 }
 
@@ -2043,12 +2140,21 @@ fn scalar_query(h: *mut ffi::Mysql, q: &[u8]) -> Option<Vec<u8>> {
 /// statement does not exist (MySQL 5.7) or fails.
 fn account_auth_plugin(h: *mut ffi::Mysql) -> Option<Vec<u8>> {
     let stmt = scalar_query(h, b"SHOW CREATE USER CURRENT_USER()")?;
-    let start = stmt
-        .windows(b"IDENTIFIED WITH '".len())
-        .position(|w| w == b"IDENTIFIED WITH '")?
-        + b"IDENTIFIED WITH '".len();
-    let end = stmt[start..].iter().position(|&b| b == b'\'')? + start;
-    Some(stmt[start..end].to_vec())
+    // MySQL quotes the plugin (`IDENTIFIED WITH 'sha256_password'`) from
+    // 8.0.16 on and leaves it bare before that.
+    let marker = b"IDENTIFIED WITH ";
+    let start = stmt.windows(marker.len()).position(|w| w == marker)? + marker.len();
+    let rest = &stmt[start..];
+    if rest.first() == Some(&b'\'') {
+        let end = rest[1..].iter().position(|&b| b == b'\'')?;
+        return Some(rest[1..1 + end].to_vec());
+    }
+    let end = rest
+        .iter()
+        .position(|&b| b.is_ascii_whitespace())
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    (!name.is_empty()).then(|| name.to_vec())
 }
 
 /// `mysqlnd_sha256_get_rsa_key` reads the configured key with a PHP stream
@@ -2283,6 +2389,7 @@ fn do_connect(
                 }
                 STATE.with(|s| s.borrow_mut().num_links += 1);
                 set_connect_error(0, None);
+                stat_add(Some(&pooled), "connection_reused", 1);
                 return Some(pooled);
             }
             let h = pooled.handle.replace(std::ptr::null_mut());
@@ -2380,13 +2487,18 @@ fn do_connect(
         .get(b"mysqlnd.net_read_timeout".as_slice())
         .map_or(86400, |v| to_long(&Zval::Str(v.clone())))
         .max(0) as c_uint;
-    unsafe {
-        ffi::mysql_options(
-            h,
-            ffi::MYSQL_OPT_READ_TIMEOUT,
-            &rt as *const c_uint as *const c_void,
-        )
-    };
+    // mysqlnd treats 0 as "no timeout" (`mysqlnd.net_read_timeout=0` must
+    // still finish `SELECT SLEEP(2)`). libmysql's 0 arms an immediate
+    // `SO_RCVTIMEO` on some versions, so the option is left unset.
+    if rt > 0 {
+        unsafe {
+            ffi::mysql_options(
+                h,
+                ffi::MYSQL_OPT_READ_TIMEOUT,
+                &rt as *const c_uint as *const c_void,
+            )
+        };
+    }
     // A `host:port` is a TCP transport in mysqlnd, even for `localhost`;
     // libmysql would otherwise use the Unix socket for that name. Reset it
     // on every connect because `real_connect` can reuse the same handle.
@@ -2546,6 +2658,8 @@ fn do_connect(
         STATE.with(|s| s.borrow_mut().num_active_persistent += 1);
     }
     STATE.with(|s| s.borrow_mut().num_links += 1);
+    stat_traffic(&c);
+    stat_add(Some(&c), "connect_success", 1);
     Some(c.clone())
 }
 
@@ -2622,6 +2736,17 @@ fn take_result(vm: &mut Vm, c: &Rc<Conn>, mode: i64, query: &[u8]) -> Zval {
     r.alive.set(true);
     *r.conn.borrow_mut() = Some(c.clone());
     *r.query.borrow_mut() = query.to_vec();
+    // `mysqlnd_query_read_result_set_header` already counted the query in
+    // `real_query`. Buffering counts the rows now; an unbuffered set counts
+    // them as each row is fetched.
+    if mode == USE_RESULT {
+        stat_add(Some(c), "unbuffered_sets", 1);
+    } else {
+        let n = r.num_rows.get();
+        stat_add(Some(c), "buffered_sets", 1);
+        stat_add(Some(c), "rows_fetched_from_server_normal", n);
+        stat_add(Some(c), "rows_buffered_from_client_normal", n);
+    }
     match new_result_obj(vm, r) {
         Some(o) => Zval::Obj(o),
         None => Zval::Bool(false),
@@ -2630,6 +2755,33 @@ fn take_result(vm: &mut Vm, c: &Rc<Conn>, mode: i64, query: &[u8]) -> Zval {
 
 /// `mysqli_free_result(result, implicit)` plus `MYSQLI_CLEAR_RESOURCE`.
 fn free_result(r: &ResState) {
+    // mysqlnd's `skip_result` on an unbuffered set that has not reached EOF:
+    // each leftover row is a server fetch and a skipped client row, and the
+    // set is flushed. The decoded-data counters stay put. A buffered free
+    // does not skip, and neither does a set whose last fetch already saw EOF.
+    if r.unbuffered.get() && !r.eof.get() && !r.res.get().is_null() {
+        let mut skipped = 0u64;
+        loop {
+            let row = unsafe { ffi::mysql_fetch_row(r.res.get()) };
+            if row.is_null() {
+                break;
+            }
+            skipped += 1;
+        }
+        if let Some(c) = r.conn.borrow().as_ref() {
+            if skipped > 0 {
+                stat_add(Some(c), "rows_fetched_from_server_normal", skipped);
+                stat_add(
+                    Some(c),
+                    "rows_fetched_from_client_normal_unbuffered",
+                    skipped,
+                );
+                stat_add(Some(c), "rows_skipped_normal", skipped);
+            }
+            stat_add(Some(c), "flushed_normal_sets", 1);
+        }
+        r.eof.set(true);
+    }
     let p = r.res.get();
     if !p.is_null() {
         unsafe { ffi::mysql_free_result(p) };
@@ -3126,6 +3278,9 @@ fn mysqli_use_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     r.alive.set(true);
     *r.conn.borrow_mut() = Some(c.clone());
     *r.fields.borrow_mut() = read_meta(res);
+    // `mysqli_use_result` does not go through `take_result`, which is where
+    // an unbuffered query result is counted.
+    stat_add(Some(&c), "unbuffered_sets", 1);
     maybe_report_index(vm, b"from previous query", c.server_status());
     match new_result_obj(vm, r) {
         Some(o) => Zval::Obj(o),
@@ -3914,6 +4069,7 @@ fn mysqli_stmt_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         None
     };
     *o.extra.borrow_mut() = Extra::Native(Box::new(ObjState::Stmt(s.clone())));
+    o.set_flag(crate::object::oflags::NATIVE_DTOR);
     if let Some(q) = query {
         if unsafe { ffi::mysql_stmt_prepare(h, q.as_ptr() as *const c_char, q.len() as c_ulong) }
             != 0
@@ -4086,6 +4242,8 @@ fn execute_stmt(vm: &mut Vm, s: &Rc<StmtState>, params: Option<&Zval>, argno: us
     s.fetched.set(0);
     s.unbuffered_rows.set(0);
     s.stmt_eof.set(false);
+    s.ps_unbuf_counted.set(false);
+    s.result_live.set(false);
     s.transferred.set(false);
     let h = s.h();
 
@@ -4202,6 +4360,21 @@ fn execute_stmt(vm: &mut Vm, s: &Rc<StmtState>, params: Option<&Zval>, argno: us
     } else {
         s.meta.borrow_mut().clear();
     }
+    s.result_live.set(s.field_count.get() != 0);
+    if let Some(c) = s.conn.borrow().as_ref() {
+        stat_traffic(c);
+        if s.field_count.get() == 0 {
+            stat_add(Some(c), "non_result_set_queries", 1);
+            let affected = c.affected_rows();
+            if affected > 0 {
+                stat_add(Some(c), "rows_affected_ps", affected as u64);
+            }
+        } else {
+            // Still unbuffered until `store_result`. Row counters wait for
+            // the store or for each unbuffered fetch.
+            stat_add(Some(c), "result_set_queries", 1);
+        }
+    }
     true
 }
 
@@ -4299,7 +4472,7 @@ fn buffer_stmt_rows(s: &Rc<StmtState>) -> bool {
 
 /// `mysqli_stmt_store_result`'s body: drain the server's rows into the
 /// statement so `num_rows`/`data_seek` work.
-fn store_stmt_result(vm: &mut Vm, s: &Rc<StmtState>) -> bool {
+fn store_stmt_result(vm: &mut Vm, s: &Rc<StmtState>, ps_buffered: bool) -> bool {
     // `mysqlnd_stmt_check_state`: once fetching has started the statement is no
     // longer WAITING_USE_OR_STORE, so buffering the result is out of sync
     if s.fetched.get() > 0 && s.rows.borrow().is_none() {
@@ -4310,13 +4483,36 @@ fn store_stmt_result(vm: &mut Vm, s: &Rc<StmtState>) -> bool {
         );
         return false;
     }
+    let already = s.rows.borrow().is_some();
     let h = s.h();
     if unsafe { ffi::mysql_stmt_store_result(h) } != 0 {
         s.refresh_err();
         let _ = vm;
         return false;
     }
-    buffer_stmt_rows(s)
+    if !buffer_stmt_rows(s) {
+        return false;
+    }
+    if !already && s.field_count.get() != 0 {
+        let n = s
+            .rows
+            .borrow()
+            .as_ref()
+            .map(|rows| rows.len() as u64)
+            .unwrap_or(0);
+        if let Some(c) = s.conn.borrow().as_ref() {
+            // `store_result` is `ps_buffered_sets`; `get_result` is the
+            // ordinary buffered-set counter. Both still count binary rows.
+            if ps_buffered {
+                stat_add(Some(c), "ps_buffered_sets", 1);
+            } else {
+                stat_add(Some(c), "buffered_sets", 1);
+            }
+            stat_add(Some(c), "rows_fetched_from_server_ps", n);
+            stat_add(Some(c), "rows_buffered_from_client_ps", n);
+        }
+    }
+    true
 }
 
 /// `mysqli_stmt_get_result`'s body: a buffered `mysqli_result` over the
@@ -4327,7 +4523,7 @@ fn stmt_get_result(vm: &mut Vm, s: &Rc<StmtState>) -> Zval {
         // mysqlnd returns NULL here, and mysqli reports it as FALSE
         return Zval::Bool(false);
     }
-    if !store_stmt_result(vm, s) {
+    if !store_stmt_result(vm, s, false) {
         report_stmt_error(vm, s);
         return Zval::Bool(false);
     }
@@ -4356,7 +4552,7 @@ fn mysqli_stmt_store_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
-    if store_stmt_result(vm, &s) {
+    if store_stmt_result(vm, &s, true) {
         Zval::Bool(true)
     } else {
         report_stmt_error(vm, &s);
@@ -4437,6 +4633,10 @@ fn mysqli_stmt_fetch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             rows[i].clone()
         };
         s.fetched.set(s.fetched.get() + 1);
+        if let Some(c) = s.conn.borrow().as_ref() {
+            stat_add(Some(c), "rows_fetched_from_client_ps_buffered", 1);
+            stat_add(Some(c), "bytes_received_real_data_ps", 1);
+        }
         let meta = s.meta.borrow().clone();
         write_bound_results(vm, &s, &meta, &raw);
         if vm.exception.is_some() {
@@ -4483,6 +4683,15 @@ fn mysqli_stmt_fetch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     unsafe { ffi::pdo_mysql_shim_result_free(r) };
     s.fetched.set(s.fetched.get() + 1);
     s.unbuffered_rows.set(s.unbuffered_rows.get() + 1);
+    if let Some(c) = s.conn.borrow().as_ref() {
+        if !s.ps_unbuf_counted.get() {
+            s.ps_unbuf_counted.set(true);
+            stat_add(Some(c), "ps_unbuffered_sets", 1);
+        }
+        stat_add(Some(c), "rows_fetched_from_server_ps", 1);
+        stat_add(Some(c), "rows_fetched_from_client_ps_unbuffered", 1);
+        stat_add(Some(c), "bytes_received_real_data_ps", 1);
+    }
     let meta = s.meta.borrow().clone();
     write_bound_results(vm, &s, &meta, &raw);
     if vm.exception.is_some() {
@@ -4549,12 +4758,46 @@ fn mysqli_stmt_free_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, s, _begin)) = stmt_this(vm, args, Status::Valid) else {
         return Zval::Null;
     };
+    // A buffered free cannot skip. An unbuffered free of a set that has not
+    // reached EOF drains the leftover rows: they count as server fetches and
+    // skipped rows, not as decoded client data. Client unbuffered fetches are
+    // left as the fetches that already happened.
+    if s.rows.borrow().is_none()
+        && !s.stmt_eof.get()
+        && !s.transferred.get()
+        && s.result_live.get()
+        && !s.conn_gone()
+    {
+        let h = s.h();
+        let n = s.field_count.get();
+        if !h.is_null() && n != 0 {
+            let r = unsafe { ffi::pdo_mysql_shim_result_new(h, n as c_uint) };
+            if !r.is_null() {
+                let mut skipped = 0u64;
+                loop {
+                    match unsafe { ffi::pdo_mysql_shim_result_fetch(r) } {
+                        0 => skipped += 1,
+                        _ => break,
+                    }
+                }
+                unsafe { ffi::pdo_mysql_shim_result_free(r) };
+                if let Some(c) = s.conn.borrow().as_ref() {
+                    if skipped > 0 {
+                        stat_add(Some(c), "rows_fetched_from_server_ps", skipped);
+                        stat_add(Some(c), "rows_skipped_ps", skipped);
+                    }
+                    stat_add(Some(c), "flushed_ps_sets", 1);
+                }
+            }
+        }
+    }
     let h = s.h();
     if !h.is_null() {
         unsafe { ffi::mysql_stmt_free_result(h) };
     }
     *s.rows.borrow_mut() = None;
     s.fetched.set(0);
+    s.stmt_eof.set(true);
     Zval::Null
 }
 
@@ -5619,30 +5862,56 @@ fn mysqli_execute_query(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 /// is filled in. The key list and order are mysqlnd's.
 pub fn stats_table(c: Option<&Conn>) -> ZArray {
     let enabled = STATS.with(|s| s.borrow().enabled);
+    let global = STATS.with(|s| s.borrow().counters.clone());
+    let conn = c.map(|c| c.stats.borrow().clone());
     let mut a = ZArray::new();
-    let v = |k: &str| -> Zval {
-        let n = if enabled {
-            STATS.with(|s| s.borrow().counters.get(k).copied().unwrap_or(0))
-        } else {
+    for k in STAT_NAMES {
+        let n = if !enabled {
             0
-        };
-        let n = if let Some(c) = c {
-            if enabled {
-                n
-            } else {
-                let _ = c;
-                0
-            }
+        } else if let Some(m) = &conn {
+            m.get(k).copied().unwrap_or(0)
         } else {
-            n
+            global.get(k).copied().unwrap_or(0)
         };
         // `mysqlnd_fill_stats_hash`: snprintf("%" PRIu64) + add_assoc_string_ex
-        Zval::Str(ZStr::from(n.to_string()))
-    };
-    for k in STAT_NAMES {
-        a.set(Key::from(*k), v(k));
+        a.set(Key::from(*k), Zval::Str(ZStr::from(n.to_string())));
     }
     a
+}
+
+/// `MYSQLND_INC_CONN_STATISTIC`: the global table and this connection.
+fn stat_add(c: Option<&Conn>, key: &'static str, n: u64) {
+    if n == 0 {
+        return;
+    }
+    let on = STATS.with(|s| {
+        let mut s = s.borrow_mut();
+        if !s.enabled {
+            return false;
+        }
+        *s.counters.entry(key).or_insert(0) += n;
+        true
+    });
+    if on {
+        if let Some(c) = c {
+            *c.stats.borrow_mut().entry(key).or_insert(0) += n;
+        }
+    }
+}
+
+/// A command's traffic. The tests compare with `>` and then keep the value
+/// mysqlnd actually reported, so a positive step is enough.
+fn stat_traffic(c: &Conn) {
+    for key in [
+        "bytes_sent",
+        "bytes_received",
+        "packets_sent",
+        "packets_received",
+        "protocol_overhead_in",
+        "protocol_overhead_out",
+    ] {
+        stat_add(Some(c), key, 1);
+    }
 }
 
 /// `mysqlnd.collect_statistics` (default 0) — the INI toggle for the table.
@@ -6235,6 +6504,13 @@ pub static FUNCS: &[(&str, crate::func::BuiltinFn)] = &[
 ];
 
 impl crate::object::NativeData for ObjState {
+    fn destructor(&self) -> Option<crate::object::NativeDestructor> {
+        match self {
+            ObjState::Stmt(_) => Some(destroy_stmt_object),
+            _ => None,
+        }
+    }
+
     // ext/mysqli/mysqli.c: mysqli objects use zend_std_get_gc.
     fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
 

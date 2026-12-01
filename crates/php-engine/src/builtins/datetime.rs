@@ -241,7 +241,7 @@ impl TzRef {
             abbr: cstr_bytes(t.tz_abbr),
         }
     }
-    /// The name `DateTimeZone::getName()` / `e` report.
+    /// The name `DateTimeZone::getName()` and `var_dump` report.
     fn name(&self) -> Vec<u8> {
         match self.kind {
             tl::TIMELIB_ZONETYPE_ID => {
@@ -252,12 +252,27 @@ impl TzRef {
                 }
             }
             tl::TIMELIB_ZONETYPE_ABBR => self.abbr.clone(),
-            _ => offset_name(self.offset),
+            _ => date_create_tz_offset_str(self.offset),
         }
     }
 }
 
-/// `date_create_tz_offset_str`: `+05:00` / `+05:00:01`.
+/// `date_create_tz_offset_str` in the pinned php-src. `snprintf` writes into
+/// `sizeof("+05:00")` or `sizeof("+05:00:01")` and the zend_string length is
+/// the untruncated return value, so a 100-hour offset is `"+100:3\0"`.
+/// Format `e` uses a 97-byte buffer and keeps the full text (`offset_name`).
+fn date_create_tz_offset_str(offset: i64) -> Vec<u8> {
+    let full = offset_name(offset);
+    let size = if offset % 60 == 0 { 7 } else { 10 };
+    if full.len() < size {
+        return full;
+    }
+    let mut out = full[..size - 1].to_vec();
+    out.push(0);
+    out
+}
+
+/// Full offset text (`+05:00` / `+05:00:01`), as `date_format`'s `e` prints it.
 fn offset_name(offset: i64) -> Vec<u8> {
     let secs = offset % 60;
     let sign = if offset < 0 { '-' } else { '+' };
@@ -3341,12 +3356,12 @@ fn period_get_start(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let t = o.native(|d: &mut PeriodData| d.start.clone()).flatten();
-    let Some(t) = t else {
+    let Some((Some(t), ce)) = o.native(|d: &mut PeriodData| (d.start.clone(), d.start_ce.clone()))
+    else {
         check_period_init(vm, &o);
         return Zval::Null;
     };
-    let d = instantiate_date(vm, false);
+    let d = instantiate_period_date(vm, &ce);
     d.native(|s: &mut DateData| s.time = Some(t));
     Zval::Obj(d)
 }
@@ -3355,15 +3370,13 @@ fn period_get_end(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let t = o.native(|d: &mut PeriodData| d.end.clone()).flatten();
-    match t {
-        Some(t) => {
-            let d = instantiate_date(vm, false);
-            d.native(|s: &mut DateData| s.time = Some(t));
-            Zval::Obj(d)
-        }
-        None => Zval::Null,
-    }
+    let Some((Some(t), ce)) = o.native(|d: &mut PeriodData| (d.end.clone(), d.start_ce.clone()))
+    else {
+        return Zval::Null;
+    };
+    let d = instantiate_period_date(vm, &ce);
+    d.native(|s: &mut DateData| s.time = Some(t));
+    Zval::Obj(d)
 }
 
 fn period_get_interval(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -3623,6 +3636,7 @@ fn period_advance(t: &mut TimeBox, rel: &RelBox) {
 /// `date_period_it`, so the period's properties follow the iteration.
 #[derive(Default)]
 pub struct PeriodIterData {
+    current: Option<ZObj>,
     period: Option<ZObj>,
     index: i64,
     rewound: bool,
@@ -3645,6 +3659,28 @@ pub fn is_period_iter(o: &ZObj) -> bool {
         Extra::Native(b) => b.is::<PeriodIterData>(),
         _ => false,
     }
+}
+
+pub fn uses_native_period_iterator(o: &ZObj) -> bool {
+    o.ce().is_subclass_of_name(b"dateperiod")
+        && o.ce()
+            .find_method(b"getiterator")
+            .is_some_and(|method| matches!(method.body, crate::func::FuncBody::Builtin(_)))
+}
+
+pub fn is_native_period_iterator(o: &ZObj) -> bool {
+    o.native(|state: &mut PeriodIterData| state.period.is_some() && state._wrapper.is_none())
+        .unwrap_or(false)
+}
+
+/// The native foreach wrapper uses a single object-store slot.
+pub fn native_period_iterator(vm: &mut Vm, period: ZObj) -> Option<ZObj> {
+    let ce = class_or_none(vm, b"InternalIterator")?;
+    let state = PeriodIterData {
+        period: Some(period),
+        ..Default::default()
+    };
+    Some(ZObj::new(ce, Vec::new(), Extra::Native(Box::new(state))))
 }
 
 /// `date_period_it_rewind`: start again from the period's start date.
@@ -3672,6 +3708,7 @@ fn period_iter_rewind(vm: &mut Vm, o: &ZObj) -> bool {
         period_advance(&mut cur, &rel);
     }
     period.native(|p: &mut PeriodData| p.current = Some(cur));
+    drop(o.native(|d: &mut PeriodIterData| d.current.take()));
     o.native(|d: &mut PeriodIterData| {
         d.index = 0;
         d.rewound = true;
@@ -3786,8 +3823,10 @@ fn period_iter_current(vm: &mut Vm, o: &ZObj) -> Zval {
         return Zval::Null;
     };
     let Some(cur) = cur else { return Zval::Null };
-    let d = instantiate_period_date(vm, &ce);
+    drop(o.native(|d: &mut PeriodIterData| d.current.take()));
+    let d = instantiate_date(vm, ce.as_ref().is_some_and(is_immutable));
     d.native(|s: &mut DateData| s.time = Some(cur));
+    o.native(|state: &mut PeriodIterData| state.current = Some(d.clone()));
     Zval::Obj(d)
 }
 
@@ -3813,12 +3852,23 @@ fn period_iter_next(vm: &mut Vm, o: &ZObj) {
         .native(|p: &mut PeriodData| p.interval.clone())
         .flatten();
     let Some(rel) = rel else { return };
-    period.native(|p: &mut PeriodData| {
-        if let Some(cur) = &mut p.current {
+    let Some((cur, ce)) = period
+        .native(|p: &mut PeriodData| {
+            let cur = p.current.as_mut()?;
             period_advance(cur, &rel);
-        }
-    });
+            Some((cur.clone(), p.start_ce.clone()))
+        })
+        .flatten()
+    else {
+        return;
+    };
+    // date_period_it_move_forward creates a temporary property value
+    // before invalidating the iterator's last result.
+    let current = instantiate_period_date(vm, &ce);
+    current.native(|d: &mut DateData| d.time = Some(cur));
+    drop(current);
     o.native(|d: &mut PeriodIterData| d.index += 1);
+    drop(o.native(|d: &mut PeriodIterData| d.current.take()));
 }
 
 fn internal_iter_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -5678,6 +5728,9 @@ impl crate::object::NativeData for PeriodIterData {
     fn gc_trace(&self, _: &mut dyn FnMut(&crate::zval::Zval)) {}
 
     fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        if let Some(o) = &self.current {
+            visit(&Zval::Obj(o.clone()));
+        }
         if let Some(o) = &self.period {
             visit(&Zval::Obj(o.clone()));
         }

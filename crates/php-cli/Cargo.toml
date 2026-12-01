@@ -38,6 +38,7 @@ default = [
     "ext-xsl",
     "ext-curl",
     "ext-zip",
+    "ext-tidy",
     "ext-intl",
     "ext-gd",
     "ext-sodium",
@@ -45,12 +46,15 @@ default = [
     "ext-ldap",
     "ext-readline",
     "ext-pdo-dblib",
+    "ext-pdo-odbc",
+    "ext-odbc",
     "ext-pdo-pgsql",
     "ext-pgsql",
     "ext-sqlite3",
     "ext-pdo-sqlite",
     "ext-mysqli",
     "ext-pdo-mysql",
+    "ext-snmp",
     "password-argon2",
     "jit",
 ]
@@ -71,6 +75,7 @@ ext-xmlwriter = ["ext-libxml", "php-engine/ext-xmlwriter"]
 ext-xsl = ["ext-dom", "php-engine/ext-xsl"]
 ext-curl = ["php-engine/ext-curl"]
 ext-zip = ["php-engine/ext-zip"]
+ext-tidy = ["php-engine/ext-tidy"]
 ext-intl = ["php-engine/ext-intl"]
 ext-gd = ["php-engine/ext-gd"]
 ext-sodium = ["php-engine/ext-sodium"]
@@ -78,12 +83,15 @@ ext-gettext = ["php-engine/ext-gettext"]
 ext-ldap = ["php-engine/ext-ldap"]
 ext-readline = ["php-engine/ext-readline"]
 ext-pdo-dblib = ["php-engine/ext-pdo-dblib"]
+ext-pdo-odbc = ["php-engine/ext-pdo-odbc"]
+ext-odbc = ["php-engine/ext-odbc"]
 ext-pdo-pgsql = ["php-engine/ext-pdo-pgsql"]
 ext-pgsql = ["php-engine/ext-pgsql"]
 ext-sqlite3 = ["php-engine/ext-sqlite3"]
 ext-pdo-sqlite = ["php-engine/ext-pdo-sqlite"]
 ext-mysqli = ["php-engine/ext-mysqli"]
 ext-pdo-mysql = ["php-engine/ext-pdo-mysql"]
+ext-snmp = ["php-engine/ext-snmp"]
 
 [dependencies]
 indexmap = "2"

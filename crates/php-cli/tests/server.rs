@@ -81,6 +81,37 @@ fn split(resp: &str) -> (String, String) {
 }
 
 #[test]
+fn filter_forms_keep_original_sapi_values() {
+    let dir = scratch("filter-forms");
+    std::fs::write(
+        dir.join("index.php"),
+        r#"<?php
+$_GET['x'] = $_POST['x'] = $_COOKIE['x'] = 'assigned';
+$definition = ['x' => FILTER_UNSAFE_RAW];
+echo json_encode([
+    filter_input_array(INPUT_GET, $definition),
+    filter_input_array(INPUT_POST, $definition),
+    filter_input_array(INPUT_COOKIE, $definition),
+]);
+"#,
+    )
+    .unwrap();
+    let srv = Server::start(&dir, None);
+    let response = srv.request(
+        "POST",
+        "/?x=query",
+        "Content-Type: application/x-www-form-urlencoded\r\nCookie: x=first; x=second\r\n",
+        b"x=body",
+    );
+    assert_eq!(
+        split(&response).1,
+        r#"[{"x":"query"},{"x":"body"},{"x":"first"}]"#
+    );
+    let response = srv.request("GET", "/", "", b"");
+    assert_eq!(split(&response).1, "[null,null,null]");
+}
+
+#[test]
 fn serves_scripts_statics_and_404() {
     let dir = scratch("basic");
     std::fs::write(dir.join("index.php"), "<?php echo 'index';\n").unwrap();

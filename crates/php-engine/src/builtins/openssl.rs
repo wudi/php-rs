@@ -1282,6 +1282,14 @@ fn csr_of(v: &Zval) -> Option<*mut sys::X509_REQ> {
     v.as_obj().and_then(|o| o.native::<CsrData, _>(|d| d.req))
 }
 
+/// `X509_STORE_CTX_set_error` with a raw verify code; net/tls.rs's verify
+/// callback needs it and that module denies unsafe code.
+pub(crate) fn set_x509_ctx_error(ctx: &mut openssl::x509::X509StoreContextRef, code: i32) {
+    // from_raw is unsafe only because an invalid code makes error_string
+    // touch static tables out of bounds; callers pass X509_V_ERR_* constants
+    ctx.set_error(unsafe { openssl::x509::X509VerifyResult::from_raw(code) });
+}
+
 fn new_pkey_obj(vm: &mut Vm, key: *mut sys::EVP_PKEY, is_private: bool) -> Zval {
     let Some(ce) = vm.find_class(b"OpenSSLAsymmetricKey") else {
         unsafe { sys::EVP_PKEY_free(key) };
@@ -2457,10 +2465,15 @@ fn is_file_url(s: &[u8]) -> bool {
 
 /// `php_openssl_x509_from_param`: object, `file://` path, or PEM/DER data.
 fn x509_from_param(v: &Zval, vm: &mut Vm) -> Option<*mut sys::X509> {
-    x509_from_param_arg(v, vm, 1)
+    x509_from_param_arg(v, vm, 1, false)
 }
 
-fn x509_from_param_arg(v: &Zval, vm: &mut Vm, arg_num: usize) -> Option<*mut sys::X509> {
+fn x509_from_param_arg(
+    v: &Zval,
+    vm: &mut Vm,
+    arg_num: usize,
+    is_from_array: bool,
+) -> Option<*mut sys::X509> {
     let v = &v.deref();
     if let Some(x) = cert_of(v) {
         return Some(x);
@@ -2473,7 +2486,7 @@ fn x509_from_param_arg(v: &Zval, vm: &mut Vm, arg_num: usize) -> Option<*mut sys
     // conversion raises the "could not be converted to string" Error itself.
     let data = vm.to_zstr(v).map(|s| s.to_vec())?;
     let bytes = if is_file_url(&data) {
-        if !check_path_null(vm, &data[7..], arg_num, false) {
+        if !check_path_null(vm, &data[7..], arg_num, is_from_array) {
             return None;
         }
         read_file(vm, &data[7..])?
@@ -3081,11 +3094,12 @@ fn openssl_pkey_derive(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     let key_length = long_of(args, 2, 0) as usize;
-    let Some(peer) = pkey_from_zval(vm, &pub_arg, true, None, 1) else {
+    // the C resolves the private key first (openssl.c's PHP_FUNCTION(openssl_pkey_derive))
+    let Some(key) = pkey_from_zval(vm, &priv_arg, false, Some(b""), 2) else {
         return Zval::Bool(false);
     };
-    let Some(key) = pkey_from_zval(vm, &priv_arg, false, Some(b""), 2) else {
-        unsafe { sys::EVP_PKEY_free(peer) };
+    let Some(peer) = pkey_from_zval(vm, &pub_arg, true, None, 1) else {
+        unsafe { sys::EVP_PKEY_free(key) };
         return Zval::Bool(false);
     };
     let out = pkey_derive(vm, key, peer, key_length);
@@ -3588,7 +3602,8 @@ fn write_openssl_file_arg(
         return false;
     }
     // php_openssl_check_path: expand_filepath returns NULL when the resolved path does
-    // not fit MAXPATHLEN — that refusal is not a failed open.
+    // not fit MAXPATHLEN — that refusal is not a failed open. An empty path is
+    // accepted there and fails later in BIO_new_file instead.
     let real = match crate::builtins::fs::expand_filepath(vm, filename, None) {
         Some(p) if p.len() >= libc::PATH_MAX as usize => {
             // php_verror formatting: "func(arg_name): msg", no "func(): " prefix
@@ -3599,7 +3614,14 @@ fn write_openssl_file_arg(
             return false;
         }
         Some(p) => p,
-        None => filename.to_vec(),
+        None if filename.is_empty() => filename.to_vec(),
+        None => {
+            let name = vm.current_function_name();
+            vm.warn(format!(
+                "{name}(output_filename): must be a valid file path"
+            ));
+            return false;
+        }
     };
     unsafe {
         let bio = BIO_new_file(cstr(&real).as_ptr(), c"wb".as_ptr());
@@ -4133,6 +4155,16 @@ fn openssl_x509_parse(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// `php_openssl_setup_verify` (simplified: file/dir lookups via load_locations).
 fn setup_verify(vm: &mut Vm, calist: Option<&ArrayHandle>) -> Option<*mut sys::X509_STORE> {
+    setup_verify_arg(vm, calist, 4)
+}
+
+/// `php_openssl_setup_verify`: `ca_arg_num` is the ca_info argument number the
+/// per-item path checks report against.
+fn setup_verify_arg(
+    vm: &mut Vm,
+    calist: Option<&ArrayHandle>,
+    ca_arg_num: usize,
+) -> Option<*mut sys::X509_STORE> {
     let store = unsafe { sys::X509_STORE_new() };
     if store.is_null() {
         store_errors(vm);
@@ -4148,6 +4180,11 @@ fn setup_verify(vm: &mut Vm, calist: Option<&ArrayHandle>) -> Option<*mut sys::X
                 unsafe { sys::X509_STORE_free(store) };
                 return None;
             };
+            // php_openssl_check_path_str_ex(..., is_from_array = true): a NUL in
+            // an item raises the "array item" ValueError; the item is skipped.
+            if !check_path_null(vm, &path, ca_arg_num, true) {
+                continue;
+            }
             if crate::builtins::fs::check_open_basedir_ex(vm, &path, true) {
                 continue;
             }
@@ -4202,12 +4239,12 @@ fn openssl_x509_checkpurpose(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let mut untrusted_sk: *mut c_void = std::ptr::null_mut();
     if let Some(file) = &untrusted {
-        match load_all_certs(vm, file) {
+        match load_all_certs_arg(vm, file, 4) {
             Some(sk) => untrusted_sk = sk,
             None => return Zval::Long(-1),
         }
     }
-    let store = match setup_verify(vm, calist.as_ref()) {
+    let store = match setup_verify_arg(vm, calist.as_ref(), 3) {
         Some(s) => s,
         None => {
             if !untrusted_sk.is_null() {
@@ -4260,8 +4297,12 @@ fn openssl_x509_checkpurpose(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
-/// Load every certificate in a PEM file (`php_openssl_load_all_certs_from_file`).
-fn load_all_certs(vm: &mut Vm, path: &[u8]) -> Option<*mut c_void> {
+/// `php_openssl_load_all_certs_from_file`: the path is validated against the
+/// argument number first (a NUL is a ValueError), then read.
+fn load_all_certs_arg(vm: &mut Vm, path: &[u8], arg_num: usize) -> Option<*mut c_void> {
+    if !path.is_empty() && !check_path_null(vm, path, arg_num, false) {
+        return None;
+    }
     let data = read_file(vm, path)?;
     let mut out: Vec<*mut sys::X509> = Vec::new();
     let mut rest: &[u8] = &data;
@@ -4337,6 +4378,19 @@ fn bio_new_file(vm: &mut Vm, path: &[u8], mode: &std::ffi::CStr) -> Option<*mut 
     bio_new_file_arg(vm, path, mode, 1)
 }
 
+/// ZPP's `Z_PARAM_PATH` slots reject a NUL byte at parse time, in declaration
+/// order, before the function body runs. `paths` is (argument index, arg no).
+fn zpp_path_nulls(vm: &mut Vm, args: &CallArgs, paths: &[(usize, usize)]) -> bool {
+    for &(i, n) in paths {
+        if let Some(Zval::Str(s)) = args.get(i).as_deref()
+            && !check_path_null(vm, &s.to_vec(), n, false)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn bio_new_file_arg(
     vm: &mut Vm,
     path: &[u8],
@@ -4386,9 +4440,9 @@ fn pkcs7_cipher_from_algo(algo: i64) -> Option<*mut sys::EVP_CIPHER> {
 /// with `is_from_array`, a lone cert without it (`php_openssl_array_to_X509_sk`
 /// keeps the argument numbers the C passes to `php_openssl_x509_from_zval`).
 fn recipient_certs(vm: &mut Vm, val: &Zval) -> Option<*mut sys::stack_st_X509> {
-    let items: Vec<Zval> = match val {
-        Zval::Arr(a) => a.map_entries(|_, v| v.clone()),
-        _ => vec![val.clone()],
+    let (items, from_array): (Vec<Zval>, bool) = match val {
+        Zval::Arr(a) => (a.map_entries(|_, v| v.clone()), true),
+        _ => (vec![val.clone()], false),
     };
     unsafe {
         let sk = OPENSSL_sk_new_null();
@@ -4398,7 +4452,7 @@ fn recipient_certs(vm: &mut Vm, val: &Zval) -> Option<*mut sys::stack_st_X509> {
         for item in &items {
             // php_openssl_x509_from_zval: object -> shared pointer, else string
             // data (no file:// support — the path is passed as raw PEM).
-            let Some(c) = x509_from_param(item, vm) else {
+            let Some(c) = x509_from_param_arg(item, vm, 3, from_array) else {
                 OPENSSL_sk_pop_free(sk, x509_free_cb);
                 return None;
             };
@@ -4492,8 +4546,8 @@ fn pem_read_pkcs7(bio: *mut sys::BIO) -> *mut sys::PKCS7 {
 }
 
 /// `php_openssl_x509_from_zval`: the bool is the caller's `free_cert`.
-fn x509_from_zval_arg(vm: &mut Vm, v: &Zval) -> Option<(*mut sys::X509, bool)> {
-    let cert = x509_from_param(v, vm)?;
+fn x509_from_zval_arg(vm: &mut Vm, v: &Zval, arg_num: usize) -> Option<(*mut sys::X509, bool)> {
+    let cert = x509_from_param_arg(v, vm, arg_num, false)?;
     Some((cert, cert_of(&v.deref()).is_none()))
 }
 
@@ -4549,6 +4603,10 @@ fn vm_bytes(v: &Zval) -> Vec<u8> {
 }
 
 fn openssl_pkcs7_verify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    // "pl|p!ap!p!p!": every path slot is checked before the body runs
+    if !zpp_path_nulls(vm, args, &[(0, 1), (2, 3), (4, 5), (5, 6), (6, 7)]) {
+        return Zval::Long(-1);
+    }
     let filename = bytes_of(vm, args, 0);
     let mut flags = long_of(args, 1, 0);
     let signers_filename = path_arg(args, 2);
@@ -4559,7 +4617,7 @@ fn openssl_pkcs7_verify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
     let mut others: *mut c_void = std::ptr::null_mut();
     if let Some(f) = &extracerts {
-        match load_all_certs(vm, f) {
+        match load_all_certs_arg(vm, f, 5) {
             Some(sk) => others = sk,
             None => return Zval::Long(-1),
         }
@@ -4712,6 +4770,10 @@ fn openssl_pkcs7_verify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn openssl_pkcs7_encrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    // "ppza!|ll": the two path slots are checked before the body runs
+    if !zpp_path_nulls(vm, args, &[(0, 1), (1, 2)]) {
+        return Zval::Bool(false);
+    }
     let infilename = bytes_of(vm, args, 0);
     let outfilename = bytes_of(vm, args, 1);
     let certs_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
@@ -4825,6 +4887,10 @@ fn openssl_pkcs7_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn openssl_pkcs7_sign(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    // the path slots (plus #7) are checked before the body runs
+    if !zpp_path_nulls(vm, args, &[(0, 1), (1, 2), (6, 7)]) {
+        return Zval::Bool(false);
+    }
     let infilename = bytes_of(vm, args, 0);
     let outfilename = bytes_of(vm, args, 1);
     let cert_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
@@ -4835,7 +4901,7 @@ fn openssl_pkcs7_sign(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
     let mut others: *mut c_void = std::ptr::null_mut();
     if let Some(f) = &extracertsfilename {
-        match load_all_certs(vm, f) {
+        match load_all_certs_arg(vm, f, 7) {
             Some(sk) => others = sk,
             None => return Zval::Bool(false),
         }
@@ -4849,7 +4915,7 @@ fn openssl_pkcs7_sign(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         return Zval::Bool(false);
     };
-    let Some((cert, free_cert)) = x509_from_zval_arg(vm, &cert_arg) else {
+    let Some((cert, free_cert)) = x509_from_zval_arg(vm, &cert_arg, 3) else {
         warn(vm, "X.509 Certificate cannot be retrieved");
         unsafe {
             sys::EVP_PKEY_free(privkey);
@@ -4942,6 +5008,10 @@ fn openssl_pkcs7_sign(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn openssl_pkcs7_decrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    // the two path slots are checked before the body runs
+    if !zpp_path_nulls(vm, args, &[(0, 1), (1, 2)]) {
+        return Zval::Bool(false);
+    }
     let infilename = bytes_of(vm, args, 0);
     let outfilename = bytes_of(vm, args, 1);
     let cert_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
@@ -4949,7 +5019,7 @@ fn openssl_pkcs7_decrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Some(Zval::Null) | None => cert_arg.clone(),
         Some(v) => v.clone(),
     };
-    let Some((cert, free_cert)) = x509_from_zval_arg(vm, &cert_arg) else {
+    let Some((cert, free_cert)) = x509_from_zval_arg(vm, &cert_arg, 3) else {
         warn(vm, "X.509 Certificate cannot be retrieved");
         return Zval::Bool(false);
     };
@@ -5004,6 +5074,10 @@ fn openssl_pkcs7_decrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn openssl_cms_verify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    // "pl|p!ap!p!p!p!l": every path slot is checked before the body runs
+    if !zpp_path_nulls(vm, args, &[(0, 1), (2, 3), (4, 5), (5, 6), (6, 7), (7, 8)]) {
+        return Zval::Bool(false);
+    }
     let filename = bytes_of(vm, args, 0);
     let flags = long_of(args, 1, 0);
     let signers_filename = path_arg(args, 2);
@@ -5076,7 +5150,7 @@ fn openssl_cms_verify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let mut others: *mut c_void = std::ptr::null_mut();
         let mut ok = true;
         if let Some(f) = &extracerts {
-            match load_all_certs(vm, f) {
+            match load_all_certs_arg(vm, f, 5) {
                 Some(sk) => others = sk,
                 None => ok = false,
             }
@@ -5175,6 +5249,10 @@ fn openssl_cms_verify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn openssl_cms_encrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    // the two path slots are checked before the body runs
+    if !zpp_path_nulls(vm, args, &[(0, 1), (1, 2)]) {
+        return Zval::Bool(false);
+    }
     let infilename = bytes_of(vm, args, 0);
     let outfilename = bytes_of(vm, args, 1);
     let certs_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
@@ -5324,6 +5402,10 @@ fn openssl_cms_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn openssl_cms_sign(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    // the path slots (plus #8) are checked before the body runs
+    if !zpp_path_nulls(vm, args, &[(0, 1), (1, 2), (7, 8)]) {
+        return Zval::Bool(false);
+    }
     let infilename = bytes_of(vm, args, 0);
     let outfilename = bytes_of(vm, args, 1);
     let cert_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
@@ -5335,7 +5417,7 @@ fn openssl_cms_sign(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
     let mut others: *mut c_void = std::ptr::null_mut();
     if let Some(f) = &extracertsfilename {
-        match load_all_certs(vm, f) {
+        match load_all_certs_arg(vm, f, 8) {
             Some(sk) => others = sk,
             None => return Zval::Bool(false),
         }
@@ -5349,7 +5431,7 @@ fn openssl_cms_sign(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         return Zval::Bool(false);
     };
-    let Some((cert, free_cert)) = x509_from_zval_arg(vm, &cert_arg) else {
+    let Some((cert, free_cert)) = x509_from_zval_arg(vm, &cert_arg, 3) else {
         warn(vm, "X.509 Certificate cannot be retrieved");
         unsafe {
             sys::EVP_PKEY_free(privkey);
@@ -5482,6 +5564,10 @@ fn openssl_cms_sign(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn openssl_cms_decrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    // the two path slots are checked before the body runs
+    if !zpp_path_nulls(vm, args, &[(0, 1), (1, 2)]) {
+        return Zval::Bool(false);
+    }
     let infilename = bytes_of(vm, args, 0);
     let outfilename = bytes_of(vm, args, 1);
     let cert_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
@@ -5490,7 +5576,7 @@ fn openssl_cms_decrypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Some(v) => v.clone(),
     };
     let encoding = long_of(args, 4, ENCODING_SMIME);
-    let Some((cert, free_cert)) = x509_from_zval_arg(vm, &cert_arg) else {
+    let Some((cert, free_cert)) = x509_from_zval_arg(vm, &cert_arg, 3) else {
         warn(vm, "X.509 Certificate cannot be retrieved");
         return Zval::Bool(false);
     };
@@ -6180,9 +6266,9 @@ fn openssl_pkcs12_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// `php_openssl_array_to_X509_sk`.
 fn certs_stack_from_zval(vm: &mut Vm, val: &Zval) -> Option<*mut sys::stack_st_X509> {
-    let items: Vec<Zval> = match val {
-        Zval::Arr(a) => a.map_entries(|_, v| v.clone()),
-        _ => vec![val.clone()],
+    let (items, from_array): (Vec<Zval>, bool) = match val {
+        Zval::Arr(a) => (a.map_entries(|_, v| v.clone()), true),
+        _ => (vec![val.clone()], false),
     };
     unsafe {
         let sk = OPENSSL_sk_new_null();
@@ -6190,11 +6276,40 @@ fn certs_stack_from_zval(vm: &mut Vm, val: &Zval) -> Option<*mut sys::stack_st_X
             return None;
         }
         for item in &items {
-            let Some(cert) = x509_from_param(item, vm) else {
+            // php_openssl_x509_from_zval(..., 5, is_from_array, "extracerts"):
+            // the option array item is reported against the $options argument.
+            let item = item.deref();
+            let from_file = match &item {
+                Zval::Str(s) => is_file_url(s.as_bytes()),
+                Zval::Obj(_) => {
+                    let b = vm.zval_to_bytes_silent(&item);
+                    is_file_url(&b)
+                }
+                _ => false,
+            };
+            if from_file {
+                let data = match &item {
+                    Zval::Str(s) => s.to_vec(),
+                    _ => vm.zval_to_bytes_silent(&item),
+                };
+                if data[7..].contains(&0) {
+                    if from_array {
+                        vm.arg_value_error(
+                            5,
+                            "option extracerts array item must not contain any null bytes",
+                        );
+                    } else {
+                        vm.arg_value_error(5, "option extracerts must not contain any null bytes");
+                    }
+                    OPENSSL_sk_pop_free(sk, x509_free_cb);
+                    return None;
+                }
+            }
+            let Some(cert) = x509_from_param(&item, vm) else {
                 OPENSSL_sk_pop_free(sk, x509_free_cb);
                 return None;
             };
-            let cert = if cert_of(item).is_some() {
+            let cert = if cert_of(&item).is_some() {
                 sys::X509_dup(cert)
             } else {
                 cert
@@ -6270,6 +6385,10 @@ fn pkcs12_bytes(
 }
 
 fn openssl_pkcs12_export_to_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
+    // Z_PARAM_PATH($output_filename) is checked at parse time, before the body
+    if !zpp_path_nulls(vm, args, &[(1, 2)]) {
+        return Zval::Bool(false);
+    }
     let cert_arg = args.first().as_deref().cloned().unwrap_or(Zval::Null);
     let filename = bytes_of(vm, args, 1);
     let key_arg = args.get(2).as_deref().cloned().unwrap_or(Zval::Null);
@@ -6360,13 +6479,25 @@ fn openssl_pkcs12_read(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 certs.set(Key::from("extracerts"), Zval::arr(ZArray::from_list(extra)));
             }
         }
-        set_ref(args, 1, Zval::arr(certs));
+        let out = Zval::arr(certs);
+        // zend_try_array_init: a reference bound to a typed property verifies
+        // the assignment (and throws) instead of being silently replaced.
+        let assigned = match args.get(1).as_deref() {
+            Some(Zval::Ref(r)) if r.has_sources() => {
+                vm.assign_to_typed_ref(&r, out);
+                vm.exception.is_none()
+            }
+            _ => {
+                set_ref(args, 1, out);
+                true
+            }
+        };
         sys::X509_free(cert);
         sys::EVP_PKEY_free(pkey);
         if !ca.is_null() {
             OPENSSL_sk_pop_free(ca as *mut c_void, x509_free_cb);
         }
-        Zval::Bool(true)
+        Zval::Bool(assigned)
     }
 }
 
@@ -6562,11 +6693,11 @@ fn openssl_spki_export_challenge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let ch = (*spki).spkac.as_ref().map(|s| s.challenge);
         if let Some(ch) = ch {
             if !ch.is_null() {
+                // ZVAL_STRINGL over the ASN1 string: embedded NULs are kept
                 let p = sys::ASN1_STRING_get0_data(ch as *const sys::ASN1_STRING);
                 let n = sys::ASN1_STRING_length(ch as *const sys::ASN1_STRING).max(0) as usize;
                 let bytes = std::slice::from_raw_parts(p, n);
-                let end = bytes.iter().position(|&c| c == 0).unwrap_or(n);
-                ret = zs(bytes[..end].to_vec());
+                ret = zs(bytes.to_vec());
             }
         }
         NETSCAPE_SPKI_free(spki);

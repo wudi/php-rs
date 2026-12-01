@@ -26,6 +26,76 @@ fn path_mtime_ns(path: &std::path::Path) -> Option<u64> {
     Some(dur.as_nanos() as u64)
 }
 
+/// `plain_wrapper.c:1225`: open for include, reject `!S_ISREG`.
+fn include_reject_non_regular(path: &std::path::Path) -> Result<(), String> {
+    crate::include_stat::reject_non_regular(path)
+}
+
+/// Second include/require diagnostic after "Failed to open stream".
+fn include_failed_opening(
+    vm: &mut Vm,
+    kind: u32,
+    fname_str: &str,
+    arg: &[u8],
+    f: ZStr,
+    l: u32,
+    fi: usize,
+    op: &Op,
+) {
+    if kind >= 3 {
+        let mut m = b"Failed opening required '".to_vec();
+        m.extend_from_slice(arg);
+        m.extend_from_slice(b"' (include_path='");
+        m.extend_from_slice(&vm.include_path.clone());
+        m.extend_from_slice(b"')");
+        vm.throw_error_bytes("Error", &m);
+    } else {
+        let mut m = b"Failed opening '".to_vec();
+        m.extend_from_slice(arg);
+        m.extend_from_slice(b"' for inclusion (include_path='");
+        m.extend_from_slice(&vm.include_path.clone());
+        m.extend_from_slice(b"')");
+        let origin = format!("{fname_str}()");
+        vm.docref_error_at(E::WARNING, &origin, &m, f, l);
+        vm.set(fi, op.result, Zval::Bool(false));
+    }
+}
+
+/// Plain-files include/require: `php_check_open_basedir` on the path the
+/// opener sees, then `EPERM` ("Operation not permitted"), then the failed-
+/// opening diagnostic that quotes the original argument.
+fn deny_include_basedir(
+    vm: &mut Vm,
+    kind: u32,
+    fname_str: &str,
+    arg: &[u8],
+    check_path: &[u8],
+    stream_path: &[u8],
+    fi: usize,
+    op: &Op,
+) -> bool {
+    if !crate::builtins::fs::check_open_basedir_named(vm, check_path, fname_str) {
+        return false;
+    }
+    if vm.exception.is_some() {
+        return true;
+    }
+    let origin = format!("{fname_str}({})", String::from_utf8_lossy(stream_path));
+    let (f, l) = vm.current_location();
+    vm.docref_error_at(
+        E::WARNING,
+        &origin,
+        b"Failed to open stream: Operation not permitted",
+        f.clone(),
+        l,
+    );
+    if vm.exception.is_some() {
+        return true;
+    }
+    include_failed_opening(vm, kind, fname_str, arg, f, l, fi, op);
+    true
+}
+
 /// `zend_multibyte_detect_unicode`: a BOM decides the script encoding (and is
 /// skipped); failing that, a NUL before `__HALT_COMPILER();` makes the byte
 /// layout pick UTF-16 or UTF-32.
@@ -1037,12 +1107,22 @@ impl Vm<'_> {
     /// `php_resolve_path`: include_path entries are probed with
     /// `php_stream_stat_path_ex`, so a user wrapper's `url_stat` runs for a
     /// `scheme://` entry and its exception aborts the search.
+    ///
+    /// Like `tsrm_realpath_str`, a hit may be a directory or other non-regular
+    /// node: `STREAM_OPEN_FOR_INCLUDE` opens it and only then rejects
+    /// `!S_ISREG` (plain_wrapper.c:1225).
     pub(crate) fn resolve_include_path(
         &mut self,
         fi: usize,
         path: &[u8],
     ) -> Option<std::path::PathBuf> {
         use std::os::unix::ffi::OsStrExt;
+        let realpath_buf = |p: &std::path::Path| -> Option<std::path::PathBuf> {
+            let bytes = crate::builtins::fs::tsrm_realpath(p.as_os_str().as_bytes())?;
+            Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+                &bytes,
+            )))
+        };
         let p = std::ffi::OsStr::from_bytes(path);
         let pb = std::path::Path::new(p);
         if has_proto(path) && !path.starts_with(b"file://") {
@@ -1054,16 +1134,14 @@ impl Vm<'_> {
             };
         }
         if pb.is_absolute() {
-            return if pb.is_file() {
-                Some(pb.to_path_buf())
-            } else {
-                None
-            };
+            return realpath_buf(pb);
+        }
+        if let Some(url) = crate::builtins::phar::stream::relative_include_path(self, path) {
+            return Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&url)));
         }
         let cwd = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&self.cwd));
         if path.starts_with(b"./") || path.starts_with(b"../") {
-            let c = cwd.join(pb);
-            return if c.is_file() { Some(c) } else { None };
+            return realpath_buf(&cwd.join(pb));
         }
         // include_path, then the calling script's directory. The separator is
         // the first ':' *after* a scheme prefix, so "scheme://host:scheme://x"
@@ -1093,26 +1171,42 @@ impl Vm<'_> {
             } else {
                 cwd.join(d)
             };
-            let c = base.join(pb);
-            if c.is_file() {
-                // the reported path is the resolved one, without `./`
-                return Some(std::fs::canonicalize(&c).unwrap_or(c));
+            // first include_path entry that realpaths wins, including dirs
+            if let Some(resolved) = realpath_buf(&base.join(pb)) {
+                return Some(resolved);
             }
         }
-        if let Some(oa) = self.frames.get(fi).and_then(|f| f.oa.as_ref()) {
-            let f = std::path::Path::new(std::ffi::OsStr::from_bytes(&oa.filename));
-            if let Some(dir) = f.parent() {
-                let c = dir.join(pb);
-                if c.is_file() {
-                    return Some(c);
+        let caller = self
+            .frames
+            .get(fi)
+            .and_then(|f| f.oa.as_ref())
+            .map(|oa| oa.filename.clone());
+        if let Some(caller) = caller {
+            if caller
+                .get(..7)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"phar://"))
+            {
+                if let Some(slash) = caller.iter().rposition(|&byte| byte == b'/') {
+                    let mut target = caller[..=slash].to_vec();
+                    target.extend_from_slice(path);
+                    if self.url_stat_ok(&target, fi) {
+                        return Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+                            &target,
+                        )));
+                    }
+                    if self.exception.is_some() {
+                        return None;
+                    }
+                }
+            } else if let Some(dir) =
+                std::path::Path::new(std::ffi::OsStr::from_bytes(&caller)).parent()
+            {
+                if let Some(resolved) = realpath_buf(&dir.join(pb)) {
+                    return Some(resolved);
                 }
             }
         }
-        let c = cwd.join(pb);
-        if c.is_file() {
-            return Some(c);
-        }
-        None
+        realpath_buf(&cwd.join(pb))
     }
 
     /// `php_stream_stat_path_ex(url, STREAM_URL_STAT_QUIET, ...) != FAILURE`:
@@ -1189,10 +1283,22 @@ impl Vm<'_> {
             // through to the wrapper)
             let wrapper_url = crate::builtins::streams::path_scheme(&arg)
                 .is_some_and(|s| !s.eq_ignore_ascii_case(b"file"));
+            // file:// is a plain path once the scheme is stripped. php_resolve_path
+            // realpaths that path; a miss leaves the original URL for the
+            // "Failed to open stream" caption and checks the stripped path.
+            let lookup: &[u8] = if !wrapper_url
+                && arg.len() > 7
+                && arg[..7].eq_ignore_ascii_case(b"file://")
+                && arg[7..].starts_with(b"/")
+            {
+                &arg[7..]
+            } else {
+                &arg
+            };
             let resolved = if wrapper_url {
                 Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&arg)))
             } else {
-                self.resolve_include_path(fi, &arg)
+                self.resolve_include_path(fi, lookup)
             };
             // `php_stream_display_wrapper_errors` reports nothing when the
             // lookup already threw (a wrapper's url_stat, say): the exception
@@ -1203,49 +1309,29 @@ impl Vm<'_> {
             let path = match resolved {
                 Some(p) => p,
                 None => {
-                    // php_stream_display_wrapper_errors: the docref origin is
-                    // `include(<file>)` and the buffer is the caption alone
+                    // resolve failed, so the opener still has the original
+                    // path. open_basedir runs before the ENOENT open
+                    // (plain_wrapper.c:1265).
+                    if !wrapper_url
+                        && deny_include_basedir(self, kind, fname_str, &arg, lookup, &arg, fi, op)
+                    {
+                        return;
+                    }
+                    // miss: php_stream_display_wrapper_errors with the
+                    // original argument and ENOENT (nothing was opened)
                     let origin = format!("{fname_str}({})", String::from_utf8_lossy(&arg));
                     let (f, l) = self.current_location();
-                    // plain_wrapper.c:1220: an include opens the target and
-                    // only then rejects a non-regular file, so a directory
-                    // reaches the "Failed to open stream" caption with the
-                    // errno the open left behind. shortcut: macOS leaves
-                    // ENOTTY there (from php's own isatty probes); other
-                    // non-regular files (/dev/null) report errno 0
-                    let is_dir = std::path::Path::new(std::ffi::OsStr::from_bytes(&arg)).is_dir();
-                    let why: &[u8] = if is_dir {
-                        b"Failed to open stream: Inappropriate ioctl for device"
-                    } else {
-                        b"Failed to open stream: No such file or directory"
-                    };
+                    let why: &[u8] = b"Failed to open stream: No such file or directory";
                     self.docref_error_at(E::WARNING, &origin, why, f.clone(), l);
-                    // a handler that throws owns the failure; the follow-up
-                    // "Failed opening" diagnostic is not raised
                     if self.exception.is_some() {
                         return;
                     }
-                    if kind >= 3 {
-                        let mut m = b"Failed opening required '".to_vec();
-                        m.extend_from_slice(&arg);
-                        m.extend_from_slice(b"' (include_path='");
-                        m.extend_from_slice(&self.include_path.clone());
-                        m.extend_from_slice(b"')");
-                        self.throw_error_bytes("Error", &m);
-                    } else {
-                        let mut m = format!("Failed opening '").into_bytes();
-                        m.extend_from_slice(&arg);
-                        m.extend_from_slice(b"' for inclusion (include_path='");
-                        m.extend_from_slice(&self.include_path.clone());
-                        m.extend_from_slice(b"')");
-                        let origin = format!("{fname_str}()");
-                        self.docref_error_at(E::WARNING, &origin, &m, f, l);
-                        self.set(fi, op.result, Zval::Bool(false));
-                    }
+                    include_failed_opening(self, kind, fname_str, &arg, f, l, fi, op);
                     return;
                 }
             };
             // a wrapper URL names itself; only a plain path has a realpath
+            use std::os::unix::ffi::OsStrExt;
             let path_bytes = path.as_os_str().as_bytes();
             let is_url = crate::builtins::streams::path_scheme(path_bytes)
                 .is_some_and(|s| !s.eq_ignore_ascii_case(b"file"));
@@ -1254,10 +1340,35 @@ impl Vm<'_> {
             } else {
                 std::fs::canonicalize(&path).unwrap_or(path.clone())
             };
-            use std::os::unix::ffi::OsStrExt;
             let canon_z = ZStr::from_slice(canon.as_os_str().as_bytes());
+            // include_once checks EG(included_files) before the opener, so a
+            // file already run stays true even if basedir was tightened.
             if (kind == 2 || kind == 4) && self.included.contains(&canon_z) {
                 self.set(fi, op.result, Zval::Bool(true));
+                return;
+            }
+            // The stream opener checks the resolved path (streams.c rewrites
+            // `path` to php_resolve_path's result before plain_wrapper).
+            if !is_url
+                && deny_include_basedir(self, kind, fname_str, &arg, path_bytes, path_bytes, fi, op)
+            {
+                return;
+            }
+            // plain_wrapper.c:1225: open, then reject !S_ISREG. The stream
+            // ctor's isatty probe leaves ENOTTY on directories and /dev/null;
+            // open failures (e.g. /dev/tty) keep that errno. The caption
+            // quotes the resolved path (streams.c:2311 + 2420).
+            if !is_url && let Err(why) = include_reject_non_regular(&path) {
+                let shown = String::from_utf8_lossy(path_bytes);
+                let origin = format!("{fname_str}({shown})");
+                let (f, l) = self.current_location();
+                let mut msg = b"Failed to open stream: ".to_vec();
+                msg.extend_from_slice(why.as_bytes());
+                self.docref_error_at(E::WARNING, &origin, &msg, f.clone(), l);
+                if self.exception.is_some() {
+                    return;
+                }
+                include_failed_opening(self, kind, fname_str, &arg, f, l, fi, op);
                 return;
             }
             let src = match if is_url {
@@ -1270,7 +1381,12 @@ impl Vm<'_> {
                     // zend_stream_open registers a stream the include then
                     // drops: its id stays spent (zend_list.c:36)
                     crate::resource::burn_resource_id(self);
-                    StreamContents::Owned(bytes)
+                    let stub = crate::builtins::phar::stream::embedded_stub(
+                        self,
+                        canon_z.as_bytes(),
+                        &bytes,
+                    );
+                    StreamContents::Owned(stub.map(ByteBuffer::from).unwrap_or(bytes))
                 })
             } {
                 Some(s) => s,
@@ -1291,12 +1407,21 @@ impl Vm<'_> {
                     return;
                 }
             };
-            if !self.included.contains(&canon_z) {
-                self.included.insert(canon_z.clone());
-                self.included_order.push(canon_z.clone());
+            // stream.c:249 — a stub include of `phar://archive` reports the
+            // plain archive path as `__FILE__` / mapPhar's executed name.
+            let report = if is_url {
+                crate::builtins::phar::stream::include_opened_path(self, path_bytes)
+                    .map(|p| ZStr::from_slice(&p))
+                    .unwrap_or_else(|| canon_z.clone())
+            } else {
+                canon_z.clone()
+            };
+            if !self.included.contains(&report) {
+                self.included.insert(report.clone());
+                self.included_order.push(report.clone());
             }
             // expand_filepath: the reported name is the realpath of the found file
-            (src, canon_z.clone(), false)
+            (src, report, false)
         };
         let Some(r) = self.exec_include(fi, src.as_ref(), &fname, is_eval) else {
             if self.exception.is_none() && !self.bailout {
@@ -1310,11 +1435,17 @@ impl Vm<'_> {
     /// `spl_autoload`: open `path` through include_path and run it in the
     /// caller's variable scope. True once `lc` names a declared class.
     pub(crate) fn autoload_file(&mut self, fi: usize, path: &[u8], lc: &[u8]) -> bool {
+        // spl_autoload opens with USE_PATH and without REPORT_ERRORS, so a
+        // basedir miss warns once and does not add "Failed to open stream".
         let Some(p) = self.resolve_include_path(fi, path) else {
+            let _ = crate::builtins::fs::check_open_basedir(self, path);
             return false;
         };
-        let canon = std::fs::canonicalize(&p).unwrap_or(p);
         use std::os::unix::ffi::OsStrExt;
+        if crate::builtins::fs::check_open_basedir(self, p.as_os_str().as_bytes()) {
+            return false;
+        }
+        let canon = std::fs::canonicalize(&p).unwrap_or(p);
         let canon_z = ZStr::from_slice(canon.as_os_str().as_bytes());
         if self.included.contains(&canon_z) {
             return self.find_class_noload(lc).is_some();

@@ -342,9 +342,29 @@ impl Stream {
             // dechunk stage, without treating EAGAIN as a closing flush.
             loop {
                 sock.buffered = self.buffered;
-                let raw = sock
-                    .read(n)
-                    .map_err(|_| std::io::Error::from_raw_os_error(libc::EAGAIN))?;
+                // A failed SSL_read still has to honor a renegotiation limit
+                // that tripped inside it (xp_ssl.c checks should_close after
+                // SSL_read, then reports EOF instead of the error).
+                let raw = sock.read(n);
+                #[cfg(feature = "native-openssl")]
+                let reneg = match &sock.sock {
+                    crate::net::Sock::Tls(session) => Some((
+                        crate::builtins::openssl_reneg::key(session.ssl()),
+                        sock.owner_id,
+                    )),
+                    _ => None,
+                };
+                #[cfg(feature = "native-openssl")]
+                if let Some((key, owner)) = reneg
+                    && crate::builtins::openssl_reneg::after_read(vm, owner, key)
+                {
+                    sock.shutdown(2);
+                    sock.eof = true;
+                    self.eof = true;
+                    self.pending_read = Some(Vec::new());
+                    return Ok(0);
+                }
+                let raw = raw.map_err(|_| std::io::Error::from_raw_os_error(libc::EAGAIN))?;
                 self.eof |= sock.eof;
                 let empty = raw.is_empty();
                 let out = match &mut self.dechunk {
@@ -613,7 +633,29 @@ impl Stream {
             let mut got = 0;
             loop {
                 s.buffered = self.buffered;
-                let raw = match s.read(self.chunk_size) {
+                // Socket fread fills through here, not `ops_read`. A failed
+                // SSL_read still has to honor a renegotiation limit that
+                // tripped inside it (xp_ssl.c checks should_close after
+                // SSL_read, then reports EOF instead of the error).
+                let raw = s.read(self.chunk_size);
+                #[cfg(feature = "native-openssl")]
+                let reneg = match &s.sock {
+                    crate::net::Sock::Tls(session) => Some((
+                        crate::builtins::openssl_reneg::key(session.ssl()),
+                        s.owner_id,
+                    )),
+                    _ => None,
+                };
+                #[cfg(feature = "native-openssl")]
+                if let Some((key, owner)) = reneg
+                    && crate::builtins::openssl_reneg::after_read(vm, owner, key)
+                {
+                    s.shutdown(2);
+                    s.eof = true;
+                    self.eof = true;
+                    return Ok(0);
+                }
+                let raw = match raw {
                     Ok(b) => {
                         // php_sockop_read sets stream->eof on a zero-length recv
                         self.eof |= s.eof;
@@ -1196,7 +1238,7 @@ impl Stream {
                 // `php://stdout` is a real fd 1 under FPM: its bytes go into
                 // the master's pipe, not into the response body
                 if let Some(pipe) = &vm.fpm_pipe {
-                    super::builtins::errfuncs::fpm_pipe_stderr(pipe, data);
+                    super::builtins::errfuncs::fpm_pipe_stdout(pipe, data);
                     return Some(data.len());
                 }
                 // plain_wrapper's write(2) on fd 1: it bypasses the output
@@ -1494,14 +1536,9 @@ impl Stream {
         if let StreamData::Phar(p) = &mut self.data {
             // the read buffer was cleared above, so the op sees the absolute
             // target (SEEK_END arrives as a relative offset)
-            let target = if whence == 2 {
-                p.len() as i64 + abs
-            } else {
-                abs
-            };
-            let ok = p.seek(target, 0).is_some();
-            self.position = p.pos as i64;
+            let ok = p.seek(abs, whence).is_some();
             if ok {
+                self.position = p.pos as i64;
                 self.eof = false;
                 self.rbuf.clear();
                 self.readpos = 0;
@@ -1574,6 +1611,9 @@ impl Stream {
             StreamData::Stdin => Some(0),
             StreamData::Stdout => Some(1),
             StreamData::Stderr => Some(2),
+            // xp_socket.c stream cast: proc_open dups the listening socket
+            // onto the child's descriptor (sapi/cli 022.phpt).
+            StreamData::Net(s) => Some(s.raw_fd()),
             // php_pgsql_fd_cast: the connection's socket, for stream_select
             #[cfg(feature = "ext-pgsql")]
             StreamData::PgsqlLink(l) => Some(l.fd()),
@@ -1877,6 +1917,7 @@ impl Drop for Resource {
                     matches!(&s.data, StreamData::Zip(zip) if zip.needs_vm_to_close());
                 zip_callback
                     || matches!(s.data, StreamData::User(_) | StreamData::UserDir(_))
+                    || matches!(&s.data, StreamData::Phar(phar) if phar.dirty)
                     || s.read_filters.iter().chain(&s.write_filters).any(|f| {
                         matches!(f.borrow().kind, crate::builtins::filters::Kind::User { .. })
                     })

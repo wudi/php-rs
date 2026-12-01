@@ -559,14 +559,16 @@ fn ini_get_all(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             // ext/session's own flags: the rest are PHP_INI_ALL
             let access = if n.starts_with(b"session.") {
                 crate::builtins::session::ini_access(&n)
-            } else if n.as_slice() == b"sqlite3.defensive" {
+            } else if matches!(n.as_slice(), b"sqlite3.defensive" | b"tidy.clean_output") {
                 1 // PHP_INI_USER
-            } else if n.as_slice() == b"phar.cache_list" {
+            } else if matches!(n.as_slice(), b"phar.cache_list" | b"tidy.default_config") {
                 4 // PHP_INI_SYSTEM
             } else if n.as_slice() == b"sqlite3.extension_dir"
                 || n.as_slice() == b"hard_timeout"
                 || n.as_slice() == b"ldap.max_links"
+                || matches!(n.as_slice(), b"ffi.enable" | b"ffi.preload")
                 || pgsql_system_ini(&n)
+                || odbc_system_ini(&n)
             {
                 4 // PHP_INI_SYSTEM
             } else {
@@ -620,6 +622,10 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("default_charset", "UTF-8"),
     // DEFAULT_INCLUDE_PATH of the pinned reference (--without-pear).
     ("include_path", ".:"),
+    #[cfg(feature = "ext-tidy")]
+    ("tidy.default_config", ""),
+    #[cfg(feature = "ext-tidy")]
+    ("tidy.clean_output", "0"),
     // the reference build's extension_dir (PHP_EXTENSION_DIR)
     ("extension_dir", super::build_identity::PHP_EXTENSION_DIR),
     ("enable_dl", "1"),
@@ -713,6 +719,14 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("sqlite3.defensive", "1"),
     ("sqlite3.extension_dir", ""),
     // ext/pgsql (ext/pgsql/pgsql.c:489)
+    // ext/odbc (php_odbc.c PHP_INI_BEGIN)
+    ("odbc.allow_persistent", "1"),
+    ("odbc.check_persistent", "1"),
+    ("odbc.max_persistent", "-1"),
+    ("odbc.max_links", "-1"),
+    ("odbc.defaultlrl", "4096"),
+    ("odbc.defaultbinmode", "1"),
+    ("odbc.default_cursortype", "3"),
     ("pgsql.allow_persistent", "1"),
     ("pgsql.auto_reset_persistent", "0"),
     ("pgsql.ignore_notice", "0"),
@@ -731,15 +745,33 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("mysqli.default_socket", "/tmp/mysql.sock"),
     ("mysqli.allow_local_infile", "0"),
     ("mysqli.local_infile_directory", ""),
+    ("dba.default_handler", "flatfile"),
     // ext/phar's three directives (phar.c:185)
     ("phar.readonly", "1"),
     ("phar.require_hash", "1"),
     ("phar.cache_list", ""),
-    // mysqlnd's statistics switches (both off unless enabled)
+    // mysqlnd's statistics switches (both off unless enabled) and the two
+    // directives the mysqli tests set with `-d`. An unregistered name is
+    // dropped, so `net_read_timeout` never reached the socket and a configured
+    // SHA-256 key was invisible.
     ("mysqlnd.collect_statistics", "0"),
     ("mysqlnd.collect_memory_statistics", "0"),
+    ("mysqlnd.net_read_timeout", "86400"),
+    ("mysqlnd.sha256_server_public_key", ""),
     ("ldap.max_links", "-1"),
+    ("ffi.enable", "preload"),
+    ("ffi.preload", ""),
 ];
+
+pub(crate) fn odbc_system_ini(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"odbc.allow_persistent"
+            | b"odbc.check_persistent"
+            | b"odbc.max_persistent"
+            | b"odbc.max_links"
+    )
+}
 
 pub(crate) fn pgsql_system_ini(name: &[u8]) -> bool {
     matches!(
@@ -1252,8 +1284,9 @@ pub fn startup_ini_parsed(vm: &mut Vm, name: &str, value: &str) {
         }
         _ => {
             let mut a = CallArgs::from([Zval::from(name), Zval::from(value)]);
-            let _ = ini_set_impl(vm, &mut a, true);
-            if vm.ini.get(name.as_bytes()).is_none()
+            let rejected = matches!(ini_set_impl(vm, &mut a, true), Zval::Bool(false));
+            if !rejected
+                && vm.ini.get(name.as_bytes()).is_none()
                 && vm
                     .extension_registry()
                     .ini_definition(name.as_bytes())
@@ -1424,9 +1457,23 @@ fn ini_set(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ini_set_impl(vm, a, false)
 }
 
+/// PHP's boolean INI values. Empty and the usual off tokens leave collection
+/// disabled, matching `mysqlnd.collect_statistics=0`.
+fn mysqlnd_stats_on(value: &[u8]) -> bool {
+    !matches!(
+        value.to_ascii_lowercase().as_slice(),
+        b"" | b"0" | b"off" | b"false" | b"no"
+    )
+}
+
 pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     if !vm.extension_registry().ini_available(&n) {
+        return Zval::Bool(false);
+    }
+    // `fpm_php_apply_defines_ex(..., ZEND_INI_SYSTEM)` locked the directive:
+    // a `.user.ini` (PHP_INI_PERDIR) or ini_set cannot change it.
+    if !startup && vm.ini_system.contains(n.to_ascii_lowercase().as_slice()) {
         return Zval::Bool(false);
     }
     let v = arg(a, 1);
@@ -1469,7 +1516,11 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
         return Zval::Bool(false);
     }
     // PHP_INI_SYSTEM: only the ini file / -d at startup may set it
-    if !startup && pgsql_system_ini(&n) {
+    if !startup
+        && (pgsql_system_ini(&n)
+            || odbc_system_ini(&n)
+            || matches!(n.as_slice(), b"ffi.enable" | b"ffi.preload"))
+    {
         return Zval::Bool(false);
     }
     // ext/session's handlers run before the value is stored and may refuse it
@@ -1494,6 +1545,11 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
         && !startup
         && !vs.is_empty()
         && crate::builtins::fs::check_open_basedir(vm, vs.as_bytes())
+    {
+        return Zval::Bool(false);
+    }
+    if n.as_slice() == b"dba.default_handler"
+        && !crate::builtins::dba::set_default_handler(vm, vs.as_bytes())
     {
         return Zval::Bool(false);
     }
@@ -1574,7 +1630,14 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
                     "Invalid date.timezone value '{}', using '{prev}' instead",
                     vs.to_string_lossy()
                 );
-                if startup {
+                if vm.ini_docref_shutdown {
+                    vm.error_at(
+                        crate::vm::E::WARNING,
+                        &format!("PHP Request Shutdown: {msg}"),
+                        ZStr::from("Unknown"),
+                        0,
+                    );
+                } else if startup {
                     vm.error_at(
                         crate::vm::E::WARNING,
                         &format!("PHP Startup: {msg}"),
@@ -1640,7 +1703,15 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
             }
             vm.ext.fiber_stack_size = Some(size as usize);
         }
-        b"precision" => vm.precision = to_long(&Zval::Str(vs.clone())) as i32,
+        b"precision" => {
+            let i = to_long(&Zval::Str(vs.clone()));
+            // OnSetPrecision (main.c): below -1 is FAILURE and the previous
+            // value stays, so php_admin_value[precision]=-2 does not lock it.
+            if i < -1 {
+                return Zval::Bool(false);
+            }
+            vm.precision = i as i32;
+        }
         // OnUpdateTimeout (main.c:491): a runtime change re-arms from now, so
         // set_time_limit() resets the clock and 0 stops it; the startup stage
         // only records the value the request arms at its start
@@ -1718,6 +1789,12 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
             vm.assertions = nv;
         }
         b"include_path" => vm.include_path = vs.clone(),
+        #[cfg(feature = "ext-tidy")]
+        b"tidy.default_config" if !startup => return Zval::Bool(false),
+        #[cfg(feature = "ext-tidy")]
+        b"tidy.clean_output" if !super::tidy::clean_output_setting(vm, &vs, !startup) => {
+            return Zval::Bool(false);
+        }
         // OnUpdate_zlib_output_compression (zlib.c:1271): Off/On, else a
         // quantity; it may not coexist with output_handler, and at runtime
         // it fails once the headers are out
@@ -1986,11 +2063,11 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
                 );
             }
         }
-        // phar_ini_modify_handler: turning phar.readonly off at runtime is
-        // refused when it was on at startup, and every open non-data archive
-        // follows the setting
-        b"phar.readonly" => {
-            if !crate::builtins::phar::ini_handler(vm, ini_parse_bool(vs.as_bytes()), startup) {
+        // phar_ini_modify_handler: turning phar.readonly / phar.require_hash
+        // off at runtime is refused when it was on at startup; readonly also
+        // updates every open non-data archive's write bit
+        b"phar.readonly" | b"phar.require_hash" => {
+            if !crate::builtins::phar::ini_handler(vm, &n, ini_parse_bool(vs.as_bytes()), startup) {
                 return Zval::Bool(false);
             }
         }
@@ -2027,7 +2104,12 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
             .ini_modified_runtime
             .push((ZStr::new(n.clone()), orig));
     }
-    vm.ini.insert(ZStr::new(n.clone()), vs);
+    vm.ini.insert(ZStr::new(n.clone()), vs.clone());
+    // `mysqlnd.collect_statistics` gates the thread-local counters. The value
+    // is applied here because both `-d` and `ini_set` come through this path.
+    if n.as_slice() == b"mysqlnd.collect_statistics" {
+        crate::builtins::mysqli::set_stats_enabled(mysqlnd_stats_on(vs.as_bytes()));
+    }
     // the mbstring hook re-derives its encodings and warns when unknown; at
     // startup `startup_ini_finish` already runs it for the whole set
     if !startup
@@ -2219,13 +2301,19 @@ fn dl(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Bool(false)
 }
 
-fn getcwd(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
+/// Look up the request working directory and report any filesystem error.
+pub(crate) fn current_working_directory(vm: &Vm) -> std::io::Result<ZStr> {
     use std::os::unix::ffi::OsStrExt;
-    // a deleted cwd makes VCWD_GETCWD fail
-    if std::fs::metadata(std::ffi::OsStr::from_bytes(vm.cwd.as_bytes())).is_err() {
-        return Zval::Bool(false);
+    // A deleted working directory makes VCWD_GETCWD fail.
+    std::fs::metadata(std::ffi::OsStr::from_bytes(vm.cwd.as_bytes()))?;
+    Ok(vm.cwd.clone())
+}
+
+fn getcwd(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
+    match current_working_directory(vm) {
+        Ok(cwd) => Zval::Str(cwd),
+        Err(_) => Zval::Bool(false),
     }
-    Zval::Str(vm.cwd.clone())
 }
 
 fn chdir(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -2244,7 +2332,7 @@ fn chdir(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     };
     match std::fs::canonicalize(&path) {
         Ok(path) if path.is_dir() => {
-            vm.cwd = ZStr::from(path.to_string_lossy().into_owned());
+            vm.cwd = ZStr::new(path.into_os_string().into_encoded_bytes());
             vm.ext.stat_cache.clear();
             Zval::Bool(true)
         }
@@ -2454,7 +2542,27 @@ pub fn fpm_pipe_stderr(pipe: &crate::vm::FpmPipe, data: &[u8]) {
     pipe.stderr.borrow_mut().extend_from_slice(data);
 }
 
+/// `php://stdout` under FPM is the child's stdout pipe, not stderr.
+pub fn fpm_pipe_stdout(pipe: &crate::vm::FpmPipe, data: &[u8]) {
+    pipe.stdout.borrow_mut().extend_from_slice(data);
+}
+
 /// zlog's external logger: send `data` to `FCGI_STDERR` now.
+/// `sapi_cgi_log_fastcgi`: join request log lines with `"; "` and no
+/// trailing newline, prefixed by `PHP message: `.
+pub fn fpm_pipe_external_joined(pipe: &crate::vm::FpmPipe, msg: &[u8]) {
+    let mut payload = b"PHP message: ".to_vec();
+    payload.extend_from_slice(msg);
+    if payload.last() == Some(&b'\n') {
+        payload.pop();
+    }
+    let mut buf = pipe.external.borrow_mut();
+    if !buf.is_empty() {
+        buf.extend_from_slice(b"; ");
+    }
+    buf.extend_from_slice(&payload);
+}
+
 pub fn fpm_pipe_external(pipe: &crate::vm::FpmPipe, data: &[u8]) {
     if data.is_empty() {
         return;
@@ -2471,10 +2579,12 @@ pub fn fpm_pipe_external_line(pipe: &crate::vm::FpmPipe, data: &[u8], prefix_len
     }
     let mut msg = &data[prefix_len..];
     msg = msg.strip_suffix(b"\n").unwrap_or(msg);
-    // zlog truncates the forwarded message to log_limit
+    // zlog truncates the forwarded message to log_limit, but the "..."
+    // occupies the bytes *before* the truncation point, so `limit - 3` of the
+    // message survive (the C code keeps limit-3 bytes and ends in "...").
     let mut line = Vec::with_capacity(msg.len() + 8);
-    if pipe.log_limit > 4 && msg.len() > pipe.log_limit {
-        line.extend_from_slice(&msg[..pipe.log_limit - 4]);
+    if pipe.log_limit > 3 && msg.len() > pipe.log_limit - 3 {
+        line.extend_from_slice(&msg[..pipe.log_limit - 3]);
         line.extend_from_slice(b"...");
     } else {
         line.extend_from_slice(msg);
@@ -2505,10 +2615,7 @@ pub(crate) fn fastcgi_finish_request(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
 
 /// `fpm_get_status()` (fpm_status.c): the pool's counters as an array.
 ///
-/// The worker fills `vm.fpm_status` from the live pool before the request, so
-/// the values are the pool's own; the `processes` table is left out — every
-/// worker thread shares one pid, so the reference's per-child rows have no
-/// counterpart. Upgrade when a test inspects `processes`.
+/// The worker snapshots the pool and its worker scoreboard on request startup.
 pub(crate) fn fpm_get_status(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let Some(fields) = vm.fpm_status.clone() else {
         return Zval::Bool(false);
@@ -2597,8 +2704,25 @@ fn php_uname(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Hold while reading or writing the process environment.
-pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+pub fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `sapi_getenv`: FCGI/HTTP request params first (fpm/cgi), with the
+/// HTTP_PROXY CVE-2016-5385 block from `main/SAPI.c`.
+fn sapi_getenv(vm: &Vm, name: &[u8]) -> Option<Vec<u8>> {
+    if name.eq_ignore_ascii_case(b"HTTP_PROXY") {
+        return None;
+    }
+    let Some(req) = vm.server_request.as_ref() else {
+        return None;
+    };
+    // Last match wins, matching FCGI_GETENV's overwrite semantics.
+    req.server
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.clone())
 }
 
 fn getenv(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -2606,16 +2730,38 @@ fn getenv(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         if vm.sandbox.is_some() && !crate::sandbox::check_env_read(vm, None) {
             return Zval::Bool(false);
         }
+        // `php_load_environment_variables` under FPM: OS environ, then the
+        // request's FCGI params (`cgi_php_load_environment_variables`).
         let _guard = env_lock();
         let mut out = ZArray::new();
         for (k, v) in std::env::vars() {
             out.set(Key::from(k.as_str()), Zval::from(v));
+        }
+        if let Some(req) = vm.server_request.as_ref() {
+            for (k, v) in &req.server {
+                if k.eq_ignore_ascii_case(b"HTTP_PROXY") {
+                    // `check_http_proxy`: keep only a real OS HTTP_PROXY
+                    if std::env::var_os("HTTP_PROXY").is_none()
+                        && std::env::var_os("http_proxy").is_none()
+                    {
+                        continue;
+                    }
+                }
+                out.set(
+                    Key::from_bytes(k),
+                    Zval::Str(crate::zval::ZStr::from_slice(v)),
+                );
+            }
         }
         return Zval::arr(out);
     }
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     if vm.sandbox.is_some() && !crate::sandbox::check_env_read(vm, Some(&n)) {
         return Zval::Bool(false);
+    }
+    // `getenv($name)`: sapi_getenv first, then the process environ.
+    if let Some(v) = sapi_getenv(vm, &n) {
+        return Zval::Str(crate::zval::ZStr::from_slice(&v));
     }
     let _guard = env_lock();
     match std::env::var(String::from_utf8_lossy(&n).as_ref()) {

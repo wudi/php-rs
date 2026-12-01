@@ -157,6 +157,30 @@ fn error_object(vm: &mut Vm, e: &XmlError) -> Zval {
     Zval::Obj(o)
 }
 
+/// Re-parse `source` with libxml2 so a failed WSDL load can quote
+/// `xmlGetLastError()->message` exactly as `php_sdl.c` does (bug44811).
+/// `soap_xmlParse_ex` nulls SAX error/warning callbacks; `NOERROR`/`NOWARNING`
+/// keep the probe from emitting PHP warnings while still filling last_error.
+pub(crate) fn soap_wsdl_parse_error_message(source: &[u8]) -> Option<String> {
+    unsafe { ffi::xmlResetLastError() };
+    let nul = crate::zval::prefix_nul(source);
+    let _quiet = crate::builtins::xmlrw::Quiet::new();
+    let doc = unsafe {
+        ffi::xmlReadMemory(
+            nul.as_ptr() as *const c_char,
+            nul.len() as c_int,
+            std::ptr::null(),
+            std::ptr::null(),
+            ffi::XML_PARSE_HUGE | ffi::XML_PARSE_NOERROR | ffi::XML_PARSE_NOWARNING,
+        )
+    };
+    if !doc.is_null() {
+        unsafe { ffi::xmlFreeDoc(doc) };
+        return None;
+    }
+    libxml_last_error().map(|error| String::from_utf8_lossy(&error.message).into_owned())
+}
+
 /// `xmlGetLastError()` as a `LibXMLError`, for when the internal list is off.
 fn libxml_last_error() -> Option<XmlError> {
     let (mut level, mut code, mut column, mut line) = (0, 0, 0, 0);
@@ -611,7 +635,9 @@ unsafe extern "C" fn streams_io_write(
     else {
         return -1;
     };
-    match stream.write(bytes, vm) {
+    let written = stream.write(bytes, vm);
+    crate::builtins::streams::close_owned_stream(vm, stream);
+    match written {
         Some(_) => 0,
         None => -1,
     }

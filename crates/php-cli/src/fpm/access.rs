@@ -8,10 +8,16 @@ use super::server::FpmRequest;
 
 pub fn format(fmt: &str, req: &FpmRequest, code: i64, took: i64) -> String {
     let uri = req.param(b"REQUEST_URI").unwrap_or_default();
-    let (script, query) = match uri.iter().position(|&c| c == b'?') {
+    let query_param = req.param(b"QUERY_STRING");
+    let (script_from_uri, query_from_uri) = match uri.iter().position(|&c| c == b'?') {
         Some(i) => (&uri[..i], &uri[i + 1..]),
         None => (uri, &b""[..]),
     };
+    // `%r` is `SG(request_info).request_uri` (SCRIPT_NAME), and `%q` is
+    // QUERY_STRING alone. `%Q` is the `?` that joins them.
+    let request_uri = req.param(b"SCRIPT_NAME").unwrap_or(script_from_uri);
+    let query = query_param.unwrap_or(query_from_uri);
+    let script = request_uri;
     let method = req.param(b"REQUEST_METHOD").unwrap_or_default();
     let remote = req.param(b"REMOTE_ADDR").unwrap_or_default();
     let user = req
@@ -82,13 +88,13 @@ pub fn format(fmt: &str, req: &FpmRequest, code: i64, took: i64) -> String {
                 req.param(b"SERVER_PORT").unwrap_or_default(),
             )),
             b'P' => out.push_str(&format!("{}", std::process::id())),
-            b'q' => {
+            b'q' => out.push_str(&String::from_utf8_lossy(query)),
+            b'Q' => {
                 if !query.is_empty() {
                     out.push('?');
-                    out.push_str(&String::from_utf8_lossy(query));
                 }
             }
-            b'r' => out.push_str(&String::from_utf8_lossy(uri)),
+            b'r' => out.push_str(&String::from_utf8_lossy(request_uri)),
             b'R' => out.push_str(&String::from_utf8_lossy(remote)),
             b's' => out.push_str(&code.to_string()),
             b't' => out.push_str(&String::from_utf8_lossy(&super::local_time(

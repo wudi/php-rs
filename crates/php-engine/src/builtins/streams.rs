@@ -232,15 +232,18 @@ fn fopen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             (r, w)
         }
     };
-    let resolved = if has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2)) {
+    let use_include_path = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
+    let intercepted = super::phar::stream::intercepted_file(vm, &path, use_include_path);
+    let resolved = if intercepted.is_none() && use_include_path {
         resolve_include_path(vm, &path)
     } else {
         None
     };
-    let open_path = resolved.as_deref().unwrap_or(&path);
+    let path = intercepted.as_deref().unwrap_or(&path);
+    let open_path = resolved.as_deref().unwrap_or(path);
     match open_wrapper(vm, open_path, &mode, readable, writable, &ctx) {
         Some(o) => {
-            let s = o.into_stream(vm, &path, readable, writable, "fopen");
+            let s = o.into_stream(vm, path, readable, writable, "fopen");
             let temp = matches!(s.stream_type, "TEMP" | "RFC2397");
             let z = make_resource(vm, ResourceKind::Stream(s));
             // php_stream_temp_create_ex encloses a memory stream, which
@@ -500,6 +503,9 @@ fn read_all<B: ByteOutput + Default + From<Vec<u8>>>(
         for_include,
     )?;
     let mut s = o.into_stream(vm, path, true, false, fname);
+    if for_include && s.wrapper_type == Some("phar") {
+        super::phar::stream::note_include(vm, path);
+    }
     let wrapper_data = s.wrapper_data.clone();
     let has_user_filter = s
         .read_filters
@@ -638,6 +644,14 @@ pub fn open_for_scanning(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8
 /// or at most `limit` bytes.
 pub(crate) fn read_stream(vm: &mut Vm, v: &Zval, limit: Option<usize>) -> Option<Vec<u8>> {
     let mut s = crate::resource::stream_of(vm, v)?;
+    read_stream_bytes(vm, &mut s, limit)
+}
+
+pub(crate) fn read_stream_bytes(
+    vm: &mut Vm,
+    s: &mut Stream,
+    limit: Option<usize>,
+) -> Option<Vec<u8>> {
     let max = limit.unwrap_or(usize::MAX);
     let mut out = Vec::new();
     while out.len() < max {
@@ -680,7 +694,27 @@ pub(crate) fn open_read_wrapped(
     fname: &str,
     ctx: &Option<Zval>,
 ) -> Option<OpenedRead> {
-    let o = open_wrapper_as(vm, path, b"rb", true, false, fname, ctx)?;
+    open_read_wrapped_ex(vm, path, fname, ctx, true)
+}
+
+pub(crate) fn open_read_wrapped_ex(
+    vm: &mut Vm,
+    path: &[u8],
+    fname: &str,
+    ctx: &Option<Zval>,
+    report_errors: bool,
+) -> Option<OpenedRead> {
+    let o = open_wrapper_ex(
+        vm,
+        path,
+        b"rb",
+        true,
+        false,
+        fname,
+        ctx,
+        report_errors,
+        false,
+    )?;
     let s = o.into_stream(vm, path, true, false, fname);
     let user_filter = s
         .read_filters
@@ -714,6 +748,12 @@ pub(crate) fn open_write(
     let s = o.into_stream(vm, path, false, true, fname);
     burn_stream_id(vm, &s);
     Some(s)
+}
+
+pub(crate) fn close_owned_stream(vm: &mut Vm, mut stream: Stream) {
+    if let StreamData::Phar(phar) = &mut stream.data {
+        phar.flush(vm);
+    }
 }
 
 /// Spend the ids an internal open registers and then drops: one for the
@@ -896,6 +936,12 @@ fn resolve_include_path(vm: &mut Vm, path: &[u8]) -> Option<Vec<u8>> {
     {
         return realpath(vm, path);
     }
+    // Prefer the VM resolver: it understands `phar://` include_path entries
+    // and the running phar entry directory (util.c:phar_find_in_include_path).
+    if let Some(found) = vm.resolve_include_path(vm.caller_frame_idx(), path) {
+        use std::os::unix::ffi::OsStrExt;
+        return Some(found.as_os_str().as_bytes().to_vec());
+    }
     let list = vm.include_path.clone();
     if list.is_empty() {
         return realpath(vm, path);
@@ -903,6 +949,9 @@ fn resolve_include_path(vm: &mut Vm, path: &[u8]) -> Option<Vec<u8>> {
     for dir in list.as_bytes().split(|&c| c == b':') {
         // fopen_wrappers.c:583 always writes the separator, so an empty entry
         // means the filesystem root and "." means the cwd
+        if super::fs::is_stream_path(dir) {
+            continue;
+        }
         let mut try_path = dir.to_vec();
         try_path.push(b'/');
         try_path.extend_from_slice(path);
@@ -1209,7 +1258,16 @@ pub(crate) fn open_wrapper_ex(
     }
     // the phar wrapper (ext/phar/stream.c)
     if registered && lower.starts_with(b"phar://") {
-        return super::phar::stream::open(vm, path, mode, readable, writable, fname);
+        return super::phar::stream::open_ex(
+            vm,
+            path,
+            mode,
+            readable,
+            writable,
+            fname,
+            ctx.as_ref(),
+            for_include,
+        );
     }
     // the zip wrapper (zip_stream.c:php_stream_zip_opener): no '#' means the
     // wrapper logs nothing and the caller reports "operation failed"
@@ -1739,6 +1797,21 @@ fn open_php(
         // on `ops->write == NULL` -- not on the fopen mode string
         // (php_fopen_wrapper.c:408 php_stream_fopen_from_fd)
         b"stdin" | b"fd/0" | b"stdout" | b"fd/1" | b"stderr" | b"fd/2" => {
+            // Under FPM the child's stdout/stderr are the pipes its master
+            // reads and decorates (`fpm_stdio_child_use_pipes`), so the
+            // FpmPipe-backed Stdout/Stderr streams carry the bytes there; a
+            // real `dup(2)` would bypass the pipe decorator entirely.
+            if vm.fpm_pipe.is_some() {
+                let data = match lower {
+                    b"stderr" | b"fd/2" => StreamData::Stderr,
+                    b"stdout" | b"fd/1" => StreamData::Stdout,
+                    _ => StreamData::File(unsafe {
+                        use std::os::unix::io::FromRawFd;
+                        std::fs::File::from_raw_fd(libc::dup(0))
+                    }),
+                };
+                return Some(Opened::new(data, Some("PHP"), "STDIO", mode).mode_ignored());
+            }
             // php_cli.c:534-536 opened the STDIN/STDOUT/STDERR constants on
             // the real descriptors at startup, so every later php://std* (and
             // php://fd/0..2) is "fd = dup(fd)" (php_fopen_wrapper.c:245-288).
@@ -1755,17 +1828,41 @@ fn open_php(
                 ));
                 return None;
             }
-            use std::os::unix::io::FromRawFd;
-            // SAFETY: dup is a fresh descriptor we now own
-            return Some(
-                Opened::new(
-                    StreamData::File(unsafe { std::fs::File::from_raw_fd(dup) }),
-                    Some("PHP"),
-                    "STDIO",
-                    mode,
-                )
-                .mode_ignored(),
-            );
+            // php_fopen_wrapper.c: a socket fd becomes a socket stream, so a
+            // listener dup'd onto stdin can still stream_socket_accept.
+            match crate::net::adopt_listening_socket(dup) {
+                Ok(sock) => {
+                    let label = sock.label();
+                    return Some(
+                        Opened::new(
+                            StreamData::Net(crate::net::NetSocket::new(sock)),
+                            Some("PHP"),
+                            label,
+                            b"r+",
+                        )
+                        .mode_ignored(),
+                    );
+                }
+                Err(dup) if dup >= 0 => {
+                    use std::os::unix::io::FromRawFd;
+                    // SAFETY: dup is a fresh descriptor we now own
+                    return Some(
+                        Opened::new(
+                            StreamData::File(unsafe { std::fs::File::from_raw_fd(dup) }),
+                            Some("PHP"),
+                            "STDIO",
+                            mode,
+                        )
+                        .mode_ignored(),
+                    );
+                }
+                Err(_) => {
+                    vm.warn(format!(
+                        "{fname}({shown}): Failed to open stream: operation failed"
+                    ));
+                    return None;
+                }
+            }
         }
         // php://input is its own "Input" op set over a temp stream; the
         // cli-server SAPI seeds it with the request body
@@ -2064,7 +2161,11 @@ pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str
                 let _ = b.write(data);
             }
             return None;
-        } else if !matches!(s.stream_type, "Input" | "MEMORY" | "TEMP") {
+        } else if !matches!(
+            s.stream_type,
+            "Input" | "MEMORY" | "TEMP" | "dir" | "phar_dir"
+        ) {
+            // plain/phar dirstream write ops return -1 with no notice (027.phpt).
             vm.notice(format!(
                 "{fname}(): Write of {} bytes failed with errno=9 Bad file descriptor",
                 data.len()
@@ -2073,8 +2174,13 @@ pub(crate) fn write_stream(vm: &mut Vm, s: &mut Stream, data: &[u8], fname: &str
         return None;
     }
     if matches!(s.data, StreamData::Stdout) && s.write_filters.is_empty() {
-        // php://stdout and the STDOUT constant write to fd 1: they bypass
-        // every ob_start() level (vm.output_write only for php://output)
+        // php://stdout and the STDOUT constant write to fd 1. Under FPM that
+        // fd is the master's pipe (fpm_stdio_child_use_pipes), not the
+        // FastCGI response. They bypass every ob_start() level.
+        if let Some(pipe) = &vm.fpm_pipe {
+            super::errfuncs::fpm_pipe_stdout(pipe, data);
+            return Some(data.len());
+        }
         vm.sapi_write_unbuffered(data);
         return Some(data.len());
     }
@@ -2292,6 +2398,7 @@ pub(crate) fn close_stream(
         match &mut s.data {
             // xp_ssl.c's close op sends close_notify on an active session
             StreamData::Net(n) => n.close_tls(),
+            StreamData::Phar(phar) => phar.flush(vm),
             StreamData::User(us) => us.close(vm),
             // userspace.c:691: a dir stream closes with dir_closedir
             StreamData::UserDir(us) => us.closedir(vm),
@@ -2326,6 +2433,9 @@ fn set_stream_gone(r: &std::rc::Rc<crate::resource::Resource>) {
 
 pub(crate) fn ftell(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
+    if let Some(pos) = super::fs::dir_stream_tell(&v) {
+        return Zval::Long(pos);
+    }
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
     };
@@ -2337,17 +2447,20 @@ pub(crate) fn ftell(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 pub(crate) fn fseek(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
-    if super::fs::dir_stream_rewind(&v) {
-        return Zval::Long(0);
-    }
-    let Some(mut s) = stream_of(vm, &v) else {
-        return Zval::Long(-1);
-    };
     let offset = crate::vm::ops::to_long(&arg(args, 1));
     let whence = if has_arg(args, 2) {
         crate::vm::ops::to_long(&arg(args, 2))
     } else {
         0
+    };
+    if let Some((ok, _)) = super::fs::dir_stream_seek(&v, offset, whence) {
+        return Zval::Long(if ok { 0 } else { -1 });
+    }
+    if super::fs::dir_stream_rewind(&v) {
+        return Zval::Long(0);
+    }
+    let Some(mut s) = stream_of(vm, &v) else {
+        return Zval::Long(-1);
     };
     let no_seek = no_seek(&s);
     let ok = s.seek_sync(offset, whence, vm);

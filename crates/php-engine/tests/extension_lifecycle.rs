@@ -284,12 +284,12 @@ fn lint_and_parse_errors_start_and_close_the_request_once() {
 #[test]
 fn startup_allocations_remain_charged_after_compilation() {
     fn start(vm: &mut Vm) {
+        let bytes = php_engine::byte_buffer::ByteBuffer::repeat(b"x", 1_000_000);
         vm.extension_state(b"log")
             .unwrap()
-            // `from_slice` charges an owned ByteBuffer; a raw `Vec` input is
-            // only observed by the test-only allocator hook, which integration
-            // tests do not link.
-            .retain(Zval::Str(ZStr::from_slice(&vec![b'x'; 1_000_000])))
+            // Charge through the owned ByteBuffer path so the retention is
+            // visible without the test-only allocator hook.
+            .retain(Zval::Str(ZStr::from_buffer(bytes)))
             .unwrap();
     }
     let _request = RequestGuard::begin();

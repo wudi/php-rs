@@ -43,7 +43,7 @@ pub(super) const PAGE: usize = 4096;
 pub(super) const CHUNK: usize = 2 * 1024 * 1024;
 pub(super) const CHUNK_PAGES: usize = CHUNK / PAGE - 1;
 pub(super) const MAX_SMALL: usize = 3072;
-pub(super) const MAX_LARGE: usize = CHUNK - PAGE;
+pub(crate) const MAX_LARGE: usize = CHUNK - PAGE;
 /// A zend_string header and its trailing NUL, absent from a Rust byte buffer.
 pub(super) const ZEND_OVERHEAD: usize = 25;
 /// Retain the existing compatibility scale: Rust zvals/hash slots occupy
@@ -287,11 +287,45 @@ impl Model {
                 }
             };
         }
-        if request > MAX_SMALL && CHUNK > self.values[LIMIT_I].saturating_sub(self.real_usage()) {
+        if request > MAX_SMALL
+            && pages_for(request) > self.values[FREE_PAGES_I]
+            && CHUNK > self.values[LIMIT_I].saturating_sub(self.real_usage())
+        {
             self.record_overflow(CHUNK);
             return true;
         }
         false
+    }
+
+    /// `zend_mm_check_limit(heap, add_size)`: the soft trip reports `add_size`
+    /// itself (huge grow deltas, page-aligned mapping growth).
+    pub(super) fn demand_add_model(&mut self, add_size: usize) -> bool {
+        if add_size == 0 {
+            return false;
+        }
+        if add_size > self.values[LIMIT_I].saturating_sub(self.real_usage()) {
+            self.record_overflow(add_size);
+            return true;
+        }
+        false
+    }
+
+    /// Charge page-aligned huge bytes without a physical mapping (convert-time
+    /// real_size that tracks Zend's private_data / mraw geometry).
+    pub(super) fn note_huge_bytes_model(&mut self, bytes: usize) -> bool {
+        let mapped = align(bytes.max(1), real_page());
+        if mapped > self.values[LIMIT_I].saturating_sub(self.real_usage()) {
+            self.record_overflow(mapped);
+            return true;
+        }
+        self.add(HUGE_BYTES_I, mapped);
+        self.raise_peaks();
+        false
+    }
+
+    pub(super) fn release_huge_bytes_model(&mut self, bytes: usize) {
+        let mapped = align(bytes.max(1), real_page());
+        self.sub(HUGE_BYTES_I, mapped);
     }
 
     pub(super) fn note_free_kind(&mut self, n: usize, raw: bool, ptr: AllocationIdentity) {

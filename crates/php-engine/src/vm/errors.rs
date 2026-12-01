@@ -385,6 +385,12 @@ impl Vm<'_> {
             m.extend_from_slice(b" in ");
             m.extend_from_slice(file);
             m.extend_from_slice(format!(" on line {line}").as_bytes());
+            if let Some(bt) = &backtrace {
+                if !bt.is_empty() {
+                    m.extend_from_slice(b"\nStack trace:\n");
+                    m.extend_from_slice(bt.as_bytes());
+                }
+            }
             self.log_err(&m);
         }
         if display
@@ -483,6 +489,13 @@ impl Vm<'_> {
                 let _ = f.write_all(&line);
             }
             _ => {
+                if self.sapi_name == "fpm-fcgi" {
+                    if let Some(pipe) = &self.fpm_pipe {
+                        // `sapi_cgi_log_fastcgi`: the first message of the
+                        // request is raw; later ones are joined with "; ".
+                        crate::builtins::errfuncs::fpm_pipe_external_joined(pipe, msg);
+                    }
+                }
                 let mut line = msg.to_vec();
                 line.push(b'\n');
                 super::output::stderr_write(&line);
@@ -1427,7 +1440,11 @@ fn build_trace_arg(vm: &Vm, s: &mut Vec<u8>, v: &Zval) {
                 s.extend_from_slice(b", ");
             } else {
                 s.extend_from_slice(b"Object(");
-                s.extend_from_slice(crate::zval::prefix_nul(o.class_name().as_bytes()));
+                if let Some(name) = crate::builtins::ffi::debug_name(o) {
+                    s.extend_from_slice(name.as_bytes());
+                } else {
+                    s.extend_from_slice(crate::zval::prefix_nul(o.class_name().as_bytes()));
+                }
                 s.extend_from_slice(b"), ");
             }
         }

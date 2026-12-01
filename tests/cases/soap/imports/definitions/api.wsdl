@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://schemas.xmlsoap.org/wsdl/"
+             xmlns:api="urn:inventory:api"
+             xmlns:types="urn:inventory:types"
+             targetNamespace="urn:inventory:api">
+  <import namespace="urn:inventory:service" location="../service.wsdl"/>
+  <import namespace="urn:inventory:types" xml:base="../" location="types.xsd"/>
+  <message name="StockRequest"><part name="sku" element="types:stockSku"/></message>
+  <message name="StockResponse"><part name="available" element="types:stockAvailable"/></message>
+  <portType name="Inventory">
+    <operation name="inStock">
+      <input message="api:StockRequest"/>
+      <output message="api:StockResponse"/>
+    </operation>
+  </portType>
+</definitions>

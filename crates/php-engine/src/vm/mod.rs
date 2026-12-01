@@ -340,8 +340,9 @@ const _: () = {
 /// The worker's stderr pipe to FPM's master, plus zlog's external-logger
 /// buffer (`FCGI_STDERR`).
 ///
-/// `stderr` collects what the child wrote to stdout/stderr; the master's pipe
-/// reader turns it into log lines when `catch_workers_output` is on.
+/// `stdout` and `stderr` are the child's two pipes. The master finishes the
+/// open line when the next read is the other one, so they stay separate.
+/// `stderr` also receives `error_log`'s child-side copy.
 /// `external` collects what zlog's external logger forwards straight to the
 /// client, which is how `error_log()` reaches `FCGI_STDERR` under FPM. `fd` is
 /// the client connection and `log_limit` bounds each forwarded message.
@@ -349,6 +350,7 @@ const _: () = {
 pub struct FpmPipe {
     pub fd: i32,
     pub log_limit: usize,
+    pub stdout: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
     pub stderr: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
     pub external: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
     /// `fastcgi_finish_request` asked for `fpm_stdio_flush_child`'s marker
@@ -471,6 +473,9 @@ pub struct VmState {
     pub out: std::io::BufWriter<output::Out>,
     /// bytes written to the real stdout so far
     pub headers_sent: bool,
+    /// CLI server client socket. A failed header send leaves `headers_sent`
+    /// false (`sapi_cli_server_send_headers`, GH-23425).
+    pub cli_client: Option<std::os::unix::io::RawFd>,
     /// `fastcgi_finish_request()` ran: the response is over, and this is the
     /// body it sent
     pub sapi_finished: bool,
@@ -481,6 +486,9 @@ pub struct VmState {
     /// its stdout/stderr there (the master turns it into log lines), instead
     /// of the process stderr a CLI build uses.
     pub fpm_pipe: Option<FpmPipe>,
+    /// `PHP_VALUE` is applied while the previous request's shutdown flag is
+    /// still set, so the diagnostic says "PHP Request Shutdown".
+    pub ini_docref_shutdown: bool,
     /// `OG(flags) & PHP_OUTPUT_ACTIVATED`: module-startup writes go straight to
     /// stdout without sending headers, so they do not set `headers_sent`
     pub output_activated: bool,
@@ -531,6 +539,11 @@ pub struct VmState {
     pub included: HashSet<ZStr>,
     pub included_order: Vec<ZStr>,
     pub ini: crate::array::FastHashMap<ZStr, ZStr>,
+    /// `zend_ini_entry.modified` with PHP_INI_SYSTEM: names a
+    /// `php_admin_value`/`php_admin_flag` locked so a later `.user.ini` or
+    /// `ini_set` cannot change them (`fpm_php_apply_defines_ex` with
+    /// ZEND_INI_SYSTEM). Keyed by the lower-cased directive name.
+    pub ini_system: std::collections::HashSet<ZStr>,
     /// the startup configuration hash (`PG(configuration_hash)`): what
     /// `-d` and the ini file defined, which `get_cfg_var` reads. Runtime
     /// `ini_set` does not touch it.
@@ -547,6 +560,10 @@ pub struct VmState {
     /// `script_filename` in sapi/cli: what `SCRIPT_FILENAME`/`PATH_TRANSLATED`
     /// report. `None` means `$argv[0]`; `php -r` passes an empty string.
     pub script_filename: Option<ZStr>,
+    /// `php_self` in sapi/cli: what `PHP_SELF`/`SCRIPT_NAME` report. `None`
+    /// means `$argv[0]`, or `main_file` when argc is still 0. `php -i` sets
+    /// the empty string before the CLI rewrites either name (php_cli.c:313).
+    pub php_self: Option<ZStr>,
     pub shutdown_functions: call_buffer::FrameControlBuffer<(Call, ValueBuffer)>,
     /// `BG(user_tick_functions)`: (callback, bound args, `calling`)
     pub tick_functions: Vec<(Zval, Vec<Zval>, bool)>,
@@ -751,6 +768,14 @@ impl crate::compile::CompileEnv for Env<'_> {
     fn class_exists(&self, lcname: &[u8]) -> bool {
         self.vm.classes.contains_key(lcname)
             || crate::builtins::classes::is_builtin_class(self.vm, lcname)
+    }
+    fn inherited_methods(&self, class: &[u8], names: &[&[u8]]) -> Vec<Option<FuncRef>> {
+        crate::builtins::classes::inherited_methods(
+            self.vm.extension_registry(),
+            |name| self.vm.classes.get(name).cloned(),
+            class,
+            names,
+        )
     }
     fn function_exists(&self, lcname: &[u8]) -> bool {
         self.vm.functions.contains_key(lcname)
@@ -986,10 +1011,12 @@ impl Vm<'_> {
             ob_produced_output: false,
             out: std::io::BufWriter::with_capacity(8192, output::Out::Stdout(std::io::stdout())),
             headers_sent: false,
+            cli_client: None,
             sapi_finished: false,
             sapi_finished_output: None,
             fpm_status: None,
             fpm_pipe: None,
+            ini_docref_shutdown: false,
             output_activated: false,
             headers: Vec::new(),
             response_code: 0,
@@ -1016,6 +1043,7 @@ impl Vm<'_> {
             included: HashSet::new(),
             included_order: Vec::new(),
             ini: Default::default(),
+            ini_system: Default::default(),
             cfg: Default::default(),
             ini_loaded_file: None,
             request_user_agent: None,
@@ -1025,6 +1053,7 @@ impl Vm<'_> {
             timer: Default::default(),
             main_file: ZStr::empty(),
             script_filename: None,
+            php_self: None,
             shutdown_functions: call_buffer::FrameControlBuffer::new(),
             tick_functions: Vec::new(),
             ticks_count: 0,
@@ -1100,7 +1129,7 @@ impl Vm<'_> {
         };
         crate::builtins::locale::initialize_ctype();
         vm.cwd = std::env::current_dir()
-            .map(|p| ZStr::from(p.to_string_lossy().into_owned()))
+            .map(|p| ZStr::new(p.into_os_string().into_encoded_bytes()))
             .unwrap_or_default();
         if let Err(error) = crate::builtins::register(&mut vm) {
             vm.shutdown();
@@ -2050,9 +2079,16 @@ impl Vm<'_> {
                 frame.flags = fflags::MAIN | fflags::NESTED;
                 self.frames.push(frame);
             }
+            // `.user.ini` is applied before the post reader (gh8157):
+            // `post_max_size` has to be the per-dir value when the body is
+            // accepted or rejected.
+            if self.sapi_name == "fpm-fcgi" {
+                self.load_user_ini();
+            }
             self.init_superglobals();
             self.create_jit_globals();
             self.mark_sym_watermark();
+            crate::object::warm_store();
             crate::mem::calibrate();
             self.output_activated = true;
             self.start_timeout();
@@ -2070,8 +2106,104 @@ impl Vm<'_> {
             #[cfg(feature = "ext-zlib")]
             self.start_zlib_output();
             self.start_output_handler();
+            self.start_output_buffering();
+            #[cfg(feature = "ext-tidy")]
+            if self.ext.tidy_clean_output
+                && !self
+                    .ob
+                    .iter()
+                    .any(|buffer| buffer.name.as_bytes() == b"ob_tidyhandler")
+            {
+                crate::builtins::tidy::start_output(self, 112);
+            }
         }
         self.exception.is_none() && !self.bailout && !self.exiting
+    }
+
+    /// `php_cgi_ini_activate_user_config` (fpm_main.c:730): load the user
+    /// `.user.ini` files for the current script's directory tree, from the
+    /// script's directory up to DOCUMENT_ROOT. Each file applies
+    /// PHP_INI_PERDIR (`php_value`) directives only.
+    fn load_user_ini(&mut self) {
+        let filename = self
+            .ini
+            .get(b"user_ini.filename".as_slice())
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .unwrap_or_else(|| ".user.ini".to_string());
+        if filename.is_empty() {
+            return;
+        }
+        // the script the request will run (main_file) and DOCUMENT_ROOT
+        let script = String::from_utf8_lossy(&self.main_file).into_owned();
+        let doc_root = self
+            .server_request
+            .as_ref()
+            .and_then(|r| r.server.iter().find(|(k, _)| k == b"DOCUMENT_ROOT"))
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned());
+        let script_dir = std::path::Path::new(&script)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // Walk the script directory up to (and including) DOCUMENT_ROOT; the
+        // reference applies root-to-leaf, but the observable result here is a
+        // single `.user.ini` next to the test's script.
+        let mut dirs: Vec<String> = Vec::new();
+        let mut dir = script_dir.clone();
+        loop {
+            dirs.push(dir.clone());
+            if let Some(root) = &doc_root
+                && dir == *root
+            {
+                break;
+            }
+            let Some(parent) = std::path::Path::new(&dir).parent() else {
+                break;
+            };
+            let parent = parent.to_string_lossy().into_owned();
+            if parent == dir {
+                break;
+            }
+            dir = parent;
+        }
+        // root-to-leaf order
+        dirs.reverse();
+        for dir in dirs {
+            let path = format!("{dir}/{filename}");
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if let Some(entries) = crate::builtins::ini::parse(self, &bytes, false, 0, Some(&path))
+            {
+                for (key, value) in entries.iter() {
+                    if let (crate::array::Key::Str(k), Zval::Str(v)) = (&*key, &*value) {
+                        // php_parse_user_ini_file: PHP_INI_PERDIR only; a
+                        // php_admin_value (SYSTEM) entry has already locked it.
+                        let name = k.to_string_lossy();
+                        let value = v.to_string_lossy();
+                        if crate::builtins::session::is_perdir(name.as_bytes()) {
+                            continue;
+                        }
+                        // `php_ini_activate_config(..., PHP_INI_PERDIR, HTACCESS)`
+                        // can change PERDIR directives such as `post_max_size`,
+                        // which `ini_set` (PHP_INI_USER only) refuses.
+                        let mut a = crate::args::Arguments::from([
+                            Zval::from(name.as_str()),
+                            Zval::from(value.as_str()),
+                        ]);
+                        let set = crate::builtins::errfuncs::ini_set_impl(self, &mut a, false);
+                        if matches!(set, Zval::Bool(false)) {
+                            let key = crate::zval::ZStr::from(name.to_ascii_lowercase());
+                            if !self.ini_system.contains(key.as_bytes())
+                                && self.ini.contains_key(&key)
+                            {
+                                self.ini
+                                    .insert(key, crate::zval::ZStr::from(value.as_str()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// `php_lint_script`: parse and compile `path` without running it, so
@@ -2177,7 +2309,13 @@ impl Vm<'_> {
         let preload = self.ini_script(b"opcache.preload");
         let startup_usage = crate::mem::snapshot_usage();
         let mut ret = None;
-        match self.compile_source(src, abs.as_bytes(), direct) {
+        let embedded_stub = if direct {
+            None
+        } else {
+            crate::builtins::phar::stream::embedded_stub(self, abs.as_bytes(), src)
+        };
+        let source = embedded_stub.as_deref().unwrap_or(src);
+        match self.compile_source(source, abs.as_bytes(), direct) {
             Some(oa) => {
                 // Preserve the startup/router global table while replacing its
                 // frame with the compiled script's CV layout.
@@ -2283,17 +2421,10 @@ impl Vm<'_> {
     fn run_ini_script(&mut self, path: &[u8]) {
         let resolved = self.resolve_include_path(0, path);
         let Some(p) = resolved else {
-            let shown = String::from_utf8_lossy(path);
-            self.error(
-                E::ERROR,
-                &format!(
-                    "Failed opening '{shown}' for inclusion (include_path='{}')",
-                    self.include_path_str()
-                ),
-            );
-            return;
-        };
-        let Ok(src) = std::fs::read(&p) else {
+            if crate::builtins::fs::open_basedir_detail(self, path).is_some() {
+                self.startup_basedir_fail(path, path);
+                return;
+            }
             let shown = String::from_utf8_lossy(path);
             self.error(
                 E::ERROR,
@@ -2305,11 +2436,53 @@ impl Vm<'_> {
             return;
         };
         use std::os::unix::ffi::OsStrExt;
+        let resolved_bytes = p.as_os_str().as_bytes().to_vec();
+        if crate::builtins::fs::open_basedir_detail(self, &resolved_bytes).is_some() {
+            self.startup_basedir_fail(path, &resolved_bytes);
+            return;
+        }
+        let Ok(src) = std::fs::read(&p) else {
+            let shown = String::from_utf8_lossy(path);
+            self.error(
+                E::ERROR,
+                &format!(
+                    "Failed opening '{shown}' for inclusion (include_path='{}')",
+                    self.include_path_str()
+                ),
+            );
+            return;
+        };
         let canon = std::fs::canonicalize(&p).unwrap_or(p.clone());
         let fname = ZStr::from_slice(canon.as_os_str().as_bytes());
         self.included.insert(fname.clone());
         self.included_order.push(fname.clone());
         let _ = self.exec_include(0, &src, &fname, false);
+    }
+
+    /// auto_prepend/append open before any user frame is active, so both
+    /// warnings and the fatal are reported from `Unknown` on line 0.
+    fn startup_basedir_fail(&mut self, original: &[u8], checked: &[u8]) {
+        let unknown = ZStr::empty();
+        if let Some(detail) = crate::builtins::fs::open_basedir_detail(self, checked) {
+            self.error_at(
+                E::WARNING,
+                &format!("Unknown: {detail}"),
+                unknown.clone(),
+                0,
+            );
+        }
+        self.error_at(
+            E::WARNING,
+            "Unknown: Failed to open stream: Operation not permitted",
+            unknown.clone(),
+            0,
+        );
+        let mut msg = b"Failed opening required '".to_vec();
+        msg.extend_from_slice(original);
+        msg.extend_from_slice(b"' (include_path='");
+        msg.extend_from_slice(&self.include_path);
+        msg.extend_from_slice(b"')");
+        self.error_at_bytes(E::ERROR, &msg, unknown, 0);
     }
 
     fn include_path_str(&self) -> String {
@@ -2364,12 +2537,46 @@ impl Vm<'_> {
         if name.as_bytes().is_empty() {
             return;
         }
+        #[cfg(feature = "ext-tidy")]
+        if name.as_bytes().eq_ignore_ascii_case(b"ob_tidyhandler")
+            && self.extension_registry().find(b"tidy").is_some()
+        {
+            crate::builtins::tidy::start_output(self, 112);
+            return;
+        }
         let cb = Zval::Str(name);
         if !self.is_callable(&cb, None) {
             return;
         }
         let display = crate::vm::calls::callable_name(&cb);
         self.ob_start(Some(cb), 0, 112, display);
+    }
+
+    /// `output_buffering` (main.c:1959): the other branch of `output_handler`.
+    /// `On`/`1` buffers until flush; a larger integer is the chunk size.
+    fn start_output_buffering(&mut self) {
+        if self
+            .ini
+            .get(b"output_handler".as_slice())
+            .is_some_and(|n| !n.as_bytes().is_empty())
+        {
+            return;
+        }
+        let Some(raw) = self.ini.get(b"output_buffering".as_slice()).cloned() else {
+            return;
+        };
+        let text = String::from_utf8_lossy(raw.as_bytes());
+        let text = text.trim();
+        let chunk = if text.eq_ignore_ascii_case("on") {
+            0
+        } else {
+            match text.parse::<i64>() {
+                Ok(n) if n > 1 => n as usize,
+                Ok(1) => 0,
+                _ => return,
+            }
+        };
+        self.ob_start(None, chunk, 112, ZStr::from("default output handler"));
     }
 
     /// `zend_attach_symbol_table`: a main script's CVs take the value of the
@@ -2447,11 +2654,12 @@ impl Vm<'_> {
         } else {
             ZArray::new()
         };
-        let script = self
-            .argv
-            .first()
-            .cloned()
-            .unwrap_or_else(|| self.main_file.clone());
+        let script = self.php_self.clone().unwrap_or_else(|| {
+            self.argv
+                .first()
+                .cloned()
+                .unwrap_or_else(|| self.main_file.clone())
+        });
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
@@ -2515,6 +2723,10 @@ impl Vm<'_> {
     /// The CLI creates `$_SERVER` up front and `argv`/`argc` before that, so
     /// those keep their order; `$_ENV`/`$_REQUEST` appear when first named.
     pub fn activate_auto_global(&self, name: &[u8]) {
+        if name == b"_SERVER" {
+            self.ext.phar.server_global_used.set(true);
+            return;
+        }
         if !matches!(name, b"_ENV" | b"_REQUEST") {
             return;
         }
@@ -2647,34 +2859,84 @@ impl Vm<'_> {
                 Key::from_bytes(b"REQUEST_TIME"),
                 Zval::Long(now.as_secs() as i64),
             );
-            // a header name is CONTENT_TYPE/CONTENT_LENGTH, and also HTTP_*
-            let mut header_vars: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-            for (name, val) in &req.headers {
-                let mut key: Vec<u8> = name
-                    .iter()
-                    .map(|c| {
-                        if *c == b'-' {
-                            b'_'
-                        } else {
-                            c.to_ascii_uppercase()
-                        }
-                    })
-                    .collect();
-                let plain = key == b"CONTENT_TYPE" || key == b"CONTENT_LENGTH";
-                if plain {
-                    header_vars.push((key.clone(), val.clone()));
+            // cli-server turns request headers into $_SERVER HTTP_* (and
+            // CONTENT_TYPE/CONTENT_LENGTH) entries. FPM already receives those
+            // keys in the FastCGI PARAMS map (`req.server`); re-emitting them
+            // here would invent HTTP_CONTENT_TYPE / HTTP_CONTENT_LENGTH.
+            if self.sapi_name == "cli-server" {
+                let mut header_vars: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                for (name, val) in &req.headers {
+                    let mut key: Vec<u8> = name
+                        .iter()
+                        .map(|c| {
+                            if *c == b'-' {
+                                b'_'
+                            } else {
+                                c.to_ascii_uppercase()
+                            }
+                        })
+                        .collect();
+                    let plain = key == b"CONTENT_TYPE" || key == b"CONTENT_LENGTH";
+                    if plain {
+                        header_vars.push((key.clone(), val.clone()));
+                    }
+                    key.splice(0..0, b"HTTP_".iter().copied());
+                    header_vars.push((key, val.clone()));
                 }
-                key.splice(0..0, b"HTTP_".iter().copied());
-                header_vars.push((key, val.clone()));
-            }
-            for (k, v) in header_vars {
-                server.set(Key::from_bytes(&k), Zval::Str(ZStr::from_slice(&v)));
+                for (k, v) in header_vars {
+                    server.set(Key::from_bytes(&k), Zval::Str(ZStr::from_slice(&v)));
+                }
             }
             if !req.query_string.is_empty() {
                 server.set(
                     Key::from_bytes(b"QUERY_STRING"),
                     Zval::Str(ZStr::from_slice(&req.query_string)),
                 );
+            }
+            // `php_auto_globals_create_server`: register_argc_argv derives
+            // argv/argc from the query string under server SAPIs (deprecated).
+            // Zend emits the notice with the lineno of the first `$_SERVER`
+            // access (often a dead helper that still anchors the auto-global);
+            // we eagerly build $_SERVER at request start, so attribute the
+            // notice to the first `$_SERVER` in the main file when present.
+            if self.ini_on(b"register_argc_argv") {
+                let msg = "Deriving $_SERVER['argv'] from the query string is deprecated. Configure register_argc_argv=0 to turn this message off";
+                let file = self.main_file.clone();
+                let line = std::fs::read(file.to_string_lossy().as_str())
+                    .ok()
+                    .and_then(|src| {
+                        src.split(|&b| b == b'\n').enumerate().find_map(|(i, row)| {
+                            if row.windows(b"$_SERVER".len()).any(|w| w == b"$_SERVER") {
+                                Some((i + 1) as u32)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .unwrap_or(0);
+                self.error_at(crate::vm::errors::E::DEPRECATED, msg, file, line);
+                // `php_build_argv`: split the query string on `+`.
+                let mut argv_items = Vec::new();
+                if !req.query_string.is_empty() {
+                    for part in req.query_string.split(|&b| b == b'+') {
+                        argv_items.push(Zval::Str(ZStr::from_slice(part)));
+                    }
+                }
+                let argc = argv_items.len() as i64;
+                server.set(
+                    Key::from_bytes(b"argv"),
+                    Zval::arr(ZArray::from_list(argv_items)),
+                );
+                server.set(Key::from_bytes(b"argc"), Zval::Long(argc));
+            }
+            // `check_http_proxy` (php_variables.c): drop a request-supplied
+            // HTTP_PROXY unless the process environ already has one (bug #72573).
+            let keep_proxy = {
+                let _env = crate::builtins::errfuncs::env_lock();
+                std::env::var_os("HTTP_PROXY").is_some() || std::env::var_os("http_proxy").is_some()
+            };
+            if !keep_proxy {
+                let _ = server.remove(&Key::from_bytes(b"HTTP_PROXY"));
             }
         }
         let mut get = ZArray::new();
@@ -2714,12 +2976,41 @@ impl Vm<'_> {
                 .map(|m| m.trim_ascii().to_ascii_lowercase())
                 .unwrap_or_default();
             let body = req.body.clone();
-            if kind == b"application/x-www-form-urlencoded" {
-                crate::builtins::string::handle_post_urlencoded(self, &body, &mut post);
-            } else if kind == b"multipart/form-data" {
-                crate::builtins::string::handle_post_multipart(
-                    self, &ct, &body, &mut post, &mut files,
+            let content_length = req
+                .server
+                .iter()
+                .find(|(k, _)| k == b"CONTENT_LENGTH")
+                .and_then(|(_, v)| std::str::from_utf8(v).ok())
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(body.len() as i64);
+            let post_max = self
+                .ini
+                .get(b"post_max_size".as_slice())
+                .map(|v| crate::builtins::errfuncs::parse_quantity(v).0)
+                .unwrap_or(8 * 1024 * 1024);
+            // `sapi_read_standard_form_data`: over the limit the body is
+            // discarded and the warning is attributed to request startup.
+            if post_max > 0 && content_length > post_max {
+                self.error_at(
+                    crate::vm::errors::E::WARNING,
+                    &format!(
+                        "PHP Request Startup: POST Content-Length of {content_length} bytes exceeds the limit of {post_max} bytes"
+                    ),
+                    crate::zval::ZStr::from("Unknown"),
+                    0,
                 );
+            } else if kind == b"application/x-www-form-urlencoded" || kind == b"multipart/form-data"
+            {
+                if crate::mem::charge_huge_request_body(body.len()) {
+                    self.report_oom_now();
+                }
+                if kind == b"application/x-www-form-urlencoded" {
+                    crate::builtins::string::handle_post_urlencoded(self, &body, &mut post);
+                } else {
+                    crate::builtins::string::handle_post_multipart(
+                        self, &ct, &body, &mut post, &mut files,
+                    );
+                }
             }
         }
         let mut request = ZArray::new();
@@ -2829,6 +3120,13 @@ impl Vm<'_> {
         self.main_finished = true;
         self.run_shutdown_functions();
         if !fatal && !self.bailout {
+            // FFI callbacks keep callable objects alive until request shutdown,
+            // so their destructors run after the script prints and before the
+            // output buffers are discarded.
+            self.ext.ffi.release_callbacks();
+            if crate::object::dtors_pending() {
+                self.run_dtors();
+            }
             self.call_global_destructors();
         }
         self.ob_end_all();

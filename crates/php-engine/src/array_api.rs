@@ -220,6 +220,13 @@ impl ZArray {
         Self::from_body(ArrayBody::from_list(values))
     }
 
+    pub(crate) fn filled_packed(start: usize, count: usize, value: Zval) -> Self {
+        Self::from_body(ArrayBody::from_packed_values(
+            start,
+            std::iter::repeat_n(value, count),
+        ))
+    }
+
     pub(crate) fn from_owned_list(values: crate::owned_vec::OwnedVec<Zval>) -> Self {
         Self::from_body(ArrayBody::from_values(values.into_iter()))
     }

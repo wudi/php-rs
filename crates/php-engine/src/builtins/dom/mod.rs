@@ -44,6 +44,8 @@ use crate::zval::{ZStr, Zval};
 use node::class_for_node_in_doc;
 
 pub mod document;
+#[cfg(feature = "ext-soap")]
+pub(crate) mod encoding;
 pub mod ffi;
 mod html5;
 pub mod libxml;
@@ -312,9 +314,15 @@ unsafe fn free_node_list(mut cur: *mut ffi::xmlNode) {
                 }
             } else {
                 match ffi::php_dom_shim_node_type(cur) {
-                    // Declaration nodes own their parsed content; an entity
-                    // reference's children belong to the shared declaration.
-                    XML_ENTITY_REF_NODE | XML_ENTITY_DECL | XML_NOTATION_NODE => {}
+                    // Entity reference children belong to the shared declaration.
+                    XML_ENTITY_REF_NODE | XML_NOTATION_NODE => {}
+                    // `php_libxml_unlink_entity_decl` must run before
+                    // `xmlUnlinkNode` clears `entity->parent`; otherwise the
+                    // DTD hash still holds the pointer and `xmlFreeDtd`
+                    // double-frees it.
+                    XML_ENTITY_DECL => {
+                        ffi::php_dom_shim_unlink_entity_decl(cur.cast());
+                    }
                     XML_ATTRIBUTE_NODE
                     | XML_ATTRIBUTE_DECL
                     | XML_DTD_NODE
@@ -1614,13 +1622,14 @@ fn replace_html_fragment(
     let Some(bytes) = zstr_bytes_try(vm, value) else {
         return;
     };
-    let Some(fragment) = html5::parse_fragment(doc, parent, &bytes) else {
+    let in_template = !outer && is_html_template(node);
+    let Some(fragment) = html5::parse_fragment(doc, parent, &bytes, in_template) else {
         node::throw_err(vm, owner, node::DomErr::InvalidState);
         return;
     };
     // `dom_element_inner_html_write` step 4: a template's new children belong
     // to its templated content, not the element.
-    let target = if !outer && is_html_template(node) {
+    let target = if in_template {
         let content = ensure_templated_content(node);
         if content.is_null() {
             unsafe { ffi::xmlFreeNode(fragment) };

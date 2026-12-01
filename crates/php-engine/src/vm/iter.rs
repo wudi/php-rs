@@ -112,6 +112,14 @@ pub enum FeIter {
         first: bool,
         h: IterHandle,
     },
+    CData {
+        obj: ZObj,
+        current: Option<Zval>,
+        pos: usize,
+        len: usize,
+        by_ref: bool,
+        h: IterHandle,
+    },
     /// PDO's C iterator: no user-visible InternalIterator wrapper.
     Pdo {
         obj: ZObj,
@@ -143,7 +151,7 @@ pub enum FeIter {
     Iter {
         obj: ZObj,
         first: bool,
-        h: IterHandle,
+        h: Option<IterHandle>,
     },
     /// Generator
     Gen {
@@ -242,6 +250,23 @@ impl Vm<'_> {
                 }
             }
             Zval::Obj(o) => {
+                if o.ce().lcname.as_bytes() == b"ffi\\cdata" {
+                    if let Some(len) = crate::builtins::ffi::iteration_len(self, &o) {
+                        self.set_iter(
+                            fi,
+                            slot,
+                            FeIter::CData {
+                                obj: o,
+                                current: None,
+                                pos: 0,
+                                len,
+                                by_ref,
+                                h: IterHandle::take(),
+                            },
+                        );
+                    }
+                    return;
+                }
                 #[cfg(feature = "ext-parallel")]
                 if o.ce().lcname.as_bytes() == b"parallel\\events" && o.ce().builtin.is_some() {
                     use crate::builtins::parallel::events;
@@ -283,6 +308,7 @@ impl Vm<'_> {
                         );
                         return;
                     }
+                    let h = IterHandle::take();
                     if Self::gen_state(&o) != GenState::Created && Self::gen_mark_advanced_peek(&o)
                     {
                         self.throw_error(
@@ -305,7 +331,7 @@ impl Vm<'_> {
                         FeIter::Gen {
                             obj: o,
                             first: true,
-                            h: IterHandle::take(),
+                            h,
                         },
                     );
                     return;
@@ -378,7 +404,7 @@ impl Vm<'_> {
                 }
                 if o.ce().is_subclass_of_name(b"traversable") {
                     // `date_object_period_get_iterator`: no by-reference iteration
-                    if by_ref && o.ce().is_subclass_of_name(b"dateperiod") {
+                    if by_ref && crate::builtins::datetime::uses_native_period_iterator(&o) {
                         self.throw_error(
                             "Error",
                             "An iterator cannot be used with foreach by reference",
@@ -455,6 +481,9 @@ impl Vm<'_> {
                             );
                             return;
                         }
+                        // zend_generator_get_iterator allocates before rewind
+                        // can resume the generator and create its first value.
+                        let h = IterHandle::take();
                         if Self::gen_state(&it) != GenState::Created
                             && Self::gen_mark_advanced_peek(&it)
                         {
@@ -475,7 +504,7 @@ impl Vm<'_> {
                             FeIter::Gen {
                                 obj: it,
                                 first: true,
-                                h: IterHandle::take(),
+                                h,
                             },
                         );
                         return;
@@ -530,7 +559,8 @@ impl Vm<'_> {
                     // then whatever rewind() allocates. SimpleXML's rewind()
                     // builds the first view, and var_dump prints handles, so
                     // the order is observable.
-                    let h = IterHandle::take();
+                    let h = (!crate::builtins::datetime::is_native_period_iterator(&it))
+                        .then(IterHandle::take);
                     call_iterator_method(self, &it, b"rewind");
                     if self.exception.is_some() {
                         return;
@@ -787,6 +817,24 @@ impl Vm<'_> {
     /// Advance an iterator: Some((key, value)) or None at the end.
     fn fe_next(&mut self, fi: usize, it: &mut FeIter, _no_key: bool) -> Option<(Zval, Zval)> {
         match it {
+            FeIter::CData {
+                obj,
+                current,
+                pos,
+                len,
+                by_ref,
+                ..
+            } => {
+                if *pos >= *len {
+                    return None;
+                }
+                *current = None;
+                let key = *pos as i64;
+                let value = crate::builtins::ffi::iteration_value(self, obj, key, *by_ref)?;
+                *current = Some(value.clone());
+                *pos += 1;
+                Some((Zval::Long(key), value))
+            }
             FeIter::Arr { arr, pos } => {
                 let p = arr.valid_pos(*pos);
                 let (k, v) = arr.entry_at(p)?;

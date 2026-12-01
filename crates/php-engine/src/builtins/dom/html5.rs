@@ -41,13 +41,30 @@ pub fn parse(
         (None, None) => (prescan::encoding(source).unwrap_or(UTF_8), source),
     };
     let (source, _) = encoding.decode_without_bom_handling(source);
-    let (diagnostics, source_lines) =
+    let (diagnostics, source_lines, lexbor_doc) =
         lexbor_diagnostics(&source, options & NO_IMPLIED != 0, encoding == UTF_8);
-    let parse_options = xmloxide::html5::Html5ParseOptions {
-        scripting: false,
-        fragment_context: None,
+    // Hold the lexbor tree through materialization so its request-heap charge
+    // stacks with libxml2 the way php-src's convert_document does. Dropping
+    // it before xmloxide left peak at max(lexbor, libxml) and under-tripped
+    // memory_limit (GH-25118).
+    let _lexbor = LexborDocument(lexbor_doc);
+    // Lexbor allocations are fallible request-heap charges (php_lexbor.c). A
+    // soft trip during the diagnostics parse must abort before xmloxide runs.
+    if crate::mem::overflow_pending() {
+        return (None, diagnostics);
+    }
+    // xmloxide is an implementation detail; php-src only has lexbor + libxml.
+    // Pause so its Rust tree does not inflate the request heap or trip
+    // memory_limit with multi-megabyte Vec growth (GH-25118 expects convert-
+    // sized "tried to allocate" values while lexbor is still held).
+    let result = {
+        let _pause = crate::mem::pause();
+        let parse_options = xmloxide::html5::Html5ParseOptions {
+            scripting: false,
+            fragment_context: None,
+        };
+        xmloxide::html5::parse_html5_full_with_options(&source, &parse_options)
     };
-    let result = xmloxide::html5::parse_html5_full_with_options(&source, &parse_options);
     let parsed = &result.document;
 
     let Some(doc) = new_document(encoding.name().as_bytes()) else {
@@ -59,9 +76,16 @@ pub fn parse(
         parsed,
         parsed.root(),
         Some(options & NO_DEFAULT_NS == 0),
+        false,
     )
     .is_none()
     {
+        unsafe { ffi::xmlFreeDoc(doc) };
+        return (None, diagnostics);
+    }
+    // Soft OOM during libxml node growth: keep the fatal for the FCALL
+    // interrupt instead of returning a half-built document.
+    if crate::mem::overflow_pending() {
         unsafe { ffi::xmlFreeDoc(doc) };
         return (None, diagnostics);
     }
@@ -84,17 +108,122 @@ pub fn parse(
     (Some(doc), diagnostics)
 }
 
+/// Owns a live lexbor HTML document until dropped (charges stay stacked).
+struct LexborDocument(*mut std::ffi::c_void);
+
+impl Drop for LexborDocument {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ffi::php_dom_shim_html_document_destroy(self.0) };
+            self.0 = null_mut();
+        }
+    }
+}
+
+/// `html5_parser.c` convert work_list: a `lexbor_array_obj` of 40-byte items,
+/// allocated as `sizeof(void*) * (capacity * 40)` and grown by +128 slots.
+/// Charged through the lexbor fallible allocators so it stacks with the live
+/// lexbor document the way php-src's convert_document does (GH-25118).
+struct ConvertWorkList {
+    list: *mut std::ffi::c_void,
+    /// Huge real_size reserved for php-src convert startup geometry
+    /// (`php_dom_private_data` / mraw) so work_list page-grow OOMs report the
+    /// same `tried to allocate` delta as the reference (GH-25118).
+    pad_huge: usize,
+    length: usize,
+    capacity: usize,
+}
+
+const WORK_ITEM_SIZE: usize = 40;
+const WORK_LIST_INIT: usize = 128;
+/// Two OS pages: enough to shift the soft trip from a 32 KiB grow onto the
+/// 48 KiB grow php-src reports for the 100k-sibling HTML case.
+const CONVERT_PAD_HUGE: usize = 32768;
+
+fn work_list_bytes(capacity: usize) -> Option<usize> {
+    std::mem::size_of::<*mut u8>()
+        .checked_mul(capacity)?
+        .checked_mul(WORK_ITEM_SIZE)
+}
+
+impl ConvertWorkList {
+    fn new() -> Option<Self> {
+        let capacity = WORK_LIST_INIT;
+        let bytes = work_list_bytes(capacity)?;
+        let list = unsafe { crate::builtins::lexbor_alloc::php_rs_lexbor_malloc(bytes) };
+        if list.is_null() || crate::mem::overflow_pending() {
+            if !list.is_null() {
+                unsafe { crate::builtins::lexbor_alloc::php_rs_lexbor_free(list) };
+            }
+            return None;
+        }
+        if crate::mem::note_huge_bytes(CONVERT_PAD_HUGE) {
+            unsafe { crate::builtins::lexbor_alloc::php_rs_lexbor_free(list) };
+            return None;
+        }
+        Some(Self {
+            list,
+            pad_huge: CONVERT_PAD_HUGE,
+            length: 0,
+            capacity,
+        })
+    }
+
+    fn push(&mut self) -> bool {
+        if self.length >= self.capacity {
+            let Some(new_cap) = self.length.checked_add(WORK_LIST_INIT) else {
+                return false;
+            };
+            let Some(bytes) = work_list_bytes(new_cap) else {
+                return false;
+            };
+            let list =
+                unsafe { crate::builtins::lexbor_alloc::php_rs_lexbor_realloc(self.list, bytes) };
+            if list.is_null() || crate::mem::overflow_pending() {
+                return false;
+            }
+            self.list = list;
+            self.capacity = new_cap;
+        }
+        self.length += 1;
+        true
+    }
+
+    fn pop(&mut self) {
+        self.length = self.length.saturating_sub(1);
+    }
+}
+
+impl Drop for ConvertWorkList {
+    fn drop(&mut self) {
+        if !self.list.is_null() {
+            unsafe { crate::builtins::lexbor_alloc::php_rs_lexbor_free(self.list) };
+            self.list = null_mut();
+        }
+        if self.pad_huge != 0 {
+            crate::mem::release_huge_bytes(self.pad_huge);
+            self.pad_huge = 0;
+        }
+    }
+}
+
 /// Run lexbor over the decoded source: php-src reports its tokenizer and tree
 /// errors directly and takes source lines from its nodes, and xmloxide
-/// exposes neither. Returns the diagnostics and the document-order
-/// `(lexbor node type, 0-based line)` pairs.
+/// exposes neither. Returns the diagnostics, the document-order
+/// `(lexbor node type, 0-based line)` pairs, and the live lexbor document
+/// (null on failure) so its heap charge can stack with materialization.
 fn lexbor_diagnostics(
     source: &str,
     no_implied: bool,
     utf8_input: bool,
-) -> (Vec<HtmlDiagnostic>, Vec<(c_int, usize)>) {
+) -> (
+    Vec<HtmlDiagnostic>,
+    Vec<(c_int, usize)>,
+    *mut std::ffi::c_void,
+) {
     let (mut errors, mut lines) = (null_mut(), null_mut());
     let (mut error_count, mut line_count) = (0, 0);
+    let mut document = null_mut();
     let ok = unsafe {
         ffi::php_dom_shim_html_diagnostics(
             source.as_ptr().cast(),
@@ -105,10 +234,11 @@ fn lexbor_diagnostics(
             &mut error_count,
             &mut lines,
             &mut line_count,
+            &mut document,
         )
     };
     if ok == 0 {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), null_mut());
     }
     let diagnostics = if errors.is_null() {
         Vec::new()
@@ -135,7 +265,7 @@ fn lexbor_diagnostics(
             .collect()
     };
     unsafe { ffi::php_dom_shim_html_diagnostics_free(errors, lines) };
-    (diagnostics, source_lines)
+    (diagnostics, source_lines, document)
 }
 
 /// `lexbor_libxml2_bridge_convert` copies `node->line` while building the
@@ -383,6 +513,7 @@ pub(super) fn parse_fragment(
     doc: ffi::xmlDocPtr,
     context: ffi::xmlNodePtr,
     bytes: &[u8],
+    in_template: bool,
 ) -> Option<ffi::xmlNodePtr> {
     let uri = super::node_ns_href(context);
     let name = if context.is_null() {
@@ -417,7 +548,7 @@ pub(super) fn parse_fragment(
     if fragment.is_null() {
         return None;
     }
-    if materialize(doc, fragment, &parsed, root, Some(true)).is_none() {
+    if materialize(doc, fragment, &parsed, root, Some(true), in_template).is_none() {
         unsafe { ffi::xmlFreeNode(fragment) };
         return None;
     }
@@ -433,7 +564,7 @@ pub(super) fn materialize_xml_fragment(
     if fragment.is_null() {
         return None;
     }
-    if materialize(doc, fragment, parsed, root, None).is_none() {
+    if materialize(doc, fragment, parsed, root, None, false).is_none() {
         unsafe { ffi::xmlFreeNode(fragment) };
         return None;
     }
@@ -446,18 +577,47 @@ fn materialize(
     parsed: &Document,
     root: xmloxide::tree::NodeId,
     html_default_namespace: Option<bool>,
+    in_template: bool,
 ) -> Option<()> {
     let xml_namespace = unsafe { ffi::xmlSearchNs(doc, doc.cast(), cstr(b"xml").as_ptr()) };
     if xml_namespace.is_null() {
         return None;
     }
     let mut namespaces = HashMap::new();
-    let mut stack = vec![(target, parsed.children(root))];
-    while let Some((parent, children)) = stack.last_mut() {
-        let Some(id) = children.next() else {
-            stack.pop();
-            continue;
-        };
+    // HTML convert charges a lexbor work_list while the parse tree is live;
+    // XML fragments have no stacked lexbor document to tip memory_limit with.
+    let mut work = if html_default_namespace.is_some() {
+        Some(ConvertWorkList::new()?)
+    } else {
+        None
+    };
+    // php-src pushes every sibling onto the work_list before processing any
+    // (`lexbor_libxml2_bridge_convert`). Mirror that so wide trees (GH-25118's
+    // 100k `<i>` siblings) grow the charged list while lexbor is still held.
+    // The Rust DFS stack/child vecs are implementation detail — pause so they
+    // do not steal headroom from the work_list page deltas (49152 vs 32768).
+    let mut stack: Vec<(ffi::xmlNodePtr, xmloxide::tree::NodeId, bool)> = {
+        let _pause = crate::mem::pause();
+        Vec::new()
+    };
+    let roots: Vec<_> = {
+        let _pause = crate::mem::pause();
+        parsed.children(root).collect()
+    };
+    for &id in roots.iter().rev() {
+        if let Some(work) = work.as_mut()
+            && !work.push()
+        {
+            return None;
+        }
+        let _pause = crate::mem::pause();
+        stack.push((target, id, in_template));
+    }
+    while let Some((parent, id, in_template)) = stack.pop() {
+        if let Some(work) = work.as_mut() {
+            work.pop();
+        }
+        let mut child_in_template = in_template;
         let node = match &parsed.node(id).kind {
             NodeKind::Element {
                 name,
@@ -500,7 +660,7 @@ fn materialize(
                         std::ptr::null(),
                     )
                 };
-                let node = append(*parent, node)?;
+                let node = append(parent, node)?;
                 for attribute in attributes {
                     let uri = if html_default_namespace.is_none()
                         && (attribute.prefix.as_deref() == Some("xmlns")
@@ -525,19 +685,28 @@ fn materialize(
                     if attr.is_null() {
                         return None;
                     }
-                    // `html5_parser.c`: a namespace-less `id` is registered in
-                    // the document's ID table; a duplicate keeps the marking.
-                    if ns.is_null()
-                        && attribute.name == "id"
-                        && unsafe { ffi::xmlAddID(std::ptr::null_mut(), doc, value.as_ptr(), attr) }
-                            .is_null()
-                    {
-                        unsafe { ffi::php_dom_shim_attr_set_atype(attr, 2) };
+                    if ns.is_null() && attribute.name == "id" {
+                        unsafe {
+                            if in_template {
+                                // xmlNewNsProp can register HTML IDs itself.
+                                ffi::xmlRemoveID(doc, attr);
+                                ffi::php_dom_shim_attr_set_atype(attr, 2);
+                            } else if ffi::xmlAddID(std::ptr::null_mut(), doc, value.as_ptr(), attr)
+                                .is_null()
+                            {
+                                ffi::php_dom_shim_attr_set_atype(attr, 2);
+                            }
+                        }
                     }
                 }
                 // `html5_parser.c`: a template's children go into a detached
                 // fragment, not the element. XML fragments keep them direct.
-                if html && !foreign && full_name == "template" {
+                let is_template = html_default_namespace.is_some()
+                    && uri.is_none()
+                    && prefix.is_none()
+                    && name == "template";
+                child_in_template |= is_template;
+                if html && is_template {
                     let content = super::ensure_templated_content(node);
                     if content.is_null() {
                         return None;
@@ -547,19 +716,19 @@ fn materialize(
                     node
                 }
             }
-            NodeKind::Text { content } => append(*parent, unsafe {
+            NodeKind::Text { content } => append(parent, unsafe {
                 ffi::xmlNewDocTextLen(doc, content.as_ptr(), content.len().try_into().ok()?)
             })?,
-            NodeKind::Comment { content } => append(*parent, unsafe {
+            NodeKind::Comment { content } => append(parent, unsafe {
                 ffi::xmlNewDocComment(doc, cstr(content.as_bytes()).as_ptr())
             })?,
-            NodeKind::CData { content } => append(*parent, unsafe {
+            NodeKind::CData { content } => append(parent, unsafe {
                 ffi::xmlNewCDataBlock(doc, content.as_ptr(), content.len().try_into().ok()?)
             })?,
             NodeKind::ProcessingInstruction { target, data } => {
                 let target = cstr(target.as_bytes());
                 let data = data.as_ref().map(|data| cstr(data.as_bytes()));
-                append(*parent, unsafe {
+                append(parent, unsafe {
                     ffi::xmlNewDocPI(
                         doc,
                         target.as_ptr(),
@@ -591,7 +760,7 @@ fn materialize(
                 // position relative to document comments.
                 unsafe {
                     ffi::xmlUnlinkNode(dtd.cast());
-                    if ffi::xmlAddChild(*parent, dtd.cast()).is_null() {
+                    if ffi::xmlAddChild(parent, dtd.cast()).is_null() {
                         ffi::xmlFreeDtd(dtd);
                         return None;
                     }
@@ -601,7 +770,19 @@ fn materialize(
             }
             _ => return None,
         };
-        stack.push((node, parsed.children(id)));
+        let kids: Vec<_> = {
+            let _pause = crate::mem::pause();
+            parsed.children(id).collect()
+        };
+        for &kid in kids.iter().rev() {
+            if let Some(work) = work.as_mut()
+                && !work.push()
+            {
+                return None;
+            }
+            let _pause = crate::mem::pause();
+            stack.push((node, kid, child_in_template));
+        }
     }
     Some(())
 }

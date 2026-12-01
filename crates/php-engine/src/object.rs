@@ -374,6 +374,24 @@ impl Store {
     }
 }
 
+/// `zend_objects_store_init(&EG(objects_store), 1024)`: the store starts with
+/// its initial buckets inside the request baseline, so the first objects a
+/// script creates do not show up in memory_get_usage(). Called from
+/// `start_request`, just before the request's `mem::calibrate()`.
+pub(crate) fn warm_store() {
+    STORE.with(|s| {
+        let mut s = s.borrow_mut();
+        let extra = 1024usize.saturating_sub(s.objects.capacity());
+        if extra != 0 {
+            s.objects.reserve_exact(extra);
+        }
+        let extra = 1024usize.saturating_sub(s.serials.capacity());
+        if extra != 0 {
+            s.serials.reserve_exact(extra);
+        }
+    });
+}
+
 thread_local! {
     static STORE: RefCell<Store> = const { RefCell::new(Store { objects: OwnedVec::new(), serials: Vec::new(), free: Vec::new() }) };
     static DTOR_QUEUE: RefCell<Vec<Rc<ZObject>>> = const { RefCell::new(Vec::new()) };

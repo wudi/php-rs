@@ -93,12 +93,20 @@ pub(crate) struct FsData {
     /// ext/phar's `phar_archive_object.archive`: set on a Phar/PharData and on
     /// the iterator RecursiveDirectoryIterator they build.
     pub phar: Option<Rc<std::cell::RefCell<crate::builtins::phar::Archive>>>,
+    /// Entry filename locked by a `PharFileInfo` (`fileinfo_lock_count`).
+    pub phar_entry: Option<Vec<u8>>,
 }
 
 impl Drop for FsData {
     fn drop(&mut self) {
-        if let Some(archive) = &self.phar {
-            super::phar::release_backing_stream(archive);
+        if let Some(archive) = self.phar.take() {
+            if let Some(name) = self.phar_entry.take()
+                && let Ok(mut ar) = archive.try_borrow_mut()
+                && let Some(entry) = ar.manifest.iter_mut().find(|e| e.filename == name)
+            {
+                entry.fileinfo_lock_count = entry.fileinfo_lock_count.saturating_sub(1);
+            }
+            super::phar::release_backing_stream(&archive);
         }
     }
 }
@@ -141,6 +149,7 @@ impl FsData {
             is_escape_default: true,
             user_get_current_line: false,
             phar: None,
+            phar_entry: None,
         }
     }
 
@@ -269,11 +278,28 @@ pub(crate) fn destroy_object(vm: &mut Vm, o: &ZObj) {
     if let Some(d) = o.ce().magic.dtor.clone() {
         vm.call_destructor(o, &d);
     }
+    // `phar_spl_foreign_dtor`: release the archive ref the Phar/PharData
+    // object held before the stream/dir handles go away.
+    let (archive, entry) = with_fs(o, |d| (d.phar.take(), d.phar_entry.take()))
+        .map(|(a, e)| (a, e))
+        .unwrap_or((None, None));
     with_fs(o, |d| match d.ty {
         FsType::File => d.stream = None,
         FsType::Dir => d.dir_stream = None,
         FsType::Info => {}
     });
+    if let Some(archive) = archive {
+        if let Some(name) = entry
+            && let Ok(mut ar) = archive.try_borrow_mut()
+            && let Some(ent) = ar.manifest.iter_mut().find(|e| e.filename == name)
+        {
+            ent.fileinfo_lock_count = ent.fileinfo_lock_count.saturating_sub(1);
+        }
+        super::phar::release_backing_stream(&archive);
+        // Drop the object's Rc before free_alias's strong-count check so an
+        // unreferenced archive can be reclaimed for its alias (util.c:1004).
+        drop(archive);
+    }
 }
 
 /// `spl_filesystem_object_check_handlers.clone_obj = NULL`.
@@ -308,34 +334,44 @@ fn this_fs(vm: &Vm) -> Option<ZObj> {
 }
 
 pub(crate) fn clone_data(o: &ZObj) -> Option<Extra> {
-    let d = with_fs(o, |d| FsData {
-        ty: d.ty,
-        path: d.path.clone(),
-        file_name: d.file_name.clone(),
-        orig_path: d.orig_path.clone(),
-        flags: d.flags,
-        info_class: d.info_class.clone(),
-        file_class: d.file_class.clone(),
-        dir_names: d.dir_names.clone(),
-        dir_index: d.dir_index,
-        dir_cursor: d.dir_cursor,
-        dir_pos: d.dir_pos,
-        sub_path: d.sub_path.clone(),
-        glob: d.glob,
-        glob_path: d.glob_path.clone(),
-        stream: d.stream.clone(),
-        dir_stream: d.dir_stream.clone(),
-        open_mode: d.open_mode.clone(),
-        current_line: d.current_line.clone(),
-        current_zval: d.current_zval.clone(),
-        current_line_num: d.current_line_num,
-        max_line_len: d.max_line_len,
-        delimiter: d.delimiter,
-        enclosure: d.enclosure,
-        escape: d.escape,
-        is_escape_default: d.is_escape_default,
-        user_get_current_line: d.user_get_current_line,
-        phar: d.phar.clone(),
+    let d = with_fs(o, |d| {
+        // A cloned PharFileInfo takes another fileinfo lock (phar_object.c).
+        if let (Some(archive), Some(name)) = (&d.phar, &d.phar_entry)
+            && let Ok(mut ar) = archive.try_borrow_mut()
+            && let Some(entry) = ar.manifest.iter_mut().find(|e| e.filename == *name)
+        {
+            entry.fileinfo_lock_count = entry.fileinfo_lock_count.saturating_add(1);
+        }
+        FsData {
+            ty: d.ty,
+            path: d.path.clone(),
+            file_name: d.file_name.clone(),
+            orig_path: d.orig_path.clone(),
+            flags: d.flags,
+            info_class: d.info_class.clone(),
+            file_class: d.file_class.clone(),
+            dir_names: d.dir_names.clone(),
+            dir_index: d.dir_index,
+            dir_cursor: d.dir_cursor,
+            dir_pos: d.dir_pos,
+            sub_path: d.sub_path.clone(),
+            glob: d.glob,
+            glob_path: d.glob_path.clone(),
+            stream: d.stream.clone(),
+            dir_stream: d.dir_stream.clone(),
+            open_mode: d.open_mode.clone(),
+            current_line: d.current_line.clone(),
+            current_zval: d.current_zval.clone(),
+            current_line_num: d.current_line_num,
+            max_line_len: d.max_line_len,
+            delimiter: d.delimiter,
+            enclosure: d.enclosure,
+            escape: d.escape,
+            is_escape_default: d.is_escape_default,
+            user_get_current_line: d.user_get_current_line,
+            phar: d.phar.clone(),
+            phar_entry: d.phar_entry.clone(),
+        }
     })?;
     Some(Extra::Native(Box::new(d)))
 }
@@ -370,13 +406,15 @@ fn dir_open(vm: &mut Vm, d: &mut FsData, path: &[u8]) {
     d.ty = FsType::Dir;
     // glob:// is expanded by the glob wrapper; everything else is readdir
     let pattern = path.strip_prefix(b"glob://").unwrap_or(path);
-    let names = if d.glob {
-        glob_entries(vm, pattern).ok_or(0)
+    let names: Result<Vec<Vec<u8>>, String> = if d.glob {
+        glob_entries(vm, pattern).ok_or_else(|| "operation failed".to_string())
     } else if path.len() >= 7 && path[..7].eq_ignore_ascii_case(b"phar://") {
-        // the phar wrapper's dir_opendir
-        super::phar::stream::read_dir(vm, path).ok_or(0)
+        // the phar wrapper's dir_opendir — keep its logged error text so
+        // EH_THROW promotes the nostub / unknown-url wording (dirstream.c).
+        super::phar::stream::open_dir(vm, path)
     } else {
-        fs::dir_entries_burning(vm, path).map_err(|e| e.raw_os_error().unwrap_or(0))
+        fs::dir_entries_burning(vm, path)
+            .map_err(|e| super::streams::os_error_text(e.raw_os_error().unwrap_or(0)).to_string())
     };
     if path.len() > 1 && path.ends_with(b"/") {
         d.path = Some(ZStr::from_slice(&path[..path.len() - 1]));
@@ -389,16 +427,11 @@ fn dir_open(vm: &mut Vm, d: &mut FsData, path: &[u8]) {
     d.file_name = None;
     let names = match names {
         Ok(n) => n,
-        Err(e) => {
+        Err(msg) => {
             d.dir_names.clear();
             // php_stream_opendir(REPORT_ERRORS): the wrapper's warning text is
             // promoted to the exception by EH_THROW. The glob wrapper has no
             // error list, so it reports "operation failed".
-            let msg = if d.glob {
-                "operation failed".to_string()
-            } else {
-                super::streams::os_error_text(e).to_string()
-            };
             vm.warn(format!(
                 "{}({}): Failed to open directory: {msg}",
                 vm.current_function_name(),

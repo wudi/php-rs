@@ -446,22 +446,30 @@ pub(crate) fn load_symbol_index(vm: &mut php_engine::Vm) {
 
 pub fn configure_ini(seq: &[(char, Option<String>)]) {
     use std::path::PathBuf;
+    // `-n` skips the default search and the scan directory, but an explicit
+    // `-c` is still loaded (`php_ini.c`: ignore OR path override).
+    let ignore = seq.iter().any(|(c, _)| *c == 'n');
     let mut loaded = None;
     let mut scanned = Vec::new();
-    if !seq.iter().any(|(c, _)| *c == 'n') {
-        let requested = seq
-            .iter()
-            .rev()
-            .find(|(c, _)| *c == 'c')
-            .and_then(|(_, v)| v.clone())
-            .or_else(|| std::env::var("PHPRC").ok());
-        if let Some(path) = requested {
-            let mut path = PathBuf::from(path);
+    let requested = seq
+        .iter()
+        .rev()
+        .find(|(c, _)| *c == 'c')
+        .and_then(|(_, v)| v.clone())
+        .or_else(|| (!ignore).then(|| std::env::var("PHPRC").ok()).flatten());
+    if let Some(path) = requested {
+        let mut path = PathBuf::from(path);
+        // `expand_filepath` fails when the path does not fit in
+        // `MAXPATHLEN - 1`, including `cwd + relative` (GH-24139). The
+        // kernel would still open a `./`-heavy path, so reject it here.
+        if !ini_path_exceeds_maxpathlen(&path) {
             if path.is_dir() {
                 path.push("php.ini");
             }
             loaded = path.canonicalize().ok().filter(|p| p.is_file());
         }
+    }
+    if !ignore {
         if let Some(dirs) = std::env::var_os("PHP_INI_SCAN_DIR") {
             for dir in std::env::split_paths(&dirs).filter(|d| !d.as_os_str().is_empty()) {
                 if let Ok(entries) = std::fs::read_dir(dir) {
@@ -479,6 +487,20 @@ pub fn configure_ini(seq: &[(char, Option<String>)]) {
     let _ = INI_FILES.set((loaded, scanned));
 }
 
+/// `virtual_cwd_realpath` returns failure when `path_length >= MAXPATHLEN - 1`,
+/// and a relative path is measured as `cwd + '/' + path`.
+fn ini_path_exceeds_maxpathlen(path: &std::path::Path) -> bool {
+    const MAXPATHLEN: usize = 1024;
+    let len = path.as_os_str().len();
+    if path.is_absolute() {
+        return len >= MAXPATHLEN - 1;
+    }
+    let cwd_len = std::env::current_dir()
+        .map(|p| p.as_os_str().len())
+        .unwrap_or(0);
+    len + cwd_len + 1 >= MAXPATHLEN - 1
+}
+
 pub(crate) fn load_ini(vm: &mut php_engine::Vm) {
     use php_engine::{
         array::Key,
@@ -492,7 +514,7 @@ pub(crate) fn load_ini(vm: &mut php_engine::Vm) {
             continue;
         };
         let name = path.to_string_lossy();
-        if let Some(entries) = php_engine::builtins::ini::parse(vm, &bytes, false, 0, Some(&name)) {
+        if let Some(entries) = php_engine::builtins::ini::parse_sapi(vm, &bytes, Some(&name)) {
             for (key, value) in entries.iter() {
                 if let (Key::Str(k), Zval::Str(v)) = (&*key, &*value) {
                     php_engine::builtins::errfuncs::startup_ini_parsed(

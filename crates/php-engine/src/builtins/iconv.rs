@@ -1351,7 +1351,7 @@ fn mime_encode(
     }
     let cps: Vec<u32> = chs.iter().map(|c| c.cp).collect();
     let mut start = 0usize;
-    while start < cps.len() {
+    loop {
         let min_len = 7 + out_charset_len + if base64_scheme { 4 } else { 3 };
         if char_cnt < min_len + lfchars.len() + 1 {
             out.extend_from_slice(lfchars);
@@ -1390,7 +1390,7 @@ fn mime_encode(
             // whole remaining input first costs O(n^2) over the value's words
             let mut best = None;
             let mut bad = remaining + 1;
-            let mut size = 1usize;
+            let mut size = remaining.min(1);
             loop {
                 match fits(size) {
                     Some(r) => {
@@ -1457,7 +1457,7 @@ fn mime_encode(
                     converted.to_vec()
                 };
             }
-            if n == 0 {
+            if n == 0 && start < cps.len() {
                 return Err(IErr::Unknown);
             }
             start += n;
@@ -1475,6 +1475,9 @@ fn mime_encode(
         }
         out.extend_from_slice(b"?=");
         char_cnt -= 2;
+        if start == cps.len() {
+            break;
+        }
     }
     Ok(out)
 }

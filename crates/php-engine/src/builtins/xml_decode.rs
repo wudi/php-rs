@@ -15,6 +15,7 @@ pub(in crate::builtins) fn decode_xml_source<'a>(
         }
         let compatible = |label: &[u8]| {
             label.eq_ignore_ascii_case(codec.name().as_bytes())
+                || (codec == UTF_8 && is_utf8(label))
                 || (codec != UTF_8 && label.eq_ignore_ascii_case(b"UTF-16"))
         };
         if let Some(label) = override_encoding
@@ -46,7 +47,7 @@ pub(in crate::builtins) fn decode_xml_source<'a>(
         b"UTF-8"
     };
 
-    if label.eq_ignore_ascii_case(b"UTF-8") {
+    if is_utf8(label) {
         return std::str::from_utf8(source).ok().map(Cow::Borrowed);
     }
     if label.eq_ignore_ascii_case(b"US-ASCII") {
@@ -60,10 +61,14 @@ pub(in crate::builtins) fn decode_xml_source<'a>(
         // ISO-8859-1 byte values literally.
         return Some(Cow::Owned(source.iter().copied().map(char::from).collect()));
     }
+    // libxml accepts the windows-125x family for WSDL/XML prolog labels
+    // (bug29109 declares windows-1257 over an ASCII body).
     let codec = if label.eq_ignore_ascii_case(b"Windows-1251") {
         encoding_rs::WINDOWS_1251
     } else if label.eq_ignore_ascii_case(b"Windows-1252") {
         encoding_rs::WINDOWS_1252
+    } else if label.eq_ignore_ascii_case(b"Windows-1257") {
+        encoding_rs::WINDOWS_1257
     } else {
         return None;
     };
@@ -71,6 +76,10 @@ pub(in crate::builtins) fn decode_xml_source<'a>(
     // encoding_rs maps undefined Windows bytes to C1 controls. libxml's
     // converter can instead reject those bytes and emit diagnostics.
     (!decoded.chars().any(|ch| matches!(ch, '\u{80}'..='\u{9f}'))).then_some(decoded)
+}
+
+fn is_utf8(label: &[u8]) -> bool {
+    label.eq_ignore_ascii_case(b"UTF-8") || label.eq_ignore_ascii_case(b"UTF8")
 }
 
 fn xml_encoding_declaration(text: &str, external: bool) -> Option<Option<(Option<&[u8]>, usize)>> {

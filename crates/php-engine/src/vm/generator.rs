@@ -7,7 +7,7 @@ use crate::array::ArrayHandle;
 use super::frame_owner::OwnedFrame;
 use super::{Frame, Vm, fflags};
 use crate::array::Key;
-use crate::object::{Extra, ZObj};
+use crate::object::{Extra, IterHandle, ZObj};
 use crate::opcode::{Op, Opcode, Operand};
 use crate::zval::Zval;
 
@@ -1030,14 +1030,14 @@ impl Vm<'_> {
             }
             Delegate::Iter { obj, started } => {
                 if !started {
-                    self.call_method_by_name(&Zval::Obj(obj.clone()), b"rewind", vec![]);
+                    self.call_traversable_method(&obj, b"rewind");
                 } else {
-                    self.call_method_by_name(&Zval::Obj(obj.clone()), b"next", vec![]);
+                    self.call_traversable_method(&obj, b"next");
                 }
                 if self.exception.is_some() {
                     return;
                 }
-                let valid = self.call_method_by_name(&Zval::Obj(obj.clone()), b"valid", vec![]);
+                let valid = self.call_traversable_method(&obj, b"valid");
                 if self.exception.is_some() {
                     return;
                 }
@@ -1045,10 +1045,10 @@ impl Vm<'_> {
                     (None, None)
                 } else {
                     let v = self
-                        .call_method_by_name(&Zval::Obj(obj.clone()), b"current", vec![])
+                        .call_traversable_method(&obj, b"current")
                         .unwrap_or(Zval::Null);
                     let k = self
-                        .call_method_by_name(&Zval::Obj(obj.clone()), b"key", vec![])
+                        .call_traversable_method(&obj, b"key")
                         .unwrap_or(Zval::Null);
                     if self.exception.is_some() {
                         return;
@@ -1091,6 +1091,9 @@ impl Vm<'_> {
             {
                 return Some(cur);
             }
+            if crate::builtins::datetime::uses_native_period_iterator(&cur) {
+                return crate::builtins::datetime::native_period_iterator(self, cur);
+            }
             if cur.ce().is_subclass_of_name(b"iteratoraggregate") {
                 let r =
                     self.call_method_by_name(&Zval::Obj(cur.clone()), b"getiterator", vec![])?;
@@ -1121,8 +1124,26 @@ impl Vm<'_> {
         }
     }
 
+    fn call_traversable_method(&mut self, iterator: &ZObj, method: &[u8]) -> Option<Zval> {
+        if crate::builtins::datetime::is_native_period_iterator(iterator) {
+            crate::builtins::datetime::period_iter_call(self, iterator, method)
+        } else {
+            self.call_method_by_name(&Zval::Obj(iterator.clone()), method, vec![])
+        }
+    }
+
     /// Iterate any Traversable, calling `f(vm, key, value)`; stop when it returns false.
     pub fn iterate_object(&mut self, o: &ZObj, f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool) {
+        self.iterate_object_with_key(o, |_| true, f);
+    }
+
+    /// A consumer may need the current value without calling a user-defined `key()`.
+    pub(crate) fn iterate_object_with_key(
+        &mut self,
+        o: &ZObj,
+        wants_key: impl Fn(&Zval) -> bool,
+        f: &mut dyn FnMut(&mut Vm, Zval, Zval) -> bool,
+    ) {
         let Some(it) = self.get_iterator(o) else {
             return;
         };
@@ -1132,6 +1153,7 @@ impl Vm<'_> {
                 self.throw_error("Exception", "Cannot traverse an already closed generator");
                 return;
             }
+            let _wrapper = IterHandle::take();
             if Self::gen_state(&it) != GenState::Created && Self::gen_mark_advanced_peek(&it) {
                 self.throw_error(
                     "Exception",
@@ -1164,32 +1186,34 @@ impl Vm<'_> {
         if let Some(()) = crate::builtins::classes::native_iterate(self, &it, f) {
             return;
         }
-        let itv = Zval::Obj(it.clone());
-        self.call_method_by_name(&itv, b"rewind", vec![]);
+        self.call_traversable_method(&it, b"rewind");
         loop {
             if self.exception.is_some() {
                 return;
             }
-            let valid = self.call_method_by_name(&itv, b"valid", vec![]);
+            let valid = self.call_traversable_method(&it, b"valid");
             if self.exception.is_some() || !valid.is_some_and(|v| super::ops::truthy(&v)) {
                 return;
             }
             let v = self
-                .call_method_by_name(&itv, b"current", vec![])
+                .call_traversable_method(&it, b"current")
                 .unwrap_or(Zval::Null);
             if self.exception.is_some() {
                 return;
             }
-            let k = self
-                .call_method_by_name(&itv, b"key", vec![])
-                .unwrap_or(Zval::Null);
+            let k = if wants_key(&v) {
+                self.call_traversable_method(&it, b"key")
+                    .unwrap_or(Zval::Null)
+            } else {
+                Zval::Null
+            };
             if self.exception.is_some() {
                 return;
             }
             if !f(self, k, v) {
                 return;
             }
-            self.call_method_by_name(&itv, b"next", vec![]);
+            self.call_traversable_method(&it, b"next");
         }
     }
 }

@@ -3058,28 +3058,39 @@ fn rprop_is_initialized(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
-    if p.is_none() {
-        // a dynamic property has no slot: `has_property`
-        return Zval::Bool(
-            o.dyn_props
-                .borrow()
-                .as_ref()
-                .is_some_and(|d| d.get_str(&name).is_some()),
-        );
+    let mut o = o;
+    loop {
+        let needs_initializer = match effective_prop(vm, &name, &o) {
+            Some(property) if property.is_virtual() => return Zval::Bool(true),
+            Some(property) if !property.is_static() => {
+                let slot = property.slot as usize;
+                if o.props.borrow().get(slot).is_some_and(|v| !v.is_undef()) {
+                    return Zval::Bool(true);
+                }
+                o.slot_flags
+                    .borrow()
+                    .get(slot)
+                    .is_some_and(|flags| flags & crate::object::SLOT_LAZY != 0)
+            }
+            _ => {
+                if o.dyn_props
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|d| d.get_str(&name).is_some())
+                {
+                    return Zval::Bool(true);
+                }
+                true
+            }
+        };
+        if !needs_initializer || !crate::builtins::lazy::must_init(&o) {
+            return Zval::Bool(false);
+        }
+        let Some(instance) = crate::builtins::lazy::init_lazy(vm, &o) else {
+            return Zval::Null;
+        };
+        o = instance;
     }
-    let Some(p) = effective_prop(vm, &name, &o) else {
-        return Zval::Bool(false);
-    };
-    // a virtual property has no backing slot, so it always "exists"
-    if p.is_virtual() {
-        return Zval::Bool(true);
-    }
-    Zval::Bool(
-        o.props
-            .borrow()
-            .get(p.slot as usize)
-            .is_some_and(|v| !v.is_undef()),
-    )
 }
 fn rprop_get_settable_type(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(p) = get_prop(&this(vm)) else {
@@ -6154,12 +6165,12 @@ fn rex_info(vm: &mut Vm, _: &mut CallArgs) -> Zval {
             vm.ext.ldap.num_links
         ),
         "date" => {
-            let tz = String::from_utf8_lossy(&vm.ext.date_timezone).into_owned();
-            let mut t = format!(
-                "\n{m}\n\ndate/time support => enabled\ntimelib version => 2022.17\n\
-                 \"Olson\" Timezone Database Version => 2026.5\nTimezone Database => internal\n\
-                 Default timezone => {tz}\n\nDirective => Local Value => Master Value\n"
-            );
+            let mut t = format!("\n{m}\n\n");
+            for row in super::phpinfo::date_rows(vm) {
+                t.push_str(&row.join(" => "));
+                t.push('\n');
+            }
+            t.push_str("\nDirective => Local Value => Master Value\n");
             for d in [
                 "date.timezone",
                 "date.default_latitude",
@@ -6220,7 +6231,10 @@ fn rex_info(vm: &mut Vm, _: &mut CallArgs) -> Zval {
             }
             t
         }
-        _ => return Zval::Null,
+        _ => {
+            super::phpinfo::print_named_module(vm, m);
+            return Zval::Null;
+        }
     };
     vm.output_write(text.as_bytes());
     Zval::Null

@@ -6647,6 +6647,122 @@ impl Encoder {
     }
 }
 
+/// `mb_convert_buf_init` / `mb_convert_buf_ensure`.
+///
+/// The output buffer starts at `initsize` bytes and grows by half until the
+/// encoded result fits (`newsize = oldsize + MAX(oldsize >> 1, needed)`).
+/// A huge growth checks `new_size - old_size` (`zend_mm_realloc_huge`); that
+/// delta is the fatal's "tried to allocate". The walk is a dry run, so a
+/// conversion that fits does not move `memory_get_peak_usage`.
+fn mb_convert_buf_oom(initsize: usize, out_len: usize) -> bool {
+    const MAX_LARGE: usize = 2 * 1024 * 1024 - 4096;
+    let request = |len: usize| len.saturating_add(25).saturating_add(7) & !7;
+    if initsize == 0
+        || (request(initsize) <= MAX_LARGE && request(out_len.max(initsize)) <= MAX_LARGE)
+    {
+        return false;
+    }
+    let page = crate::mem::real_page();
+    let align_page = |n: usize| n.saturating_add(page - 1) & !(page - 1);
+    let limit = crate::mem::limit();
+    let mut real = crate::mem::real_usage_now();
+    let mut logical = initsize;
+    let mut current_req = request(logical);
+    let mut mapped = align_page(current_req);
+    if current_req > MAX_LARGE {
+        if mapped > limit.saturating_sub(real) {
+            return crate::mem::demand(current_req);
+        }
+        real = real.saturating_add(mapped);
+    }
+    while logical < out_len {
+        let new_logical = logical.saturating_add((logical >> 1).max(1));
+        if new_logical == logical {
+            break;
+        }
+        let new_req = request(new_logical);
+        if current_req > MAX_LARGE && new_req > MAX_LARGE {
+            let new_mapped = align_page(new_req);
+            if new_mapped > mapped {
+                let delta = new_mapped - mapped;
+                if delta > limit.saturating_sub(real) {
+                    // The buffer PHP already owns has to be in the model
+                    // before the failing growth is checked.
+                    crate::mem::note_alloc(initsize);
+                    let mut held = initsize;
+                    while held < logical && !crate::mem::overflow_pending() {
+                        let next = held.saturating_add((held >> 1).max(1));
+                        crate::mem::note_reallocation(0, held, 0, next, false);
+                        held = next;
+                    }
+                    if crate::mem::overflow_pending() {
+                        return true;
+                    }
+                    return crate::mem::demand_add(delta);
+                }
+                real = real.saturating_add(delta);
+            }
+            mapped = new_mapped;
+        } else if new_req > MAX_LARGE {
+            let new_mapped = align_page(new_req);
+            if new_mapped > limit.saturating_sub(real) {
+                return crate::mem::demand(new_req);
+            }
+            real = real.saturating_add(new_mapped);
+            mapped = new_mapped;
+        }
+        logical = new_logical;
+        current_req = new_req;
+    }
+    false
+}
+
+/// One `mb_convert_buf_ensure` on a buffer whose logical capacity is `capacity`.
+/// `needed` is the byte count of the write that does not fit. A jump from a
+/// large run to a huge block reports the new mapping (`zend_mm_realloc_slow`).
+fn mb_convert_buf_ensure_oom(capacity: usize, needed: usize) -> bool {
+    const MAX_LARGE: usize = 2 * 1024 * 1024 - 4096;
+    if needed == 0 {
+        return false;
+    }
+    let request = |len: usize| len.saturating_add(25).saturating_add(7) & !7;
+    let new_cap = capacity.saturating_add((capacity >> 1).max(needed));
+    let old_req = request(capacity);
+    let new_req = request(new_cap);
+    if new_req <= old_req {
+        return false;
+    }
+    let page = crate::mem::real_page();
+    let align_page = |n: usize| n.saturating_add(page - 1) & !(page - 1);
+    if old_req > MAX_LARGE && new_req > MAX_LARGE {
+        let delta = align_page(new_req).saturating_sub(align_page(old_req));
+        if delta == 0 {
+            return false;
+        }
+        crate::mem::note_alloc(capacity);
+        if crate::mem::overflow_pending() {
+            return true;
+        }
+        return crate::mem::demand_add(delta);
+    }
+    if new_req > MAX_LARGE {
+        return crate::mem::demand(new_req);
+    }
+    false
+}
+
+/// `array_finit_size_packed`: `nTableSize * sizeof(zval) + HT_HASH_SIZE(HT_MIN_MASK)`.
+/// The whole table is requested before any element is stored.
+fn demand_packed_array(count: usize) -> bool {
+    const HT_MIN_SIZE: usize = 8;
+    const HT_MAX_SIZE: usize = 0x4000_0000;
+    if count == 0 || count > HT_MAX_SIZE {
+        return false;
+    }
+    let entries = count.max(HT_MIN_SIZE).next_power_of_two();
+    crate::mem::demand_raw(entries * 16 + 8)
+}
+
 /// `mb_convert_buf_result`: output produced for UTF-8 is flagged valid
 /// (`IS_STR_VALID_UTF8`), even when it contains encoded surrogates.
 fn out_zstr(enc: Enc, bytes: Vec<u8>) -> ZStr {
@@ -6897,25 +7013,31 @@ fn enc_check(e: Enc, s: &[u8]) -> Option<bool> {
 }
 
 /// `php_mb_convert_encoding_ex`: decode to codepoints, then encode.
+/// `mb_fast_convert` sizes its buffer at the input length.
 fn convert(vm: &mut Vm, from: Enc, to: Enc, input: &[u8]) -> Vec<u8> {
     let m = mode(vm);
-    if is_codec(from.kind) {
+    let out = if is_codec(from.kind) {
         let cps = codec_decode(from.kind, input);
-        return if is_codec(to.kind) {
+        if is_codec(to.kind) {
             codec_encode(to.kind, &cps)
         } else {
             let (out, err) = encode_cps_counted(to, &cps, m);
             vm.ext.mb_illegal_chars += err as i64;
             out
-        };
-    }
-    if is_codec(to.kind) {
+        }
+    } else if is_codec(to.kind) {
         let cps = conversion_codepoints(from, input, m);
-        return codec_encode(to.kind, &cps);
+        codec_encode(to.kind, &cps)
+    } else {
+        let (out, err) = encode_counted(to, &units(from, input), m);
+        vm.ext.mb_illegal_chars += err as i64;
+        out
+    };
+    if mb_convert_buf_oom(input.len(), out.len()) {
+        Vec::new()
+    } else {
+        out
     }
-    let (out, err) = encode_counted(to, &units(from, input), m);
-    vm.ext.mb_illegal_chars += err as i64;
-    out
 }
 
 fn conversion_codepoints(from: Enc, input: &[u8], mode: Mode) -> Vec<u32> {
@@ -7251,8 +7373,9 @@ pub(crate) fn ini_encoding_list(vm: &mut Vm, text: &[u8], startup: bool) -> Opti
     let mut out = Vec::new();
     for n in text.split(|&c| c == b',') {
         let n = n.trim_ascii();
-        // an empty entry compares as "auto": `strncasecmp(p, "auto", 0)`
-        if n.is_empty() || n.eq_ignore_ascii_case(b"auto") {
+        // `p1_length == strlen("auto")`: an empty token is not "auto"
+        // (GH-23958). It is an invalid encoding name.
+        if !n.is_empty() && n.eq_ignore_ascii_case(b"auto") {
             out.extend(detect_order(vm));
         } else if let Some(e) = lookup(n) {
             out.push(e);
@@ -7339,9 +7462,9 @@ fn parse_encoding_list(vm: &mut Vm, v: &Zval, argno: usize, pname: &str) -> Opti
                 return Some(Vec::new());
             }
             for n in text.split(|&c| c == b',') {
-                // an empty entry compares as "auto": `strncasecmp(p, "auto", 0)`
+                // An empty token is not "auto" (GH-23958).
                 let n = n.trim_ascii();
-                if !add(vm, if n.is_empty() { b"auto" } else { n }) {
+                if !add(vm, n) {
                     return None;
                 }
             }
@@ -7502,7 +7625,7 @@ fn mb_get_info(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         b"japanese" | b"ja" => ("ISO-2022-JP", "BASE64", "7bit"),
         b"korean" | b"ko" => ("ISO-2022-KR", "BASE64", "7bit"),
         b"simplified chinese" | b"zh-cn" => ("HZ", "BASE64", "7bit"),
-        b"traditional chinese" | b"zh-tw" => ("BIG-5", "BASE64", "7bit"),
+        b"traditional chinese" | b"zh-tw" => ("BIG-5", "BASE64", "8bit"),
         b"russian" | b"ru" => ("KOI8-R", "Quoted-Printable", "8bit"),
         b"ukrainian" | b"ua" => ("KOI8-U", "Quoted-Printable", "8bit"),
         b"armenian" | b"hy" => ("ArmSCII-8", "Quoted-Printable", "8bit"),
@@ -7881,7 +8004,7 @@ fn mail_language_encodings(vm: &Vm) -> (Enc, Enc, Enc) {
         b"japanese" | b"ja" => (b"ISO-2022-JP", b"BASE64", b"7bit"),
         b"korean" | b"ko" => (b"ISO-2022-KR", b"BASE64", b"7bit"),
         b"simplified chinese" | b"zh-cn" => (b"HZ", b"BASE64", b"7bit"),
-        b"traditional chinese" | b"zh-tw" => (b"BIG-5", b"BASE64", b"7bit"),
+        b"traditional chinese" | b"zh-tw" => (b"BIG-5", b"BASE64", b"8bit"),
         b"russian" | b"ru" => (b"KOI8-R", b"Quoted-Printable", b"8bit"),
         b"ukrainian" | b"ua" => (b"KOI8-U", b"Quoted-Printable", b"8bit"),
         b"armenian" | b"hy" => (b"ArmSCII-8", b"Quoted-Printable", b"8bit"),
@@ -7955,6 +8078,18 @@ fn parse_str_encoding(vm: &mut Vm, input: &[u8], target: &mut ZArray) -> Option<
         .get(b"max_input_vars".as_slice())
         .and_then(|v| std::str::from_utf8(v).ok()?.parse::<i64>().ok())
         .unwrap_or(1000);
+    // `_php_mb_encoding_handler_ex` fecallocs name/value pointer lists
+    // before the max_input_vars check. `num` is `(separators + 1) * 2`.
+    let mut slots = 1usize;
+    for &c in input {
+        if sep.contains(&c) {
+            slots += 1;
+        }
+    }
+    slots = slots.saturating_mul(2);
+    if crate::mem::demand_raw(slots.saturating_mul(std::mem::size_of::<*const u8>())) {
+        return None;
+    }
     let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for pair in input.split(|&c| sep.contains(&c)) {
         if pair.is_empty() {
@@ -10323,7 +10458,17 @@ fn mb_str_split(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     };
     let mut out = Vec::new();
     if let Some(cl) = char_len {
-        let chunk = cl * n as usize;
+        let split = n as usize;
+        let chunk = cl * split;
+        // `((len / chunk_len) + split_len - 1) / split_len`
+        let chunks = if chunk == 0 {
+            0
+        } else {
+            st.len().saturating_div(chunk).saturating_add(split - 1) / split
+        };
+        if demand_packed_array(chunks) {
+            return Zval::arr(ZArray::new());
+        }
         let mut i = 0;
         while i < st.len() {
             let end = (i + chunk).min(st.len());
@@ -10333,6 +10478,11 @@ fn mb_str_split(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::arr(ZArray::from_list(out));
     }
     if let Some(tab) = mb_tables::mblen(e.kind) {
+        // The initial table assumes one byte per character.
+        let chunks = st.len().saturating_add(n as usize - 1) / (n as usize);
+        if demand_packed_array(chunks) {
+            return Zval::arr(ZArray::new());
+        }
         let mut p = 0;
         while p < st.len() {
             let chunk = p;
@@ -10345,6 +10495,10 @@ fn mb_str_split(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             out.push(Zval::Str(ZStr::new(st[chunk..p].to_vec())));
         }
         return Zval::arr(ZArray::from_list(out));
+    }
+    let chunks = st.len().saturating_add(n as usize - 1) / (n as usize);
+    if demand_packed_array(chunks) {
+        return Zval::arr(ZArray::new());
     }
     let u = units(e, &st);
     let m = mode(vm);
@@ -10546,6 +10700,11 @@ fn mb_substr_count(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Long(0);
     }
     let h8 = utf8_form(&hu);
+    // `mb_fast_convert` to UTF-8 before the search. The haystack is converted
+    // first, so its buffer is the one that trips the limit when both are large.
+    if mb_convert_buf_oom(hay.len(), h8.len()) || mb_convert_buf_oom(needle.len(), n8.len()) {
+        return Zval::Long(0);
+    }
     let mut count = 0;
     let mut i = 0;
     while i + n8.len() <= h8.len() {
@@ -10661,12 +10820,26 @@ fn mb_str_pad(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         _ => (0, n),
     };
     let m = mode(vm);
-    let mut out = Vec::with_capacity(input.len() + n * pad.len());
+    // `zend_string_safe_falloc` of the finished byte length. Check it before
+    // building the padding so a 100MB pad trips `memory_limit` on that one
+    // request (`oom_mb_str_pad`).
+    let left_rem = get_substr(e, &pad, 0, left % pad_len, m);
+    let right_rem = get_substr(e, &pad, 0, right % pad_len, m);
+    let result_len = (left / pad_len)
+        .saturating_mul(pad.len())
+        .saturating_add(left_rem.len())
+        .saturating_add(input.len())
+        .saturating_add((right / pad_len).saturating_mul(pad.len()))
+        .saturating_add(right_rem.len());
+    if crate::mem::demand_string_bytes(result_len) {
+        return Zval::Str(ZStr::empty());
+    }
+    let mut out = Vec::with_capacity(result_len);
     out.extend(std::iter::repeat_n(pad.as_slice(), left / pad_len).flatten());
-    out.extend(get_substr(e, &pad, 0, left % pad_len, m));
+    out.extend(left_rem);
     out.extend(&input);
     out.extend(std::iter::repeat_n(pad.as_slice(), right / pad_len).flatten());
-    out.extend(get_substr(e, &pad, 0, right % pad_len, m));
+    out.extend(right_rem);
     Zval::Str(ZStr::new(out))
 }
 
@@ -10934,7 +11107,12 @@ fn convert_case(vm: &mut Vm, st: &[u8], m: i64, e: Enc) -> Zval {
             }),
         }
     }
-    Zval::Str(out_zstr(e, encode_cps(e, &cps, mode(vm))))
+    // `php_unicode_convert_case` starts the buffer at `in_len + 1`.
+    let bytes = encode_cps(e, &cps, mode(vm));
+    if mb_convert_buf_oom(st.len().saturating_add(1), bytes.len()) {
+        return Zval::Str(ZStr::empty());
+    }
+    Zval::Str(out_zstr(e, bytes))
 }
 
 /// LOWER: a capital sigma at the end of a word becomes final sigma.
@@ -11102,7 +11280,14 @@ fn convert_recursive(
 /// reference held by an array element or property slot, drops that reference
 /// instead of writing through it), an array is separated first, and an object
 /// is modified where it lives.
-fn convert_variable(vm: &mut Vm, v: &mut Zval, from: Enc, to: Enc, seen: &mut Vec<usize>) -> bool {
+fn convert_variable(
+    vm: &mut Vm,
+    v: &mut Zval,
+    from: Enc,
+    to: Enc,
+    seen: &mut Vec<usize>,
+    aliases: usize,
+) -> bool {
     if vm.stack_limit != 0 && crate::vm::stack_position() <= vm.stack_limit {
         crate::vm::stack_size_error(vm);
         return true;
@@ -11118,7 +11303,8 @@ fn convert_variable(vm: &mut Vm, v: &mut Zval, from: Enc, to: Enc, seen: &mut Ve
             }
             Zval::Arr(_) | Zval::Obj(_) => {
                 let mut inner = cur;
-                let rec = convert_variable(vm, &mut inner, from, to, seen);
+                // `r.get()` is one extra handle, not another PHP owner.
+                let rec = convert_variable(vm, &mut inner, from, to, seen, 1);
                 if !rec {
                     r.set(inner);
                 }
@@ -11132,20 +11318,29 @@ fn convert_variable(vm: &mut Vm, v: &mut Zval, from: Enc, to: Enc, seen: &mut Ve
             *v = Zval::Str(out_zstr(to, convert(vm, from, to, s.as_bytes())));
             false
         }
-        // SEPARATE_ARRAY: the copy is converted and then stored back, so
-        // arrays shared with other variables are left untouched.
+        // SEPARATE_ARRAY copies only when another PHP variable owns the
+        // table. `aliases` counts temporary handles (a `ZRef::get` clone).
+        // A unique table is edited in place: copying it first is the
+        // 4 MiB mapping `oom_mb_convert_variables_many` must not report.
         Zval::Arr(a) => {
             let id = ArrayHandle::as_ptr(a) as usize;
             if seen.contains(&id) {
                 return true;
             }
             seen.push(id);
-            let mut own = (**a).clone();
-            let rec = own.edit_private_values(|x| convert_variable(vm, x, from, to, seen));
+            let php_refs = ArrayHandle::strong_count(a).saturating_sub(aliases);
+            let shared = php_refs > 1 || ArrayHandle::weak_count(a) > 0;
+            let rec = if shared {
+                let mut own = (**a).clone();
+                let rec = own.edit_private_values(|x| convert_variable(vm, x, from, to, seen, 0));
+                if !rec {
+                    *v = Zval::arr(own);
+                }
+                rec
+            } else {
+                edit_array_values(a, |x| convert_variable(vm, x, from, to, seen, 0))
+            };
             seen.pop();
-            if !rec {
-                *v = Zval::arr(own);
-            }
             rec
         }
         Zval::Obj(o) => {
@@ -11158,7 +11353,7 @@ fn convert_variable(vm: &mut Vm, v: &mut Zval, from: Enc, to: Enc, seen: &mut Ve
             let mut rec = false;
             for slot in slots {
                 let mut cur = o.props.borrow()[slot as usize].clone();
-                if convert_variable(vm, &mut cur, from, to, seen) {
+                if convert_variable(vm, &mut cur, from, to, seen, 1) {
                     rec = true;
                     break;
                 }
@@ -11168,7 +11363,7 @@ fn convert_variable(vm: &mut Vm, v: &mut Zval, from: Enc, to: Enc, seen: &mut Ve
                 let mut d = o.dyn_props.borrow_mut();
                 if let Some(props) = d.as_mut() {
                     let mut own = (**props).clone();
-                    rec = own.edit_private_values(|x| convert_variable(vm, x, from, to, seen));
+                    rec = own.edit_private_values(|x| convert_variable(vm, x, from, to, seen, 0));
                     if !rec {
                         **props = own;
                     }
@@ -11179,6 +11374,39 @@ fn convert_variable(vm: &mut Vm, v: &mut Zval, from: Enc, to: Enc, seen: &mut Ve
         }
         _ => false,
     }
+}
+
+/// Edit array elements without cloning the table. The body borrow ends
+/// before `edit` runs, so a recursive `ZRef::get` does not alias it.
+fn edit_array_values(array: &ZArray, mut edit: impl FnMut(&mut Zval) -> bool) -> bool {
+    struct Restore<'a> {
+        array: &'a ZArray,
+        position: usize,
+        value: Zval,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let value = std::mem::take(&mut self.value);
+            drop(self.array.native_replace_at(self.position, value));
+        }
+    }
+    for position in 0..array.used() {
+        if array.query_entry_at(position, |_, _| ()).is_none() {
+            continue;
+        }
+        let value = array.native_replace_at(position, Zval::Undef).into_value();
+        let mut restore = Restore {
+            array,
+            position,
+            value,
+        };
+        let stop = edit(&mut restore.value);
+        drop(restore);
+        if stop {
+            return true;
+        }
+    }
+    false
 }
 
 /// `mb_convert_variables`
@@ -11227,7 +11455,8 @@ fn mb_convert_variables(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         let rec = match &*v {
             Zval::Ref(r) => {
                 let mut cur = r.get();
-                let rec = convert_variable(vm, &mut cur, from, to, &mut seen);
+                // The clone from `get` is not a second PHP owner.
+                let rec = convert_variable(vm, &mut cur, from, to, &mut seen, 1);
                 if !rec {
                     r.set(cur);
                 }
@@ -11235,7 +11464,7 @@ fn mb_convert_variables(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             }
             other => {
                 let mut converted = other.clone();
-                let rec = convert_variable(vm, &mut converted, from, to, &mut seen);
+                let rec = convert_variable(vm, &mut converted, from, to, &mut seen, 1);
                 drop(v);
                 drop(a.replace(i, converted));
                 rec
@@ -11472,6 +11701,10 @@ fn mb_strimwidth(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             while stop < len && fit + char_width(u[stop as usize].cp) <= limit {
                 fit += char_width(u[stop as usize].cp);
                 stop += 1;
+            }
+            // `mb_convert_buf_init(&buf, width)` then one ensure of the marker.
+            if mb_convert_buf_ensure_oom(limit.max(0) as usize, marker.len()) {
+                return Zval::Str(ZStr::empty());
             }
             let mut out = encode(e, &u[from as usize..stop as usize], mode(vm));
             out.extend_from_slice(&marker);
@@ -11717,7 +11950,13 @@ fn mb_encode_numericentity(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         out.extend(digits.bytes().map(|b| b as u32));
         out.push(b';' as u32);
     }
-    Zval::Str(out_zstr(e, encode_cps(e, &out, mode(vm))))
+    // `html_numeric_entity_encode` writes through `mb_convert_buf` sized at
+    // the input length.
+    let bytes = encode_cps(e, &out, mode(vm));
+    if mb_convert_buf_oom(st.len(), bytes.len()) {
+        return Zval::Str(ZStr::empty());
+    }
+    Zval::Str(out_zstr(e, bytes))
 }
 
 fn mb_decode_numericentity(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -12182,6 +12421,10 @@ fn base64_val(c: u8) -> Option<u32> {
 fn mb_decode_mimeheader(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let e = st.len();
+    // `mb_convert_buf_init(&buf, ZSTR_LEN(input))` runs before the scan.
+    if mb_convert_buf_oom(e, e) {
+        return Zval::Str(ZStr::empty());
+    }
     // mb_convert_buf: the output codec's from_wchar, flushed with `end` even
     // when nothing was written, which is what emits uuencode's "begin" line
     let mut out = CodecOut::new(current(vm), Mode::Char(b'?' as u32));
@@ -12309,11 +12552,11 @@ fn current_utf8() -> Enc {
 // ---- output encoding -------------------------------------------------------------------
 
 /// `php_mb_get_encoding_or_pass`: outer None = unknown, inner None = `pass`.
-/// The `pass` test is `strncmp(name, "pass", name_len)`, so a prefix shorter
-/// than the name compares only its own bytes.
+/// The sentinel is the whole name (`encoding_name_len == strlen("pass")`);
+/// a shorter prefix such as `"pa"` is not `pass` (GH-23958). Name lookup is
+/// case-insensitive, so `"PASS"` is the same encoding.
 pub(crate) fn encoding_or_pass(name: &[u8]) -> Option<Option<ZStr>> {
-    let n = name.len().min(4);
-    if name[..n] == b"pass"[..n] {
+    if name.eq_ignore_ascii_case(b"pass") {
         return Some(None);
     }
     lookup(name).map(|e| Some(ZStr::from(e.name)))

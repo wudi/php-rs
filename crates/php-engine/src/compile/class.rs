@@ -2580,7 +2580,7 @@ impl<'e> Compiler<'e> {
                         // defer the class to `DECLARE_CLASS`.
                         match self.known_classes.get(&plc) {
                             Some(pd) => self.members_can_early_bind(pd, &decl),
-                            None => true,
+                            None => self.inherited_methods_can_early_bind(&plc, &decl),
                         }
                     } else {
                         false
@@ -2642,6 +2642,97 @@ impl<'e> Compiler<'e> {
             TypeClass::Name(n) => resolves(n),
             TypeClass::Inter(ns) => ns.iter().all(resolves),
         })
+    }
+
+    fn inherited_methods_can_early_bind(&self, parent: &[u8], child: &ClassDecl) -> bool {
+        // A variance dependency needs class types on at least one side of a
+        // typed override. New methods never contribute to this decision.
+        let relevant = |ty: &Option<TypeDecl>| {
+            ty.as_ref()
+                .is_some_and(|t| t.has_classes() || t.mask & mask::OBJECT != 0)
+        };
+        let overrides: Vec<_> = child
+            .methods
+            .iter()
+            .filter(|f| relevant(&f.ret_type) || f.params.iter().any(|p| relevant(&p.ty)))
+            .collect();
+        if overrides.is_empty() {
+            return true;
+        }
+        let names: Vec<_> = overrides.iter().map(|f| f.name.as_bytes()).collect();
+        overrides
+            .into_iter()
+            .zip(self.env.inherited_methods(parent, &names))
+            .all(|(child, parent)| parent.is_none_or(|parent| self.method_ready(child, &parent)))
+    }
+
+    fn method_ready(&self, child: &Func, parent: &Func) -> bool {
+        if (parent.flags & (acc::PRIVATE | acc::CTOR) != 0 && parent.flags & acc::ABSTRACT == 0)
+            || child.required > parent.required
+            || (parent.returns_ref() && !child.returns_ref())
+            || (!child.is_variadic()
+                && (parent.is_variadic() || parent.params.len() > child.params.len()))
+        {
+            return true;
+        }
+        fn class_names(group: &TypeClass) -> &[ZStr] {
+            match group {
+                TypeClass::Name(name) => std::slice::from_ref(name),
+                TypeClass::Inter(names) => names,
+            }
+        }
+        let ready = |sub: &TypeDecl, sup: &TypeDecl| {
+            // A name already admitted by the other signature needs no class
+            // lookup. This also handles a narrowed union or intersection.
+            let matches_declared_types = || {
+                sub.mask & !sup.mask == 0
+                    && sub.classes.iter().all(|sub| {
+                        sup.classes.iter().any(|sup| {
+                            class_names(sup).iter().all(|required| {
+                                class_names(sub)
+                                    .iter()
+                                    .any(|name| name.eq_ignore_ascii_case(required))
+                            })
+                        })
+                    })
+            };
+            matches_declared_types()
+                || sub.is_never()
+                || sup.is_mixed()
+                || !sub.has_classes()
+                || (!sup.has_classes() && sup.mask & mask::OBJECT == 0)
+                || (self.type_resolves(sub) && self.type_resolves(sup))
+        };
+        let mut parameters_ready = true;
+        for index in 0..parent.params.len().max(child.params.len()) {
+            let Some(pp) = parent
+                .params
+                .get(index)
+                .or_else(|| parent.is_variadic().then(|| parent.params.last()).flatten())
+            else {
+                continue;
+            };
+            let Some(cp) = child
+                .params
+                .get(index)
+                .or_else(|| child.is_variadic().then(|| child.params.last()).flatten())
+            else {
+                return true;
+            };
+            if pp.by_ref != cp.by_ref {
+                return true;
+            }
+            match (&pp.ty, &cp.ty) {
+                (Some(pt), Some(ct)) => parameters_ready &= ready(pt, ct),
+                (None, Some(ct)) if !ct.is_mixed() => return true,
+                _ => {}
+            }
+        }
+        match (&child.ret_type, &parent.ret_type) {
+            (Some(ct), Some(pt)) => parameters_ready && ready(ct, pt),
+            (None, Some(_)) => true,
+            _ => parameters_ready,
+        }
     }
 
     /// `zend_can_early_bind`: the inheritance check of an overridden member

@@ -121,6 +121,8 @@ pub struct BoundParam {
     pub name: Option<Vec<u8>>,
     pub is_param: bool,
     pub param_type: i64,
+    /// `bindParam` `$maxLength`. Zero means the driver picks the size.
+    pub max_value_len: i64,
     pub value: Zval,
     pub driver_params: Zval,
 }
@@ -409,6 +411,9 @@ pub struct Stmt {
     /// `stmt->database_object_handle`: keeps the PDO object alive
     pub db_obj: RefCell<Option<ZObj>>,
     pub in_fetch: Cell<bool>,
+    /// `stmt->in_param_event`: set while `dispatch_param_event` runs so a
+    /// parameter `__toString()` cannot rebind/re-execute mid-FOREACH.
+    pub in_param_event: Cell<bool>,
     /// `stmt->bound_param_map`: `:name` -> position, filled by
     /// `pdo_parse_params`. Present means the query uses the `?` style.
     pub bound_param_map: RefCell<Option<Vec<(Vec<u8>, i64)>>>,
@@ -481,6 +486,7 @@ impl Stmt {
             stmt_obj: RefCell::new(None),
             db_obj: RefCell::new(None),
             in_fetch: Cell::new(false),
+            in_param_event: Cell::new(false),
             bound_param_map: RefCell::new(None),
             parse_failed: Cell::new(false),
             driver_options: RefCell::new(None),
@@ -495,6 +501,18 @@ impl Stmt {
 
     pub(crate) fn driver(&self) -> Option<Rc<dyn PdoStmt>> {
         self.driver.borrow().clone()
+    }
+
+    /// `pdo_stmt_disallow_reentrant_param_event`.
+    pub fn disallow_reentrant_param_event(&self, vm: &mut Vm) -> bool {
+        if self.in_param_event.get() {
+            vm.throw_error(
+                "Error",
+                "Cannot modify a PDOStatement while parameter hooks are running",
+            );
+            return false;
+        }
+        true
     }
 }
 
@@ -1051,6 +1069,7 @@ fn new_stmt_object(
         stmt_obj: RefCell::new(None),
         db_obj: RefCell::new(None),
         in_fetch: Cell::new(false),
+        in_param_event: Cell::new(false),
         bound_param_map: RefCell::new(None),
         parse_failed: Cell::new(false),
         driver_options: RefCell::new(driver_options),
@@ -1085,6 +1104,7 @@ fn create_driver_specific(
         "dblib" => vm.find_class_noload(b"pdo\\dblib"),
         "pgsql" => vm.find_class_noload(b"pdo\\pgsql"),
         "mysql" => vm.find_class_noload(b"pdo\\mysql"),
+        "odbc" => vm.find_class_noload(b"pdo\\odbc"),
         _ => None,
     };
     // `ce_based_on_called_object`: the called scope, when it is one of the
@@ -1097,6 +1117,7 @@ fn create_driver_specific(
             b"pdo\\dblib".as_slice(),
             b"pdo\\pgsql".as_slice(),
             b"pdo\\mysql".as_slice(),
+            b"pdo\\odbc".as_slice(),
         ]
         .iter()
         .filter_map(|lc| vm.find_class_noload(lc))
@@ -1167,6 +1188,10 @@ fn driver_open(_vm: &Vm, name: &str) -> Option<OpenFn> {
         #[cfg(feature = "ext-pdo-mysql")]
         "mysql" if _vm.extension_registry().builtin_enabled(b"pdo_mysql") => {
             Some(super::pdo_mysql::open)
+        }
+        #[cfg(feature = "ext-pdo-odbc")]
+        "odbc" if _vm.extension_registry().builtin_enabled(b"PDO_ODBC") => {
+            Some(super::pdo_odbc::open)
         }
         _ => None,
     }
@@ -2213,6 +2238,7 @@ fn get_available_drivers(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     for (module, driver) in [
         ("pdo_dblib", "dblib"),
         ("pdo_mysql", "mysql"),
+        ("PDO_ODBC", "odbc"),
         ("pdo_pgsql", "pgsql"),
         ("pdo_sqlite", "sqlite"),
     ] {
@@ -3513,6 +3539,9 @@ fn close_cursor(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
     };
+    if !st.disallow_reentrant_param_event(vm) {
+        return Zval::Null;
+    }
     st.clear_err();
     let ok = match st.driver() {
         Some(d) => d.close_cursor_checked(&st),
@@ -3957,6 +3986,9 @@ fn register_bound_param_fn(vm: &mut Vm, args: &mut CallArgs, is_param: bool) -> 
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
     };
+    if !st.disallow_reentrant_param_event(vm) {
+        return Zval::Null;
+    }
     let (paramno, name) = match arg(args, 0).deref() {
         Zval::Str(s) => {
             if s.as_bytes().is_empty() {
@@ -3981,11 +4013,17 @@ fn register_bound_param_fn(vm: &mut Vm, args: &mut CallArgs, is_param: bool) -> 
     } else {
         param::STR
     };
+    let max_value_len = if has_arg(args, 3) {
+        crate::vm::ops::to_long(&arg(args, 3).deref())
+    } else {
+        0
+    };
     let p = BoundParam {
         paramno,
         name,
         is_param,
         param_type,
+        max_value_len,
         value,
         driver_params: arg(args, 4),
     };
@@ -4008,6 +4046,9 @@ fn execute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
     };
+    if !st.disallow_reentrant_param_event(vm) {
+        return Zval::Null;
+    }
     if st.executed.get() {
         if let Some(d) = st.driver() {
             d.close_cursor();
@@ -4030,6 +4071,7 @@ fn execute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 name,
                 is_param: true,
                 param_type: param::STR,
+                max_value_len: 0,
                 value: v.clone(),
                 driver_params: Zval::Null,
             };
@@ -4600,6 +4642,7 @@ pub fn constant_module(name: &[u8]) -> Option<&'static str> {
         (b"DBLIB_".as_slice(), "pdo_dblib"),
         (b"PGSQL_".as_slice(), "pdo_pgsql"),
         (b"MYSQL_".as_slice(), "pdo_mysql"),
+        (b"ODBC_".as_slice(), "PDO_ODBC"),
         (b"SQLITE_".as_slice(), "pdo_sqlite"),
     ]
     .into_iter()

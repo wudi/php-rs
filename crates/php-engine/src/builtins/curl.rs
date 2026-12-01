@@ -147,11 +147,128 @@ const TYPE_FUNCTION: i64 = 20_000;
 const TYPE_OFF_T: i64 = 30_000;
 const TYPE_BLOB: i64 = 40_000;
 
+/// `ch->handlers.write->buf` for `CURLOPT_RETURNTRANSFER`.
+///
+/// Growth mirrors `smart_str_fappendl_ex(..., fallible=true)` in
+/// `ext/curl/interface.c`: page-aligned huge deltas so a soft trip near
+/// `memory_limit` reports a page (`16384` on Apple Silicon), matching
+/// `oom_curl_exec` / `oom_curl_multi_exec`.
+struct ReturnBuf {
+    bytes: Vec<u8>,
+    /// Logical smart_str capacity (`str->a`).
+    charged: usize,
+}
+
+impl ReturnBuf {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            charged: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.release_charge();
+        let _pause = crate::mem::pause();
+        self.bytes.clear();
+        self.bytes.shrink_to_fit();
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// `smart_str_fappendl_ex` with fallible=true. Returns false on OOM.
+    fn append(&mut self, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        let need = self.bytes.len().saturating_add(data.len());
+        if need > self.charged && !self.grow_to(need) {
+            return false;
+        }
+        let _pause = crate::mem::pause();
+        self.bytes.extend_from_slice(data);
+        true
+    }
+
+    /// `i_smart_str_erealloc` + fallible huge page charging.
+    fn grow_to(&mut self, need: usize) -> bool {
+        // zend_smart_str.c: SMART_STR_OVERHEAD / START_SIZE / PAGE
+        const OVERHEAD: usize = 25;
+        const START_LEN: usize = 256 - OVERHEAD;
+        const PAGE: usize = 4096;
+        let new_cap = if self.charged == 0 && need <= START_LEN {
+            START_LEN
+        } else {
+            need.saturating_add(OVERHEAD).div_ceil(PAGE) * PAGE - OVERHEAD
+        };
+        if new_cap <= self.charged {
+            return true;
+        }
+        if crate::mem::overflow_pending() {
+            return false;
+        }
+        let delta = return_buf_grow_delta(self.charged, new_cap);
+        if delta > 0 && crate::mem::note_huge_bytes(delta) {
+            return false;
+        }
+        {
+            let _pause = crate::mem::pause();
+            if self.bytes.capacity() < new_cap {
+                self.bytes
+                    .reserve_exact(new_cap.saturating_sub(self.bytes.capacity()));
+            }
+        }
+        self.charged = new_cap;
+        !crate::mem::overflow_pending()
+    }
+
+    fn release_charge(&mut self) {
+        if self.charged == 0 {
+            return;
+        }
+        crate::mem::release_huge_bytes(return_buf_mapped(self.charged));
+        self.charged = 0;
+    }
+}
+
+impl Drop for ReturnBuf {
+    fn drop(&mut self) {
+        self.release_charge();
+    }
+}
+
+fn return_buf_align_page(n: usize) -> usize {
+    let page = crate::mem::real_page();
+    n.saturating_add(page - 1) & !(page - 1)
+}
+
+fn return_buf_mapped(charged: usize) -> usize {
+    if charged == 0 {
+        0
+    } else {
+        return_buf_align_page(charged.saturating_add(25))
+    }
+}
+
+fn return_buf_grow_delta(charged: usize, new_cap: usize) -> usize {
+    if new_cap <= charged {
+        return 0;
+    }
+    let old_mapped = if charged == 0 {
+        0
+    } else {
+        return_buf_align_page(charged.saturating_add(25))
+    };
+    return_buf_align_page(new_cap.saturating_add(25)).saturating_sub(old_mapped)
+}
+
 /// Where response body bytes go (`php_curl_write`).
 #[derive(Clone)]
 enum WriteMode {
     /// `CURLOPT_RETURNTRANSFER`: kept for curl_exec's return value
-    Return(Rc<RefCell<Vec<u8>>>),
+    Return(Rc<RefCell<ReturnBuf>>),
     /// `CURLOPT_WRITEFUNCTION`: `(handle, chunk)` callback
     Callback(Zval),
     /// `CURLOPT_FILE` or libcurl's default (stdout), which PHP tracks apart
@@ -359,8 +476,14 @@ impl CurlData {
         let vm = unsafe { &mut *self.vm.cast::<Vm<'_>>() };
         match &self.write {
             WriteMode::Return(buf) => {
-                buf.borrow_mut().extend_from_slice(data);
-                data.len()
+                // PHP_CURL_RETURN: smart_str_fappendl_ex fallible — OOM
+                // returns CURL_WRITEFUNC_ERROR / 0 and aborts the transfer.
+                if buf.borrow_mut().append(data) {
+                    data.len()
+                } else {
+                    self.failed = true;
+                    0
+                }
             }
             WriteMode::Callback(cb) => self.write_callback(cb.clone(), data),
             WriteMode::Stream => {
@@ -771,7 +894,7 @@ fn apply_option(
         }
         OPT_RETURNTRANSFER => {
             e.get_mut().write = if vm.is_true(&value) {
-                WriteMode::Return(Rc::new(RefCell::new(Vec::new())))
+                WriteMode::Return(Rc::new(RefCell::new(ReturnBuf::new())))
             } else {
                 WriteMode::Stream
             };
@@ -1620,7 +1743,7 @@ fn copy_handlers(vm: &mut Vm, src: &ZObj, dst: &ZObj) {
             let d = e.get_mut();
             // RETURNTRANSFER keeps its mode but not the source's buffer
             d.write = match write {
-                WriteMode::Return(_) => WriteMode::Return(Rc::new(RefCell::new(Vec::new()))),
+                WriteMode::Return(_) => WriteMode::Return(Rc::new(RefCell::new(ReturnBuf::new()))),
                 w => w,
             };
             d.header = header;
@@ -1718,6 +1841,7 @@ fn curl_exec(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     {
         let d = easy.get_mut();
         if let WriteMode::Return(buf) = &d.write {
+            // smart_str_free at the start of curl_exec
             buf.borrow_mut().clear();
         }
         d.errno = 0;
@@ -1740,7 +1864,7 @@ fn curl_exec(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     match result {
         Ok(()) if !failed => {
             let buf = with_easy(&o, |e| match &e.get_ref().write {
-                WriteMode::Return(b) => Some(b.borrow().clone()),
+                WriteMode::Return(b) => Some(b.borrow().as_slice().to_vec()),
                 _ => None,
             });
             match buf.flatten() {
@@ -2850,7 +2974,7 @@ fn curl_multi_getcontent(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     with_easy(&h, |e| match &e.get_ref().write {
-        WriteMode::Return(b) => Zval::from(b.borrow().clone()),
+        WriteMode::Return(b) => Zval::from(b.borrow().as_slice()),
         _ => Zval::Null,
     })
     .unwrap_or(Zval::Null)

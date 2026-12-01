@@ -115,12 +115,16 @@ php_dom_shim_html_diagnostics(const char *html, size_t length, int no_implied,
                               php_dom_html_error **errors_out,
                               size_t *error_count_out,
                               php_dom_html_node_line **lines_out,
-                              size_t *line_count_out)
+                              size_t *line_count_out,
+                              void **document_out)
 {
     *errors_out = NULL;
     *lines_out = NULL;
     *error_count_out = 0;
     *line_count_out = 0;
+    if (document_out) {
+        *document_out = NULL;
+    }
 
     lxb_html_document_t *document = lxb_html_document_create();
     if (document == NULL) {
@@ -216,7 +220,13 @@ php_dom_shim_html_diagnostics(const char *html, size_t length, int no_implied,
         php_dom_shim_html_walk(document, lines);
     }
 
-    lxb_html_document_destroy(document);
+    /* Keep the document alive: php-src's convert_document stacks lexbor and
+     * libxml charges. Destroying here left peak at max(lexbor, libxml). */
+    if (document_out) {
+        *document_out = document;
+    } else {
+        lxb_html_document_destroy(document);
+    }
     *errors_out = errors;
     *error_count_out = count;
     *lines_out = lines;
@@ -230,6 +240,14 @@ php_dom_shim_html_diagnostics_free(php_dom_html_error *errors,
 {
     free(errors);
     free(lines);
+}
+
+void
+php_dom_shim_html_document_destroy(void *document)
+{
+    if (document) {
+        lxb_html_document_destroy(document);
+    }
 }
 
 /* `html5_parser.c` line assignment: elements/comments saturate at USHRT_MAX,

@@ -613,6 +613,21 @@ fn long_attr(vm: &mut Vm, v: &Zval) -> Option<i64> {
 
 impl SqliteStmt {
     fn bind_params(&self, vm: &mut Vm, st: &Stmt) -> bool {
+        // `dispatch_param_event(EXEC_PRE)`: hold `in_param_event` while a
+        // param `__toString()` may call bind/execute/closeCursor. The flag
+        // clears on every return, including a panic inside the conversion.
+        struct Clear<'a>(&'a Cell<bool>);
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        st.in_param_event.set(true);
+        let _clear = Clear(&st.in_param_event);
+        self.bind_params_inner(vm, st)
+    }
+
+    fn bind_params_inner(&self, vm: &mut Vm, st: &Stmt) -> bool {
         let stmt = self.stmt.get();
         // a param __toString() may rebind: iterate a copy, not the live list
         let params = st.params.borrow().clone();
@@ -982,8 +997,7 @@ unsafe fn value_to_zval(v: *mut ffi::sqlite3_value) -> Zval {
     }
     unsafe {
         match ffi::sqlite3_value_type(v) {
-            // do_callback uses the 32-bit accessor (sqlite_driver.c:406)
-            ffi::SQLITE_INTEGER => Zval::Long(ffi::sqlite3_value_int(v) as i64),
+            ffi::SQLITE_INTEGER => Zval::Long(ffi::sqlite3_value_int64(v)),
             ffi::SQLITE_FLOAT => Zval::Double(ffi::sqlite3_value_double(v)),
             ffi::SQLITE_NULL => Zval::Null,
             _ => {

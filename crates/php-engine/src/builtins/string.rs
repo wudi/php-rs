@@ -1615,11 +1615,38 @@ fn ord(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Long(st.first().copied().unwrap_or(0) as i64)
 }
 
-fn nl2br(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
+fn nl2br(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     let xhtml = b(args, 1, true);
     let br: &[u8] = if xhtml { b"<br />" } else { b"<br>" };
-    let mut out = Vec::new();
+    // PHP_FUNCTION(nl2br): count replacements, then one
+    // `zend_string_safe_falloc(repl_cnt, repl_len, ZSTR_LEN(str), fallible)`.
+    let mut repl_cnt = 0u64;
+    let mut i = 0;
+    while i < st.len() {
+        let c = st[i];
+        if c == b'\r' || c == b'\n' {
+            repl_cnt += 1;
+            if i + 1 < st.len()
+                && ((c == b'\r' && st[i + 1] == b'\n') || (c == b'\n' && st[i + 1] == b'\r'))
+            {
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    if repl_cnt == 0 {
+        return Zval::Str(st);
+    }
+    let repl_len = br.len() as u64;
+    let Some(request) = string_request(repl_cnt, repl_len, st.len() as u64) else {
+        string_overflow(vm, repl_cnt, repl_len, st.len() as u64);
+        return Zval::Null;
+    };
+    if crate::mem::demand_string(request) {
+        return Zval::Null;
+    }
+    let mut out = ByteBuffer::with_capacity(st.len() + repl_cnt as usize * br.len());
     let mut i = 0;
     while i < st.len() {
         let c = st[i];
@@ -1637,7 +1664,7 @@ fn nl2br(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         i += 1;
     }
-    zs(out)
+    Zval::Str(ZStr::from_buffer(out))
 }
 
 pub fn htmlspecialchars_bytes(st: &[u8], flags: i64, double_encode: bool) -> Vec<u8> {
@@ -1845,6 +1872,7 @@ fn parse_str_into(vm: &mut Vm, input: &[u8], target: &mut ZArray) {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum DataKind {
     Get,
+    Post,
     Cookie,
     String,
 }
@@ -1868,6 +1896,12 @@ pub(crate) fn treat_data(vm: &mut Vm, input: &[u8], target: &mut ZArray, kind: D
         })
         .unwrap_or(1000);
     let mut count = 0i64;
+    let source = match kind {
+        DataKind::Get => Some(super::filter::FormSource::Get),
+        DataKind::Post => Some(super::filter::FormSource::Post),
+        DataKind::Cookie => Some(super::filter::FormSource::Cookie),
+        DataKind::String => None,
+    };
     let cookie = kind == DataKind::Cookie;
     for pair in input.split(|&c| seps.contains(&c)) {
         if pair.is_empty() {
@@ -1905,18 +1939,24 @@ pub(crate) fn treat_data(vm: &mut Vm, input: &[u8], target: &mut ZArray, kind: D
         } else {
             url_decode(name, true)
         };
-        // PARSE_STRING runs the value through filter.default
-        let value = match kind {
-            DataKind::String => super::filter::sapi_filter_string(vm, value),
-            _ => value,
-        };
-        register_variable(target, &name, &Zval::Str(ZStr::new(value)), 0);
+        if let Some(source) = source {
+            super::filter::register_form_input(
+                vm,
+                source,
+                target,
+                &name,
+                Zval::Str(ZStr::new(value)),
+            );
+        } else {
+            let value = super::filter::sapi_filter_string(vm, value);
+            register_variable(target, &name, &Zval::Str(ZStr::new(value)), 0);
+        }
     }
 }
 
 /// `sapi_handle_post` for `application/x-www-form-urlencoded`.
 pub(crate) fn handle_post_urlencoded(vm: &mut Vm, body: &[u8], target: &mut ZArray) {
-    treat_data(vm, body, target, DataKind::String);
+    treat_data(vm, body, target, DataKind::Post);
 }
 
 /// `rfc1867_post_handler`: fill `$_POST` (plain parts) and `$_FILES` (parts
@@ -1944,6 +1984,35 @@ pub(crate) fn handle_post_multipart(
         Some(i) => rest = &rest[i + delim.len()..],
         None => return,
     }
+    // rfc1867_post_handler: `max_multipart_body_parts` defaults to
+    // `max_input_vars + max_file_uploads` when unset; exceeding it aborts with
+    // a startup warning, and exceeding `max_file_uploads` skips the extra
+    // uploads after one warning.
+    let max_file_uploads = vm
+        .ini
+        .get(b"max_file_uploads".as_slice())
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(20);
+    let max_input_vars = vm
+        .ini
+        .get(b"max_input_vars".as_slice())
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(1000);
+    let mut body_parts_left = vm
+        .ini
+        .get(b"max_multipart_body_parts".as_slice())
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|n| *n >= 0)
+        .unwrap_or(max_input_vars + max_file_uploads);
+    let body_parts_limit = body_parts_left;
+    let mut upload_left = max_file_uploads;
+    let mut upload_warned = false;
+    let mut input_vars_left = max_input_vars;
+    let mut input_vars_warned = false;
+    let mut anonymous_index = 0u32;
     loop {
         // after a boundary: "--" ends the body, otherwise CRLF then headers
         if rest.starts_with(b"--") {
@@ -1969,6 +2038,18 @@ pub(crate) fn handle_post_multipart(
         // step over the delimiter itself: the loop head then sees either the
         // closing "--" or the CRLF before the next part's headers
         rest = rest.get(next + delim.len()..).unwrap_or(&[]);
+        body_parts_left -= 1;
+        if body_parts_left < 0 {
+            vm.error_at(
+                crate::vm::errors::E::WARNING,
+                &format!(
+                    "PHP Request Startup: Multipart body parts limit exceeded {body_parts_limit}. To increase the limit change max_multipart_body_parts in php.ini."
+                ),
+                crate::zval::ZStr::from("Unknown"),
+                0,
+            );
+            return;
+        }
 
         let mut name: Option<Vec<u8>> = None;
         let mut filename: Option<Vec<u8>> = None;
@@ -1998,12 +2079,60 @@ pub(crate) fn handle_post_multipart(
                 ctype = Some(val.to_vec());
             }
         }
-        let Some(name) = name else { continue };
+        // `rfc1867_post_handler`: a part with a filename but no `name` gets a
+        // numeric anonymous name; a part with neither is garbled and skipped.
+        anonymous_index += 1;
+        let name = match (name, filename.is_some()) {
+            (Some(n), _) => n,
+            (None, true) => anonymous_index.to_string().into_bytes(),
+            (None, false) => continue,
+        };
+        // A part with no `filename` is a plain form field
+        // (`rfc1867_post_handler`: `!filename`).
         let Some(filename) = filename else {
-            // a plain form field: safe_php_register_variable
-            register_variable(post, &name, &Zval::Str(ZStr::new(value.to_vec())), 0);
+            // a plain form field: safe_php_register_variable, counted against
+            // `max_input_vars` with one startup warning past the limit
+            input_vars_left -= 1;
+            if input_vars_left < 0 {
+                if !input_vars_warned {
+                    input_vars_warned = true;
+                    vm.error_at(
+                        crate::vm::errors::E::WARNING,
+                        &format!(
+                            "PHP Request Startup: Input variables exceeded {max_input_vars}. To increase the limit change max_input_vars in php.ini."
+                        ),
+                        crate::zval::ZStr::from("Unknown"),
+                        0,
+                    );
+                }
+                continue;
+            }
+            super::filter::register_form_input(
+                vm,
+                super::filter::FormSource::Post,
+                post,
+                &name,
+                Zval::Str(ZStr::from_slice(value)),
+            );
             continue;
         };
+        // `rfc1867_post_handler`: beyond `max_file_uploads` the upload is
+        // skipped, with one startup warning the first time.
+        if upload_left <= 0 {
+            if !upload_warned {
+                upload_warned = true;
+                vm.error_at(
+                    crate::vm::errors::E::WARNING,
+                    "PHP Request Startup: Maximum number of allowable file uploads has been exceeded",
+                    crate::zval::ZStr::from("Unknown"),
+                    0,
+                );
+            }
+            continue;
+        }
+        if !filename.is_empty() {
+            upload_left -= 1;
+        }
         // a file part: write the bytes out, then build the $_FILES entry; an
         // empty filename is PHP_UPLOAD_ERROR_D (rfc1867.c:1092), no tmp file
         let cancelled = filename.is_empty();
@@ -2197,6 +2326,47 @@ fn stripslashes(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     zs(out)
 }
 
+/// `php_char_to_str_ex`: one-byte key, fallible `zend_string_safe_falloc`
+/// of `char_count * (to_len - 1) + ZSTR_LEN(str)` when the result grows.
+fn strtr_char(vm: &mut Vm, st: &ZStr, from: u8, to: &[u8]) -> Zval {
+    let char_count = memchr::memchr_iter(from, st).count();
+    if char_count == 0 {
+        return Zval::Str(st.clone());
+    }
+    if to.is_empty() {
+        let mut out = ByteBuffer::with_capacity(st.len() - char_count);
+        for &c in st.as_bytes() {
+            if c != from {
+                out.push(c);
+            }
+        }
+        return Zval::Str(ZStr::from_buffer(out));
+    }
+    // zend_string_safe_falloc(char_count, to_len - 1, ZSTR_LEN(str), fallible)
+    let Some(request) = string_request(char_count as u64, (to.len() - 1) as u64, st.len() as u64)
+    else {
+        string_overflow(
+            vm,
+            char_count as u64,
+            (to.len() - 1) as u64,
+            st.len() as u64,
+        );
+        return Zval::Null;
+    };
+    if crate::mem::demand_string(request) {
+        return Zval::Null;
+    }
+    let mut out = ByteBuffer::with_capacity(st.len() + char_count * (to.len() - 1));
+    let mut end = 0;
+    for start in memchr::memchr_iter(from, st) {
+        out.extend_from_slice(&st[end..start]);
+        out.extend_from_slice(to);
+        end = start + 1;
+    }
+    out.extend_from_slice(&st[end..]);
+    Zval::Str(ZStr::from_buffer(out))
+}
+
 fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
     // shortcut for empty string, before any warning
@@ -2215,6 +2385,33 @@ fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             ));
             return Zval::Null;
         };
+        // php_strtr_array: a single pair uses php_char_to_str_ex /
+        // php_str_to_str_ex with a fallible safe_falloc of the whole result.
+        if map.len() == 1 {
+            let Some((k, v)) = map.iter().next() else {
+                return Zval::Str(st);
+            };
+            let kb = match &*k {
+                Key::Int(i) => i.to_string().into_bytes(),
+                Key::Str(s) => s.to_vec(),
+            };
+            let Some(replace) = vm.to_zstr(&v.deref()) else {
+                return Zval::Null;
+            };
+            if kb.is_empty() {
+                vm.warn("strtr(): Ignoring replacement of empty string");
+                return Zval::Str(st);
+            }
+            if kb.len() == 1 {
+                return strtr_char(vm, &st, kb[0], replace.as_bytes());
+            }
+            let mut count = 0i64;
+            return match str_replace_one(vm, &st, &kb, replace.as_bytes(), false, &mut count) {
+                Some(out) => zs(out),
+                None if crate::mem::overflow_pending() || vm.bailout => Zval::Null,
+                None => Zval::Str(st),
+            };
+        }
         let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         for (k, v) in map.iter() {
             let kb = match &*k {
@@ -2234,12 +2431,19 @@ fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Str(st);
         }
         pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        let mut out = Vec::new();
+        // php_strtr_array_ex: smart_str growth checks ZEND_HAS_OOM() per match.
+        let mut out = ByteBuffer::new();
         let mut i = 0;
         'outer: while i < st.len() {
+            if crate::mem::overflow_pending() {
+                return Zval::Null;
+            }
             for (k, v) in &pairs {
                 if st[i..].starts_with(k) {
                     out.extend_from_slice(v);
+                    if crate::mem::overflow_pending() {
+                        return Zval::Null;
+                    }
                     i += k.len();
                     continue 'outer;
                 }
@@ -2247,7 +2451,7 @@ fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             out.push(st[i]);
             i += 1;
         }
-        return zs(out);
+        return Zval::Str(ZStr::from_buffer(out));
     }
     if matches!(arg(args, 1), Zval::Arr(_)) {
         vm.type_error("strtr(): Argument #2 ($from) must be of type string, array given");

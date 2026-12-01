@@ -451,9 +451,10 @@ impl Vm<'_> {
         self.frames[fi].ip = target_ip;
 
         // 6. Deliver timeout or async signal immediately if it triggered deopt.
+        // The resume ip is the opcode about to run, same as Zend's jump target.
         if ctx.status == STATUS_DEOPT {
             if self.timer.armed() && self.timer.expired() {
-                let _ = self.timer_tick();
+                let _ = self.timer_tick_at(true);
             } else if crate::builtins::pcntl::interrupt_pending() {
                 crate::builtins::pcntl::dispatch_interrupt(self);
             }
@@ -840,7 +841,7 @@ impl Vm<'_> {
                 }
                 if self.timer.armed() && self.timer.expired() {
                     self.frames.push(f);
-                    let _ = self.timer_tick();
+                    let _ = self.timer_tick_at(true);
                     return Some(None);
                 }
                 if nested {

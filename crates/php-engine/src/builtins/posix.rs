@@ -397,13 +397,14 @@ fn ttyname(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 
 // ---- cwd / fifo / mknod / access -------------------------------------------
 
-fn getcwd(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
-    let mut buf = vec![0 as libc::c_char; libc::PATH_MAX as usize];
-    let p = unsafe { libc::getcwd(buf.as_mut_ptr(), buf.len()) };
-    if p.is_null() {
-        return Zval::Bool(false);
+fn getcwd(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
+    match super::errfuncs::current_working_directory(vm) {
+        Ok(cwd) => Zval::Str(cwd),
+        Err(error) => {
+            last_error(vm, error.raw_os_error().unwrap_or(libc::EIO));
+            Zval::Bool(false)
+        }
     }
-    zs(unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes().to_vec())
 }
 
 fn mkfifo(vm: &mut Vm, a: &mut CallArgs) -> Zval {

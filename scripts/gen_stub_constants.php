@@ -319,6 +319,9 @@ foreach ($classes as $full) {
         continue;
     }
     $lc = addslashes(strtolower($cls));
+    if ($lc === 'ffi' && $name === '__BIGGEST_ALIGNMENT__') {
+        $v = 'ConstVal::Int(super::ffi::BIGGEST_ALIGNMENT as i64)';
+    }
     $emit["c\0$lc\0$name"] = "    (\"$lc\", \"" . addslashes($name) . "\", $v),\n";
 }
 ksort($emit, SORT_STRING);

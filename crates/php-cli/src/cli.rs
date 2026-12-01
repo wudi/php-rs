@@ -22,8 +22,34 @@ pub struct Cli {
     pub interactive: Vec<bool>,
 
     /// Show information about one loaded extension
-    #[arg(long = "ri", value_name = "extension")]
+    #[arg(long = "ri", visible_alias = "rextinfo", value_name = "extension")]
     pub extension_info: Option<String>,
+
+    /// Show information about a function or method
+    #[arg(long = "rf", visible_alias = "rfunction", value_name = "name")]
+    pub reflection_function: Option<String>,
+
+    /// Show information about a class
+    #[arg(long = "rc", visible_alias = "rclass", value_name = "name")]
+    pub reflection_class: Option<String>,
+
+    /// Show information about an extension
+    #[arg(long = "re", visible_alias = "rextension", value_name = "name")]
+    pub reflection_extension: Option<String>,
+
+    /// Show information about a Zend extension
+    #[arg(long = "rz", visible_alias = "rzendextension", value_name = "name")]
+    pub reflection_zend_extension: Option<String>,
+
+    /// Show the configuration file path, or non-default INI settings with `--ini=diff`
+    #[arg(
+        long = "ini",
+        value_name = "diff",
+        num_args = 0..=1,
+        default_missing_value = "",
+        require_equals = true
+    )]
+    pub show_ini: Option<String>,
 
     /// No configuration (ini) files will be used
     #[arg(short = 'n', long = "no-php-ini", action = ArgAction::Append, num_args = 0,
@@ -61,7 +87,7 @@ pub struct Cli {
     pub modules: Vec<bool>,
 
     /// Version number
-    #[arg(short = 'v', action = ArgAction::Append, num_args = 0,
+    #[arg(short = 'v', long = "version", action = ArgAction::Append, num_args = 0,
           value_parser = BoolishValueParser::new(), default_missing_value = "true")]
     pub version: Vec<bool>,
 
@@ -242,8 +268,15 @@ pub struct Cli {
 
 /// Parse the process arguments: clap prints `--help` (exit 0) and its own
 /// errors (exit 2) by itself.
+///
+/// PHP accepts raw argv bytes. Clap rejects non-UTF-8, so lossy conversion
+/// keeps `-d extension_dir=a/é/w` (the ISO-8859-1 byte in bug71273) in the
+/// option instead of exiting before startup can name the library path.
 pub fn parse() -> (Cli, ArgMatches) {
-    let m = Cli::command().get_matches();
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let m = Cli::command().get_matches_from(args);
     let cli = Cli::from_arg_matches(&m).expect("clap just validated these arguments");
     (cli, m)
 }
@@ -298,6 +331,11 @@ pub fn sequence(m: &ArgMatches) -> Vec<(char, Option<String>)> {
         ("server", 'S'),
         ("docroot", 't'),
         ("extension_info", 'M'),
+        ("reflection_function", '\u{10}'),
+        ("reflection_class", '\u{11}'),
+        ("reflection_extension", '\u{12}'),
+        ("reflection_zend_extension", '\u{13}'),
+        ("show_ini", '\u{15}'),
     ] {
         if let Some(v) = m.get_one::<String>(id) {
             ev.push((first_index(m, id), c, Some(v.clone())));

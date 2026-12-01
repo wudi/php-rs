@@ -2,7 +2,7 @@
 
 use crate::args::Arguments as CallArgs;
 use crate::array::{ArrayHandle, BoxArray};
-use std::borrow::Cow;
+use std::ops::Deref;
 
 use super::{arg, has_arg};
 use crate::array::{ArraySnapshot, Key, ZArray};
@@ -175,12 +175,65 @@ fn next_utf8_char(s: &[u8]) -> (u32, usize, bool) {
     (0, 1, false)
 }
 
+// Zend's string header and terminator count toward the smart_str capacity.
+const STRING_OVERHEAD: usize = 25;
+
+#[derive(Default)]
+struct JsonOutput(ByteBuffer);
+
+impl Deref for JsonOutput {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl ByteOutput for JsonOutput {
+    fn push(&mut self, byte: u8) {
+        self.extend_from_slice(&[byte]);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.reserve(bytes.len());
+        if !crate::mem::overflow_pending() {
+            self.0.extend_from_slice(bytes);
+        }
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        let required = self.len() + additional;
+        let capacity = self.0.capacity();
+        if required < capacity || crate::mem::overflow_pending() {
+            return;
+        }
+        // zend_smart_str.c starts with a small allocation, then grows in
+        // 4096-byte steps including the string header and terminator.
+        let request = if capacity == 0 && required <= 256 - STRING_OVERHEAD {
+            256
+        } else {
+            (required + STRING_OVERHEAD).next_multiple_of(4096)
+        };
+        if capacity == 0 && crate::mem::demand_string(request) {
+            return;
+        }
+        self.0.reserve_exact(request - STRING_OVERHEAD - self.len());
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+}
+
 fn push_u(buf: &mut impl ByteOutput, us: u32) {
-    buf.extend_from_slice(b"\\u");
-    buf.push(DIGITS[((us >> 12) & 0xf) as usize]);
-    buf.push(DIGITS[((us >> 8) & 0xf) as usize]);
-    buf.push(DIGITS[((us >> 4) & 0xf) as usize]);
-    buf.push(DIGITS[(us & 0xf) as usize]);
+    buf.extend_from_slice(&[
+        b'\\',
+        b'u',
+        DIGITS[((us >> 12) & 0xf) as usize],
+        DIGITS[((us >> 8) & 0xf) as usize],
+        DIGITS[((us >> 4) & 0xf) as usize],
+        DIGITS[(us & 0xf) as usize],
+    ]);
 }
 
 /// `php_json_escape_string`. Returns false on failure.
@@ -212,11 +265,18 @@ fn escape_string(
     }
     let checkpoint = buf.len();
     buf.reserve(s.len() + 2);
+    if crate::mem::overflow_pending() {
+        return false;
+    }
     buf.push(b'"');
     let copy_ascii_runs = options & (HEX_TAG | HEX_AMP | HEX_APOS) == 0;
     let escape_slashes = options & UNESCAPED_SLASHES == 0;
     let mut i = 0;
     while i < s.len() {
+        if crate::mem::overflow_pending() {
+            buf.truncate(checkpoint);
+            return false;
+        }
         if copy_ascii_runs {
             let tail = &s[i..];
             let ordinary = tail
@@ -293,11 +353,7 @@ fn escape_string(
             b'>' if options & HEX_TAG != 0 => buf.extend_from_slice(b"\\u003E"),
             b'&' if options & HEX_AMP != 0 => buf.extend_from_slice(b"\\u0026"),
             b'\'' if options & HEX_APOS != 0 => buf.extend_from_slice(b"\\u0027"),
-            c if c < b' ' => {
-                buf.extend_from_slice(b"\\u00");
-                buf.push(DIGITS[(c >> 4) as usize]);
-                buf.push(DIGITS[(c & 0xf) as usize]);
-            }
+            c if c < b' ' => push_u(buf, u32::from(c)),
             c => buf.push(c),
         }
     }
@@ -305,13 +361,23 @@ fn escape_string(
     true
 }
 
-fn encode_key(vm: &Vm, buf: &mut impl ByteOutput, key: &[u8], options: i64, enc: &mut Encoder) {
-    if !escape_string(vm, buf, key, options & !NUMERIC_CHECK, enc)
-        && options & PARTIAL_OUTPUT_ON_ERROR != 0
-    {
-        buf.truncate(buf.len() - 4);
-        buf.extend_from_slice(b"\"\"");
+fn encode_key(
+    vm: &Vm,
+    buf: &mut impl ByteOutput,
+    key: &[u8],
+    options: i64,
+    enc: &mut Encoder,
+) -> bool {
+    let checkpoint = buf.len();
+    if escape_string(vm, buf, key, options & !NUMERIC_CHECK, enc) {
+        return true;
     }
+    if options & PARTIAL_OUTPUT_ON_ERROR == 0 || crate::mem::overflow_pending() {
+        return false;
+    }
+    buf.truncate(checkpoint);
+    buf.extend_from_slice(b"\"\"");
+    true
 }
 
 fn is_protected(vm: &Vm, p: usize) -> bool {
@@ -405,13 +471,18 @@ fn encode_array(
         }
         return false;
     }
-    let mut encode_as_object = options & FORCE_OBJECT != 0;
-    let (entries, rc): (ArraySnapshot<(Key, Zval)>, usize) = match val {
+    match val {
         Zval::Arr(a) => {
-            encode_as_object = encode_as_object || !a.is_list();
-            (
-                a.map_entries_owned(|k, v| (k.clone(), v.clone())),
+            let entries = (0..a.used())
+                .filter_map(|position| a.query_entry_at(position, |k, v| (k.clone(), v.clone())));
+            encode_entries(
+                vm,
+                buf,
+                options,
+                enc,
+                options & FORCE_OBJECT != 0 || !a.is_list(),
                 ArrayHandle::as_ptr(a) as usize,
+                entries,
             )
         }
         Zval::Obj(o) => {
@@ -432,7 +503,6 @@ fn encode_array(
                 }
                 return false;
             }
-            encode_as_object = true;
             match object_entries(vm, o) {
                 Some(e) => {
                     // Zend's interval handler separates its property table
@@ -442,13 +512,24 @@ fn encode_array(
                     } else {
                         object_id
                     };
-                    (e, id)
+                    encode_entries(vm, buf, options, enc, true, id, e)
                 }
-                None => return false,
+                None => false,
             }
         }
         _ => unreachable!(),
-    };
+    }
+}
+
+fn encode_entries(
+    vm: &mut Vm,
+    buf: &mut impl ByteOutput,
+    options: i64,
+    enc: &mut Encoder,
+    encode_as_object: bool,
+    rc: usize,
+    entries: impl IntoIterator<Item = (Key, Zval)>,
+) -> bool {
     if is_protected(vm, rc) {
         enc.error_code = ERROR_RECURSION;
         buf.extend_from_slice(b"null");
@@ -468,7 +549,12 @@ fn encode_array(
         pretty_indent(buf, options, enc);
         if encode_as_object {
             match &k {
-                Key::Str(s) => encode_key(vm, buf, s, options, enc),
+                Key::Str(s) => {
+                    if !encode_key(vm, buf, s, options, enc) {
+                        unprotect(vm, rc);
+                        return false;
+                    }
+                }
                 Key::Int(i) => {
                     buf.push(b'"');
                     buf.extend_from_slice(i.to_string().as_bytes());
@@ -478,7 +564,9 @@ fn encode_array(
             buf.push(b':');
             pretty_char(buf, options, b' ');
         }
-        if !encode_zval(vm, buf, &data, options, enc) && options & PARTIAL_OUTPUT_ON_ERROR == 0 {
+        if !encode_zval(vm, buf, &data, options, enc)
+            && (options & PARTIAL_OUTPUT_ON_ERROR == 0 || crate::mem::overflow_pending())
+        {
             unprotect(vm, rc);
             return false;
         }
@@ -555,6 +643,9 @@ fn encode_zval(
     options: i64,
     enc: &mut Encoder,
 ) -> bool {
+    if crate::mem::overflow_pending() {
+        return false;
+    }
     match val {
         Zval::Undef | Zval::Null => buf.extend_from_slice(b"null"),
         Zval::Bool(true) => buf.extend_from_slice(b"true"),
@@ -626,13 +717,20 @@ fn json_encode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         DEFAULT_DEPTH
     };
+    let Ok(max_depth) = i32::try_from(depth) else {
+        vm.arg_value_error(3, "must be between -2147483648 and 2147483647");
+        return Zval::Null;
+    };
     let mut enc = Encoder {
         depth: 0,
-        max_depth: depth as i32,
+        max_depth,
         error_code: 0,
     };
-    let mut buf = ByteBuffer::new();
+    let mut buf = JsonOutput::default();
     encode_zval(vm, &mut buf, &val, options, &mut enc);
+    if crate::mem::overflow_pending() {
+        return Zval::Null;
+    }
     if options & THROW_ON_ERROR == 0 || options & PARTIAL_OUTPUT_ON_ERROR != 0 {
         vm.ext.json_last_error = enc.error_code;
         if enc.error_code != ERROR_NONE && options & PARTIAL_OUTPUT_ON_ERROR == 0 {
@@ -644,12 +742,12 @@ fn json_encode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         return Zval::Null;
     }
-    Zval::Str(ZStr::from_buffer(buf))
+    Zval::Str(ZStr::from_buffer(buf.0))
 }
 
 // ---- scanner (json_scanner.re) ------------------------------------------------------------------
 
-enum Tok<'a> {
+enum Tok {
     LBrace,
     RBrace,
     LBracket,
@@ -658,7 +756,7 @@ enum Tok<'a> {
     Comma,
     Value(Zval),
     /// T_STRING / T_ESTRING (usable as a key)
-    Str(Cow<'a, [u8]>),
+    Str(ZStr),
     Eoi,
     Error,
 }
@@ -692,13 +790,6 @@ fn plain_ascii_prefix(bytes: &[u8]) -> usize {
             .iter()
             .position(|&c| !(0x20..0x80).contains(&c) || matches!(c, b'"' | b'\\'))
             .unwrap_or(remaining.len())
-}
-
-fn decoded_string(bytes: Cow<'_, [u8]>) -> ZStr {
-    match bytes {
-        Cow::Borrowed(bytes) => ZStr::from_slice(bytes),
-        Cow::Owned(bytes) => ZStr::new(bytes),
-    }
 }
 
 struct Parser<'a, 'stack> {
@@ -735,31 +826,13 @@ fn hex_val(c: u8) -> Option<u32> {
     (c as char).to_digit(16)
 }
 
-fn push_utf8(out: &mut Vec<u8>, cp: u32) {
-    if cp < 0x80 {
-        out.push(cp as u8);
-    } else if cp < 0x800 {
-        out.push((0xc0 | (cp >> 6)) as u8);
-        out.push((0x80 | (cp & 0x3f)) as u8);
-    } else if cp < 0x10000 {
-        out.push((0xe0 | (cp >> 12)) as u8);
-        out.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
-        out.push((0x80 | (cp & 0x3f)) as u8);
-    } else {
-        out.push((0xf0 | (cp >> 18)) as u8);
-        out.push((0x80 | ((cp >> 12) & 0x3f)) as u8);
-        out.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
-        out.push((0x80 | (cp & 0x3f)) as u8);
-    }
-}
-
 impl<'a, 'stack> Parser<'a, 'stack> {
     /// Byte at `i`, with the terminating NUL past the end.
     fn at(&self, i: usize) -> u8 {
         self.s.get(i).copied().unwrap_or(0)
     }
 
-    fn err(&mut self, code: i64) -> Tok<'a> {
+    fn err(&mut self, code: i64) -> Tok {
         self.errcode = code;
         Tok::Error
     }
@@ -775,7 +848,7 @@ impl<'a, 'stack> Parser<'a, 'stack> {
         Some(v)
     }
 
-    fn scan(&mut self) -> Tok<'a> {
+    fn scan(&mut self) -> Tok {
         loop {
             let c = self.at(self.pos);
             match c {
@@ -872,7 +945,7 @@ impl<'a, 'stack> Parser<'a, 'stack> {
                 if !bigint {
                     return Tok::Value(Zval::Long(txt.parse::<i64>().unwrap_or(0)));
                 } else if self.options & BIGINT_AS_STRING != 0 {
-                    return Tok::Str(Cow::Borrowed(text));
+                    return Tok::Str(ZStr::from_slice(text));
                 } else {
                     return Tok::Value(Zval::Double(txt.parse::<f64>().unwrap_or(0.0)));
                 }
@@ -893,101 +966,97 @@ impl<'a, 'stack> Parser<'a, 'stack> {
         }
     }
 
-    fn scan_string(&mut self) -> Tok<'a> {
+    fn scan_string(&mut self) -> Tok {
+        let tail = &self.s[self.pos..];
+        let ascii = plain_ascii_prefix(tail);
+        if tail.get(ascii) == Some(&b'"') {
+            if crate::mem::demand_string(ascii + STRING_OVERHEAD) {
+                return Tok::Error;
+            }
+            self.pos += ascii + 1;
+            return Tok::Str(if ascii == 0 {
+                ZStr::empty()
+            } else {
+                ZStr::from_slice(&tail[..ascii])
+            });
+        }
+
+        // The scanner validates and measures first, then performs one fallible
+        // string allocation, even when replacement bytes expand the input.
+        let mut length = 0;
+        let end = match self.scan_string_parts(|bytes| length += bytes.len()) {
+            Ok(end) => end,
+            Err(code) => return self.err(code),
+        };
+        if crate::mem::demand_string(length + STRING_OVERHEAD) {
+            return Tok::Error;
+        }
+        let string = if length == 0 {
+            ZStr::empty()
+        } else {
+            let mut bytes = ByteBuffer::with_capacity(length);
+            if crate::mem::overflow_pending() {
+                return Tok::Error;
+            }
+            self.scan_string_parts(|part| bytes.extend_from_slice(part))
+                .expect("string already validated");
+            ZStr::from_buffer(bytes)
+        };
+        self.pos = end;
+        Tok::Str(string)
+    }
+
+    fn scan_string_parts(&self, mut emit: impl FnMut(&[u8])) -> Result<usize, i64> {
         let s = self.s;
-        let mut out = Vec::new();
         let mut p = self.pos;
         loop {
-            // Copy ordinary ASCII in one span. Composer manifests mostly
-            // contain unescaped keys, version constraints and URLs.
             let tail = &s[p..];
             let ascii = plain_ascii_prefix(tail);
-            if p == self.pos && tail.get(ascii) == Some(&b'"') {
-                self.pos = p + ascii + 1;
-                return Tok::Str(Cow::Borrowed(&tail[..ascii]));
-            }
-            out.extend_from_slice(&tail[..ascii]);
+            emit(&tail[..ascii]);
             p += ascii;
-            if p >= s.len() {
-                return self.err(ERROR_CTRL_CHAR);
-            }
-            let c = s[p];
-            if c < 0x20 {
-                return self.err(ERROR_CTRL_CHAR);
-            }
-            if c == b'"' {
-                self.pos = p + 1;
-                return Tok::Str(Cow::Owned(out));
-            }
-            if c == b'\\' {
-                let e = self.at(p + 1);
-                match e {
-                    b'u' => {
-                        let Some(cp) = self.hex4(p + 2) else {
-                            return self.err(ERROR_SYNTAX);
-                        };
-                        if (0xd800..=0xdbff).contains(&cp)
-                            && self.at(p + 6) == b'\\'
-                            && self.at(p + 7) == b'u'
-                        {
-                            if let Some(lo) = self.hex4(p + 8) {
-                                if (0xdc00..=0xdfff).contains(&lo) {
-                                    let cp = ((cp & 0x3ff) << 10) + (lo & 0x3ff) + 0x10000;
-                                    push_utf8(&mut out, cp);
-                                    p += 12;
-                                    continue;
-                                }
-                            }
+            match self.at(p) {
+                0..=0x1f => return Err(ERROR_CTRL_CHAR),
+                b'"' => return Ok(p + 1),
+                b'\\' if self.at(p + 1) == b'u' => {
+                    let mut cp = self.hex4(p + 2).ok_or(ERROR_SYNTAX)?;
+                    p += 6;
+                    if (0xd800..=0xdbff).contains(&cp)
+                        && self.at(p) == b'\\'
+                        && self.at(p + 1) == b'u'
+                    {
+                        if let Some(lo @ 0xdc00..=0xdfff) = self.hex4(p + 2) {
+                            cp = ((cp & 0x3ff) << 10) + (lo & 0x3ff) + 0x10000;
+                            p += 6;
                         }
-                        if (0xd800..=0xdfff).contains(&cp) {
-                            return self.err(ERROR_UTF16);
-                        }
-                        push_utf8(&mut out, cp);
-                        p += 6;
                     }
-                    b'"' | b'\\' | b'/' => {
-                        out.push(e);
-                        p += 2;
-                    }
-                    b'b' => {
-                        out.push(0x08);
-                        p += 2;
-                    }
-                    b'f' => {
-                        out.push(0x0c);
-                        p += 2;
-                    }
-                    b'n' => {
-                        out.push(b'\n');
-                        p += 2;
-                    }
-                    b'r' => {
-                        out.push(b'\r');
-                        p += 2;
-                    }
-                    b't' => {
-                        out.push(b'\t');
-                        p += 2;
-                    }
-                    _ => return self.err(ERROR_SYNTAX),
+                    let ch = char::from_u32(cp).ok_or(ERROR_UTF16)?;
+                    emit(ch.encode_utf8(&mut [0; 4]).as_bytes());
                 }
-                continue;
-            }
-            match utf8_seq(s, p) {
-                Some(n) => {
-                    out.extend_from_slice(&s[p..p + n]);
-                    p += n;
+                b'\\' => {
+                    let byte = match self.at(p + 1) {
+                        e @ (b'"' | b'\\' | b'/') => e,
+                        b'b' => 0x08,
+                        b'f' => 0x0c,
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        _ => return Err(ERROR_SYNTAX),
+                    };
+                    emit(&[byte]);
+                    p += 2;
                 }
-                None => {
-                    if self.options & (INVALID_UTF8_IGNORE | INVALID_UTF8_SUBSTITUTE) != 0 {
-                        if self.options & INVALID_UTF8_SUBSTITUTE != 0 {
-                            out.extend_from_slice(b"\xef\xbf\xbd");
-                        }
+                _ => match utf8_seq(s, p) {
+                    Some(n) => {
+                        emit(&s[p..p + n]);
+                        p += n;
+                    }
+                    None if self.options & INVALID_UTF8_SUBSTITUTE != 0 => {
+                        emit(b"\xef\xbf\xbd");
                         p += 1;
-                    } else {
-                        return self.err(ERROR_UTF8);
                     }
-                }
+                    None if self.options & INVALID_UTF8_IGNORE != 0 => p += 1,
+                    None => return Err(ERROR_UTF8),
+                },
             }
         }
     }
@@ -1019,12 +1088,12 @@ impl<'a, 'stack> Parser<'a, 'stack> {
         }
     }
 
-    fn value(&mut self, t: Tok<'a>) -> Option<Zval> {
+    fn value(&mut self, t: Tok) -> Option<Zval> {
         match t {
             Tok::LBrace => self.object(),
             Tok::LBracket => self.array(),
             Tok::Value(v) => Some(v),
-            Tok::Str(s) => Some(Zval::Str(decoded_string(s))),
+            Tok::Str(s) => Some(Zval::Str(s)),
             _ => self.fail(),
         }
     }
@@ -1073,7 +1142,7 @@ impl<'a, 'stack> Parser<'a, 'stack> {
                     if self.build {
                         match obj.as_mut().unwrap() {
                             Zval::Arr(a) => {
-                                ArrayHandle::make_mut(a).set(Key::from_bytes(&key), v);
+                                ArrayHandle::make_mut(a).set(Key::from_zstr(&key), v);
                             }
                             Zval::Obj(o) => {
                                 if !key.is_empty() && key[0] == 0 {
@@ -1082,7 +1151,7 @@ impl<'a, 'stack> Parser<'a, 'stack> {
                                 }
                                 let mut d = o.dyn_props.borrow_mut();
                                 d.get_or_insert_with(|| BoxArray::new(ZArray::new()))
-                                    .set(Key::Str(decoded_string(key)), v);
+                                    .set(Key::Str(key), v);
                             }
                             _ => {}
                         }
@@ -1214,7 +1283,11 @@ fn json_decode(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Zval::Bool(false) => options &= !OBJECT_AS_ARRAY,
         _ => {}
     }
-    match decode(vm, &s, options, depth as i32, true) {
+    let result = decode(vm, &s, options, depth as i32, true);
+    if crate::mem::overflow_pending() {
+        return Zval::Null;
+    }
+    match result {
         Ok(v) => v,
         Err(code) => {
             if !throw {

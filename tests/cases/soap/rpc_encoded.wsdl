@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://schemas.xmlsoap.org/wsdl/"
+             xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/"
+             xmlns:tns="urn:rpc-encoded"
+             xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+             xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+             xmlns:soapenc="http://schemas.xmlsoap.org/soap/encoding/"
+             targetNamespace="urn:rpc-encoded">
+  <types>
+    <xsd:schema targetNamespace="urn:rpc-encoded" elementFormDefault="qualified">
+      <xsd:complexType name="Product">
+        <xsd:sequence>
+          <xsd:element name="sku" type="xsd:int"/>
+          <xsd:element name="name" type="xsd:string"/>
+        </xsd:sequence>
+      </xsd:complexType>
+      <xsd:complexType name="ProductList">
+        <xsd:sequence>
+          <xsd:element name="product" type="tns:Product" minOccurs="0" maxOccurs="unbounded"/>
+        </xsd:sequence>
+      </xsd:complexType>
+      <xsd:complexType name="IntArray">
+        <xsd:complexContent>
+          <xsd:restriction base="soapenc:Array">
+            <xsd:attribute ref="soapenc:arrayType" wsdl:arrayType="xsd:int[]"/>
+          </xsd:restriction>
+        </xsd:complexContent>
+      </xsd:complexType>
+    </xsd:schema>
+  </types>
+  <message name="LookupRequest">
+    <part name="catalog" type="tns:ProductList"/>
+    <part name="quantities" type="tns:IntArray"/>
+  </message>
+  <message name="LookupResponse">
+    <part name="catalog" type="tns:ProductList"/>
+    <part name="quantities" type="tns:IntArray"/>
+  </message>
+  <portType name="CatalogPortType">
+    <operation name="Lookup">
+      <input message="tns:LookupRequest"/>
+      <output message="tns:LookupResponse"/>
+    </operation>
+  </portType>
+  <binding name="CatalogBinding" type="tns:CatalogPortType">
+    <soap:binding style="rpc" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <operation name="Lookup">
+      <soap:operation soapAction="urn:rpc-encoded#lookup"/>
+      <input><soap:body namespace="urn:rpc-encoded" use="encoded" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"/></input>
+      <output><soap:body namespace="urn:rpc-encoded" use="encoded" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"/></output>
+    </operation>
+  </binding>
+  <service name="CatalogService">
+    <port name="CatalogPort" binding="tns:CatalogBinding">
+      <soap:address location="http://localhost/rpc-encoded"/>
+    </port>
+  </service>
+</definitions>

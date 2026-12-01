@@ -432,6 +432,8 @@ mod tests {
     #[test]
     fn array_headers_cow_box_copies_and_extraction_match_physical_observations() {
         use crate::array::{ArrayHandle, BoxArray, ZArray};
+        // Zend reserves eight zvals and two hash slots for these packed copies.
+        const PACKED_REQUEST: usize = 8 * 16 + 8;
         reset_request();
         calibrate();
         for raw in [false, true] {
@@ -448,12 +450,11 @@ mod tests {
             }
             let before = usage_now();
             let separated = ArrayHandle::make_mut(&mut array);
-            // Check the known legacy requests independently of the observer's
-            // layout projection: a marker must select the header, not buckets.
-            // Bucket's 32-byte layout is asserted in array.rs.
+            // Check known requests independently of the observer's layout
+            // projection. The one-shot marker selects the array header.
             assert_eq!(
                 usage_now() - before,
-                charged(176, raw) + charged(32 * separated.used(), false)
+                charged(176, raw) + charged(PACKED_REQUEST, true)
             );
             separated.push(Zval::Long(2));
             equal();
@@ -473,7 +474,7 @@ mod tests {
             let copy = boxed.clone();
             assert_eq!(
                 usage_now() - before,
-                charged(160, raw) + charged(32 * boxed.used(), false)
+                charged(160, raw) + charged(PACKED_REQUEST, true)
             );
             equal();
             drop(copy);

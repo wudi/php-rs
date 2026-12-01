@@ -122,9 +122,12 @@ it. Two shapes recur and are worth fixing once:
 - **errno text on a direct `include`/`fopen` of a directory**: the reference says
   `Inappropriate ioctl for device`, ours `No such file or directory`
   (`file/bug35740.phpt`).
-- **http tests compare `resource(N)` ids** (ours allocates fewer resources before
-  the stream), which is a resource-table accounting gap, not an HTTP bug
-  (`http/bug38802.phpt`).
+- **`ext/standard/tests/http` ephemeral Host:port** (25 differential fails as of
+  2026-11-30): each side starts its own loopback listener, so `Host:` /
+  `Location:` / warning URLs differ only by port. After normalizing
+  `[::1]|127.0.0.1|localhost` ports, all 25 match byte-for-byte including
+  `resource(N)` ids (`bug38802.phpt` etc.). Not HTTP bugs — same class as soap
+  `php_cli_server` and mysqli fake-server port cases.
 
 ### Post-baseline Zip verification
 
@@ -1017,9 +1020,161 @@ Open clusters, largest first:
   Build the pinned fixture and validate repeat load and unload with its
   upstream CGI test and a sanitizer build on Linux. The other two PHPTs
   exercise OPcache and follow the project's OPcache scope.
-- `tidy`, `snmp`, `ldap`, `dba`, `odbc`, `ffi`, `ftp`, `shmop`, `sysvmsg`,
+### FFI checkpoint (2026-11-29)
+
+The PHP 8.5.14-dev differential run for `ext/ffi/tests` reports 74 passed,
+17 failed, 19 skipped and 0 stale. The local FFI cases cover declarations,
+recursive records, flexible arrays, bit fields, allocation ownership, preload,
+and real shared libraries with C variables and callable function pointers.
+Function-pointer coverage includes exported functions, native variable slots,
+native return values, and passing a C function pointer back to C.
+
+To resume, build `target/release/php-rs` and run
+`python3 -I scripts/phpt.py -j 3 -t 30 -o target/ffi-resume.fail target/php-reference-8.5.14-dev/ext/ffi/tests`.
+Use `tests/cases/ffi/native_function_pointers.php` for a standalone comparison
+against the pinned `php -n` binary.
+
+- `100.phpt` and `101.phpt` need the process ABI exports `get_zend_version`,
+  `zend_hash_func`, `zend_str_tolower`, and the `zend_printf` function-pointer
+  slot. The shared-library case exercises the underlying call mechanism.
+  The Zend output bridge should route process-ABI output through the VM.
+- PHP closures assigned to C function-pointer storage need libffi closures
+  and VM ownership through invocation and teardown. By-value aggregates
+  also need ABI layout and marshaling in both directions.
+- Remaining work includes external data pointer backing, CData temporary
+  handle numbering in `addr_in_lval.phpt`, and platform-dependent loader
+  diagnostics in `ffi_load_error.phpt`. Capture first differences with the
+  pinned runner before grouping the remaining failures.
+
+### Modern DOM selector and template checkpoint (2026-11-29)
+
+`querySelectorAll()` uses Lexbor's per-node first-match option to return one
+entry per matching element in document order. The HTML parser keeps typed ID
+attributes in template contents outside the document's XPath ID table, both
+on initial load and when replacing a template's `innerHTML`. The local cases
+exercise overlapping selector groups, nested templates, duplicate IDs shared
+with visible content, and ID indexing for ordinary `innerHTML` insertions.
+
+Against PHP 8.5.14-dev (`50207d1f5ad`), the two suites went from 59 passed
+and 2 failed to 61 passed. Only `gh24260.phpt` and `gh23334.phpt` changed
+verdict. Both local cases match merged output and exit status.
+
+To resume, build the release CLI and run the pinned DOM suites:
+
+```bash
+python3 -I scripts/phpt.py -j 4 -t 30 \
+  target/php-reference-8.5.14-dev/ext/dom/tests/modern/css_selectors \
+  target/php-reference-8.5.14-dev/ext/dom/tests/modern/html/interactions
+```
+
+Modern documents now consult libxml's ID index while their tree is
+unmodified. After a change, `getElementById()` walks the live tree so it
+can resolve duplicate IDs and ignore detached elements. With
+`Dom\\HTML_NO_DEFAULT_NS`, a template child becomes visible to this lookup
+after the first mutation, matching the reference. The expanded check
+covered 101 upstream PHPTs and 62 local DOM cases with no failures.
+
+### DatePeriod iterator checkpoint (2026-11-29)
+
+Native `foreach` uses one iterator handle and preserves subclass
+`getIterator()` overrides. The iterator retains its current result until
+another fetch, advancement, or rewind. Iteration returns the base date class,
+while `getStartDate()` and `getEndDate()` preserve the original start class.
+
+Against PHP 8.5.14-dev (`50207d1f5ad`), the DatePeriod group went from
+19 passed and 2 failed to 21 passed. The two fixed cases are
+`DatePeriod_serialize-004.phpt` and `bug53437_var0.phpt`. The local
+`datetime/dateperiod_iterator.php` case checks derived dates, weak references,
+method overrides, and iteration by reference through an override.
+
+`yield from`, `iterator_to_array()`, and IteratorAggregate chains now resolve
+DatePeriod through its native iterator. The generator wrapper takes its
+object-store slot before its first resume. The local
+`datetime/dateperiod_iterator_consumers.php` checks keys, yielded dates,
+object IDs, and overrides. The upstream DatePeriod group still passes all
+21 tests. The Zend generators group stayed at 186 passed and one
+allocator-dependent failure (`gh9801.phpt`).
+
+One mixed-lifetime probe still differs. Construct a DatePeriod in a helper
+with inline DateTime and DateInterval arguments, delegate through a temporary
+generator in `foreach`, unset the last date and the period, then call
+`iterator_to_array()` on a new period. The yielded IDs agree. The collected
+IDs are `5 3 4` in PHP and `5 2 4` in php-rs. Follow up on the release
+order of the temporary generator and its iterator.
+
+### GD and PDO SQLite checkpoint (2026-11-29)
+
+`imagetruecolortopalette()` accepts the inclusive range 1 through
+`INT_MAX` and reports the same argument error as the reference.
+PDO SQLite scalar and aggregate callbacks receive the full signed 64-bit
+INTEGER value, including `PHP_INT_MIN` and `PHP_INT_MAX`.
+
+The GD palette conversion and PDO SQLite callback PHPT group went from
+11 passed and 3 failed to 14 passed against PHP 8.5.14-dev (`50207d1f5ad`).
+The local cases cover actual image conversion at the upper bound and
+round trips through bound parameters, scalar functions, and aggregates.
+
+### Phar directory lookup checkpoint (2026-11-29)
+
+Archive subscripting accepts a trailing slash when retrieving entries and
+passes the original spelling to custom info constructors. `offsetExists()`
+checks the exact key and recognizes virtual directories when the info class
+extends `PharFileInfo`. `getContent()` reports the entry and archive names
+when called on an explicit or virtual directory.
+
+Native manifest parsing distinguishes a truncated stub end from an
+incomplete manifest length. The directory wrapper reports archive-opening
+errors directly. `rmdir()` checks that an entry exists and is an empty
+directory before changing the archive. `addEmptyDir()` accepts an existing
+directory and normalizes a leading or trailing slash.
+
+The pinned `dir.phpt`, `mkdir.phpt`, `tar/dir.phpt`, `zip/dir.phpt`,
+`phar_oo_getcontents.phpt`, `005.phpt`, and `006.phpt` all pass.
+Local cases check the diagnostic boundary, directory creation and removal,
+and preservation of archive bytes and regular file entries on failure.
+
+### PharFileInfo checkpoint (2026-11-29)
+
+`PharFileInfo` resolves its archive and entry during construction. CRC
+queries reject directories and unchecked entries, and a successful stream
+read marks an entry checked. Virtual directories reject metadata mutations.
+Entry compression uses PHP's argument checks and short-circuits when the
+entry already has the requested compression state.
+
+The original `pharfileinfo_getcrc32.phpt`, `pharfileinfo_setmetadata.phpt`,
+and `pharfileinfo_compression.phpt` now pass against PHP 8.5.14-dev.
+The local ZIP case verifies actual gzip compression and decompression,
+payload preservation, and metadata changes on explicit directories.
+
+`pharfileinfo_construct.phpt` now passes. The native Phar scanner checks
+for short reads before looking for the halt marker and retains overlap
+across 1024-byte reads. TAR writers expose the emitted header checksum on
+the live entry and readers return zero after reopening, as in php-src.
+Both interpreters reopened TAR archives produced by either writer with
+identical entry data and checksum state.
+
+Seven focused upstream tests and all 16 local Phar cases matched output and
+exit status.
+
+### Phar whole-archive compression checkpoint (2026-11-29)
+
+Native manifest writes preserve the live archive's compression flag.
+Conversion, ordinary flushes and stub replacement use the same whole-file
+encoder, and an archive rewrite reads untouched payloads from the decoded
+image. The local compression case rewrites gzip and bzip2 native and TAR
+archives in a fresh process, including buffering, stream flush and stub
+replacement, then reopens the result.
+
+The three upstream TAR conversion cases `phar_convert_phar{2,3,4}.phpt`
+and `phar_decompress.phpt` now pass. `decompress()` reads its optional
+extension from the first argument and reports a decompression error for
+ZIP archives. All 18 local Phar cases matched output and exit status.
+
+### Other entries from the original baseline
+
+- `tidy`, `snmp`, `ldap`, `dba`, `odbc`, `ftp`, `shmop`, `sysvmsg`,
   `sysvsem`, `sysvshm`, `readline`: each small-to-medium; all dylibs are present
-  in `otool -L /opt/homebrew/bin/php`. Measured today: `ffi` 1/86, `ldap` 0/57,
+  in `otool -L /opt/homebrew/bin/php`. At the original baseline, `ldap` 0/57,
   `tidy` 1/48, `dba` 1/34, `snmp` 0/5, `odbc` 0/3, and `sysvsem` 1, `sysvshm` 1,
   `sysvmsg` 0, `shmop` 0. `ftp` (65/0) and `readline` (15/0) are already green.
   `gettext` is 18/19; the last is `gettext_phpinfo` (the `include_path`/registry

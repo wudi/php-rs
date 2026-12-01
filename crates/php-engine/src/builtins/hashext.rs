@@ -547,6 +547,8 @@ struct HashCtx {
     key: Option<Vec<u8>>,
     opts: Opts,
     buf: Vec<u8>,
+    /// Running PHP context when the serial form is not the original message.
+    carry: super::hash_serial::Carry,
     /// hash_final() frees the context; further use is a TypeError
     finalized: bool,
     /// hash_init() allocated the context; a freshly unserialized object has none
@@ -560,6 +562,7 @@ fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
         key: None,
         opts: Opts::default(),
         buf: Vec::new(),
+        carry: super::hash_serial::Carry::None,
         finalized: false,
         initialized: false,
     })))
@@ -638,11 +641,18 @@ fn hash_update(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let data = s(vm, args, 1);
-    with_ctx(&o, |c| c.buf.extend_from_slice(&data));
+    with_ctx(&o, |c| take_bytes(c, &data));
     Zval::Bool(true)
 }
 
+fn take_bytes(c: &mut HashCtx, data: &[u8]) {
+    super::hash_serial::absorb(&mut c.carry, &mut c.buf, data);
+}
+
 fn ctx_digest(c: &HashCtx) -> Vec<u8> {
+    if let Some(digest) = super::hash_serial::carried_digest(&c.carry) {
+        return digest;
+    }
     match &c.key {
         Some(k) => hmac(c.algo, c.block, k, &c.buf),
         None => digest_opts(c.algo, &c.buf, &c.opts),
@@ -671,12 +681,13 @@ fn hash_copy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let copy = vm.instantiate_raw(&ce);
     with_ctx(&o, |c| {
-        let (algo, block, key, opts, buf) = (
+        let (algo, block, key, opts, buf, carry) = (
             c.algo,
             c.block,
             c.key.clone(),
             c.opts.clone(),
             c.buf.clone(),
+            c.carry.clone(),
         );
         with_ctx(&copy, |n| {
             n.algo = algo;
@@ -684,6 +695,7 @@ fn hash_copy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             n.key = key;
             n.opts = opts;
             n.buf = buf;
+            n.carry = carry;
         });
     });
     Zval::Obj(copy)
@@ -721,7 +733,7 @@ fn hash_update_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     drop(st);
     let n = data.len() as i64;
-    with_ctx(&o, |c| c.buf.extend_from_slice(&data));
+    with_ctx(&o, |c| take_bytes(c, &data));
     Zval::Long(n)
 }
 
@@ -732,7 +744,7 @@ fn hash_update_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let path = s(vm, args, 1);
     match super::streams::open_for_read(vm, &path, "hash_update_file") {
         Some(data) => {
-            with_ctx(&o, |c| c.buf.extend_from_slice(&data));
+            with_ctx(&o, |c| take_bytes(c, &data));
             Zval::Bool(true)
         }
         None => Zval::Bool(false),
@@ -744,13 +756,15 @@ fn hash_context_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         Some(o) => o,
         None => return Zval::Null,
     };
-    let Some((algo, key, finalized, buf, opts)) = with_ctx(&o, |c| {
+    let Some((algo, key, finalized, buf, opts, block, carry)) = with_ctx(&o, |c| {
         (
             c.algo,
             c.key.clone(),
             c.finalized,
             c.buf.clone(),
             c.opts.clone(),
+            c.block,
+            c.carry.clone(),
         )
     }) else {
         return Zval::Null;
@@ -770,21 +784,26 @@ fn hash_context_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
-    // O:... layout is [algo, options, state, magic, members]. Zend stores the
-    // algorithm's raw context here; we keep the streamed bytes and options so
-    // our own round-trip reproduces the digest.
-    let mut state = crate::array::ZArray::new();
-    state.set(Key::from("buf"), Zval::Str(ZStr::new(buf)));
-    if let Some(seed) = opts.seed {
-        state.set(Key::from("seed"), Zval::Long(seed as i64));
-    }
-    if let Some(secret) = opts.secret {
-        state.set(Key::from("secret"), Zval::Str(ZStr::new(secret)));
-    }
+    // O:... layout is [algo, options, state, magic, members]. Algorithms PHP
+    // specifies use that context; xxh/murmur keep the streamed bytes.
+    let (name, state) =
+        if let Some(state) = super::hash_serial::php_state(algo, block, &buf, &carry) {
+            (super::hash_serial::serial_name(algo), state)
+        } else {
+            let mut state = crate::array::ZArray::new();
+            state.set(Key::from("buf"), Zval::Str(ZStr::new(buf)));
+            if let Some(seed) = opts.seed {
+                state.set(Key::from("seed"), Zval::Long(seed as i64));
+            }
+            if let Some(secret) = opts.secret {
+                state.set(Key::from("secret"), Zval::Str(ZStr::new(secret)));
+            }
+            (algo, Zval::arr(state))
+        };
     Zval::Arr(ArrayHandle::new(crate::array::ZArray::from_iter([
-        Zval::from(algo),
+        Zval::from(name),
         Zval::Long(0),
-        Zval::arr(state),
+        state,
         Zval::Long(2),
         Zval::new_arr(),
     ])))
@@ -792,13 +811,14 @@ fn hash_context_serialize(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 
 /// `php_hashcontext_clone`: a deep copy, refused once finalized.
 pub fn clone_ctx(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
-    let (algo, block, key, opts, buf, finalized) = with_ctx(o, |c| {
+    let (algo, block, key, opts, buf, carry, finalized) = with_ctx(o, |c| {
         (
             c.algo,
             c.block,
             c.key.clone(),
             c.opts.clone(),
             c.buf.clone(),
+            c.carry.clone(),
             c.finalized,
         )
     })?;
@@ -812,6 +832,7 @@ pub fn clone_ctx(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
         key,
         opts,
         buf,
+        carry,
         finalized: false,
         initialized: true,
     }))))
@@ -842,14 +863,14 @@ fn hash_context_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let idx = |i: i64| data.query_int(i, Zval::deref);
-    let (algo, options, state) = match (idx(0), idx(1), idx(2), idx(3), idx(4)) {
+    let (algo, options, state, magic) = match (idx(0), idx(1), idx(2), idx(3), idx(4)) {
         (
             Some(Zval::Str(a)),
             Some(Zval::Long(opt)),
             Some(st),
-            Some(Zval::Long(_)),
+            Some(Zval::Long(magic)),
             Some(Zval::Arr(_)),
-        ) => (a.clone(), opt, st),
+        ) => (a.clone(), opt, st, magic),
         _ => {
             vm.throw_error("Exception", "Incomplete or ill-formed serialization data");
             return Zval::Null;
@@ -866,8 +887,15 @@ fn hash_context_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.throw_error("Exception", "Unknown hash algorithm");
         return Zval::Null;
     };
-    // the digest state is the algorithm's context blob; we only understand our
-    // own `buf`/`seed`/`secret` form
+    if magic != 2 {
+        vm.throw_error(
+            "Exception",
+            format!("Incomplete or ill-formed serialization data (\"{name}\" code -1)"),
+        );
+        return Zval::Null;
+    }
+    // the digest state is the algorithm's context blob; we understand PHP's
+    // spec array and our own `buf`/`seed`/`secret` form
     let Zval::Arr(st) = state else {
         vm.throw_error(
             "Exception",
@@ -891,6 +919,32 @@ fn hash_context_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             (b.to_vec(), seed, secret)
         }
         _ => {
+            let items: Vec<Zval> = (0..st.len() as i64)
+                .map(|i| st.query_int(i, Zval::deref))
+                .take_while(|v| v.is_some())
+                .flatten()
+                .collect();
+            if let Some(restored) = super::hash_serial::restore(name, &items) {
+                let Some((_, _, block, _)) = algo_info(name.as_bytes()) else {
+                    return Zval::Null;
+                };
+                with_ctx(&o, |c| {
+                    c.algo = name;
+                    c.block = block;
+                    c.initialized = true;
+                    match restored {
+                        super::hash_serial::Restored::Bytes(buf) => {
+                            c.buf = buf;
+                            c.carry = super::hash_serial::Carry::None;
+                        }
+                        super::hash_serial::Restored::Live(carry) => {
+                            c.buf.clear();
+                            c.carry = carry;
+                        }
+                    }
+                });
+                return Zval::Null;
+            }
             // Zend's own context blob: a scalar of the wrong type inside the
             // state is reported at its byte offset (BYTE_OFFSET_POS_ERROR)
             let wrong = st
@@ -926,6 +980,7 @@ fn hash_context_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         c.block = block;
         c.buf = buf;
         c.opts = Opts { seed, secret };
+        c.carry = super::hash_serial::Carry::None;
         c.initialized = true;
     });
     Zval::Null
@@ -1123,6 +1178,7 @@ crate::native_leaf!(
         key: _,
         opts: _,
         buf: _,
+        carry: _,
         finalized: _,
         initialized: _
     }

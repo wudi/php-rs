@@ -84,7 +84,7 @@ fn main() -> ExitCode {
     php_cli::configure_jit(cli.no_jit, cli.jit_stats);
     let startup_ini: Vec<_> = seq
         .iter()
-        .take_while(|(option, _)| !matches!(option, 'i' | 'm' | 'v' | 'M'))
+        .take_while(|(option, _)| !matches!(option, 'i' | 'm' | 'v'))
         .filter_map(|(option, value)| {
             if *option != 'd' {
                 return None;
@@ -124,16 +124,15 @@ fn main() -> ExitCode {
     // process state is still owned by the native configuration guard.
     let _request = php_engine::RequestGuard::begin();
 
-    // php_cli.c's main() pre-scans for `-i`/`-v`/`-m` and exits at the first
-    // one it meets: no script runs, and later options are never applied
-    for (c, argument) in &seq {
-        match c {
-            'i' => return info(&startup_ini),
-            'm' => return modules(&startup_ini),
-            'M' => return extension_info(argument.as_deref().unwrap_or(""), &startup_ini),
-            'v' => return version(),
-            _ => {}
-        }
+    // php_cli.c's first getopt pass returns at the first `-i`/`-v`/`-m`.
+    // Later options are not applied, and `--rf`/`--ri` lose to that pass.
+    if let Some((c, _)) = seq.iter().find(|(c, _)| matches!(c, 'i' | 'm' | 'v')) {
+        return match c {
+            'i' => info(&startup_ini),
+            'm' => modules(&startup_ini),
+            'v' => version(),
+            _ => unreachable!(),
+        };
     }
 
     // php_cli.c's do_cli() option table: mode conflicts keep their messages
@@ -253,29 +252,107 @@ fn main() -> ExitCode {
             status
         }
         Mode::Stdin => direct::run_stdin(&scan, &cli.args),
-        Mode::Highlight | Mode::Strip => {
-            // php-rs has no source filters; php's modes would print the file
-            eprintln!("Source highlighting and stripping are not implemented in php-rs.");
-            ExitCode::from(1)
-        }
+        Mode::Highlight => filter_source(true, &scan, &cli.args, &scan.ini),
+        Mode::Strip => filter_source(false, &scan, &cli.args, &scan.ini),
+        Mode::Reflect => reflect(&scan, &startup_ini),
+        Mode::Ini => show_ini(&scan, &seq, &startup_ini),
         Mode::Standard => match &scan.script_file {
             // `-f <file> [args...]`: php_cli.c:1204's `script_file` branch
             Some(path) => run_file(path, &cli.args, &scan.ini),
+            // `php -- [args...]`: the token before the next positional is
+            // `--`, so it is not the script file (php_cli.c:886).
+            None if stdin_after_double_dash() => run_stdin(&cli.args, &scan.ini),
             None => match cli.args.split_first() {
                 Some((path, rest)) => run_file(path, rest, &scan.ini),
-                None => {
-                    use std::io::Read;
-                    let mut source = Vec::new();
-                    if std::io::stdin().read_to_end(&mut source).is_err() {
-                        return ExitCode::from(1);
-                    }
-                    let mut vm = php_cli::build_vm(&scan.ini);
-                    vm.argv = vec![php_engine::zval::ZStr::from("Standard input code")];
-                    ExitCode::from(vm.run_stdin_source(&source) as u8)
-                }
+                None => run_stdin(&[], &scan.ini),
             },
         },
     }
+}
+
+/// `argv[php_optind - 1] == "--"` (php_cli.c:890): remaining positionals are
+/// script arguments and the program is read from stdin.
+fn stdin_after_double_dash() -> bool {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let Some(end) = raw.iter().position(|a| a == "--") else {
+        return false;
+    };
+    let takes_value = |opt: &str| {
+        matches!(
+            opt,
+            "-d" | "-f"
+                | "-r"
+                | "-R"
+                | "-F"
+                | "-B"
+                | "-E"
+                | "-c"
+                | "-S"
+                | "-t"
+                | "--define"
+                | "--file"
+                | "--run"
+                | "--process-code"
+                | "--process-file"
+                | "--process-begin"
+                | "--process-end"
+                | "--php-ini"
+                | "--server"
+                | "--docroot"
+                | "--rf"
+                | "--rfunction"
+                | "--rc"
+                | "--rclass"
+                | "--re"
+                | "--rextension"
+                | "--rz"
+                | "--rzendextension"
+                | "--ri"
+                | "--rextinfo"
+                | "--repeat"
+        )
+    };
+    let mut i = 0;
+    while i < end {
+        let arg = &raw[i];
+        if takes_value(arg) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--") && arg.contains('=') {
+            i += 1;
+            continue;
+        }
+        // `-dname=value` carries its own value. A bare short cluster does not.
+        if let Some(rest) = arg.strip_prefix('-')
+            && rest.len() > 1
+            && !rest.starts_with('-')
+            && rest.starts_with('d')
+        {
+            i += 1;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Code on stdin. `args` are `$argv` after `"Standard input code"`.
+fn run_stdin(args: &[String], ini: &[(String, String)]) -> ExitCode {
+    use std::io::Read;
+    let mut source = Vec::new();
+    if std::io::stdin().read_to_end(&mut source).is_err() {
+        return ExitCode::from(1);
+    }
+    let mut vm = php_cli::build_vm(ini);
+    vm.argv = std::iter::once("Standard input code".to_string())
+        .chain(args.iter().cloned())
+        .map(|a| php_engine::zval::ZStr::from(a.as_str()))
+        .collect();
+    ExitCode::from(vm.run_stdin_source(&source) as u8)
 }
 
 /// `php-rs <file> [args...]`: the default execution form.
@@ -288,12 +365,25 @@ fn run_file(path: &str, rest: &[String], ini: &[(String, String)]) -> ExitCode {
     ExitCode::from(vm.run_main(path) as u8)
 }
 
-/// `-v`: the version, as `php_print_version` reports the CLI.
+/// `-v`: `php_print_version` (`php_get_version` for the CLI SAPI).
 fn version() -> ExitCode {
-    outln!(
-        "PHP {} (cli) (php-rs)",
-        php_engine::builtins::constants::PHP_VERSION
-    );
+    let version = php_engine::builtins::constants::PHP_VERSION;
+    let date = php_engine::builtins::build_identity::BUILD_DATE;
+    out!("PHP {version} (cli) (built: {date}) (NTS)\nCopyright (c) The PHP Group\n");
+    if let Some(provider) = php_engine::builtins::build_identity::BUILD_PROVIDER {
+        out!("Built by {provider}\n");
+    }
+    out!("Zend Engine v4.5.14-dev, Copyright (c) Zend Technologies\n");
+    let registry = php_cli::native::registry();
+    for module in registry.definitions() {
+        if module.is_zend_extension {
+            out!(
+                "    with {} v{}, Copyright (c), by Zend Technologies\n",
+                module.name,
+                module.version()
+            );
+        }
+    }
     ExitCode::SUCCESS
 }
 
@@ -324,17 +414,218 @@ fn extension_info(name: &str, ini: &[(String, String)]) -> ExitCode {
     ExitCode::from(vm.run_direct(r#"try { (new ReflectionExtension($argv[1]))->info(); } catch (ReflectionException $e) { echo "Extension '", $argv[1], "' not present.\n"; exit(1); }"#) as u8)
 }
 
-/// Preserve the compact CLI information format while running module hooks.
+/// `-i`: `php_print_info(PHP_INFO_ALL & ~PHP_INFO_CREDITS)`.
+///
+/// php_cli.c handles `-i` in the first getopt pass, before it rewrites
+/// `php_self`, `script_filename`, or `request_info.argc` (php_cli.c:639).
+/// Those stay the static empty strings and argc is still 0, so `$_SERVER`
+/// has no argv and the four script names are empty.
 fn info(ini: &[(String, String)]) -> ExitCode {
-    let mut text = format!(
-        "phpinfo()\nPHP Version => {}\n\n[PHP Modules]\n",
-        php_engine::builtins::constants::PHP_VERSION
-    );
-    append_module_names(&mut text, false);
-    text.push_str("\n[Zend Modules]\n");
-    append_module_names(&mut text, true);
-    text.push('\n');
-    request_output(&text, ini)
+    let mut vm = Box::new(php_cli::build_vm(ini));
+    vm.php_self = Some(php_engine::zval::ZStr::empty());
+    vm.script_filename = Some(php_engine::zval::ZStr::empty());
+    ExitCode::from(vm.run_direct("phpinfo(INFO_ALL & ~INFO_CREDITS);") as u8)
+}
+
+/// `--rf`/`--rc`/`--re`/`--rz`/`--ri` (`php_cli.c`'s reflection modes).
+fn reflect(scan: &direct::Scan, ini: &[(String, String)]) -> ExitCode {
+    let query = scan.query.as_deref().unwrap_or("");
+    let Some((kind, what)) = query.split_once(':') else {
+        return ExitCode::from(1);
+    };
+    if kind == "ri" {
+        return extension_info(what, ini);
+    }
+    let mut vm = Box::new(php_cli::build_vm(ini));
+    vm.argv = vec![
+        php_engine::zval::ZStr::from("php"),
+        php_engine::zval::ZStr::from(what),
+    ];
+    let code = match kind {
+        "rf" => {
+            r#"try {
+    $what = $argv[1];
+    if (str_contains($what, "::")) {
+        echo ReflectionMethod::createFromMethodName($what), "\n";
+    } else {
+        echo new ReflectionFunction($what), "\n";
+    }
+} catch (ReflectionException $e) {
+    echo "Exception: ", $e->getMessage(), "\n";
+    exit(1);
+}"#
+        }
+        "rc" => {
+            r#"try {
+    echo new ReflectionClass($argv[1]), "\n";
+} catch (ReflectionException $e) {
+    echo "Exception: ", $e->getMessage(), "\n";
+    exit(1);
+}"#
+        }
+        "re" => {
+            r#"try {
+    echo new ReflectionExtension($argv[1]), "\n";
+} catch (ReflectionException $e) {
+    echo "Exception: ", $e->getMessage(), "\n";
+    exit(1);
+}"#
+        }
+        "rz" => {
+            r#"try {
+    echo new ReflectionZendExtension($argv[1]), "\n";
+} catch (ReflectionException $e) {
+    echo "Exception: ", $e->getMessage(), "\n";
+    exit(1);
+}"#
+        }
+        _ => return ExitCode::from(1),
+    };
+    ExitCode::from(vm.run_direct(code) as u8)
+}
+
+/// `--ini` / `--ini=diff` (`PHP_CLI_MODE_SHOW_INI_CONFIG` / `SHOW_INI_DIFF`).
+fn show_ini(
+    scan: &direct::Scan,
+    seq: &[(char, Option<String>)],
+    ini: &[(String, String)],
+) -> ExitCode {
+    if scan.query.as_deref() == Some("diff") {
+        return show_ini_diff(ini);
+    }
+    let ignore = seq.iter().any(|(c, _)| *c == 'n');
+    let vm = php_cli::build_vm(ini);
+    let config = php_engine::builtins::build_identity::PHP_CONFIG_FILE_PATH;
+    outln!("Configuration File (php.ini) Path: \"{config}\"");
+    match vm.ini_loaded_file.as_ref() {
+        Some(path) => outln!(
+            "Loaded Configuration File:         \"{}\"",
+            path.to_string_lossy()
+        ),
+        None => outln!("Loaded Configuration File:         (none)"),
+    }
+    if ignore {
+        outln!("Scan for additional .ini files in: (none)");
+    } else if let Some(dir) = std::env::var_os("PHP_INI_SCAN_DIR") {
+        let dir = dir.to_string_lossy();
+        if dir.is_empty() {
+            outln!("Scan for additional .ini files in: (none)");
+        } else {
+            outln!("Scan for additional .ini files in: \"{dir}\"");
+        }
+    } else {
+        let dir = php_engine::builtins::build_identity::STRINGS
+            .iter()
+            .find(|(name, _)| *name == "PHP_CONFIG_FILE_SCAN_DIR")
+            .map(|(_, value)| *value)
+            .unwrap_or("");
+        outln!("Scan for additional .ini files in: \"{dir}\"");
+    }
+    match vm.ini_scanned_files.as_ref() {
+        Some(files) => outln!(
+            "Additional .ini files parsed:      {}",
+            files.to_string_lossy()
+        ),
+        None => outln!("Additional .ini files parsed:      (none)"),
+    }
+    ExitCode::SUCCESS
+}
+
+/// Module defaults before CLI's hardcoded ini overrides, then the live value.
+fn show_ini_diff(ini: &[(String, String)]) -> ExitCode {
+    let vm = php_cli::build_vm(ini);
+    outln!("Non-default INI settings:");
+    let mut names: Vec<String> = vm
+        .ini
+        .keys()
+        .map(|name| String::from_utf8_lossy(name.as_bytes()).into_owned())
+        .collect();
+    // CLI's hardcoded overrides live in the default table, not as a second value,
+    // so the directives they change may be absent from the request map.
+    for name in [
+        "html_errors",
+        "implicit_flush",
+        "output_buffering",
+        "max_execution_time",
+        "max_input_time",
+    ] {
+        if !names.iter().any(|have| have == name) {
+            names.push(name.to_string());
+        }
+    }
+    names.sort_by_key(|name| name.to_ascii_lowercase());
+    for name in names {
+        let current = vm
+            .ini
+            .get(name.as_bytes())
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+            .or_else(|| {
+                php_engine::builtins::errfuncs::ini_default(name.as_bytes()).map(str::to_string)
+            });
+        let original = match name.as_str() {
+            // HARDCODED_INI in php_cli.c changes the value, not the registered default.
+            "html_errors" => Some("1"),
+            "implicit_flush" => Some("0"),
+            "output_buffering" => Some("0"),
+            "max_execution_time" => Some("30"),
+            "max_input_time" => Some("-1"),
+            _ => php_engine::builtins::errfuncs::ini_default(name.as_bytes()),
+        };
+        if original == current.as_deref() {
+            continue;
+        }
+        outln!(
+            "{name}: {} -> {}",
+            quoted(original),
+            quoted(current.as_deref())
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn quoted(value: Option<&str>) -> String {
+    match value {
+        Some(value) => format!("\"{value}\""),
+        None => "(none)".to_string(),
+    }
+}
+
+/// `-s` / `-w`: `zend_highlight` / `zend_strip` over one file, or stdin.
+fn filter_source(
+    highlight: bool,
+    scan: &direct::Scan,
+    args: &[String],
+    ini: &[(String, String)],
+) -> ExitCode {
+    let path = scan.script_file.clone().or_else(|| args.first().cloned());
+    let src = match &path {
+        Some(path) => match std::fs::read(path) {
+            Ok(src) => src,
+            Err(_) => {
+                eprintln!("Could not open input file: {path}");
+                return ExitCode::from(1);
+            }
+        },
+        None => {
+            use std::io::Read;
+            let mut src = Vec::new();
+            if std::io::stdin().read_to_end(&mut src).is_err() {
+                return ExitCode::from(1);
+            }
+            src
+        }
+    };
+    let bytes = if highlight {
+        let vm = php_cli::build_vm(ini);
+        php_engine::builtins::highlight::highlight(&vm, &src)
+    } else {
+        php_engine::builtins::highlight::strip(&src)
+    };
+    use std::io::Write;
+    if std::io::stdout().write_all(&bytes).is_err() {
+        std::process::exit(255);
+    }
+    ExitCode::SUCCESS
 }
 
 fn append_module_names(text: &mut String, zend: bool) {

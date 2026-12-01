@@ -334,11 +334,21 @@ fn hard_exit(shared: &Shared) -> ! {
 }
 
 impl crate::vm::Vm<'_> {
-    /// The dispatch loop's `ZEND_VM_LOOP_INTERRUPT_CHECK` for the timer: a
-    /// fired deadline is reported at the op about to run. Returns false when
+    /// The dispatch loop's interrupt check for the timer. Returns false when
     /// the caller must stop running ops.
+    ///
+    /// `at_target` means `ip` already names the opcode about to run: a taken
+    /// jump (`ZEND_VM_SET_OPCODE` checks the interrupt after installing the
+    /// target) or a JIT resume point. That opcode's line is what
+    /// `zend_get_executed_lineno()` reports. A sequential poll still names the
+    /// opcode that just finished.
     #[inline]
     pub fn timer_tick(&mut self) -> bool {
+        self.timer_tick_at(false)
+    }
+
+    #[inline]
+    pub fn timer_tick_at(&mut self, at_target: bool) -> bool {
         #[cfg(feature = "ext-parallel")]
         if self.parallel_interrupted() {
             return false;
@@ -347,7 +357,11 @@ impl crate::vm::Vm<'_> {
             return true;
         }
         if self.timer.expired() {
-            self.execution_timeout();
+            if at_target {
+                self.execution_timeout_next();
+            } else {
+                self.execution_timeout();
+            }
             return false;
         }
         let (file, line) = self.next_location();

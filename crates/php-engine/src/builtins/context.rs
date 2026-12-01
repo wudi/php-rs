@@ -251,6 +251,24 @@ pub(crate) fn set_option_in(vm: &mut Vm, ctx: &Zval, wrapper: &[u8], name: &[u8]
     });
 }
 
+/// `php_stream_context_unset_option`: drop one option, leaving the wrapper's
+/// array in place.
+pub(crate) fn unset_option_in(ctx: &Zval, wrapper: &[u8], name: &[u8]) {
+    let Zval::Resource(r) = ctx else {
+        return;
+    };
+    let mut k = r.kind.borrow_mut();
+    let ResourceKind::Context(c) = &mut *k else {
+        return;
+    };
+    let wk = Key::from_bytes(wrapper);
+    c.options.update(&wk, |slot| {
+        if let Zval::Arr(a) = slot {
+            ArrayHandle::make_mut(a).remove(&Key::from_bytes(name));
+        }
+    });
+}
+
 /// `parse_context_options`: `[wrapper => [name => value]]`.  A packed inner
 /// array is skipped silently; anything else is a ValueError.
 fn parse_options(vm: &mut Vm, ctx: &Zval, options: &Zval) -> bool {

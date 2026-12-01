@@ -114,7 +114,7 @@ impl Stream {
         }
     }
 
-    /// `zlog_stream_buf_append`
+    /// `zlog_stream_buf_append` (zlog.c:481)
     fn buf_append(&mut self, text: &[u8]) {
         if self.len == 0 {
             self.prefix_ex();
@@ -132,8 +132,7 @@ impl Stream {
         self.len = self.buf.len();
         if over {
             self.over_limit = true;
-        }
-        if !over {
+        } else {
             return;
         }
         if self.wrap {
@@ -171,30 +170,32 @@ impl Stream {
         self.len = 0;
     }
 
-    /// `zlog_stream_unbuffered_write`
+    /// `zlog_stream_unbuffered_write` (zlog.c:347): the direct path writes
+    /// bytes straight to `out`. The prefix goes out once at the start of the
+    /// line (`prefix_ex`); `len` is the running line length, and a later call
+    /// on the same line only writes its own text.
     fn direct_write(&mut self, text: &[u8]) {
         if self.len == 0 {
-            self.buf.clear();
-            self.buf.extend_from_slice(self.prefix.as_bytes());
+            // prefix_ex (direct form): the prefix itself is written now
+            self.out.extend_from_slice(self.prefix.as_bytes());
+            let mut plen = self.prefix.len();
             if self.decorate {
-                self.buf.extend_from_slice(self.msg_prefix.as_bytes());
+                self.out.extend_from_slice(self.msg_prefix.as_bytes());
+                plen += self.msg_prefix.len();
                 if self.quote {
-                    self.buf.push(b'"');
+                    self.out.push(b'"');
+                    plen += 1;
                 }
             }
-            self.len = self.buf.len();
+            self.len = plen;
         }
         let reserved = self.reserved_len();
         let required = reserved + text.len();
         if required >= self.limit {
             if self.wrap {
-                let (available, newline) = if required == self.limit {
-                    (self.limit.saturating_sub(reserved), false)
-                } else {
-                    (self.limit.saturating_sub(reserved + 1), true)
-                };
+                let newline = required > self.limit;
+                let available = self.limit.saturating_sub(reserved + 1);
                 let take = available.min(text.len());
-                self.out.extend_from_slice(&self.buf[..self.len]);
                 self.out.extend_from_slice(&text[..take]);
                 if newline {
                     if self.decorate && self.quote {
@@ -213,59 +214,115 @@ impl Stream {
             // no wrapping in direct mode: write what fits and stop
             self.full = true;
             if required == self.limit {
-                self.out.extend_from_slice(&self.buf[..self.len]);
                 self.out.extend_from_slice(text);
                 self.len = 0;
                 self.buf.clear();
                 return;
             }
             let keep = self.limit.saturating_sub(self.len + 3);
-            self.out.extend_from_slice(&self.buf[..self.len]);
             self.out.extend_from_slice(&text[..keep.min(text.len())]);
             self.out.extend_from_slice(b"...");
             self.len = 0;
             self.buf.clear();
             return;
         }
-        self.buf.extend_from_slice(text);
-        self.len = self.buf.len();
+        self.out.extend_from_slice(text);
+        self.len += text.len();
     }
 
-    /// `zlog_stream_finish`
+    /// `zlog_stream_finish` (zlog.c:887)
     pub fn finish(&mut self) {
         if self.finished || self.len == 0 {
             return;
         }
-        if self.decorate {
-            self.close_line();
-            if !self.final_suffix.is_empty() {
-                // `zlog_stream_finish_buffer_suffix`'s split rule
-                if self.buf.len() + self.final_suffix.len() >= self.limit {
-                    let wrap = self.buf.len() + self.final_suffix.len() + 1 - self.limit;
-                    let keep = self.final_suffix.len().saturating_sub(wrap);
-                    self.buf
-                        .extend_from_slice(&self.final_suffix.as_bytes()[..keep]);
-                    self.buf_flush();
-                    self.buf.clear();
-                    self.buf.extend_from_slice(self.prefix.as_bytes());
-                    if self.decorate {
-                        self.buf.extend_from_slice(self.msg_prefix.as_bytes());
-                    }
-                    self.buf
-                        .extend_from_slice(&self.final_suffix.as_bytes()[keep..]);
-                } else {
-                    self.buf.extend_from_slice(self.final_suffix.as_bytes());
-                }
+        if self.use_buffer {
+            if self.decorate {
+                self.finish_buffer_suffix();
             }
             self.buf_flush();
+        } else if self.decorate {
+            self.finish_direct_suffix();
         } else {
-            // `zlog_stream_finish`'s undecorated branch writes the newline and
-            // nothing else: the final suffix belongs to the decorated form
-            self.out.extend_from_slice(&self.buf[..self.len]);
             self.out.push(b'\n');
         }
         self.len = 0;
         self.buf.clear();
         self.finished = true;
+    }
+
+    /// `zlog_stream_buf_copy_char`/`copy_cstr`: append and keep `len` in sync
+    /// (the C helpers advance `stream->len`; a bare `buf.push` would leave
+    /// `len` stale and `buf_flush` would truncate the suffix off).
+    fn buf_copy(&mut self, b: &[u8]) {
+        self.buf.extend_from_slice(b);
+        self.len = self.buf.len();
+    }
+
+    /// `zlog_stream_finish_buffer_suffix` (zlog.c:819): the closing quote, the
+    /// wrap suffix, and the final suffix that may split across the limit.
+    fn finish_buffer_suffix(&mut self) {
+        if self.quote {
+            self.buf_copy(b"\"");
+        }
+        if !self.suffix.is_empty() {
+            let s = self.suffix.clone();
+            self.buf_copy(s.as_bytes());
+        }
+        if !self.final_suffix.is_empty() {
+            if self.buf.len() + self.final_suffix.len() >= self.limit {
+                let wrap = self.buf.len() + self.final_suffix.len() + 1 - self.limit;
+                let keep = self.final_suffix.len().saturating_sub(wrap);
+                let fs = self.final_suffix.clone();
+                self.buf_copy(&fs.as_bytes()[..keep]);
+                self.buf_flush();
+                // the continuation carries only the bare prefix, no quote
+                self.buf.clear();
+                self.buf.extend_from_slice(self.prefix.as_bytes());
+                if self.decorate {
+                    self.buf.extend_from_slice(self.msg_prefix.as_bytes());
+                }
+                self.len = self.buf.len();
+                self.buf_copy(&fs.as_bytes()[keep..]);
+            } else {
+                let fs = self.final_suffix.clone();
+                self.buf_copy(fs.as_bytes());
+            }
+        }
+    }
+
+    /// `zlog_stream_finish_direct_suffix` (zlog.c:852): the same close, but
+    /// straight to `out` because the direct path is unbuffered.
+    fn finish_direct_suffix(&mut self) {
+        if self.quote {
+            self.out.push(b'"');
+            // `zlog_stream_finish_direct_suffix` counts the closing quote in
+            // `len` before deciding whether the final suffix still fits
+            self.len += 1;
+        }
+        if !self.suffix.is_empty() {
+            self.out.extend_from_slice(self.suffix.as_bytes());
+            self.len += self.suffix.len();
+        }
+        if !self.final_suffix.is_empty() {
+            if self.len + self.final_suffix.len() >= self.limit {
+                let wrap = self.len + self.final_suffix.len() + 1 - self.limit;
+                let keep = self.final_suffix.len().saturating_sub(wrap);
+                self.out
+                    .extend_from_slice(&self.final_suffix.as_bytes()[..keep]);
+                self.out.push(b'\n');
+                self.out.extend_from_slice(self.prefix.as_bytes());
+                if self.decorate {
+                    self.out.extend_from_slice(self.msg_prefix.as_bytes());
+                }
+                self.out
+                    .extend_from_slice(&self.final_suffix.as_bytes()[keep..]);
+                self.out.push(b'\n');
+            } else {
+                self.out.extend_from_slice(self.final_suffix.as_bytes());
+                self.out.push(b'\n');
+            }
+        } else {
+            self.out.push(b'\n');
+        }
     }
 }

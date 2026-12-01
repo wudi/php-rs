@@ -299,7 +299,7 @@ pub(crate) mod ffi {
         pub fn mysql_stmt_init(m: *mut Mysql) -> *mut MysqlStmt;
         pub fn mysql_stmt_prepare(s: *mut MysqlStmt, q: *const c_char, len: c_ulong) -> c_int;
         pub fn mysql_stmt_execute(s: *mut MysqlStmt) -> c_int;
-        pub fn mysql_stmt_close(s: *mut MysqlStmt);
+        pub fn mysql_stmt_close(s: *mut MysqlStmt) -> bool;
         pub fn mysql_stmt_errno(s: *mut MysqlStmt) -> c_uint;
         pub fn mysql_stmt_error(s: *mut MysqlStmt) -> *const c_char;
         pub fn mysql_stmt_sqlstate(s: *mut MysqlStmt) -> *const c_char;

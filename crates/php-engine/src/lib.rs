@@ -20,6 +20,7 @@ mod glob;
 mod heap_allocation;
 pub mod http_pool;
 mod identity_set;
+mod include_stat;
 #[cfg(feature = "jit")]
 pub mod jit;
 pub mod mem;

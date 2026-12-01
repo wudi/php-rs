@@ -554,6 +554,12 @@ fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
                     zval_key(graph, v, out);
                 }
             }
+            crate::vm::iter::FeIter::CData { obj, current, .. } => {
+                out.push(graph.object(obj.rc()));
+                if let Some(value) = current {
+                    zval_key(graph, value, out);
+                }
+            }
             #[cfg(feature = "ext-parallel")]
             crate::vm::iter::FeIter::ParallelEvents { obj, current, .. } => {
                 out.push(graph.object(obj.rc()));

@@ -60,7 +60,10 @@ use std::sync::OnceLock;
 #[cfg(feature = "native-openssl")]
 mod tls;
 #[cfg(feature = "native-openssl")]
-pub use tls::{TlsOptions, TlsStream, alpn_wire, take_error_queue, tls_accept, tls_handshake};
+pub use tls::{
+    HandshakeStep, PendingTls, TlsOptions, TlsStream, alpn_wire, take_error_queue, tls_accept,
+    tls_handshake,
+};
 #[cfg(feature = "native-openssl")]
 use tls::{tls_read, tls_write};
 use tokio::net::{
@@ -702,13 +705,57 @@ pub fn adopt_fd(fd: std::os::unix::io::RawFd) -> Option<Sock> {
 
 /// A php://fd stream over a listening socket retains its accept operation.
 #[cfg(feature = "ext-parallel")]
+pub(crate) fn listener_family(file: &std::fs::File) -> Option<Family> {
+    use std::os::fd::AsRawFd;
+    listening_family_fd(file.as_raw_fd())
+}
+
+/// `php://stdin` (and `php://fd`) on a listening socket: `S_IFSOCK` plus no
+/// peer, so `stream_socket_accept` still works after proc_open dups it onto
+/// the child (sapi/cli 022.phpt). `Ok` takes ownership of `fd`.
+#[allow(
+    unsafe_code,
+    reason = "adopt a listening descriptor into a tokio socket"
+)]
+pub fn adopt_listening_socket(
+    fd: std::os::unix::io::RawFd,
+) -> Result<Sock, std::os::unix::io::RawFd> {
+    use std::os::fd::{FromRawFd, IntoRawFd};
+    let Some(family) = listening_family_fd(fd) else {
+        return Err(fd);
+    };
+    let _enter = handle().enter();
+    // SAFETY: the caller owns `fd` and transfers it on the Ok path. A negative
+    // error means the descriptor was already closed.
+    let owned = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) };
+    let adopted = match family {
+        Family::Tcp => {
+            let socket = std::net::TcpListener::from(owned);
+            if socket.set_nonblocking(true).is_err() {
+                return Err(socket.into_raw_fd());
+            }
+            TcpListener::from_std(socket).ok().map(Sock::ListenerTcp)
+        }
+        Family::Unix => {
+            let socket = std::os::unix::net::UnixListener::from(owned);
+            if socket.set_nonblocking(true).is_err() {
+                return Err(socket.into_raw_fd());
+            }
+            UnixListener::from_std(socket).ok().map(Sock::ListenerUnix)
+        }
+        Family::Udp | Family::UnixDgram => None,
+    };
+    match adopted {
+        Some(sock) => Ok(sock),
+        None => Err(-1),
+    }
+}
+
 #[allow(
     unsafe_code,
     reason = "inspect the socket type and local address of a live descriptor"
 )]
-pub(crate) fn listener_family(file: &std::fs::File) -> Option<Family> {
-    use std::os::fd::AsRawFd;
-    let fd = file.as_raw_fd();
+fn listening_family_fd(fd: std::os::unix::io::RawFd) -> Option<Family> {
     let mut listening: libc::c_int = 0;
     let mut len = std::mem::size_of_val(&listening) as libc::socklen_t;
     let status = unsafe {
@@ -1059,9 +1106,48 @@ pub struct NetSocket {
     /// `tls_stream: Some(true)` marks an ssl transport, so the stream metadata
     /// adds its `crypto` array (xp_ssl.c's META_DATA_API)
     pub tls_stream: bool,
+    /// A TLS session whose handshake is being driven one poll at a time by
+    /// `stream_socket_enable_crypto` on a non-blocking stream; `sock` is
+    /// `Sock::None` while it lives here.
+    #[cfg(feature = "native-openssl")]
+    pub pending_tls: Option<tls::PendingTls>,
+    /// `sslsock->connect_timeout`: the connect-time timeout, used as the
+    /// client handshake deadline by `stream_socket_enable_crypto`.
+    pub connect_timeout: Option<std::time::Duration>,
+    /// The PHP resource id of the stream that owns this socket, so a TLS
+    /// renegotiation callback can be handed that same resource.
+    pub owner_id: i64,
 }
 
 impl NetSocket {
+    /// An idle HTTP connection has neither pending application data nor EOF.
+    #[allow(
+        unsafe_code,
+        reason = "peek one byte from the owned nonblocking TCP socket"
+    )]
+    pub(crate) fn is_idle_http_connection(&mut self) -> bool {
+        if self.eof || self.fatal || self.timed_out {
+            return false;
+        }
+        match &mut self.sock {
+            Sock::Tcp(_) => {
+                let mut byte = 0u8;
+                let received = unsafe {
+                    libc::recv(
+                        self.sock.fd(),
+                        (&mut byte as *mut u8).cast(),
+                        1,
+                        libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                    )
+                };
+                received < 0 && is_would_block(&io::Error::last_os_error())
+            }
+            #[cfg(feature = "native-openssl")]
+            Sock::Tls(stream) => stream.is_idle(),
+            _ => false,
+        }
+    }
+
     /// CHECK_LIVENESS must not consume data or block, even for blocking streams.
     #[allow(unsafe_code, reason = "query the OS socket without consuming data")]
     pub fn check_eof(&mut self) -> bool {
@@ -1103,6 +1189,10 @@ impl NetSocket {
             peer_cert: None,
             peer_chain: None,
             tls_stream: false,
+            #[cfg(feature = "native-openssl")]
+            pending_tls: None,
+            connect_timeout: None,
+            owner_id: 0,
         }
     }
 
@@ -1348,6 +1438,10 @@ impl NetSocket {
 
     /// The raw fd, for stream_select's fd_set.
     pub fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        #[cfg(feature = "native-openssl")]
+        if let Some(p) = &self.pending_tls {
+            return p.raw_fd();
+        }
         self.sock.fd()
     }
 }

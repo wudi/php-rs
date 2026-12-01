@@ -675,9 +675,11 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if let Some(cwd) = &cwd {
         c.current_dir(std::ffi::OsStr::from_bytes(cwd));
     }
+    // `php_array_to_envp` replaces the environment and keeps the array's
+    // order. `Command::env` stores a BTreeMap, which would sort the keys.
+    let mut child_env: Option<OrderedEnv> = None;
     if let Some(env) = &env {
-        // php_array_to_envp replaces the entire environment
-        c.env_clear();
+        let mut block = Vec::new();
         for (k, v) in env.iter() {
             // Numeric and empty keys supply a complete NAME=value entry.
             // Convert first, as Zend omits values that stringify to empty.
@@ -699,11 +701,23 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     )
                 }
             };
-            c.env(
-                std::ffi::OsStr::from_bytes(key),
-                std::ffi::OsStr::from_bytes(value),
-            );
+            let mut line = key.to_vec();
+            line.push(b'=');
+            line.extend_from_slice(value);
+            match std::ffi::CString::new(line) {
+                Ok(entry) => block.push(entry),
+                Err(_) => {
+                    vm.warn("proc_open(): environment entry contains a null byte");
+                    return Zval::Bool(false);
+                }
+            }
         }
+        let mut ptrs: Vec<usize> = block.iter().map(|e| e.as_ptr() as usize).collect();
+        ptrs.push(0);
+        child_env = Some(OrderedEnv {
+            _owned: block,
+            ptrs,
+        });
     }
 
     // apply the fd map in the child before exec (proc_open.c:1160 dup2 loop)
@@ -714,6 +728,21 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 for (from, to) in &actions {
                     if libc::dup2(*from, *to) < 0 {
                         return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if let Some(env) = &child_env {
+                    // the pointer block was built in the parent; assigning it
+                    // here does not allocate. execvp then reads this environ.
+                    #[cfg(target_vendor = "apple")]
+                    {
+                        *libc::_NSGetEnviron() = env.ptrs.as_ptr() as *mut _;
+                    }
+                    #[cfg(not(target_vendor = "apple"))]
+                    {
+                        unsafe extern "C" {
+                            static mut environ: *mut *mut libc::c_char;
+                        }
+                        environ = env.ptrs.as_ptr() as *mut _;
                     }
                 }
                 Ok(())
@@ -843,6 +872,18 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }),
     )
 }
+
+/// `NAME=value` entries in PHP array order. The pointer words are addresses
+/// into `_owned`; the vec is not mutated after it is built, so sharing the
+/// closure across the fork is sound. `Command::pre_exec` requires Sync, and
+/// a `Vec<*const c_char>` is not.
+struct OrderedEnv {
+    _owned: Vec<std::ffi::CString>,
+    ptrs: Vec<usize>,
+}
+
+unsafe impl Send for OrderedEnv {}
+unsafe impl Sync for OrderedEnv {}
 
 /// One `$descriptorspec` entry, resolved to a raw fd (proc_open.c:515).
 enum ProcDesc {

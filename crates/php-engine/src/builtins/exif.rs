@@ -4909,49 +4909,69 @@ fn handle_swc(bytes: &[u8]) -> Option<GfxInfo> {
     let mut rect = [0; 64];
     let first = decoder.decompress(compressed.get(..64)?, &mut rect, FlushDecompress::Finish);
     if !matches!(first, Ok(Status::StreamEnd)) {
-        // PHP retries with output buffers from 2 to 2^15 times the input
-        // length. Check the same allocation requests while inflating once
-        // into a reusable scratch buffer. Only the RECT prefix is retained.
+        // PHP retries with `safe_ferealloc` from 2 to 2^15 times the input
+        // length. Charge each capacity like that fallible realloc (previous
+        // buffer stays live until the new charge succeeds), while inflating
+        // into a scratch buffer — only the RECT prefix is retained.
         rect.fill(0);
         decoder.reset(true);
         let mut factor = 2usize;
         let mut capacity = compressed.len().checked_mul(factor)?;
-        if crate::mem::demand_raw(capacity) {
+        let mut charged = 0usize;
+        let charge = |charged: &mut usize, capacity: usize| -> bool {
+            // Keep the old charge while probing the new size, matching
+            // safe_ferealloc's peak before the previous buffer is freed.
+            if crate::mem::note_huge_bytes(capacity) {
+                return true;
+            }
+            if *charged > 0 {
+                crate::mem::release_huge_bytes(*charged);
+            }
+            *charged = capacity;
+            false
+        };
+        if charge(&mut charged, capacity) {
             return None;
         }
         let mut scratch = [0; 8192];
-        loop {
-            let consumed = decoder.total_in() as usize;
-            let produced = decoder.total_out() as usize;
-            let available = scratch.len().min(capacity - produced);
-            let status = decoder
-                .decompress(
-                    &compressed[consumed..],
-                    &mut scratch[..available],
-                    FlushDecompress::None,
-                )
-                .ok()?;
-            let written = decoder.total_out() as usize - produced;
-            if produced < rect.len() {
-                let copied = written.min(rect.len() - produced);
-                rect[produced..produced + copied].copy_from_slice(&scratch[..copied]);
-            }
-            if status == Status::StreamEnd {
-                break;
-            }
-            if decoder.total_out() as usize == capacity {
-                if factor == 1 << 15 {
+        let result = (|| {
+            loop {
+                let consumed = decoder.total_in() as usize;
+                let produced = decoder.total_out() as usize;
+                let available = scratch.len().min(capacity - produced);
+                let status = decoder
+                    .decompress(
+                        &compressed[consumed..],
+                        &mut scratch[..available],
+                        FlushDecompress::None,
+                    )
+                    .ok()?;
+                let written = decoder.total_out() as usize - produced;
+                if produced < rect.len() {
+                    let copied = written.min(rect.len() - produced);
+                    rect[produced..produced + copied].copy_from_slice(&scratch[..copied]);
+                }
+                if status == Status::StreamEnd {
+                    return Some(());
+                }
+                if decoder.total_out() as usize == capacity {
+                    if factor == 1 << 15 {
+                        return None;
+                    }
+                    factor *= 2;
+                    capacity = compressed.len().checked_mul(factor)?;
+                    if charge(&mut charged, capacity) {
+                        return None;
+                    }
+                } else if written == 0 && decoder.total_in() as usize == consumed {
                     return None;
                 }
-                factor *= 2;
-                capacity = compressed.len().checked_mul(factor)?;
-                if crate::mem::demand_raw(capacity) {
-                    return None;
-                }
-            } else if written == 0 && decoder.total_in() as usize == consumed {
-                return None;
             }
+        })();
+        if charged > 0 {
+            crate::mem::release_huge_bytes(charged);
         }
+        result?;
     }
     let a = &rect;
     let bits = swf_get_bits(a, 0, 5) as usize;

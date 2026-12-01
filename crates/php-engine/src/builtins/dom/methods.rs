@@ -2067,7 +2067,9 @@ fn write_file_with(
     else {
         return Zval::Bool(false);
     };
-    match write(vm, &mut stream) {
+    let written = write(vm, &mut stream);
+    crate::builtins::streams::close_owned_stream(vm, stream);
+    match written {
         Some(n) => Zval::Long(n as i64),
         None => Zval::Bool(false),
     }
@@ -2443,10 +2445,12 @@ pub fn doc_get_element_by_id(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     };
     let id = arg_bytes(vm, a, 0);
     let c = cstr(&id);
-    if docref_of(&o).is_some_and(|doc| doc.modification_nr.get() == 1)
-        && unsafe { ffi::php_dom_shim_doc_type(docp) } == XML_DOCUMENT_NODE
-        && !unsafe { ffi::php_dom_shim_doc_int_subset(docp) }.is_null()
-    {
+    if docref_of(&o).is_some_and(|doc| {
+        doc.modification_nr.get() == 1
+            && (doc.modern.get()
+                || (unsafe { ffi::php_dom_shim_doc_type(docp) } == XML_DOCUMENT_NODE
+                    && !unsafe { ffi::php_dom_shim_doc_int_subset(docp) }.is_null()))
+    }) {
         let attr = unsafe { ffi::xmlGetID(docp, c.as_ptr()) };
         let element = unsafe { ffi::php_dom_shim_attr_parent(attr) };
         return create_related_opt(vm, element, &o);
@@ -4228,7 +4232,7 @@ pub fn element_insert_adjacent_html(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         } else {
             target
         };
-        html5::parse_fragment(doc, context, &bytes)
+        html5::parse_fragment(doc, context, &bytes, false)
     } else {
         super::parse_xml_fragment(doc, target, &bytes)
     };
@@ -4822,12 +4826,17 @@ pub fn xpath_quote(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         vm.arg_value_error(1, "must not contain any null bytes");
         return Zval::Null;
     }
+    // Simple quote forms allocate one fallible zend_string up front; the
+    // concat form grows through accounted buffers like Zend's smart_str.
     if (!bytes.contains(&b'\'') || !bytes.contains(&b'"'))
         && crate::mem::demand_string(bytes.len().saturating_add(2))
     {
         return Zval::Null;
     }
-    Zval::from(super::xpath::quote(bytes))
+    match super::xpath::quote(bytes) {
+        Some(out) => Zval::Str(crate::zval::ZStr::from_buffer(out)),
+        None => Zval::Null,
+    }
 }
 
 // ---- DOMImplementation ------------------------------------------------------------------------
@@ -5374,6 +5383,11 @@ fn modern_parse(vm: &mut Vm, a: &mut CallArgs, mode: LoadMode, html: bool) -> Zv
         }
     }
     let Some(docp) = parsed else {
+        // Fallible lexbor/libxml allocations leave a soft OOM for the FCALL
+        // interrupt; do not replace it with InvalidState / open failures.
+        if crate::mem::overflow_pending() {
+            return Zval::Null;
+        }
         if vm.exception.is_none() {
             if malformed {
                 // `DOM_DOCUMENT_MALFORMED` in `load_from_helper`

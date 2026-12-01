@@ -116,9 +116,14 @@ pub fn configure(values: &[(String, String)]) -> Result<Configuration, String> {
                     definitions.push(module);
                 }
             }
-            Err(error) => eprintln!(
-                "PHP Warning: PHP Startup: Unable to load php-rs extension '{path}': {error} in Unknown on line 0"
-            ),
+            Err(error) => {
+                // dl.c names every candidate (`tried: extension_dir/name`).
+                // bug71273 matches that path, including a non-UTF-8 directory.
+                let shown = filename.to_string_lossy();
+                eprintln!(
+                    "PHP Warning: PHP Startup: Unable to load dynamic library '{path}' (tried: {shown} ({error})) in Unknown on line 0"
+                );
+            }
         }
     }
     let registry =

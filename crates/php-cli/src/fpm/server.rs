@@ -17,8 +17,9 @@
 
 use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 use php_engine::ServerRequest;
 
@@ -48,6 +49,19 @@ impl Listener {
             set_backlog(fd_of(&l), backlog);
             l.set_nonblocking(true).ok();
             return Ok(Listener::Uds(l));
+        }
+        // A port with no host (`listen = 9000`) tries `::` first, then
+        // `0.0.0.0` (fpm_socket_af_inet_listening_socket). The retry notice
+        // is omitted: it would land before "fpm is running" and fail
+        // expectLogStartNotices. This host accepts `::`.
+        if !addr.is_empty() && addr.bytes().all(|b| b.is_ascii_digit()) {
+            let port = parse_listen(addr)?.1;
+            if let Ok(l) = std::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, port)) {
+                set_v6only_off(fd_of(&l));
+                set_backlog(fd_of(&l), backlog);
+                l.set_nonblocking(true).ok();
+                return Ok(Listener::Tcp(l));
+            }
         }
         let (host, port) = parse_listen(addr)?;
         let l = std::net::TcpListener::bind((host.as_str(), port)).map_err(|e| {
@@ -99,6 +113,7 @@ pub fn accept_ready(l: &Listener) -> Option<Conn> {
             Ok((s, peer)) => {
                 s.set_nonblocking(false).ok();
                 s.set_nodelay(true).ok();
+                set_recv_timeout(fd_of(&s));
                 Some(Conn::Tcp(s, peer.ip().to_string()))
             }
             Err(_) => None,
@@ -106,6 +121,7 @@ pub fn accept_ready(l: &Listener) -> Option<Conn> {
         Listener::Uds(x) => match x.accept() {
             Ok((s, _)) => {
                 s.set_nonblocking(false).ok();
+                set_recv_timeout(fd_of(&s));
                 Some(Conn::Uds(s))
             }
             Err(_) => None,
@@ -138,6 +154,37 @@ fn set_backlog(fd: libc::c_int, backlog: i64) {
     unsafe { libc::listen(fd, b.min(i32::MAX as i64) as libc::c_int) };
 }
 
+/// `IPV6_V6ONLY=0` so a `::` listener also accepts 127.0.0.1.
+fn set_v6only_off(fd: libc::c_int) {
+    let off: libc::c_int = 0;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            &off as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of_val(&off) as libc::socklen_t,
+        );
+    }
+}
+
+/// Wake a keep-alive read so a shutdown can join the worker (bug76922).
+fn set_recv_timeout(fd: libc::c_int) {
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 200_000,
+    };
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &tv as *const libc::timeval as *const libc::c_void,
+            std::mem::size_of_val(&tv) as libc::socklen_t,
+        );
+    }
+}
+
 fn parse_listen(addr: &str) -> Result<(String, u16), String> {
     let e = || format!("invalid listen address '{}'", addr);
     let port_of = |p: &str| -> Result<u16, String> {
@@ -156,6 +203,9 @@ fn parse_listen(addr: &str) -> Result<(String, u16), String> {
         }
         Ok(n as u16)
     };
+    if !addr.is_empty() && addr.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(("0.0.0.0".to_string(), port_of(addr)?));
+    }
     if let Some(rest) = addr.strip_prefix('[') {
         let (host, rest) = rest.split_once(']').ok_or_else(e)?;
         let port = rest.strip_prefix(':').ok_or_else(e)?;
@@ -242,9 +292,14 @@ enum Read {
 }
 
 /// Read records until the request's STDIN stream ends.
-fn read_request(reader: &mut fcgi::Reader, buf: &mut [u8], conn: &mut Conn) -> Read {
+fn read_request(
+    reader: &mut fcgi::Reader,
+    buf: &mut [u8],
+    conn: &mut Conn,
+    stop: &AtomicBool,
+) -> Read {
     loop {
-        let Some(rec) = next_record(reader, buf, conn) else {
+        let Some(rec) = next_record(reader, buf, conn, stop) else {
             return Read::Close;
         };
         match rec.ty {
@@ -273,7 +328,7 @@ fn read_request(reader: &mut fcgi::Reader, buf: &mut [u8], conn: &mut Conn) -> R
                     keep: flags & fcgi::KEEP_CONN != 0,
                     id: rec.id,
                 };
-                return read_params(reader, buf, conn, req);
+                return read_params(reader, buf, conn, req, stop);
             }
             fcgi::GET_VALUES => {
                 // `fcgi_get_values`: answer only the three known names
@@ -302,9 +357,14 @@ fn read_request(reader: &mut fcgi::Reader, buf: &mut [u8], conn: &mut Conn) -> R
 }
 
 /// The next record, reading more bytes when the buffer holds only part of one.
-fn next_record(reader: &mut fcgi::Reader, buf: &mut [u8], conn: &mut Conn) -> Option<fcgi::Record> {
+fn next_record(
+    reader: &mut fcgi::Reader,
+    buf: &mut [u8],
+    conn: &mut Conn,
+    stop: &AtomicBool,
+) -> Option<fcgi::Record> {
     loop {
-        if reader.desynced() {
+        if stop.load(Ordering::Relaxed) || reader.desynced() {
             return None;
         }
         if let Some(r) = reader.next_record() {
@@ -313,7 +373,16 @@ fn next_record(reader: &mut fcgi::Reader, buf: &mut [u8], conn: &mut Conn) -> Op
         match conn.read(buf) {
             Ok(0) => return None,
             Ok(n) => reader.feed(&buf[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
             Err(_) => return None,
         }
     }
@@ -324,15 +393,16 @@ fn read_params(
     buf: &mut [u8],
     conn: &mut Conn,
     mut req: FpmRequest,
+    stop: &AtomicBool,
 ) -> Read {
     loop {
-        let Some(rec) = next_record(reader, buf, conn) else {
+        let Some(rec) = next_record(reader, buf, conn, stop) else {
             return Read::Close;
         };
         match rec.ty {
             fcgi::PARAMS => {
                 if rec.content.is_empty() {
-                    return read_stdin(reader, buf, conn, req);
+                    return read_stdin(reader, buf, conn, req, stop);
                 }
                 match fcgi::parse_nvpair(&rec.content) {
                     Ok(kv) => req.params.extend(kv),
@@ -349,9 +419,10 @@ fn read_stdin(
     buf: &mut [u8],
     conn: &mut Conn,
     mut req: FpmRequest,
+    stop: &AtomicBool,
 ) -> Read {
     loop {
-        let Some(rec) = next_record(reader, buf, conn) else {
+        let Some(rec) = next_record(reader, buf, conn, stop) else {
             return Read::Close;
         };
         match rec.ty {
@@ -501,6 +572,7 @@ pub struct WorkerState {
     pub reader: fcgi::Reader,
     pub buf: Vec<u8>,
     pub requests: u64,
+    score: Arc<Mutex<WorkerScore>>,
     /// `-d` from the command line, applied once when the `Vm` is built
     pub ini: Vec<(String, String)>,
 }
@@ -512,8 +584,62 @@ impl WorkerState {
             reader: fcgi::Reader::default(),
             buf: vec![0u8; 65536],
             requests: 0,
+            score: Arc::new(Mutex::new(WorkerScore {
+                started: super::now(),
+                ..WorkerScore::default()
+            })),
             ini,
         }
+    }
+
+    pub fn register_score(&self, pool: &Pool) {
+        let mut rows = pool.counters.worker_scores.lock().unwrap();
+        rows.retain(|row| row.strong_count() != 0);
+        rows.push(Arc::downgrade(&self.score));
+    }
+
+    fn start_score(
+        &self,
+        req: &FpmRequest,
+        resolved: &ResolvedRequest,
+        server: &ServerRequest,
+        uri: &[u8],
+    ) {
+        let mut score = self.score.lock().unwrap();
+        score.requests = self.requests;
+        score.active = Some(Instant::now());
+        score.cpu_started = thread_cpu_micros();
+        score.method = req.param(b"REQUEST_METHOD").unwrap_or(b"-").to_vec();
+        score.uri = uri.to_vec();
+        score.query = server.query_string.clone();
+        score.content_length = req
+            .param_str(b"CONTENT_LENGTH")
+            .and_then(|length| length.parse().ok())
+            .unwrap_or(0);
+        score.user = server.auth_user.as_deref().unwrap_or(b"-").to_vec();
+        score.script = resolved
+            .script_path
+            .as_deref()
+            .unwrap_or("-")
+            .as_bytes()
+            .to_vec();
+    }
+
+    fn end_score(&self, pool: &Pool, memory: usize) {
+        let mut score = self.score.lock().unwrap();
+        if let Some(started) = score.active.take() {
+            score.duration = started.elapsed().as_micros() as i64;
+            let cpu = thread_cpu_micros().saturating_sub(score.cpu_started);
+            score.cpu = if score.duration > 0 {
+                cpu as f64 * 100.0 / score.duration as f64
+            } else {
+                0.0
+            };
+        }
+        score.memory = memory as i64;
+        pool.counters
+            .request_memory_peak
+            .fetch_max(score.memory, Ordering::Relaxed);
     }
 }
 
@@ -523,45 +649,216 @@ impl Default for WorkerState {
     }
 }
 
-/// `fpm_get_status()`'s fields, snapshotted when the request starts.
+#[derive(Clone, Default)]
+pub struct WorkerScore {
+    pub started: i64,
+    pub requests: u64,
+    pub active: Option<Instant>,
+    pub duration: i64,
+    pub cpu_started: u64,
+    pub cpu: f64,
+    pub memory: i64,
+    pub method: Vec<u8>,
+    pub uri: Vec<u8>,
+    pub query: Vec<u8>,
+    pub content_length: i64,
+    pub user: Vec<u8>,
+    pub script: Vec<u8>,
+}
+
+fn thread_cpu_micros() -> u64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // This clock reports CPU used by the calling worker thread only.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } == 0 {
+        time.tv_sec as u64 * 1_000_000 + time.tv_nsec as u64 / 1_000
+    } else {
+        0
+    }
+}
+
+/// The FPM worker scoreboard at request startup.
 fn status_fields(pool: &Pool, cfg: &PoolConfig) -> Vec<(String, php_engine::zval::Zval)> {
+    use php_engine::array::{Key, ZArray};
     use php_engine::zval::{ZStr, Zval};
     let s = pool.status();
-    let start = pool.started;
-    let mut v: Vec<(String, Zval)> = Vec::new();
-    let mut push = |k: &str, x: Zval| v.push((k.to_string(), x));
-    push("pool", Zval::Str(ZStr::from(cfg.name.as_str())));
-    push(
-        "process manager",
-        Zval::Str(ZStr::from(cfg.pm.map(|p| p.name()).unwrap_or("static"))),
-    );
-    // `full` in the reference lists the process table; the worker cannot see
-    // the other threads, so it reports the pool-wide `processes` count only
-    push("start time", Zval::Long(start));
-    push("start since", Zval::Long(super::now() - start));
-    push("accepted conn", Zval::Long(s.accepted as i64));
-    push("listen queue", Zval::Long(s.listen_queue));
-    push("max listen queue", Zval::Long(s.max_listen_queue));
-    push(
-        "listen queue len",
-        Zval::Long(if cfg.listen_backlog < 0 {
-            511
+    let now = super::now();
+    let mut fields = vec![
+        ("pool", Zval::str(cfg.name.as_str())),
+        (
+            "process-manager",
+            Zval::str(cfg.pm.map(|p| p.name()).unwrap_or("static")),
+        ),
+        ("start-time", Zval::Long(pool.started)),
+        ("start-since", Zval::Long(now - pool.started)),
+        ("accepted-conn", Zval::Long(s.accepted as i64)),
+        ("listen-queue", Zval::Long(s.listen_queue)),
+        ("max-listen-queue", Zval::Long(s.max_listen_queue)),
+        (
+            "listen-queue-len",
+            // `scoreboard->lq_len` from `fpm_socket_get_listening_queue`, not
+            // the configured listen.backlog (macOS reports 0).
+            Zval::Long(super::specials::listen_queue_len(pool)),
+        ),
+        ("idle-processes", Zval::Long(s.idle)),
+        ("active-processes", Zval::Long(s.active)),
+        ("total-processes", Zval::Long(s.idle + s.active)),
+        ("max-active-processes", Zval::Long(s.max_active)),
+        ("max-children-reached", Zval::Long(s.max_children_reached)),
+        ("slow-requests", Zval::Long(s.slow_requests)),
+        (
+            "memory-peak",
+            Zval::Long(pool.counters.request_memory_peak.load(Ordering::Relaxed)),
+        ),
+    ];
+    let scores = {
+        let _metadata = php_engine::mem::pause();
+        let rows = pool.counters.worker_scores.lock().unwrap();
+        rows.iter()
+            .filter_map(Weak::upgrade)
+            .map(|row| row.lock().unwrap().clone())
+            .collect::<Vec<_>>()
+    };
+    let mut procs = ZArray::new();
+    for row in &scores {
+        let active = row.active.is_some();
+        let duration = row
+            .active
+            .map_or(row.duration, |start| start.elapsed().as_micros() as i64);
+        let text = |bytes: &[u8], default: &[u8]| {
+            Zval::Str(ZStr::from_slice(if bytes.is_empty() {
+                default
+            } else {
+                bytes
+            }))
+        };
+        let mut proc = ZArray::new();
+        for (key, value) in [
+            ("pid", Zval::Long(std::process::id() as i64)),
+            ("state", Zval::str(if active { "Running" } else { "Idle" })),
+            ("start-time", Zval::Long(row.started)),
+            ("start-since", Zval::Long(now - row.started)),
+            ("requests", Zval::Long(row.requests as i64)),
+            ("request-duration", Zval::Long(duration)),
+            ("request-method", text(&row.method, b"-")),
+            ("request-uri", text(&row.uri, b"")),
+            ("query-string", text(&row.query, b"")),
+            ("request-length", Zval::Long(row.content_length)),
+            ("user", text(&row.user, b"-")),
+            ("script", text(&row.script, b"-")),
+            (
+                "last-request-cpu",
+                Zval::Double(if active { 0.0 } else { row.cpu }),
+            ),
+            (
+                "last-request-memory",
+                Zval::Long(if active { 0 } else { row.memory }),
+            ),
+        ] {
+            proc.set(Key::from(key), value);
+        }
+        procs.push(Zval::arr(proc));
+    }
+    fields.push(("procs", Zval::arr(procs)));
+    fields
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect()
+}
+
+/// `fcgi_set_allowed_clients` + `fcgi_is_allowed`. Logged on the first
+/// connection so the lines follow "ready to handle connections".
+fn client_allowed(pool: &Pool, conn: &Conn) -> bool {
+    let Some(list) = pool.cfg().listen_allowed_clients.clone() else {
+        return true;
+    };
+    if list.is_empty() {
+        return true;
+    }
+    let Conn::Tcp(_, ip) = conn else {
+        return true;
+    };
+    let mut valid = Vec::new();
+    let mut lines = Vec::new();
+    for tok in list.split(',') {
+        let tok = tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.parse::<std::net::IpAddr>().is_ok() {
+            valid.push(tok.to_string());
         } else {
-            cfg.listen_backlog
-        }),
-    );
-    push("idle processes", Zval::Long(s.idle));
-    push("active processes", Zval::Long(s.active));
-    push("total processes", Zval::Long(s.idle + s.active));
-    push("max active processes", Zval::Long(s.max_active));
-    push("max children reached", Zval::Long(s.max_children_reached));
-    push("slow requests", Zval::Long(s.slow_requests));
-    v
+            lines.push(format!(
+                "ERROR: Wrong IP address '{tok}' in listen.allowed_clients\n"
+            ));
+        }
+    }
+    if !valid.is_empty() && valid.iter().any(|v| v == ip) {
+        return true;
+    }
+    if valid.is_empty() {
+        lines.push("ERROR: There are no allowed addresses\n".to_string());
+    }
+    lines.push(format!(
+        "ERROR: Connection disallowed: IP address '{ip}' has been dropped.\n"
+    ));
+    // The child logs these through zlog, and `catch_workers_output` decorates
+    // them (`expectLogLine` matches the quoted worker line).
+    let cfg = pool.cfg();
+    let data = lines.concat().into_bytes();
+    if cfg.catch_workers_output {
+        super::worker_log::emit(pool, &cfg, false, &data, false);
+    } else {
+        for line in lines {
+            let line = line.trim_end();
+            let line = line.strip_prefix("ERROR: ").unwrap_or(line);
+            pool.shared.log.error(line);
+        }
+    }
+    false
+}
+
+/// `PHP_VALUE` / `PHP_ADMIN_VALUE` request parameters (`fpm_main.c`).
+fn apply_fastcgi_ini(vm: &mut php_engine::Vm, req: &FpmRequest) {
+    apply_fastcgi_ini_block(vm, req.param(b"PHP_VALUE"), false);
+    apply_fastcgi_ini_block(vm, req.param(b"PHP_ADMIN_VALUE"), true);
+}
+
+fn apply_fastcgi_ini_block(vm: &mut php_engine::Vm, raw: Option<&[u8]>, admin: bool) {
+    let Some(raw) = raw else {
+        return;
+    };
+    vm.ini_docref_shutdown = true;
+    for line in String::from_utf8_lossy(raw).split(['\n', '\r']) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        php_engine::builtins::errfuncs::startup_ini(vm, k.trim(), v.trim());
+        if admin {
+            vm.ini_system
+                .insert(php_engine::zval::ZStr::from(k.trim().to_ascii_lowercase()));
+        }
+    }
+    vm.ini_docref_shutdown = false;
 }
 
 /// Serve one connection to completion. Returns false when it must be closed.
-pub fn serve_connection(pool: &Pool, st: &mut WorkerState, conn: &mut Conn) -> bool {
-    let req = match read_request(&mut st.reader, &mut st.buf, conn) {
+pub fn serve_connection(
+    pool: &Pool,
+    st: &mut WorkerState,
+    conn: &mut Conn,
+    stop: &AtomicBool,
+) -> bool {
+    if !client_allowed(pool, conn) {
+        return false;
+    }
+    let req = match read_request(&mut st.reader, &mut st.buf, conn, stop) {
         Read::Request(r) => r,
         Read::Close => {
             pool.shared.log.debug("client closed before a request");
@@ -603,12 +900,14 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     let cfg = pool.cfg();
     // request startup installs the worker's stdout/stderr pipe (the master
     // reads it and logs what the child wrote)
+    let pipe_stdout = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let pipe_stderr = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let pipe_external = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let pipe_flush = std::rc::Rc::new(std::cell::Cell::new(false));
     vm.fpm_pipe = Some(php_engine::vm::FpmPipe {
         fd: conn.fd(),
         log_limit: pool.shared.log.limit().max(0) as usize,
+        stdout: pipe_stdout.clone(),
         stderr: pipe_stderr.clone(),
         external: pipe_external.clone(),
         flush: pipe_flush.clone(),
@@ -625,8 +924,24 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
     vm.headers_sent = false;
     vm.sapi_finished = false;
     vm.sapi_finished_output = None;
-    vm.fpm_status = Some(status_fields(pool, &cfg));
-    vm.server_request = Some(request_info(pool, &req));
+    let resolved = init_request_info(pool, &req);
+    let server = request_info(pool, &req, &resolved);
+    let uri = resolved
+        .params
+        .iter()
+        .rev()
+        .find(|(key, _)| key == b"SCRIPT_NAME")
+        .map(|(_, value)| value.as_slice());
+    let uri = if cfg_fix_pathinfo(pool) {
+        uri
+    } else {
+        req.param(b"PATH_INFO").or(uri)
+    };
+    let uri = uri
+        .or_else(|| req.param(b"SCRIPT_NAME"))
+        .unwrap_or_default();
+    st.start_score(&req, &resolved, &server, uri);
+    vm.server_request = Some(server);
     // `php_request_startup` (main.c:1924): `expose_php` adds the version header
     if vm.ini_on(b"expose_php") {
         vm.headers.push(
@@ -638,6 +953,9 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
         );
     }
     super::apply_request_ini(vm, &st.ini, &cfg);
+    // `init_request_info` applies PHP_VALUE before request startup, while the
+    // previous request's shutdown flag is still set.
+    apply_fastcgi_ini(vm, &req);
     vm.capture_output();
     php_engine::Vm::capture_stderr();
     // `php_request_startup`: this worker leaves the idle set (the reference's
@@ -657,6 +975,8 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
         }
     }
 
+    vm.fpm_status = Some(status_fields(pool, &cfg));
+
     if let Some(special) = super::specials::handle(pool, &cfg, &req) {
         // `fpm_status_handle_request` sends its headers directly and skips
         // the script, but the request still ends: same bookkeeping, no VM
@@ -665,6 +985,7 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
         resp.send_headers();
         resp.write(&special.body);
         resp.end();
+        st.end_score(pool, 0);
         finish_request(pool, &cfg, &req, 200, started);
         end_request(conn, &req, 0);
         return;
@@ -677,8 +998,11 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
         // `fpm_main.c`: no path_translated is a 404 before the extension check
         Script::NotFound
     } else {
-        resolve_script(pool, &cfg, &req)
+        resolve_script(pool, &cfg, &resolved)
     };
+    // Body for script-lookup failures must wait until after headers — writing
+    // through `resp` here would put STDOUT body bytes ahead of the Status line.
+    let mut early_body: Option<&'static [u8]> = None;
     let status = match path {
         Script::Special => unreachable!("handled above"),
         Script::Found(p) => vm.run_main_in_request(&p),
@@ -688,21 +1012,35 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
                 p
             ));
             vm.response_code = 404;
-            resp.write(b"No input file specified.\n");
+            early_body = Some(b"No input file specified.\n");
             0
         }
         Script::Denied => {
             vm.response_code = 403;
-            resp.write(b"Access denied.\n");
+            early_body = Some(b"Access denied.\n");
             0
         }
         Script::NotFound => {
+            // `fpm_main.c`: zlog(ZLOG_DEBUG, "Primary script unknown") — the
+            // external logger still forwards that text on FCGI_STDERR, which
+            // bug69625 asserts via expectError().
+            resp.write_record(fcgi::STDERR, b"Primary script unknown");
+            resp.flush_record();
             vm.response_code = 404;
-            resp.write(b"File not found.\n");
+            early_body = Some(b"File not found.\n");
             0
         }
     };
 
+    // `fpm_main.c` applies `fastcgi.error_header` before
+    // `php_request_shutdown` flushes the output buffer and sends headers.
+    if vm.exit_status == 255 && !vm.headers_sent {
+        if let Some(h) = vm.ini.get(b"fastcgi.error_header".as_slice()).cloned() {
+            if !h.is_empty() {
+                vm.header_op(h.as_bytes());
+            }
+        }
+    }
     // request shutdown: ob handlers, shutdown functions, the final flush
     vm.shutdown();
     let status = if status == 0 { vm.exit_status } else { status };
@@ -717,35 +1055,44 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
         let body = vm.take_output();
         build_headers(vm, &mut resp);
         resp.send_headers();
-        resp.write(&body);
+        if let Some(b) = early_body {
+            resp.write(b);
+        } else {
+            resp.write(&body);
+        }
     }
     resp.end();
 
-    // What zlog wrote during the request (the child's log lines) also went to
-    // the worker's stderr pipe; the master's reader is what logs it.
+    // What the script wrote to `php://stderr` and what zlog wrote during the
+    // request (the child's log lines) also went to the worker's stderr pipe;
+    // the master's reader is what logs it. The engine captures those bytes on
+    // the request's thread (`stderr_write`), so merge them into the pipe data
+    // the decorator reads — `error_log()` already pushed its FCGI_STDERR copy
+    // separately, so only the child-pipe copy belongs here.
     let zlog_lines = php_engine::Vm::take_stderr();
-    let flush_requested = pipe_flush.get();
-    if !zlog_lines.is_empty() {
-        // The external logger already forwarded these lines to FCGI_STDERR,
-        // and the pipe reader only re-frames what it receives; a CLI build's
-        // plain log line has no pipe reader in front of it, so drop it here
-        // when the pool does not catch worker output.
-        let _ = zlog_lines;
+    let _flush_requested = pipe_flush.get();
+    // `fpm_stdio_flush_child` always writes the flush marker to the child's
+    // stderr after the request, which closes the open stderr line.
+    let stdout_data = std::mem::take(&mut *pipe_stdout.borrow_mut());
+    let mut stderr_data = std::mem::take(&mut *pipe_stderr.borrow_mut());
+    stderr_data.extend_from_slice(&zlog_lines);
+    if cfg.catch_workers_output {
+        stderr_data.extend_from_slice(b"\0fscf\0");
     }
-    // `fpm_stdio_flush_child` runs after the script; `fastcgi_finish_request`
-    // marks its own flush earlier
-    let mut pipe_data = std::mem::take(&mut *pipe_stderr.borrow_mut());
-    // The marker only exists on the pipe the master reads, which a pool has
-    // only with `catch_workers_output` (fpm_stdio_prepare_pipes)
-    if cfg.catch_workers_output && (vm.sapi_finished || flush_requested) {
-        pipe_data.extend_from_slice(b"\0fscf\0");
-    }
-    // the master turns the pipe bytes into log lines (or drops them)
-    if !pipe_data.is_empty() {
-        if cfg.catch_workers_output {
-            super::worker_log::emit(pool, &cfg, false, &pipe_data, true);
-        } else {
-            std::io::stderr().write_all(&pipe_data).ok();
+    // stdout is read first when it was written first; switching to stderr
+    // finishes the stdout line without the pipe-closed suffix
+    if cfg.catch_workers_output {
+        if !stdout_data.is_empty() {
+            super::worker_log::emit(pool, &cfg, true, &stdout_data, stderr_data.is_empty());
+        }
+        if !stderr_data.is_empty() {
+            super::worker_log::emit(pool, &cfg, false, &stderr_data, true);
+        }
+    } else {
+        let mut both = stdout_data;
+        both.extend_from_slice(&stderr_data);
+        if !both.is_empty() {
+            std::io::stderr().write_all(&both).ok();
         }
     }
     // FCGI_STDERR: zlog's external logger (error_log and friends)
@@ -758,8 +1105,7 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
         resp.write_record(fcgi::STDERR, &fcgi_err);
         resp.flush_record();
     }
-    let took = super::now() - started;
-    write_access_log(pool, &cfg, &req, vm.response_code, took);
+    st.end_score(pool, php_engine::mem::peak_real_usage());
     finish_request(pool, &cfg, &req, vm.response_code, started);
     st.pipe = vm.fpm_pipe.take();
     drop(executor);
@@ -796,13 +1142,19 @@ fn build_headers(vm: &mut php_engine::Vm, resp: &mut Response) {
     if code != 200 || vm.status_line.is_some() {
         match &vm.status_line {
             Some(line) => {
-                // `Status:%s` when the line is an HTTP/ status line
+                // `Status:%s` when the line is an HTTP/ status line.
+                // `sapi_cgi_send_headers` formats into a 1024-byte buffer via
+                // `slprintf`, so the emitted Status line is at most 1023 bytes
+                // (bug #80849 truncates a long reason phrase).
                 if line.len() > 5
                     && line[..5].eq_ignore_ascii_case(b"HTTP/")
                     && let Some(sp) = line.iter().position(|&c| c == b' ')
                 {
                     let mut l = b"Status:".to_vec();
                     l.extend_from_slice(&line[sp..]);
+                    if l.len() > 1023 {
+                        l.truncate(1023);
+                    }
                     resp.push_header(&l);
                 }
             }
@@ -836,7 +1188,7 @@ fn end_request(conn: &mut Conn, req: &FpmRequest, status: i32) {
 
 /// `init_request_info`: SCRIPT_FILENAME/PATH_INFO/PATH_TRANSLATED and every
 /// param as a `$_SERVER` entry.
-fn request_info(pool: &Pool, req: &FpmRequest) -> ServerRequest {
+fn request_info(pool: &Pool, req: &FpmRequest, fixed: &ResolvedRequest) -> ServerRequest {
     let mut server: Vec<(Vec<u8>, Vec<u8>)> = req.params.clone();
     let now = super::now();
     push_server(&mut server, b"REQUEST_TIME", now.to_string().as_bytes());
@@ -851,14 +1203,14 @@ fn request_info(pool: &Pool, req: &FpmRequest) -> ServerRequest {
     }
     // `init_request_info` runs before the request starts, so the params it
     // rewrites (Oracle ORIG_*/SCRIPT_NAME/PATH_INFO) are what $_SERVER sees
-    let fixed = init_request_info(pool, req);
-    for (k, v) in &fixed {
+    for (k, v) in &fixed.params {
         push_server(&mut server, k, v);
     }
     // `sapi_cgi_register_variables` (fpm_main.c:559): PHP_SELF is
     // SG(request_info).request_uri + PATH_INFO. The URI is a settled
     // SCRIPT_NAME, not the REQUEST_URI param the client sent.
     let settled_uri = fixed
+        .params
         .iter()
         .rev()
         .find(|(k, _)| k == b"SCRIPT_NAME")
@@ -875,14 +1227,21 @@ fn request_info(pool: &Pool, req: &FpmRequest) -> ServerRequest {
     // `sapi_cgi_register_variables`: with fix_pathinfo PHP_SELF is request_uri
     // + PATH_INFO, otherwise request_uri alone (which is PATH_INFO's value in
     // that mode, so PHP_SELF is the path info the server sent)
-    let mut php_self = settled_uri;
-    if cfg_fix_pathinfo(pool) {
-        php_self.extend_from_slice(&path_info);
-    }
+    let php_self = if cfg_fix_pathinfo(pool) {
+        let mut uri = settled_uri;
+        uri.extend_from_slice(&path_info);
+        uri
+    } else if let Some(path_info) = req.param(b"PATH_INFO") {
+        path_info.to_vec()
+    } else {
+        settled_uri
+    };
     push_server(&mut server, b"PHP_SELF", &php_self);
+    // Zend's fcgi_hash_set prepends each PARAM onto `h->list`, so
+    // `fcgi_loadenv` / `getallheaders` walk params in reverse arrival order.
     let mut headers = Vec::new();
     let mut original = Vec::new();
-    for (k, v) in &req.params {
+    for (k, v) in req.params.iter().rev() {
         let name = header_name(k);
         if let Some(name) = name
             && !headers
@@ -901,11 +1260,29 @@ fn request_info(pool: &Pool, req: &FpmRequest) -> ServerRequest {
         headers,
         headers_original_case: original,
         query_string: req.param(b"QUERY_STRING").unwrap_or_default().to_vec(),
-        body: req.body.clone(),
+        // `sapi_cgi_read_post` reads at most `CONTENT_LENGTH` bytes. A missing
+        // or zero length leaves `php://input` empty even when the FastCGI
+        // stdin records carried bytes.
+        body: limited_body(req),
         auth_user,
         auth_password,
         auth_digest,
     }
+}
+
+/// Bytes `php://input` can see: `min(CONTENT_LENGTH, stdin)`, or nothing
+/// when the parameter is missing or not a positive integer (`fpm_main.c`).
+fn limited_body(req: &FpmRequest) -> Vec<u8> {
+    let n = req
+        .param(b"CONTENT_LENGTH")
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    if n <= 0 {
+        return Vec::new();
+    }
+    let n = n as usize;
+    req.body.get(..n).unwrap_or(&req.body).to_vec()
 }
 
 /// `init_request_info`'s rewrites (sapi/fpm/fpm/fpm_main.c:967): the Apache
@@ -914,19 +1291,30 @@ fn request_info(pool: &Pool, req: &FpmRequest) -> ServerRequest {
 /// SCRIPT_FILENAME that does not exist is walked back to the first regular
 /// file, which becomes SCRIPT_FILENAME while the rest becomes PATH_INFO.
 ///
-/// Returns the params that changed or were added, in the order the reference
-/// would have set them; `[[script]]` is the resulting script path.
-fn init_request_info(pool: &Pool, req: &FpmRequest) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+/// The executable path and CGI variables can differ when cgi.discard_path is off.
+#[derive(Default)]
+struct ResolvedRequest {
+    params: Vec<(Vec<u8>, Vec<u8>)>,
+    script_path: Option<String>,
+}
+
+fn init_request_info(pool: &Pool, req: &FpmRequest) -> ResolvedRequest {
+    let mut out = Vec::new();
     let mut set = |k: &[u8], v: &[u8]| out.push((k.to_vec(), v.to_vec()));
-    let Some(sf) = req.param(b"SCRIPT_FILENAME") else {
-        return out;
+    let script_filename = req.param(b"SCRIPT_FILENAME");
+    let path_translated = req.param(b"PATH_TRANSLATED");
+    let Some(sf) = script_filename.or(path_translated) else {
+        return ResolvedRequest::default();
     };
     let mut script = String::from_utf8_lossy(sf).into_owned();
     let mut apache = false;
-    let mut decoded_for_stat: Option<String> = None;
     for prefix in ["proxy:fcgi://", "proxy:balancer://"] {
-        if script.len() >= prefix.len() && script[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if script_filename.is_some()
+            && script
+                .as_bytes()
+                .get(..prefix.len())
+                .is_some_and(|part| part.eq_ignore_ascii_case(prefix.as_bytes()))
+        {
             let rest = &script[prefix.len()..];
             if let Some(p) = rest.find('/') {
                 script = rest[p..].to_string();
@@ -938,127 +1326,122 @@ fn init_request_info(pool: &Pool, req: &FpmRequest) -> Vec<(Vec<u8>, Vec<u8>)> {
             break;
         }
     }
+    // `fastcgi.script_path_encoded` defaults to 1: the path stays
+    // percent-encoded for the stat (the file may literally be named with
+    // `%2B`). Only the off setting decodes the whole SCRIPT_FILENAME.
+    // PATH_INFO is decoded later, and only the extra path.
     if apache && !cfg_fcgi_script_path_encoded(pool) {
         script = String::from_utf8_lossy(&php_engine::builtins::string::url_decode(
             script.as_bytes(),
             false,
         ))
         .into_owned();
-    } else if apache && cfg_fcgi_script_path_encoded(pool) && script.contains('%') {
-        // `fastcgi.script_path_encoded` defaults to 1: the path stays
-        // percent-encoded, but the filesystem lookup needs the decoded bytes
-        // (PHP's own stream layer decodes the wrapper path; here the stat is
-        // done by hand), while SCRIPT_FILENAME keeps what the client sent
-        decoded_for_stat = Some(
-            String::from_utf8_lossy(&php_engine::builtins::string::url_decode(
-                script.as_bytes(),
-                false,
-            ))
-            .into_owned(),
-        );
     }
     if !cfg_fix_pathinfo(pool) {
-        // `fpm_main.c`'s pre-4.3 branch: the params are used as the server
-        // sent them, except PATH_TRANSLATED, which comes from
-        // SCRIPT_FILENAME and the PATH_INFO the server sent when it is
-        // absent. PHP_SELF is then PATH_INFO or SCRIPT_NAME alone.
-        if req.param(b"PATH_TRANSLATED").is_none()
-            && let Some(pi) = req.param(b"PATH_INFO")
-        {
-            let mut t = req
-                .param(b"SCRIPT_FILENAME")
-                .map(<[u8]>::to_vec)
-                .unwrap_or_default();
-            t.extend_from_slice(pi);
-            set(b"PATH_TRANSLATED", &t);
+        // The legacy CGI branch chooses the executable independently of
+        // the environment. Apache's proxy normalization is already visible.
+        if apache {
+            set(b"SCRIPT_FILENAME", script.as_bytes());
         }
-        // `SG(request_info).request_uri` is PATH_INFO, or SCRIPT_NAME when
-        // the server sent none; PHP_SELF is that value alone
-        match req.param(b"PATH_INFO") {
-            Some(pi) => set(b"REQUEST_URI", pi),
-            None => {
-                if let Some(sn) = req.param(b"SCRIPT_NAME") {
-                    set(b"REQUEST_URI", sn);
-                }
-            }
+        let script_path = if !config_bool(pool, "cgi.discard_path", false) {
+            path_translated.map(|value| String::from_utf8_lossy(value).into_owned())
+        } else {
+            None
         }
-        return out;
+        .unwrap_or(script);
+        return ResolvedRequest {
+            params: out,
+            script_path: valid_path(&script_path).then_some(script_path),
+        };
     }
     let orig_script_filename = script.clone();
     let orig_path_info = req.param(b"PATH_INFO").map(<[u8]>::to_vec);
     let orig_script_name = req.param(b"SCRIPT_NAME").map(<[u8]>::to_vec);
-    // is_valid_path / tsrm_realpath: a path with ".." or one that exists is
-    // used as is (the existence probe uses the decoded path, the value kept
-    // is the client's)
+    // is_valid_path / tsrm_realpath: a path with ".." is refused; one that
+    // exists is used as is. With `fastcgi.script_path_encoded` the stat is
+    // on the still-encoded path (a file may be named `foo%2B.php`).
     let (mut script_path, exists) = if valid_path(&script) {
-        let probe = decoded_for_stat.as_deref().unwrap_or(&script);
-        (script.clone(), std::fs::metadata(probe).is_ok())
+        (script.clone(), std::fs::metadata(&script).is_ok())
     } else {
         (script.clone(), false)
     };
-    let walk_path = decoded_for_stat
-        .clone()
-        .unwrap_or_else(|| script_path.clone());
     let mut path_info: Option<String> = None;
-    let mut new_path_info: Option<Vec<u8>> = None;
     if !exists || script_path.ends_with('/') {
         // walk back to the first regular file
-        let mut pt = walk_path.clone();
+        let mut pt = script_path.clone();
         let mut found = false;
         loop {
             let Some(i) = pt.rfind('/') else { break };
             pt.truncate(i);
+            if pt.is_empty() {
+                break;
+            }
             if std::fs::metadata(&pt).map(|m| m.is_file()).unwrap_or(false) {
                 let slen = script_path.len() - pt.len();
+                let raw = script_path[pt.len()..].to_string();
                 if apache {
-                    // with the proxy prefix PATH_INFO need not exist, and it
-                    // is the part of SCRIPT_FILENAME after the script
-                    let raw = script_path[pt.len()..].to_string();
-                    let decoded_raw = String::from_utf8_lossy(
-                        &php_engine::builtins::string::url_decode(raw.as_bytes(), false),
-                    )
-                    .into_owned();
-                    let pi = decoded_raw.clone();
-                    if !pi.is_empty() && orig_path_info.as_deref() != Some(pi.as_bytes()) {
+                    // PATH_INFO is the part of SCRIPT_FILENAME after the
+                    // script. It is decoded only when it still contains `%`
+                    // and `fastcgi.script_path_encoded` is on. SCRIPT_NAME is
+                    // stripped by the raw suffix or, failing that, the
+                    // decoded one (bug #74129, GH-12996).
+                    let differs = slen != 0 && orig_path_info.as_deref() != Some(raw.as_bytes());
+                    if differs {
                         let decoded = if cfg_fcgi_script_path_encoded(pool) && raw.contains('%') {
-                            decoded_raw.clone().into_bytes()
+                            Some(php_engine::builtins::string::url_decode(
+                                raw.as_bytes(),
+                                false,
+                            ))
                         } else {
-                            raw.as_bytes().to_vec()
+                            None
                         };
-                        new_path_info = Some(decoded);
-                        path_info = Some(pi);
+                        if orig_path_info.is_none()
+                            && let Some(sn) = &orig_script_name
+                        {
+                            let mut cut = None;
+                            if sn.len() > slen && sn.ends_with(raw.as_bytes()) {
+                                cut = Some(sn.len() - slen);
+                            } else if let Some(dec) = &decoded
+                                && sn.len() > dec.len()
+                                && sn.ends_with(dec.as_slice())
+                            {
+                                cut = Some(sn.len() - dec.len());
+                            }
+                            if let Some(cut) = cut {
+                                set(b"ORIG_SCRIPT_NAME", sn);
+                                set(b"SCRIPT_NAME", &sn[..cut]);
+                            }
+                        } else if let Some(op) = &orig_path_info {
+                            // the temporary NUL lands in SCRIPT_FILENAME, so
+                            // SCRIPT_NAME becomes the original PATH_INFO
+                            set(b"ORIG_PATH_INFO", op);
+                            if orig_script_name.as_deref() != Some(op.as_slice()) {
+                                if let Some(sn) = &orig_script_name {
+                                    set(b"ORIG_SCRIPT_NAME", sn);
+                                }
+                                set(b"SCRIPT_NAME", op);
+                            }
+                        }
+                        let published = decoded.unwrap_or_else(|| raw.as_bytes().to_vec());
+                        path_info = Some(String::from_utf8_lossy(&published).into_owned());
+                        set(b"PATH_INFO", &published);
                     }
                 } else if let Some(op) = &orig_path_info
                     && op.len() > slen
                 {
+                    // non-Apache: PATH_INFO's tail is the extra path, and
+                    // zeroing its first byte makes SCRIPT_NAME the prefix
+                    // (balancer-real's empty SCRIPT_NAME becomes the file path)
                     let pi = &op[op.len() - slen..];
-                    if orig_path_info.as_deref() != Some(pi) {
-                        new_path_info = Some(pi.to_vec());
-                        path_info = Some(String::from_utf8_lossy(pi).into_owned());
-                    }
-                }
-                if let Some(pi) = &new_path_info {
-                    // ORIG_PATH_INFO, then SCRIPT_NAME trimmed of PATH_INFO
-                    if let Some(op) = &orig_path_info {
-                        set(b"ORIG_PATH_INFO", op);
+                    let prefix = &op[..op.len() - slen];
+                    set(b"ORIG_PATH_INFO", op);
+                    if orig_script_name.as_deref() != Some(prefix) {
                         if let Some(sn) = &orig_script_name {
-                            if sn.ends_with(pi.as_slice()) && sn.len() > pi.len() {
-                                if orig_script_name.as_deref() != Some(sn.as_slice()) {
-                                    set(b"ORIG_SCRIPT_NAME", sn);
-                                }
-                                let cut = sn.len() - pi.len();
-                                set(b"SCRIPT_NAME", &sn[..cut]);
-                            } else {
-                                set(b"SCRIPT_NAME", sn);
-                            }
-                        }
-                    } else if apache && let Some(sn) = &orig_script_name {
-                        // Apache cannot set PATH_INFO; it is inside SCRIPT_NAME
-                        if sn.len() > slen && sn.ends_with(pi.as_slice()) {
                             set(b"ORIG_SCRIPT_NAME", sn);
-                            set(b"SCRIPT_NAME", &sn[..sn.len() - slen]);
                         }
+                        set(b"SCRIPT_NAME", prefix);
                     }
+                    path_info = Some(String::from_utf8_lossy(pi).into_owned());
                     set(b"PATH_INFO", pi);
                 }
                 if orig_script_filename != pt {
@@ -1071,7 +1454,10 @@ fn init_request_info(pool: &Pool, req: &FpmRequest) -> Vec<(Vec<u8>, Vec<u8>)> {
         }
         if !found {
             set(b"ORIG_SCRIPT_FILENAME", orig_script_filename.as_bytes());
-            return out;
+            return ResolvedRequest {
+                params: out,
+                script_path: None,
+            };
         }
     }
     // `init_request_info` always republishes SCRIPT_FILENAME (the file it
@@ -1100,7 +1486,10 @@ fn init_request_info(pool: &Pool, req: &FpmRequest) -> Vec<(Vec<u8>, Vec<u8>)> {
         }
         set(b"PATH_TRANSLATED", &t);
     }
-    out
+    ResolvedRequest {
+        params: out,
+        script_path: valid_path(&script_path).then_some(script_path),
+    }
 }
 
 fn cfg_fix_pathinfo(pool: &Pool) -> bool {
@@ -1238,15 +1627,13 @@ pub fn has_script_name(req: &FpmRequest) -> bool {
 /// `fpm_php_limit_extensions`.
 /// `fpm_php_limit_extensions` plus `php_fopen_primary_script`'s outcome, over
 /// the SCRIPT_FILENAME `init_request_info` already rewrote.
-fn resolve_script(pool: &Pool, cfg: &PoolConfig, req: &FpmRequest) -> Script {
-    let fixed = init_request_info(pool, req);
-    let sf = fixed
-        .iter()
-        .rev()
-        .find(|(k, _)| k == b"SCRIPT_FILENAME")
-        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
-        .or_else(|| req.param_str(b"SCRIPT_FILENAME"));
-    let Some(path) = sf.filter(|s| !s.is_empty()) else {
+fn resolve_script(pool: &Pool, cfg: &PoolConfig, request: &ResolvedRequest) -> Script {
+    let Some(path) = request
+        .script_path
+        .as_ref()
+        .filter(|path| !path.is_empty())
+        .cloned()
+    else {
         return Script::NotFound;
     };
     // `php_fopen_primary_script`'s own fallback, independent of
@@ -1306,7 +1693,8 @@ pub fn close_worker_pipe(pool: &Pool, pipe: Option<&php_engine::vm::FpmPipe>) {
     let Some(pipe) = pipe else {
         return;
     };
-    let mut data = std::mem::take(&mut *pipe.stderr.borrow_mut());
+    let mut data = std::mem::take(&mut *pipe.stdout.borrow_mut());
+    data.extend_from_slice(&std::mem::take(&mut *pipe.stderr.borrow_mut()));
     let zlog_lines = php_engine::Vm::take_stderr();
     data.extend_from_slice(&zlog_lines);
     let cfg = pool.cfg();
@@ -1326,20 +1714,70 @@ fn write_access_log(pool: &Pool, cfg: &PoolConfig, req: &FpmRequest, code: i64, 
     let Some(path) = &cfg.access_log else {
         return;
     };
+    if access_suppressed(cfg, req, code) {
+        return;
+    }
     let fmt = cfg
         .access_format
         .clone()
         .unwrap_or_else(|| "%R - %u %t \"%m %r\" %s".to_string());
     let line = super::access::format(&fmt, req, code, took);
-    let _ = pool;
+    // access log wrapping is off: a line that reaches `log_limit` keeps
+    // `limit - 1` bytes and the last three of those become `...`
+    let limit = pool.shared.log.limit().max(0) as usize;
+    let bytes = line.as_bytes();
+    let out = if limit > 3 && bytes.len() >= limit {
+        pool.shared.log.notice(
+            "the log buffer is over the configured limit. The access log request has been truncated.",
+        );
+        let mut t = bytes[..limit - 1].to_vec();
+        let n = t.len();
+        t[n - 3..].copy_from_slice(b"...");
+        t
+    } else {
+        bytes.to_vec()
+    };
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open(path)
     {
-        let _ = f.write_all(line.as_bytes());
+        let _ = f.write_all(&out);
         let _ = f.write_all(b"\n");
     }
+}
+
+/// `fpm_access_log_suppress`: exact `request_uri` match, and only for a
+/// successful GET/HEAD with an empty query string and no request body.
+fn access_suppressed(cfg: &PoolConfig, req: &FpmRequest, code: i64) -> bool {
+    if cfg.access_suppress_paths.is_empty() {
+        return false;
+    }
+    let query = req.param(b"QUERY_STRING").unwrap_or_default();
+    if !query.is_empty() {
+        return false;
+    }
+    let method = req.param(b"REQUEST_METHOD").unwrap_or_default();
+    if !method.eq_ignore_ascii_case(b"GET") && !method.eq_ignore_ascii_case(b"HEAD") {
+        return false;
+    }
+    if !(200..300).contains(&code) {
+        return false;
+    }
+    let clen = req
+        .param(b"CONTENT_LENGTH")
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    if clen > 0 {
+        return false;
+    }
+    let uri = req
+        .param(b"SCRIPT_NAME")
+        .unwrap_or_else(|| req.param(b"REQUEST_URI").unwrap_or_default());
+    cfg.access_suppress_paths
+        .iter()
+        .any(|p| p.as_bytes() == uri)
 }
 
 /// The shared state one pool's workers need.
@@ -1347,8 +1785,14 @@ pub struct Pool {
     pub config: PoolConfig,
     pub shared: Arc<Shared>,
     pub counters: Arc<Counters>,
+    /// `pm.status_listen`'s pool reports its parent's scoreboard (`wp->shared`).
+    pub parent_scoreboard: std::sync::Mutex<Option<Arc<Counters>>>,
+    /// Parent pool name and `pm` printed by that scoreboard's status page.
+    pub status_report: std::sync::Mutex<Option<(String, String)>>,
     pub started: i64,
     pub listener: Arc<Listener>,
+    /// Command-line `-d` values (`php_getopt`), applied in every worker.
+    pub cli_ini: Vec<(String, String)>,
     /// the configuration a `SIGUSR2` reload swapped in; consulted per request
     pub reloadable: std::sync::Mutex<PoolConfig>,
 }
@@ -1358,16 +1802,27 @@ pub struct Shared {
 }
 
 impl Pool {
+    /// The counters a status page should print. A `pm.status_listen` pool
+    /// shows its parent.
+    pub fn scoreboard(&self) -> Arc<Counters> {
+        self.parent_scoreboard
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| self.counters.clone())
+    }
+
     pub fn status(&self) -> PoolStatus {
+        let c = self.scoreboard();
         PoolStatus {
-            accepted: self.counters.accepted.load(Ordering::Relaxed),
-            max_listen_queue: self.counters.max_listen_queue.load(Ordering::Relaxed),
-            listen_queue: self.counters.listen_queue.load(Ordering::Relaxed),
-            max_active: self.counters.max_active.load(Ordering::Relaxed),
-            max_children_reached: self.counters.max_children_reached.load(Ordering::Relaxed),
-            slow_requests: self.counters.slow_requests.load(Ordering::Relaxed),
-            idle: self.counters.idle.load(Ordering::Relaxed),
-            active: self.counters.active.load(Ordering::Relaxed),
+            accepted: c.accepted.load(Ordering::Relaxed),
+            max_listen_queue: c.max_listen_queue.load(Ordering::Relaxed),
+            listen_queue: c.listen_queue.load(Ordering::Relaxed),
+            max_active: c.max_active.load(Ordering::Relaxed),
+            max_children_reached: c.max_children_reached.load(Ordering::Relaxed),
+            slow_requests: c.slow_requests.load(Ordering::Relaxed),
+            idle: c.idle.load(Ordering::Relaxed),
+            active: c.active.load(Ordering::Relaxed),
         }
     }
 
@@ -1416,9 +1871,22 @@ pub struct Counters {
     pub shutdown: AtomicBool,
     /// `memory peak`, in KB (the reference reports the child's RSS peak)
     pub rss_peak: AtomicI64,
+    request_memory_peak: AtomicI64,
+    worker_scores: Mutex<Vec<Weak<Mutex<WorkerScore>>>>,
     /// zlog lines the master is forwarding into the open requests'
     /// `FCGI_STDERR` (the reference's external logger mechanism)
     pub fpm_stderr: std::sync::Mutex<Vec<u8>>,
+}
+
+impl Counters {
+    /// The pool's worker scoreboard rows (the status page's process table).
+    pub fn scores(&self) -> Vec<WorkerScore> {
+        let rows = self.worker_scores.lock().unwrap();
+        rows.iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .map(|row| row.lock().unwrap().clone())
+            .collect()
+    }
 }
 
 impl Counters {

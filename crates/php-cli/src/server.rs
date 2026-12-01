@@ -58,45 +58,73 @@ impl Request {
     }
 }
 
-/// `normalize_vpath`: URL-decode, collapse slashes, drop `.`/`..` segments.
+/// `normalize_vpath` (`php_cli_server.c`): URL-decode, collapse slashes, and
+/// drop `.` / `..` in place. `..` removes the previous segment, not only a
+/// trailing slash.
 pub(crate) fn normalize_vpath(path: &[u8]) -> Vec<u8> {
-    let p = php_engine::builtins::string::url_decode(path, false);
-    let mut out: Vec<u8> = Vec::new();
-    // a leading run of slashes collapses to one
-    let mut i = if p.starts_with(b"/") {
-        let n = p.iter().take_while(|&&c| c == b'/').count();
-        out.push(b'/');
-        n
-    } else {
-        0
-    };
-    while i < p.len() {
-        let start = i;
-        while i < p.len() && p[i] != b'/' {
-            i += 1;
+    let mut buf = php_engine::builtins::string::url_decode(path, false);
+    let mut end = buf.len();
+    let mut p = 0usize;
+    if p < end && buf[p] == b'/' {
+        let mut n = p;
+        while n < end && buf[n] == b'/' {
+            n += 1;
         }
-        let seg = &p[start..i];
-        let slash_run = i;
-        while i < p.len() && p[i] == b'/' {
-            i += 1;
+        p += 1;
+        let rest = end - n;
+        buf.copy_within(n..end, p);
+        end = p + rest;
+    }
+    while p < end {
+        let mut n = p;
+        while n < end && buf[n] != b'/' {
+            n += 1;
         }
-        match seg {
-            b".." => {
-                // pop the last segment (the leading '/' survives)
-                let from = out.iter().rposition(|&c| c == b'/').unwrap_or(0);
-                out.truncate(if from == 0 { 1 } else { from });
-            }
-            b"." => {}
-            _ => {
-                out.extend_from_slice(seg);
-                // one slash between segments, and one at the end
-                if i < p.len() || slash_run < i || !p[slash_run..].is_empty() {
-                    out.push(b'/');
+        if n - p == 2 && buf[p] == b'.' && buf[p + 1] == b'.' {
+            if p > 0 {
+                p -= 1;
+                loop {
+                    if p == 0 {
+                        if buf[p] == b'/' {
+                            p += 1;
+                        }
+                        break;
+                    }
+                    p -= 1;
+                    if buf[p] == b'/' {
+                        p += 1;
+                        break;
+                    }
                 }
             }
+            while n < end && buf[n] == b'/' {
+                n += 1;
+            }
+            let rest = end - n;
+            buf.copy_within(n..end, p);
+            end = p + rest;
+        } else if n - p == 1 && buf[p] == b'.' {
+            while n < end && buf[n] == b'/' {
+                n += 1;
+            }
+            let rest = end - n;
+            buf.copy_within(n..end, p);
+            end = p + rest;
+        } else if n < end {
+            let mut nn = n;
+            while nn < end && buf[nn] == b'/' {
+                nn += 1;
+            }
+            p = n + 1;
+            let rest = end - nn;
+            buf.copy_within(nn..end, p);
+            end = p + rest;
+        } else {
+            p = n;
         }
     }
-    out
+    buf.truncate(end);
+    buf
 }
 
 /// `php_cli_server_request_translate_vpath`: map the vpath onto the document
@@ -307,16 +335,40 @@ pub(crate) fn http_date() -> String {
 }
 
 pub fn log_time() -> String {
-    // php_asctime_r: "Mon Oct 26 00:11:55 2026\n" minus the newline
+    // `php_asctime_r` is local `asctime_r`: "Mon Nov 30 07:34:14 2026" (the
+    // day is space-padded, and the trailing newline is dropped).
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .map(|d| d.as_secs() as libc::time_t)
         .unwrap_or(0);
-    String::from_utf8_lossy(&php_engine::builtins::datetime::format_gmt(
-        b"D M  d H:i:s Y",
-        now,
-    ))
-    .into_owned()
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return String::new();
+        }
+        let mut buf = [0u8; 26];
+        if libc::asctime_r(&tm, buf.as_mut_ptr().cast()).is_null() {
+            return String::new();
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = buf[..end].strip_suffix(b"\n").unwrap_or(&buf[..end]);
+        String::from_utf8_lossy(text).into_owned()
+    }
+}
+
+/// `strerror` without Rust's ` (os error N)` suffix.
+fn io_reason(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(code) => unsafe {
+            let p = libc::strerror(code);
+            if p.is_null() {
+                e.to_string()
+            } else {
+                std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        },
+        None => e.to_string(),
+    }
 }
 
 fn logf(msg: &str) {
@@ -350,10 +402,11 @@ impl Server {
             return Err(format!("Invalid address: {addr}"));
         };
         let listener = TcpListener::bind((host.as_str(), port)).map_err(|e| {
+            let reason = io_reason(&e);
             if host.contains(':') {
-                format!("Failed to listen on [{host}]:{port} (reason: {e})")
+                format!("Failed to listen on [{host}]:{port} (reason: {reason})")
             } else {
-                format!("Failed to listen on {host}:{port} (reason: {e})")
+                format!("Failed to listen on {host}:{port} (reason: {reason})")
             }
         })?;
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
@@ -507,7 +560,7 @@ impl Server {
             req.method,
             String::from_utf8_lossy(&req.uri)
         ));
-        let resp = self.dispatch(&req, &c.addr);
+        let resp = self.dispatch(&req, &c.addr, c.stream.as_raw_fd());
         let _ = c.stream.set_nonblocking(false);
         let _ = c.stream.write_all(&resp);
         let _ = c.stream.flush();
@@ -515,7 +568,7 @@ impl Server {
         true
     }
 
-    fn dispatch(&self, req: &Request, addr: &str) -> Vec<u8> {
+    fn dispatch(&self, req: &Request, addr: &str, client: std::os::unix::io::RawFd) -> Vec<u8> {
         let _request = php_engine::RequestGuard::begin();
         // php_http_parser maps an unknown method to PHP_HTTP_NOT_IMPLEMENTED
         if !KNOWN_METHODS.contains(&req.method.as_str()) {
@@ -539,6 +592,7 @@ impl Server {
             translated.as_deref(),
             path_info.as_deref(),
         );
+        vm.cli_client = Some(client);
         vm.sapi_header_keep = true;
         let mut out = Vec::new();
         let mut headers_done = false;
@@ -862,18 +916,6 @@ fn parse_request(buf: &[u8]) -> Parse {
             },
             None => (None, &b""[..]),
         };
-        // A path that spans the 16 KiB receive buffer makes on_path fire
-        // twice, and its second call fails the request. The reference's
-        // recv() reads at most 16383 bytes per call, so a request line
-        // reaching that offset always splits. Where exactly a short read
-        // lands is up to the socket, so only the always-fails case is
-        // modelled (bug73630a).
-        if let Some(p) = raw_path {
-            let path_end = parts[0].len() + 1 + path_at.unwrap() + p.len();
-            if path_end >= RECV_BUFFER - 1 {
-                return Parse::Bad;
-            }
-        }
         let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut original: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         // php_http_parser's header callbacks: a line without a colon only
@@ -886,21 +928,25 @@ fn parse_request(buf: &[u8]) -> Parse {
                     value: &[u8]| {
             let lc = name.to_ascii_lowercase();
             let with_comma = lc != b"set-cookie";
+            // The lowercase table is the merged value. A repeat spelled
+            // differently keeps the first original-case entry and adds the
+            // new spelling with the merged value (`php_cli_server_client_save_header`).
+            let mut merged = value.to_vec();
             match h.iter_mut().find(|(k, _)| *k == lc) {
                 Some((_, v)) if with_comma => {
                     v.extend_from_slice(b", ");
                     v.extend_from_slice(value);
+                    merged.clone_from(v);
                 }
-                Some((_, v)) => *v = value.to_vec(),
+                Some((_, v)) => {
+                    *v = value.to_vec();
+                    merged.clone_from(v);
+                }
                 None => h.push((lc, value.to_vec())),
             }
             match o.iter_mut().find(|(k, _)| *k == name) {
-                Some((_, v)) if with_comma => {
-                    v.extend_from_slice(b", ");
-                    v.extend_from_slice(value);
-                }
-                Some((_, v)) => *v = value.to_vec(),
-                None => o.push((name.to_vec(), value.to_vec())),
+                Some((_, v)) => *v = merged,
+                None => o.push((name.to_vec(), merged)),
             }
         };
         for line in lines {

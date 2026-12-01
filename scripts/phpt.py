@@ -54,6 +54,7 @@ import fcntl
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -274,11 +275,10 @@ def env_for(secs, cwd, interpreter_from=None):
     because the differential compares the two interpreters against each other
     and both would then see the same values either way.
 
-    `TEST_PHP_EXECUTABLE` is the exception, and only for an explicitly named
-    `-p` interpreter: support files locate helper binaries from it (FPM's
-    tester.inc looks for `<dir>/../sbin/php-fpm`, two levels up), and with it
-    unset every FPM test skips with "php-fpm binary not found" because this
-    repo's checkout has no `sapi/fpm/php-fpm`.
+    `TEST_PHP_EXECUTABLE` names the interpreter for this side. Support files
+    and tests like proc_open_bug60120 spawn helpers through it. `-p` selects a
+    rig binary so FPM's tester.inc can find `<dir>/../sbin/php-fpm`; without
+    `-p` the harness still pins each side to REF / PHP_RS (same as run-tests.php).
     """
     env = dict(os.environ)
     if interpreter_from:
@@ -303,15 +303,58 @@ class RunOutput(bytes):
         return value
 
 
-def run(cmd, cwd, timeout, env=None):
-    """Run one command, merged stdout+stderr, no stdin; None on timeout."""
+def _kill_process_tree(process):
+    """Stop a timed-out driver whose test must inherit our process group."""
     try:
-        p = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           timeout=timeout, env=env)
-        return RunOutput(p.stdout, p.returncode)
-    except subprocess.TimeoutExpired:
-        return None
+        os.kill(process.pid, signal.SIGSTOP)
+    except ProcessLookupError:
+        return
+    try:
+        snapshot = subprocess.run(
+            ["ps", "-axo", "pid=,ppid="],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=2,
+        ).stdout
+        children = {}
+        for line in snapshot.splitlines():
+            pid, parent = map(int, line.split())
+            children.setdefault(parent, []).append(pid)
+        descendants = [process.pid]
+        for pid in descendants:
+            descendants.extend(children.get(pid, ()))
+        for pid in reversed(descendants[1:]):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    finally:
+        process.kill()
+
+
+def run(cmd, cwd, timeout, env=None, *, inherit_process_context=False):
+    """Run one command, merged stdout+stderr, no stdin; None on timeout."""
+    with subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          start_new_session=not inherit_process_context, env=env) as process:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # FPM and CLI-server fixtures launch children that can outlive
+            # a killed PHP driver and occupy the next test's listening port.
+            if inherit_process_context:
+                _kill_process_tree(process)
+            else:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait()
+            return None
+        return RunOutput(output, process.returncode)
 
 
 def _write(path, data):
@@ -375,17 +418,23 @@ def _check_locked(secs, path, d, timeout, verbose):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         _write(test_file, secs[b"FILE"])
-        # With `-p`, each side sees its own interpreter in TEST_PHP_EXECUTABLE
-        # so support files can find the matching php-fpm (`<dir>/../sbin`).
-        # Without it, neither side gets the variable (the historical setup).
-        env = env_for(secs, d, REF if BIN_INTERPRETER else None)
-        bin_env = env_for(secs, d, BIN_INTERPRETER)
+        # Each side sees its own interpreter in TEST_PHP_EXECUTABLE (run-tests.php
+        # always sets it). `-p` overrides the php-rs side so support files can
+        # find a matching php-fpm next to a rig binary (`<dir>/../sbin`).
+        env = env_for(secs, d, REF)
+        bin_env = env_for(secs, d, BIN_INTERPRETER or BIN)
+        # Both sides must see the same group and session when exposing them via POSIX.
+        inherit_context = b"posix" in secs.get(b"EXTENSIONS", b"").lower().split()
+
+        def run_test(cmd, test_env):
+            return run(cmd, d, timeout, test_env, inherit_process_context=inherit_context)
+
         skip = None
         if b"SKIPIF" in secs:
             skip = secs[b"SKIPIF"]
             _write(skip_file, skip)
             # SKIPIF decides for php-rs, so it sees the same environment
-            out = run([REF, "-n"] + _DEFAULT_INI + [skip_file], d, timeout, bin_env)
+            out = run_test([REF, "-n"] + _DEFAULT_INI + [skip_file], bin_env)
             os.unlink(skip_file)
             if out is None:
                 return ("fail", path, "reference SKIPIF timed out")
@@ -408,25 +457,25 @@ def _check_locked(secs, path, d, timeout, verbose):
         # `-f` is what makes the `--` separate the script from the arguments
         args = ["--"] + shlex.split(secs[b"ARGS"].decode("utf-8", "surrogateescape")) \
             if b"ARGS" in secs else []
-        ref = run([REF, "-n"] + _DEFAULT_INI + ini
+        ref = run_test([REF, "-n"] + _DEFAULT_INI + ini
                   + (["-f", test_file] if args else [test_file]) + args,
-                  d, timeout, env)
+                  env)
         if clean is not None:
-            run([REF, "-n"] + _DEFAULT_INI + [clean_file], d, timeout, env)
+            run_test([REF, "-n"] + _DEFAULT_INI + [clean_file], env)
             if skip is not None:
                 # run-tests.php runs SKIPIF once per test *run*; the CLEAN above
                 # may have dropped a fixture SKIPIF created (a user, a table),
                 # so recreate the preconditions php-rs's run expects
                 _write(skip_file, skip)
-                run([REF, "-n"] + _DEFAULT_INI + [skip_file], d, timeout, bin_env)
+                run_test([REF, "-n"] + _DEFAULT_INI + [skip_file], bin_env)
                 os.unlink(skip_file)
         # A CLEAN section may unlink the script itself (it lives at
         # __DIR__/<base>.php here); recreate it for php-rs's run
         if not os.path.exists(test_file):
             _write(test_file, secs[b"FILE"])
-        got = run([BIN, "-n"] + _DEFAULT_INI + ini + ["--run", test_file] + args, d, timeout, bin_env)
+        got = run_test([BIN, "-n"] + _DEFAULT_INI + ini + ["--run", test_file] + args, bin_env)
         if clean is not None:
-            run([REF, "-n"] + _DEFAULT_INI + [clean_file], d, timeout, env)
+            run_test([REF, "-n"] + _DEFAULT_INI + [clean_file], env)
     finally:
         for f in (test_file, skip_file, clean_file):
             if os.path.exists(f):
@@ -643,6 +692,22 @@ def self_test():
                     ref_stub=slow)
         finally:
             REF, BIN = real
+
+        for inherit in (False, True):
+            child = f'(: > child-started-{inherit}; sleep 2; : > child-survived-{inherit}) & wait'
+            eq(run(["/bin/sh", "-c", child], td, 0.5, inherit_process_context=inherit),
+               None, "driver times out")
+            eq(os.path.exists(os.path.join(td, f"child-started-{inherit}")), True,
+               "driver launched a child before timing out")
+        time.sleep(2)
+        for inherit in (False, True):
+            eq(os.path.exists(os.path.join(td, f"child-survived-{inherit}")), False,
+               "timeout stops the driver's child")
+        if hasattr(os, "getsid"):
+            identity = f"{os.getpgrp()} {os.getsid(0)}\n".encode()
+            reader = "import os; print(os.getpgrp(), os.getsid(0))"
+            eq(run([sys.executable, "-c", reader], td, 1, inherit_process_context=True),
+               identity, "POSIX driver sees the harness process group and session")
 
     print("self-test OK: %d checks" % n)
 

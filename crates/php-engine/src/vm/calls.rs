@@ -367,7 +367,9 @@ impl Vm<'_> {
                 if let Some(c) = self.closure_call(o) {
                     return Some(c);
                 }
-                match o.ce().magic.invoke.clone() {
+                match crate::builtins::ffi::pointer_invoke_method(o)
+                    .or_else(|| o.ce().magic.invoke.clone())
+                {
                     Some(f) => {
                         let mut c = Call::new(f);
                         c.this = Some(o.clone());
@@ -434,6 +436,16 @@ impl Vm<'_> {
             return None;
         }
         let ce = o.ce().clone();
+        // FFI resolves C symbols before its builtin methods (for example, memset).
+        if ce.lcname.as_bytes() == b"ffi"
+            && let Some(function) =
+                crate::builtins::ffi::declared_method(o, &ZStr::from_slice(name))
+        {
+            let mut call = Call::new(function);
+            call.this = Some(o.clone());
+            call.called_scope = Some(ce);
+            return Some(call);
+        }
         match self.find_instance_method_in_frame(&ce, name, fi) {
             MethodLookup::Found(f) => {
                 // XMLReader::open()/XML() get a non-static override
@@ -464,6 +476,9 @@ impl Vm<'_> {
                     c.this = Some(o.clone());
                     c.called_scope = Some(ce);
                     return Some(c);
+                }
+                if self.exception.is_some() {
+                    return None;
                 }
                 if let Some((inner, f, magic)) =
                     crate::builtins::spl_iterators::forward(self, o, name)
@@ -2957,7 +2972,11 @@ impl Vm<'_> {
                     _ => false,
                 }
             }
-            Zval::Obj(o) => o.ce().lcname.as_bytes() == b"closure" || o.ce().magic.invoke.is_some(),
+            Zval::Obj(o) => {
+                o.ce().lcname.as_bytes() == b"closure"
+                    || o.ce().magic.invoke.is_some()
+                    || crate::builtins::ffi::is_callable_pointer(o)
+            }
             Zval::Ref(r) => {
                 let v = r.get();
                 self.is_callable_at(&v, None, fi, suppress)

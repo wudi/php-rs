@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://schemas.xmlsoap.org/wsdl/"
+             xmlns:tns="urn:inventory"
+             xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+             xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/"
+             targetNamespace="urn:inventory">
+  <message name="ReserveRequest">
+    <part name="sku" type="xsd:int"/>
+    <part name="quantity" type="xsd:int"/>
+  </message>
+  <message name="ReserveResponse">
+    <part name="total" type="xsd:double"/>
+  </message>
+  <portType name="InventoryPortType">
+    <operation name="Reserve">
+      <input message="tns:ReserveRequest"/>
+      <output message="tns:ReserveResponse"/>
+    </operation>
+  </portType>
+  <binding name="InventoryBinding" type="tns:InventoryPortType">
+    <soap:binding style="rpc" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <operation name="Reserve">
+      <soap:operation soapAction="urn:inventory#reserve"/>
+      <input><soap:body namespace="urn:inventory" use="encoded" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"/></input>
+      <output><soap:body namespace="urn:inventory" use="encoded" encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"/></output>
+    </operation>
+  </binding>
+  <service name="InventoryService">
+    <port name="InventoryPort" binding="tns:InventoryBinding">
+      <soap:address location="http://localhost/inventory"/>
+    </port>
+  </service>
+</definitions>

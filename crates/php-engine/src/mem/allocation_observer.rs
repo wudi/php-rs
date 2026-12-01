@@ -43,6 +43,11 @@ pub(super) fn observe_header(request: usize) {
     let _ = request;
 }
 
+pub(super) fn observe_packed_buckets() {
+    #[cfg(feature = "heap-accounting-shadow")]
+    OBSERVED_REQUEST.with(|next| next.set(PACKED_BUCKET_REQUEST));
+}
+
 impl Drop for Observation {
     fn drop(&mut self) {
         OWNED_NEXT.with(|next| next.set(self.previous));
@@ -90,11 +95,15 @@ const TAG_STRING: usize = 1;
 const TAG_RAW: usize = 2;
 /// Its PHP lifetime belongs to an explicit owner, not this Rust allocation.
 const TAG_OWNED: usize = 4;
+#[cfg(feature = "heap-accounting-shadow")]
+const PACKED_BUCKET_REQUEST: usize = 1;
 
 #[cfg(feature = "heap-accounting-shadow")]
 fn observed_request(tag: usize, physical: usize) -> usize {
     match tag >> 3 {
         0 => physical,
+        // Project the physical Bucket stride to one zval per slot.
+        PACKED_BUCKET_REQUEST => (physical / 32) * 16 + 8,
         request => request,
     }
 }

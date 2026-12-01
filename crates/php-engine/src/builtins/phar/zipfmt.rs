@@ -12,7 +12,7 @@ use std::rc::Rc;
 use super::{
     Archive, Entry, PHAR_ENT_COMPRESSED_BZ2, PHAR_ENT_COMPRESSED_GZ, PHAR_ENT_COMPRESSION_MASK,
     PHAR_ENT_PERM_DEF_DIR, PHAR_ENT_PERM_DEF_FILE, PHAR_ENT_PERM_MASK, PHAR_SIG_SHA256,
-    create_signature, entry_content, get32, put32, signature_hex,
+    compression, create_signature, entry_content, get32, put32, signature_hex,
 };
 use crate::vm::Vm;
 
@@ -200,6 +200,10 @@ pub fn parse_zipfile(
             offset = header_offset + 30 + name.len() + extra_len;
         }
         if name == b".phar/signature.bin" {
+            // zip.c:496 — OpenSSL RSA signatures can be large, but not unbounded
+            if uncompsize > 0x10000 {
+                return Err(prefix("signatures larger than 64 KiB are not supported"));
+            }
             let end = offset + uncompsize as usize;
             if end > all.len() {
                 return Err(prefix("signature cannot be read"));
@@ -210,15 +214,17 @@ pub fn parse_zipfile(
             }
             sig_flags = get32(sig, 0);
             // the hash covers everything before the signature blob, then the
-            // central directory, then the archive comment
+            // central directory, then the archive comment (EOCD comment_len,
+            // not this entry's file comment)
             let mut body = Vec::new();
             body.extend_from_slice(&all[..header_offset]);
             body.extend_from_slice(&all[cdir_offset..p]);
-            if comment_len != 0 {
-                body.extend_from_slice(&all[eocd + 22..eocd + 22 + comment_len]);
+            let archive_comment_len = get16(all, eocd + 20) as usize;
+            if archive_comment_len != 0 {
+                body.extend_from_slice(&all[eocd + 22..eocd + 22 + archive_comment_len]);
             }
             signature = Some(
-                super::verify_signature(sig_flags, &body, body.len(), &sig[8..])
+                super::verify_signature(sig_flags, &body, body.len(), &sig[8..], fname)
                     .map_err(|e| prefix(&format!("signature cannot be verified: {e}")))?,
             );
             if i != count - 1 {
@@ -253,7 +259,7 @@ pub fn parse_zipfile(
         }
         // the ASi "nu" extra field carries the unix permissions
         let extra = &all[name_start + name_len..name_start + name_len + extra_len];
-        process_extra(extra, &mut e);
+        process_extra(extra, &mut e).map_err(|m| prefix(m))?;
         a.add_virtual_dirs(&e.filename);
         match method {
             COMP_NONE => {}
@@ -324,7 +330,9 @@ pub fn parse_zipfile(
             return Err(prefix(&format!("{extension} extension is required")));
         }
         if e.filename == b".phar/alias.txt" && actual_alias.is_none() {
-            actual_alias = Some(entry_content(all, &e, fname)?);
+            // zip.c:652-723 inflates through a stream filter and keeps the
+            // actual byte count, not the claimed uncompressed size (gh25089).
+            actual_alias = Some(read_zip_alias(all, &e, fname)?);
         }
         if e.timestamp != 0 {
             if a.max_timestamp == 0 {
@@ -344,23 +352,87 @@ pub fn parse_zipfile(
     if a.find(b".phar/stub.php").is_none() {
         a.is_data = true;
     }
-    apply_alias(&mut a, fname, alias, actual_alias);
+    // zip.c:755 — unsigned executable zips need a hash when require_hash is on
+    if !a.is_data && super::state_require_hash() && a.signature.is_none() {
+        return Err(prefix("signature is missing"));
+    }
+    apply_alias(&mut a, fname, alias, actual_alias)?;
     Ok(a)
 }
 
+/// Inflate `.phar/alias.txt` the way zip.c does: keep whatever the codec
+/// produced, ignoring a lying uncompressed-size field.
+fn read_zip_alias(all: &[u8], e: &Entry, fname: &[u8]) -> Result<Vec<u8>, String> {
+    let start = e.offset as usize;
+    let end = start + e.compressed_filesize as usize;
+    if end > all.len() {
+        return Err(format!(
+            "phar error: unable to read in alias, truncated in zip-based phar \"{}\"",
+            String::from_utf8_lossy(fname)
+        ));
+    }
+    let raw = &all[start..end];
+    let out = match e.flags & PHAR_ENT_COMPRESSION_MASK {
+        PHAR_ENT_COMPRESSED_GZ => compression::decompress(compression::Codec::Deflate, raw)
+            .ok_or_else(|| {
+                format!(
+                    "phar error: unable to decompress alias, zlib filter creation failed in zip-based phar \"{}\"",
+                    String::from_utf8_lossy(fname)
+                )
+            })?,
+        PHAR_ENT_COMPRESSED_BZ2 => compression::decompress(compression::Codec::Bzip2, raw)
+            .ok_or_else(|| {
+                format!(
+                    "phar error: unable to read in alias, bzip2 filter creation failed in zip-based phar \"{}\"",
+                    String::from_utf8_lossy(fname)
+                )
+            })?,
+        _ => raw.to_vec(),
+    };
+    if out.is_empty() {
+        return Err(format!(
+            "phar error: unable to read in alias, truncated in zip-based phar \"{}\"",
+            String::from_utf8_lossy(fname)
+        ));
+    }
+    Ok(out)
+}
+
+/// Format an invalid-alias diagnostic, truncating long aliases the way
+/// tar.c does (`buf[50] = '.'` …) so EXPECTF lines stay short.
+fn invalid_alias_msg(kind: &str, alias: &[u8], fname: &[u8]) -> String {
+    let shown = if alias.len() > 50 {
+        let mut s = alias[..50].to_vec();
+        s.extend_from_slice(b"...");
+        String::from_utf8_lossy(&s).into_owned()
+    } else {
+        String::from_utf8_lossy(alias).into_owned()
+    };
+    format!(
+        "phar error: invalid alias \"{shown}\" in {kind}-based phar \"{}\"",
+        String::from_utf8_lossy(fname)
+    )
+}
+
 /// The alias/archivename rules shared by the tar and zip parsers.
-fn apply_alias(a: &mut Archive, fname: &[u8], explicit: Option<&[u8]>, actual: Option<Vec<u8>>) {
+fn apply_alias(
+    a: &mut Archive,
+    fname: &[u8],
+    explicit: Option<&[u8]>,
+    actual: Option<Vec<u8>>,
+) -> Result<(), String> {
     match actual {
         Some(al) => {
+            if !super::stream::validate_alias(&al) {
+                return Err(invalid_alias_msg("zip", &al, fname));
+            }
             a.alias = al;
             a.is_temporary_alias = false;
-            a.alias_explicit = true;
         }
         None => match explicit.filter(|x| !x.is_empty()) {
             Some(x) => {
                 a.alias = x.to_vec();
                 a.is_temporary_alias = true;
-                a.alias_explicit = true;
             }
             None => {
                 a.alias = fname.to_vec();
@@ -368,17 +440,22 @@ fn apply_alias(a: &mut Archive, fname: &[u8], explicit: Option<&[u8]>, actual: O
             }
         },
     }
+    Ok(())
 }
 
 /// `phar_zip_process_extra`: pick up the mode from an ASi "nu" field and the
-/// timestamp from an "UT" field.
-fn process_extra(mut extra: &[u8], e: &mut Entry) {
-    while extra.len() >= 4 {
+/// timestamp from an "UT" field. A truncated sub-header is a hard error
+/// (zip.c:57-66).
+fn process_extra(mut extra: &[u8], e: &mut Entry) -> Result<(), &'static str> {
+    while !extra.is_empty() {
+        if extra.len() < 4 {
+            return Err("Unable to process extra field header for file in central directory");
+        }
         let tag = [extra[0], extra[1]];
         let size = get16(extra, 2) as usize;
         let body = &extra[4..];
         if body.len() < size {
-            break;
+            return Err("Unable to process extra field header for file in central directory");
         }
         if &tag == b"UT" && size >= 5 {
             if body[0] & 1 != 0 {
@@ -393,11 +470,20 @@ fn process_extra(mut extra: &[u8], e: &mut Entry) {
         }
         extra = &body[size..];
     }
+    Ok(())
 }
 
 /// `phar_zip_flush`: write the archive back. `existing` is the current image,
 /// used for entries that were not modified.
 pub fn flush_zip(a: &mut Archive, existing: &[u8]) -> Result<Vec<u8>, String> {
+    flush_zip_stub(a, existing, None)
+}
+
+const ZIP_NEWSTUB: &[u8] = b"<?php // zip-based phar archive stub file\n__HALT_COMPILER();";
+
+/// `phar_zip_flush` with `is_default_stub`: write `NEWSTUB` verbatim.
+pub fn flush_zip_default_stub(a: &mut Archive, existing: &[u8]) -> Result<Vec<u8>, String> {
+    upsert_stub(a, ZIP_NEWSTUB);
     flush_zip_stub(a, existing, None)
 }
 
@@ -422,21 +508,24 @@ pub fn flush_zip_stub(
             upsert_stub(a, &full);
         }
         None if !a.is_data && a.find(b".phar/stub.php").is_none() => {
-            upsert_stub(
-                a,
-                b"<?php // zip-based phar archive stub file\n__HALT_COMPILER();",
-            );
+            upsert_stub(a, ZIP_NEWSTUB);
         }
         None => {}
     }
-    let _ = existing;
-    let mut files = Vec::new();
-    let mut central = Vec::new();
-    let mut count = 0u16;
+    // zip.c:1286 — persist a real alias as `.phar/alias.txt`, else drop it
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as u32)
         .unwrap_or(0);
+    if !a.is_temporary_alias && !a.alias.is_empty() {
+        let al = a.alias.clone();
+        upsert_alias(a, &al, now);
+    } else {
+        a.manifest.retain(|x| x.filename != b".phar/alias.txt");
+    }
+    let mut files = Vec::new();
+    let mut central = Vec::new();
+    let mut count = 0u16;
     // the signature entry is written last, after it can be computed
     let sig_flags = if a.is_data && a.sig_flags == 0 {
         0
@@ -455,7 +544,21 @@ pub fn flush_zip_stub(
     for mut e in entries {
         let mut content = match &e.content {
             Some(c) => c.clone(),
-            None => entry_content(existing, &e, &a.fname).unwrap_or_default(),
+            None if e.is_dir => Vec::new(),
+            None => {
+                // zip.c:1145 — missing old image / unreadable span is fatal
+                // (gh24531 after rename). Do not invent empty contents.
+                match entry_content(existing, &e, &a.fname) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        return Err(format!(
+                            "unable to copy contents of file \"{}\" while creating zip-based phar \"{}\"",
+                            String::from_utf8_lossy(&e.filename),
+                            String::from_utf8_lossy(&a.fname)
+                        ));
+                    }
+                }
+            }
         };
         if e.is_dir {
             content.clear();
@@ -468,7 +571,7 @@ pub fn flush_zip_stub(
         }
         let stored = super::compress_for(e.flags, &content)?;
         e.compressed_filesize = if e.is_dir { 0 } else { stored.len() as u32 };
-        if e.is_modified {
+        if e.is_modified && !e.is_dir {
             e.timestamp = now;
         }
         e.header_offset = files.len() as u64;
@@ -493,8 +596,9 @@ pub fn flush_zip_stub(
                 x.content = None;
                 // 30-byte local header, the name (plus a '/' for a dir) and the
                 // 18-byte "nu" extra field
-                x.offset =
-                    e.header_offset + 30 + (e.filename.len() + usize::from(e.is_dir)) as u64 + 18;
+                x.offset = e.header_offset
+                    + 30
+                    + (e.filename.len() + usize::from(e.is_dir) + PERMISSIONS_EXTRA_SIZE) as u64;
             });
     }
 
@@ -511,13 +615,15 @@ pub fn flush_zip_stub(
         // zip.c writes an 8-byte header: flags, then the signature length
         put32(&mut blob, digest.len() as u32);
         blob.extend_from_slice(&digest);
+        // phar_zip_applysignature zero-initializes the entry (timestamp 0,
+        // perms 0) before writing it
         let e = Entry {
             filename: b".phar/signature.bin".to_vec(),
             uncompressed_filesize: blob.len() as u32,
             compressed_filesize: blob.len() as u32,
             crc32: crc32fast::hash(&blob),
-            timestamp: now,
-            flags: PHAR_ENT_PERM_DEF_FILE,
+            timestamp: 0,
+            flags: 0,
             is_zip: true,
             is_crc_checked: true,
             header_offset: files.len() as u64,
@@ -571,8 +677,31 @@ fn upsert_stub(a: &mut Archive, content: &[u8]) {
         ..Entry::default()
     };
     a.manifest.retain(|x| x.filename != b".phar/stub.php");
-    a.manifest.insert(0, e);
+    // zip.c appends the stub after existing entries so user files come first
+    a.manifest.push(e);
 }
+
+/// Install `.phar/alias.txt` with the archive's persistent alias.
+fn upsert_alias(a: &mut Archive, alias: &[u8], now: u32) {
+    let e = Entry {
+        filename: b".phar/alias.txt".to_vec(),
+        content: Some(alias.to_vec()),
+        uncompressed_filesize: alias.len() as u32,
+        compressed_filesize: alias.len() as u32,
+        crc32: crc32fast::hash(alias),
+        timestamp: now,
+        flags: PHAR_ENT_PERM_DEF_FILE,
+        is_zip: true,
+        is_crc_checked: true,
+        is_modified: true,
+        ..Entry::default()
+    };
+    a.manifest.retain(|x| x.filename != b".phar/alias.txt");
+    a.manifest.push(e);
+}
+
+// ASi Unix permissions record including the tag and size words.
+const PERMISSIONS_EXTRA_SIZE: usize = 18;
 
 /// One local header + data + central header, in `phar_zip_changed_apply`'s
 /// layout.
@@ -591,7 +720,7 @@ fn write_zip_entry(files: &mut Vec<u8>, central: &mut Vec<u8>, e: &Entry, data: 
     // the ASi "nu" extra field: crc32 over the mode, then perms
     let mut extra = Vec::new();
     extra.extend_from_slice(b"nu");
-    extra.extend_from_slice(&13u16.to_le_bytes());
+    extra.extend_from_slice(&((PERMISSIONS_EXTRA_SIZE - 4) as u16).to_le_bytes());
     let perms = (e.flags & PHAR_ENT_PERM_MASK) as u16;
     put32(&mut extra, crc32fast::hash(&perms.to_le_bytes()));
     extra.extend_from_slice(&perms.to_le_bytes());
@@ -599,8 +728,10 @@ fn write_zip_entry(files: &mut Vec<u8>, central: &mut Vec<u8>, e: &Entry, data: 
     extra.extend_from_slice(&0u16.to_le_bytes()); // uid
     extra.extend_from_slice(&0u16.to_le_bytes()); // gid
 
+    // zip.c memset's the local/central headers to 0 before filling fields, so
+    // version-needed, version-made-by and external attributes stay 0
     local.extend_from_slice(LOCAL_SIG);
-    local.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    local.extend_from_slice(&0u16.to_le_bytes()); // version needed
     local.extend_from_slice(&flags.to_le_bytes());
     local.extend_from_slice(&method.to_le_bytes());
     local.extend_from_slice(&dtime.to_le_bytes());
@@ -619,8 +750,8 @@ fn write_zip_entry(files: &mut Vec<u8>, central: &mut Vec<u8>, e: &Entry, data: 
     files.extend_from_slice(&local);
 
     cen.extend_from_slice(CENTRAL_SIG);
-    cen.extend_from_slice(&0x031Eu16.to_le_bytes()); // version made by (unix, 3.0)
-    cen.extend_from_slice(&20u16.to_le_bytes());
+    cen.extend_from_slice(&0u16.to_le_bytes()); // version made by
+    cen.extend_from_slice(&0u16.to_le_bytes()); // version needed
     cen.extend_from_slice(&flags.to_le_bytes());
     cen.extend_from_slice(&method.to_le_bytes());
     cen.extend_from_slice(&dtime.to_le_bytes());
@@ -638,8 +769,7 @@ fn write_zip_entry(files: &mut Vec<u8>, central: &mut Vec<u8>, e: &Entry, data: 
     cen.extend_from_slice(&(comment.len() as u16).to_le_bytes());
     cen.extend_from_slice(&0u16.to_le_bytes()); // disk number
     cen.extend_from_slice(&0u16.to_le_bytes()); // internal attributes
-    let mode = (e.flags & PHAR_ENT_PERM_MASK) | if e.is_dir { 0o040000 } else { 0o100000 };
-    put32(&mut cen, mode << 16);
+    put32(&mut cen, 0); // external attributes (left zero by zip.c)
     put32(&mut cen, e.header_offset as u32);
     cen.extend_from_slice(name);
     if e.is_dir {
