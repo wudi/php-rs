@@ -661,6 +661,17 @@ fn remember_valid_utf8(s: &ZStr) {
 }
 
 fn substr(s: &[u8], a: usize, b: usize) -> Zval {
+    if b < a {
+        // `populate_match_value_str` subtracts the PCRE2 offsets in size_t.
+        // `end < start` wraps to a huge length, and `zend_string_safe_falloc`
+        // dies in `zend_mm_panic` (`SIZE_MAX * 1 + 32`, no Fatal error line).
+        let len = b.wrapping_sub(a);
+        let overhead = (24u64 + 1 + 7) & !7;
+        if len.checked_add(overhead as usize).is_none() {
+            eprintln!("Possible integer overflow in memory allocation ({len} * 1 + {overhead})");
+            std::process::abort();
+        }
+    }
     Zval::Str(ZStr::from_slice(&s[a..b]))
 }
 

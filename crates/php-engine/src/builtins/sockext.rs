@@ -2139,9 +2139,14 @@ fn socket_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             };
         }
         if level == libc::SOL_SOCKET && optname == libc::SO_LINGER {
+            // zend_get_properties_for(..., ZEND_PROP_PURPOSE_ARRAY_CAST):
+            // ArrayObject/ArrayIterator expose their backing store here.
             let ht = match &val {
                 Zval::Arr(a) => (**a).clone(),
-                Zval::Obj(o) => props_of(o),
+                Zval::Obj(o) => {
+                    let o = o.clone();
+                    vm.object_to_array_no_init(&o)
+                }
                 other => {
                     vm.arg_type_error(
                         4,
@@ -2198,9 +2203,13 @@ fn socket_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             } else {
                 "SO_SNDTIMEO"
             };
+            // ZEND_PROP_PURPOSE_ARRAY_CAST (same as SO_LINGER).
             let ht = match &val {
                 Zval::Arr(a) => (**a).clone(),
-                Zval::Obj(o) => props_of(o),
+                Zval::Obj(o) => {
+                    let o = o.clone();
+                    vm.object_to_array_no_init(&o)
+                }
                 other => {
                     vm.arg_type_error(
                         4,

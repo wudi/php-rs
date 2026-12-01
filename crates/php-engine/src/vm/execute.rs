@@ -448,11 +448,15 @@ impl Vm<'_> {
                     continue;
                 }
             }
-            // a fired deadline is reported here, at the op about to run
+            // `ZEND_VM_SET_OPCODE` checks the interrupt after a taken jump, with
+            // opline already at the target. A sequential opcode is not one of
+            // those points, so it keeps the line of the op that just ran.
             timeout_countdown -= 1;
             if timeout_countdown == 0 {
                 timeout_countdown = crate::timer::POLL_INTERVAL;
-                if !self.timer_tick() {
+                let at_target = self.frames.get(fi).is_some_and(|f| f.ip != ip as u32 + 1)
+                    || matches!(op.code, Opcode::Jmp | Opcode::FastCall);
+                if !self.timer_tick_at(at_target) {
                     return;
                 }
             }

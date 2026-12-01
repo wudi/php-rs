@@ -411,6 +411,9 @@ pub struct Stmt {
     /// `stmt->database_object_handle`: keeps the PDO object alive
     pub db_obj: RefCell<Option<ZObj>>,
     pub in_fetch: Cell<bool>,
+    /// `stmt->in_param_event`: set while `dispatch_param_event` runs so a
+    /// parameter `__toString()` cannot rebind/re-execute mid-FOREACH.
+    pub in_param_event: Cell<bool>,
     /// `stmt->bound_param_map`: `:name` -> position, filled by
     /// `pdo_parse_params`. Present means the query uses the `?` style.
     pub bound_param_map: RefCell<Option<Vec<(Vec<u8>, i64)>>>,
@@ -483,6 +486,7 @@ impl Stmt {
             stmt_obj: RefCell::new(None),
             db_obj: RefCell::new(None),
             in_fetch: Cell::new(false),
+            in_param_event: Cell::new(false),
             bound_param_map: RefCell::new(None),
             parse_failed: Cell::new(false),
             driver_options: RefCell::new(None),
@@ -497,6 +501,18 @@ impl Stmt {
 
     pub(crate) fn driver(&self) -> Option<Rc<dyn PdoStmt>> {
         self.driver.borrow().clone()
+    }
+
+    /// `pdo_stmt_disallow_reentrant_param_event`.
+    pub fn disallow_reentrant_param_event(&self, vm: &mut Vm) -> bool {
+        if self.in_param_event.get() {
+            vm.throw_error(
+                "Error",
+                "Cannot modify a PDOStatement while parameter hooks are running",
+            );
+            return false;
+        }
+        true
     }
 }
 
@@ -1053,6 +1069,7 @@ fn new_stmt_object(
         stmt_obj: RefCell::new(None),
         db_obj: RefCell::new(None),
         in_fetch: Cell::new(false),
+        in_param_event: Cell::new(false),
         bound_param_map: RefCell::new(None),
         parse_failed: Cell::new(false),
         driver_options: RefCell::new(driver_options),
@@ -3522,6 +3539,9 @@ fn close_cursor(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
     };
+    if !st.disallow_reentrant_param_event(vm) {
+        return Zval::Null;
+    }
     st.clear_err();
     let ok = match st.driver() {
         Some(d) => d.close_cursor_checked(&st),
@@ -3966,6 +3986,9 @@ fn register_bound_param_fn(vm: &mut Vm, args: &mut CallArgs, is_param: bool) -> 
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
     };
+    if !st.disallow_reentrant_param_event(vm) {
+        return Zval::Null;
+    }
     let (paramno, name) = match arg(args, 0).deref() {
         Zval::Str(s) => {
             if s.as_bytes().is_empty() {
@@ -4023,6 +4046,9 @@ fn execute(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some((_o, st)) = stmt_get_obj(vm) else {
         return Zval::Null;
     };
+    if !st.disallow_reentrant_param_event(vm) {
+        return Zval::Null;
+    }
     if st.executed.get() {
         if let Some(d) = st.driver() {
             d.close_cursor();

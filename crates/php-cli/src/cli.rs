@@ -268,8 +268,15 @@ pub struct Cli {
 
 /// Parse the process arguments: clap prints `--help` (exit 0) and its own
 /// errors (exit 2) by itself.
+///
+/// PHP accepts raw argv bytes. Clap rejects non-UTF-8, so lossy conversion
+/// keeps `-d extension_dir=a/é/w` (the ISO-8859-1 byte in bug71273) in the
+/// option instead of exiting before startup can name the library path.
 pub fn parse() -> (Cli, ArgMatches) {
-    let m = Cli::command().get_matches();
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let m = Cli::command().get_matches_from(args);
     let cli = Cli::from_arg_matches(&m).expect("clap just validated these arguments");
     (cli, m)
 }

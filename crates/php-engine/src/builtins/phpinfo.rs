@@ -73,6 +73,12 @@ pub enum IniKind {
     EnableGc,
     /// `display_link_numbers`: `-1` prints "Unlimited"
     Unlimited,
+    /// `display_binmode` (ext/odbc/php_odbc.c)
+    OdbcBinmode,
+    /// `display_lrl`
+    OdbcLrl,
+    /// `display_cursortype`
+    OdbcCursor,
 }
 
 static INI_TABLE: &[(&str, &str, IniKind)] = include!("phpinfo_ini.rs");
@@ -354,6 +360,13 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
         module: "date",
         tables: vec![Table::Rows(date_rows(vm))],
     });
+    section!(
+        "dba",
+        [
+            ["DBA support", "enabled"],
+            ["Supported handlers", super::dba::handler_list()]
+        ]
+    );
     #[cfg(feature = "ext-dom")]
     {
         let mut dom_rows = vec![
@@ -390,6 +403,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ]
         ]
     );
+    section!("FFI", [["FFI support", "enabled"]]);
     section!(
         "fileinfo",
         [
@@ -458,6 +472,11 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["iconv library version", constant_str(vm, "ICONV_VERSION")]
         ]
     );
+    #[cfg(feature = "ext-intl")]
+    v.push(Section {
+        module: "intl",
+        tables: vec![Table::Rows(intl_rows())],
+    });
     section!("json", [["json support", "enabled"]]);
     // `PHP_MINFO_FUNCTION(ldap)` (ldap.c:940): the link count, then the API and
     // vendor values the linked libldap reports
@@ -475,6 +494,10 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["Vendor Version", "20702"],
             ["SASL Support", "Enabled"]
         ]
+    );
+    section!(
+        "lexbor",
+        [["Lexbor support", "active"], ["Lexbor version", "2.7.0"]]
     );
     section!(
         "libxml",
@@ -505,6 +528,48 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
                 }
             ],
             ["libmbfl version", MBFL_VERSION]
+        ]
+    );
+    // `module_registry` order is case-insensitive: mysqli, mysqlnd, then odbc.
+    #[cfg(feature = "ext-mysqli")]
+    let (mlinks, mactive, minactive) = super::mysqli::links_stats();
+    #[cfg(feature = "ext-mysqli")]
+    section!(
+        "mysqli",
+        [
+            ["MysqlI Support", "enabled"],
+            [
+                "Client API library version",
+                format!("mysqlnd {PHP_VERSION}")
+            ],
+            ["Active Persistent Links", mactive.to_string()],
+            ["Inactive Persistent Links", minactive.to_string()],
+            ["Active Links", mlinks.to_string()]
+        ]
+    );
+    #[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
+    v.push(Section {
+        module: "mysqlnd",
+        tables: vec![Table::Rows(mysqlnd_rows(vm))],
+    });
+    #[cfg(feature = "ext-odbc")]
+    section!(
+        "odbc",
+        [
+            ["ODBC Support", "enabled"],
+            ["Active Persistent Links", "0"],
+            ["Active Links", "0"],
+            ["ODBC library", "unixODBC"],
+            // Compile-time PHP_ODBC_* strings from the pinned reference build.
+            [
+                "ODBC_CFLAGS",
+                "-I/opt/homebrew/Cellar/unixodbc/2.3.14/include"
+            ],
+            ["ODBC_LFLAGS", " "],
+            [
+                "ODBC_LIBS",
+                "-L/opt/homebrew/Cellar/unixodbc/2.3.14/lib -lodbc"
+            ]
         ]
     );
     #[cfg(feature = "ext-openssl")]
@@ -548,6 +613,14 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["Client API version", format!("mysqlnd {PHP_VERSION}")]
         ]
     );
+    #[cfg(feature = "ext-pdo-odbc")]
+    section!(
+        "PDO_ODBC",
+        [
+            ["PDO Driver for ODBC (unixODBC)", "enabled"],
+            ["ODBC Connection Pooling", "Enabled, strict matching"]
+        ]
+    );
     #[cfg(feature = "ext-pdo-pgsql")]
     section!(
         "pdo_pgsql",
@@ -581,29 +654,6 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["Active Links", vm.ext.pgsql.num_links.to_string()]
         ]
     );
-    // PHP_MINFO_FUNCTION(mysqli): the sections interleave, mysqli before
-    // mysqlnd, matching `module_registry` order
-    #[cfg(feature = "ext-mysqli")]
-    let (mlinks, mactive, minactive) = super::mysqli::links_stats();
-    #[cfg(feature = "ext-mysqli")]
-    section!(
-        "mysqli",
-        [
-            ["MysqlI Support", "enabled"],
-            [
-                "Client API library version",
-                format!("mysqlnd {PHP_VERSION}")
-            ],
-            ["Active Persistent Links", mactive.to_string()],
-            ["Inactive Persistent Links", minactive.to_string()],
-            ["Active Links", mlinks.to_string()]
-        ]
-    );
-    #[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
-    v.push(Section {
-        module: "mysqlnd",
-        tables: vec![Table::Rows(mysqlnd_rows(vm))],
-    });
     // PHP_MINFO_FUNCTION(phar): codec capabilities follow the request registry.
     v.push(Section {
         module: "Phar",
@@ -681,6 +731,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ]
         ]
     );
+    section!("shmop", [["shmop support", "enabled"]]);
     section!(
         "SimpleXML",
         [
@@ -695,6 +746,11 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["NET-SNMP Support", "enabled"],
             ["NET-SNMP Version", super::snmp::lib_version()]
         ]
+    );
+    #[cfg(feature = "ext-soap")]
+    section!(
+        "soap",
+        [["Soap Client", "enabled"], ["Soap Server", "enabled"]]
     );
     section!("sockets", [["Sockets Support", "enabled"]]);
     #[cfg(feature = "ext-sodium")]
@@ -730,6 +786,21 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             ["Path to sendmail", ini_value(vm, "sendmail_path")]
         ]
     );
+    section!("sysvmsg", [["sysvmsg support", "enabled"]]);
+    section!("sysvsem", [["sysvsem support", "enabled"]]);
+    section!("sysvshm", [["sysvshm support", "enabled"]]);
+    #[cfg(feature = "ext-tidy")]
+    section!(
+        "tidy",
+        [
+            ["Tidy support", "enabled"],
+            ["libTidy Version", tidy_text(super::tidy::library_version())],
+            [
+                "libTidy Release",
+                tidy_text(super::tidy::release_date_bytes())
+            ]
+        ]
+    );
     section!("tokenizer", [["Tokenizer Support", "enabled"]]);
     section!(
         "uri",
@@ -753,6 +824,19 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
         module: "xsl",
         tables: vec![Table::Rows(xsl_rows())],
     });
+    // CLI with opcache.enable_cli=0: the reference still prints the module,
+    // reporting that opcode caching did not start.
+    section!(
+        "Zend OPcache",
+        [
+            ["Opcode Caching", "Disabled"],
+            ["Optimization", "Disabled"],
+            ["SHM Cache", "Enabled"],
+            ["File Cache", "Disabled"],
+            ["JIT", "Disabled"],
+            ["Startup Failed", "Opcode Caching is disabled for CLI"]
+        ]
+    );
     #[cfg(feature = "ext-zip")]
     v.push(Section {
         module: "zip",
@@ -780,6 +864,13 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
             row(&["Multibyte regex (oniguruma) version", &oniguruma_version()]),
         ]));
     }
+    // `PHP_MINFO(hash)` prints a second table when PHP_MHASH_BC is set.
+    if let Some(hash) = v.iter_mut().find(|s| s.module == "hash") {
+        hash.tables.push(Table::Rows(vec![
+            row(&["MHASH support", "Enabled"]),
+            row(&["MHASH API Version", "Emulated Support"]),
+        ]));
+    }
     v.retain(|section| {
         vm.extension_registry()
             .builtin_enabled(section.module.as_bytes())
@@ -805,7 +896,44 @@ version 2.1.";
 const MBFL_VERSION: &str = "1.3.2";
 
 /// Version reported by the pinned PHP reference for URI compatibility.
-const URIPARSER_VERSION: &str = "1.0.2";
+const URIPARSER_VERSION: &str = "1.0.3";
+
+fn tidy_text(bytes: Vec<u8>) -> String {
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(feature = "ext-intl")]
+fn intl_rows() -> Vec<Vec<String>> {
+    use crate::builtins::intl::icu;
+    let mut library = [0u8; 4];
+    let mut unicode = [0u8; 4];
+    let mut zone_status = 0;
+    let zone = unsafe {
+        icu::u_getVersion(library.as_mut_ptr());
+        icu::u_getUnicodeVersion(unicode.as_mut_ptr());
+        icu::ucal_getTZDataVersion(&mut zone_status)
+    };
+    let icu_ver = format!("{}.{}", library[0], library[1]);
+    let uni = if unicode[2] == 0 {
+        format!("{}.{}", unicode[0], unicode[1])
+    } else {
+        format!("{}.{}.{}", unicode[0], unicode[1], unicode[2])
+    };
+    let tz = if zone_status <= 0 && !zone.is_null() {
+        unsafe { std::ffi::CStr::from_ptr(zone) }
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        String::new()
+    };
+    vec![
+        row(&["Internationalization support", "enabled"]),
+        row(&["ICU version", &icu_ver]),
+        row(&["ICU Data version", &icu_ver]),
+        row(&["ICU TZData version", &tz]),
+        row(&["ICU Unicode version", &uni]),
+    ]
+}
 
 // ---- rows that need library calls ----------------------------------------------------------
 
@@ -1577,7 +1705,9 @@ fn php_uname_a() -> String {
 fn print_modules(p: &mut Printer) {
     let v = sections(p.vm);
     for s in &v {
-        print_module_section(p, s);
+        // phpinfo() sorts EG(ini_directives) before printing modules.
+        // `--ri` does not, so only this path sorts.
+        print_module_section(p, s, true);
         if p.vm.exception.is_some() {
             return;
         }
@@ -1588,7 +1718,7 @@ fn print_modules(p: &mut Printer) {
     p.table_end();
 }
 
-fn print_module_section(p: &mut Printer, s: &Section) {
+fn print_module_section(p: &mut Printer, s: &Section, sort_ini: bool) {
     if p.text {
         p.table_start();
         p.header(&[s.module]);
@@ -1630,7 +1760,7 @@ fn print_module_section(p: &mut Printer, s: &Section) {
         }
         p.table_end();
     }
-    display_ini_entries(p, s.module);
+    display_ini_entries(p, s.module, sort_ini);
 }
 
 fn custom_extension_section(module: &super::extensions::ExtensionDefinition) -> Section {
@@ -1663,7 +1793,7 @@ pub(crate) fn print_named_module(vm: &mut Vm, name: &str) -> bool {
         text,
         vm,
     };
-    print_module_section(&mut printer, section);
+    print_module_section(&mut printer, section, false);
     let out = std::mem::take(&mut printer.out);
     printer.vm.output_write(&out);
     true
@@ -1680,20 +1810,24 @@ pub(crate) fn print_custom_extension(vm: &mut Vm, name: &[u8]) {
         text,
         vm,
     };
-    print_module_section(&mut printer, &section);
+    print_module_section(&mut printer, &section, false);
     let out = std::mem::take(&mut printer.out);
     printer.vm.output_write(&out);
 }
 
 /// `display_ini_entries` (main/php_ini.c:111): a three-column table of the
 /// module's directives, or nothing when it registered none.
-fn display_ini_entries(p: &mut Printer, module: &str) {
+fn display_ini_entries(p: &mut Printer, module: &str, sort: bool) {
+    // `PHP_MINFO(mysqlnd)` does not call DISPLAY_INI_ENTRIES.
+    if module == "mysqlnd" {
+        return;
+    }
     let custom =
         p.vm.extension_registry()
             .find(module.as_bytes())
             .filter(|module| !module.is_builtin())
             .map(|module| module.ini);
-    let rows: Vec<(&str, Option<String>, Option<String>)> = if let Some(entries) = custom {
+    let mut rows: Vec<(&str, Option<String>, Option<String>)> = if let Some(entries) = custom {
         entries
             .iter()
             .filter(|entry| p.vm.native_ini.masters.contains_key(entry.name))
@@ -1728,6 +1862,10 @@ fn display_ini_entries(p: &mut Printer, module: &str) {
             })
             .collect()
     };
+    if sort {
+        // `zend_binary_strcasecmp` (zend_ini_sort_entries).
+        rows.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    }
     if rows.is_empty() {
         return;
     }
@@ -1826,6 +1964,30 @@ fn render_ini(kind: IniKind, value: &str) -> Option<String> {
             "Unlimited".to_string()
         } else {
             value.to_string()
+        }),
+        IniKind::OdbcBinmode => Some(
+            match value.parse::<i64>().unwrap_or(1) {
+                0 => "passthru",
+                2 => "return as char",
+                _ => "return as is",
+            }
+            .to_string(),
+        ),
+        IniKind::OdbcLrl => {
+            let n = value.parse::<i64>().unwrap_or(0);
+            Some(if n <= 0 {
+                "Passthru".to_string()
+            } else {
+                format!("return up to {value} bytes")
+            })
+        }
+        // SQL_CURSOR_FORWARD_ONLY=0, KEYSET=1, DYNAMIC=2, STATIC=3
+        IniKind::OdbcCursor => Some(match value.parse::<i64>().unwrap_or(-1) {
+            0 => "Forward Only cursor".to_string(),
+            1 => "Keyset driven cursor".to_string(),
+            2 => "Dynamic cursor".to_string(),
+            3 => "Static cursor".to_string(),
+            _ => format!("Unknown cursor model {value}"),
         }),
     }
 }
@@ -2120,7 +2282,7 @@ fn print_info(vm: &mut Vm, flag: i64) {
         }
         if flag & INFO_MODULES == 0 {
             p.section("PHP Core");
-            display_ini_entries(&mut p, "Core");
+            display_ini_entries(&mut p, "Core", true);
         }
     }
     if flag & INFO_MODULES != 0 {

@@ -45,6 +45,7 @@ unsafe extern "C" {
     fn tidyCleanAndRepair(_: TidyDoc) -> c_int;
     fn tidyRunDiagnostics(_: TidyDoc) -> c_int;
     fn tidyReleaseDate() -> *const c_char;
+    fn tidyLibraryVersion() -> *const c_char;
     fn tidyDetectedHtmlVersion(_: TidyDoc) -> c_int;
     fn tidyDetectedXhtml(_: TidyDoc) -> c_int;
     fn tidyDetectedGenericXml(_: TidyDoc) -> c_int;
@@ -167,6 +168,10 @@ impl Document {
 
     pub fn release_date() -> Vec<u8> {
         text(unsafe { tidyReleaseDate() }).unwrap_or_default()
+    }
+
+    pub fn library_version() -> Vec<u8> {
+        text(unsafe { tidyLibraryVersion() }).unwrap_or_default()
     }
 
     pub fn html_version(&self) -> i32 {

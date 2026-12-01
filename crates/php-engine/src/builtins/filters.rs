@@ -544,25 +544,24 @@ fn run_one(
         }
         Kind::Iconv(c) => {
             let mut out = Brigade::default();
-            // one bucket per input; a flushing round still runs the codec so a
-            // stub character left over is reported (iconv.c:2617 passes NULL)
+            // iconv.c:2588 processes every bucket, then a non-NORMAL round
+            // flushes the stub (iconv.c:2606 passes NULL). A leftover byte
+            // is "invalid multibyte sequence" and the whole round is FATAL,
+            // so bytes already converted in this call are not passed on.
             let flush = flags != PSFS_FLAG_NORMAL;
             let mut buf = Vec::new();
             let mut ok = true;
-            if input.buckets.is_empty() {
-                if flush {
-                    ok = c.flush(&mut buf, vm);
-                }
-            } else {
-                for b in input.buckets {
-                    ok = c.convert(&b.borrow().buf, &mut buf, vm);
-                    if !ok {
-                        break;
-                    }
+            for b in &input.buckets {
+                ok = c.convert(&b.borrow().buf, &mut buf, vm);
+                if !ok {
+                    break;
                 }
             }
+            if ok && flush {
+                ok = c.flush(&mut buf, vm);
+            }
             if !ok {
-                return (PSFS_ERR_FATAL, out);
+                return (PSFS_ERR_FATAL, Brigade::default());
             }
             out.push(Rc::new(RefCell::new(Bucket { buf })));
             (PSFS_PASS_ON, out)

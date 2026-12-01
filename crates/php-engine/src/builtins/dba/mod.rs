@@ -39,6 +39,16 @@ const HANDLERS: &[(&str, &str)] = &[
     ),
 ];
 
+/// `PHP_MINFO(dba)` joins handler names with a trailing space.
+pub(crate) fn handler_list() -> String {
+    let mut out = String::new();
+    for (name, _) in HANDLERS {
+        out.push_str(name);
+        out.push(' ');
+    }
+    out
+}
+
 pub(super) fn set_default_handler(vm: &mut Vm, value: &[u8]) -> bool {
     if value.is_empty() {
         return true;

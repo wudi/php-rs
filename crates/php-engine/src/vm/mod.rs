@@ -558,6 +558,10 @@ pub struct VmState {
     /// `script_filename` in sapi/cli: what `SCRIPT_FILENAME`/`PATH_TRANSLATED`
     /// report. `None` means `$argv[0]`; `php -r` passes an empty string.
     pub script_filename: Option<ZStr>,
+    /// `php_self` in sapi/cli: what `PHP_SELF`/`SCRIPT_NAME` report. `None`
+    /// means `$argv[0]`, or `main_file` when argc is still 0. `php -i` sets
+    /// the empty string before the CLI rewrites either name (php_cli.c:313).
+    pub php_self: Option<ZStr>,
     pub shutdown_functions: call_buffer::FrameControlBuffer<(Call, ValueBuffer)>,
     /// `BG(user_tick_functions)`: (callback, bound args, `calling`)
     pub tick_functions: Vec<(Zval, Vec<Zval>, bool)>,
@@ -1045,6 +1049,7 @@ impl Vm<'_> {
             timer: Default::default(),
             main_file: ZStr::empty(),
             script_filename: None,
+            php_self: None,
             shutdown_functions: call_buffer::FrameControlBuffer::new(),
             tick_functions: Vec::new(),
             ticks_count: 0,
@@ -2645,11 +2650,12 @@ impl Vm<'_> {
         } else {
             ZArray::new()
         };
-        let script = self
-            .argv
-            .first()
-            .cloned()
-            .unwrap_or_else(|| self.main_file.clone());
+        let script = self.php_self.clone().unwrap_or_else(|| {
+            self.argv
+                .first()
+                .cloned()
+                .unwrap_or_else(|| self.main_file.clone())
+        });
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();

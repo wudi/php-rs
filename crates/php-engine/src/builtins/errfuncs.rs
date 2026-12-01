@@ -750,9 +750,14 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("phar.readonly", "1"),
     ("phar.require_hash", "1"),
     ("phar.cache_list", ""),
-    // mysqlnd's statistics switches (both off unless enabled)
+    // mysqlnd's statistics switches (both off unless enabled) and the two
+    // directives the mysqli tests set with `-d`. An unregistered name is
+    // dropped, so `net_read_timeout` never reached the socket and a configured
+    // SHA-256 key was invisible.
     ("mysqlnd.collect_statistics", "0"),
     ("mysqlnd.collect_memory_statistics", "0"),
+    ("mysqlnd.net_read_timeout", "86400"),
+    ("mysqlnd.sha256_server_public_key", ""),
     ("ldap.max_links", "-1"),
     ("ffi.enable", "preload"),
     ("ffi.preload", ""),
@@ -1452,6 +1457,15 @@ fn ini_set(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     ini_set_impl(vm, a, false)
 }
 
+/// PHP's boolean INI values. Empty and the usual off tokens leave collection
+/// disabled, matching `mysqlnd.collect_statistics=0`.
+fn mysqlnd_stats_on(value: &[u8]) -> bool {
+    !matches!(
+        value.to_ascii_lowercase().as_slice(),
+        b"" | b"0" | b"off" | b"false" | b"no"
+    )
+}
+
 pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval {
     let n = vm.zval_to_bytes_silent(&arg(a, 0));
     if !vm.extension_registry().ini_available(&n) {
@@ -2090,7 +2104,12 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
             .ini_modified_runtime
             .push((ZStr::new(n.clone()), orig));
     }
-    vm.ini.insert(ZStr::new(n.clone()), vs);
+    vm.ini.insert(ZStr::new(n.clone()), vs.clone());
+    // `mysqlnd.collect_statistics` gates the thread-local counters. The value
+    // is applied here because both `-d` and `ini_set` come through this path.
+    if n.as_slice() == b"mysqlnd.collect_statistics" {
+        crate::builtins::mysqli::set_stats_enabled(mysqlnd_stats_on(vs.as_bytes()));
+    }
     // the mbstring hook re-derives its encodings and warns when unknown; at
     // startup `startup_ini_finish` already runs it for the whole set
     if !startup

@@ -43,6 +43,7 @@ pub mod gd;
 pub mod gettext;
 pub mod gmp;
 pub mod hash;
+mod hash_serial;
 pub mod hashext;
 pub mod highlight;
 pub mod html;

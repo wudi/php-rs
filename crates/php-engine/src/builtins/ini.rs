@@ -957,11 +957,18 @@ fn get_constant(vm: &mut Vm, w: &[u8]) -> V {
     V::str(w.to_vec())
 }
 
-/// `zend_ini_get_var`: configuration directive, then the environment, then
-/// the fallback.
+/// `zend_ini_get_var`: configuration directive (`PG(configuration_hash)` /
+/// `zend_get_configuration_directive`), then the environment, then the
+/// fallback. Unknown `-d` names live only in `vm.cfg`, not the live
+/// `vm.ini` table that `ini_get` reads.
 fn get_var(vm: &mut Vm, name: &[u8], fallback: Option<V>) -> V {
-    if let Some(v) = vm.ini.get(name) {
-        return V::str(v.to_vec());
+    if let Some(v) = vm.cfg.get(name).cloned() {
+        // zend_ini_get_var copies Z_STRVAL of the configuration zval
+        let bytes = match v {
+            Zval::Str(s) => s.to_vec(),
+            other => vm.to_zstr(&other).map(|s| s.to_vec()).unwrap_or_default(),
+        };
+        return V::str(bytes);
     }
     if let Some(v) = std::env::var_os(String::from_utf8_lossy(name).as_ref()) {
         use std::os::unix::ffi::OsStrExt;

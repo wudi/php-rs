@@ -1754,10 +1754,10 @@ pub static GLOBAL_CONSTANTS: &[(&str, ConstVal)] = &[
     ("OPENSSL_PKCS1_PSS_PADDING", ConstVal::Int(6)),
     ("OPENSSL_RAW_DATA", ConstVal::Int(1)),
     ("OPENSSL_TLSEXT_SERVER_NAME", ConstVal::Int(1)),
-    ("OPENSSL_VERSION_NUMBER", ConstVal::Int(1073741872)),
+    ("OPENSSL_VERSION_NUMBER", ConstVal::Int(1074790400)),
     (
         "OPENSSL_VERSION_TEXT",
-        ConstVal::Str("OpenSSL 4.0.3 29 Sep 2026"),
+        ConstVal::Str("OpenSSL 4.1.0 23 Oct 2026"),
     ),
     ("OPENSSL_ZERO_PADDING", ConstVal::Int(2)),
     ("PASSWORD_ARGON2I", ConstVal::Str("argon2i")),

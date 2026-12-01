@@ -415,8 +415,15 @@ fn extension_info(name: &str, ini: &[(String, String)]) -> ExitCode {
 }
 
 /// `-i`: `php_print_info(PHP_INFO_ALL & ~PHP_INFO_CREDITS)`.
+///
+/// php_cli.c handles `-i` in the first getopt pass, before it rewrites
+/// `php_self`, `script_filename`, or `request_info.argc` (php_cli.c:639).
+/// Those stay the static empty strings and argc is still 0, so `$_SERVER`
+/// has no argv and the four script names are empty.
 fn info(ini: &[(String, String)]) -> ExitCode {
     let mut vm = Box::new(php_cli::build_vm(ini));
+    vm.php_self = Some(php_engine::zval::ZStr::empty());
+    vm.script_filename = Some(php_engine::zval::ZStr::empty());
     ExitCode::from(vm.run_direct("phpinfo(INFO_ALL & ~INFO_CREDITS);") as u8)
 }
 

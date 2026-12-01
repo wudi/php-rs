@@ -270,6 +270,12 @@ fn file_contents(
     use_include_path: bool,
     repair: bool,
 ) -> Option<ZStr> {
+    // streams.c:2300 — empty path is a ValueError before USE_PATH resolve.
+    // Pre-resolving "" via include_path yields cwd and skips that check.
+    if filename.is_empty() {
+        vm.value_error("Path must not be empty");
+        return None;
+    }
     if filename.contains(&0) {
         vm.arg_value_error(1, "must not contain any null bytes");
         return None;
@@ -538,6 +544,14 @@ document_getter!(is_xml, true, |doc| Zval::Bool(doc.is_xml()));
 
 fn release_date(_: &mut Vm, _: &mut CallArgs) -> Zval {
     string(Document::release_date())
+}
+
+pub(crate) fn library_version() -> Vec<u8> {
+    Document::library_version()
+}
+
+pub(crate) fn release_date_bytes() -> Vec<u8> {
+    Document::release_date()
 }
 
 fn option_value(option: &native::OptionMeta<'_>, kind: OptionKind) -> Zval {

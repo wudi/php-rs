@@ -1629,6 +1629,23 @@ fn builtin_functions() -> Result<&'static [NativeFunction], RegistryError> {
                 }
             }
         }
+        // `socket_set_timeout` is a ZEND_RAW_FENTRY alias of `stream_set_timeout`
+        // (basic_functions.stub.php). The stub's deprecation is keyed by the
+        // called name, so both names share one handler.
+        if let Some(&idx) = names.get("stream_set_timeout") {
+            let handler = functions[idx].handler;
+            let module = functions[idx].module;
+            add_function(
+                &mut functions,
+                &mut names,
+                NativeFunction {
+                    name: "socket_set_timeout",
+                    module,
+                    handler,
+                    declaration: None,
+                },
+            )?;
+        }
         Ok(functions)
     });
     FUNCTIONS.as_ref().map(Vec::as_slice).map_err(Clone::clone)
