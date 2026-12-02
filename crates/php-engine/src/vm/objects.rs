@@ -6,18 +6,74 @@
 use crate::array::BoxArray;
 use std::rc::Rc;
 
-use super::Vm;
 use super::paths::{FetchMode, Keep, Loc};
+use super::{Frame, Vm};
 use crate::array::{Key, ZArray};
 use crate::class::{ClassEntry, PropInfo, PropInfoRef, cflags};
 use crate::func::{Func, FuncRef, acc};
-use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj};
+use crate::object::{Extra, SLOT_REINIT, SLOT_RO_INIT, SLOT_UNSET, ZObj, oflags};
+use crate::opcode::{Op, Opcode, Operand};
+use crate::types::mask;
 use crate::zval::{ZRef, ZStr, Zval};
 
 const GUARD_GET: u8 = 1;
 const GUARD_SET: u8 = 2;
 const GUARD_ISSET: u8 = 4;
 const GUARD_UNSET: u8 = 8;
+
+const PROPERTY_CACHE_BLOCKED_FLAGS: u32 =
+    oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::LAZY_UNINIT | oflags::PROPS_FROZEN;
+
+#[inline]
+fn defined_property(o: &ZObj, slot: usize) -> Option<Zval> {
+    let props = o.props.borrow();
+    match &props[slot] {
+        Zval::Undef => None,
+        Zval::Long(value) => Some(Zval::Long(*value)),
+        Zval::Str(value) => Some(Zval::Str(value.clone())),
+        value => Some(value.deref()),
+    }
+}
+
+#[inline]
+fn direct_property_receiver(frame: &Frame, operand: Operand) -> Option<&ZObj> {
+    match operand {
+        Operand::Unused => frame.this.as_ref(),
+        Operand::Cv(cv) => match &frame.slots[cv as usize] {
+            Zval::Obj(o) => Some(o),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn cacheable_property_object(o: &ZObj) -> bool {
+    let ce = o.ce();
+    !ce.has_internal_handlers
+        // The FFI handlers dispatch by name before the internal-class check.
+        && !matches!(ce.lcname.as_bytes(), b"ffi" | b"ffi\\cdata")
+        && o.flags() & PROPERTY_CACHE_BLOCKED_FLAGS == 0
+}
+
+#[inline]
+fn accepts_cached_write(mask: u32, value: &Zval) -> bool {
+    if mask == u32::MAX {
+        return true;
+    }
+    let kind = match value {
+        Zval::Undef | Zval::Null => mask::NULL,
+        Zval::Bool(false) => mask::FALSE,
+        Zval::Bool(true) => mask::TRUE,
+        Zval::Long(_) => mask::LONG,
+        Zval::Double(_) => mask::DOUBLE,
+        Zval::Str(_) => mask::STRING,
+        Zval::Arr(_) => mask::ARRAY,
+        Zval::Obj(_) => mask::OBJECT,
+        Zval::Resource(_) => mask::RESOURCE,
+        Zval::Ref(_) => return false,
+    };
+    mask & kind != 0
+}
 
 /// Result of `zend_get_property_offset`.
 pub(crate) enum PropLookup {
@@ -447,6 +503,109 @@ impl Vm<'_> {
 
     // ---- read --------------------------------------------------------------------------------
 
+    /// Inspect a cached slot without retaining the receiver or value. The
+    /// projection cannot call back into PHP while the property table is borrowed.
+    pub(super) fn query_cached_property<R>(
+        &self,
+        fi: usize,
+        op: &Op,
+        query: impl FnOnce(&Zval) -> Option<R>,
+    ) -> Option<R> {
+        let frame = &self.frames[fi];
+        let object = direct_property_receiver(frame, op.op1)?;
+        if object.flags() & PROPERTY_CACHE_BLOCKED_FLAGS != 0 {
+            return None;
+        }
+        let scope = frame.scope.as_ref().map(|scope| scope.id);
+        let offset = frame
+            .oa
+            .as_ref()?
+            .property_cache
+            .get(op.ext, object.ce().id, scope)?;
+        let props = object.props.borrow();
+        query(&props[offset])
+    }
+
+    /// Literal FETCH_OBJ_R/IS with a direct object receiver. A pure destination
+    /// allows a cache hit to borrow the receiver without pinning it.
+    pub(super) fn op_literal_property_read(&mut self, fi: usize, op: &Op) -> bool {
+        let is = op.code == Opcode::FetchObjIs;
+        let frame = &self.frames[fi];
+        let Some(o) = direct_property_receiver(frame, op.op1) else {
+            return false;
+        };
+        let scope = frame.scope.as_ref().map(|scope| scope.id);
+        let offset = if o.flags() & PROPERTY_CACHE_BLOCKED_FLAGS == 0 {
+            frame
+                .oa
+                .as_ref()
+                .unwrap()
+                .property_cache
+                .get(op.ext, o.ce().id, scope)
+        } else {
+            None
+        };
+        if let (Some(offset), Operand::Tmp(dst)) = (offset, op.result)
+            && matches!(frame.slots[dst as usize], Zval::Long(_))
+        {
+            let integer = match o.props.borrow()[offset] {
+                Zval::Long(integer) => Some(integer),
+                _ => None,
+            };
+            if let Some(integer) = integer {
+                if self.exception.is_none() {
+                    // Neither slot owns a handle; update the payload without
+                    // constructing a Zval or dropping the old destination.
+                    let Zval::Long(destination) = &mut self.frames[fi].slots[dst as usize] else {
+                        unreachable!()
+                    };
+                    *destination = integer;
+                }
+                return true;
+            }
+        }
+        let cached = offset.and_then(|slot| defined_property(o, slot));
+        // The generic opcode holds a read pin across hooks and destination
+        // cleanup. The borrowed hit can omit it only if neither runs.
+        if let Some(value) = cached.as_ref()
+            && let Operand::Tmp(dst) = op.result
+            && matches!(
+                frame.slots[dst as usize],
+                Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+            )
+            && !value.is_ref()
+        {
+            if self.exception.is_none() {
+                self.set(fi, op.result, cached.unwrap());
+            }
+            return true;
+        }
+
+        let o = o.clone();
+        let value = cached.unwrap_or_else(|| {
+            let scope = self.scope_of(fi);
+            let Operand::Const(name) = op.op2 else {
+                unreachable!()
+            };
+            let Zval::Str(name) = self.lit(fi, name) else {
+                unreachable!()
+            };
+            self.read_property_with_site(&o, &name, scope.as_ref(), is, Some((fi, op.ext)))
+        });
+        if self.exception.is_none() {
+            // Preserve the direct-CV and $this opcodes' distinct handling of
+            // references returned by property hooks.
+            let value = if is || op.op1.is_unused() {
+                value.unref()
+            } else {
+                value
+            };
+            self.set(fi, op.result, value);
+        }
+        o.drop_borrow();
+        true
+    }
+
     /// FETCH_OBJ_R / FETCH_OBJ_IS on any value.
     pub(crate) fn fetch_obj_read(&mut self, fi: usize, v: &Zval, name: &ZStr, is: bool) -> Zval {
         match v {
@@ -484,6 +643,17 @@ impl Vm<'_> {
         scope: Option<&Rc<ClassEntry>>,
         is: bool,
     ) -> Zval {
+        self.read_property_with_site(o, name, scope, is, None)
+    }
+
+    fn read_property_with_site(
+        &mut self,
+        o: &ZObj,
+        name: &ZStr,
+        scope: Option<&Rc<ClassEntry>>,
+        is: bool,
+        site: Option<(usize, u32)>,
+    ) -> Zval {
         if plain_stdclass(o) && name.first() != Some(&0) {
             if let Some(value) = o
                 .dyn_props
@@ -516,12 +686,18 @@ impl Vm<'_> {
         let silent = is || ce.magic.get.is_some();
         match self.prop_lookup_inner(&ce, name, scope, silent) {
             PropLookup::Slot(i, info) => {
-                let value = {
-                    let props = o.props.borrow();
-                    let slot = &props[i];
-                    (!slot.is_undef()).then(|| slot.deref())
-                };
-                if let Some(value) = value {
+                if let Some(value) = defined_property(o, i) {
+                    if let Some((fi, site)) = site
+                        && cacheable_property_object(o)
+                    {
+                        let scope = scope.map(|scope| scope.id);
+                        self.frames[fi]
+                            .oa
+                            .as_ref()
+                            .unwrap()
+                            .property_cache
+                            .insert(site, ce.id, scope, info.slot);
+                    }
                     return value;
                 }
                 let was_unset = o.slot_flags.borrow()[i] & SLOT_UNSET != 0;
@@ -771,11 +947,198 @@ impl Vm<'_> {
 
     // ---- write -------------------------------------------------------------------------------
 
+    #[inline(always)]
+    fn cached_integer_property_slot(&self, fi: usize, op: &Op) -> Option<(&ZObj, usize)> {
+        let frame = &self.frames[fi];
+        let object = direct_property_receiver(frame, op.op1)?;
+        if object.flags() & PROPERTY_CACHE_BLOCKED_FLAGS != 0 {
+            return None;
+        }
+        let scope = frame.scope.as_ref().map(|scope| scope.id);
+        let (slot, accepted) = frame.oa.as_ref().unwrap().property_cache.get_write(
+            op.jmp & !crate::opcode::INTEGER_PROPERTY_UPDATE,
+            object.ce().id,
+            scope,
+        )?;
+        (accepted & mask::LONG != 0 && object.slot_flags.borrow()[slot] == 0)
+            .then_some((object, slot))
+    }
+
+    /// Literal assignment after OP_DATA evaluation. A miss returns the
+    /// original RHS so the ordinary handler can continue at property lookup.
+    pub(super) fn try_cached_property_write(
+        &mut self,
+        fi: usize,
+        op: &Op,
+        rhs: Zval,
+    ) -> Result<(), Zval> {
+        let frame = &self.frames[fi];
+        let Some(o) = direct_property_receiver(frame, op.op1) else {
+            return Err(rhs);
+        };
+        if o.flags() & PROPERTY_CACHE_BLOCKED_FLAGS != 0 || rhs.is_ref() {
+            return Err(rhs);
+        }
+        let scope = frame.scope.as_ref().map(|scope| scope.id);
+        let Some((slot, accepted)) =
+            frame
+                .oa
+                .as_ref()
+                .unwrap()
+                .property_cache
+                .get_write(op.jmp, o.ce().id, scope)
+        else {
+            return Err(rhs);
+        };
+        if o.slot_flags.borrow()[slot] != 0 {
+            return Err(rhs);
+        }
+        let mut props = o.props.borrow_mut();
+        let current = &mut props[slot];
+        if op.code == Opcode::AssignObjOp {
+            let (Zval::Long(left), Zval::Long(right)) = (&*current, &rhs) else {
+                return Err(rhs);
+            };
+            if accepted & mask::LONG == 0 {
+                return Err(rhs);
+            }
+            let next = if op.ext == Opcode::Add as u32 {
+                left.checked_add(*right)
+            } else {
+                left.checked_sub(*right)
+            };
+            let Some(next) = next else {
+                return Err(rhs);
+            };
+            *current = Zval::Long(next);
+            return Ok(());
+        }
+        if current.is_ref() || !accepts_cached_write(accepted, &rhs) {
+            return Err(rhs);
+        }
+        if matches!(
+            current,
+            Zval::Undef
+                | Zval::Null
+                | Zval::Bool(_)
+                | Zval::Long(_)
+                | Zval::Double(_)
+                | Zval::Str(_)
+        ) {
+            // Dropping these values cannot call back into the VM. Move the
+            // RHS straight into the slot because the expression result is unused.
+            *current = rhs;
+            return Ok(());
+        }
+        drop(props);
+        let o = o.clone();
+        // Preserve the generic write's old-value and receiver lifetimes
+        // across destruction. Internal classes never populate the cache.
+        #[cfg(feature = "ext-xsl")]
+        let old = o.props.borrow()[slot].clone();
+        let result = self.assign_to_declared_slot(&o, slot, rhs);
+        #[cfg(feature = "ext-xsl")]
+        drop(old);
+        o.drop_borrow();
+        if let Zval::Obj(obj) = result {
+            obj.drop_borrow();
+        }
+        Ok(())
+    }
+
+    pub(super) fn try_cached_integer_compound(&self, fi: usize, op: &Op, rhs: i64) -> Option<i64> {
+        let (object, slot) = self.cached_integer_property_slot(fi, op)?;
+        let mut props = object.props.borrow_mut();
+        let Zval::Long(left) = &mut props[slot] else {
+            return None;
+        };
+        let next = match super::paths::opcode_from_ext(op.ext) {
+            Opcode::Add => left.checked_add(rhs),
+            Opcode::Sub => left.checked_sub(rhs),
+            Opcode::Mul => left.checked_mul(rhs),
+            Opcode::BwAnd => Some(*left & rhs),
+            Opcode::BwOr => Some(*left | rhs),
+            Opcode::BwXor => Some(*left ^ rhs),
+            _ => None,
+        }?;
+        *left = next;
+        Some(next)
+    }
+
+    pub(super) fn try_cached_property_incdec(
+        &self,
+        fi: usize,
+        op: &Op,
+        inc: bool,
+        pre: bool,
+    ) -> Option<i64> {
+        if self.exception.is_some() {
+            return None;
+        }
+        let (object, slot) = self.cached_integer_property_slot(fi, op)?;
+        let mut props = object.props.borrow_mut();
+        let Zval::Long(old) = &mut props[slot] else {
+            return None;
+        };
+        let before = *old;
+        let after = before.checked_add(if inc { 1 } else { -1 })?;
+        *old = after;
+        Some(if pre { after } else { before })
+    }
+
+    fn cache_property_write(
+        &self,
+        fi: usize,
+        site: u32,
+        o: &ZObj,
+        scope: Option<&Rc<ClassEntry>>,
+        info: &PropInfo,
+    ) {
+        if site == 0
+            || info.is_readonly()
+            || info.has_hooks()
+            || !Self::has_set_access(info, scope)
+            || !cacheable_property_object(o)
+        {
+            return;
+        }
+        let accepted = match &info.ty {
+            None => u32::MAX,
+            Some(ty) if ty.is_mixed() => u32::MAX,
+            Some(ty) => ty.mask & (mask::ANY | mask::RESOURCE),
+        };
+        if accepted != 0 {
+            self.frames[fi]
+                .oa
+                .as_ref()
+                .unwrap()
+                .property_cache
+                .insert_write(
+                    site,
+                    o.ce().id,
+                    scope.map(|scope| scope.id),
+                    info.slot,
+                    accepted,
+                );
+        }
+    }
+
     /// `zend_std_write_property`. Returns the assigned value.
     pub fn write_property(&mut self, fi: usize, o: &ZObj, name: &ZStr, v: Zval) -> Option<Zval> {
+        self.write_property_at_site(fi, o, name, v, 0)
+    }
+
+    pub(super) fn write_property_at_site(
+        &mut self,
+        fi: usize,
+        o: &ZObj,
+        name: &ZStr,
+        v: Zval,
+        site: u32,
+    ) -> Option<Zval> {
         let scope = self.scope_of(fi);
         let strict = self.frame_strict(fi);
-        self.write_property_scoped(o, name, v, scope.as_ref(), strict)
+        self.write_property_with_site(o, name, v, scope.as_ref(), strict, Some((fi, site)))
     }
 
     pub fn write_property_scoped(
@@ -785,6 +1148,18 @@ impl Vm<'_> {
         v: Zval,
         scope: Option<&Rc<ClassEntry>>,
         strict: bool,
+    ) -> Option<Zval> {
+        self.write_property_with_site(o, name, v, scope, strict, None)
+    }
+
+    fn write_property_with_site(
+        &mut self,
+        o: &ZObj,
+        name: &ZStr,
+        v: Zval,
+        scope: Option<&Rc<ClassEntry>>,
+        strict: bool,
+        site: Option<(usize, u32)>,
     ) -> Option<Zval> {
         let v = v.unref();
         if let Some(r) = crate::builtins::classes::write_property_hook(self, o, name, &v) {
@@ -845,6 +1220,9 @@ impl Vm<'_> {
                 if !self.check_write_visibility(&info, &ce, name, scope, o, i)? {
                     return None;
                 }
+                if let Some((fi, site)) = site {
+                    self.cache_property_write(fi, site, o, scope, &info);
+                }
                 let v = match &info.ty {
                     Some(t) => {
                         // `zend_std_write_property` ADDREFs across type
@@ -887,20 +1265,13 @@ impl Vm<'_> {
                 Some(r)
             }
             PropLookup::Dynamic => {
-                let exists = o
+                let position = o
                     .dyn_props
                     .borrow()
                     .as_ref()
-                    .is_some_and(|d| d.query_str(name, |_| ()).is_some());
-                if exists {
+                    .and_then(|d| d.find_str_pos(name));
+                if let Some(position) = position {
                     let mut keep = Vec::new();
-                    let position = o
-                        .dyn_props
-                        .borrow()
-                        .as_ref()
-                        .unwrap()
-                        .find_str_pos(name)
-                        .unwrap();
                     keep.push(Keep::obj(o.clone()));
                     return Some(self.assign_to_dynamic_slot(o, position, v));
                 }
@@ -1761,11 +2132,15 @@ impl Vm<'_> {
         name: &ZStr,
         code: crate::opcode::Opcode,
         v: Zval,
+        site: u32,
     ) -> Option<Zval> {
         let mut keep = vec![Keep::obj(o.clone())];
         let scope = self.scope_of(fi);
         let info = match self.prop_lookup(o.ce(), name, scope.as_ref()) {
-            PropLookup::Slot(_, i) => Some(i),
+            PropLookup::Slot(_, i) => {
+                self.cache_property_write(fi, site, o, scope.as_ref(), &i);
+                Some(i)
+            }
             _ => None,
         };
         match self.property_location(fi, o, name, FetchMode::RwQuiet, &mut keep) {
@@ -1847,11 +2222,15 @@ impl Vm<'_> {
         name: &ZStr,
         inc: bool,
         pre: bool,
+        site: u32,
     ) -> Option<Zval> {
         let mut keep = vec![Keep::obj(o.clone())];
         let scope = self.scope_of(fi);
         let info = match self.prop_lookup(o.ce(), name, scope.as_ref()) {
-            PropLookup::Slot(_, i) => Some(i),
+            PropLookup::Slot(_, i) => {
+                self.cache_property_write(fi, site, o, scope.as_ref(), &i);
+                Some(i)
+            }
             _ => None,
         };
         match self.property_location(fi, o, name, FetchMode::RwQuiet, &mut keep) {
@@ -2676,7 +3055,9 @@ impl Vm<'_> {
         scope: Option<&Rc<ClassEntry>>,
         late_static: bool,
     ) -> MethodLookup {
-        self.find_method_with_scope(obj_ce, lc, late_static, |_| scope.cloned())
+        self.find_method_with_scope(obj_ce, lc, obj_ce.methods.get(lc), late_static, |_| {
+            scope.cloned()
+        })
     }
 
     pub(super) fn find_instance_method_in_frame(
@@ -2684,20 +3065,42 @@ impl Vm<'_> {
         obj_ce: &Rc<ClassEntry>,
         name: &[u8],
         fi: usize,
+        cache_info: u32,
     ) -> MethodLookup {
+        use crate::opcode::METHOD_NAME_LOWERCASE;
+
         let mut buffer = [0; 64];
-        let lc = super::lowercase_lookup_name(name, &mut buffer);
-        self.find_method_with_scope(obj_ce, &lc, false, |vm| vm.scope_of(fi))
+        let lc = if cache_info & METHOD_NAME_LOWERCASE != 0 {
+            std::borrow::Cow::Borrowed(name)
+        } else {
+            super::lowercase_lookup_name(name, &mut buffer)
+        };
+        let cache_slot = cache_info & !METHOD_NAME_LOWERCASE;
+        let method = obj_ce.methods.get_full(lc.as_ref());
+        if cache_slot != 0
+            && !obj_ce.has_internal_handlers
+            && let Some((index, _, f)) = method
+            // CHANGED can select a caller's private ancestor method.
+            && f.flags & (acc::PPP_MASK | acc::CHANGED | acc::STATIC | acc::ABSTRACT) == acc::PUBLIC
+            && let Some(oa) = &self.frames[fi].oa
+        {
+            oa.method_cache.insert(cache_slot, obj_ce.id, index);
+            return MethodLookup::Found(f.clone());
+        }
+        self.find_method_with_scope(obj_ce, &lc, method.map(|(_, _, f)| f), false, |vm| {
+            vm.scope_of(fi)
+        })
     }
 
     fn find_method_with_scope(
         &mut self,
         obj_ce: &Rc<ClassEntry>,
         lc: &[u8],
+        method: Option<&FuncRef>,
         late_static: bool,
         scope: impl FnOnce(&Self) -> Option<Rc<ClassEntry>>,
     ) -> MethodLookup {
-        let Some(f) = obj_ce.methods.get(lc).cloned() else {
+        let Some(f) = method.cloned() else {
             if let Some(c) = obj_ce.magic.call.clone() {
                 return MethodLookup::Magic(c);
             }

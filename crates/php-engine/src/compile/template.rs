@@ -601,7 +601,11 @@ impl Freeze {
         finish_node!(self, functions, ptr, value)
     }
     fn code(&mut self, o: &OpArrayRef) -> Option<Id> {
-        if !self.discard_runtime_caches && o.fn_cache.iter().any(|c| c.borrow().is_some()) {
+        if !self.discard_runtime_caches
+            && (o.method_cache.is_dirty()
+                || o.property_cache.is_dirty()
+                || o.fn_cache.iter().any(|c| c.borrow().is_some()))
+        {
             return None;
         }
         let ptr = begin_node!(self, code, o);
@@ -1018,6 +1022,10 @@ impl Thaw<'_> {
             auto_globals: o.auto_globals.clone(),
             fn_cache: (0..o.ops.len()).map(|_| Default::default()).collect(),
             fn_cache_dirty: std::cell::Cell::new(false),
+            method_cache: Default::default(),
+            class_constant_cache: Default::default(),
+            property_cache: Default::default(),
+            has_integer_loops: false,
             tmp_def: o.tmp_def.iter().copied().collect(),
             new_live: o
                 .new_live
@@ -1127,7 +1135,7 @@ mod tests {
         }
     }
     fn file() -> CompiledFile {
-        let src = b"<?php function f() { static $n = 0; return ++$n; } $a = ['key' => [1, 2]];";
+        let src = b"<?php function f() { static $n = 0; return ++$n; } $a = ['key' => [1, 2]]; $x->$name(); $x->method(); $x->property;";
         let ast = php_parser::parse(src).unwrap();
         crate::compile::compile(&Env, &ast, b"template-test.php", src, false, true)
             .unwrap()
@@ -1156,6 +1164,27 @@ mod tests {
         assert!(!ZStr::ptr_eq(&a.main.filename, &b.main.filename));
         a.functions[0].statics.borrow_mut().push(Zval::Long(99));
         assert!(b.functions[0].statics.borrow().is_empty());
+        let slots: Vec<_> = a
+            .main
+            .ops
+            .iter()
+            .filter(|op| op.code == crate::opcode::Opcode::InitMethodCall)
+            .map(|op| op.ext)
+            .collect();
+        // Dynamic names do not get a slot.
+        assert_eq!(slots, [0, 1 | crate::opcode::METHOD_NAME_LOWERCASE]);
+        a.main.method_cache.insert(1, 0, 0);
+        assert_eq!(a.main.method_cache.get(1, 0), Some(0));
+        assert!(b.main.method_cache.get(1, 0).is_none());
+        let stale = Template::freeze(&a, &[]);
+        assert!(stale.is_none());
+        a.main.clear_runtime_caches();
+        assert!(a.main.method_cache.get(1, 0).is_none());
+        a.main.property_cache.insert(1, 0, None, 0);
+        assert!(b.main.property_cache.get(1, 0, None).is_none());
+        assert!(Template::freeze(&a, &[]).is_none());
+        a.main.clear_runtime_caches();
+        assert!(a.main.property_cache.get(1, 0, None).is_none());
         *a.main.fn_cache[0].borrow_mut() = Some(a.functions[0].clone());
         assert!(b.main.fn_cache[0].borrow().is_none());
         let arr = |f: &CompiledFile| {

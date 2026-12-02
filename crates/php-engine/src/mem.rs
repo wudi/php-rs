@@ -155,6 +155,25 @@ pub(crate) fn note_reallocation(
 ) {
     with_model(|model| model.note_reallocation(old.into(), old_size, new.into(), new_size, raw));
 }
+
+#[cfg(all(test, feature = "heap-accounting-shadow"))]
+pub(crate) fn observe_reused_buffer(
+    old: usize,
+    old_size: usize,
+    new: usize,
+    new_size: usize,
+    raw: bool,
+) {
+    heap_shadow::run(|model| {
+        if old_size == 0 {
+            model.note_alloc_kind(new_size, raw, new.into());
+        } else if new_size == 0 {
+            model.note_free_kind(old_size, raw, old.into());
+        } else {
+            model.note_reallocation(old.into(), old_size, new.into(), new_size, raw);
+        }
+    });
+}
 /// Opaque dependency allocations use a separate identity domain. No address
 /// arithmetic, allocator-header access or fabricated pointer is involved.
 pub(crate) fn note_opaque_alloc(n: usize, raw: bool, id: std::num::NonZeroU64) {

@@ -61,6 +61,8 @@ pub mod acc {
     pub const IMPLICIT_ABSTRACT: u32 = 1 << 28;
     /// internal method: `@tentative-return-type` (ZEND_ACC_TENTATIVE_RETURN_TYPE)
     pub const TENTATIVE_RETURN_TYPE: u32 = 1 << 29;
+    /// Bundled string query that can run on exact arguments without a frame.
+    pub(crate) const FAST_STRING_QUERY: u32 = 1 << 30;
 }
 
 /// A declared attribute (`#[Name(args)]`), arguments as constant exprs.

@@ -164,12 +164,7 @@ pub(super) struct Function {
 
 impl Function {
     pub(super) fn compile(oa: &OpArray, plan: &FuncPlan) -> Option<Self> {
-        let [call] = plan.builtin_intrinsics.as_slice() else {
-            return None;
-        };
-        let arity = query_arity(call.kind)?;
-        if plan.ret_ty != Some(ValTy::Scalar(call.ret_ty))
-            || plan.ret_widen_float
+        if plan.ret_widen_float
             || !plan.self_calls.is_empty()
             || !plan.inlined_funcs.is_empty()
             || !plan.inlined_oas.is_empty()
@@ -181,38 +176,89 @@ impl Function {
             || !plan.param_tys.iter().enumerate().all(|(index, &ty)| {
                 ty == ValTy::Str && plan.slots.get(index) == Some(&(index as u32, ty))
             })
-            || call.arg_ops.len() != arity
         {
             return None;
         }
 
-        // The analyzer has resolved the call target and arguments. The leaf
-        // admits only setup for that call and a direct return of its result.
+        let (kind, scalar, start_ip, query_ip, first, second) = match plan
+            .builtin_intrinsics
+            .as_slice()
+        {
+            [call] => {
+                let arity = query_arity(call.kind)?;
+                if call.arg_ops.len() != arity
+                    || !oa
+                        .ops
+                        .get(call.init_ip + 1..call.do_fcall_ip)?
+                        .iter()
+                        .all(|op| {
+                            matches!(
+                                op.code,
+                                Opcode::Nop | Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
+                            )
+                        })
+                {
+                    return None;
+                }
+                let read = |(_, argument, ty)| {
+                    if ty != ValTy::Str {
+                        return None;
+                    }
+                    Argument::compile(oa, &plan.param_tys, argument, arity == 2)
+                };
+                (
+                    call.kind,
+                    call.ret_ty,
+                    call.init_ip,
+                    call.do_fcall_ip,
+                    read(call.arg_ops[0])?,
+                    if arity == 2 {
+                        Some(read(call.arg_ops[1])?)
+                    } else {
+                        None
+                    },
+                )
+            }
+            [] => {
+                let &ip = plan
+                    .reachable
+                    .iter()
+                    .find(|&&ip| oa.ops[ip].code == Opcode::Strlen)?;
+                let first = Argument::compile(
+                    oa,
+                    &plan.param_tys,
+                    BuiltinArg::Direct(oa.ops[ip].op1),
+                    false,
+                )?;
+                (
+                    BuiltinIntrinsicKind::Strlen,
+                    ScalarTy::Int,
+                    ip,
+                    ip,
+                    first,
+                    None,
+                )
+            }
+            _ => return None,
+        };
+
+        // Admit only parameter setup, one query and a direct return of its result.
         let &return_ip = plan.reachable.last()?;
-        if !plan.reachable.iter().copied().eq(0..=return_ip)
+        if plan.ret_ty != Some(ValTy::Scalar(scalar))
+            || !plan.reachable.iter().copied().eq(0..=return_ip)
             || !oa
                 .ops
-                .get(..call.init_ip)?
+                .get(..start_ip)?
                 .iter()
                 .all(|op| matches!(op.code, Opcode::Nop | Opcode::Recv | Opcode::RecvInit))
-            || !oa
-                .ops
-                .get(call.init_ip + 1..call.do_fcall_ip)?
-                .iter()
-                .all(|op| {
-                    matches!(
-                        op.code,
-                        Opcode::Nop | Opcode::SendVal | Opcode::SendVar | Opcode::SendVarEx
-                    )
-                })
         {
             return None;
         }
-        let mut value = oa.ops.get(call.do_fcall_ip)?.result;
+        let mut value = oa.ops.get(query_ip)?.result;
         if value.is_unused() {
             return None;
         }
-        for op in oa.ops.get(call.do_fcall_ip + 1..return_ip)? {
+        for op in oa.ops.get(query_ip + 1..return_ip)? {
             match op.code {
                 Opcode::Nop | Opcode::Free => {}
                 Opcode::VerifyReturnType if op.op1 == value && !op.result.is_unused() => {
@@ -225,21 +271,11 @@ impl Function {
         if ret.code != Opcode::Return || ret.op1 != value {
             return None;
         }
-        let read = |(_, argument, ty)| {
-            if ty != ValTy::Str {
-                return None;
-            }
-            Argument::compile(oa, &plan.param_tys, argument, arity == 2)
-        };
         Some(Self {
-            kind: call.kind,
-            first: read(call.arg_ops[0])?,
-            second: if arity == 2 {
-                Some(read(call.arg_ops[1])?)
-            } else {
-                None
-            },
-            resume_ip: u32::try_from(call.init_ip).ok()?,
+            kind,
+            first,
+            second,
+            resume_ip: u32::try_from(start_ip).ok()?,
         })
     }
 

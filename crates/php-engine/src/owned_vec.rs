@@ -258,6 +258,28 @@ impl OwnedVec<crate::array::Bucket> {
 }
 
 impl OwnedVec<crate::zval::Zval> {
+    /// Reserve physical storage for empty cached frame slots. A lease is
+    /// established separately for each use of the storage.
+    pub(crate) fn idle_slots(capacity: usize) -> Self {
+        let _metadata = crate::mem::pause();
+        Self::from_legacy_vec(Vec::with_capacity(capacity))
+    }
+
+    pub(crate) fn activate_slots(&mut self) {
+        debug_assert!(self.is_empty() && self.capacity() != 0);
+        self.allocation = BufferAllocation::new_reused();
+        self.allocation
+            .changed(0, 0, self.values.as_ptr() as usize, self.bytes());
+    }
+
+    pub(crate) fn retire_slots(&mut self) {
+        // Release PHP values first. Cleanup can reenter and allocate slots.
+        self.values.clear();
+        self.allocation
+            .changed(self.values.as_ptr() as usize, self.bytes(), 0, 0);
+        self.allocation = BufferAllocation::legacy();
+    }
+
     // Zval clones retain existing handles; they do not allocate PHP payloads
     // or call user code inside the buffer's physical allocation marker.
     pub(crate) fn copy_values(&self) -> Self {
@@ -285,6 +307,16 @@ impl OwnedVec<crate::zval::Zval> {
     pub(crate) fn resize_undef(&mut self, len: usize) {
         self.mutate(len.saturating_sub(self.len()), |values| {
             values.resize_with(len, || crate::zval::Zval::Undef)
+        });
+    }
+
+    /// Growing a user frame preserves the exact requested capacity.
+    #[inline]
+    pub(crate) fn resize_undef_exact(&mut self, len: usize) {
+        let additional = len.saturating_sub(self.len());
+        self.mutate(additional, |values| {
+            values.reserve_exact(additional);
+            values.resize_with(len, || crate::zval::Zval::Undef);
         });
     }
 }

@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use super::{ArrayBody, ArrayEntries, ArraySnapshot, BucketToken, CursorPositions, Key};
 use crate::array_storage::SlotRead;
-use crate::zval::Zval;
+use crate::zval::{ZStr, Zval};
 
 pub struct ZArray {
     pub(super) body: ArrayStorage,
@@ -200,6 +200,9 @@ impl ZArray {
     }
     pub fn find_str_pos(&self, key: &[u8]) -> Option<usize> {
         self.body.borrow().find_str_pos(key)
+    }
+    pub(crate) fn find_zstr_pos(&self, key: &ZStr) -> Option<usize> {
+        self.body.borrow().find_zstr_pos(key)
     }
     pub fn valid_pos(&self, position: usize) -> usize {
         self.body.borrow().valid_pos(position)
@@ -421,6 +424,16 @@ impl ZArray {
             .body
             .borrow()
             .query_str(key, |value| query.take().unwrap()(value));
+        drop(query);
+        result
+    }
+
+    pub(crate) fn query_zstr<R>(&self, key: &ZStr, query: impl FnOnce(&Zval) -> R) -> Option<R> {
+        let mut query = Some(query);
+        let result = self
+            .body
+            .borrow()
+            .query_zstr(key, |value| query.take().unwrap()(value));
         drop(query);
         result
     }

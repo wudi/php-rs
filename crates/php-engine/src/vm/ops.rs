@@ -1505,8 +1505,7 @@ impl Vm<'_> {
         // Dynamic properties make `zend_std_compare_objects` compare the
         // property hashtables. That stack check reports "during comparison";
         // the object-handler wording is only for the declared-property walk.
-        let via_properties_table =
-            a.dyn_props.borrow().is_some() || b.dyn_props.borrow().is_some();
+        let via_properties_table = a.dyn_props.borrow().is_some() || b.dyn_props.borrow().is_some();
         if COMPARING.with(|c| c.borrow().len() >= MAX_COMPARISON_DEPTH) {
             if via_properties_table {
                 self.plain_error("Maximum call stack size reached during comparison");

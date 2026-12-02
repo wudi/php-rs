@@ -481,6 +481,15 @@ pub fn class_by_id(id: ClassId) -> Rc<ClassEntry> {
     CLASSES.with(|c| c.borrow()[id as usize].clone())
 }
 
+/// Read an arena entry without retaining it. The query must not invoke PHP
+/// or mutate the class arena while the borrow is live.
+pub(crate) fn query_class_by_id<R>(id: ClassId, query: impl FnOnce(&ClassEntry) -> R) -> Option<R> {
+    CLASSES.with(|classes| {
+        let classes = classes.borrow();
+        classes.get(id as usize).map(|class| query(class))
+    })
+}
+
 /// Number of entries currently registered in this thread's class arena.
 pub fn class_count() -> usize {
     CLASSES.with(|c| c.borrow().len())

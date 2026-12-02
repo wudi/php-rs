@@ -9,6 +9,7 @@
 //!    - Function & inherited method `static` variables
 //!    - `PropInfo::default` restoration after `init_class_defaults` `.take()`
 //!    - `OpArray::fn_cache` reset when preloaded code calls request-local functions
+//!    - Member cache reset when a later request reuses a ClassId
 //!    - Backed enum cases created fresh per request
 //! 3. Seamless composition with `.phprs-idx` binary symbol indexes and Cranelift JIT.
 //! 4. Clean error reporting on failing preload scripts.
@@ -16,6 +17,80 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[test]
+fn super_preload_member_targets_follow_reused_class_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let preload = write_file(
+        dir.path(),
+        "preload.php",
+        "<?php function dispatch($receiver) { return $receiver->value(); }
+         function property($receiver) { return $receiver->label; }
+         function update_label($receiver, $label) { $receiver->label = $label; }
+         function increment_counter($receiver) { return $receiver->counter++; }
+         function named_label() { return Receiver::LABEL; }
+         function enum_label() { return Choice::Ready; }
+         class ConstantReader {
+             public static function constant_value() { return static::LABEL; }
+         }",
+    );
+    // Each request declares the same class in the same arena position, with
+    // different code and method statics. The method, property, constant, and
+    // enum singleton change table position.
+    let first = write_file(
+        dir.path(),
+        "first.php",
+        r#"<?php
+class Receiver extends ConstantReader {
+    public const LABEL = 'alpha';
+    public $label = 'alpha';
+    public int $counter = 10;
+    public function value() { static $n = 0; return 'first:' . ++$n; }
+}
+enum Choice: string { case Ready = 'alpha'; }
+$receiver = new Receiver();
+echo dispatch($receiver), ' ', dispatch($receiver), "\n";
+echo property($receiver), ' ', property($receiver), "\n";
+update_label($receiver, 'one');
+update_label($receiver, 'two');
+echo property($receiver), "\n";
+echo increment_counter($receiver), ' ', increment_counter($receiver), "\n";
+echo Receiver::constant_value(), ' ', Receiver::constant_value(), "\n";
+echo named_label(), ' ', named_label(), "\n";
+echo enum_label()->value, ' ', enum_label()->value, "\n";
+"#,
+    );
+    let second = write_file(
+        dir.path(),
+        "second.php",
+        &fs::read_to_string(&first)
+            .unwrap()
+            .replace(
+                "class Receiver extends ConstantReader {",
+                "class Receiver extends ConstantReader { public const OTHER = 'wrong'; public $other = 'wrong'; public function other() { return 'wrong'; }",
+            )
+            .replace(
+                "enum Choice: string { case Ready = 'alpha'; }",
+                "enum Choice: string { case Other = 'wrong'; case Ready = 'alpha'; }\n$other = Choice::Other;",
+            )
+            .replace("first:", "second:")
+            .replace("'alpha'", "'beta'")
+            .replace("$counter = 10", "$counter = 30"),
+    );
+    let output = Command::new(php_rs_bin())
+        .args(["-n", "--no-jit", "--preload"])
+        .arg(preload)
+        .args(["--workers", "1", "--run"])
+        .args([first, second])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"first:1 first:2\nalpha alpha\ntwo\n10 11\nalpha alpha\nalpha alpha\nalpha alpha\nsecond:1 second:2\nbeta beta\ntwo\n30 31\nbeta beta\nbeta beta\nbeta beta\n"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
 
 #[test]
 fn super_preload_nested_static_functions_stay_request_local() {

@@ -248,10 +248,14 @@ pub(super) fn seed_buffer(index: usize, value: ZStr) -> Result<i64, ZStr> {
     }
 }
 pub(super) fn with_bytes<R>(word: i64, query: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    with_value(word, |value| query(value.as_bytes()))
+}
+
+pub(super) fn with_value<R>(word: i64, query: impl FnOnce(&ZStr) -> R) -> Option<R> {
     CURRENT
         .try_with(|cell| {
             let state = cell.try_borrow().ok()?;
-            Some(query(state.as_ref()?.value(word)?.as_bytes()))
+            Some(query(state.as_ref()?.value(word)?))
         })
         .ok()
         .flatten()

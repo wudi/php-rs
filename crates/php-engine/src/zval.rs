@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::array::ArrayHandle;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
@@ -26,9 +26,24 @@ pub struct ZStr(StringHandle);
 #[derive(Clone)]
 pub struct StringHandle {
     // None exists only while a consumed handle transfers its Vec out.
-    bytes: Option<Rc<ByteBuffer>>,
+    bytes: Option<Rc<StringBytes>>,
     // Field order matters: last-owner release follows Rc/payload destruction.
     allocation: crate::heap_allocation::StringAllocation,
+}
+
+struct StringBytes {
+    buffer: ByteBuffer,
+    // Zero means uncached. A hash of zero is valid and is recomputed.
+    array_hash: Cell<u64>,
+}
+
+impl StringBytes {
+    fn new(buffer: ByteBuffer) -> Self {
+        Self {
+            buffer,
+            array_hash: Cell::new(0),
+        }
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -48,7 +63,7 @@ impl StringHandle {
     fn from_buffer(bytes: ByteBuffer) -> Self {
         let mut allocation = crate::heap_allocation::StringAllocation::new();
         let _physical = allocation.physical_scope();
-        let bytes = Rc::new(bytes);
+        let bytes = Rc::new(StringBytes::new(bytes));
         allocation.disarm();
         Self {
             bytes: Some(bytes),
@@ -61,14 +76,14 @@ impl StringHandle {
         // Like Rc::make_mut, allocate the header before cloning its payload.
         // new_cyclic provides safe in-place initialization; its Weak is unused
         // and never escapes, so the completed handle has no weak observers.
-        let bytes = Rc::new_cyclic(|_| source.clone());
+        let bytes = Rc::new_cyclic(|_| StringBytes::new(source.clone()));
         allocation.disarm();
         Self {
             bytes: Some(bytes),
             allocation,
         }
     }
-    fn buffer(&self) -> &Rc<ByteBuffer> {
+    fn buffer(&self) -> &Rc<StringBytes> {
         self.bytes.as_ref().expect("live string handle")
     }
     pub fn identity(&self) -> usize {
@@ -81,19 +96,24 @@ impl StringHandle {
         Rc::ptr_eq(a.buffer(), b.buffer())
     }
     pub fn as_bytes(&self) -> &[u8] {
-        self.buffer()
+        &self.buffer().buffer
     }
     fn make_mut(&mut self) -> &mut ByteBuffer {
         if self.rc_count() > 1 {
-            *self = Self::copy_from(self.buffer());
+            *self = Self::copy_from(&self.buffer().buffer);
         }
         // Opaque handles expose neither raw Rc owners nor Weak observers.
-        Rc::get_mut(self.bytes.as_mut().unwrap()).expect("exclusive string buffer")
+        let bytes = Rc::get_mut(self.bytes.as_mut().unwrap()).expect("exclusive string buffer");
+        bytes.array_hash.set(0);
+        &mut bytes.buffer
     }
     fn into_buffer(mut self) -> ByteBuffer {
         let bytes = self.bytes.take().unwrap();
         let exclusive = Rc::strong_count(&bytes) == 1;
-        let bytes = Rc::try_unwrap(bytes).unwrap_or_else(|rc| (*rc).clone());
+        let bytes = match Rc::try_unwrap(bytes) {
+            Ok(bytes) => bytes.buffer,
+            Err(shared) => shared.buffer.clone(),
+        };
         // try_unwrap has retired this header; the Vec itself moves on.
         if exclusive {
             self.allocation.arm();
@@ -205,6 +225,17 @@ impl ZStr {
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
+    }
+    #[inline]
+    pub(crate) fn array_hash(&self) -> u64 {
+        let bytes = self.0.buffer();
+        let cached = bytes.array_hash.get();
+        if cached != 0 {
+            return cached;
+        }
+        let hash = crate::array::hash_bytes(&bytes.buffer);
+        bytes.array_hash.set(hash);
+        hash
     }
     /// Mutable access separates shared bytes and clears both per-view flags.
     #[inline]

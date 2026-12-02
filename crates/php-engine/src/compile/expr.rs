@@ -3009,8 +3009,7 @@ impl<'e> Compiler<'e> {
 
     fn compile_call(&mut self, callee: &Expr, args: Option<&[Arg]>, line: u32) -> CResult<Operand> {
         if let ExprKind::Name(n) = &callee.kind {
-            // Zend dedicated builtins require a statically resolved internal
-            // function, with one positional argument, can bypass INIT/SEND/CALL.
+            // Dedicated opcodes require a statically resolved internal function.
             // Resolve aliases first; namespace fallback calls remain dynamic.
             if let Some([arg]) = args {
                 if arg.name.is_none() && !arg.unpack {
@@ -3020,10 +3019,16 @@ impl<'e> Compiler<'e> {
                         let intrinsic = match target.as_bytes() {
                             b"count" => Some((Opcode::Count, 0)),
                             b"sizeof" => Some((Opcode::Count, 1)),
+                            b"strlen" => Some((Opcode::Strlen, 0)),
                             _ => Self::typecheck_mask(&target).map(|m| (Opcode::TypeCheck, m)),
                         };
                         if let Some((opcode, extra)) = intrinsic {
                             if self.env.function_is_builtin(&target) {
+                                if opcode == Opcode::Strlen
+                                    && let ExprKind::Str(bytes) = &Self::unparen(&arg.value).kind
+                                {
+                                    return Ok(self.lit(Zval::Long(bytes.len() as i64)));
+                                }
                                 let value = self.compile_expr(&arg.value)?;
                                 // Keep the operand's line, as Zend does: an
                                 // undefined CV in a multiline call warns there.
@@ -3033,6 +3038,22 @@ impl<'e> Compiler<'e> {
                             }
                         }
                     }
+                }
+            }
+            if let Some([key, array]) = args
+                && !key.unpack
+                && !array.unpack
+                && key.name.is_none()
+                && array.name.is_none()
+            {
+                let (primary, fallback) = self.resolve_function_name(n);
+                if fallback.is_none()
+                    && primary.as_bytes().eq_ignore_ascii_case(b"array_key_exists")
+                    && self.env.function_is_builtin(b"array_key_exists")
+                {
+                    let key = self.compile_expr(&key.value)?;
+                    let array = self.compile_expr(&array.value)?;
+                    return Ok(self.emit_tmp(Opcode::ArrayKeyExists, key, array));
                 }
             }
             let lc = n.text.to_ascii_lowercase();

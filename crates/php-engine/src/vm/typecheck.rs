@@ -233,20 +233,10 @@ impl Vm<'_> {
                 _ => {}
             }
         }
-        if m & mask::STRING != 0 {
-            match v {
-                Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) => {
-                    return self.to_zstr(v).map(Zval::Str);
-                }
-                Zval::Obj(o)
-                    if o.ce().magic.tostring.is_some()
-                        || crate::builtins::classes::has_string_cast(o) =>
-                {
-                    let o = o.clone();
-                    return self.object_to_string(&o).map(Zval::Str);
-                }
-                _ => {}
-            }
+        if m & mask::STRING != 0
+            && let Some(string) = self.coerce_string_weak(v, true)
+        {
+            return Some(Zval::Str(string));
         }
         if m & mask::BOOL == mask::BOOL {
             match v {
@@ -257,6 +247,25 @@ impl Vm<'_> {
             }
         }
         None
+    }
+
+    /// ZPP keeps a separate copy during an object cast. Dedicated opcodes
+    /// can supply that copy themselves alongside the original operand.
+    pub(crate) fn coerce_string_weak(&mut self, value: &Zval, copy_object: bool) -> Option<ZStr> {
+        match value {
+            Zval::Long(_) | Zval::Double(_) | Zval::Bool(_) => self.to_zstr(value),
+            Zval::Obj(object)
+                if object.ce().magic.tostring.is_some()
+                    || crate::builtins::classes::has_string_cast(object) =>
+            {
+                if copy_object {
+                    self.object_to_string(&object.clone())
+                } else {
+                    self.object_to_string(object)
+                }
+            }
+            _ => None,
+        }
     }
 
     /// `zend_parse_arg_long_weak`: Some(Some(l)) ok, Some(None) not

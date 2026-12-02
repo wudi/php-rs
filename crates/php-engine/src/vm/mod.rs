@@ -16,6 +16,7 @@ pub mod frame_owner;
 pub mod gc;
 pub mod generator;
 pub mod include;
+pub(crate) mod integer_loop;
 pub mod iter;
 mod location;
 mod native_stack;
@@ -674,6 +675,9 @@ pub struct VmState {
     /// Whether checked compilation of hot PHP code is enabled.
     #[cfg(feature = "jit")]
     pub jit_enabled: bool,
+    /// Let JIT-specific tests exercise OSR even for loops handled by the interpreter.
+    #[cfg(all(test, feature = "jit"))]
+    pub(crate) integer_batches_enabled: bool,
     /// Print JIT compilation & execution summary on VM drop.
     #[cfg(feature = "jit")]
     pub jit_print_stats: bool,
@@ -1111,6 +1115,8 @@ impl Vm<'_> {
             jit_globals: std::cell::RefCell::new(Vec::new()),
             #[cfg(feature = "jit")]
             jit_enabled: crate::jit::default_enabled(),
+            #[cfg(all(test, feature = "jit"))]
+            integer_batches_enabled: true,
             #[cfg(feature = "jit")]
             jit_print_stats: false,
             #[cfg(feature = "jit")]

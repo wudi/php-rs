@@ -97,6 +97,7 @@ impl Slots<'_> {
                 };
                 !is_string(op.result)
                     && !(matches!(op.code, Opcode::Assign | Opcode::AssignOp) && is_string(op.op1))
+                    && !(op.code == Opcode::ArrayKeyExists && is_string(op.op1))
                     && !(matches!(op.code, Opcode::IsIdentical | Opcode::IsNotIdentical)
                         && is_string(op.op1)
                         && is_string(op.op2))
@@ -595,6 +596,15 @@ enum Receiver {
     Local(Word),
 }
 
+impl Receiver {
+    fn read(self, slots: &[i64; MAX_JIT_SLOTS], ctx: &JitCtx) -> i64 {
+        match self {
+            Self::This => ctx.this_word,
+            Self::Local(word) => word.read(slots),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Property {
     receiver: Receiver,
@@ -625,10 +635,7 @@ impl Property {
     }
 
     fn receiver(self, slots: &[i64; MAX_JIT_SLOTS], ctx: &JitCtx) -> i64 {
-        match self.receiver {
-            Receiver::This => ctx.this_word,
-            Receiver::Local(word) => word.read(slots),
-        }
+        self.receiver.read(slots, ctx)
     }
 
     fn read(self, slots: &[i64; MAX_JIT_SLOTS], ctx: &JitCtx) -> Option<i64> {
@@ -700,7 +707,7 @@ enum InlineBody {
         parameters: Vec<StringTarget>,
     },
     Method {
-        receiver: Word,
+        receiver: Receiver,
         class_slot: u8,
         path: ReturnPath,
         writes_property: bool,
@@ -770,8 +777,13 @@ impl InlineCall {
     }
 
     fn compile_method(oa: &OpArray, slots: Slots<'_>, site: &InlinedMethodSite) -> Option<Self> {
-        let (receiver, ValTy::Obj(_)) = Word::typed(oa, slots, site.obj_op)? else {
-            return None;
+        let receiver = if site.obj_op.is_unused() {
+            Receiver::This
+        } else {
+            let (word, ValTy::Obj(_)) = Word::typed(oa, slots, site.obj_op)? else {
+                return None;
+            };
+            Receiver::Local(word)
         };
         let args = site
             .arg_ops
@@ -946,9 +958,13 @@ impl InlineCall {
                 path,
                 writes_property,
             } => {
-                let word = receiver.read(slots);
+                let word = receiver.read(slots, ctx);
                 let class = *ctx.class_ids.get(usize::from(*class_slot))?;
-                if object_owner::with(word, |object| object.ce.id == class) != Some(true) {
+                if object_owner::with(word, |object| {
+                    object.ce.id == class
+                        && object.flags.get() & super::analyze::OBJ_UNSAFE_FLAGS == 0
+                }) != Some(true)
+                {
                     return None;
                 }
                 let previous = std::mem::replace(&mut ctx.this_word, word);
@@ -1249,6 +1265,13 @@ enum Step {
         hash: u64,
         resume_ip: u32,
     },
+    ArrayKeyExists {
+        target: usize,
+        array: Word,
+        key: Word,
+        string_key: bool,
+        resume_ip: u32,
+    },
     PushPacked {
         array: Word,
         element: ScalarTy,
@@ -1310,6 +1333,7 @@ impl Step {
             | Self::ReadArray { resume_ip, .. }
             | Self::ReadStringArray { resume_ip, .. }
             | Self::IssetArray { resume_ip, .. }
+            | Self::ArrayKeyExists { resume_ip, .. }
             | Self::PushPacked { resume_ip, .. }
             | Self::WriteArray { resume_ip, .. }
             | Self::ReadProperty { resume_ip, .. }
@@ -1735,6 +1759,21 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                     resume_ip: u32::try_from(ip).ok()?,
                 }
             }
+            Opcode::Strlen => {
+                let (string, ValTy::Str) = read(op.op1)? else {
+                    return None;
+                };
+                Step::Builtin {
+                    target: slots.find(op.result, INTEGER)?,
+                    function: Builtin::String {
+                        kind: BuiltinIntrinsicKind::Strlen,
+                        first: string,
+                        second: None,
+                        summary: slots.summary_strings,
+                    },
+                    resume_ip: u32::try_from(ip).ok()?,
+                }
+            }
             Opcode::TypeCheck => {
                 use crate::types::mask;
                 let (_, ty) = read(op.op1)?;
@@ -1782,6 +1821,22 @@ fn steps(oa: &OpArray, slots: Slots<'_>, ips: &[usize]) -> Option<Vec<Step>> {
                         element: ty.as_scalar()?,
                         resume_ip,
                     }
+                }
+            }
+            Opcode::ArrayKeyExists => {
+                let (array, ValTy::PackedArr(_) | ValTy::AssocArr) = read(op.op2)? else {
+                    return None;
+                };
+                let (key, key_ty) = read(op.op1)?;
+                if !matches!(key_ty, ValTy::Str | INTEGER | BOOLEAN) {
+                    return None;
+                }
+                Step::ArrayKeyExists {
+                    target: slots.find(op.result, BOOLEAN)?,
+                    array,
+                    key,
+                    string_key: key_ty == ValTy::Str,
+                    resume_ip: u32::try_from(ip).ok()?,
                 }
             }
             Opcode::IssetIsEmptyDimObj if op.ext & 1 == 0 => {
@@ -2640,7 +2695,7 @@ impl Function {
             index: &plan.slot_index,
             builtins: &plan.builtin_intrinsics,
             inlined: &plan.inlined_funcs,
-            methods: &[],
+            methods: &plan.inlined_methods,
             self_calls: &plan.self_calls,
             assoc_accesses: &plan.assoc_accesses,
             prop_accesses: &plan.prop_accesses,
@@ -2676,11 +2731,14 @@ impl Function {
         .or_else(|| {
             BlockFunction::compile(oa, slots, reachable, contract, &[]).map(Body::Blocks)
         })?;
-        let inlined = plan
+        let mut inlined = plan
             .inlined_funcs
             .iter()
             .map(|site| InlineCall::compile(oa, slots, site))
             .collect::<Option<Vec<_>>>()?;
+        for site in &plan.inlined_methods {
+            inlined.push(InlineCall::compile_method(oa, slots, site)?);
+        }
         let owns_strings = ret_ty == Some(ValTy::Str)
             || slots.uses_string_owners(oa, reachable)
             || !plan.assoc_accesses.is_empty()
@@ -3065,6 +3123,33 @@ fn run_steps(
                     return Err(resume_ip);
                 }
                 slots[target] = i64::from(value);
+            }
+            Step::ArrayKeyExists {
+                target,
+                array,
+                key,
+                string_key,
+                resume_ip,
+            } => {
+                let array = array.read(slots);
+                let key = key.read(slots);
+                let found = if string_key {
+                    string_owner::with_value(key, |key| {
+                        array_owner::with(array, |owner| {
+                            if let Some(index) = crate::array::numeric_key(key) {
+                                owner.contains_key(&crate::array::Key::Int(index))
+                            } else {
+                                owner.find_zstr_pos(key).is_some()
+                            }
+                        })
+                    })
+                    .flatten()
+                } else {
+                    array_owner::with(array, |owner| {
+                        owner.contains_key(&crate::array::Key::Int(key))
+                    })
+                };
+                slots[target] = i64::from(found.ok_or(resume_ip)?);
             }
             Step::PushPacked {
                 array,

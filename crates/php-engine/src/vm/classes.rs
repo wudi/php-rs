@@ -3145,6 +3145,9 @@ impl Vm<'_> {
 
     /// `zend_deprecated_class_constant` for a `#[\Deprecated]` constant.
     fn deprecated_class_constant(&mut self, c: &ClassConst, name: &[u8]) {
+        if c.attrs.is_empty() {
+            return;
+        }
         // `zend_deprecated_class_constant` passes c->ce as its scope; the
         // message may read this very constant, so skip a re-entrant report
         let id: ZStr = [c.ce.to_string().as_bytes(), b"::", &c.name]

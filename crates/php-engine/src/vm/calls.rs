@@ -16,7 +16,7 @@ use crate::compile::expr::{
 };
 use crate::func::{Func, FuncBody, FuncRef, acc};
 use crate::object::ZObj;
-use crate::opcode::{Op, Opcode, Operand, fetch_class};
+use crate::opcode::{METHOD_NAME_LOWERCASE, Op, Opcode, Operand, fetch_class};
 use crate::zval::{ZRef, ZStr, Zval};
 
 /// Maximum frame depth before "Maximum call stack size" (approximation of
@@ -425,16 +425,54 @@ impl Vm<'_> {
 
     /// INIT_METHOD_CALL semantics for an object and method name.
     pub(crate) fn method_call_for(&mut self, fi: usize, o: &ZObj, name: &[u8]) -> Option<Call> {
+        if self.invalid_method_receiver(o) {
+            return None;
+        }
+        self.resolve_instance_call(fi, o, name, 0)
+    }
+
+    fn invalid_method_receiver(&mut self, o: &ZObj) -> bool {
         if crate::builtins::serialize::is_incomplete_obj(o) {
             crate::builtins::serialize::incomplete_throw(self, o, "call a method");
-            return None;
+            return true;
         }
         // SPL delegating iterators replace the standard handler entirely
-        if crate::builtins::spl_iterators::precheck(self, o)
+        crate::builtins::spl_iterators::precheck(self, o)
             || crate::builtins::spl_directory::get_method_check(self, o)
-        {
+    }
+
+    fn literal_method_call_for(&mut self, fi: usize, o: &ZObj, op: &Op) -> Option<Call> {
+        if self.invalid_method_receiver(o) {
             return None;
         }
+        let ce = o.ce();
+        let cache_slot = op.ext & !METHOD_NAME_LOWERCASE;
+        let oa = self.frames[fi].oa.as_ref().unwrap();
+        if let Some(index) = oa.method_cache.get(cache_slot, ce.id)
+            && let Some((_, function)) = ce.methods.get_index(index)
+        {
+            return Some(Self::instance_call(function.clone(), o, ce.clone(), true));
+        }
+        let name = self.read_method_name(fi, op.op2)?;
+        self.resolve_instance_call(fi, o, &name, op.ext)
+    }
+
+    fn instance_call(f: FuncRef, o: &ZObj, ce: Rc<ClassEntry>, wants_this: bool) -> Call {
+        let mut c = Call::new(f);
+        if wants_this {
+            c.this = Some(o.clone());
+        }
+        c.called_scope = Some(ce);
+        c
+    }
+
+    fn resolve_instance_call(
+        &mut self,
+        fi: usize,
+        o: &ZObj,
+        name: &[u8],
+        cache_info: u32,
+    ) -> Option<Call> {
         let ce = o.ce().clone();
         // FFI resolves C symbols before its builtin methods (for example, memset).
         if ce.lcname.as_bytes() == b"ffi"
@@ -446,19 +484,14 @@ impl Vm<'_> {
             call.called_scope = Some(ce);
             return Some(call);
         }
-        match self.find_instance_method_in_frame(&ce, name, fi) {
+        match self.find_instance_method_in_frame(&ce, name, fi, cache_info) {
             MethodLookup::Found(f) => {
                 // XMLReader::open()/XML() get a non-static override
                 // (`xmlreader_get_method`), so `$reader->open()` reloads in place
                 let wants_this = !f.is_static() || crate::builtins::ffi::wants_this(&f);
                 #[cfg(feature = "ext-libxml")]
                 let wants_this = wants_this || crate::builtins::xmlreader::wants_this(&f);
-                let mut c = Call::new(f);
-                if wants_this {
-                    c.this = Some(o.clone());
-                }
-                c.called_scope = Some(ce);
-                Some(c)
+                Some(Self::instance_call(f, o, ce, wants_this))
             }
             MethodLookup::Magic(f) => {
                 let mut c = Call::new(f);
@@ -677,14 +710,12 @@ impl Vm<'_> {
         if self.exception.is_some() {
             return;
         }
-        let n = self.rd(fi, op.op2);
-        let Zval::Str(name) = n else {
-            self.plain_error("Method name must be a string");
-            return;
-        };
         let o = match obj {
             Zval::Obj(o) => o,
             other => {
+                let Some(name) = self.read_method_name(fi, op.op2) else {
+                    return;
+                };
                 let t = match &other {
                     Zval::Undef | Zval::Null => "null".to_string(),
                     v => v.value_name(),
@@ -696,13 +727,29 @@ impl Vm<'_> {
                 return;
             }
         };
-        if let Some(c) = self.method_call_for(fi, &o, &name) {
+        let call = if op.ext != 0 {
+            self.literal_method_call_for(fi, &o, op)
+        } else {
+            let Some(name) = self.read_method_name(fi, op.op2) else {
+                return;
+            };
+            self.method_call_for(fi, &o, &name)
+        };
+        if let Some(c) = call {
             self.frames[fi].calls.push(c);
         }
         // ZEND_INIT_METHOD_CALL hands a TMP/VAR receiver's reference to the call
         // frame (a plain `GC_DELREF` on the failure paths), so it never marks a
         // possible GC root: a `$f()->method()` temporary must not count.
         o.drop_borrow();
+    }
+
+    fn read_method_name(&mut self, fi: usize, operand: Operand) -> Option<ZStr> {
+        let Zval::Str(name) = self.rd(fi, operand) else {
+            self.plain_error("Method name must be a string");
+            return None;
+        };
+        Some(name)
     }
 
     /// `zend_get_call_trampoline_func`: the trampoline's `function_name` is the
@@ -935,7 +982,15 @@ impl Vm<'_> {
             Operand::Const(i) => frame.oa.as_ref().unwrap().literals[i as usize].clone(),
             _ => return false,
         };
-        call.args.push(value);
+        // Only the small user frames can take these slots without growing
+        // the allocation. Internal handlers and larger frames use regular sends.
+        call.args
+            .push_reusing_first_slots(value, || match &call.func.body {
+                FuncBody::User(oa) if oa.auto_globals.is_empty() && !call.func.is_variadic() => {
+                    Some(oa.num_slots)
+                }
+                _ => None,
+            });
         true
     }
 
@@ -1549,15 +1604,27 @@ impl Vm<'_> {
                     self.plain_error(format!("Cannot call abstract method {disp}()"));
                     return None;
                 }
-                let oa = oa.clone();
+                // A standalone JIT entry costs more than copying a literal.
+                // The caller's JIT can still inline this body.
+                if !nested
+                    && let Some(value) = oa.constant_return()
+                    && self.can_return_constant(fi, ret, &call)
+                {
+                    let value = value.clone();
+                    // RETURN retires the receiver before writing to the caller.
+                    drop(call);
+                    self.set(fi, ret, value);
+                    return None;
+                }
                 #[cfg(feature = "jit")]
                 if self.jit_enabled {
                     if let Some(outcome) =
-                        self.try_jit_function(fi, ret, unused, nested, &func, &oa, &mut call)
+                        self.try_jit_function(fi, ret, unused, nested, &func, oa, &mut call)
                     {
                         return outcome;
                     }
                 }
+                let oa = oa.clone();
                 let nparams = func.num_params();
                 let n = call.args.len();
                 // Positional/named parameter slots already have the compiler's
@@ -1565,10 +1632,8 @@ impl Vm<'_> {
                 // instead of allocating a second vector and moving each zval.
                 // Extra arguments and auto-global binding keep the general path.
                 let mut f = if n <= nparams && oa.auto_globals.is_empty() {
-                    let mut slots = std::mem::take(&mut call.args);
-                    let count = oa.num_slots as usize;
-                    slots.reserve_exact(count.saturating_sub(slots.len()));
-                    slots.resize_undef(count);
+                    let slots =
+                        std::mem::take(&mut call.args).into_frame_slots(oa.num_slots as usize);
                     Frame::with_slots(func.clone(), Some(oa.clone()), slots)
                 } else {
                     let mut f = Frame::new(func.clone(), Some(oa.clone()));
@@ -1629,6 +1694,34 @@ impl Vm<'_> {
                 None
             }
             FuncBody::Builtin(_) | FuncBody::Native(_) => {
+                // Exact scalar arguments cannot invoke user code. Keep the
+                // regular frame whenever diagnostics or interrupts can see it.
+                if func.flags & acc::FAST_STRING_QUERY != 0
+                    && !call.has_named
+                    && call.named.is_none()
+                    && call.closure.is_none()
+                    && call.this.is_none()
+                    && !call.is_ctor
+                    && !self.exc_handler_call
+                    && !self.error_handler_call
+                    && self.exception.is_none()
+                    && !self.bailout
+                    && !self.exiting
+                    && self.delayed_oom.is_none()
+                    && self.safepoint.get() == 0
+                    && self.sandbox.is_none()
+                    && !crate::builtins::pcntl::asynchronous_interrupts_enabled()
+                    && let Some(value) =
+                        crate::builtins::string::fast_string_query(func.name.as_bytes(), &call.args)
+                    && (!self.timer.armed() || !self.timer.expired())
+                {
+                    drop(call);
+                    if nested {
+                        return Some(value);
+                    }
+                    self.set(fi, ret, if unused { Zval::Undef } else { value });
+                    return None;
+                }
                 let h = func.builtin_handler().unwrap();
                 // strictness is the immediate caller's `declare(strict_types)`.
                 // An internal caller (`call_user_func`) has none, so the inner
@@ -2477,6 +2570,55 @@ impl Vm<'_> {
         self.throw_error("ArgumentCountError", msg);
     }
 
+    fn can_return_constant(&self, fi: usize, ret: Operand, call: &Call) -> bool {
+        #[cfg(feature = "ext-parallel")]
+        if self.parallel_interrupt.is_some() {
+            return false;
+        }
+        if call.is_ctor
+            || call.closure.is_some()
+            || call.func.hook.is_some()
+            || call.func.flags & (acc::CTOR | acc::CLOSURE | acc::RETURN_REFERENCE) != 0
+            || !call.func.params.is_empty()
+            || call.args.capacity() != 0
+            || call.named.is_some()
+            || self.exc_handler_call
+            || self.error_handler_call
+            || self.frames.len() == self.frames.capacity()
+            || self.delayed_oom.is_some()
+            || self.safepoint.get() != 0
+            || self.exception.is_some()
+            || self.bailout
+            || self.exiting
+            || self.timer.armed()
+            || crate::builtins::pcntl::asynchronous_interrupts_enabled()
+        {
+            return false;
+        }
+        // A last owner may destroy the receiver, and registering a new root
+        // can queue a collection. Both need the original return boundary.
+        if call
+            .this
+            .as_ref()
+            .is_some_and(|object| object.refcount() == 1 || object.gc_idx.get() == 0)
+        {
+            return false;
+        }
+        match ret {
+            Operand::Unused => true,
+            Operand::Cv(slot) | Operand::Tmp(slot) => matches!(
+                &self.frames[fi].slots[slot as usize],
+                Zval::Undef
+                    | Zval::Null
+                    | Zval::Bool(_)
+                    | Zval::Long(_)
+                    | Zval::Double(_)
+                    | Zval::Str(_)
+            ),
+            _ => false,
+        }
+    }
+
     pub(crate) fn op_return(&mut self, fi: usize, op: &Op) {
         let by_ref = op.code == Opcode::ReturnByRef;
         let v = if by_ref {
@@ -2503,34 +2645,38 @@ impl Vm<'_> {
     /// Pop frame `fi` (the top) and deliver its return value.
     pub(crate) fn leave_frame(&mut self, fi: usize, v: Zval) {
         debug_assert_eq!(fi + 1, self.frames.len());
-        if self.frames[fi].flags & fflags::MAIN != 0 {
+        let frame = &self.frames[fi];
+        let flags = frame.flags;
+        if flags & fflags::MAIN != 0 {
             self.main_finished = true;
             self.nested_ret = v;
             return;
         }
-        let flags = self.frames[fi].flags;
-        let ret = self.frames[fi].ret_op;
-        if ret.is_unused() && flags & (fflags::NESTED | fflags::CTOR | fflags::GENERATOR) == 0 {
+        let ret = frame.ret_op;
+        if flags & fflags::GENERATOR != 0 {
+            let frame = self.frames.pop().unwrap();
+            self.generator_returned(frame, v);
+            return;
+        }
+        let check_dtors = |vm: &mut Self| {
+            if vm.safepoint.get() & crate::safepoint::DTORS != 0 {
+                vm.run_dtors_safe();
+            }
+        };
+        if ret.is_unused() && flags & (fflags::NESTED | fflags::CTOR) == 0 {
             // ZEND_RETURN drops an unused return value before leaving the
             // frame (zend_vm_def.h:4524), so a destructor it triggers still
             // sees this call on the backtrace.
             drop(v);
-            if crate::object::dtors_pending() {
-                self.run_dtors_safe();
-            }
-            self.frames.pop();
-            // popping the frame frees its locals, which may queue destructors
-            if crate::object::dtors_pending() {
-                self.run_dtors_safe();
-            }
+            check_dtors(self);
+            // Free locals in place, after the return value's destructor.
+            self.frames.truncate(fi);
+            check_dtors(self);
             return;
         }
-        let f = self.frames.pop().unwrap();
-        if f.flags & fflags::GENERATOR != 0 {
-            self.generator_returned(f, v);
-            return;
-        }
-        drop(f);
+        // Normal returns need only the frame's flags and destination. Drop
+        // the frame in its stack slot before writing into the caller.
+        self.frames.truncate(fi);
         if flags & fflags::NESTED != 0 {
             self.nested_ret = v;
         } else if flags & fflags::CTOR == 0 {
@@ -2541,9 +2687,7 @@ impl Vm<'_> {
                 }
             }
         }
-        if crate::object::dtors_pending() {
-            self.run_dtors_safe();
-        }
+        check_dtors(self);
     }
 
     pub(crate) fn op_verify_return_type(&mut self, fi: usize, op: &Op) {

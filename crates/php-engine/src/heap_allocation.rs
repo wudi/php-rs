@@ -135,6 +135,12 @@ impl BufferAllocation {
     pub(crate) fn new_raw() -> Self {
         Self::new_kind(3)
     }
+    /// Logical charge for a payload backed by already reserved Rust storage.
+    /// Its physical allocation stays excluded, including during later growth.
+    pub(crate) fn new_reused() -> Self {
+        let raw = crate::mem::next_is_raw();
+        Self::new_kind(if raw { 3 | 8 } else { 2 | 8 })
+    }
     pub(crate) fn new_packed_buckets() -> Self {
         Self::new_kind(4)
     }
@@ -176,7 +182,7 @@ impl BufferAllocation {
         if !self.active() || old_size == new_size {
             return;
         }
-        let kind = self.state & 255;
+        let kind = self.state & 7;
         let raw = kind == 3 || kind == 4;
         let (old_size, new_size) = if kind == 4 {
             // Rust retains the key slot for safe borrows even though Zend's
@@ -186,6 +192,10 @@ impl BufferAllocation {
         } else {
             (old_size, new_size)
         };
+        #[cfg(all(test, feature = "heap-accounting-shadow"))]
+        if self.state & 8 != 0 {
+            crate::mem::observe_reused_buffer(old, old_size, new, new_size, raw);
+        }
         if old_size == 0 {
             crate::mem::note_alloc_kind(new_size, raw, new);
         } else if new_size == 0 {

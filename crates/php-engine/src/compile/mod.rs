@@ -11,6 +11,7 @@ mod cexpr;
 mod class;
 pub mod export;
 pub mod expr;
+mod slots;
 pub mod stmt;
 pub(crate) mod template;
 pub(crate) mod walk;
@@ -947,10 +948,14 @@ impl<'e> Compiler<'e> {
             })
             .map(|(i, _)| i as u32)
             .collect();
-        Ok(OpArray {
+        let mut oa = OpArray {
             auto_globals,
             fn_cache: (0..f.ops.len()).map(|_| Default::default()).collect(),
             fn_cache_dirty: std::cell::Cell::new(false),
+            method_cache: Default::default(),
+            class_constant_cache: Default::default(),
+            property_cache: Default::default(),
+            has_integer_loops: false,
             new_live: {
                 // `zend_add_live_range`: an exception at op N releases the
                 // NEW results whose range covers N
@@ -980,15 +985,7 @@ impl<'e> Compiler<'e> {
                 }
                 v
             },
-            tmp_def: {
-                let mut m: std::collections::HashMap<u32, usize> = Default::default();
-                for (i, op) in f.ops.iter().enumerate() {
-                    if let Operand::Tmp(t) = op.result {
-                        m.insert(t, i);
-                    }
-                }
-                m
-            },
+            tmp_def: Default::default(),
             ops: f.ops,
             literals: f.literals,
             vars: f.vars,
@@ -1007,7 +1004,16 @@ impl<'e> Compiler<'e> {
             halt_offset: None,
             #[cfg(feature = "jit")]
             jit: Default::default(),
-        })
+        };
+        if f.kind != FnKind::Main {
+            slots::reuse_temporaries(&mut oa);
+        }
+        for (i, op) in oa.ops.iter().enumerate() {
+            if let Operand::Tmp(t) = op.result {
+                oa.tmp_def.insert(t, i);
+            }
+        }
+        Ok(oa)
     }
 
     // ---- names ----------------------------------------------------------------

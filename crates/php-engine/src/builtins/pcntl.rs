@@ -157,6 +157,11 @@ pub(crate) fn interrupt_requested() -> bool {
     INTERRUPT.load(Ordering::Acquire)
 }
 
+/// Batch execution is safe only while no signal handler can queue an interrupt.
+pub(crate) fn asynchronous_interrupts_enabled() -> bool {
+    ASYNC.load(Ordering::Acquire) || interrupt_requested()
+}
+
 /// Is there an asynchronous signal to deliver? Clears `EG(vm_interrupt)`.
 #[inline(always)]
 pub fn interrupt_pending() -> bool {

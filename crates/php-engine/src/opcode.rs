@@ -2,8 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::rc::Rc;
 
+use crate::class::ClassId;
 use crate::constexpr::CExpr;
 use crate::func::FuncRef;
 use crate::heap_allocation::{FixedHeader, legacy_rc_request_without_metadata};
@@ -12,6 +14,9 @@ use crate::zval::{ZStr, Zval};
 
 /// Return emitted when control reaches the end of a function body.
 pub(crate) const IMPLICIT_RETURN: u32 = 1;
+
+/// `InitMethodCall` ext flag for a literal name that needs no ASCII folding.
+pub(crate) const METHOD_NAME_LOWERCASE: u32 = 1 << 31;
 
 /// An instruction operand. `Tmp` indexes the frame slot array directly
 /// (CVs occupy the first `vars.len()` slots).
@@ -188,7 +193,7 @@ pub enum Opcode {
     InitDynamicCall,
     /// op1 = callable value, op2 = the cuf name const (for error messages)
     InitUserCall,
-    /// op1 = object, op2 = method name
+    /// op1 = object, op2 = name, ext = 1-based cache slot plus METHOD_NAME_LOWERCASE
     InitMethodCall,
     /// op1 = class (const name / FetchClass tmp / Unused with ext fetch kind), op2 = method
     InitStaticMethodCall,
@@ -286,6 +291,8 @@ pub enum Opcode {
     AssertCheck,
     /// declare(ticks) etc.: no-op
     Ticks,
+    /// op1 = key, op2 = array -> result = bool
+    ArrayKeyExists,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -295,12 +302,101 @@ pub struct Op {
     pub op2: Operand,
     pub result: Operand,
     pub ext: u32,
-    /// jump target for control-flow ops
+    /// Control-flow target or opcode-specific runtime metadata.
     pub jmp: u32,
     pub line: u32,
 }
 
+/// An eligible predicate is followed by a branch reading its boolean TMP.
+/// Both instructions remain intact for JIT analysis and precise fallback.
+pub(crate) const FUSE_NEXT_BRANCH: u32 = 1 << 31;
+/// Compound writes handled by the integer result-producing path.
+pub(crate) const INTEGER_PROPERTY_UPDATE: u32 = 1 << 31;
+
+fn mark_adjacent_branches(ops: &mut [Op]) {
+    for ip in 0..ops.len().saturating_sub(1) {
+        let op = &ops[ip];
+        let branch = &ops[ip + 1];
+        if op.is_branch_predicate()
+            && matches!(op.ext, 0 | FUSE_NEXT_BRANCH)
+            && matches!(op.result, Operand::Tmp(_))
+            && matches!(branch.code, Opcode::JmpZ | Opcode::JmpNz)
+            && branch.op1 == op.result
+        {
+            ops[ip].ext = FUSE_NEXT_BRANCH;
+        }
+    }
+}
+
+fn mark_adjacent_property_consumers(ops: &mut [Op]) {
+    for ip in 0..ops.len().saturating_sub(1) {
+        let read = &ops[ip];
+        if !matches!(read.code, Opcode::FetchObjR | Opcode::FetchObjIs) || read.ext == 0 {
+            continue;
+        }
+        let consumer = &ops[ip + 1];
+        let fuse = matches!(read.result, Operand::Tmp(_))
+            && match consumer.code {
+                Opcode::Strlen | Opcode::Count => consumer.op1 == read.result,
+                Opcode::ArrayKeyExists => {
+                    consumer.op2 == read.result
+                        && matches!(consumer.op1, Operand::Cv(_) | Operand::Const(_))
+                }
+                Opcode::IssetIsEmptyDimObj => {
+                    consumer.op1 == read.result
+                        && matches!(consumer.op2, Operand::Cv(_) | Operand::Const(_))
+                }
+                Opcode::IsIdentical | Opcode::IsNotIdentical => {
+                    (consumer.op1 == read.result) ^ (consumer.op2 == read.result)
+                }
+                _ => false,
+            };
+        ops[ip].jmp = u32::from(fuse);
+    }
+}
+
+/// Keep the original instructions so the VM can resume at any send/call
+/// boundary, and JIT analysis sees the same call sequence.
+fn mark_adjacent_calls(ops: &mut [Op]) {
+    for ip in 0..ops.len() {
+        if !matches!(
+            ops[ip].code,
+            Opcode::InitFcallByName | Opcode::InitNsFcallByName | Opcode::InitMethodCall
+        ) {
+            continue;
+        }
+        ops[ip].jmp = 0;
+        for (index, op) in ops[ip + 1..].iter().take(4).enumerate() {
+            if op.code == Opcode::DoFcall {
+                ops[ip].jmp = index as u32 + 1;
+                break;
+            }
+            if !matches!(op.code, Opcode::SendVal | Opcode::SendVarEx)
+                || !matches!(op.op1, Operand::Cv(_) | Operand::Const(_))
+                || op.op2 != Operand::Unused
+                || op.ext & crate::compile::expr::SEND_FROM_CALL != 0
+            {
+                break;
+            }
+        }
+    }
+}
+
 impl Op {
+    pub(crate) fn is_branch_predicate(&self) -> bool {
+        matches!(
+            self.code,
+            Opcode::IsIdentical
+                | Opcode::IsNotIdentical
+                | Opcode::IsEqual
+                | Opcode::IsNotEqual
+                | Opcode::IsSmaller
+                | Opcode::IsSmallerOrEqual
+                | Opcode::IssetIsEmptyDimObj
+                | Opcode::ArrayKeyExists
+        )
+    }
+
     pub fn new(code: Opcode, op1: Operand, op2: Operand, result: Operand, line: u32) -> Op {
         Op {
             code,
@@ -362,6 +458,253 @@ pub struct StaticVarDecl {
     pub bound: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ClassMemberCacheEntry {
+    class: ClassId,
+    // Linked member tables keep their indices. Cached entries own no PHP values.
+    index: usize,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ClassMemberCache {
+    slots: Box<[Cell<Option<ClassMemberCacheEntry>>]>,
+    dirty: Cell<bool>,
+}
+
+impl ClassMemberCache {
+    fn for_methods(ops: &mut [Op], literals: &[Zval]) -> Self {
+        let mut count = 0;
+        for op in ops {
+            if op.code != Opcode::InitMethodCall {
+                continue;
+            }
+            op.ext = 0;
+            if let Operand::Const(i) = op.op2
+                && let Some(Zval::Str(name)) = literals.get(i as usize)
+            {
+                count += 1;
+                let lowercase = !name.as_bytes().iter().any(u8::is_ascii_uppercase);
+                op.ext = count | if lowercase { METHOD_NAME_LOWERCASE } else { 0 };
+            }
+        }
+        Self::with_slots(count)
+    }
+
+    fn for_class_constants(ops: &mut [Op], literals: &[Zval]) -> Self {
+        let mut count = 0;
+        for op in ops
+            .iter_mut()
+            .filter(|op| op.code == Opcode::FetchClassConstant)
+        {
+            op.jmp = 0;
+            if (op.op1.is_unused()
+                || matches!(op.op1, Operand::Const(i) if matches!(literals.get(i as usize), Some(Zval::Str(_)))))
+                && let Operand::Const(i) = op.op2
+                && let Some(Zval::Str(name)) = literals.get(i as usize)
+                && !name.as_bytes().eq_ignore_ascii_case(b"class")
+            {
+                count += 1;
+                op.jmp = count;
+            }
+        }
+        Self::with_slots(count)
+    }
+
+    fn with_slots(count: u32) -> Self {
+        if count == 0 {
+            return Self::default();
+        }
+        let _metadata = crate::mem::pause();
+        Self {
+            slots: (0..count).map(|_| Cell::default()).collect(),
+            dirty: Cell::new(false),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, slot: u32, class: ClassId) -> Option<usize> {
+        let (cached, index) = self.get_named(slot)?;
+        (cached == class).then_some(index)
+    }
+
+    #[inline]
+    pub(crate) fn get_named(&self, slot: u32) -> Option<(ClassId, usize)> {
+        let entry = self.slots[slot as usize - 1].get()?;
+        Some((entry.class, entry.index))
+    }
+
+    pub(crate) fn insert(&self, slot: u32, class: ClassId, index: usize) {
+        self.slots[slot as usize - 1].set(Some(ClassMemberCacheEntry { class, index }));
+        self.dirty.set(true);
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty.get()
+    }
+
+    fn clear_if_dirty(&self) {
+        if self.dirty.replace(false) {
+            for slot in &self.slots {
+                slot.set(None);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PropertyCacheEntry {
+    class: ClassId,
+    scope: Option<ClassId>,
+    offset: u32,
+    write_mask: u32,
+}
+
+impl PropertyCacheEntry {
+    #[inline]
+    fn matches(self, class: ClassId, scope: Option<ClassId>) -> bool {
+        self.class == class && self.scope == scope
+    }
+}
+
+#[derive(Debug, Default)]
+struct PropertyCacheSite {
+    recent: Cell<Option<PropertyCacheEntry>>,
+    previous: Cell<Option<PropertyCacheEntry>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PropertyCache {
+    slots: Box<[PropertyCacheSite]>,
+    dirty: Cell<bool>,
+}
+
+impl PropertyCache {
+    fn for_ops(ops: &mut [Op], literals: &[Zval]) -> Self {
+        let mut count = 0;
+        for op in ops {
+            let add_sub = op.ext == Opcode::Add as u32 || op.ext == Opcode::Sub as u32;
+            let integer_update =
+                op.code == Opcode::AssignObjOp && !(add_sub && op.result.is_unused());
+            let marker = match op.code {
+                Opcode::FetchObjR | Opcode::FetchObjIs => &mut op.ext,
+                // ext encodes references or the compound operator. The jump
+                // field is unused by these assignments and their JIT lowering.
+                Opcode::AssignObj if op.ext == 0 && op.result.is_unused() => &mut op.jmp,
+                Opcode::AssignObjOp
+                    if [
+                        Opcode::Add,
+                        Opcode::Sub,
+                        Opcode::Mul,
+                        Opcode::BwAnd,
+                        Opcode::BwOr,
+                        Opcode::BwXor,
+                    ]
+                    .iter()
+                    .any(|code| *code as u32 == op.ext) =>
+                {
+                    &mut op.jmp
+                }
+                Opcode::PreIncObj | Opcode::PreDecObj | Opcode::PostIncObj | Opcode::PostDecObj => {
+                    &mut op.jmp
+                }
+                _ => continue,
+            };
+            *marker = 0;
+            if matches!(op.op1, Operand::Cv(_) | Operand::Unused)
+                && let Operand::Const(i) = op.op2
+                && matches!(literals.get(i as usize), Some(Zval::Str(_)))
+            {
+                count += 1;
+                *marker = count
+                    | if integer_update {
+                        INTEGER_PROPERTY_UPDATE
+                    } else {
+                        0
+                    };
+            }
+        }
+        if count == 0 {
+            return Self::default();
+        }
+        let _metadata = crate::mem::pause();
+        Self {
+            slots: (0..count).map(|_| PropertyCacheSite::default()).collect(),
+            dirty: Cell::new(false),
+        }
+    }
+
+    #[inline]
+    fn entry(
+        &self,
+        site: u32,
+        class: ClassId,
+        scope: Option<ClassId>,
+    ) -> Option<PropertyCacheEntry> {
+        let slot = &self.slots[site as usize - 1];
+        let entry = slot.recent.get()?;
+        if entry.matches(class, scope) {
+            return Some(entry);
+        }
+        let previous = slot.previous.get()?;
+        previous.matches(class, scope).then_some(previous)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, site: u32, class: ClassId, scope: Option<ClassId>) -> Option<usize> {
+        self.entry(site, class, scope)
+            .map(|entry| entry.offset as usize)
+    }
+
+    #[inline]
+    pub(crate) fn get_write(
+        &self,
+        site: u32,
+        class: ClassId,
+        scope: Option<ClassId>,
+    ) -> Option<(usize, u32)> {
+        self.entry(site, class, scope)
+            .map(|entry| (entry.offset as usize, entry.write_mask))
+    }
+
+    pub(crate) fn insert(&self, site: u32, class: ClassId, scope: Option<ClassId>, offset: u32) {
+        self.insert_write(site, class, scope, offset, 0);
+    }
+
+    pub(crate) fn insert_write(
+        &self,
+        site: u32,
+        class: ClassId,
+        scope: Option<ClassId>,
+        offset: u32,
+        write_mask: u32,
+    ) {
+        let slot = &self.slots[site as usize - 1];
+        let old = slot.recent.replace(Some(PropertyCacheEntry {
+            class,
+            scope,
+            offset,
+            write_mask,
+        }));
+        if old.is_some_and(|entry| !entry.matches(class, scope)) {
+            slot.previous.set(old);
+        }
+        self.dirty.set(true);
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty.get()
+    }
+
+    fn clear_if_dirty(&self) {
+        if self.dirty.replace(false) {
+            for slot in &self.slots {
+                slot.recent.set(None);
+                slot.previous.set(None);
+            }
+        }
+    }
+}
+
 /// Compiled code for a function, method, closure or file.
 #[derive(Debug, Default)]
 pub struct OpArray {
@@ -383,6 +726,8 @@ pub struct OpArray {
     pub classes: Vec<crate::compile::ClassDeclRef>,
     pub strict_types: bool,
     pub is_generator: bool,
+    /// Whether execution can enter an integer batch from one of this array's jumps.
+    pub(crate) has_integer_loops: bool,
     /// `__halt_compiler()` offset for __COMPILER_HALT_OFFSET__
     pub halt_offset: Option<usize>,
     /// CV slots naming superglobals ($_GET, $_SERVER, ...): bound to the
@@ -393,6 +738,9 @@ pub struct OpArray {
     /// Set whenever any slot in `fn_cache` becomes populated so shared preloaded
     /// `OpArray`s can clear stale request-scoped `FuncRef` entries in O(1) when untouched.
     pub fn_cache_dirty: std::cell::Cell<bool>,
+    pub(crate) method_cache: ClassMemberCache,
+    pub(crate) class_constant_cache: ClassMemberCache,
+    pub(crate) property_cache: PropertyCache,
     /// The op that last writes each TMP slot. Zend's `live_range` is derived
     /// from the last write the same way.
     pub tmp_def: std::collections::HashMap<u32, usize>,
@@ -406,15 +754,18 @@ pub struct OpArray {
 }
 
 // Rc allocates its counters before the payload. Charge its original request
-// without the two inline buffer leases, whose allocations are charged separately.
+// without the two inline buffer leases or interpreter cache metadata.
 const OP_ARRAY_REQUEST: usize = {
-    let lease_bytes = (size_of::<OwnedVec<Op>>() - size_of::<Vec<Op>>())
-        + (size_of::<OwnedVec<Zval>>() - size_of::<Vec<Zval>>());
-    legacy_rc_request_without_metadata(std::alloc::Layout::new::<OpArray>(), lease_bytes)
+    let metadata_bytes = (size_of::<OwnedVec<Op>>() - size_of::<Vec<Op>>())
+        + (size_of::<OwnedVec<Zval>>() - size_of::<Vec<Zval>>())
+        + 2 * size_of::<ClassMemberCache>()
+        + size_of::<PropertyCache>();
+    legacy_rc_request_without_metadata(std::alloc::Layout::new::<OpArray>(), metadata_bytes)
 };
 
 struct SharedOpArray {
     payload: OpArray,
+    constant_return: Option<std::num::NonZeroU32>,
     _allocation: FixedHeader<OP_ARRAY_REQUEST>,
 }
 
@@ -424,13 +775,50 @@ struct SharedOpArray {
 pub struct OpArrayRef(Rc<SharedOpArray>);
 
 impl OpArrayRef {
-    pub fn new(payload: OpArray) -> Self {
+    pub fn new(mut payload: OpArray) -> Self {
+        // Also assign slots when instantiating templates written before the cache existed.
+        payload.method_cache = ClassMemberCache::for_methods(&mut payload.ops, &payload.literals);
+        payload.class_constant_cache =
+            ClassMemberCache::for_class_constants(&mut payload.ops, &payload.literals);
+        payload.property_cache = PropertyCache::for_ops(&mut payload.ops, &payload.literals);
+        payload.has_integer_loops =
+            crate::vm::integer_loop::mark_back_edges(&mut payload.ops, &payload.literals);
+        mark_adjacent_branches(&mut payload.ops);
+        mark_adjacent_property_consumers(&mut payload.ops);
+        mark_adjacent_calls(&mut payload.ops);
+        // A zero-slot body that returns immediately creates no local values.
+        // Keep only a literal index, including when thawing a compiled file.
+        let constant_return = match payload.ops.first() {
+            Some(Op {
+                code: Opcode::Return,
+                op1: Operand::Const(index),
+                ..
+            }) if payload.num_slots == 0
+                && !payload.is_generator
+                && matches!(
+                    payload.literals.get(*index as usize),
+                    Some(
+                        Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_) | Zval::Str(_)
+                    )
+                ) =>
+            {
+                index.checked_add(1).and_then(std::num::NonZeroU32::new)
+            }
+            _ => None,
+        };
         let allocation = FixedHeader::new();
         let _physical = allocation.physical_scope();
         Self(Rc::new(SharedOpArray {
             payload,
+            constant_return,
             _allocation: allocation,
         }))
+    }
+
+    #[inline]
+    pub(crate) fn constant_return(&self) -> Option<&Zval> {
+        let index = self.0.constant_return?.get() as usize - 1;
+        self.literals.get(index)
     }
 
     pub fn as_ptr(&self) -> *const OpArray {
@@ -484,11 +872,12 @@ impl OpArray {
         self.fn_cache[i].borrow().clone()
     }
 
-    /// Clear any cached `INIT_FCALL` targets if this `OpArray` was executed since
-    /// the last request boundary. Used by Super Preload hydration so shared
-    /// `OpArrayRef`s never leak a previous request's `FuncRef` (or its statics).
+    /// Clear request-local resolutions from shared preload code.
     #[inline]
-    pub fn clear_fn_cache_if_dirty(&self) {
+    pub(crate) fn clear_runtime_caches(&self) {
+        self.method_cache.clear_if_dirty();
+        self.class_constant_cache.clear_if_dirty();
+        self.property_cache.clear_if_dirty();
         if self.fn_cache_dirty.replace(false) {
             for slot in &self.fn_cache {
                 let old = slot.borrow_mut().take();
@@ -580,9 +969,22 @@ mod tests {
         drop(legacy);
         assert_eq!(mem::usage_now(), empty);
 
-        let payload = OpArray::default();
+        let payload = {
+            let _metadata = mem::pause();
+            let mut payload = OpArray::default();
+            payload.ops.push(Op::new(
+                Opcode::FetchObjR,
+                Operand::Cv(0),
+                Operand::Const(0),
+                Operand::Tmp(1),
+                1,
+            ));
+            payload.literals.push(Zval::Str(ZStr::from_slice(b"field")));
+            payload
+        };
         let before = mem::usage_now();
         let owned = OpArrayRef::new(payload);
+        assert_eq!(owned.ops[0].ext, 1);
         assert_eq!(mem::usage_now() - before, charge);
         let ptr = owned.as_ptr();
         let shared = owned.clone();

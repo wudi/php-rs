@@ -530,14 +530,62 @@ fn rfind(h: &[u8], n: &[u8], until: usize) -> Option<usize> {
     memchr::memmem::rfind(&h[..max + n.len()], n)
 }
 
-fn offset_arg(vm: &mut Vm, len: usize, off: i64, argno: usize) -> Option<usize> {
+fn search_offset(len: usize, off: i64) -> Option<usize> {
     let len = len as i64;
     let o = if off < 0 { len + off } else { off };
-    if o < 0 || o > len {
+    (0..=len).contains(&o).then_some(o as usize)
+}
+
+fn offset_arg(vm: &mut Vm, len: usize, off: i64, argno: usize) -> Option<usize> {
+    let offset = search_offset(len, off);
+    if offset.is_none() {
         vm.arg_value_error(argno, "must be contained in argument #1 ($haystack)");
-        return None;
     }
-    Some(o as usize)
+    offset
+}
+
+fn position_result(found: Option<usize>) -> Zval {
+    found.map_or(Zval::Bool(false), |pos| Zval::Long(pos as i64))
+}
+
+pub(crate) fn is_fast_string_query(name: &[u8], handler: BuiltinFn) -> bool {
+    let expected: BuiltinFn = match name {
+        b"strpos" => strpos,
+        b"str_contains" => str_contains,
+        b"str_starts_with" => str_starts_with,
+        b"str_ends_with" => str_ends_with,
+        b"strspn" => strspn,
+        b"strcspn" => strcspn,
+        _ => return false,
+    };
+    std::ptr::fn_addr_eq(handler, expected)
+}
+
+pub(crate) fn fast_string_query(name: &[u8], args: &[Zval]) -> Option<Zval> {
+    let [Zval::Str(h), Zval::Str(n), rest @ ..] = args else {
+        return None;
+    };
+    let h = h.as_bytes();
+    let n = n.as_bytes();
+    Some(match (name, rest) {
+        (b"strpos", []) => position_result(find(h, n, 0)),
+        (b"strpos", [Zval::Long(off)]) => {
+            position_result(find(h, n, search_offset(h.len(), *off)?))
+        }
+        (b"str_contains", []) => Zval::Bool(find(h, n, 0).is_some()),
+        (b"str_starts_with", []) => Zval::Bool(h.starts_with(n)),
+        (b"str_ends_with", []) => Zval::Bool(h.ends_with(n)),
+        (b"strspn" | b"strcspn", rest) => {
+            let (offset, length) = match rest {
+                [] => (0, None),
+                [Zval::Long(offset)] | [Zval::Long(offset), Zval::Null] => (*offset, None),
+                [Zval::Long(offset), Zval::Long(length)] => (*offset, Some(*length)),
+                _ => return None,
+            };
+            Zval::Long(byte_span(h, n, offset, length, name == b"strspn") as i64)
+        }
+        _ => return None,
+    })
 }
 
 fn strpos_impl(vm: &mut Vm, args: &CallArgs, ci: bool) -> Zval {
@@ -551,10 +599,7 @@ fn strpos_impl(vm: &mut Vm, args: &CallArgs, ci: bool) -> Zval {
     } else {
         find(&h, &n, off)
     };
-    match found {
-        Some(p) => Zval::Long(p as i64),
-        None => Zval::Bool(false),
-    }
+    position_result(found)
 }
 
 fn strpos(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -3626,26 +3671,30 @@ fn strpbrk(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 fn spn_impl(args: &CallArgs, accept: bool) -> Zval {
     let st = s(args, 0);
-    let m = s(args, 1);
+    let mask = s(args, 1);
+    let length = (has_arg(args, 3) && !arg(args, 3).is_null()).then(|| l(args, 3, 0));
+    Zval::Long(byte_span(&st, &mask, l(args, 2, 0), length, accept) as i64)
+}
+
+fn byte_span(st: &[u8], mask: &[u8], off: i64, length: Option<i64>, accept: bool) -> usize {
     let len = st.len() as i64;
-    let off = l(args, 2, 0);
     let start = if off < 0 {
         (len + off).max(0)
     } else {
         off.min(len)
     } as usize;
-    let end = if has_arg(args, 3) && !arg(args, 3).is_null() {
-        let ln = l(args, 3, 0);
-        if ln < 0 {
-            ((len + ln).max(start as i64)) as usize
-        } else {
-            start + ln.min(len - start as i64) as usize
-        }
-    } else {
-        len as usize
+    let end = match length {
+        Some(ln) if ln < 0 => (len + ln).max(start as i64) as usize,
+        Some(ln) => start + ln.min(len - start as i64) as usize,
+        None => st.len(),
     };
-    let seg = &st[start..end.max(start)];
-    let n = match (&m[..], accept) {
+    let seg = &st[start..end];
+    match seg {
+        [] => return 0,
+        [byte] => return usize::from(mask.contains(byte) == accept),
+        _ => {}
+    }
+    match (mask, accept) {
         ([], false) => seg.len(),
         ([], true) => 0,
         ([a], false) => memchr::memchr(*a, seg).unwrap_or(seg.len()),
@@ -3653,11 +3702,17 @@ fn spn_impl(args: &CallArgs, accept: bool) -> Zval {
         ([a, b, c], false) => memchr::memchr3(*a, *b, *c, seg).unwrap_or(seg.len()),
         ([a], true) => seg.iter().take_while(|c| *c == a).count(),
         (mask, _) if seg.len() >= 16 && mask.len() >= 4 => {
+            // A long input often starts with the delimiter. Avoid building
+            // a table when the span ends before consuming any bytes.
+            if mask.contains(&seg[0]) != accept {
+                return 0;
+            }
             let mut contains = [false; 256];
             for &byte in mask {
                 contains[byte as usize] = true;
             }
-            seg.iter()
+            1 + seg[1..]
+                .iter()
                 .take_while(|&&byte| contains[byte as usize] == accept)
                 .count()
         }
@@ -3665,8 +3720,7 @@ fn spn_impl(args: &CallArgs, accept: bool) -> Zval {
             .iter()
             .take_while(|c| mask.contains(c) == accept)
             .count(),
-    };
-    Zval::Long(n as i64)
+    }
 }
 
 fn strspn(_vm: &mut Vm, args: &mut CallArgs) -> Zval {

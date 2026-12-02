@@ -9,10 +9,21 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 
 const CACHED_DESCRIPTORS: usize = 32;
+const EXACT_CAPACITIES: usize = 64;
+const LARGE_CAPACITY_BUCKETS: usize = 8;
+const MAX_CACHED_SLOTS: usize = 512;
+// Vec<Zval>'s first amortized push reserves four elements. Keep the same
+// capacity for the logical charge and subsequent growth.
+const FIRST_ARGUMENT_CAPACITY: usize = 4;
 thread_local! {
     // Every cached descriptor is empty: no PHP values, capacity or live lease.
     static DESCRIPTORS: RefCell<Vec<Box<ArgumentValues>>> = const { RefCell::new(Vec::new()) };
     static CACHE_INITIALIZED: Cell<bool> = const { Cell::new(false) };
+    // Exact slots for small capacities, and a bounded direct-mapped cache
+    // for larger ones. Each buffer is empty and has no active heap lease.
+    static SLOTS: RefCell<[Option<Box<ArgumentValues>>; EXACT_CAPACITIES + LARGE_CAPACITY_BUCKETS]> =
+        const { RefCell::new([const { None }; EXACT_CAPACITIES + LARGE_CAPACITY_BUCKETS]) };
+    static SLOTS_INITIALIZED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn descriptor() -> Box<ArgumentValues> {
@@ -70,7 +81,8 @@ impl Drop for Descriptor {
 #[repr(C)]
 pub struct ValueBuffer {
     values: Option<Box<ArgumentValues>>,
-    _layout_reserve: [usize; 2],
+    cached_slots: bool,
+    _layout_reserve: usize,
 }
 
 impl ValueBuffer {
@@ -78,7 +90,8 @@ impl ValueBuffer {
     pub const fn new() -> Self {
         Self {
             values: None,
-            _layout_reserve: [0; 2],
+            cached_slots: false,
+            _layout_reserve: 0,
         }
     }
 
@@ -101,8 +114,27 @@ impl ValueBuffer {
         *descriptor = values;
         Self {
             values: Some(descriptor),
-            _layout_reserve: [0; 2],
+            cached_slots: false,
+            _layout_reserve: 0,
         }
+    }
+
+    /// Take over supplied argument slots, or reuse exact-capacity storage
+    /// for a frame with no existing argument buffer.
+    #[inline(always)]
+    pub(crate) fn into_frame_slots(mut self, count: usize) -> Self {
+        if self.values.is_none() {
+            if count == 0 {
+                return self;
+            }
+            if count <= MAX_CACHED_SLOTS && !crate::mem::next_is_raw() {
+                let mut slots = acquire_slots(count);
+                slots.resize_undef(count);
+                return slots;
+            }
+        }
+        self.values_mut().resize_undef_exact(count);
+        self
     }
 
     #[inline]
@@ -132,6 +164,21 @@ impl ValueBuffer {
     #[inline]
     pub fn push(&mut self, value: Zval) {
         self.values_mut().push(value);
+    }
+
+    #[inline]
+    pub(crate) fn push_reusing_first_slots(
+        &mut self,
+        value: Zval,
+        callee_slots: impl FnOnce() -> Option<u32>,
+    ) {
+        if self.values.is_none()
+            && !crate::mem::next_is_raw()
+            && callee_slots().is_some_and(|count| count as usize <= FIRST_ARGUMENT_CAPACITY)
+        {
+            *self = acquire_slots(FIRST_ARGUMENT_CAPACITY);
+        }
+        self.push(value);
     }
 
     pub fn resize(&mut self, len: usize, value: Zval) {
@@ -166,9 +213,58 @@ impl Drop for ValueBuffer {
     #[inline]
     fn drop(&mut self) {
         if let Some(descriptor) = self.values.take() {
-            release(descriptor);
+            if self.cached_slots && (1..=MAX_CACHED_SLOTS).contains(&descriptor.capacity()) {
+                release_slots(descriptor);
+            } else {
+                release(descriptor);
+            }
         }
     }
+}
+
+#[inline]
+fn slot_cache_index(capacity: usize) -> usize {
+    if capacity <= EXACT_CAPACITIES {
+        capacity - 1
+    } else {
+        EXACT_CAPACITIES + capacity % LARGE_CAPACITY_BUCKETS
+    }
+}
+
+#[inline(never)]
+fn acquire_slots(capacity: usize) -> ValueBuffer {
+    let initialization =
+        SLOTS_INITIALIZED.with(|initialized| (!initialized.replace(true)).then(crate::mem::pause));
+    let cached = SLOTS.try_with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let entry = &mut cache[slot_cache_index(capacity)];
+        if capacity <= EXACT_CAPACITIES
+            || entry.as_ref().is_some_and(|buf| buf.capacity() == capacity)
+        {
+            entry.take()
+        } else {
+            None
+        }
+    });
+    drop(initialization);
+    let mut values = cached.ok().flatten().unwrap_or_else(|| {
+        let _metadata = crate::mem::pause();
+        Box::new(ArgumentValues::idle_slots(capacity))
+    });
+    values.activate_slots();
+    ValueBuffer {
+        values: Some(values),
+        cached_slots: true,
+        _layout_reserve: 0,
+    }
+}
+
+fn release_slots(mut values: Box<ArgumentValues>) {
+    values.retire_slots();
+    let capacity = values.capacity();
+    let displaced =
+        SLOTS.try_with(|cache| cache.borrow_mut()[slot_cache_index(capacity)].replace(values));
+    drop(displaced);
 }
 
 fn release(mut descriptor: Box<ArgumentValues>) {
@@ -281,6 +377,160 @@ mod tests {
         assert!(!mem::next_is_raw());
         equal();
         drop(values);
+        assert_eq!(mem::usage_now(), base);
+        equal();
+    }
+
+    #[test]
+    fn small_frame_storage_reuses_capacity_with_a_fresh_request_charge() {
+        mem::reset_request();
+        mem::calibrate();
+        let base = mem::usage_now();
+        let reference = ZRef::new(Zval::Long(7));
+        let before_frame = mem::usage_now();
+        let legacy = ValueBuffer::undef(3);
+        let charge = mem::usage_now() - before_frame;
+        drop(legacy);
+
+        let mut first = ValueBuffer::new().into_frame_slots(3);
+        let pointer = first.as_ptr();
+        assert_eq!(first.capacity(), 3);
+        assert_eq!(mem::usage_now(), before_frame + charge);
+        first[1] = Zval::Ref(reference.clone());
+        let nested = ValueBuffer::new().into_frame_slots(3);
+        assert_ne!(nested.as_ptr(), pointer);
+        assert_eq!(mem::usage_now(), before_frame + 2 * charge);
+        equal();
+        drop(nested);
+        drop(first);
+        assert_eq!(reference.refcount(), 1);
+        assert_eq!(mem::usage_now(), before_frame);
+        drop(reference);
+        assert_eq!(mem::usage_now(), base);
+        equal();
+
+        mem::reset_request();
+        mem::calibrate();
+        let base = mem::usage_now();
+        let mut reused = ValueBuffer::new().into_frame_slots(3);
+        assert_eq!(reused.as_ptr(), pointer);
+        assert!(reused.iter().all(|slot| matches!(slot, Zval::Undef)));
+        assert_eq!(mem::usage_now(), base + charge);
+        equal();
+        // A promoted or transferred buffer still owns its original lease.
+        reused.reserve_exact(16);
+        equal();
+        drop(reused.into_values());
+        assert_eq!(mem::usage_now(), base);
+        equal();
+    }
+
+    #[test]
+    fn medium_frame_reuses_capacity_and_expands_argument_storage_exactly() {
+        mem::reset_request();
+        mem::calibrate();
+        let base = mem::usage_now();
+        let count = 41;
+        let standard = ValueBuffer::undef(count);
+        let charge = mem::usage_now() - base;
+        drop(standard);
+        let mut first = ValueBuffer::new().into_frame_slots(count);
+        let pointer = first.as_ptr();
+        assert_eq!(first.capacity(), count);
+        assert_eq!(mem::usage_now(), base + charge);
+        first[0] = Zval::Long(7);
+        drop(first);
+        assert_eq!(mem::usage_now(), base);
+        equal();
+
+        let next = ValueBuffer::new().into_frame_slots(count);
+        assert_eq!(next.as_ptr(), pointer);
+        assert!(next.iter().all(Zval::is_undef));
+        drop(next);
+
+        let mut args = ValueBuffer::new();
+        args.push(Zval::Long(9));
+        let frame = args.into_frame_slots(count);
+        assert_eq!(frame.capacity(), count);
+        assert!(matches!(frame[0], Zval::Long(9)));
+        assert!(frame[1..].iter().all(Zval::is_undef));
+        assert_eq!(mem::usage_now(), base + charge);
+        equal();
+        drop(frame);
+        assert_eq!(mem::usage_now(), base);
+        equal();
+    }
+
+    #[test]
+    fn large_frame_cache_compares_exact_capacities_after_a_collision() {
+        mem::reset_request();
+        mem::calibrate();
+        let base = mem::usage_now();
+        let capacity = 391;
+        let other_capacity = capacity + LARGE_CAPACITY_BUCKETS;
+
+        let first = ValueBuffer::new().into_frame_slots(capacity);
+        let pointer = first.as_ptr();
+        drop(first);
+        let other = ValueBuffer::new().into_frame_slots(other_capacity);
+        assert_eq!(other.capacity(), other_capacity);
+        let first = ValueBuffer::new().into_frame_slots(capacity);
+        assert_eq!(first.as_ptr(), pointer);
+        assert_eq!(first.capacity(), capacity);
+        equal();
+        drop(first);
+        drop(other);
+        assert_eq!(mem::usage_now(), base);
+        equal();
+
+        let first = ValueBuffer::new().into_frame_slots(capacity);
+        assert_eq!(first.capacity(), capacity);
+        assert!(first.iter().all(Zval::is_undef));
+        drop(first);
+        assert_eq!(mem::usage_now(), base);
+        equal();
+    }
+
+    #[test]
+    fn user_argument_storage_preserves_growth_and_reuses_empty_frame_buffers() {
+        mem::reset_request();
+        mem::calibrate();
+        let base = mem::usage_now();
+        let mut ordinary = ValueBuffer::new();
+        ordinary.push(Zval::Long(0));
+        assert_eq!(ordinary.capacity(), FIRST_ARGUMENT_CAPACITY);
+        let charge = mem::usage_now() - base;
+        drop(ordinary);
+
+        let frame = ValueBuffer::new().into_frame_slots(FIRST_ARGUMENT_CAPACITY);
+        let pointer = frame.as_ptr();
+        drop(frame);
+        let mut args = ValueBuffer::new();
+        args.push_reusing_first_slots(Zval::Long(1), || Some(2));
+        assert_eq!(args.as_ptr(), pointer);
+        assert_eq!(args.len(), 1);
+        assert_eq!(mem::usage_now(), base + charge);
+        equal();
+
+        let mut ordinary = ValueBuffer::new();
+        ordinary.push(Zval::Long(1));
+        for value in 2..=17 {
+            args.push(Zval::Long(value));
+            ordinary.push(Zval::Long(value));
+            assert_eq!(args.capacity(), ordinary.capacity());
+            equal();
+        }
+        drop(args.into_frame_slots(17));
+        drop(ordinary);
+        assert_eq!(mem::usage_now(), base);
+        equal();
+
+        mem::raw_next();
+        let mut raw = ValueBuffer::new();
+        raw.push_reusing_first_slots(Zval::Long(1), || Some(2));
+        assert!(!mem::next_is_raw());
+        assert!(!raw.cached_slots);
+        drop(raw);
         assert_eq!(mem::usage_now(), base);
         equal();
     }

@@ -2,12 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::StringHandle;
-use crate::byte_buffer::ByteBuffer;
+use super::{StringBytes, StringHandle};
 use crate::heap_allocation::{BufferAllocation, StringAllocation};
 use std::rc::Rc;
 
-type BufferOwner = Option<Rc<ByteBuffer>>;
+type BufferOwner = Option<Rc<StringBytes>>;
 
 /// Each slot retains the original pointer-sized PHP owner. Its ticket is Rust
 /// metadata in an excluded sidecar; raw Rc owners never escape this type.

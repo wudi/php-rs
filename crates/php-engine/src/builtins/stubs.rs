@@ -177,6 +177,9 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Func
                         if let Some(f) = f {
                             let mut f = (*f).clone();
                             f.body = FuncBody::Builtin(handler);
+                            if super::string::is_fast_string_query(lcname, handler) {
+                                f.flags |= acc::FAST_STRING_QUERY;
+                            }
                             for p in &mut f.params {
                                 if let Some(t) = &mut p.ty {
                                     expand_stub_type(t);

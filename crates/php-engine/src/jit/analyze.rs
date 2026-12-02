@@ -23,11 +23,12 @@ use super::{
     MAX_JIT_STR_BUFS, ScalarTy, ValTy, compute_op_array_fingerprint,
 };
 
-const OBJ_UNSAFE_FLAGS: u32 =
+pub(super) const OBJ_UNSAFE_FLAGS: u32 =
     oflags::LAZY_UNINIT | oflags::LAZY_GHOST | oflags::LAZY_PROXY | oflags::PROPS_FROZEN;
 
 /// Maximum opcode length of a loop-free helper function eligible for inlining.
 const MAX_INLINE_FUNC_OPS: usize = 64;
+const MAX_REGION_OPS: usize = 512;
 
 /// Abstract lattice state for one PHP CV/TMP slot during inference.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -215,7 +216,7 @@ pub struct InlinedFuncSite {
     pub plan: Box<FuncPlan>,
 }
 
-/// Analyzed monomorphic straight-line method call inlined inside a hot loop.
+/// Analyzed monomorphic straight-line method call inlined into checked code.
 #[derive(Clone)]
 pub struct InlinedMethodSite {
     pub init_ip: usize,
@@ -301,6 +302,7 @@ pub struct FuncPlan {
     pub prop_accesses: HashMap<usize, PropAccess>,
     pub assoc_accesses: HashMap<usize, AssocAccess>,
     pub self_calls: Vec<SelfCallSite>,
+    pub inlined_methods: Vec<InlinedMethodSite>,
     pub inlined_funcs: Vec<InlinedFuncSite>,
     pub inlined_oas: Vec<OpArrayRef>,
     pub builtin_intrinsics: Vec<BuiltinIntrinsicSite>,
@@ -670,46 +672,14 @@ pub fn analyze_loop(
     functions: &FastHashMap<ZStr, FuncRef>,
     builtin_fns: &FastHashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<LoopPlan> {
-    if header_ip > backedge_ip || backedge_ip >= oa.ops.len() {
-        return None;
-    }
-    let region_len = backedge_ip - header_ip + 1;
-    if region_len > 512 {
-        return None;
-    }
-
-    // 1. Discover reachable ops inside [header_ip..=backedge_ip].
-    let mut visited = vec![false; region_len];
-    let mut queue = VecDeque::new();
-    visited[0] = true;
-    queue.push_back(header_ip);
-
-    while let Some(ip) = queue.pop_front() {
-        let op = &oa.ops[ip];
-        if !is_loop_op_supported(oa, ip, op) {
-            return None;
-        }
-        for next in successors(ip, op) {
-            if next >= header_ip && next <= backedge_ip {
-                let idx = next - header_ip;
-                if !visited[idx] {
-                    visited[idx] = true;
-                    queue.push_back(next);
-                }
-            }
-        }
-    }
-
-    let reachable: Vec<usize> = (0..region_len)
-        .filter(|&i| visited[i])
-        .map(|i| header_ip + i)
-        .collect();
+    let reachable = reachable_region(oa, header_ip, backedge_ip, is_loop_op_supported)?;
 
     // 2. Match monomorphic method calls, external pure-scalar helpers, and Tier-4 builtins.
-    let (inlined_methods_raw, pending_funcs_raw, pending_builtins_raw) = match_loop_calls(
+    let (inlined_methods_raw, pending_funcs_raw, pending_builtins_raw) = match_nonrecursive_calls(
         oa,
         &reachable,
         frame_slots,
+        frame_this,
         frame_scope,
         functions,
         builtin_fns,
@@ -969,8 +939,7 @@ pub fn analyze_loop(
     }
 
     // 5. Fixed-point type inference (resolving helper callees and Tier-4 builtins on demand).
-    let mut resolved_funcs: HashMap<usize, InlinedFuncSite> = HashMap::new();
-    let mut resolved_builtins: HashMap<usize, BuiltinIntrinsicSite> = HashMap::new();
+    let mut resolved = ResolvedCalls::default();
     let infer_ctx = InferCtx {
         self_do_fcalls: None,
         self_ret_ty: None,
@@ -988,31 +957,16 @@ pub fn analyze_loop(
         functions,
         builtin_fns,
     };
-    infer_types_fixed_point(
-        oa,
-        &reachable,
-        &mut slot_states,
-        &infer_ctx,
-        &mut resolved_funcs,
-        &mut resolved_builtins,
-    )?;
+    infer_types_fixed_point(oa, &reachable, &mut slot_states, &infer_ctx, &mut resolved)?;
 
     // 6. Finalize inlined methods, helper functions, and Tier-4 builtin intrinsics.
-    let mut inlined_methods = Vec::with_capacity(inlined_methods_raw.len());
-    for raw in inlined_methods_raw {
-        let mut arg_tys = Vec::with_capacity(raw.arg_ops.len());
-        let mut typed_args = Vec::with_capacity(raw.arg_ops.len());
-        for &(send_ip, operand) in &raw.arg_ops {
-            let ty = operand_ty(oa, operand, &slot_states)?.as_scalar()?;
-            arg_tys.push(ty);
-            typed_args.push((send_ip, operand, ty));
-        }
-        inlined_methods.push(finalize_inlined_method(raw, typed_args, &arg_tys)?);
-    }
-    let mut inlined_funcs: Vec<InlinedFuncSite> = resolved_funcs.into_values().collect();
+    let mut inlined_methods: Vec<_> = resolved.methods.into_values().collect();
+    inlined_methods.sort_by_key(|site| site.do_fcall_ip);
+    uses_this |= inlined_methods.iter().any(|site| site.obj_op.is_unused());
+    let mut inlined_funcs: Vec<InlinedFuncSite> = resolved.functions.into_values().collect();
     inlined_funcs.sort_by_key(|s| s.do_fcall_ip);
     let mut builtin_intrinsics: Vec<BuiltinIntrinsicSite> =
-        resolved_builtins.into_values().collect();
+        resolved.builtins.into_values().collect();
     builtin_intrinsics.sort_by_key(|s| s.do_fcall_ip);
     let uses_ns_builtins = builtin_intrinsics.iter().any(|b| b.is_ns)
         || inlined_funcs.iter().any(|f| f.plan.uses_ns_builtins);
@@ -1098,16 +1052,7 @@ pub fn analyze_loop(
         let acc = prop_accesses.get_mut(&ip)?;
         acc.class_slot = intern_class_id(&mut class_ids, acc.class_id)?;
     }
-    inlined_methods.sort_by_key(|m| m.do_fcall_ip);
-    for site in &mut inlined_methods {
-        site.class_slot = intern_class_id(&mut class_ids, site.class_id)?;
-        let mut mips: Vec<usize> = site.prop_accesses.keys().copied().collect();
-        mips.sort_unstable();
-        for mip in mips {
-            let acc = site.prop_accesses.get_mut(&mip)?;
-            acc.class_slot = intern_class_id(&mut class_ids, acc.class_id)?;
-        }
-    }
+    assign_method_class_slots(&mut inlined_methods, &mut class_ids)?;
 
     let mut inlined_oas: Vec<OpArrayRef> = Vec::new();
     assign_inlined_lit_slots(&mut inlined_funcs, &mut inlined_oas)?;
@@ -1184,7 +1129,7 @@ fn analyze_function_impl(
     functions: &FastHashMap<ZStr, FuncRef>,
     builtin_fns: &FastHashMap<Cow<'static, [u8]>, BuiltinFn>,
 ) -> Option<FuncPlan> {
-    if oa.ops.is_empty() || oa.ops.len() > 512 {
+    if oa.ops.is_empty() || oa.ops.len() > MAX_REGION_OPS {
         return None;
     }
     if oa.is_generator
@@ -1259,43 +1204,50 @@ fn analyze_function_impl(
         None
     };
 
-    // 1. Discover reachable ops from ip=0.
-    let mut visited = vec![false; oa.ops.len()];
-    let mut queue = VecDeque::new();
-    visited[0] = true;
-    queue.push_back(0usize);
+    let reachable = reachable_region(oa, 0, oa.ops.len() - 1, is_func_op_supported)?;
 
-    while let Some(ip) = queue.pop_front() {
-        let op = &oa.ops[ip];
-        if !is_func_op_supported(oa, ip, op) {
+    // Method specializations require entry objects and use the same matcher
+    // as OSR. The scalar recursion matcher handles functions without them.
+    let (self_calls, inlined_methods_raw, pending_funcs_raw, pending_builtins_raw) = if reachable
+        .iter()
+        .any(|&ip| oa.ops[ip].code == Opcode::InitMethodCall)
+    {
+        if inlining_stack.len() != 1 {
             return None;
         }
-        for next in successors(ip, op) {
-            if next < oa.ops.len() && !visited[next] {
-                visited[next] = true;
-                queue.push_back(next);
-            }
-        }
-    }
-
-    let reachable: Vec<usize> = (0..oa.ops.len()).filter(|&i| visited[i]).collect();
-
-    // 2. Match self-call sequences, external pure-scalar helpers, and Tier-4 builtins.
-    let (self_calls, pending_funcs_raw, pending_builtins_raw) = match_func_calls(
-        oa,
-        &reachable,
-        self_lcname.as_deref(),
-        arg_tys.len(),
-        inlining_stack,
-        functions,
-        builtin_fns,
-    )?;
+        let (methods, funcs, builtins) = match_nonrecursive_calls(
+            oa,
+            &reachable,
+            arg_vals.unwrap_or_default(),
+            this_obj,
+            func.scope,
+            functions,
+            builtin_fns,
+        )?;
+        (Vec::new(), methods, funcs, builtins)
+    } else {
+        let (recursive, funcs, builtins) = match_func_calls(
+            oa,
+            &reachable,
+            self_lcname.as_deref(),
+            arg_tys.len(),
+            inlining_stack,
+            functions,
+            builtin_fns,
+        )?;
+        (recursive, Vec::new(), funcs, builtins)
+    };
     // Disallow mixing self-recursion with external inlining in the same Tier-3 function for simplicity.
     if !self_calls.is_empty() && !pending_funcs_raw.is_empty() {
         return None;
     }
 
     let self_do_fcalls: HashSet<usize> = self_calls.iter().map(|c| c.do_fcall_ip).collect();
+    let inlined_do_fcalls: HashMap<usize, usize> = inlined_methods_raw
+        .iter()
+        .enumerate()
+        .map(|(idx, site)| (site.do_fcall_ip, idx))
+        .collect();
     let func_do_fcalls: HashMap<usize, usize> = pending_funcs_raw
         .iter()
         .enumerate()
@@ -1309,6 +1261,7 @@ fn analyze_function_impl(
     for &ip in &reachable {
         if oa.ops[ip].code == Opcode::DoFcall
             && !self_do_fcalls.contains(&ip)
+            && !inlined_do_fcalls.contains_key(&ip)
             && !func_do_fcalls.contains_key(&ip)
             && !builtin_do_fcalls.contains_key(&ip)
         {
@@ -1511,9 +1464,7 @@ fn analyze_function_impl(
         slot_states.insert(i as u32, SlotState::Known(ty));
     }
 
-    let empty_inlined_do = HashMap::new();
-    let mut resolved_funcs: HashMap<usize, InlinedFuncSite> = HashMap::new();
-    let mut resolved_builtins: HashMap<usize, BuiltinIntrinsicSite> = HashMap::new();
+    let mut resolved = ResolvedCalls::default();
     let infer_ctx = InferCtx {
         self_do_fcalls: Some(&self_do_fcalls),
         self_ret_ty: expected_self_ret,
@@ -1522,8 +1473,8 @@ fn analyze_function_impl(
         inlining_stack,
         prop_accesses: &prop_accesses,
         assoc_accesses: &assoc_accesses,
-        inlined_methods: &[],
-        inlined_do_fcalls: &empty_inlined_do,
+        inlined_methods: &inlined_methods_raw,
+        inlined_do_fcalls: &inlined_do_fcalls,
         pending_funcs: &pending_funcs_raw,
         func_do_fcalls: &func_do_fcalls,
         pending_builtins: &pending_builtins_raw,
@@ -1531,14 +1482,7 @@ fn analyze_function_impl(
         functions,
         builtin_fns,
     };
-    infer_types_fixed_point(
-        oa,
-        &reachable,
-        &mut slot_states,
-        &infer_ctx,
-        &mut resolved_funcs,
-        &mut resolved_builtins,
-    )?;
+    infer_types_fixed_point(oa, &reachable, &mut slot_states, &infer_ctx, &mut resolved)?;
 
     // 6. Verify all self-call arguments match `arg_tys`.
     let mut typed_self_calls = Vec::with_capacity(self_calls.len());
@@ -1552,10 +1496,12 @@ fn analyze_function_impl(
         }
         typed_self_calls.push(sc);
     }
-    let mut inlined_funcs: Vec<InlinedFuncSite> = resolved_funcs.into_values().collect();
+    let mut inlined_methods: Vec<_> = resolved.methods.into_values().collect();
+    inlined_methods.sort_by_key(|site| site.do_fcall_ip);
+    let mut inlined_funcs: Vec<InlinedFuncSite> = resolved.functions.into_values().collect();
     inlined_funcs.sort_by_key(|s| s.do_fcall_ip);
     let mut builtin_intrinsics: Vec<BuiltinIntrinsicSite> =
-        resolved_builtins.into_values().collect();
+        resolved.builtins.into_values().collect();
     builtin_intrinsics.sort_by_key(|s| s.do_fcall_ip);
     let uses_ns_builtins = builtin_intrinsics.iter().any(|b| b.is_ns)
         || inlined_funcs.iter().any(|f| f.plan.uses_ns_builtins);
@@ -1657,6 +1603,7 @@ fn analyze_function_impl(
 
     let uses_objects = this_obj.is_some()
         || !prop_accesses.is_empty()
+        || !inlined_methods.is_empty()
         || arg_tys.iter().any(|t| matches!(t, ValTy::Obj(_)));
     let this_class_id = this_obj.map(|o| o.ce().id);
     let mut class_ids = Vec::new();
@@ -1675,6 +1622,7 @@ fn analyze_function_impl(
         let acc = prop_accesses.get_mut(&ip)?;
         acc.class_slot = intern_class_id(&mut class_ids, acc.class_id)?;
     }
+    assign_method_class_slots(&mut inlined_methods, &mut class_ids)?;
 
     Some(FuncPlan {
         param_tys: arg_tys.to_vec(),
@@ -1694,6 +1642,7 @@ fn analyze_function_impl(
         prop_accesses,
         assoc_accesses,
         self_calls: typed_self_calls,
+        inlined_methods,
         inlined_funcs,
         inlined_oas,
         builtin_intrinsics,
@@ -1788,10 +1737,11 @@ fn check_inlineable_helper(callee: &Func) -> Option<OpArrayRef> {
     Some(c_oa.clone())
 }
 
-fn match_loop_calls(
+fn match_nonrecursive_calls(
     oa: &OpArray,
     reachable: &[usize],
     frame_slots: &[Zval],
+    frame_this: Option<&ZObj>,
     frame_scope: Option<ClassId>,
     functions: &FastHashMap<ZStr, FuncRef>,
     builtin_fns: &FastHashMap<Cow<'static, [u8]>, BuiltinFn>,
@@ -1847,8 +1797,13 @@ fn match_loop_calls(
         let op = &oa.ops[ip];
         match op.code {
             Opcode::InitMethodCall => {
-                let Operand::Cv(obj_slot) = op.op1 else {
-                    return None;
+                let obj = match op.op1 {
+                    Operand::Unused => frame_this?,
+                    Operand::Cv(slot) => match frame_slots.get(slot as usize)? {
+                        Zval::Obj(obj) => obj,
+                        _ => return None,
+                    },
+                    _ => return None,
                 };
                 let Operand::Const(name_c) = op.op2 else {
                     return None;
@@ -1856,10 +1811,10 @@ fn match_loop_calls(
                 let Some(Zval::Str(mname)) = oa.literals.get(name_c as usize) else {
                     return None;
                 };
-                let Some(Zval::Obj(obj)) = frame_slots.get(obj_slot as usize) else {
-                    return None;
-                };
-                if (obj.flags() & OBJ_UNSAFE_FLAGS) != 0 {
+                if (obj.flags() & OBJ_UNSAFE_FLAGS) != 0
+                    || obj.ce().has_internal_handlers
+                    || crate::builtins::serialize::is_incomplete_obj(obj)
+                {
                     return None;
                 }
                 let lc = mname.to_ascii_lowercase();
@@ -1873,6 +1828,7 @@ fn match_loop_calls(
                         | acc::NODISCARD
                         | acc::CTOR
                         | acc::CLOSURE
+                        | acc::CHANGED
                         | acc::HAS_HOOKS)
                     != 0
                 {
@@ -1975,9 +1931,6 @@ fn match_loop_calls(
                         if p.args.len() != method.params.len() {
                             return None;
                         }
-                        if declared_ret_ty.is_none() && !op.result.is_unused() {
-                            return None;
-                        }
                         let mut direct_args = Vec::with_capacity(p.args.len());
                         for (sip, a) in p.args {
                             let BuiltinArg::Direct(opnd) = a else {
@@ -2028,7 +1981,12 @@ fn match_loop_calls(
                     }
                 }
             }
-            Opcode::Jmp | Opcode::JmpZ | Opcode::JmpNz | Opcode::JmpZEx | Opcode::JmpNzEx => {
+            Opcode::Jmp
+            | Opcode::JmpZ
+            | Opcode::JmpNz
+            | Opcode::JmpZEx
+            | Opcode::JmpNzEx
+            | Opcode::Return => {
                 if !stack.is_empty() {
                     return None;
                 }
@@ -2269,8 +2227,24 @@ fn verify_no_interior_jumps(
     Some(())
 }
 
+fn assign_method_class_slots(
+    methods: &mut [InlinedMethodSite],
+    class_ids: &mut Vec<u32>,
+) -> Option<()> {
+    for site in methods {
+        site.class_slot = intern_class_id(class_ids, site.class_id)?;
+        let mut ips: Vec<usize> = site.prop_accesses.keys().copied().collect();
+        ips.sort_unstable();
+        for ip in ips {
+            let access = site.prop_accesses.get_mut(&ip)?;
+            access.class_slot = intern_class_id(class_ids, access.class_id)?;
+        }
+    }
+    Some(())
+}
+
 fn finalize_inlined_method(
-    raw: RawInlinedMethod,
+    raw: &RawInlinedMethod,
     typed_args: Vec<(usize, Operand, ScalarTy)>,
     arg_tys: &[ScalarTy],
 ) -> Option<InlinedMethodSite> {
@@ -2466,8 +2440,7 @@ fn finalize_inlined_method(
     let empty_builtin_do = HashMap::new();
     let empty_fns = FastHashMap::default();
     let empty_bfns = FastHashMap::default();
-    let mut unused_resolved = HashMap::new();
-    let mut unused_builtins = HashMap::new();
+
     let empty_assoc = HashMap::new();
     let ctx = InferCtx {
         self_do_fcalls: None,
@@ -2491,8 +2464,7 @@ fn finalize_inlined_method(
         &body_ips,
         &mut states,
         &ctx,
-        &mut unused_resolved,
-        &mut unused_builtins,
+        &mut ResolvedCalls::default(),
     )?;
 
     let ret_op = &m_oa.ops[*body_ips.last()?];
@@ -2555,7 +2527,7 @@ fn finalize_inlined_method(
         obj_op: raw.obj_op,
         class_id: raw.obj.ce().id,
         class_slot: 0,
-        m_oa: raw.m_oa,
+        m_oa: raw.m_oa.clone(),
         m_oa_fp,
         arg_ops: typed_args,
         local_slots,
@@ -2670,7 +2642,8 @@ fn is_scalar_or_arr_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
             matches!(op.op1, Operand::Cv(_)) && op.result != op.op1
         }
         Count => op.ext <= 1 && matches!(op.op1, Operand::Cv(_)),
-        TypeCheck => true,
+        ArrayKeyExists => matches!(op.op2, Operand::Cv(_)),
+        Strlen | TypeCheck => true,
         IssetIsEmptyDimObj => {
             (op.ext & 1) == 0
                 && matches!(op.op1, Operand::Cv(_))
@@ -2759,7 +2732,10 @@ fn is_loop_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
     }
     use Opcode::*;
     match op.code {
-        InitMethodCall => matches!(op.op1, Operand::Cv(_)) && matches!(op.op2, Operand::Const(_)),
+        InitMethodCall => {
+            matches!(op.op1, Operand::Unused | Operand::Cv(_))
+                && matches!(op.op2, Operand::Const(_))
+        }
         InitFcallByName | InitNsFcallByName => matches!(op.op2, Operand::Const(_)),
         SendVal | SendVar | SendVarEx | DoFcall => true,
         _ => false,
@@ -2767,22 +2743,75 @@ fn is_loop_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
 }
 
 fn is_func_op_supported(oa: &OpArray, ip: usize, op: &Op) -> bool {
-    if is_scalar_or_arr_op_supported(oa, ip, op) || is_obj_prop_op_supported(oa, ip, op) {
+    if is_loop_op_supported(oa, ip, op) {
         return true;
     }
     matches!(
         op.code,
-        Opcode::Recv
-            | Opcode::RecvInit
-            | Opcode::VerifyReturnType
-            | Opcode::Return
-            | Opcode::InitFcallByName
-            | Opcode::InitNsFcallByName
-            | Opcode::SendVal
-            | Opcode::SendVar
-            | Opcode::SendVarEx
-            | Opcode::DoFcall
+        Opcode::Recv | Opcode::RecvInit | Opcode::VerifyReturnType | Opcode::Return
     )
+}
+
+fn reachable_region(
+    oa: &OpArray,
+    start: usize,
+    end: usize,
+    supports: fn(&OpArray, usize, &Op) -> bool,
+) -> Option<Vec<usize>> {
+    if start > end || end >= oa.ops.len() || end - start >= MAX_REGION_OPS {
+        return None;
+    }
+    let mut visited = vec![false; end - start + 1];
+    let mut queue = VecDeque::from([start]);
+    visited[0] = true;
+    while let Some(ip) = queue.pop_front() {
+        let op = &oa.ops[ip];
+        if !supports(oa, ip, op) {
+            return None;
+        }
+        for next in successors(ip, op) {
+            if (start..=end).contains(&next) && !visited[next - start] {
+                visited[next - start] = true;
+                queue.push_back(next);
+            }
+        }
+    }
+    Some(
+        visited
+            .into_iter()
+            .enumerate()
+            .filter_map(|(offset, seen)| seen.then_some(start + offset))
+            .collect(),
+    )
+}
+
+/// Native plans currently assign one machine type per slot across a region.
+/// Keep separate slot identities anywhere that could participate in a plan.
+pub(crate) fn protect_native_regions(oa: &OpArray, protected: &mut [bool]) {
+    let len = oa.ops.len();
+    if len <= MAX_INLINE_FUNC_OPS
+        || reachable_region(oa, 0, len - 1, is_func_op_supported).is_some()
+    {
+        protected.fill(true);
+        return;
+    }
+    for (end, op) in oa.ops.iter().enumerate() {
+        if matches!(
+            op.code,
+            Opcode::Jmp
+                | Opcode::JmpZ
+                | Opcode::JmpNz
+                | Opcode::JmpZEx
+                | Opcode::JmpNzEx
+                | Opcode::FeResetR
+                | Opcode::FeFetchR
+        ) {
+            let start = op.jmp as usize;
+            if start <= end && reachable_region(oa, start, end, is_loop_op_supported).is_some() {
+                protected[start..=end].fill(true);
+            }
+        }
+    }
 }
 
 pub fn successors(ip: usize, op: &Op) -> Vec<usize> {
@@ -2818,9 +2847,9 @@ fn collect_op_reads(oa: &OpArray, ip: usize, op: &Op, out: &mut HashSet<u32>) {
             add(op.op1);
             add(op.op2);
         }
-        FeResetR | FeFetchR | FeFree | InitMethodCall | Count | TypeCheck | FetchObjR | Return
-        | VerifyReturnType | SendVal | SendVar | SendVarEx | JmpZ | JmpNz | JmpZEx | JmpNzEx
-        | BwNot | BoolNot | Bool | Cast | QmAssign | CopyTmp | RopeInit => add(op.op1),
+        FeResetR | FeFetchR | FeFree | InitMethodCall | Count | Strlen | TypeCheck | FetchObjR
+        | Return | VerifyReturnType | SendVal | SendVar | SendVarEx | JmpZ | JmpNz | JmpZEx
+        | JmpNzEx | BwNot | BoolNot | Bool | Cast | QmAssign | CopyTmp | RopeInit => add(op.op1),
         _ => {
             add(op.op1);
             add(op.op2);
@@ -2949,13 +2978,19 @@ fn join_slot(
     Some(())
 }
 
+#[derive(Default)]
+struct ResolvedCalls {
+    methods: HashMap<usize, InlinedMethodSite>,
+    functions: HashMap<usize, InlinedFuncSite>,
+    builtins: HashMap<usize, BuiltinIntrinsicSite>,
+}
+
 fn infer_types_fixed_point(
     oa: &OpArray,
     reachable: &[usize],
     states: &mut HashMap<u32, SlotState>,
     ctx: &InferCtx<'_>,
-    resolved_funcs: &mut HashMap<usize, InlinedFuncSite>,
-    resolved_builtins: &mut HashMap<usize, BuiltinIntrinsicSite>,
+    resolved: &mut ResolvedCalls,
 ) -> Option<()> {
     use Opcode::*;
     for _iter in 0..64 {
@@ -3023,8 +3058,29 @@ fn infer_types_fixed_point(
                         continue;
                     }
                     if let Some(&midx) = ctx.inlined_do_fcalls.get(&ip) {
-                        let m = &ctx.inlined_methods[midx];
-                        if let Some(rty) = m.declared_ret_ty {
+                        use std::collections::hash_map::Entry;
+                        let method = match resolved.methods.entry(ip) {
+                            Entry::Occupied(site) => site.into_mut(),
+                            Entry::Vacant(entry) => {
+                                let method = &ctx.inlined_methods[midx];
+                                let mut arg_tys = Vec::with_capacity(method.arg_ops.len());
+                                let mut typed_args = Vec::with_capacity(method.arg_ops.len());
+                                for &(send_ip, operand) in &method.arg_ops {
+                                    let Some(ty) = operand_ty(oa, operand, states) else {
+                                        break;
+                                    };
+                                    let ty = ty.as_scalar()?;
+                                    arg_tys.push(ty);
+                                    typed_args.push((send_ip, operand, ty));
+                                }
+                                if arg_tys.len() != method.arg_ops.len() {
+                                    unresolved = true;
+                                    continue;
+                                }
+                                entry.insert(finalize_inlined_method(method, typed_args, &arg_tys)?)
+                            }
+                        };
+                        if let Some(rty) = method.ret_ty {
                             join_slot(states, op.result, ValTy::Scalar(rty), &mut changed)?;
                         } else if !op.result.is_unused() {
                             return None;
@@ -3033,7 +3089,7 @@ fn infer_types_fixed_point(
                     }
                     if let Some(&fidx) = ctx.func_do_fcalls.get(&ip) {
                         let pf = &ctx.pending_funcs[fidx];
-                        if let Some(site) = resolved_funcs.get(&ip) {
+                        if let Some(site) = resolved.functions.get(&ip) {
                             if let Some(rty) = site.plan.ret_ty {
                                 join_slot(states, op.result, rty, &mut changed)?;
                             } else if !op.result.is_unused() {
@@ -3113,7 +3169,7 @@ fn infer_types_fixed_point(
                         }
                         let rty = plan.ret_ty;
                         let callee_fp = compute_op_array_fingerprint(&pf.callee_oa);
-                        resolved_funcs.insert(
+                        resolved.functions.insert(
                             ip,
                             InlinedFuncSite {
                                 init_ip: pf.init_ip,
@@ -3134,7 +3190,7 @@ fn infer_types_fixed_point(
                     }
                     if let Some(&bidx) = ctx.builtin_do_fcalls.get(&ip) {
                         let pb = &ctx.pending_builtins[bidx];
-                        if let Some(site) = resolved_builtins.get(&ip) {
+                        if let Some(site) = resolved.builtins.get(&ip) {
                             join_slot(states, op.result, ValTy::Scalar(site.ret_ty), &mut changed)?;
                             continue;
                         }
@@ -3187,7 +3243,7 @@ fn infer_types_fixed_point(
                             continue;
                         }
                         let ret_ty = pb.kind.infer_ret_ty(&arg_val_tys)?;
-                        resolved_builtins.insert(
+                        resolved.builtins.insert(
                             ip,
                             BuiltinIntrinsicSite {
                                 init_ip: pb.init_ip,
@@ -3230,18 +3286,45 @@ fn infer_types_fixed_point(
                         &mut changed,
                     )?;
                 }
-                Count => {
+                Count | Strlen => {
                     let Some(vt) = operand_ty(oa, op.op1, states) else {
                         unresolved = true;
                         continue;
                     };
-                    if !matches!(vt, ValTy::PackedArr(_) | ValTy::AssocArr) {
+                    if if op.code == Strlen {
+                        vt != ValTy::Str
+                    } else {
+                        !matches!(vt, ValTy::PackedArr(_) | ValTy::AssocArr)
+                    } {
                         return None;
                     }
                     join_slot(
                         states,
                         op.result,
                         ValTy::Scalar(ScalarTy::Int),
+                        &mut changed,
+                    )?;
+                }
+                ArrayKeyExists => {
+                    let (Some(key), Some(array)) = (
+                        operand_ty(oa, op.op1, states),
+                        operand_ty(oa, op.op2, states),
+                    ) else {
+                        unresolved = true;
+                        continue;
+                    };
+                    if !matches!(array, ValTy::PackedArr(_) | ValTy::AssocArr)
+                        || !matches!(
+                            key,
+                            ValTy::Str | ValTy::Scalar(ScalarTy::Int | ScalarTy::Bool)
+                        )
+                    {
+                        return None;
+                    }
+                    join_slot(
+                        states,
+                        op.result,
+                        ValTy::Scalar(ScalarTy::Bool),
                         &mut changed,
                     )?;
                 }

@@ -22,8 +22,8 @@
 //!   pure-scalar/pure-array constants directly via `Rc::clone`.
 //! - Restoration of any `CExpr::Lit` defaults that `init_class_defaults` may
 //!   consume via `.take()` on classes whose defaults were not pre-materialized.
-//! - Clearing of any dirty `OpArray::fn_cache` slots so cached `INIT_FCALL`
-//!   targets never leak across requests.
+//! - Clearing dirty runtime caches so member and function lookups never leak
+//!   across requests.
 //! - Symmetric `crate::mem::pause()` around snapshot allocation and drop so
 //!   PHP `memory_get_usage()` and `memory_limit` accounting stay exact.
 
@@ -57,7 +57,7 @@ impl Drop for RequestState {
     fn drop(&mut self) {
         // Retire cached request targets before their VM/class arena disappears.
         for ops in &self.op_arrays {
-            ops.clear_fn_cache_if_dirty();
+            ops.clear_runtime_caches();
         }
     }
 }
@@ -67,7 +67,9 @@ mod ownership_tests {
     use super::*;
 
     #[test]
-    fn shared_code_releases_cached_request_functions_before_vm_retirement() {
+    fn shared_code_clears_runtime_caches_before_vm_retirement() {
+        use crate::opcode::{Op, Opcode, Operand};
+
         let _request = crate::RequestGuard::begin();
         let mut vm = Vm::new();
         let function = FuncRef::new((*vm.dummy_func()).clone());
@@ -75,7 +77,33 @@ mod ownership_tests {
         let mut ops = OpArray::default();
         ops.fn_cache = vec![RefCell::new(Some(function.clone()))];
         ops.fn_cache_dirty.set(true);
+        ops.ops.push(Op::new(
+            Opcode::InitMethodCall,
+            Operand::Cv(0),
+            Operand::Const(0),
+            Operand::Unused,
+            1,
+        ));
+        ops.ops.push(Op::new(
+            Opcode::FetchObjR,
+            Operand::Cv(0),
+            Operand::Const(0),
+            Operand::Tmp(1),
+            1,
+        ));
+        ops.ops.push(Op::new(
+            Opcode::FetchClassConstant,
+            Operand::Unused,
+            Operand::Const(0),
+            Operand::Tmp(1),
+            1,
+        ));
+        ops.literals.push(Zval::Str(ZStr::from_slice(b"method")));
         let ops = OpArrayRef::new(ops);
+        ops.method_cache.insert(1, 0, 0);
+        ops.class_constant_cache.insert(1, 0, 0);
+        ops.property_cache.insert(1, 0, Some(0), 0);
+        ops.property_cache.insert(1, 1, None, 1);
         vm.preload_request = Some({
             let _metadata = crate::mem::pause();
             Box::new(RequestState {
@@ -85,9 +113,18 @@ mod ownership_tests {
         });
         drop(function);
         assert!(weak.upgrade().is_some());
+        assert_eq!(ops.method_cache.get(1, 0), Some(0));
+        assert_eq!(ops.class_constant_cache.get(1, 0), Some(0));
+        assert_eq!(ops.property_cache.get(1, 0, Some(0)), Some(0));
+        assert_eq!(ops.property_cache.get(1, 1, None), Some(1));
         drop(vm);
         assert!(weak.upgrade().is_none());
         assert!(ops.fn_cache[0].borrow().is_none());
+        assert!(!ops.method_cache.is_dirty());
+        assert_eq!(ops.class_constant_cache.get(1, 0), None);
+        assert!(!ops.property_cache.is_dirty());
+        assert_eq!(ops.property_cache.get(1, 0, Some(0)), None);
+        assert_eq!(ops.property_cache.get(1, 1, None), None);
     }
 }
 use crate::constexpr::CExpr;
@@ -197,7 +234,7 @@ struct PreloadInner {
     /// Whether `SymbolIndex` eager files already executed during preload.
     index_eager_done: bool,
     /// Flat list of all user `OpArray`s reachable from preloaded classes/functions
-    /// (including nested lambdas), used to reset dirty `fn_cache` slots on hydrate.
+    /// (including nested lambdas), used to reset dirty runtime caches on hydrate.
     op_arrays: Vec<OpArrayRef>,
 }
 
@@ -753,9 +790,9 @@ impl Vm<'_> {
             ));
         }
 
-        // 0. Clear any `OpArray::fn_cache` slots dirtied by the previous request.
+        // 0. Clear any runtime cache slots dirtied by the previous request.
         for oa in &inner.op_arrays {
-            oa.clear_fn_cache_if_dirty();
+            oa.clear_runtime_caches();
         }
 
         // 1. Pass 1: claim every ClassId slot in exact arena order.

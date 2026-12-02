@@ -15,7 +15,7 @@ use super::{PathBase, Seg, Vm};
 use crate::array::{Key, ZArray};
 use crate::class::PropInfoRef;
 use crate::object::ZObj;
-use crate::opcode::{Op, Opcode, Operand};
+use crate::opcode::{INTEGER_PROPERTY_UPDATE, Op, Opcode, Operand};
 use crate::read_pin::ReadPin;
 use crate::zval::{ZRef, ZStr, Zval};
 
@@ -2098,6 +2098,22 @@ impl Vm<'_> {
         if self.exception.is_some() {
             return;
         }
+        let v = if op.jmp & INTEGER_PROPERTY_UPDATE != 0 {
+            if let Zval::Long(rhs) = v
+                && let Some(result) = self.try_cached_integer_compound(fi, op, rhs)
+            {
+                self.set(fi, op.result, Zval::Long(result));
+                return;
+            }
+            v
+        } else if op.jmp != 0 {
+            match self.try_cached_property_write(fi, op, v) {
+                Ok(()) => return,
+                Err(v) => v,
+            }
+        } else {
+            v
+        };
         let n = self.rd(fi, op.op2);
         let c_mode = if compound {
             FetchMode::Rw
@@ -2134,7 +2150,7 @@ impl Vm<'_> {
         };
         let r = if compound {
             let code = opcode_from_ext(op.ext);
-            self.property_compound_assign(fi, &o, &name, code, v)
+            self.property_compound_assign(fi, &o, &name, code, v, op.jmp & !INTEGER_PROPERTY_UPDATE)
         } else if by_ref {
             let r = match v {
                 Zval::Ref(r) => r,
@@ -2142,7 +2158,7 @@ impl Vm<'_> {
             };
             self.write_property_ref(fi, &o, &name, r)
         } else {
-            self.write_property(fi, &o, &name, v)
+            self.write_property_at_site(fi, &o, &name, v, op.jmp)
         };
         // the container was cloned to read it; PHP uses the CV in place
         o.drop_borrow();
@@ -2396,6 +2412,14 @@ impl Vm<'_> {
     }
 
     pub(crate) fn op_incdec_obj(&mut self, fi: usize, op: &Op) {
+        let inc = matches!(op.code, Opcode::PreIncObj | Opcode::PostIncObj);
+        let pre = matches!(op.code, Opcode::PreIncObj | Opcode::PreDecObj);
+        if op.jmp != 0
+            && let Some(value) = self.try_cached_property_incdec(fi, op, inc, pre)
+        {
+            self.set(fi, op.result, Zval::Long(value));
+            return;
+        }
         let n = self.rd(fi, op.op2);
         let Some(obj) = self.obj_container(fi, op.op1, FetchMode::Rw) else {
             return;
@@ -2415,9 +2439,7 @@ impl Vm<'_> {
                 return;
             }
         };
-        let inc = matches!(op.code, Opcode::PreIncObj | Opcode::PostIncObj);
-        let pre = matches!(op.code, Opcode::PreIncObj | Opcode::PreDecObj);
-        if let Some(r) = self.property_incdec(fi, &o, &name, inc, pre) {
+        if let Some(r) = self.property_incdec(fi, &o, &name, inc, pre, op.jmp) {
             self.set(fi, op.result, r);
         }
     }

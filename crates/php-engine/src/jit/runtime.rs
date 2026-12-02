@@ -936,6 +936,7 @@ mod tests {
             let _request = RequestGuard::begin();
             let mut vm = Vm::new();
             vm.jit_enabled = enabled;
+            vm.integer_batches_enabled = false;
             vm.capture_output();
             assert_eq!(vm.run_stdin_source(source), 0);
             if enabled {
@@ -1328,6 +1329,41 @@ mod tests {
     }
 
     #[test]
+    fn array_key_exists_uses_checked_functions_and_loop() {
+        let source = include_bytes!("../../../../tests/cases/jit/checked_array_key_exists.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                for (name, uses_strings) in [
+                    (b"checked_exists_int".as_slice(), false),
+                    (b"checked_exists_string", true),
+                    (b"checked_exists_literal", true),
+                    (b"checked_exists_bool", false),
+                ] {
+                    let function = vm.functions.get(name).unwrap();
+                    let FuncBody::User(ops) = &function.body else {
+                        panic!("expected user opcodes");
+                    };
+                    let state = ops.jit.borrow();
+                    let FuncJitState::Compiled(compiled) = &state.func else {
+                        panic!("array key operation did not compile: {name:?}");
+                    };
+                    assert_eq!(compiled.uses_string_owners, uses_strings);
+                }
+                let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+                assert!(stats.func_entries > 0);
+                assert!(stats.loop_osr_entries > 0);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
     fn checked_declared_properties_use_request_class_bindings_and_restore_aliases() {
         let source = include_bytes!("../../../../tests/cases/jit/checked_declared_properties.php");
         let execute = |enabled| {
@@ -1584,6 +1620,41 @@ mod tests {
     }
 
     #[test]
+    fn checked_method_returns_are_inferred_and_guarded() {
+        let _request = RequestGuard::begin();
+        let mut vm = Vm::new();
+        vm.jit_enabled = true;
+        vm.capture_output();
+        assert_eq!(
+            vm.run_stdin_source(include_bytes!(
+                "../../../../tests/cases/jit/inferred_method_returns.php"
+            )),
+            0
+        );
+        assert_eq!(
+            vm.take_output(),
+            b"int(960)\nint(1320)\nint(1800)\nint(1560)\n"
+        );
+        let caller = vm
+            .functions
+            .get(b"inferred_method_loop".as_slice())
+            .unwrap();
+        let FuncBody::User(caller) = &caller.body else {
+            panic!("expected user opcodes");
+        };
+        let state = caller.jit.borrow();
+        let [site] = state.loops.as_slice() else {
+            panic!("expected one OSR site");
+        };
+        let LoopJitState::Compiled(code) = &site.state else {
+            panic!("untyped method results did not compile");
+        };
+        assert!(code.entry.uses_inlines() && code.uses_objects);
+        let stats = &vm.jit_runtime.as_ref().unwrap().stats;
+        assert!(stats.loop_osr_entries > 0 && stats.deopts > 0, "{stats:?}");
+    }
+
+    #[test]
     fn checked_recursive_scalars_preserve_entry_fallback_and_poll_nested_frames() {
         let source = include_bytes!("../../../../tests/cases/jit/checked_scalar_recursion.php");
         let execute = |enabled| {
@@ -1628,6 +1699,38 @@ mod tests {
                 let stats = &vm.jit_runtime.as_ref().unwrap().stats;
                 assert!(stats.fallbacks >= 2);
                 assert_eq!(stats.deopts, 0);
+            }
+            vm.take_output()
+        };
+        assert_eq!(execute(true), execute(false));
+    }
+
+    #[test]
+    fn checked_functions_inline_object_parameter_and_this_calls() {
+        let source =
+            include_bytes!("../../../../tests/cases/jit/checked_function_method_calls.php");
+        let execute = |enabled| {
+            let _request = RequestGuard::begin();
+            let mut vm = Vm::new();
+            vm.jit_enabled = enabled;
+            vm.capture_output();
+            assert_eq!(vm.run_stdin_source(source), 0);
+            if enabled {
+                let class = vm.find_class_noload(b"CheckedMethodTarget").unwrap();
+                for func in [
+                    vm.functions.get(b"checkedcallmethod".as_slice()).unwrap(),
+                    class.methods.get(b"forward".as_slice()).unwrap(),
+                ] {
+                    let FuncBody::User(ops) = &func.body else {
+                        panic!("expected user opcodes");
+                    };
+                    let state = ops.jit.borrow();
+                    let FuncJitState::Compiled(compiled) = &state.func else {
+                        panic!("caller containing the instance call did not compile");
+                    };
+                    assert!(compiled.entry.uses_inlines() && compiled.uses_objects);
+                }
+                assert!(vm.jit_runtime.as_ref().unwrap().stats.deopts >= 2);
             }
             vm.take_output()
         };
@@ -1942,6 +2045,7 @@ mod tests {
         let _request = RequestGuard::begin();
         let mut vm = Vm::new();
         vm.jit_enabled = true;
+        vm.integer_batches_enabled = false;
         vm.capture_output();
         assert_eq!(vm.run_stdin_source(source), 0);
         assert_eq!(vm.take_output(), b"10000\n");

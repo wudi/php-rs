@@ -10,6 +10,24 @@ use crate::compile::expr::{SC_EMPTY, SC_EXPR, SC_ISSET};
 use crate::opcode::{Op, OpArray, OpArrayRef, Opcode, Operand, fetch_class, path_base};
 use crate::zval::{ZStr, Zval};
 
+/// Class constant cache indices normally address the declaration table.
+/// Initialized enum cases instead address the request's singleton table.
+const ENUM_CASE_INDEX: usize = 1 << (usize::BITS - 1);
+
+enum OpcodeContinuation {
+    RunTail,
+    NextCatch,
+    Leave,
+}
+
+struct DispatchCursor<'a> {
+    ops: &'a [Op],
+    op: &'a Op,
+    ip: usize,
+    timeout_countdown: u32,
+    can_fuse: bool,
+}
+
 impl Vm<'_> {
     // ---- operand access ---------------------------------------------------------------------
 
@@ -316,13 +334,26 @@ impl Vm<'_> {
                 Some(o) => o.clone(),
                 None => break,
             };
-            self.run_ops(fi, &oa);
+            let batch_loops = oa.has_integer_loops;
+            #[cfg(all(test, feature = "jit"))]
+            let batch_loops = batch_loops && self.integer_batches_enabled;
+            if batch_loops {
+                self.run_ops::<true>(fi, &oa);
+            } else {
+                self.run_ops::<false>(fi, &oa);
+            }
         }
         self.depth -= 1;
     }
 
-    fn run_ops(&mut self, fi: usize, oa: &OpArrayRef) {
+    fn run_ops<const BATCH_LOOPS: bool>(&mut self, fi: usize, oa: &OpArrayRef) {
         let ops = &oa.ops;
+        let depth = fi + 1;
+        // These flags are set when this frame is installed. A stack change
+        // exits this dispatch loop before continuing another frame.
+        let is_main = self.frames[fi].flags & fflags::MAIN != 0;
+        #[cfg(feature = "jit")]
+        let is_attached = self.frames[fi].flags & fflags::ATTACHED != 0;
         // `ZEND_VM_LOOP_INTERRUPT_CHECK` for the execution timer: counting
         // down a local keeps the per-op cost to one predictable branch
         let mut timeout_countdown = crate::timer::POLL_INTERVAL;
@@ -333,119 +364,77 @@ impl Vm<'_> {
             // previous ip. Save only exceptional overrides before dispatch;
             // materialize the filename/line on the rare OOM path. Walking the
             // frame stack and cloning a filename on every opcode is needless.
-            let location_override = if self.const_expr_loc.is_some()
-                || (self.main_finished && self.frames[fi].flags & fflags::MAIN != 0)
-            {
-                Some(self.current_location())
-            } else {
-                None
-            };
+            let mut location_override =
+                if self.const_expr_loc.is_some() || (is_main && self.main_finished) {
+                    Some(self.current_location())
+                } else {
+                    None
+                };
             self.frames[fi].ip = ip as u32 + 1;
             // `ZEND_VM_FCALL_INTERRUPT_CHECK` / `ZEND_VM_ENTER_EX`: a PHP
             // call is the next safepoint for an OOM queued by an earlier op
-            self.dispatch(fi, op, ip);
-            // the cli-server can run a second script in the same request, so
-            // the main frame is not necessarily frame 0
-            if self.main_finished
-                && self
-                    .frames
-                    .get(fi)
-                    .is_some_and(|f| f.flags & fflags::MAIN != 0)
+            let mut cursor = DispatchCursor {
+                ops,
+                op,
+                ip,
+                timeout_countdown,
+                can_fuse: location_override.is_none(),
+            };
+            self.dispatch(fi, &mut cursor);
+            let DispatchCursor {
+                ip,
+                op,
+                timeout_countdown: remaining,
+                ..
+            } = cursor;
+            timeout_countdown = remaining;
+            if self.frames.len() != depth || (is_main && self.main_finished) {
+                return;
+            }
+            let pending_heap_work = self.safepoint.get() != 0;
+            if (pending_heap_work | self.exception.is_some() | self.exiting | self.bailout)
+                || crate::builtins::pcntl::interrupt_requested()
             {
-                return;
-            }
-            if self.frames.len() != fi + 1 {
-                return;
-            }
-            // zval_ptr_dtor runs a destructor synchronously at the op that
-            // frees the zval, even with an exception pending (it is chained);
-            // ours is queued, so drain it before the pending check
-            if self.safepoint.get() & crate::safepoint::DTORS != 0 {
-                self.run_dtors();
-                if self.exception.is_some()
-                    || self.exiting
-                    || self.bailout
-                    || self.frames.len() != fi + 1
-                {
-                    return;
+                match self.service_opcode_events(depth, oa, ip, &mut location_override) {
+                    OpcodeContinuation::RunTail => {}
+                    OpcodeContinuation::NextCatch => continue,
+                    OpcodeContinuation::Leave => return,
                 }
             }
-            if self.exception.is_some() {
-                if op.code == Opcode::Catch && op.ext & 1 == 0 {
-                    continue;
-                }
-                return;
-            }
-            if self.exiting || self.bailout {
-                return;
-            }
-            // `ZEND_VM_ENTER_EX`: the interrupt check runs after every opcode
-            // handler; pcntl's dispatcher delivers what its C handler queued
-            // (only asynchronous handling sets EG(vm_interrupt))
-            if crate::builtins::pcntl::interrupt_pending() {
-                crate::builtins::pcntl::dispatch_interrupt(self);
-                if self.exception.is_some()
-                    || self.exiting
-                    || self.bailout
-                    || self.frames.len() != fi + 1
-                {
-                    return;
-                }
-            }
-            if self.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
-                self.memory_overflow();
-                // Zend's hybrid VM has no interrupt check between ordinary
-                // opcodes: a VM allocation's OOM stays pending until a PHP
-                // call, a taken jump or the end of the main script.
-                // SAVE_OPLINE handlers report their own line. Ordinary ops
-                // preserve the pre-dispatch EX(opline), including overrides.
-                let before = if matches!(
-                    op.code,
-                    Opcode::AssignDim
-                        | Opcode::AssignDimOp
-                        | Opcode::Clone
-                        | Opcode::DoFcall
-                        | Opcode::New
-                        | Opcode::AssignOp
-                ) {
-                    (oa.filename.clone(), op.line)
-                } else {
-                    location_override.unwrap_or_else(|| {
-                        let line = oa
-                            .ops
-                            .get(ip.saturating_sub(1))
-                            .map_or(oa.line_start, |previous| previous.line);
-                        (oa.filename.clone(), line)
-                    })
-                };
-                self.queue_delayed_oom_at(before);
-            }
+            let target_ip = self.frames[fi].ip;
             // `ZEND_VM_SET_OPCODE`: every taken jump checks the interrupt,
             // so a queued OOM is reported before the jump's target runs. A
             // `JMP` to the very next opcode still goes through SET_OPCODE.
             if self.delayed_oom.is_some()
-                && (self.frames[fi].ip != ip as u32 + 1
-                    || matches!(op.code, Opcode::Jmp | Opcode::FastCall))
+                && (target_ip != ip as u32 + 1 || matches!(op.code, Opcode::Jmp | Opcode::FastCall))
             {
                 self.handle_delayed_oom();
                 return;
             }
-            // Tier-1 Cranelift OSR on taken loop back-edges.
-            #[cfg(feature = "jit")]
-            if self.jit_enabled
-                && (self.frames[fi].ip as usize) <= ip
-                && self.frames[fi].flags & fflags::ATTACHED == 0
+            // Leave one tick for the current opcode, so a batch never crosses
+            // the timer or worker-cancellation poll below.
+            if BATCH_LOOPS
+                && op.code == Opcode::JmpNz
+                && op.ext == super::integer_loop::BATCH_BACK_EDGE
+                && target_ip == op.jmp
+                && let Some(skipped) = self.run_integer_loop(fi, ip, timeout_countdown - 1)
             {
-                let target_ip = self.frames[fi].ip as usize;
-                if self.try_jit_loop(fi, oa, target_ip, ip) {
-                    if self.exception.is_some()
-                        || self.exiting
-                        || self.bailout
-                        || self.frames.len() != fi + 1
-                    {
-                        return;
+                timeout_countdown -= skipped;
+            } else {
+                // Tier-1 Cranelift OSR on taken loop back-edges.
+                #[cfg(feature = "jit")]
+                if self.jit_enabled && (target_ip as usize) <= ip && !is_attached {
+                    let target_ip = target_ip as usize;
+                    if self.try_jit_loop(fi, oa, target_ip, ip) {
+                        if self.exception.is_some()
+                            || self.exiting
+                            || self.bailout
+                            || self.frames.len() != depth
+                        {
+                            return;
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
             // `ZEND_VM_SET_OPCODE` checks the interrupt after a taken jump, with
@@ -461,6 +450,83 @@ impl Vm<'_> {
                 }
             }
         }
+    }
+
+    /// Uncommon events can reenter the VM. Keep their ordering identical at
+    /// every opcode edge, and reread the pending state after each callback.
+    #[cold]
+    fn service_opcode_events(
+        &mut self,
+        depth: usize,
+        oa: &OpArray,
+        ip: usize,
+        location_override: &mut Option<(ZStr, u32)>,
+    ) -> OpcodeContinuation {
+        let op = &oa.ops[ip];
+        // zval_ptr_dtor runs a destructor synchronously at the op that
+        // frees the zval, even with an exception pending (it is chained);
+        // ours is queued, so drain it before the pending check
+        if self.safepoint.get() & crate::safepoint::DTORS != 0 {
+            self.run_dtors();
+            if self.exception.is_some()
+                || self.exiting
+                || self.bailout
+                || self.frames.len() != depth
+            {
+                return OpcodeContinuation::Leave;
+            }
+        }
+        if self.exception.is_some() {
+            if op.code == Opcode::Catch && op.ext & 1 == 0 {
+                return OpcodeContinuation::NextCatch;
+            }
+            return OpcodeContinuation::Leave;
+        }
+        if self.exiting || self.bailout {
+            return OpcodeContinuation::Leave;
+        }
+        // `ZEND_VM_ENTER_EX`: the interrupt check runs after every opcode
+        // handler; pcntl's dispatcher delivers what its C handler queued
+        // (only asynchronous handling sets EG(vm_interrupt))
+        if crate::builtins::pcntl::interrupt_pending() {
+            crate::builtins::pcntl::dispatch_interrupt(self);
+            if self.exception.is_some()
+                || self.exiting
+                || self.bailout
+                || self.frames.len() != depth
+            {
+                return OpcodeContinuation::Leave;
+            }
+        }
+        if self.safepoint.get() & crate::safepoint::OVERFLOW != 0 {
+            self.memory_overflow();
+            // Zend's hybrid VM has no interrupt check between ordinary
+            // opcodes: a VM allocation's OOM stays pending until a PHP
+            // call, a taken jump or the end of the main script.
+            // SAVE_OPLINE handlers report their own line. Ordinary ops
+            // preserve the pre-dispatch EX(opline), including overrides.
+            let before = if matches!(
+                op.code,
+                Opcode::AssignDim
+                    | Opcode::AssignDimOp
+                    | Opcode::Clone
+                    | Opcode::DoFcall
+                    | Opcode::New
+                    | Opcode::AssignOp
+            ) {
+                (oa.filename.clone(), op.line)
+            } else {
+                location_override.take().unwrap_or_else(|| {
+                    let line = oa
+                        .ops
+                        .get(ip.saturating_sub(1))
+                        .map_or(oa.line_start, |previous| previous.line);
+                    (oa.filename.clone(), line)
+                })
+            };
+            self.queue_delayed_oom_at(before);
+        }
+        OpcodeContinuation::RunTail
     }
 
     /// Pop the top frame without running anything (exit/fatal unwinding).
@@ -777,7 +843,182 @@ impl Vm<'_> {
     // ---- dispatch ---------------------------------------------------------------------------------
 
     #[inline(always)]
-    fn dispatch(&mut self, fi: usize, op: &Op, ip: usize) {
+    fn can_fuse_next_op(&self, fi: usize, cursor: &DispatchCursor<'_>) -> bool {
+        cursor.can_fuse
+            && self.const_expr_loc.is_none()
+            && !self.main_finished
+            && self.frames.len() == fi + 1
+            && self.safepoint.get() == 0
+            && self.exception.is_none()
+            && !self.exiting
+            && !self.bailout
+            && !crate::builtins::pcntl::interrupt_requested()
+            && self.frames[fi].ip as usize == cursor.ip + 1
+    }
+
+    #[inline(never)]
+    fn fuse_next_branch(&mut self, fi: usize, cursor: &mut DispatchCursor<'_>) {
+        let op = cursor.op;
+        if cursor.timeout_countdown <= 1 || !self.can_fuse_next_op(fi, cursor) {
+            return;
+        }
+        let Some(branch) = cursor.ops.get(cursor.ip + 1) else {
+            return;
+        };
+        if !matches!(branch.code, Opcode::JmpZ | Opcode::JmpNz) || branch.op1 != op.result {
+            return;
+        }
+        let Operand::Tmp(slot) = branch.op1 else {
+            return;
+        };
+        let Zval::Bool(value) = self.frames[fi].slots[slot as usize] else {
+            return;
+        };
+
+        // Account for the predicate here. The ordinary tail still checks
+        // events, jumps, and the timer at the branch's instruction position.
+        cursor.ip += 1;
+        cursor.op = branch;
+        cursor.timeout_countdown -= 1;
+        self.frames[fi].ip = if value == (branch.code == Opcode::JmpNz) {
+            branch.jmp
+        } else {
+            cursor.ip as u32 + 1
+        };
+    }
+
+    #[inline(never)]
+    fn fuse_call_tail(&mut self, fi: usize, cursor: &mut DispatchCursor<'_>) {
+        let len = cursor.op.jmp;
+        if cursor.timeout_countdown <= len
+            || self.delayed_oom.is_some()
+            || !self.can_fuse_next_op(fi, cursor)
+        {
+            return;
+        }
+        let end = cursor.ip + len as usize;
+        for ip in cursor.ip + 1..end {
+            let send = &cursor.ops[ip];
+            self.frames[fi].ip = ip as u32 + 1;
+            if !self.try_send_value(fi, send) {
+                // The slow SEND can diagnose, reenter PHP, or create a
+                // reference. Resume at it with the earlier sends committed.
+                self.frames[fi].ip = ip as u32;
+                return;
+            }
+            cursor.op = send;
+            cursor.ip = ip;
+            cursor.timeout_countdown -= 1;
+            // A simple SEND cannot reenter, but growing its argument buffer
+            // can raise OOM. Preserve the SEND's event boundary and location.
+            if self.safepoint.get() != 0 || crate::builtins::pcntl::interrupt_requested() {
+                return;
+            }
+        }
+        let call = &cursor.ops[end];
+        cursor.op = call;
+        cursor.ip = end;
+        cursor.timeout_countdown -= 1;
+        self.frames[fi].ip = end as u32 + 1;
+        self.op_do_fcall(fi, call);
+    }
+
+    #[inline(never)]
+    fn fuse_property_consumer(&mut self, fi: usize, cursor: &mut DispatchCursor<'_>) -> bool {
+        if cursor.timeout_countdown <= 1 || !self.can_fuse_next_op(fi, cursor) {
+            return false;
+        }
+        let read = cursor.op;
+        let Operand::Tmp(temp) = read.result else {
+            return false;
+        };
+        // An overwritten temporary must not queue a destructor between the
+        // two operations. No property value is materialized in this slot.
+        if !matches!(
+            self.slot(fi, read.result),
+            Zval::Undef | Zval::Null | Zval::Bool(_) | Zval::Long(_) | Zval::Double(_)
+        ) {
+            return false;
+        }
+        let consumer = &cursor.ops[cursor.ip + 1];
+        let operand = |operand| match operand {
+            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            _ => self.slot(fi, operand),
+        };
+        let mut consumed = Operand::Unused;
+        let result = match consumer.code {
+            Opcode::Strlen => self.query_cached_property(fi, read, |value| match value {
+                Zval::Str(string) => Some(Zval::Long(string.len() as i64)),
+                _ => None,
+            }),
+            Opcode::Count => self.query_cached_property(fi, read, |value| match value {
+                Zval::Arr(array) => Some(Zval::Long(array.len() as i64)),
+                _ => None,
+            }),
+            Opcode::ArrayKeyExists => {
+                let key = operand(consumer.op1);
+                self.query_cached_property(fi, read, |value| match value {
+                    Zval::Arr(_) => array_key_exists_fast(value, key).map(Zval::Bool),
+                    _ => None,
+                })
+            }
+            Opcode::IssetIsEmptyDimObj => {
+                let key = operand(consumer.op2);
+                let empty = consumer.ext & 1 != 0;
+                self.query_cached_property(fi, read, |value| match value {
+                    Zval::Arr(array) => {
+                        let result = query_plain_dimension(array, key, |value| {
+                            array_dim_predicate(value, empty)
+                        })?;
+                        Some(Zval::Bool(result.unwrap_or(empty)))
+                    }
+                    _ => None,
+                })
+            }
+            Opcode::IsIdentical | Opcode::IsNotIdentical => {
+                let other = if consumer.op1 == read.result {
+                    consumer.op2
+                } else {
+                    consumer.op1
+                };
+                let Zval::Str(other_string) = operand(other) else {
+                    return false;
+                };
+                consumed = other;
+                self.query_cached_property(fi, read, |value| match value {
+                    Zval::Str(string) => Some(Zval::Bool(
+                        (string == other_string) == (consumer.code == Opcode::IsIdentical),
+                    )),
+                    _ => None,
+                })
+            }
+            _ => return false,
+        };
+        let Some(result) = result else {
+            return false;
+        };
+        self.frames[fi].slots[temp as usize] = Zval::Undef;
+        let _other = matches!(consumed, Operand::Tmp(_)).then(|| self.rd_raw(fi, consumed));
+        cursor.ip += 1;
+        cursor.op = consumer;
+        cursor.timeout_countdown -= 1;
+        self.frames[fi].ip = cursor.ip as u32 + 1;
+        self.set(fi, consumer.result, result);
+        if consumer.ext == crate::opcode::FUSE_NEXT_BRANCH {
+            self.fuse_next_branch(fi, cursor);
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn dispatch(&mut self, fi: usize, cursor: &mut DispatchCursor<'_>) {
+        let op = cursor.op;
+        let ip = cursor.ip;
+        let mut fuse = |vm: &mut Self| {
+            if op.ext == crate::opcode::FUSE_NEXT_BRANCH {
+                vm.fuse_next_branch(fi, cursor);
+            }
+        };
         use Opcode::*;
         match op.code {
             Nop => {}
@@ -806,6 +1047,7 @@ impl Vm<'_> {
                     };
                     if let Some(r) = r {
                         self.set(fi, op.result, r);
+                        fuse(self);
                         return;
                     }
                 }
@@ -836,6 +1078,7 @@ impl Vm<'_> {
                     };
                     if let Some(r) = r {
                         self.set(fi, op.result, r);
+                        fuse(self);
                         return;
                     }
                 }
@@ -849,6 +1092,7 @@ impl Vm<'_> {
                 {
                     let same = x == y;
                     self.set(fi, op.result, Zval::Bool(same == (op.code == IsIdentical)));
+                    fuse(self);
                     return;
                 }
                 let a = self.rd(fi, op.op1);
@@ -1173,18 +1417,31 @@ impl Vm<'_> {
                 self.set(fi, op.result, v);
             }
             FetchDimR | FetchDimIs | FetchDimFuncArg => {
-                let c = if op.code == FetchDimIs {
+                if matches!(self.slot(fi, op.op1), Zval::Arr(_)) && self.try_read_dimension(fi, op)
+                {
+                    return;
+                }
+                let silent = op.code == FetchDimIs;
+                let container = if silent {
                     self.rd_is(fi, op.op1)
                 } else {
                     self.rd(fi, op.op1)
                 };
-                let d = self.rd(fi, op.op2);
-                let r = self.fetch_dim_read(&c, &d, op.code == FetchDimIs);
+                let key = self.rd(fi, op.op2);
+                let result = self.fetch_dim_read(&container, &key, silent);
                 if self.exception.is_none() {
-                    self.set(fi, op.result, r);
+                    self.set(fi, op.result, result);
                 }
             }
             FetchObjR | FetchObjIs | FetchObjFuncArg => {
+                if op.code != FetchObjFuncArg && op.ext != 0 {
+                    if op.jmp != 0 && self.fuse_property_consumer(fi, cursor) {
+                        return;
+                    }
+                    if self.op_literal_property_read(fi, op) {
+                        return;
+                    }
+                }
                 let is = op.code == FetchObjIs;
                 // Zend's SPEC_CV/SPEC_CONST FETCH_OBJ_R borrows the receiver.
                 // A Rust handle pins it across hooks that can replace the CV.
@@ -1357,11 +1614,16 @@ impl Vm<'_> {
                 self.set(fi, op.result, Zval::Bool(r));
             }
             IssetIsEmptyDimObj => {
-                let c = self.rd_is(fi, op.op1);
-                let d = self.rd(fi, op.op2);
-                let r = self.isset_dim(&c, &d, op.ext & 1 != 0);
+                if matches!(self.slot(fi, op.op1), Zval::Arr(_)) && self.try_read_dimension(fi, op)
+                {
+                    fuse(self);
+                    return;
+                }
+                let container = self.rd_is(fi, op.op1);
+                let key = self.rd(fi, op.op2);
+                let found = self.isset_dim(&container, &key, op.ext & 1 != 0);
                 if self.exception.is_none() {
-                    self.set(fi, op.result, Zval::Bool(r));
+                    self.set(fi, op.result, Zval::Bool(found));
                 }
             }
             IssetIsEmptyPropObj => {
@@ -1420,10 +1682,20 @@ impl Vm<'_> {
                 );
             }
 
-            InitFcallByName | InitNsFcallByName => self.op_init_fcall(fi, op),
+            InitFcallByName | InitNsFcallByName => {
+                self.op_init_fcall(fi, op);
+                if op.jmp != 0 {
+                    self.fuse_call_tail(fi, cursor);
+                }
+            }
             InitUserCall => self.op_init_user_call(fi, op),
             InitDynamicCall => self.op_init_dynamic_call(fi, op),
-            InitMethodCall => self.op_init_method_call(fi, op),
+            InitMethodCall => {
+                self.op_init_method_call(fi, op);
+                if op.jmp != 0 {
+                    self.fuse_call_tail(fi, cursor);
+                }
+            }
             InitStaticMethodCall => self.op_init_static_method_call(fi, op),
             New => self.op_new(fi, op, ip),
             SendVal | SendVarEx => {
@@ -1672,7 +1944,30 @@ impl Vm<'_> {
                     drop(temporary);
                 }
             }
-            GetClass | GetCalledClass | GetType | Strlen | Defined => {}
+            Strlen => {
+                let size = match op.op1 {
+                    Operand::Cv(i) | Operand::Tmp(i) => {
+                        string_length(&self.frames[fi].slots[i as usize])
+                    }
+                    Operand::Const(i) => {
+                        string_length(&self.frames[fi].oa.as_ref().unwrap().literals[i as usize])
+                    }
+                    _ => None,
+                };
+                if let Some(size) = size {
+                    self.set(fi, op.result, Zval::Long(size));
+                    if matches!(op.op1, Operand::Tmp(_)) {
+                        drop(self.rd_raw(fi, op.op1));
+                    }
+                } else {
+                    self.strlen_slow(fi, op);
+                }
+            }
+            ArrayKeyExists => {
+                self.op_array_key_exists(fi, op);
+                fuse(self);
+            }
+            GetClass | GetCalledClass | GetType | Defined => {}
             FuncNumArgs => {
                 let n = self.frames[fi].num_args as i64;
                 self.set(fi, op.result, Zval::Long(n));
@@ -1741,6 +2036,170 @@ impl Vm<'_> {
                     self.frames[fi].ip = op.jmp;
                 }
             }
+        }
+    }
+
+    /// ZEND_STRLEN performs weak conversion in the current frame. Preserve a
+    /// temporary operand until conversion and its diagnostics have finished.
+    #[cold]
+    fn strlen_slow(&mut self, fi: usize, op: &Op) {
+        let temporary = matches!(op.op1, Operand::Tmp(_)).then(|| self.rd_raw(fi, op.op1));
+        let value = match &temporary {
+            Some(value) => value.deref(),
+            None => self.rd(fi, op.op1),
+        };
+        if self.exception.is_some() || self.bailout {
+            return;
+        }
+        let strict = self.frames[fi].oa.as_ref().unwrap().strict_types;
+        let length = if strict {
+            None
+        } else if matches!(value, Zval::Null) {
+            self.deprecated(
+                "strlen(): Passing null to parameter #1 ($string) of type string is deprecated",
+            );
+            Some(0)
+        } else {
+            self.coerce_string_weak(&value, false)
+                .map(|string| string.len() as i64)
+        };
+        if self.exception.is_some() || self.bailout {
+            return;
+        }
+        match length {
+            Some(length) => self.set(fi, op.result, Zval::Long(length)),
+            None => self.type_error(format!(
+                "strlen(): Argument #1 ($string) must be of type string, {} given",
+                value.value_name()
+            )),
+        }
+    }
+
+    #[inline(never)]
+    fn try_read_dimension(&mut self, fi: usize, op: &Op) -> bool {
+        let Zval::Arr(array) = self.slot(fi, op.op1) else {
+            return false;
+        };
+        let predicate = op.code == Opcode::IssetIsEmptyDimObj;
+        let empty = op.ext & 1 != 0;
+        let project = |value: &Zval| {
+            if predicate {
+                Zval::Bool(array_dim_predicate(value, empty))
+            } else {
+                value.deref()
+            }
+        };
+        let key = match op.op2 {
+            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            _ => self.slot(fi, op.op2),
+        };
+        let Some(result) = query_plain_dimension(array, key, project) else {
+            return false;
+        };
+        let result = match result {
+            Some(value) => value,
+            None if predicate => Zval::Bool(empty),
+            None if op.code == Opcode::FetchDimIs => Zval::Null,
+            None => return false,
+        };
+        // The query has finished. Move temporaries out before writing a
+        // potentially overlapping result, keeping their original drop order.
+        let _container = matches!(op.op1, Operand::Tmp(_)).then(|| self.rd_raw(fi, op.op1));
+        let _key = matches!(op.op2, Operand::Tmp(_)).then(|| self.rd_raw(fi, op.op2));
+        self.set(fi, op.result, result);
+        true
+    }
+
+    // Keep the two-operand lookup out of the per-opcode dispatch loop.
+    #[inline(never)]
+    fn op_array_key_exists(&mut self, fi: usize, op: &Op) {
+        let operand = |operand| match operand {
+            Operand::Const(i) => &self.frames[fi].oa.as_ref().unwrap().literals[i as usize],
+            _ => self.slot(fi, operand),
+        };
+        let found = array_key_exists_fast(operand(op.op2), operand(op.op1))
+            .unwrap_or_else(|| self.array_key_exists_slow(fi, op));
+        // FREE_OP2 precedes FREE_OP1, including when conversion threw.
+        if matches!(op.op2, Operand::Tmp(_)) {
+            drop(self.rd_raw(fi, op.op2));
+        }
+        if matches!(op.op1, Operand::Tmp(_)) {
+            drop(self.rd_raw(fi, op.op1));
+        }
+        if self.exception.is_none() && !self.bailout {
+            self.set(fi, op.result, Zval::Bool(found));
+        }
+    }
+
+    #[cold]
+    fn array_key_exists_slow(&mut self, fi: usize, op: &Op) -> bool {
+        let array = self.peek(fi, op.op2);
+        let key = self.peek(fi, op.op1);
+        let Zval::Arr(array) = array else {
+            if key.is_undef()
+                && let Operand::Cv(index) = op.op1
+            {
+                self.undefined_cv(fi, index);
+            }
+            if self.peek(fi, op.op2).is_undef()
+                && let Operand::Cv(index) = op.op2
+            {
+                self.undefined_cv(fi, index);
+            }
+            if self.exception.is_none() {
+                let array = self.peek(fi, op.op2);
+                self.type_error(format!(
+                    "array_key_exists(): Argument #2 ($array) must be of type array, {} given",
+                    array.value_name()
+                ));
+            }
+            return false;
+        };
+        match &key {
+            Zval::Undef | Zval::Null | Zval::Resource(_) => {
+                // Zend reads through the existing table across these
+                // diagnostics. A lone owner can mutate it in place. Release
+                // our read handle in that case so it does not force COW.
+                let snapshot = (crate::vm::gc::is_immutable(&array)
+                    || ArrayHandle::strong_count(&array) > 2)
+                    .then_some(array);
+                let key = match &key {
+                    Zval::Undef => {
+                        if let Operand::Cv(index) = op.op1 {
+                            self.undefined_cv(fi, index);
+                        }
+                        crate::array::Key::Str(ZStr::empty())
+                    }
+                    Zval::Null => {
+                        self.deprecated("Using null as the key parameter for array_key_exists() is deprecated, use an empty string instead");
+                        crate::array::Key::Str(ZStr::empty())
+                    }
+                    value => match self.dim_to_key(value, DimCtx::Read) {
+                        Some(key) => key,
+                        None => return false,
+                    },
+                };
+                let array = match snapshot {
+                    Some(array) => array,
+                    None => match self.peek(fi, op.op2) {
+                        Zval::Arr(array) => array,
+                        _ => return false,
+                    },
+                };
+                array.contains_key(&key)
+            }
+            Zval::Double(number) => {
+                let index = self.dval_to_lval_safe(*number);
+                // The local handle is Zend's temporary pin. An error
+                // handler can remove the original array while it is pinned.
+                self.exception.is_none()
+                    && (crate::vm::gc::is_immutable(&array)
+                        || ArrayHandle::strong_count(&array) > 1)
+                    && array.get_int(index).is_some()
+            }
+            value => self
+                .dim_to_key(value, DimCtx::Read)
+                .is_some_and(|key| array.contains_key(&key)),
         }
     }
 
@@ -2068,6 +2527,17 @@ impl Vm<'_> {
     }
 
     fn op_fetch_class_constant(&mut self, fi: usize, op: &Op) {
+        if op.jmp != 0 {
+            let value = if op.op1.is_unused() {
+                self.lexical_class_constant(fi, op)
+            } else {
+                self.named_class_constant_hit(fi, op.jmp)
+            };
+            if let Some(value) = value {
+                self.set(fi, op.result, value);
+                return;
+            }
+        }
         let Some(ce) = self.resolve_class_operand(fi, op.op1, op.ext & 0xff) else {
             return;
         };
@@ -2084,9 +2554,112 @@ impl Vm<'_> {
             self.set(fi, op.result, Zval::Str(ce.name.clone()));
             return;
         }
+        if op.jmp != 0
+            && matches!(op.op1, Operand::Const(_))
+            && !self.unresolved_variance.contains(&ce.id)
+            && let Some(value) = self.cache_class_constant(fi, op.jmp, &ce, &name)
+        {
+            self.set(fi, op.result, value);
+            return;
+        }
         if let Some(v) = self.class_constant(fi, &ce, &name, false) {
             self.set(fi, op.result, v);
         }
+    }
+
+    fn lexical_class_constant(&self, fi: usize, op: &Op) -> Option<Zval> {
+        let frame = &self.frames[fi];
+        let scope = frame.scope.as_deref();
+        let class = match op.ext & 0xff {
+            fetch_class::SELF => scope?,
+            fetch_class::PARENT => scope?.parent.as_deref()?,
+            _ => frame.called_scope.as_deref()?,
+        };
+        let oa = frame.oa.as_ref()?;
+        let cache = &oa.class_constant_cache;
+        if let Some(index) = cache.get(op.jmp, class.id) {
+            return Self::cached_class_constant_value(frame, class, index);
+        }
+        let Operand::Const(literal) = op.op2 else {
+            return None;
+        };
+        let Zval::Str(name) = &oa.literals[literal as usize] else {
+            return None;
+        };
+        self.cache_class_constant(fi, op.jmp, class, name)
+    }
+
+    fn named_class_constant_hit(&self, fi: usize, site: u32) -> Option<Zval> {
+        let frame = &self.frames[fi];
+        let (id, index) = frame.oa.as_ref()?.class_constant_cache.get_named(site)?;
+        crate::class::query_class_by_id(id, |class| {
+            Self::cached_class_constant_value(frame, class, index)
+        })?
+    }
+
+    #[inline]
+    fn cached_class_constant_value(
+        frame: &super::Frame,
+        class: &crate::class::ClassEntry,
+        index: usize,
+    ) -> Option<Zval> {
+        if index & ENUM_CASE_INDEX != 0 {
+            let cases = class.enum_cases.borrow();
+            return cases
+                .get_index(index & !ENUM_CASE_INDEX)
+                .map(|(_, value)| value.clone());
+        }
+        let (_, constant) = class.consts.get_index(index)?;
+        Self::direct_constant_access(frame, constant).then(|| constant.value.borrow().clone())
+    }
+
+    #[inline]
+    fn direct_constant_access(frame: &super::Frame, constant: &crate::class::ClassConst) -> bool {
+        use crate::func::acc;
+        constant.flags & (acc::PRIVATE | acc::PROTECTED) == 0
+            || frame
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.id == constant.ce)
+    }
+
+    fn cache_class_constant(
+        &self,
+        fi: usize,
+        site: u32,
+        class: &crate::class::ClassEntry,
+        name: &[u8],
+    ) -> Option<Zval> {
+        let frame = &self.frames[fi];
+        let (index, _, constant) = class.consts.get_full(name)?;
+        if class.is_trait()
+            || !constant.attrs.is_empty()
+            || !Self::direct_constant_access(frame, constant)
+        {
+            return None;
+        }
+        let (index, value) = if constant.flags & crate::func::acc::CASE != 0 {
+            if constant.ce != class.id || (class.enum_backing != 0 && !class.backed_ok.get()) {
+                return None;
+            }
+            let cases = class.enum_cases.borrow();
+            let (index, _, value) = cases.get_full(name)?;
+            (index | ENUM_CASE_INDEX, value.clone())
+        } else {
+            let value = constant.value.borrow();
+            if value.is_undef() {
+                return None;
+            }
+            (index, value.clone())
+        };
+        // A literal class name binds once after a successful linked lookup.
+        // Preload clears this index before carrying bytecode into another request.
+        frame
+            .oa
+            .as_ref()?
+            .class_constant_cache
+            .insert(site, class.id, index);
+        Some(value)
     }
 
     fn op_fetch_class_name(&mut self, fi: usize, op: &Op) {
@@ -2417,7 +2990,7 @@ impl Vm<'_> {
                     let index = crate::array::numeric_key(name);
                     let hit = match index {
                         Some(index) => a.query_int(index, Zval::deref),
-                        None => a.query_str(name, Zval::deref),
+                        None => a.query_zstr(name, Zval::deref),
                     };
                     if let Some(value) = hit {
                         return value;
@@ -2571,6 +3144,14 @@ impl Vm<'_> {
     pub fn isset_dim(&mut self, c: &Zval, d: &Zval, empty: bool) -> bool {
         match c {
             Zval::Arr(a) => {
+                let inspect = |value: &Zval| array_dim_predicate(value, empty);
+                if let Zval::Str(name) = d {
+                    return match crate::array::numeric_key(name) {
+                        Some(index) => a.query_int(index, inspect),
+                        None => a.query_zstr(name, inspect),
+                    }
+                    .unwrap_or(empty);
+                }
                 // `zend_fetch_dimension_address_inner` under BP_VAR_IS still
                 // runs `slow_index_convert`, so its diagnostics fire
                 let k = match d {
@@ -2587,14 +3168,7 @@ impl Vm<'_> {
                         None => return empty,
                     },
                 };
-                a.query(&k, |v| {
-                    if empty {
-                        !super::ops::truthy(v)
-                    } else {
-                        !v.deref().is_null()
-                    }
-                })
-                .unwrap_or(empty)
+                a.query(&k, inspect).unwrap_or(empty)
             }
             Zval::Str(s) => {
                 let off = match d {
@@ -2683,10 +3257,66 @@ fn type_check(value: &Zval, mask: u32) -> bool {
     }
 }
 
+#[inline]
 fn array_count(value: &Zval) -> Option<i64> {
     match value {
         Zval::Arr(a) => Some(a.len() as i64),
         Zval::Ref(r) => array_count(&r.borrow()),
+        _ => None,
+    }
+}
+
+#[inline]
+fn array_dim_predicate(value: &Zval, empty: bool) -> bool {
+    if empty {
+        !super::ops::truthy(value)
+    } else if let Zval::Ref(reference) = value {
+        !reference.borrow().is_null()
+    } else {
+        !value.is_null()
+    }
+}
+
+/// The outer option rejects keys that need the VM's conversion path.
+#[inline]
+fn query_plain_dimension<T>(
+    array: &crate::array::ZArray,
+    key: &Zval,
+    query: impl FnOnce(&Zval) -> T,
+) -> Option<Option<T>> {
+    Some(match key {
+        Zval::Long(index) => array.query_int(*index, query),
+        Zval::Str(name) => match crate::array::numeric_key(name) {
+            Some(index) => array.query_int(index, query),
+            None => array.query_zstr(name, query),
+        },
+        _ => return None,
+    })
+}
+
+#[inline]
+fn array_key_exists_fast(subject: &Zval, key: &Zval) -> Option<bool> {
+    match subject {
+        Zval::Arr(array) => match key {
+            Zval::Long(index) => Some(array.query_int(*index, |_| ()).is_some()),
+            Zval::Str(name) => Some(match crate::array::numeric_key(name) {
+                Some(index) => array.query_int(index, |_| ()).is_some(),
+                None => array.find_zstr_pos(name).is_some(),
+            }),
+            Zval::Bool(value) => Some(array.query_int(i64::from(*value), |_| ()).is_some()),
+            Zval::Ref(reference) => array_key_exists_fast(subject, &reference.borrow()),
+            _ => None,
+        },
+        Zval::Ref(reference) => array_key_exists_fast(&reference.borrow(), key),
+        _ => None,
+    }
+}
+
+#[inline]
+fn string_length(value: &Zval) -> Option<i64> {
+    match value {
+        Zval::Str(string) => Some(string.len() as i64),
+        Zval::Ref(reference) => string_length(&reference.borrow()),
         _ => None,
     }
 }

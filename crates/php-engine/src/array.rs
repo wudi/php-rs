@@ -99,7 +99,7 @@ fn hash_int(i: i64) -> u64 {
 }
 
 #[inline]
-fn hash_bytes(b: &[u8]) -> u64 {
+pub(crate) fn hash_bytes(b: &[u8]) -> u64 {
     let mut h: u64 = 0x1319_8a2e_0370_7344 ^ b.len() as u64;
     let mut chunks = b.chunks_exact(8);
     for c in &mut chunks {
@@ -156,7 +156,7 @@ pub type FastHashMap<K, V> = std::collections::HashMap<K, V, FastBuildHasher>;
 fn hash_key(k: &Key) -> u64 {
     match k {
         Key::Int(i) => hash_int(*i),
-        Key::Str(s) => hash_bytes(s),
+        Key::Str(s) => s.array_hash(),
     }
 }
 
@@ -708,18 +708,7 @@ impl ArrayBody {
     /// Resolve a literal-key position without exporting a value borrow.
     #[cfg(feature = "jit")]
     fn jit_str_pos(&self, key: &[u8], hash: u64) -> Option<usize> {
-        if self.storage_flags.get() & 1 != 0 {
-            return None;
-        }
-        let data = &self.data;
-        self.index
-            .as_ref()?
-            .find(
-                hash,
-                |&p| matches!(&*data[p as usize].key, Key::Str(s) if s.as_bytes() == key),
-            )
-            .copied()
-            .map(|p| p as usize)
+        self.find_str_pos_with(key, || hash)
     }
 
     /// True when the array is packed with no tombstone holes (`data[0..len]` maps keys `0..len`).
@@ -895,14 +884,22 @@ impl ArrayBody {
     }
 
     pub fn find_str_pos(&self, k: &[u8]) -> Option<usize> {
+        self.find_str_pos_with(k, || hash_bytes(k))
+    }
+
+    pub(crate) fn find_zstr_pos(&self, key: &ZStr) -> Option<usize> {
+        self.find_str_pos_with(key, || key.array_hash())
+    }
+
+    #[inline]
+    fn find_str_pos_with(&self, k: &[u8], hash: impl FnOnce() -> u64) -> Option<usize> {
         if self.storage_flags.get() & 1 != 0 {
             return None;
         }
         let ix = self.index.as_ref()?;
-        let h = hash_bytes(k);
         let data = &self.data;
         ix.find(
-            h,
+            hash(),
             |&p| matches!(&*data[p as usize].key, Key::Str(s) if s.as_bytes() == k),
         )
         .map(|&p| p as usize)
@@ -945,6 +942,11 @@ impl ArrayBody {
     #[inline]
     pub fn query_str<R>(&self, key: &[u8], query: impl FnOnce(&Zval) -> R) -> Option<R> {
         self.get_str(key).map(query)
+    }
+
+    pub(crate) fn query_zstr<R>(&self, key: &ZStr, query: impl FnOnce(&Zval) -> R) -> Option<R> {
+        self.find_zstr_pos(key)
+            .map(|pos| query(&self.data[pos].val))
     }
 
     pub fn contains_key(&self, k: &Key) -> bool {

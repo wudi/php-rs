@@ -918,6 +918,7 @@ fn make_func_cache_key(oa_fp: u64, plan: &analyze::FuncPlan) -> PersistentKey {
     hash_builtin_intrinsics(&plan.builtin_intrinsics, &plan.class_ids, &mut h);
     hash_assoc_accesses(&plan.assoc_accesses, &plan.class_ids, &mut h);
     hash_prop_accesses(&plan.prop_accesses, &mut h);
+    hash_inlined_methods(&plan.inlined_methods, &mut h);
     PersistentKey {
         oa_fp,
         entry_tag: 0,
