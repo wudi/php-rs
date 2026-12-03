@@ -95,10 +95,10 @@ for editor setup.
 
 The [CI workflow](.github/workflows/ci.yml) checks formatting once and runs the
 `php-ls` protocol tests and WASI smoke tests in separate jobs. Pull requests,
-pushes to `master`, version tags such as `v0.1.0`, and manual runs also check
-Clippy in all three feature configurations, build the native release with
-warnings denied, and run lexer, parser, and CLI HTTP server tests on macOS
-ARM64 and Linux ARM64/x86_64. Manual runs build the native and WASI packages.
+pushes to `master`, version tags such as `v0.1.0-exp.1`, and manual runs also
+check Clippy in all three feature configurations, build the native release
+with warnings denied, and run lexer, parser, and CLI HTTP server tests on
+macOS ARM64 and Linux ARM64/x86_64. Manual runs build the native and WASI packages.
 
 One preparation job fetches the locked Cargo dependencies into a shared cache
 of package archives and registry metadata. Each job caches its compiled output
@@ -107,7 +107,8 @@ native build dependencies.
 
 Run the workflow manually to download the release packages as Actions artifacts.
 Push a version tag to publish the three native archives and
-`php-rs-wasm32-wasip1.tar.gz` to GitHub Releases. Each archive has a SHA-256
+`php-rs-wasm32-wasip1.tar.gz` to GitHub Releases. Tags with a prerelease suffix,
+such as `v0.1.0-exp.1`, publish as GitHub prereleases. Each archive has a SHA-256
 checksum and includes the license notices. Native archives contain `php-rs`
 and `php-fpm`. The WASI archive contains `php-rs-wasi.wasm`, tested with
 Wasmtime. macOS packages use the default features and link to the Homebrew
@@ -120,8 +121,8 @@ Registry. The image uses the tested Debian 12 release binaries and defaults
 to the `php-rs` CLI. Pass a script path relative to `/app` or use `-r`.
 
 ```sh
-docker run --rm -v "$PWD:/app" ghcr.io/wudi/php-rs:v0.1.0 script.php
-docker run --rm --entrypoint php-fpm ghcr.io/wudi/php-rs:v0.1.0 -v
+docker run --rm -v "$PWD:/app" ghcr.io/wudi/php-rs:v0.1.0-exp.1 script.php
+docker run --rm --entrypoint php-fpm ghcr.io/wudi/php-rs:v0.1.0-exp.1 -v
 ```
 
 ## Use

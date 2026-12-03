@@ -275,7 +275,11 @@ jobs:
           for target in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu wasm32-wasip1; do
             sha256sum --check "php-rs-$target.tar.gz.sha256"
           done
-          gh release create "$RELEASE_TAG" --verify-tag --generate-notes -- *.tar.gz *.sha256
+          release_flags=(--verify-tag --generate-notes)
+          if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then
+            release_flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$RELEASE_TAG" "${release_flags[@]}" -- *.tar.gz *.sha256
 
   container:
     name: Publish container image to GHCR
