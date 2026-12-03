@@ -86,13 +86,23 @@ It runs on pull requests, pushes to `master`, and version tag pushes such as
 It caches Cargo dependencies and build outputs for each target and toolchain.
 
 Run the workflow manually to download the release packages as Actions artifacts.
-Push a version tag to publish all three packages to GitHub Releases after all
-checks pass. Each archive contains `php-rs`, `php-fpm`, and the license notices,
-with a separate SHA-256 checksum file. macOS packages use the default features
-and link to the Homebrew libraries listed above. Linux packages use the reduced
-Debian 12 build from [`docker/linux-release`](docker/linux-release/Dockerfile)
-and link to Debian system libraries. Linux Clippy runs in the
-[Linux test container](docs/linux-testing.md).
+Push a version tag to publish the three native archives and
+`php-rs-wasm32-wasip1.tar.gz` to GitHub Releases. Each archive has a SHA-256
+checksum and includes the license notices. Native archives contain `php-rs`
+and `php-fpm`. The WASI archive contains `php-rs-wasi.wasm`, tested with
+Wasmtime. macOS packages use the default features and link to the Homebrew
+libraries listed above. Linux packages use the reduced Debian 12 build from
+[`docker/linux-release`](docker/linux-release/Dockerfile) and link to Debian
+system libraries. Linux Clippy runs in the [Linux test container](docs/linux-testing.md).
+
+Version tags also publish a Linux ARM64 and x86_64 image to GitHub Container
+Registry. The image uses the tested Debian 12 release binaries and defaults
+to the `php-rs` CLI. Pass a script path relative to `/app` or use `-r`.
+
+```sh
+docker run --rm -v "$PWD:/app" ghcr.io/wudi/php-rs:v0.1.0 script.php
+docker run --rm --entrypoint php-fpm ghcr.io/wudi/php-rs:v0.1.0 -v
+```
 
 ## Use
 

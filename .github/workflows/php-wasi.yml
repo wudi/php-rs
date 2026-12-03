@@ -2,7 +2,9 @@ name: php-rs WASI
 
 on:
   push:
+    branches: ['**']
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -15,8 +17,20 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        id: rust
         with:
           targets: wasm32-wasip1
+      - name: Cache Cargo dependencies and WASI build outputs
+        uses: actions/cache@v6
+        env:
+          CACHE_PREFIX: wasi-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml', 'scripts/build_wasi.sh', '.github/workflows/php-wasi.yml') }}
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ env.CACHE_PREFIX }}-${{ github.sha }}
+          restore-keys: ${{ env.CACHE_PREFIX }}-
       - name: Install WASI SDK and Wasmtime
         run: |
           curl --fail --location --silent --show-error \
@@ -28,5 +42,22 @@ jobs:
           echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk-27.0-x86_64-linux" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/wasmtime-v39.0.1-x86_64-linux" >> "$GITHUB_PATH"
       - name: Build the release command
+        env:
+          RUSTFLAGS: -Dwarnings
         run: scripts/build_wasi.sh
       - run: python3 tests/wasi/smoke.py target/wasm32-wasip1/release/php-rs-wasi.wasm
+
+      - name: Package the WASI release command
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        run: |
+          bash .github/scripts/package-release.sh wasm32-wasip1 \
+            target/wasm32-wasip1/release php-rs-wasi.wasm
+
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        with:
+          name: php-rs-wasm32-wasip1
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
