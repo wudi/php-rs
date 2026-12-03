@@ -26,10 +26,10 @@ pub(super) struct FileStore {
 }
 
 impl Store {
-    pub(super) fn open(handler: &str, path: &Path, mode: u8, permission: u32) -> io::Result<Self> {
+    pub(super) fn open(handler: &str, path: &Path, mode: u8, _permission: u32) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
         if handler == "ndbm" {
-            return super::ndbm::Database::open(path, mode, permission).map(Self::Ndbm);
+            return super::ndbm::Database::open(path, mode, _permission).map(Self::Ndbm);
         }
         let mut flags = OpenOptions::new();
         flags

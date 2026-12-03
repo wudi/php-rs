@@ -347,7 +347,7 @@ impl crate::vm::Vm<'_> {
     /// `ZEND_VM_FCALL_INTERRUPT_CHECK` reports it as soon as the internal call
     /// returns, with the builtin frame still on the stack for the trace.
     pub fn report_oom_now(&mut self) {
-        let Some(mut tried) = take_overflow() else {
+        let Some(tried) = take_overflow() else {
             return;
         };
         // an exiting request has already aborted; its trip cannot report
@@ -357,10 +357,12 @@ impl crate::vm::Vm<'_> {
         // gh22585: nested allocs during SoapClient::__construct after a prior
         // client call tip as page-align(CHUNK+overhead), not bare CHUNK.
         #[cfg(feature = "ext-soap")]
-        if self.ext.soap_in_client_construct && tried == 2 * 1024 * 1024 {
+        let tried = if self.ext.soap_in_client_construct && tried == 2 * 1024 * 1024 {
             let page = real_page();
-            tried = (2usize * 1024 * 1024 + 25).div_ceil(page) * page;
-        }
+            (2usize * 1024 * 1024 + 25).div_ceil(page) * page
+        } else {
+            tried
+        };
         // the allocator is out of memory, so buffered output is dropped
         self.ob_discard_all();
         // zend_handle_delayed_oom / FCALL interrupt: drop any in-flight

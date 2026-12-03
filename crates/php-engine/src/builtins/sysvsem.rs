@@ -13,9 +13,17 @@ use super::{BuiltinClass, arg, has_arg};
 
 use libc::{
     EAGAIN, EINTR, GETVAL, IPC_CREAT, IPC_NOWAIT, IPC_RMID, IPC_STAT, SEM_UNDO, SETVAL, c_int,
-    c_ushort, key_t, sembuf, semctl, semget, semop, semun,
+    c_ushort, key_t, sembuf, semctl, semget, semop,
 };
 use std::rc::Rc;
+
+// C's fourth semctl argument is a union passed by value.
+#[derive(Clone, Copy)]
+#[repr(C)]
+union Semun {
+    val: c_int,
+    buf: *mut libc::semid_ds,
+}
 
 const SYSVSEM_SEM: c_ushort = 0;
 const SYSVSEM_USAGE: c_ushort = 1;
@@ -210,7 +218,7 @@ fn sem_get(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 
     if count == 1 {
-        let arg = semun {
+        let arg = Semun {
             val: max_acquire as c_int,
         };
         if unsafe { semctl(semid, SYSVSEM_SEM as c_int, SETVAL, arg) } == -1 {
@@ -334,7 +342,7 @@ fn sem_remove(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
 
     let mut buf: libc::semid_ds = unsafe { std::mem::zeroed() };
-    let un = semun {
+    let un = Semun {
         buf: &mut buf as *mut _,
     };
     if unsafe { semctl(semid, 0, IPC_STAT, un) } < 0 {

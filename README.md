@@ -7,6 +7,8 @@ at php-src commit `50207d1f5ad`.
 
 ## Build
 
+### macOS (Apple Silicon)
+
 The default interpreter build is developed and tested on Apple Silicon macOS.
 Install a current stable Rust toolchain, the Xcode Command Line Tools, and the
 native dependencies from Homebrew:
@@ -17,10 +19,35 @@ brew install pkgconf argon2 curl freetds gd gettext icu4c@79 libpq libsodium \
 cargo build --release --locked -p php-cli
 ```
 
+### Linux (Debian 12)
+
+Install the system dependencies as root.
+
+```bash
+apt-get update
+apt-get install -y --no-install-recommends build-essential pkg-config \
+  libcurl4-openssl-dev libffi-dev libpcre2-dev libssl-dev zlib1g-dev
+```
+
+With stable Rust installed, build and check both binaries from the repository root.
+
+```bash
+cargo build --release --locked -p php-cli --no-default-features
+./target/release/php-rs -n -r \
+  'echo json_encode(["linux" => PHP_OS_FAMILY === "Linux", "sum" => array_sum([1, 2, 3])]), PHP_EOL;'
+./target/release/php-fpm -v
+```
+
+Verified in a Debian 12 (Bookworm) arm64 container with Rust 1.100.1. The CLI check
+prints `{"linux":true,"sum":6}`. This build links against Debian's system
+libraries and leaves the default optional extensions and JIT disabled.
+See [Linux testing](docs/linux-testing.md) for the Docker setup used to test
+default-feature builds with native library shims.
+
+### Build outputs
+
 The binaries are `target/release/php-rs` and `target/release/php-fpm`.
-See [Linux testing](docs/linux-testing.md) for the container build and the
-limits of its native library shims. The language server and its frontend
-dependencies run in Linux CI. Build it with
+The language server and its frontend dependencies run in Linux CI. Build it with
 `cargo build --release --locked -p php-ls` and see [its guide](docs/php-ls.md)
 for editor setup.
 

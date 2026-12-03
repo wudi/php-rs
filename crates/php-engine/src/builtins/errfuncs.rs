@@ -1459,6 +1459,7 @@ fn ini_set(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 
 /// PHP's boolean INI values. Empty and the usual off tokens leave collection
 /// disabled, matching `mysqlnd.collect_statistics=0`.
+#[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
 fn mysqlnd_stats_on(value: &[u8]) -> bool {
     !matches!(
         value.to_ascii_lowercase().as_slice(),
@@ -2107,6 +2108,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
     vm.ini.insert(ZStr::new(n.clone()), vs.clone());
     // `mysqlnd.collect_statistics` gates the thread-local counters. The value
     // is applied here because both `-d` and `ini_set` come through this path.
+    #[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
     if n.as_slice() == b"mysqlnd.collect_statistics" {
         crate::builtins::mysqli::set_stats_enabled(mysqlnd_stats_on(vs.as_bytes()));
     }

@@ -898,6 +898,7 @@ const MBFL_VERSION: &str = "1.3.2";
 /// Version reported by the pinned PHP reference for URI compatibility.
 const URIPARSER_VERSION: &str = "1.0.3";
 
+#[cfg(feature = "ext-tidy")]
 fn tidy_text(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }

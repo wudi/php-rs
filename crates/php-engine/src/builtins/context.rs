@@ -253,6 +253,7 @@ pub(crate) fn set_option_in(vm: &mut Vm, ctx: &Zval, wrapper: &[u8], name: &[u8]
 
 /// `php_stream_context_unset_option`: drop one option, leaving the wrapper's
 /// array in place.
+#[cfg(feature = "ext-openssl")]
 pub(crate) fn unset_option_in(ctx: &Zval, wrapper: &[u8], name: &[u8]) {
     let Zval::Resource(r) = ctx else {
         return;

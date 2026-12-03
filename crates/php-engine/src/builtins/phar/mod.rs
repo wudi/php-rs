@@ -815,6 +815,7 @@ pub fn sig_name(flags: u32) -> String {
 }
 
 /// Digest algorithm for an OpenSSL phar signature flag.
+#[cfg(feature = "ext-openssl")]
 fn openssl_md(flags: u32) -> Option<&'static str> {
     match flags {
         PHAR_SIG_OPENSSL => Some("SHA1"),

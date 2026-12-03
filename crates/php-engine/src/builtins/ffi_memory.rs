@@ -327,7 +327,7 @@ impl Address {
     }
 
     pub(super) fn c_string(&self) -> Option<Vec<u8>> {
-        let pointer = self.native_pointer()?.cast::<i8>();
+        let pointer = self.native_pointer()?.cast::<libc::c_char>();
         if pointer.is_null() {
             return None;
         }

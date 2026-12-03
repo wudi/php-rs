@@ -494,7 +494,7 @@ fn callback_argument(vm: &mut Vm, ty: &Type, pointer: *mut c_void) -> Zval {
         }
         if inner.1 && inner.scalar() == Some(Scalar::Char) {
             return Zval::Str(ZStr::from_slice(unsafe {
-                CStr::from_ptr(address as *const i8).to_bytes()
+                CStr::from_ptr(address as *const libc::c_char).to_bytes()
             }));
         }
         let Some(base) = NonNull::new(address as *mut u8) else {

@@ -240,6 +240,7 @@ pub(crate) struct SoapExchange<'a> {
     pub response_headers_charged: usize,
     pub response_url: Vec<u8>,
     pub redirect_headers: Option<&'a SoapRedirectHeaders<'a>>,
+    #[cfg(feature = "ext-soap")]
     pub authenticate: Option<&'a SoapChallenge<'a>>,
     pub connection: Option<SoapConnection>,
     pub reused_connection: bool,
@@ -249,6 +250,7 @@ pub(crate) struct SoapExchange<'a> {
 }
 
 type SoapRedirectHeaders<'a> = dyn Fn(&[u8], &[u8], &[u8]) -> Vec<u8> + 'a;
+#[cfg(feature = "ext-soap")]
 type SoapChallenge<'a> = dyn Fn(&[u8], &[u8]) -> bool + 'a;
 
 pub(super) enum SoapBody {
