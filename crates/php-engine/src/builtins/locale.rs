@@ -103,7 +103,7 @@ fn setlocale(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if a.len() < 2 {
         vm.throw_error(
             "ArgumentCountError",
-            &format!(
+            format!(
                 "setlocale() expects at least 2 arguments, {} given",
                 a.len()
             ),

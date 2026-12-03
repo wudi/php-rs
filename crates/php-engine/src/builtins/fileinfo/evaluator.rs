@@ -98,6 +98,10 @@ fn debug_hex(value: u32) -> String {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The libmagic port keeps rule inputs and evaluation state explicit"
+)]
 fn copy_rule_input(
     ms: &mut magic_set,
     rule: &Rule,
@@ -121,6 +125,10 @@ fn copy_rule_input(
     );
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The libmagic port keeps rule inputs and evaluation state explicit"
+)]
 fn read_rule(
     ms: &mut magic_set,
     rule: &Rule,
@@ -431,6 +439,10 @@ fn finish_rule(
 }
 
 /// Legacy formatting contracts remain inside the synchronous engine.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The libmagic port keeps rule inputs and evaluation state explicit"
+)]
 pub(super) fn match_group(
     ms: &mut magic_set,
     rules: &[Rule],
@@ -458,9 +470,8 @@ pub(super) fn match_group(
             index += 1;
         }
         let mut level = 0;
-        for position in root..index {
-            let rule = &rules[position];
-            let top = position == root;
+        for (position, rule) in rules[root..index].iter().enumerate() {
+            let top = position == 0;
             if top {
                 if !rule.eligible(mode, text != 0) {
                     continue 'groups;

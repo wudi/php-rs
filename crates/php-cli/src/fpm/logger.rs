@@ -73,6 +73,12 @@ pub struct Log {
     pub closed: AtomicU32,
 }
 
+impl Default for Log {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Log {
     pub fn new() -> Log {
         Log {
@@ -130,7 +136,6 @@ impl Log {
     /// keeps the same `File`, which just truncates nothing: `O_APPEND|O_CREAT`.
     pub fn open_error_log(&self, path: &str) -> std::io::Result<()> {
         let f = OpenOptions::new()
-            .write(true)
             .append(true)
             .create(true)
             .mode(0o600)

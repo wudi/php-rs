@@ -4,7 +4,8 @@
 //! statement for statement, because FreeTDS's own bookkeeping (dbcount,
 //! dbresults, dbnextrow) is what produces the values the tests assert on.
 
-#![allow(non_snake_case, non_camel_case_types)]
+// Preserve FreeTDS's spelling for the C declarations.
+#![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -1206,17 +1207,7 @@ fn long_attr(vm: &mut Vm, v: &Zval) -> Option<i64> {
     match v.deref() {
         Zval::Long(l) => Some(l),
         Zval::Bool(b) => Some(b as i64),
-        Zval::Str(s) => {
-            if is_numeric_str(s.as_bytes(), false).is_some() {
-                Some(to_long(&v.deref()))
-            } else {
-                vm.type_error(format!(
-                    "Attribute value must be of type int for selected attribute, {} given",
-                    v.deref().value_name()
-                ));
-                None
-            }
-        }
+        Zval::Str(s) if is_numeric_str(s.as_bytes(), false).is_some() => Some(to_long(&v.deref())),
         _ => {
             vm.type_error(format!(
                 "Attribute value must be of type int for selected attribute, {} given",

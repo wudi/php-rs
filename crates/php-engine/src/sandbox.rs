@@ -236,10 +236,8 @@ fn strip_eval_suffix(raw: &[u8]) -> &[u8] {
 fn extract_vendor_package(path: &str) -> Option<String> {
     let rest = if let Some(pos) = path.rfind("/vendor/") {
         &path[pos + "/vendor/".len()..]
-    } else if let Some(r) = path.strip_prefix("vendor/") {
-        r
     } else {
-        return None;
+        path.strip_prefix("vendor/")?
     };
     let mut parts = rest.split('/');
     let org = parts.next().filter(|s| !s.is_empty())?;
@@ -397,10 +395,10 @@ pub(crate) fn extract_url_host(url: &[u8]) -> Vec<u8> {
         Some(p) => &authority[p + 1..],
         None => authority,
     };
-    if hostport.starts_with(b"[") {
-        if let Some(end) = hostport.iter().position(|&b| b == b']') {
-            return hostport[1..end].to_vec();
-        }
+    if hostport.starts_with(b"[")
+        && let Some(end) = hostport.iter().position(|&b| b == b']')
+    {
+        return hostport[1..end].to_vec();
     }
     match hostport.iter().position(|&b| b == b':') {
         Some(p) => hostport[..p].to_vec(),

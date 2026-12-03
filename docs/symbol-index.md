@@ -1,159 +1,215 @@
 # Native Binary Symbol Index (`.phprs-idx` v2)
 
-`php-rs` 内置了一套不依赖 Composer PHP 运行时机制的**原生二进制符号索引与 AOT 字节码自动加载方案**。它将类、接口、Trait、枚举、函数和常量的符号解析与加载直接下沉到 `php-engine` 运行时内部，通过进程持有的只读索引、无锁进程级模板缓存和可选的 AOT 预编译字节码，彻底消除传统 Composer 自动加载的 PHP 栈帧、文件元数据风暴以及 `autoload.files` 急切加载开销。
+The php-rs native symbol index handles autoloading and optional AOT bytecode
+inside `php-engine`. It resolves classes, interfaces, traits, enums,
+functions and constants through a process-owned read-only index and a
+lock-free template cache. For indexed declarations, this removes Composer's
+PHP autoload frames, repeated file metadata lookups and eager
+`autoload.files` loads.
 
 ---
 
-## 一、设计动机：传统 Composer 自动加载的四笔“历史税”
+## Why use the native index
 
-| 痛点 | 传统 PHP + Composer 机制 | `.phprs-idx` v2 原生方案 |
+| Cost | PHP with Composer | Native `.phprs-idx` v2 |
 |---|---|---|
-| **用户态回调栈帧** | 每次类 miss 退出 VM → 调 `spl_autoload_register` → `ClassLoader::loadClass` → `findFile` → 隔离闭包 → `include`（每类 4~5 个 PHP 帧） | VM 内核在 `find_class`/`find_function`/`lookup_constant` 直接查只读索引表，纯声明文件 **0 PHP 帧**完成注册 |
-| **函数与常量无法按需加载** | PHP 无原生函数/常量 autoload，迫使 Composer 用 `autoload_files.php` 在每个请求启动时把全部 helper/polyfill 文件无条件 `require` 一遍 | 三张开放寻址表统一索引 **Class / Function / Constant**，helper 文件完全按需懒加载；仅纯副作用文件标记 `eager` |
-| **每请求重复建表与磁盘 I/O** | `-o -a` 会在每个请求把数千条 `autoload_static.php` 字符串数组实例化到 PHP 堆；每次 `include` 还伴随 `stat`/`realpath`/`read` | 进程内线程共享一份索引字节，载入的字节不计入 PHP 堆；热请求命中 `OnceLock` **0 次磁盘 syscall** |
-| **冷启动重复解析编译** | 即使索引命中，新进程仍需逐个读取 `.php` 源码 → 词法分析 → LR(1) 语法分析 → AST 编译 | `--precompile` 将冻结字节码模板内嵌进 `.phprs-idx` v2，冷启动直接从索引字节按需解码字节码，**0 `.php` 源码读取** |
+| PHP callback frames | A class miss goes through the loader registered with `spl_autoload_register`, `ClassLoader::loadClass`, `findFile`, an isolated closure and `include`. This uses four to five PHP frames per class. | `find_class`, `find_function` and `lookup_constant` query the read-only tables in the VM. Declaration-only files can register their symbols without a PHP frame. |
+| Eager function and constant loading | PHP autoloads classes, so Composer requires every helper and polyfill listed in `autoload_files.php` at request startup. | Three open-addressed tables index classes, functions and constants. Helpers load on demand. Side-effect-only files are marked eager. |
+| Per-request tables and filesystem calls | Composer `-o -a` instantiates thousands of `autoload_static.php` strings and arrays on the PHP heap. An include also involves `stat`, `realpath` and `read`. | Worker threads share the index bytes, which live outside the request heap. A warm `OnceLock` hit uses the in-memory template without filesystem calls. |
+| Cold-start parsing and compilation | A new process reads, lexes, parses and compiles each source file it includes. | `--precompile` embeds frozen bytecode templates. A cold AOT hit decodes the needed template from the index without reading a `.php` source file. |
 
 ---
 
-## 二、架构与执行链路
+## Architecture and execution flow
 
 ```mermaid
 flowchart TD
-    A["VM 符号查找 miss<br/>find_class / find_function / lookup_constant"] --> B["栈上零分配规约 Key<br/>(Class/Func: ASCII 小写; Const: NS 小写 + 短名原样)"]
-    B --> C["只读开放寻址表 O(1) 探测<br/>(xxh3_64 高 32 位 tag 先过滤，未命中不读 StringPool 页)"]
-    C -- miss --> D["回退用户注册的 spl_autoload_register<br/>(保持 100% 兼容扩展性)"]
-    C -- hit: FileId --> E["检查 Vm.index_file_state[FileId]<br/>(防重复加载与递归循环)"]
-    E --> F{"OnceLock&lt;Arc&lt;CompiledEntry&gt;&gt;<br/>或内嵌 AOT 字节码可用?"}
-    F -- "热命中 / AOT 命中" --> G["校验 Read 依赖 &amp; instantiate()<br/>(0 磁盘读 / 0 解析 / 0 编译)"]
-    F -- "冷回退 (无 AOT 或 mtime 变化)" --> H["直接按规范路径 fs::read()<br/>parse + compile_for_index -> 写入 OnceLock"]
-    G --> I{"ExecMode 分类执行"}
+    A["VM symbol lookup miss<br/>find_class / find_function / lookup_constant"] --> B["Canonicalize the key on the stack<br/>Classes and functions use ASCII lowercase<br/>Constants lowercase the namespace only"]
+    B --> C["Probe the read-only open-addressed table in O(1)<br/>Filter by the high 32 bits of xxh3_64 before reading StringPool"]
+    C -- miss --> D["Fall back to loaders registered with spl_autoload_register"]
+    C -- hit: FileId --> E["Check Vm.index_file_state[FileId]<br/>Guard against duplicate loads and recursion"]
+    E --> F{"OnceLock&lt;Arc&lt;CompiledEntry&gt;&gt;<br/>or embedded AOT bytecode available?"}
+    F -- "Warm or AOT hit" --> G["Validate Read dependencies and instantiate()<br/>No disk reads, parsing or compilation"]
+    F -- "Cold fallback (no AOT or mtime changed)" --> H["Read the canonical path with fs::read()<br/>Parse, compile_for_index, and store in OnceLock"]
+    G --> I{"Dispatch by ExecMode"}
     H --> I
-    I -- "PureHoisted" --> J["仅注入 hoisted 类/函数<br/>(0 PHP 栈帧)"]
-    I -- "DeclOnly" --> K["Rust 直接分发 DeclareClass/Func/Const<br/>(0 PHP 栈帧)"]
-    I -- "NeedsFrame" --> L["exec_isolated_file()<br/>(独立空作用域帧，不包装调用者局部变量)"]
+    I -- "PureHoisted" --> J["Register hoisted classes and functions<br/>Zero PHP frames"]
+    I -- "DeclOnly" --> K["Dispatch DeclareClass, DeclareFunction and DeclareConst in Rust<br/>Zero PHP frames"]
+    I -- "NeedsFrame" --> L["exec_isolated_file()<br/>Run in a fresh scope without wrapping caller locals"]
 ```
 
 ---
 
-## 三、核心设计原理
+## Implementation details
 
-### 1. 二进制文件布局（`.phprs-idx` v2）
+### Binary layout
 
-实现位于 [crates/php-engine/src/symbol_index.rs](../crates/php-engine/src/symbol_index.rs)。所有字段为小端定宽整型，分区 8 字节对齐，构建输出完全确定性（同输入产出字节完全一致）：
+The index uses fixed-width, little-endian fields and 8-byte-aligned sections.
+Identical build inputs produce identical bytes. [Index implementation](../crates/php-engine/src/symbol_index.rs)
 
 ```text
-+---------------------------------------------------------------+ 0x0000
-| Header (112 bytes)                                            |
-|   magic: [u8; 8] = "PHPRSIDX"  | version: u32 = 2             |
-|   flags: u32 (AUTHORITATIVE | VERIFY_MTIME | PRECOMPILED)     |
-|   root_off/len, file_count/files_off                          |
-|   class_{count,cap,off} | func_{count,cap,off}                |
-|   const_{count,cap,off} | eager_{count,off}                   |
-|   strpool_{off,len} | precompiled_count                       |
-|   abi_hash: u64 | templates_{off,len}                         |
-|   checksum: u64 (xxh3_64 覆盖整个 Header[0..104] + Payload)   |
-+---------------------------------------------------------------+ 0x0070
-| FileTable: FileEntry[file_count] (32 bytes / 项，半条 Cache Line)|
-|   path_off: u32, path_len: u16, flags: u16                    |
-|   mtime_ns: u64, content_hash: u64                            |
-|   tmpl_off: u32, tmpl_len: u32 (内嵌 AOT 模板切片位置)          |
-+---------------------------------------------------------------+ 8B 对齐
-| ClassHashTable: SymbolSlot[class_cap] (16 bytes / 项)         |
-| FuncHashTable:  SymbolSlot[func_cap]  (16 bytes / 项)         |
-| ConstHashTable: SymbolSlot[const_cap] (16 bytes / 项)         |
-|   每个 SymbolSlot:                                             |
-|     hash_tag: u32 ((xxh3_64 >> 32) | 1; 0 = 空槽)             |
-|     name_off: u32, name_len: u16, kind_flags: u16             |
-|     file_id:  u32                                             |
-+---------------------------------------------------------------+ 8B 对齐
-| EagerFiles: u32[eager_count] (纯副作用启动文件 ID 列表)         |
-+---------------------------------------------------------------+ 8B 对齐
-| StringPool: 规范化 root + 相对路径 + 规范化符号名原始字节       |
-+---------------------------------------------------------------+ 8B 对齐
-| TemplatesSection (可选): 连续拼接的 bincode 冻结 CompiledEntry |
-+---------------------------------------------------------------+ EOF
++--------------------------------------------------------------------------+ 0x0000
+| Header (112 bytes)                                                       |
+|   magic: [u8; 8] = "PHPRSIDX" | version: u32 = 2                         |
+|   flags: u32 (AUTHORITATIVE | VERIFY_MTIME | PRECOMPILED)                |
+|   root_off/len, file_count/files_off                                     |
+|   class_{count,cap,off} | func_{count,cap,off}                           |
+|   const_{count,cap,off} | eager_{count,off}                              |
+|   strpool_{off,len} | precompiled_count                                  |
+|   abi_hash: u64 | templates_{off,len}                                    |
+|   checksum: u64 (xxh3_64 of Header[0..104] and the payload)              |
++--------------------------------------------------------------------------+ 0x0070
+| FileTable: FileEntry[file_count] (32 bytes per entry, half a cache line) |
+|   path_off: u32, path_len: u16, flags: u16                               |
+|   mtime_ns: u64, content_hash: u64                                       |
+|   tmpl_off: u32, tmpl_len: u32 (embedded AOT template slice)             |
++--------------------------------------------------------------------------+ 8-byte boundary
+| ClassHashTable: SymbolSlot[class_cap] (16 bytes per entry)               |
+| FuncHashTable:  SymbolSlot[func_cap]  (16 bytes per entry)               |
+| ConstHashTable: SymbolSlot[const_cap] (16 bytes per entry)               |
+|   Each SymbolSlot contains                                               |
+|     hash_tag: u32 ((xxh3_64 >> 32) | 1, with 0 for an empty slot)        |
+|     name_off: u32, name_len: u16, kind_flags: u16                        |
+|     file_id: u32                                                         |
++--------------------------------------------------------------------------+ 8-byte boundary
+| EagerFiles: u32[eager_count] (IDs of side-effect-only startup files)     |
++--------------------------------------------------------------------------+ 8-byte boundary
+| StringPool: canonical root, relative paths and canonical names           |
++--------------------------------------------------------------------------+ 8-byte boundary
+| TemplatesSection (optional): concatenated bincode CompiledEntry data     |
++--------------------------------------------------------------------------+ EOF
 ```
 
-**关键微架构设计**：
-- **16B 槽位 + 32 位指纹过滤**：每条 64B CPU Cache Line 容纳 4 个 `SymbolSlot`。探测时先比对 `slot.hash_tag == tag && slot.name_len == key.len()`，**未命中时根本不触碰 `StringPool` 内存页**（碰撞概率 $2^{-32}$），负载因子控制在 $\le 0.55$。
-- **零 `unsafe` 结构体强转**：全部表项按显式小端字节解码，杜绝未对齐访问 UB；打开索引时一次性校验 `checksum`、全部节边界、所有路径与模板切片范围。
-- **进程持有索引快照**：`SymbolIndex::open()` 读取一次索引文件。同一进程的 worker 共享同一份快照，独立进程各自保留一份。以下历史基准使用当时的 mmap 版本。
+- **Compact slots and hash tags.** Four 16-byte `SymbolSlot` entries fit in a
+  64-byte CPU cache line. A probe compares
+  `slot.hash_tag == tag && slot.name_len == key.len()` before looking at
+  `StringPool`. The 32-bit fingerprint filters misses, with a collision
+  probability of about $2^{-32}$. The table load factor stays at or below
+  $0.55$.
+- **Explicit byte decoding.** The reader decodes little-endian fields
+  directly, avoiding unaligned pointer casts. Opening an index validates the
+  checksum, section boundaries and every path and template slice.
+- **Process-owned snapshot.** `SymbolIndex::open()` reads the index once.
+  Worker threads share that snapshot. Separate processes each hold their own
+  copy. The historical benchmarks below used the earlier mmap implementation.
 
-### 2. PHP 大小写语义 100% 保真
+### PHP name casing
 
-- **Class / Interface / Trait / Enum / Function**：去掉前导 `\` 后进行 ASCII 小写化（运行期使用栈上 `[u8; 128]` 缓冲，零堆分配）。
-- **Constant**：严格遵循 Zend `zend_register_constant` 规则——**命名空间前缀 ASCII 小写、常量短名保持大小写敏感**（`canonicalize_const_key`）。例如 `\APP\CONFIG\MAX_ITEMS` 会命中 `App\Config\MAX_ITEMS`，但 `\app\config\max_items` 不会误匹配。
+- **Classes, interfaces, traits, enums and functions.** Strip the leading
+  `\` and lowercase ASCII characters. At runtime, a stack-allocated
+  `[u8; 128]` buffer keeps key normalization off the heap.
+- **Constants.** `canonicalize_const_key` follows
+  `zend_register_constant` by lowercasing the namespace and preserving the
+  short name's case. For example, `\APP\CONFIG\MAX_ITEMS` resolves to
+  `App\Config\MAX_ITEMS`. The lowercase short name in
+  `\app\config\max_items` refers to a different key.
 
-### 3. 零 PHP 栈帧声明执行（`ExecMode`）
+### Declaration execution (`ExecMode`)
 
-在 [compiled_cache.rs](../crates/php-engine/src/compiled_cache.rs) 中，编译器为每个冻结模板标注顶层 `main` 的执行形态：
-- **`PureHoisted`**：所有声明已在编译期提升到 `hoisted_functions`/`hoisted_classes`，`main` 仅含隐式 `Return(1)` → 直接注册，**0 PHP 栈帧**。
-- **`DeclOnly`**：`main` 仅包含 `DeclareClass` / `DeclareFunction` / `DeclareConst` 和末尾 `Return`（覆盖几乎所有带 `extends`/`implements`/`use trait`/`enum`/`const` 的类文件）→ 由 [vm/include.rs](../crates/php-engine/src/vm/include.rs) 的 `exec_decl_only()` 在 Rust 内直接分发，**0 PHP 栈帧**（并精确维护 `const_expr_loc` 以保持报错行号一致）。
-- **`NeedsFrame`**：含条件声明（如 `if (!function_exists(...))`）、`define()` 或其他顶层语句 → 走轻量 `exec_isolated_file()`，仅绑定使用到的超全局 `auto_globals`，彻底省去常规 `include` 对调用者局部变量的 `attach_slots`/`unref_frame_vars` 引用包装。
+The compiler records how each frozen template's top-level `main` runs.
+[Compiled cache implementation](../crates/php-engine/src/compiled_cache.rs)
 
-### 4. 无锁进程级模板缓存与 AOT 预编译
+- **`PureHoisted`.** All declarations are in `hoisted_functions` or
+  `hoisted_classes`, and `main` contains only the implicit `Return(1)`.
+  The runtime registers the declarations directly using zero PHP frames.
+- **`DeclOnly`.** `main` contains `DeclareClass`, `DeclareFunction` or
+  `DeclareConst` instructions followed by `Return`. This covers most class
+  files using `extends`, `implements`, traits, enums or constants.
+  `exec_decl_only()` dispatches the instructions directly in Rust, using
+  zero PHP frames and tracking `const_expr_loc` for accurate error lines.
+  [Include implementation](../crates/php-engine/src/vm/include.rs)
+- **`NeedsFrame`.** Files with conditional declarations such as
+  `if (!function_exists(...))`, `define()` or other top-level statements
+  run through `exec_isolated_file()`. The isolated frame binds the
+  `auto_globals` the file uses and skips the `attach_slots` and
+  `unref_frame_vars` steps used to wrap caller locals for an ordinary
+  include.
 
-- **无锁热路径**：`SymbolIndex` 持有 `Box<[OnceLock<Arc<CompiledEntry>>]>`（与 `FileId` 1:1 映射）。多线程 Worker 池 / `php -S` / `php-fpm` 并发请求时只需一次原子 Acquire 读，**无全局 `Mutex` 争抢，无全文件 `memcmp`**。
-- **多线程离线 AOT 预编译（`PrecompileContext`）**：
-  - 构建期从目标 `ExtensionRegistry` 快照内置函数与内置类集合（`Send + Sync`），在 `std::thread::scope` 下并行编译全部 PHP 文件。
-  - 离线编译将 `ct_eval_const` 置为 `None`，使常量保持运行期 `FetchConstant`，完全不依赖构建机常量值或请求级字符串缓冲指针别名（`StringBuffer::Bound`）。
-  - 含有匿名类、语法错误、编译警告或 `#!` shebang 的文件会自动跳过预编译，运行期无缝回退至源码编译。
-- **兄弟子类 `DeclOnly` 读依赖松弛**：
-  - 编译器在 `compile/class.rs` 中调用 `CompileEnv::class_exists` 仅用于决定早绑定提升（hoisting）或延迟 `DeclareClass`。
-  - 对于 `ExecMode::DeclOnly && !template.has_hoisted()` 的文件（绝大多数单类 PSR-4 子类文件），不存在先于类声明执行的顶层语句，因此父类是否已提前加载不影响执行语义。松弛 `Read::Class(_, false)` 校验后，共享同一父类的兄弟子类（`ChildA`、`ChildB`…）无论以何种顺序加载都能 100% 命中 AOT 模板。
-- **编译期 ABI 防漂移（`PHPRS_INDEX_ABI_HASH`）**：
-  - [crates/php-engine/build.rs](../crates/php-engine/build.rs) 在编译期对 `opcode.rs`、`constexpr.rs`、`compile/template.rs`、`compiled_cache.rs`、`php-ast/{expr,stmt}.rs` 与目标平台计算 64 位 FNV-1a 指纹并写入 Header。
-  - 若升级 `php-rs` 后运行旧版 `.phprs-idx`，引擎检测到 `abi_hash` 不匹配会自动忽略内嵌字节码段并透明回退到源码编译，符号表依然有效，绝不会崩溃或产生 UB。
+### Process-wide template cache and AOT compilation
 
-### 5. 生态兼容与回退
+- **Lock-free warm path.** `SymbolIndex` holds a
+  `Box<[OnceLock<Arc<CompiledEntry>>]>` with one cell per `FileId`.
+  Worker pools, the builtin server and FPM can read the template with one
+  atomic Acquire load, avoiding a process-wide mutex and a whole-file
+  `memcmp`.
+- **Parallel offline compilation.** `PrecompileContext` snapshots the
+  builtin function and class sets from the target `ExtensionRegistry` as
+  `Send + Sync` data. It compiles PHP files in parallel with
+  `std::thread::scope`. During offline compilation, `ct_eval_const` is
+  `None` so constant lookups remain runtime `FetchConstant` operations and
+  stay independent of build-machine constant values and request-local string
+  buffer aliases (`StringBuffer::Bound`). Files with anonymous classes,
+  syntax errors, compiler warnings or a `#!` shebang fall back to source
+  compilation.
+- **Parent-class dependency checks.** The compiler uses
+  `CompileEnv::class_exists` in `compile/class.rs` to choose between
+  hoisting and a deferred `DeclareClass`. Files with
+  `ExecMode::DeclOnly && !template.has_hoisted()` have no top-level statements
+  before their class declarations, so an already-loaded parent leaves the
+  file's execution semantics unchanged. Relaxing the `Read::Class(_, false)`
+  check lets sibling classes such as `ChildA` and `ChildB` use their AOT
+  templates regardless of load order.
+- **ABI versioning.** The engine build script calculates a 64-bit FNV-1a
+  fingerprint for `opcode.rs`, `constexpr.rs`, `compile/template.rs`,
+  `compiled_cache.rs`, the PHP AST `expr.rs` and `stmt.rs` files, and the
+  target platform. The builder writes `PHPRS_INDEX_ABI_HASH` into the
+  header's `abi_hash` field.
+  If a runtime upgrade causes the hash to differ, the symbol table is still
+  usable and the engine falls back to source compilation.
+  [Engine build script](../crates/php-engine/build.rs)
 
-- 索引加载过的每个文件都会记录其规范路径到 `Vm.included` / `Vm.included_order`，因此混用 `require_once` 或调用 `get_included_files()` 行为完全一致。
-- 若某个符号不在索引中，引擎仍会回退执行用户通过 `spl_autoload_register()` 注册的加载器（如动态代理类、Mock 类）。
+### Compatibility and fallback
+
+The VM records the canonical path of each indexed file loaded in
+`Vm.included` and `Vm.included_order`, preserving `require_once` behavior
+and the output of `get_included_files()`. A symbol missing from the index
+can still be supplied by a loader registered through
+`spl_autoload_register()`, for example for a dynamic proxy or mock class.
 
 ---
 
-## 四、使用指南
+## Usage
 
-### 1. 构建二进制符号索引
+### Build an index
 
 ```bash
-# 基础用法：扫描指定目录，生成索引（仅符号表，运行期按需编译并缓存）
+# Scan source directories and compile files on first use.
 php-rs index build src helpers --root . -o app.idx
 
-# 推荐生产用法：自动读取 composer.json + vendor/composer/installed.json，
-# 并多线程 AOT 预编译全部字节码内嵌进单个 .phprs-idx 文件
+# Read Composer metadata and embed AOT bytecode using parallel compilation.
 php-rs index build --composer --precompile --no-dev --root . -o app.idx
 
-# 开发模式：开启 mtime 校验（文件修改后自动失效回退重编）
+# Development mode. Verify mtime and recompile when source files change.
 php-rs index build --composer --verify-mtime --root . -o app.idx
 
-# 手动指定纯副作用引导文件（每次请求开始前自动执行）
+# Run a side-effect-only bootstrap file at the start of every request.
 php-rs index build src --eager bootstrap/init.php --root . -o app.idx
 ```
 
-#### `php-rs index build` 选项说明
+#### `php-rs index build` options
 
-| 选项 | 说明 |
+| Option | Description |
 |---|---|
-| `[dirs...]` | 要扫描的目录或 `.php` 文件路径（未指定且未传 `--composer` 时默认扫描 `--root`） |
-| `-o, --output <file.idx>` | 输出索引文件路径（默认 `<root>/.phprs.idx`） |
-| `--root <dir>` | 写入索引 Header 的规范化项目根目录 |
-| `--precompile` | 启用并行 AOT 字节码预编译并内嵌至 `.phprs-idx` v2 |
-| `-j, --jobs <N>` | `--precompile` 的并行编译线程数（默认为宿主机 CPU 核心数） |
-| `--composer` | 自动解析 `composer.json` 与 `vendor/composer/installed.json` 的 `psr-4`/`psr-0`/`classmap`/`files`；其中导出符号的 `autoload.files` 按需懒加载，无导出符号的纯副作用文件自动标记为 `eager` |
-| `--no-dev` | 配合 `--composer` 跳过 `autoload-dev` 与 dev 依赖包 |
-| `--eager <file>` | 显式标记一个文件在每次请求开始前急切加载（可重复指定） |
-| `--exclude <name>` | 排除指定目录/文件基名（默认已排除 `.git`、`node_modules` 及 `vendor/composer`） |
-| `--verify-mtime` | 运行期每次加载前对比文件 `mtime`，源码变更时自动回退重新编译 |
-| `-q, --quiet` | 静默构建，不打印摘要 |
+| `[dirs...]` | Directories or `.php` files to scan. If no paths or `--composer` are provided, scan `--root`. |
+| `-o, --output <file.idx>` | Output index path. Defaults to `<root>/.phprs.idx`. |
+| `--root <dir>` | Canonical project root to record in the header. |
+| `--precompile` | Compile bytecode in parallel and embed it in the v2 index. |
+| `-j, --jobs <N>` | Number of parallel compilation threads for `--precompile`. Defaults to the host CPU core count. |
+| `--composer` | Read `psr-4`, `psr-0`, `classmap` and `files` from `composer.json` and `vendor/composer/installed.json`. Files in `autoload.files` that export symbols load lazily. Side-effect-only files are marked eager. |
+| `--no-dev` | With `--composer`, skip `autoload-dev` and development dependencies. |
+| `--eager <file>` | Load a file at the beginning of every request. Repeatable. |
+| `--exclude <name>` | Exclude a directory or file basename. The defaults exclude `.git`, `node_modules` and `vendor/composer`. |
+| `--verify-mtime` | Check file modification time before loading and recompile if the source changed. |
+| `-q, --quiet` | Suppress the build summary. |
 
-### 2. 查看索引元数据
+### Inspect index metadata
 
 ```bash
 php-rs index info app.idx
 ```
 
-示例输出：
+Example output
+
 ```text
 Index:         app.idx
 Version:       2
@@ -168,63 +224,100 @@ Precompiled:   3050/3050 (1086.7 KiB, abi_match=yes (0x...))
 Size:          1503948 bytes (1468.7 KiB)
 ```
 
-### 3. 在各运行模式下启用
+### Use the index across SAPIs
 
-业务入口脚本**无需** `require 'vendor/autoload.php'`，直接按类名、函数名、常量名使用即可：
+With the index loaded, the entry script can use indexed classes, functions
+and constants directly. A fully indexed project can omit
+`require 'vendor/autoload.php'`.
 
 ```bash
-# 1) 单次 CLI 执行（命令行参数）
+# 1) Use a command-line option for a single invocation.
 php-rs --index app.idx public/cli.php
 
-# 2) 通过环境变量全局启用（适用于脚本、容器镜像与所有 SAPI）
+# 2) Use the environment variable for scripts, containers and all SAPIs.
 export PHPRS_SYMBOL_INDEX=/srv/my-app/app.idx
 php-rs public/cli.php
 
-# 3) 多 Worker 并发池（跨线程无锁共享 OnceLock 模板）
+# 3) Run a worker pool with a shared lock-free template cache.
 php-rs --index app.idx --workers 4 --run job1.php job2.php job3.php
 
-# 4) 内置 HTTP 服务器
+# 4) Use the builtin HTTP server.
 php-rs --index app.idx -S 127.0.0.1:8080 -t public
 
-# 5) php-fpm（通过环境变量注入，进程启动时读取一次并共享给全部 FPM worker）
+# 5) Share one index loaded at FPM startup across its workers.
 PHPRS_SYMBOL_INDEX=/srv/my-app/app.idx php-fpm -y php-fpm.conf -F
 ```
 
-### 4. 部署最佳实践
+### Deployment
 
-- **开发环境**：使用 `--verify-mtime`（不加 `--precompile` 或增量重建），修改代码后立即生效，无需重启服务。
-- **生产容器 / Serverless**：在 Docker 构建阶段执行 `php-rs index build --composer --precompile --no-dev -o /app/.phprs.idx`，运行期设置 `ENV PHPRS_SYMBOL_INDEX=/app/.phprs.idx`。对于 100% 预编译命中的纯类/函数库，运行期甚至**不会对源码目录发起一次 `open()`/`read()`**。
-- **渐进迁移**：若老项目入口仍保留 `require 'vendor/autoload.php'` 或依赖自定义 `spl_autoload_register`，可先在无需改动业务代码的前提下验证符号索引；当确认全部符号由 `.phprs-idx` 覆盖后，再移除 `require 'vendor/autoload.php'` 释放全部启动与内存红利。
+- **Development.** Use `--verify-mtime`. Omit `--precompile` or rebuild the
+  AOT index as needed. Source changes can take effect independently of a
+  server restart.
+- **Production containers and serverless deployments.** Run
+  `php-rs index build --composer --precompile --no-dev -o /app/.phprs.idx`
+  when building the image. Set `ENV PHPRS_SYMBOL_INDEX=/app/.phprs.idx` at
+  runtime. Pure declaration libraries whose templates all hit can run without
+  `open()` or `read()` calls to the source directory.
+- **Incremental migration.** Enable the index alongside an existing
+  `require 'vendor/autoload.php'` or custom `spl_autoload_register`
+  loader. Confirm that `.phprs-idx` covers all required symbols before
+  removing the Composer autoloader from the entrypoint.
 
 ---
 
-## 五、实测基准数据
+## Benchmark results
 
-测试语料：自动生成 **3,000 个 PSR-4 类**（30 个命名空间，含 Interface / Trait / 抽象基类 / 子类 3 层继承链）+ **50 个 helper 文件**（300 个条件函数 + 100 个常量，声明在 `composer.json` 的 `autoload.files`）。单次请求激活 60 个类文件 + 5 个函数 + 3 个常量，验证所有模式输出结果字节完全一致（`106508`）。
+The corpus contains 3,000 generated PSR-4 classes across 30 namespaces.
+It includes interfaces, traits, abstract base classes and subclass chains
+three levels deep. Another 50 helper files declared in
+`composer.json`'s `autoload.files` contain 300 conditional functions and
+100 constants. A request activates 60 class files, five functions and three
+constants. Every mode returned identical output, `106508`.
 
-- 索引构建（3,050 文件）：
-  - 仅索引模式：`382.0 KiB`，构建耗时 **45.7 ms**
-  - `--composer --precompile` AOT 模式：`3050/3050` 文件全部预编译，总大小 **1,468.7 KiB（1.43 MiB）**，并行构建耗时 **61.5 ms**（端到端 CLI 82.1 ms）
+Index builds covered 3,050 files.
 
-| 模式 | 构建耗时 | 冷启动 CLI 中位数 | 4 Worker × 200 请求 | 吞吐（QPS） | 实际加载文件数 | PHP 峰值内存 |
+- Index only. 382.0 KiB and 45.7 ms of build time.
+- AOT with `--composer --precompile`. All 3,050 files precompiled. The
+  result was 1,468.7 KiB (1.43 MiB), with 61.5 ms for parallel compilation
+  and 82.1 ms for the full CLI operation.
+
+| Mode | Build time | Cold CLI median | 4 workers × 200 requests | Throughput (QPS) | Files loaded | Peak PHP memory |
 |---|---:|---:|---:|---:|---:|---:|
-| Composer `-o -a` (`ref php 8.5.14 -n`) | — | 41.00 ms | — | — | 115 | 2,438 KiB |
+| Composer `-o -a` (reference PHP 8.5.14 with `-n`) | — | 41.00 ms | — | — | 115 | 2,438 KiB |
 | Composer `-o -a` (`php-rs -n`) | 68.1 ms | 37.50 ms | 855.4 ms | 233.8 | 115 | 4,141 KiB |
 | Composer PSR-4 (`php-rs -n`) | 950.7 ms | 30.38 ms | 569.2 ms | 351.4 | 115 | 1,183 KiB |
-| **`.phprs-idx` v2（仅符号索引）** | **65.8 ms** | **24.12 ms** | **127.0 ms** | **1,574.6** | **66** | **649 KiB** |
-| **`.phprs-idx` v2 `--precompile`（AOT 字节码）** | **82.1 ms** | **22.43 ms** | **120.4 ms** | **1,660.8** | **66** | **625 KiB** |
+| **`.phprs-idx` v2, index only** | **65.8 ms** | **24.12 ms** | **127.0 ms** | **1,574.6** | **66** | **649 KiB** |
+| **`.phprs-idx` v2 with `--precompile`** | **82.1 ms** | **22.43 ms** | **120.4 ms** | **1,660.8** | **66** | **625 KiB** |
 
-**关键结论**：
-1. **热池吞吐提升 7.10×**（对比 Composer `-o -a` 的 233.8 QPS 达到 **1,660.8 QPS**，平均 **0.60 ms/req**）；对比 PSR-4 提升 **4.73×**。
-2. **冷启动超越官方 PHP 8.5.14 达 1.83×**（22.43 ms vs 41.00 ms），且其中约 19~20 ms 为进程动态库加载与扩展表注册基线，66 个文件的实际加载与执行仅耗时 **~2~3 ms**。
-3. **峰值 PHP 堆内存降低 85%**（4,141 KiB → **625 KiB**），加载文件数从 115 降至 **66**。
-4. **零源码运行已验证**：删除全部 `src/` 与 `helpers/` 目录后，仅凭 `app_aot.idx` + 入口脚本即可完整跑通并输出完全一致的结果（详见集成测试 [crates/php-cli/tests/symbol_index.rs](../crates/php-cli/tests/symbol_index.rs)）。
+1. **Warm worker throughput.** The precompiled index reached 1,660.8 QPS,
+   about 7.10× Composer `-o -a` and 4.73× Composer PSR-4, averaging
+   0.60 ms per request.
+2. **Cold start.** The AOT index took 22.43 ms, about 1.83× faster than the
+   PHP 8.5.14 reference at 41.00 ms. Loading shared libraries and registering
+   extensions accounted for about 19–20 ms. Loading and executing the 66
+   files took about 2–3 ms.
+3. **Peak PHP heap usage.** The AOT index reduced peak usage by 85%, from
+   4,141 KiB to 625 KiB. Loaded files dropped from 115 to 66.
+4. **Execution without the dependency source tree.** The integration tests
+   delete `src/` and `helpers/`, then run with only `app_aot.idx`
+   and the entry script. The output stays byte-identical.
+   [Symbol index integration tests](../crates/php-cli/tests/symbol_index.rs)
 
 ---
 
-## 六、后续演进方向
+## Related features and future work
 
-基于 `.phprs-idx` v2 的冻结模板与符号索引地基，已继续演进出：
-1. **单文件自包含可执行程序（`php-rs build --bundle`）**：**已实现**，详见 [docs/bundle.md](bundle.md)——将 AOT 入口脚本 + 静态资产 + `.phprs-idx` v2 零拷贝封装为独立 `.prx` 归档或单文件原生可执行程序，配合 `ExtensionRegistry::select_builtins` 与 `prx://` 只读虚拟文件系统实现零源码分发。
-2. **包级能力安全沙箱（`--policy`）**：**已实现**，详见 [docs/sandbox.md](sandbox.md)——按 `root` / `vendor/<org>/<pkg>` 与全调用栈交集强制校验 `exec`/`eval`/`ffi`/`net`/`fs`/`env` 权限，并支持固化进 `.prx` 单文件可执行程序。
-3. **包级符号隔离（多版本共存）、预链接类元数据快照与 Cranelift 渐进式 JIT**：进一步支持同进程多版本同名类无痛共存、消除每请求 `link_class()` 与数值热循环开销。
+1. **Self-contained executables.** `php-rs build --bundle` combines an AOT
+   entry script, static assets and a v2 symbol index in a standalone
+   `.prx` archive or a single-file executable with shared archive storage.
+   Extension selection and the read-only `prx://` filesystem allow
+   distribution without a separate source tree. [Bundle documentation](bundle.md)
+2. **Package-level capability sandbox.** `--policy` enforces process,
+   evaluation, FFI, network, filesystem and environment permissions by
+   package. The sandbox checks the intersection of permissions across the
+   call stack and supports embedded policies in bundles.
+   [Sandbox documentation](sandbox.md)
+3. **Future directions.** Package-level symbol isolation could let multiple
+   versions of a class coexist in one process. Prelinked class metadata
+   snapshots could cut per-request `link_class()` work. A tiered
+   Cranelift JIT could reduce overhead in hot numeric loops.

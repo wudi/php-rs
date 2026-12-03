@@ -1274,14 +1274,14 @@ impl Vm<'_> {
             self.functions.insert(ZStr::new(key.to_vec()), f.clone());
             return Some(f);
         }
-        if let Some(index) = self.symbol_index.clone() {
-            if let Some(file_id) = index.lookup_function(key) {
-                self.load_indexed_file(&index, file_id);
-                if self.exception.is_some() || self.bailout {
-                    return None;
-                }
-                return self.functions.get(key).cloned();
+        if let Some(index) = self.symbol_index.clone()
+            && let Some(file_id) = index.lookup_function(key)
+        {
+            self.load_indexed_file(&index, file_id);
+            if self.exception.is_some() || self.bailout {
+                return None;
             }
+            return self.functions.get(key).cloned();
         }
         None
     }
@@ -1341,15 +1341,15 @@ impl Vm<'_> {
         if !crate::vm::classes::valid_class_name(name) {
             return None;
         }
-        if let Some(index) = self.symbol_index.clone() {
-            if let Some(file_id) = index.lookup_class(&key) {
-                self.load_indexed_file(&index, file_id);
-                if self.exception.is_some() || self.bailout {
-                    return None;
-                }
-                if let Some(c) = self.classes.get(key.as_ref()) {
-                    return Some(c.clone());
-                }
+        if let Some(index) = self.symbol_index.clone()
+            && let Some(file_id) = index.lookup_class(&key)
+        {
+            self.load_indexed_file(&index, file_id);
+            if self.exception.is_some() || self.bailout {
+                return None;
+            }
+            if let Some(c) = self.classes.get(key.as_ref()) {
+                return Some(c.clone());
             }
         }
         if self.autoloaders.is_empty() {
@@ -1766,10 +1766,10 @@ impl Vm<'_> {
         let mut i = fi;
         loop {
             let f = &self.frames[i];
-            if let Some(oa) = &f.oa {
-                if let Some(s) = oa.var_index(name) {
-                    return (i, Some(s));
-                }
+            if let Some(oa) = &f.oa
+                && let Some(s) = oa.var_index(name)
+            {
+                return (i, Some(s));
             }
             if f.flags & fflags::NESTED == 0 || i == 0 {
                 return (i, None);
@@ -2395,10 +2395,12 @@ impl Vm<'_> {
                     }
                 }
                 // the append file runs only when the primary one succeeded
-                if self.exception.is_none() && !self.bailout && !self.exiting {
-                    if let Some(a) = &append {
-                        self.run_ini_script(a);
-                    }
+                if self.exception.is_none()
+                    && !self.bailout
+                    && !self.exiting
+                    && let Some(a) = &append
+                {
+                    self.run_ini_script(a);
                 }
             }
             // the main script failed to compile: `php_execute_script_ex`
@@ -2434,7 +2436,7 @@ impl Vm<'_> {
             let shown = String::from_utf8_lossy(path);
             self.error(
                 E::ERROR,
-                &format!(
+                format!(
                     "Failed opening '{shown}' for inclusion (include_path='{}')",
                     self.include_path_str()
                 ),
@@ -2451,7 +2453,7 @@ impl Vm<'_> {
             let shown = String::from_utf8_lossy(path);
             self.error(
                 E::ERROR,
-                &format!(
+                format!(
                     "Failed opening '{shown}' for inclusion (include_path='{}')",
                     self.include_path_str()
                 ),
@@ -2762,7 +2764,7 @@ impl Vm<'_> {
                         .map(|v| v.to_vec())
                         .unwrap_or_else(|| b"EGPCS".to_vec())
                         .iter()
-                        .any(|c| c.to_ascii_uppercase() == b'E');
+                        .any(|c| c.eq_ignore_ascii_case(&b'E'));
                     let mut env = ZArray::new();
                     if has {
                         let _env = crate::builtins::errfuncs::env_lock();
@@ -2955,16 +2957,14 @@ impl Vm<'_> {
             );
         }
         let mut cookie = ZArray::new();
-        if c {
-            if let Some((_, v)) = req.headers.iter().find(|(k, _)| k == b"cookie") {
-                let v = v.clone();
-                crate::builtins::string::treat_data(
-                    self,
-                    &v,
-                    &mut cookie,
-                    crate::builtins::string::DataKind::Cookie,
-                );
-            }
+        if c && let Some((_, v)) = req.headers.iter().find(|(k, _)| k == b"cookie") {
+            let v = v.clone();
+            crate::builtins::string::treat_data(
+                self,
+                &v,
+                &mut cookie,
+                crate::builtins::string::DataKind::Cookie,
+            );
         }
         let mut post = ZArray::new();
         let mut files = ZArray::new();
@@ -3658,7 +3658,7 @@ impl Vm<'_> {
             return false;
         }
         let name = crate::vm::errors::func_display_name(&f.func);
-        self.throw_error("Error", &format!("Cannot call {name}() dynamically"));
+        self.throw_error("Error", format!("Cannot call {name}() dynamically"));
         true
     }
 

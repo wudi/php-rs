@@ -246,7 +246,7 @@ mod tests {
             wire[6] = kind;
             let mut expected = wire;
             expected[..2].reverse();
-            for field in expected[12..24].chunks_exact_mut(4) {
+            for field in expected[12..24].as_chunks_mut::<4>().0 {
                 field.reverse();
             }
             if matches!(kind, 5 | 13 | 17..=20 | 41 | 45 | 46 | 59) {

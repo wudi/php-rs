@@ -117,10 +117,10 @@ pub(crate) fn prop_prototype_of(info: &PropInfo) -> Rc<ClassEntry> {
     let mut best = crate::class::class_by_id(info.ce);
     let mut c = best.parent.clone();
     while let Some(p) = c {
-        if let Some(i) = p.props.get(&info.name) {
-            if i.flags & acc::PRIVATE == 0 {
-                best = crate::class::class_by_id(i.ce);
-            }
+        if let Some(i) = p.props.get(&info.name)
+            && i.flags & acc::PRIVATE == 0
+        {
+            best = crate::class::class_by_id(i.ce);
         }
         c = p.parent.clone();
     }
@@ -230,19 +230,16 @@ impl Vm<'_> {
             let mut resolved = false;
             if flags & acc::CHANGED != 0 {
                 // a private property of the (ancestor) scope class
-                if let Some(s) = scope {
-                    if ce.instance_of(s) {
-                        if let Some(p) = s.props.get(name) {
-                            if p.ce == s.id
-                                && p.flags & acc::PRIVATE != 0
-                                && (p.flags & acc::STATIC == 0 || flags & acc::STATIC != 0)
-                            {
-                                info = p.clone();
-                                flags = info.flags;
-                                resolved = true;
-                            }
-                        }
-                    }
+                if let Some(s) = scope
+                    && ce.instance_of(s)
+                    && let Some(p) = s.props.get(name)
+                    && p.ce == s.id
+                    && p.flags & acc::PRIVATE != 0
+                    && (p.flags & acc::STATIC == 0 || flags & acc::STATIC != 0)
+                {
+                    info = p.clone();
+                    flags = info.flags;
+                    resolved = true;
                 }
                 if !resolved && flags & acc::PUBLIC != 0 {
                     resolved = true;
@@ -281,10 +278,10 @@ impl Vm<'_> {
         let mut best = ce.clone();
         let mut c = ce.parent.clone();
         while let Some(p) = c {
-            if let Some(i) = p.props.get(name) {
-                if i.flags & acc::PRIVATE == 0 {
-                    best = crate::class::class_by_id(i.ce);
-                }
+            if let Some(i) = p.props.get(name)
+                && i.flags & acc::PRIVATE == 0
+            {
+                best = crate::class::class_by_id(i.ce);
             }
             c = p.parent.clone();
         }
@@ -713,10 +710,10 @@ impl Vm<'_> {
                 self.read_property_magic(o, name, is, info.ty.is_some(), Some(&info))
             }
             PropLookup::Dynamic => {
-                if let Some(d) = o.dyn_props.borrow().as_ref() {
-                    if let Some(v) = d.query_str(name, Zval::deref) {
-                        return v;
-                    }
+                if let Some(d) = o.dyn_props.borrow().as_ref()
+                    && let Some(v) = d.query_str(name, Zval::deref)
+                {
+                    return v;
                 }
                 self.read_property_magic(o, name, is, false, None)
             }
@@ -730,12 +727,12 @@ impl Vm<'_> {
                 if is && ce.magic.isset.is_some() && !Self::guard_active(o, name, GUARD_ISSET) {
                     return self.read_property_magic(o, name, is, false, None);
                 }
-                if let Some(g) = ce.magic.get.clone() {
-                    if !Self::guard_active(o, name, GUARD_GET) {
-                        return self
-                            .call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())])
-                            .unwrap_or(Zval::Null);
-                    }
+                if let Some(g) = ce.magic.get.clone()
+                    && !Self::guard_active(o, name, GUARD_GET)
+                {
+                    return self
+                        .call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())])
+                        .unwrap_or(Zval::Null);
                 }
                 if !is {
                     self.bad_property_access(&info, &ce, name);
@@ -873,58 +870,52 @@ impl Vm<'_> {
         info: Option<&PropInfoRef>,
     ) -> Zval {
         let ce = o.ce().clone();
-        if is {
-            if let Some(isset) = ce.magic.isset.clone() {
-                if !Self::guard_active(o, name, GUARD_ISSET) {
-                    let r = self.call_magic(
-                        o,
-                        &isset,
-                        name,
-                        GUARD_ISSET,
-                        vec![Zval::Str(name.clone())],
-                    );
-                    match r {
-                        Some(v) if super::ops::truthy(&v) => {}
-                        _ => return Zval::Null,
-                    }
-                } else {
-                    // zend_std_read_property: an active isset guard skips the
-                    // issetter; with no (or a guarded) __get it falls through
-                    // to uninit_error, which initializes a lazy object
+        if is && let Some(isset) = ce.magic.isset.clone() {
+            if !Self::guard_active(o, name, GUARD_ISSET) {
+                let r =
+                    self.call_magic(o, &isset, name, GUARD_ISSET, vec![Zval::Str(name.clone())]);
+                match r {
+                    Some(v) if super::ops::truthy(&v) => {}
+                    _ => return Zval::Null,
                 }
+            } else {
+                // zend_std_read_property: an active isset guard skips the
+                // issetter; with no (or a guarded) __get it falls through
+                // to uninit_error, which initializes a lazy object
             }
         }
-        if let Some(g) = ce.magic.get.clone() {
-            if !Self::guard_active(o, name, GUARD_GET) {
-                let v = self
-                    .call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())])
-                    .unwrap_or(Zval::Null);
-                // `zend_verify_prop_assignable_by_ref_ex` with the MAGIC_GET
-                // context: __get() must return something the unset property's
-                // type accepts
-                if self.exception.is_none()
-                    && let Some(info) = info
-                    && let Some(t) = &info.ty
-                {
-                    let strict = g.op_array().is_some_and(|oa| oa.strict_types);
-                    let ctx = super::typecheck::TypeCtx {
-                        scope: Some(o.ce().clone()),
-                        called: None,
-                        strict,
-                        internal: None,
-                        declared: None,
-                    };
-                    if t.mask & crate::types::mask::MIXED == 0 && !self.type_accepts(&v, t, &ctx) {
-                        // a weakly coercible scalar is converted to the
-                        // declared type (`zend_verify_prop_assignable_by_ref_ex`
-                        // coerces through i_zend_verify_type_assignable_zval)
-                        let saved = self.exception.take();
-                        let coerced = self.coerce_prop_value_strict(info, t, v.clone(), strict);
-                        self.exception = saved;
-                        match coerced {
-                            Some(nv) => return nv,
-                            None => {
-                                self.type_error(format!(
+        if let Some(g) = ce.magic.get.clone()
+            && !Self::guard_active(o, name, GUARD_GET)
+        {
+            let v = self
+                .call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())])
+                .unwrap_or(Zval::Null);
+            // `zend_verify_prop_assignable_by_ref_ex` with the MAGIC_GET
+            // context: __get() must return something the unset property's
+            // type accepts
+            if self.exception.is_none()
+                && let Some(info) = info
+                && let Some(t) = &info.ty
+            {
+                let strict = g.op_array().is_some_and(|oa| oa.strict_types);
+                let ctx = super::typecheck::TypeCtx {
+                    scope: Some(o.ce().clone()),
+                    called: None,
+                    strict,
+                    internal: None,
+                    declared: None,
+                };
+                if t.mask & crate::types::mask::MIXED == 0 && !self.type_accepts(&v, t, &ctx) {
+                    // a weakly coercible scalar is converted to the
+                    // declared type (`zend_verify_prop_assignable_by_ref_ex`
+                    // coerces through i_zend_verify_type_assignable_zval)
+                    let saved = self.exception.take();
+                    let coerced = self.coerce_prop_value_strict(info, t, v.clone(), strict);
+                    self.exception = saved;
+                    match coerced {
+                        Some(nv) => return nv,
+                        None => {
+                            self.type_error(format!(
                                     "Value of type {} returned from {}::__get() must be compatible with unset property {}::${} of type {}",
                                     v.type_name(),
                                     crate::class::class_by_id(info.ce).name.c_str(),
@@ -932,13 +923,12 @@ impl Vm<'_> {
                                     name.to_string_lossy(),
                                     t.to_string_plain()
                                 ));
-                                return Zval::Null;
-                            }
+                            return Zval::Null;
                         }
                     }
                 }
-                return v;
             }
+            return v;
         }
         // magic accessors examined the object without initializing it; the
         // lazy property still does (zend_std_read_property uninit_error)
@@ -1182,27 +1172,25 @@ impl Vm<'_> {
                 // an uninitialized lazy slot behaves like an unset one for
                 // __set(): the guard runs first (zend_std_write_property)
                 let lazy_undef = cur_undef && crate::builtins::lazy::must_init(o);
-                if (cur_undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0)
-                    || (lazy_undef && !Self::guard_active(o, name, GUARD_SET))
+                if ((cur_undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0)
+                    || (lazy_undef && !Self::guard_active(o, name, GUARD_SET)))
+                    && let Some(s) = ce.magic.set.clone()
+                    && !Self::guard_active(o, name, GUARD_SET)
                 {
-                    if let Some(s) = ce.magic.set.clone() {
-                        if !Self::guard_active(o, name, GUARD_SET) {
-                            self.call_magic(
-                                o,
-                                &s,
-                                name,
-                                GUARD_SET,
-                                vec![Zval::Str(name.clone()), v.clone()],
-                            )?;
-                            // a lazy property reached through __set() becomes a
-                            // plain slot write; an initialized proxy keeps its
-                            // slots lazy so they keep forwarding
-                            if crate::builtins::lazy::is_lazy_uninit(o) {
-                                o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
-                            }
-                            return Some(v);
-                        }
+                    self.call_magic(
+                        o,
+                        &s,
+                        name,
+                        GUARD_SET,
+                        vec![Zval::Str(name.clone()), v.clone()],
+                    )?;
+                    // a lazy property reached through __set() becomes a
+                    // plain slot write; an initialized proxy keeps its
+                    // slots lazy so they keep forwarding
+                    if crate::builtins::lazy::is_lazy_uninit(o) {
+                        o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
                     }
+                    return Some(v);
                 }
                 // zend_std_write_property's lazy_init: a declared slot that
                 // still carries IS_PROP_LAZY initializes the object, then the
@@ -1212,9 +1200,7 @@ impl Vm<'_> {
                     && Self::private_slot_in_scope(o, &info, scope)
                     && Self::slot_lazy(o, &info)
                 {
-                    let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
-                        return None;
-                    };
+                    let inst = crate::builtins::lazy::init_lazy(self, o)?;
                     return self.forward_lazy_write(&inst, name, v, scope, strict, true);
                 }
                 if !self.check_write_visibility(&info, &ce, name, scope, o, i)? {
@@ -1271,26 +1257,23 @@ impl Vm<'_> {
                     .as_ref()
                     .and_then(|d| d.find_str_pos(name));
                 if let Some(position) = position {
-                    let mut keep = Vec::new();
-                    keep.push(Keep::obj(o.clone()));
+                    let _keep = Keep::obj(o.clone());
                     return Some(self.assign_to_dynamic_slot(o, position, v));
                 }
-                if let Some(s) = ce.magic.set.clone() {
-                    if !Self::guard_active(o, name, GUARD_SET) {
-                        self.call_magic(
-                            o,
-                            &s,
-                            name,
-                            GUARD_SET,
-                            vec![Zval::Str(name.clone()), v.clone()],
-                        )?;
-                        return Some(v);
-                    }
+                if let Some(s) = ce.magic.set.clone()
+                    && !Self::guard_active(o, name, GUARD_SET)
+                {
+                    self.call_magic(
+                        o,
+                        &s,
+                        name,
+                        GUARD_SET,
+                        vec![Zval::Str(name.clone()), v.clone()],
+                    )?;
+                    return Some(v);
                 }
                 if crate::builtins::lazy::must_init(o) {
-                    let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
-                        return None;
-                    };
+                    let inst = crate::builtins::lazy::init_lazy(self, o)?;
                     let guarded = ce.magic.set.is_some();
                     return self.forward_lazy_write(&inst, name, v, scope, strict, guarded);
                 }
@@ -1305,17 +1288,17 @@ impl Vm<'_> {
             }
             PropLookup::Hooked(info) => self.write_hooked_property(o, &info, name, v, scope),
             PropLookup::Wrong(info) => {
-                if let Some(s) = ce.magic.set.clone() {
-                    if !Self::guard_active(o, name, GUARD_SET) {
-                        self.call_magic(
-                            o,
-                            &s,
-                            name,
-                            GUARD_SET,
-                            vec![Zval::Str(name.clone()), v.clone()],
-                        )?;
-                        return Some(v);
-                    }
+                if let Some(s) = ce.magic.set.clone()
+                    && !Self::guard_active(o, name, GUARD_SET)
+                {
+                    self.call_magic(
+                        o,
+                        &s,
+                        name,
+                        GUARD_SET,
+                        vec![Zval::Str(name.clone()), v.clone()],
+                    )?;
+                    return Some(v);
                 }
                 self.bad_property_access(&info, &ce, name);
                 None
@@ -1612,18 +1595,19 @@ impl Vm<'_> {
                 }
                 // `@virtual` properties have no backing slot: get_property_ptr_ptr
                 // returns NULL and everything goes through read_property
-                if info.is_virtual() && info.hooks[0].is_none() && info.hooks[1].is_none() {
-                    if let Some(cur) =
+                if info.is_virtual()
+                    && info.hooks[0].is_none()
+                    && info.hooks[1].is_none()
+                    && let Some(cur) =
                         crate::builtins::classes::read_property_hook(self, o, name, false)
-                    {
-                        if self.exception.is_some() {
-                            return Loc::Err;
-                        }
-                        if mode == FetchMode::Unset {
-                            return Loc::Stop;
-                        }
-                        return Loc::Temp(cur);
+                {
+                    if self.exception.is_some() {
+                        return Loc::Err;
                     }
+                    if mode == FetchMode::Unset {
+                        return Loc::Stop;
+                    }
+                    return Loc::Temp(cur);
                 }
                 let undef = o.props.borrow()[i].is_undef();
                 if undef {
@@ -2503,32 +2487,26 @@ impl Vm<'_> {
                 !v.is_null()
             };
         }
-        if let Some(is) = ce.magic.isset.clone() {
-            if !Self::guard_active(o, name, GUARD_ISSET) {
-                let r = self.call_magic(o, &is, name, GUARD_ISSET, vec![Zval::Str(name.clone())]);
-                let set = r.is_some_and(|v| self.is_true(&v));
-                if !set {
-                    return check_empty;
+        if let Some(is) = ce.magic.isset.clone()
+            && !Self::guard_active(o, name, GUARD_ISSET)
+        {
+            let r = self.call_magic(o, &is, name, GUARD_ISSET, vec![Zval::Str(name.clone())]);
+            let set = r.is_some_and(|v| self.is_true(&v));
+            if !set {
+                return check_empty;
+            }
+            if check_empty {
+                if let Some(g) = ce.magic.get.clone()
+                    && !Self::guard_active(o, name, GUARD_GET)
+                {
+                    let v = self.call_magic(o, &g, name, GUARD_GET, vec![Zval::Str(name.clone())]);
+                    return !v.is_some_and(|v| self.is_true(&v));
                 }
-                if check_empty {
-                    if let Some(g) = ce.magic.get.clone() {
-                        if !Self::guard_active(o, name, GUARD_GET) {
-                            let v = self.call_magic(
-                                o,
-                                &g,
-                                name,
-                                GUARD_GET,
-                                vec![Zval::Str(name.clone())],
-                            );
-                            return !v.is_some_and(|v| self.is_true(&v));
-                        }
-                    }
-                    // no __get: the result stays uninitialized, so empty()
-                    // sees an empty value (zend_object_handlers.c:928)
-                    return true;
-                }
+                // no __get: the result stays uninitialized, so empty()
+                // sees an empty value (zend_object_handlers.c:928)
                 return true;
             }
+            return true;
         }
         if crate::builtins::lazy::must_init(o) {
             let set_guard = Self::guard_active(o, name, GUARD_ISSET);
@@ -2599,19 +2577,13 @@ impl Vm<'_> {
                 if undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0 {
                     o.slot_flags.borrow_mut()[i] &= !crate::object::SLOT_LAZY;
                 }
-                if undef && o.slot_flags.borrow()[i] & SLOT_UNSET != 0 {
-                    if let Some(u) = ce.magic.unset.clone() {
-                        if !Self::guard_active(o, name, GUARD_UNSET) {
-                            self.call_magic(
-                                o,
-                                &u,
-                                name,
-                                GUARD_UNSET,
-                                vec![Zval::Str(name.clone())],
-                            );
-                            return;
-                        }
-                    }
+                if undef
+                    && o.slot_flags.borrow()[i] & SLOT_UNSET != 0
+                    && let Some(u) = ce.magic.unset.clone()
+                    && !Self::guard_active(o, name, GUARD_UNSET)
+                {
+                    self.call_magic(o, &u, name, GUARD_UNSET, vec![Zval::Str(name.clone())]);
+                    return;
                 }
                 if undef && crate::builtins::lazy::must_init(o) && Self::slot_lazy(o, &info) {
                     let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
@@ -2671,11 +2643,11 @@ impl Vm<'_> {
                     drop(removed);
                     return;
                 }
-                if let Some(u) = ce.magic.unset.clone() {
-                    if !Self::guard_active(o, name, GUARD_UNSET) {
-                        self.call_magic(o, &u, name, GUARD_UNSET, vec![Zval::Str(name.clone())]);
-                        return;
-                    }
+                if let Some(u) = ce.magic.unset.clone()
+                    && !Self::guard_active(o, name, GUARD_UNSET)
+                {
+                    self.call_magic(o, &u, name, GUARD_UNSET, vec![Zval::Str(name.clone())]);
+                    return;
                 }
                 if crate::builtins::lazy::must_init(o) {
                     let guard = Self::guard_active(o, name, GUARD_UNSET);
@@ -2701,11 +2673,11 @@ impl Vm<'_> {
                 ));
             }
             PropLookup::Wrong(info) => {
-                if let Some(u) = ce.magic.unset.clone() {
-                    if !Self::guard_active(o, name, GUARD_UNSET) {
-                        self.call_magic(o, &u, name, GUARD_UNSET, vec![Zval::Str(name.clone())]);
-                        return;
-                    }
+                if let Some(u) = ce.magic.unset.clone()
+                    && !Self::guard_active(o, name, GUARD_UNSET)
+                {
+                    self.call_magic(o, &u, name, GUARD_UNSET, vec![Zval::Str(name.clone())]);
+                    return;
                 }
                 self.bad_property_access(&info, &ce, name);
             }
@@ -2812,9 +2784,7 @@ impl Vm<'_> {
                 // zend_std_write_property's lazy_init: a lazy backing slot
                 // initializes the object before the (simple) write
                 if !info.is_virtual() && Self::must_init_slot(o, Some(info)) {
-                    let Some(inst) = crate::builtins::lazy::init_lazy(self, o) else {
-                        return None;
-                    };
+                    let inst = crate::builtins::lazy::init_lazy(self, o)?;
                     return self.write_property_scoped(&inst, name, v, scope, false);
                 }
                 if info.is_virtual() && info.hooks[1].is_none() {
@@ -3113,14 +3083,13 @@ impl Vm<'_> {
                 if f.flags & acc::CHANGED != 0 && !late_static {
                     // the calling scope's own private method wins over the
                     // inherited prototype (`zend_get_parent_private_method`)
-                    if let Some(s) = scope {
-                        if obj_ce.instance_of(s) {
-                            if let Some(pf) = s.methods.get(lc) {
-                                if pf.flags & acc::PRIVATE != 0 && pf.scope == Some(s.id) {
-                                    return self.check_abstract(pf.clone());
-                                }
-                            }
-                        }
+                    if let Some(s) = scope
+                        && obj_ce.instance_of(s)
+                        && let Some(pf) = s.methods.get(lc)
+                        && pf.flags & acc::PRIVATE != 0
+                        && pf.scope == Some(s.id)
+                    {
+                        return self.check_abstract(pf.clone());
                     }
                     if f.flags & acc::PUBLIC != 0 {
                         return self.check_abstract(f);
@@ -3162,12 +3131,11 @@ impl Vm<'_> {
         let mut best = ce.clone();
         let mut c = ce.parent.clone();
         while let Some(p) = c {
-            if let Some(m) = p.methods.get(lc) {
-                if m.flags & acc::PRIVATE == 0 {
-                    if let Some(s) = m.scope {
-                        best = crate::class::class_by_id(s);
-                    }
-                }
+            if let Some(m) = p.methods.get(lc)
+                && m.flags & acc::PRIVATE == 0
+                && let Some(s) = m.scope
+            {
+                best = crate::class::class_by_id(s);
             }
             c = p.parent.clone();
         }
@@ -3372,26 +3340,26 @@ impl Vm<'_> {
             *n.dyn_props.borrow_mut() = o.dyn_props.borrow().clone();
             return Some(n);
         }
-        if let Some(c) = ce.magic.clone.clone() {
-            if c.flags & (acc::PRIVATE | acc::PROTECTED) != 0 {
-                let scope = scope.cloned();
-                let ok = if c.flags & acc::PRIVATE != 0 {
-                    scope.as_ref().map(|s| s.id) == c.scope
-                } else {
-                    method_root_class(&c).is_some_and(|r| check_protected(&r, scope.as_ref()))
+        if let Some(c) = ce.magic.clone.clone()
+            && c.flags & (acc::PRIVATE | acc::PROTECTED) != 0
+        {
+            let scope = scope.cloned();
+            let ok = if c.flags & acc::PRIVATE != 0 {
+                scope.as_ref().map(|s| s.id) == c.scope
+            } else {
+                method_root_class(&c).is_some_and(|r| check_protected(&r, scope.as_ref()))
+            };
+            if !ok {
+                let from = match &scope {
+                    Some(s) => format!("scope {}", s.name.c_str()),
+                    None => "global scope".into(),
                 };
-                if !ok {
-                    let from = match &scope {
-                        Some(s) => format!("scope {}", s.name.c_str()),
-                        None => "global scope".into(),
-                    };
-                    self.plain_error(format!(
-                        "Call to {} method {}::__clone() from {from}",
-                        visibility_str(c.flags),
-                        ce.name.c_str()
-                    ));
-                    return None;
-                }
+                self.plain_error(format!(
+                    "Call to {} method {}::__clone() from {from}",
+                    visibility_str(c.flags),
+                    ce.name.c_str()
+                ));
+                return None;
             }
         }
         let lazy = crate::builtins::lazy::is_lazy(o);
@@ -3728,10 +3696,11 @@ impl Vm<'_> {
                     Some(0) => ZStr::from_slice(unmangle(name.as_bytes()).1),
                     _ => name.clone(),
                 };
-                if let Some(child) = ce.props.get(&unmangled) {
-                    if child.flags & acc::PUBLIC != 0 && info.flags & acc::PROTECTED != 0 {
-                        name = unmangled;
-                    }
+                if let Some(child) = ce.props.get(&unmangled)
+                    && child.flags & acc::PUBLIC != 0
+                    && info.flags & acc::PROTECTED != 0
+                {
+                    name = unmangled;
                 }
                 let val = if info.has_hooks() {
                     if info.is_virtual() {
@@ -3740,7 +3709,7 @@ impl Vm<'_> {
                             continue;
                         }
                         let n = info.name.clone();
-                        let v = self.read_hooked_property(o, &info, &n, true);
+                        let v = self.read_hooked_property(o, info, &n, true);
                         if self.exception.is_some() {
                             continue;
                         }
@@ -3751,7 +3720,7 @@ impl Vm<'_> {
                             continue;
                         }
                         let n = info.name.clone();
-                        let r = self.read_hooked_property(o, &info, &n, true);
+                        let r = self.read_hooked_property(o, info, &n, true);
                         if self.exception.is_some() {
                             continue;
                         }
@@ -3795,10 +3764,11 @@ impl Vm<'_> {
     /// `for_debug` selects `ZEND_PROP_PURPOSE_DEBUG`, which does not
     /// initialize a lazy object; every other purpose does.
     pub fn object_std_props(&mut self, o: &ZObj, for_debug: bool) -> ZArray {
-        if crate::builtins::lazy::must_init(o) && !for_debug {
-            if let Some(inst) = crate::builtins::lazy::init_lazy(self, o) {
-                return self.object_std_props(&inst, for_debug);
-            }
+        if crate::builtins::lazy::must_init(o)
+            && !for_debug
+            && let Some(inst) = crate::builtins::lazy::init_lazy(self, o)
+        {
+            return self.object_std_props(&inst, for_debug);
         }
         let ce = o.ce().clone();
         let mut entries = Vec::new();
@@ -3973,15 +3943,15 @@ pub fn mangle_prop_name(info: &PropInfo) -> ZStr {
 
 /// Split a mangled name into (class or "*", name).
 pub fn unmangle(name: &[u8]) -> (Option<&[u8]>, &[u8]) {
-    if name.first() == Some(&0) {
-        if let Some(p) = name[1..].iter().position(|&c| c == 0) {
-            let class = &name[1..1 + p];
-            let rem = &name[2 + p..];
-            if let Some(q) = rem.iter().position(|&c| c == 0) {
-                return (Some(class), &rem[q + 1..]);
-            }
-            return (Some(class), rem);
+    if name.first() == Some(&0)
+        && let Some(p) = name[1..].iter().position(|&c| c == 0)
+    {
+        let class = &name[1..1 + p];
+        let rem = &name[2 + p..];
+        if let Some(q) = rem.iter().position(|&c| c == 0) {
+            return (Some(class), &rem[q + 1..]);
         }
+        return (Some(class), rem);
     }
     (None, name)
 }

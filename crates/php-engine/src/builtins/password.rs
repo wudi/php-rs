@@ -294,7 +294,7 @@ fn argon2_hash(
         return None;
     }
     let len = encoded.iter().position(|&c| c == 0).unwrap_or(enc_len);
-    Some(encoded[..len].iter().map(|&c| c as u8).collect())
+    Some(encoded[..len].iter().map(|&c| c.to_ne_bytes()[0]).collect())
 }
 
 #[cfg(not(feature = "password-argon2"))]

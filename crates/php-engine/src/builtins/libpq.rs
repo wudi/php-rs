@@ -248,7 +248,7 @@ pub const BYTEAOID: c_uint = 17;
 // ---- text helpers -------------------------------------------------------------
 
 /// Bytes of a C string, empty for NULL (`PQerrorMessage` tolerates NULL).
-pub fn cstr(p: *const c_char) -> Vec<u8> {
+pub(crate) fn cstr(p: *const c_char) -> Vec<u8> {
     if p.is_null() {
         Vec::new()
     } else {
@@ -279,7 +279,7 @@ pub fn trim_message(msg: &[u8]) -> Vec<u8> {
 }
 
 /// `PQerrorMessage(conn)` trimmed for a warning. A NULL connection reports "".
-pub fn conn_error(conn: *mut PGconn) -> Vec<u8> {
+pub(crate) fn conn_error(conn: *mut PGconn) -> Vec<u8> {
     if conn.is_null() {
         return Vec::new();
     }

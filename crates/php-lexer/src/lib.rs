@@ -898,10 +898,9 @@ impl<'a> Lexer<'a> {
         let c = self.src[start];
         if c == b'$' && is_label_start(self.at(start + 1)) {
             let end = self.scan_label(start + 1);
-            if self.at(end) == b'-' && self.at(end + 1) == b'>' && is_label_start(self.at(end + 2))
+            if (self.starts_with(end, b"->") && is_label_start(self.at(end + 2)))
+                || (self.starts_with(end, b"?->") && is_label_start(self.at(end + 3)))
             {
-                self.push_state(State::LookingForProperty);
-            } else if self.starts_with(end, b"?->") && is_label_start(self.at(end + 3)) {
                 self.push_state(State::LookingForProperty);
             } else if self.at(end) == b'[' {
                 self.push_state(State::VarOffset);
@@ -1138,10 +1137,8 @@ impl<'a> Lexer<'a> {
     /// Scan a heredoc/nowdoc body chunk. The returned span includes the newline
     /// before the closing label, as PHP's tokenizer does.
     fn lex_doc_body(&mut self, start: usize, interpolate: bool) -> Option<(TokenKind, usize)> {
-        if interpolate {
-            if let Some(r) = self.interpolation(start) {
-                return Some(r);
-            }
+        if interpolate && let Some(r) = self.interpolation(start) {
+            return Some(r);
         }
         let mut p = start;
         while p < self.src.len() {
@@ -1172,10 +1169,13 @@ impl<'a> Lexer<'a> {
                     p -= 1;
                     break;
                 }
-                b'\\' if interpolate => {
-                    if p < self.src.len() && self.src[p] != b'\n' && self.src[p] != b'\r' {
-                        p += 1;
-                    }
+                b'\\'
+                    if interpolate
+                        && p < self.src.len()
+                        && self.src[p] != b'\n'
+                        && self.src[p] != b'\r' =>
+                {
+                    p += 1;
                 }
                 _ => {}
             }

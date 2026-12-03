@@ -474,10 +474,10 @@ impl<'a> Checker<'a> {
                     }
                     if c.name_span != Span::default() {
                         self.note(c.name_span, Some(c.span), "catch var name_span");
-                        if let Some(v) = &c.var {
-                            if self.slice(c.name_span) != [b"$".as_slice(), v].concat() {
-                                self.fail("catch var name_span mismatch");
-                            }
+                        if let Some(v) = &c.var
+                            && self.slice(c.name_span) != [b"$".as_slice(), v].concat()
+                        {
+                            self.fail("catch var name_span mismatch");
                         }
                     }
                     self.stmts(&c.body, Some(c.span));

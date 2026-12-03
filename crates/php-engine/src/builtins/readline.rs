@@ -505,19 +505,20 @@ pub fn cli_shell_run(vm: &mut Vm) -> i32 {
         if code.is_empty() && line.is_empty() {
             continue;
         }
-        if line.first() == Some(&b'#') && line.get(1) != Some(&b'[') {
-            if let Some(eq) = line[1..].iter().position(|&b| b == b'=') {
-                let name = &line[1..1 + eq];
-                let value = &line[1 + eq + 1..];
-                let mut args = CallArgs::from([
-                    Zval::Str(ZStr::from_slice(name)),
-                    Zval::Str(ZStr::from_slice(value)),
-                ]);
-                crate::builtins::errfuncs::ini_set_impl(vm, &mut args, false);
-                history_add(&line);
-                prompt = get_prompt(vm, "php", '>');
-                continue;
-            }
+        if line.first() == Some(&b'#')
+            && line.get(1) != Some(&b'[')
+            && let Some(eq) = line[1..].iter().position(|&b| b == b'=')
+        {
+            let name = &line[1..1 + eq];
+            let value = &line[1 + eq + 1..];
+            let mut args = CallArgs::from([
+                Zval::Str(ZStr::from_slice(name)),
+                Zval::Str(ZStr::from_slice(value)),
+            ]);
+            crate::builtins::errfuncs::ini_set_impl(vm, &mut args, false);
+            history_add(&line);
+            prompt = get_prompt(vm, "php", '>');
+            continue;
         }
         code.extend_from_slice(&line);
         code.push(b'\n');
@@ -683,10 +684,10 @@ fn path_arg(a: &mut CallArgs) -> Option<Vec<u8>> {
 
 fn readline_read_history(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let path = path_arg(a);
-    if let Some(p) = &path {
-        if crate::builtins::fs::check_open_basedir(vm, p) {
-            return Zval::Bool(false);
-        }
+    if let Some(p) = &path
+        && crate::builtins::fs::check_open_basedir(vm, p)
+    {
+        return Zval::Bool(false);
     }
     let c = path.as_ref().map(|p| cstr(p));
     let ptr = c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
@@ -696,10 +697,10 @@ fn readline_read_history(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 
 fn readline_write_history(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let path = path_arg(a);
-    if let Some(p) = &path {
-        if crate::builtins::fs::check_open_basedir(vm, p) {
-            return Zval::Bool(false);
-        }
+    if let Some(p) = &path
+        && crate::builtins::fs::check_open_basedir(vm, p)
+    {
+        return Zval::Bool(false);
     }
     let c = path.as_ref().map(|p| cstr(p));
     let ptr = c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());

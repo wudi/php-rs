@@ -266,9 +266,7 @@ fn syslog_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         };
     };
     for &c in &message {
-        if (0x20..=0x7e).contains(&c) {
-            sbuf.push(c);
-        } else if c >= 0x80 && !ascii {
+        if (0x20..=0x7e).contains(&c) || (c >= 0x80 && !ascii) {
             sbuf.push(c);
         } else if c == b'\n' {
             flush(&sbuf);
@@ -533,7 +531,7 @@ fn host_byname(name: &[u8]) -> Option<Vec<u8>> {
     if p.is_null() {
         return None;
     }
-    let a = unsafe { [*p as u8, *p.add(1) as u8, *p.add(2) as u8, *p.add(3) as u8] };
+    let a = unsafe { *p.cast::<[u8; 4]>() };
     ntop(libc::AF_INET, &a).map(|s| s.into_bytes())
 }
 
@@ -574,7 +572,7 @@ fn gethostbynamel(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if p.is_null() {
             break;
         }
-        let b = unsafe { [*p as u8, *p.add(1) as u8, *p.add(2) as u8, *p.add(3) as u8] };
+        let b = unsafe { *p.cast::<[u8; 4]>() };
         if let Some(ip) = ntop(libc::AF_INET, &b) {
             a.push(Zval::Str(ZStr::from(ip.as_str())));
         } else {
@@ -1324,14 +1322,12 @@ fn dns_get_mx(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         r.set(Zval::arr(arr));
     }
-    if has_weights {
-        if let Some(Zval::Ref(r)) = args.get(2).as_deref() {
-            let mut arr = ZArray::new();
-            for w in &weights {
-                arr.push(Zval::Long(*w));
-            }
-            r.set(Zval::arr(arr));
+    if has_weights && let Some(Zval::Ref(r)) = args.get(2).as_deref() {
+        let mut arr = ZArray::new();
+        for w in &weights {
+            arr.push(Zval::Long(*w));
         }
+        r.set(Zval::arr(arr));
     }
     Zval::Bool(!hosts.is_empty())
 }
@@ -1504,11 +1500,11 @@ fn setcookie_impl(vm: &mut Vm, args: &mut CallArgs, is_raw: bool) -> Zval {
     if httponly {
         buf.extend_from_slice(b"; HttpOnly");
     }
-    if let Some(s) = &samesite {
-        if !s.is_empty() {
-            buf.extend_from_slice(b"; SameSite=");
-            buf.extend_from_slice(s);
-        }
+    if let Some(s) = &samesite
+        && !s.is_empty()
+    {
+        buf.extend_from_slice(b"; SameSite=");
+        buf.extend_from_slice(s);
     }
     if partitioned {
         buf.extend_from_slice(b"; Partitioned");

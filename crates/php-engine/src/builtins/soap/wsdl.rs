@@ -622,15 +622,15 @@ impl RpcTypes {
             SoapValue::Struct(Vec::new())
         } else if kind == "anyType" {
             return Ok(value);
-        } else if {
-            let local = local_kind(kind);
-            local == "boolean" || is_binary_kind(local) || simple::is_date_kind(local)
-        } {
-            // Field wire_type may be a Clark name; encode_primitive matches local
-            // XSD names (gh15711 base64Binary / hexBinary).
-            simple::encode_primitive(local_kind(kind), value)?
         } else {
-            literal_scalar(Some(local_kind(kind)), value)
+            let local = local_kind(kind);
+            if local == "boolean" || is_binary_kind(local) || simple::is_date_kind(local) {
+                // Field wire_type may be a Clark name; encode_primitive matches local
+                // XSD names (gh15711 base64Binary / hexBinary).
+                simple::encode_primitive(local, value)?
+            } else {
+                literal_scalar(Some(local), value)
+            }
         };
         Ok(SoapValue::Typed(
             wire.to_owned(),
@@ -862,10 +862,14 @@ fn attribute_scalar(kind: Option<&str>, value: SoapValue) -> SoapValue {
     }
 }
 
+type DocumentPart<'a> = (Option<&'a str>, &'a str, SoapValue);
+
+type EncodedAttributes = (Vec<(String, String)>, Vec<String>);
+
 fn encode_attributes(
     profile: Option<&Profile>,
     value: &SoapValue,
-) -> Result<(Vec<(String, String)>, Vec<String>), String> {
+) -> Result<EncodedAttributes, String> {
     let (Some(profile), SoapValue::Struct(values)) = (profile, value) else {
         return Ok((Vec::new(), Vec::new()));
     };
@@ -1147,7 +1151,7 @@ impl Part {
         )
     }
 
-    fn from_document(
+    fn decode_document(
         &self,
         value: SoapValue,
         single_element_arrays: bool,
@@ -1499,8 +1503,7 @@ impl RpcTypes {
                                 "anyType" | "ur-type"
                             )
                         };
-                        kind.is_some_and(any)
-                            || (kind.is_none() && wire_type.is_none_or(|kind| any(kind)))
+                        kind.is_some_and(any) || (kind.is_none() && wire_type.is_none_or(any))
                     } =>
             {
                 let fields = self.fields.get(&explicit).map_or(&[][..], Vec::as_slice);
@@ -1844,7 +1847,7 @@ impl Body {
                 if !self.encoded
                     && let Some(part) = part.filter(|part| part.rpc_type.is_some())
                 {
-                    return Ok((name, part.from_document(value, single_element_arrays)?));
+                    return Ok((name, part.decode_document(value, single_element_arrays)?));
                 }
                 let value = match part
                     .and_then(|part| part.rpc_type.as_deref().map(|kind| (part, kind)))
@@ -1915,10 +1918,7 @@ impl Body {
         )?)
     }
 
-    pub fn document_parts(
-        &self,
-        value: SoapValue,
-    ) -> Result<Vec<(Option<&str>, &str, SoapValue)>, String> {
+    pub fn document_parts(&self, value: SoapValue) -> Result<Vec<DocumentPart<'_>>, String> {
         let values = match self.parts.as_slice() {
             [] => Vec::new(),
             [part] => vec![(part, value)],
@@ -1959,7 +1959,7 @@ impl Body {
                 });
                 let index = exact.or_else(|| entries.iter().position(|entry| entry.name == name));
                 let value = index.map_or(Ok(SoapValue::Null), |index| {
-                    part.from_document(entries.remove(index).value, single_element_arrays)
+                    part.decode_document(entries.remove(index).value, single_element_arrays)
                 })?;
                 Ok((part.name.clone(), value))
             })
@@ -1988,7 +1988,7 @@ impl Body {
                         .iter()
                         .position(|entry| entry.name == part.name)
                         .map_or(Ok(SoapValue::Null), |index| {
-                            part.from_document(entries.remove(index).value, single_element_arrays)
+                            part.decode_document(entries.remove(index).value, single_element_arrays)
                         })
                 })
                 .collect();
@@ -1996,7 +1996,7 @@ impl Body {
         self.parts
             .iter()
             .zip(entries)
-            .map(|(part, entry)| part.from_document(entry.value, single_element_arrays))
+            .map(|(part, entry)| part.decode_document(entry.value, single_element_arrays))
             .collect()
     }
 }
@@ -2057,7 +2057,7 @@ impl HeaderBinding {
                 .rpc_types
                 .decode(kind, value, single_element_arrays)
         } else {
-            self.part.from_document(value, single_element_arrays)
+            self.part.decode_document(value, single_element_arrays)
         }
     }
 }

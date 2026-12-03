@@ -129,8 +129,7 @@ fn is_text_unit(unit: u32) -> bool {
 fn decode_utf16(bytes: &[u8], big_endian: bool, decoded: &mut Decoded<'_>) -> bool {
     decoded.len = 0;
     let mut high_surrogate: Option<u32> = None;
-    for pair in bytes.chunks_exact(2) {
-        let pair = [pair[0], pair[1]];
+    for &pair in bytes.as_chunks::<2>().0 {
         let unit = u32::from(if big_endian {
             u16::from_be_bytes(pair)
         } else {
@@ -160,8 +159,7 @@ fn decode_utf16(bytes: &[u8], big_endian: bool, decoded: &mut Decoded<'_>) -> bo
 
 fn decode_utf32(bytes: &[u8], big_endian: bool, decoded: &mut Decoded<'_>) -> bool {
     decoded.len = 0;
-    for word in bytes.chunks_exact(4) {
-        let word = [word[0], word[1], word[2], word[3]];
+    for &word in bytes.as_chunks::<4>().0 {
         let unit = if big_endian {
             u32::from_be_bytes(word)
         } else {

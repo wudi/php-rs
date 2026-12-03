@@ -215,6 +215,10 @@ fn filter_sources(manifest: &Value) -> Result<Vec<FilterSource<'_>>> {
     Ok(sources)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Repository loading shares explicit client, cache and filter context"
+)]
 pub(super) fn load<'a>(
     root: &Path,
     source: &[u8],
@@ -732,6 +736,10 @@ fn composer_indexes<'a>(
         .chain((!packagist_overridden).then_some((repository_config::PACKAGIST_URL, &Value::Null)))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Repository loading shares explicit client, cache and filter context"
+)]
 pub(super) fn fetch_audit(
     root: &Path,
     source: &[u8],
@@ -805,6 +813,10 @@ fn requirements(package: &Value, section: &str) -> impl Iterator<Item = (String,
         })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Repository loading shares explicit client, cache and filter context"
+)]
 fn load_reachable(
     client: &Client,
     repositories: &mut [Repository<'_>],
@@ -921,11 +933,12 @@ fn load_reachable(
                         &meta_progress,
                     )?)
                 {
-                    if lazy.advisories && !dev {
-                        if let Some(entries) = response["security-advisories"].as_array() {
-                            advisories.add(name, entries, policy)?;
-                            covered.insert((repository_id, name.clone()));
-                        }
+                    if lazy.advisories
+                        && !dev
+                        && let Some(entries) = response["security-advisories"].as_array()
+                    {
+                        advisories.add(name, entries, policy)?;
+                        covered.insert((repository_id, name.clone()));
                     }
                     if !dev && let Some(filter) = &repo.filter {
                         filter.add_records(&response, Some(name), &[], policy, advisories)?;
@@ -1430,7 +1443,7 @@ impl Client {
                 .as_str()
                 .map(|file| root.join(file)),
             offline: env::var_os("COMPOSER_DISABLE_NETWORK")
-                .is_some_and(|value| value != "" && value != "0"),
+                .is_some_and(|value| !value.is_empty() && value != "0"),
             concurrency: env::var("COMPOSER_MAX_PARALLEL_HTTP")
                 .ok()
                 .and_then(|value| value.parse::<i32>().ok())
@@ -1627,6 +1640,10 @@ impl Client {
         Ok(names)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Repository loading shares explicit client, cache and filter context"
+    )]
     fn audit_repository(
         &self,
         project: &Path,

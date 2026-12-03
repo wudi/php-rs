@@ -722,7 +722,7 @@ pub fn path_check(path: &[u8]) -> Result<usize, &'static str> {
         }
         // UTF8: every byte of a well-formed sequence is skipped; the scanner
         // treats a lone 0x1A-0x7F byte as valid, and anything else is illegal
-        if c >= 0x1A && c <= 0x7F {
+        if (0x1A..=0x7F).contains(&c) {
             i += 1;
             continue;
         }
@@ -778,11 +778,7 @@ pub fn path_is_magic_phar(path: &[u8]) -> bool {
     if !p.starts_with(b".phar") {
         return false;
     }
-    match p.get(5) {
-        None => true,
-        Some(b'/') | Some(b'\\') => true,
-        _ => false,
-    }
+    matches!(p.get(5), None | Some(b'/') | Some(b'\\'))
 }
 
 // ---- signatures ---------------------------------------------------------------------------

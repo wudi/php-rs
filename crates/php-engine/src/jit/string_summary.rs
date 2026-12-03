@@ -15,10 +15,7 @@ fn encode_parts(len: usize, first: u8, owner: usize) -> Option<i64> {
     if len > LENGTH_MASK || owner == 0 || owner > MAX_OWNERS {
         return None;
     }
-    Some(
-        (((owner as u64) << OWNER_SHIFT) | ((len as u64) << LENGTH_SHIFT) | u64::from(first))
-            as i64,
-    )
+    Some((((owner as u64) << OWNER_SHIFT) | (len << LENGTH_SHIFT) | u64::from(first)) as i64)
 }
 pub(super) fn owner(word: i64) -> Option<usize> {
     let owner = (word as u64 >> OWNER_SHIFT) as usize;

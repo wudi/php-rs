@@ -172,12 +172,12 @@ impl Vm<'_> {
             return;
         };
         let mut f = self.find_function(&name);
-        if f.is_none() && op.code == Opcode::InitNsFcallByName {
-            if let Operand::Const(j) = op.op1 {
-                if let Zval::Str(fb) = self.lit(fi, j) {
-                    f = self.find_function(&fb);
-                }
-            }
+        if f.is_none()
+            && op.code == Opcode::InitNsFcallByName
+            && let Operand::Const(j) = op.op1
+            && let Zval::Str(fb) = self.lit(fi, j)
+        {
+            f = self.find_function(&fb);
         }
         match f {
             Some(f) => {
@@ -513,9 +513,7 @@ impl Vm<'_> {
                 if self.exception.is_some() {
                     return None;
                 }
-                if let Some((inner, f, magic)) =
-                    crate::builtins::spl_iterators::forward(self, o, name)
-                {
+                if let Some((inner, f, magic)) = crate::builtins::spl_iterators::forward(o, name) {
                     let mut c = Call::new(f);
                     if magic {
                         c.magic_name = Some(Self::trampoline_name(name));
@@ -664,15 +662,16 @@ impl Vm<'_> {
     ) -> Option<Call> {
         // get_static_method_fallback: the top-most __call() of the current
         // object wins over the named class's __call()
-        if let Some(t) = this {
-            if t.ce().magic.call.is_some() && t.ce().instance_of(ce) {
-                let callf = t.ce().magic.call.clone().unwrap();
-                let mut c = Call::new(callf);
-                c.this = Some(t.clone());
-                c.called_scope = Some(t.ce().clone());
-                c.magic_name = Some(Self::trampoline_name(name));
-                return Some(c);
-            }
+        if let Some(t) = this
+            && t.ce().magic.call.is_some()
+            && t.ce().instance_of(ce)
+        {
+            let callf = t.ce().magic.call.clone().unwrap();
+            let mut c = Call::new(callf);
+            c.this = Some(t.clone());
+            c.called_scope = Some(t.ce().clone());
+            c.magic_name = Some(Self::trampoline_name(name));
+            return Some(c);
         }
         if let Some(cs) = ce.magic.callstatic.clone() {
             // the check that names the trait runs on whatever fbc the fallback
@@ -829,10 +828,10 @@ impl Vm<'_> {
         };
         // parent::/self::/static:: forward the late static binding scope
         if c.func.is_static() && matches!(op.op1, Operand::Unused) && kind != fetch_class::STATIC {
-            if let Some(cs) = self.frames[fi].called_scope.clone() {
-                if cs.instance_of(&ce) {
-                    c.called_scope = Some(cs);
-                }
+            if let Some(cs) = self.frames[fi].called_scope.clone()
+                && cs.instance_of(&ce)
+            {
+                c.called_scope = Some(cs);
             }
         } else if c.func.is_static()
             && matches!(op.op1, Operand::Unused)
@@ -1301,10 +1300,7 @@ impl Vm<'_> {
                 ));
                 Zval::Ref(ZRef::new(v))
             } else if by_ref {
-                match v {
-                    Zval::Ref(r) => Zval::Ref(r),
-                    v => v,
-                }
+                v
             } else if call.magic_name.is_some() {
                 // the trampoline collects the caller's slots unchanged
                 // (`zend_copy_parameters_array`), references included
@@ -1617,12 +1613,11 @@ impl Vm<'_> {
                     return None;
                 }
                 #[cfg(feature = "jit")]
-                if self.jit_enabled {
-                    if let Some(outcome) =
+                if self.jit_enabled
+                    && let Some(outcome) =
                         self.try_jit_function(fi, ret, unused, nested, &func, oa, &mut call)
-                    {
-                        return outcome;
-                    }
+                {
+                    return outcome;
                 }
                 let oa = oa.clone();
                 let nparams = func.num_params();
@@ -1830,10 +1825,10 @@ impl Vm<'_> {
                 }
                 // an internal constructor that threw releases the object held
                 // only by the caller's NEW temp
-                if self.exception.is_some() {
-                    if let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this.clone()) {
-                        self.release_failed_ctor(&o, fi);
-                    }
+                if self.exception.is_some()
+                    && let Some(o) = self.frames.get(idx).and_then(|f| f.ctor_this.clone())
+                {
+                    self.release_failed_ctor(&o, fi);
                 }
                 // `ZEND_VM_FCALL_INTERRUPT_CHECK` after the internal call
                 // returns (and after every user-function call completes).
@@ -2181,8 +2176,8 @@ impl Vm<'_> {
         // beyond args.len() must be filled too (zend_vm callers of
         // ZEND_INIT_FUNC with defaults; addFromString's FL_OVERWRITE hid this
         // as ER_EXISTS before). invoke/invokeArgs parse their own args.
-        for i in n..(if own_zpp { n } else { nparams }) {
-            let p = &func.params[i];
+        let defaults_end = if own_zpp { n } else { nparams };
+        for (i, p) in func.params.iter().enumerate().take(defaults_end).skip(n) {
             match &p.default {
                 // the `= UNKNOWN` cvalue sentinel is not a real default:
                 // the arg stays absent and the body reads it as not passed
@@ -2190,7 +2185,8 @@ impl Vm<'_> {
                 // params must not be filled either — a pushed default would
                 // shift the vec and turn has_arg(args, i) true for the
                 // sentinel slot.
-                Some(d) if matches!(d, crate::constexpr::CExpr::Const { name, .. } if name.as_bytes() == b"UNKNOWN") =>
+                Some(crate::constexpr::CExpr::Const { name, .. })
+                    if name.as_bytes() == b"UNKNOWN" =>
                 {
                     break;
                 }
@@ -2221,9 +2217,8 @@ impl Vm<'_> {
                 }
             }
         }
-        for i in 0..n.min(nparams) {
+        for (i, p) in func.params.iter().enumerate().take(n.min(nparams)) {
             if !self.frames[idx].args.is_defined(i) {
-                let p = &func.params[i];
                 if crate::builtins::zpp_unknown_default(p) {
                     self.throw_error(
                         "ArgumentCountError",
@@ -2301,13 +2296,13 @@ impl Vm<'_> {
                 continue;
             }
             // ZPP's NUL check runs after the coercion, before the native body
-            if bundled && crate::builtins::zpp_path_arg(func, i + 1) {
-                if let Zval::Str(s) = self.frames[idx].args.deref_value(i).unwrap() {
-                    if s.as_bytes().contains(&0) {
-                        self.arg_value_error(i + 1, "must not contain any null bytes");
-                        return false;
-                    }
-                }
+            if bundled
+                && crate::builtins::zpp_path_arg(func, i + 1)
+                && let Zval::Str(s) = self.frames[idx].args.deref_value(i).unwrap()
+                && s.as_bytes().contains(&0)
+            {
+                self.arg_value_error(i + 1, "must not contain any null bytes");
+                return false;
             }
             // per-arg ZPP overrides (strtr's frameless forms, the raw-"zz"
             // hash_equals): the native side declares them, vm only applies
@@ -2344,12 +2339,12 @@ impl Vm<'_> {
             };
             match self.coerce_arg(checked, t, strict, true, func, i + 1, declared) {
                 Some(nv) if declared_native_ref => {
-                    if let Zval::Ref(reference) = &v {
-                        if !matches!(nv, Zval::Ref(_)) {
-                            let replacement = Self::recv_replacement(&reference.borrow(), nv);
-                            if let Some(replacement) = replacement {
-                                reference.set(replacement);
-                            }
+                    if let Zval::Ref(reference) = &v
+                        && !matches!(nv, Zval::Ref(_))
+                    {
+                        let replacement = Self::recv_replacement(&reference.borrow(), nv);
+                        if let Some(replacement) = replacement {
+                            reference.set(replacement);
                         }
                     }
                 }
@@ -2447,10 +2442,10 @@ impl Vm<'_> {
                         }
                     };
                     self.frames[fi].slots[i] = v;
-                    if !matches!(op.op2, Operand::Const(_)) {
-                        if let Some(t) = func.params[i].ty.clone() {
-                            self.verify_recv(fi, &func, i, &t, false);
-                        }
+                    if !matches!(op.op2, Operand::Const(_))
+                        && let Some(t) = func.params[i].ty.clone()
+                    {
+                        self.verify_recv(fi, &func, i, &t, false);
                     }
                 } else if let Some(t) = func.params[i].ty.clone() {
                     self.verify_recv(fi, &func, i, &t, strict_caller);
@@ -2679,12 +2674,12 @@ impl Vm<'_> {
         self.frames.truncate(fi);
         if flags & fflags::NESTED != 0 {
             self.nested_ret = v;
-        } else if flags & fflags::CTOR == 0 {
-            if let Some(caller) = self.frames.last_mut() {
-                match ret {
-                    Operand::Tmp(i) | Operand::Cv(i) => caller.slots[i as usize] = v,
-                    _ => {}
-                }
+        } else if flags & fflags::CTOR == 0
+            && let Some(caller) = self.frames.last_mut()
+        {
+            match ret {
+                Operand::Tmp(i) | Operand::Cv(i) => caller.slots[i as usize] = v,
+                _ => {}
             }
         }
         check_dtors(self);
@@ -3283,7 +3278,7 @@ impl Vm<'_> {
                 Some(o) => {
                     crate::builtins::classes::get_method_hook(self, o, &ZStr::from_slice(m))
                         .is_some()
-                        || crate::builtins::spl_iterators::forward(self, o, m).is_some()
+                        || crate::builtins::spl_iterators::forward(o, m).is_some()
                         || ce.magic.call.is_some()
                 }
                 // `get_static_method_fallback`: a `__call` on the calling

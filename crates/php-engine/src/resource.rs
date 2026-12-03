@@ -215,7 +215,7 @@ impl StreamData {
             #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
             StreamData::SqliteBlob(b) => Ok(b.position().max(0) as u64),
             #[cfg(feature = "ext-pdo-pgsql")]
-            StreamData::PgsqlLob(b) => Ok(b.position().max(0) as u64),
+            StreamData::PgsqlLob(b) => Ok(b.position()),
             _ => Err(std::io::Error::from_raw_os_error(libc::ESPIPE)),
         }
     }
@@ -514,10 +514,11 @@ impl Stream {
                 // eof, and that inner read is greedy (memory.c:392): a short
                 // read probes once more and hits the end. shortcut: only the
                 // in-memory backing; a spilled temp file keeps plain-file eof.
-                if k < n && self.stream_type == "TEMP" {
-                    if let StreamData::Memory { spill: None, .. } = self.data {
-                        self.eof = true;
-                    }
+                if k < n
+                    && self.stream_type == "TEMP"
+                    && let StreamData::Memory { spill: None, .. } = self.data
+                {
+                    self.eof = true;
                 }
                 self.pending_read = Some(buf[..k].to_vec());
             }
@@ -867,10 +868,10 @@ impl Stream {
             if let StreamData::Net(socket) = &mut self.data {
                 self.eof = socket.check_eof();
             }
-            if let StreamData::User(us) = &mut self.data {
-                if us.check_eof(vm) {
-                    self.eof = true;
-                }
+            if let StreamData::User(us) = &mut self.data
+                && us.check_eof(vm)
+            {
+                self.eof = true;
             }
         }
         self.eof
@@ -1224,10 +1225,7 @@ impl Stream {
             // error surfaces through bzerror (SEQUENCE_ERROR after bzflush)
             #[cfg(feature = "ext-bz2")]
             StreamData::Bz(b) => b.write(data).or(Some(0)),
-            StreamData::User(us) => match us.write(vm, data) {
-                Some(n) => Some(n),
-                None => None,
-            },
+            StreamData::User(us) => us.write(vm, data),
             StreamData::File(f) => {
                 // plain_wrapper.c:1209: mtime and ctime got changed
                 let r = os_write(f.write_all(data), vm);

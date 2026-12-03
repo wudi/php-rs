@@ -315,10 +315,9 @@ impl Func {
                 .trait_aliases
                 .iter()
                 .find(|(alias, _)| alias.as_bytes().eq_ignore_ascii_case(name.as_bytes()))
+                && let Some(at) = target.as_bytes().windows(2).rposition(|part| part == b"::")
             {
-                if let Some(at) = target.as_bytes().windows(2).rposition(|part| part == b"::") {
-                    name = ZStr::from_slice(&target.as_bytes()[at + 2..]);
-                }
+                name = ZStr::from_slice(&target.as_bytes()[at + 2..]);
             }
             scope = trait_id;
             let entry = crate::class::class_by_id(trait_id);

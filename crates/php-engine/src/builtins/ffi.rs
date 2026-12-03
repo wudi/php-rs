@@ -32,6 +32,8 @@ use types::{ArrayExtent, BitField, Enumeration, Field, Kind, Record, Scalar, Typ
 pub(crate) struct State {
     memory: memory::State,
     scopes: HashMap<String, native::Scope>,
+    // libffi stores addresses into these callbacks across vector growth.
+    #[allow(clippy::vec_box)]
     callbacks: Vec<Box<native::Callback>>,
 }
 

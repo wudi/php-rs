@@ -498,7 +498,7 @@ fn build_pdo_mysql() {
         .map(PathBuf::from)
         .unwrap_or_else(|| dir.join("mysql_shim.c"));
     let mut b = cc::Build::new();
-    b.include(&dir).include(inc);
+    b.include(dir).include(inc);
     b.file(&src);
     println!("cargo:rerun-if-changed={}", src.display());
     println!(

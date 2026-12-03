@@ -353,22 +353,22 @@ pub fn dispatch(vm: &mut Vm) {
     let old_exception = vm.exception.take();
 
     while let Some(s) = pop_signal() {
-        if let Some(h) = handler_of(vm, s.signo) {
-            if !matches!(h, Zval::Long(_)) {
-                // errors are not reported and the return value is ignored
-                let _ = vm.call_value(
-                    &h,
-                    vec![zl(s.signo), Zval::arr(siginfo_to_zval(s.signo, &s))],
-                );
-                // No other handler can run while the exception propagates; the
-                // signals behind it stay in the ring for the next dispatch
-                // (pcntl.c puts the rest back and re-arms the interrupt).
-                if vm.exception.is_some() || vm.exiting || vm.bailout {
-                    if vm.ext.pcntl.async_signals {
-                        INTERRUPT.store(true, Ordering::Release);
-                    }
-                    break;
+        if let Some(h) = handler_of(vm, s.signo)
+            && !matches!(h, Zval::Long(_))
+        {
+            // errors are not reported and the return value is ignored
+            let _ = vm.call_value(
+                &h,
+                vec![zl(s.signo), Zval::arr(siginfo_to_zval(s.signo, &s))],
+            );
+            // No other handler can run while the exception propagates; the
+            // signals behind it stay in the ring for the next dispatch
+            // (pcntl.c puts the rest back and re-arms the interrupt).
+            if vm.exception.is_some() || vm.exiting || vm.bailout {
+                if vm.ext.pcntl.async_signals {
+                    INTERRUPT.store(true, Ordering::Release);
                 }
+                break;
             }
         }
     }
@@ -479,10 +479,10 @@ fn rebuild_inherited_sockets(vm: &mut Vm) {
         let Some(r) = w.upgrade() else { continue };
         {
             let mut k = r.kind.borrow_mut();
-            if let crate::resource::ResourceKind::Stream(s) = &mut *k {
-                if let crate::resource::StreamData::Net(n) = &mut s.data {
-                    crate::net::reopen_in_child(&mut n.sock);
-                }
+            if let crate::resource::ResourceKind::Stream(s) = &mut *k
+                && let crate::resource::StreamData::Net(n) = &mut s.data
+            {
+                crate::net::reopen_in_child(&mut n.sock);
             }
         }
         keep.push(std::rc::Rc::downgrade(&r));
@@ -509,6 +509,10 @@ unsafe extern "C" {
 }
 
 /// `PHP_RUSAGE_SPECIAL` + `PHP_RUSAGE_COMMON`, in the C's insertion order.
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "Native C integer widths vary by target ABI"
+)]
 fn rusage_to_array(ru: &libc::rusage) -> ZArray {
     let mut a = ZArray::new();
     let mut add = |k: &[u8], v: i64| {

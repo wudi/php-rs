@@ -200,9 +200,7 @@ impl<'a> Traversal<'a, '_> {
             }
             "group" if doc.attribute(node, "ref").is_some() => {
                 let reference = self.catalog.reference(occurrence)?;
-                let Some(declaration) = self.catalog.groups.get(&reference).copied() else {
-                    return None;
-                };
+                let declaration = self.catalog.groups.get(&reference).copied()?;
                 if !self.groups.insert(reference) {
                     // php_schema.c schema_content_model_fixup: a group ref already
                     // on the fix-up stack is a hard schema error, not an empty model.

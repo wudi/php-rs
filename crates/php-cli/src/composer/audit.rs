@@ -15,10 +15,11 @@ use super::{
     update, version,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Format {
     Json,
     Plain,
+    #[default]
     Summary,
     Table,
 }
@@ -40,12 +41,6 @@ impl Format {
     }
 }
 
-impl Default for Format {
-    fn default() -> Self {
-        Self::Summary
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Installer {
     pub(super) enabled: bool,
@@ -59,10 +54,15 @@ impl Installer {
             return Err("The \"--audit\" option does not exist.".into());
         }
         self.enabled = !skip
-            && !env::var_os("COMPOSER_NO_AUDIT").is_some_and(|value| value != "" && value != "0");
+            && !env::var_os("COMPOSER_NO_AUDIT")
+                .is_some_and(|value| !value.is_empty() && value != "0");
         Ok(())
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Keep audit policy and output settings explicit"
+    )]
     pub(super) fn run<T: Borrow<Value>>(
         &self,
         root: &Path,
@@ -172,7 +172,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
             _ => return Err(format!("unsupported audit option: {}", arg.to_string_lossy()).into()),
         }
     }
-    no_dev |= env::var_os("COMPOSER_NO_DEV").is_some_and(|value| value != "" && value != "0");
+    no_dev |= env::var_os("COMPOSER_NO_DEV").is_some_and(|value| !value.is_empty() && value != "0");
     let cwd = directory.canonicalize()?;
     let path = super::manifest_path(&cwd);
     let source = fs::read(&path)?;

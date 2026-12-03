@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
+
+type DumpEntry = (Key, Zval, Option<String>);
 use crate::func::BuiltinFn;
 use crate::object::ZObj;
 use crate::vm::Vm;
@@ -26,10 +28,7 @@ pub(crate) fn display_class_name(o: &ZObj) -> &[u8] {
 /// Debug view of an object's properties: (key, value, typed-uninit type string)
 /// plus the element count of a handler-provided debug array, which var.c prints
 /// as the header count even when no property table was ever built.
-pub(crate) fn debug_props(
-    vm: &mut Vm,
-    o: &ZObj,
-) -> (Vec<(Key, Zval, Option<String>)>, Option<usize>) {
+pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> (Vec<DumpEntry>, Option<usize>) {
     #[cfg(feature = "ext-parallel")]
     if let Some(props) = super::parallel::debug(vm, o) {
         let count = props.len();
@@ -60,10 +59,7 @@ pub(crate) fn debug_props(
             }
             Some(_) => {
                 if vm.exception.is_none() {
-                    vm.error(
-                        crate::vm::E::ERROR,
-                        "__debuginfo() must return an array".to_string(),
-                    );
+                    vm.error(crate::vm::E::ERROR, "__debuginfo() must return an array");
                 }
                 (Vec::new(), Some(0))
             }
@@ -82,7 +78,7 @@ pub(crate) fn debug_props(
     (debug_props_std(vm, o), None)
 }
 
-pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<String>)> {
+pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<DumpEntry> {
     let ce = o.ce().clone();
     let mut out = Vec::new();
     let props = o.props.borrow();
@@ -126,8 +122,7 @@ pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<
             out.push((k.clone(), v.clone(), None));
         }
     }
-    let mut keyed: Vec<(Key, (Key, Zval, Option<String>))> =
-        out.into_iter().map(|e| (e.0.clone(), e)).collect();
+    let mut keyed: Vec<(Key, DumpEntry)> = out.into_iter().map(|e| (e.0.clone(), e)).collect();
     o.order_props(&mut keyed);
     keyed.into_iter().map(|(_, e)| e).collect()
 }
@@ -135,7 +130,7 @@ pub(crate) fn debug_props_std(_vm: &mut Vm, o: &ZObj) -> Vec<(Key, Zval, Option<
 /// `zend_array_count` of the rebuilt property table. Until
 /// `HASH_FLAG_HAS_EMPTY_IND` is set, `nNumOfElements` still counts a declared
 /// slot whose value was unset while its destructor runs.
-fn prop_table_count(o: &ZObj, props: &[(Key, Zval, Option<String>)]) -> usize {
+fn prop_table_count(o: &ZObj, props: &[DumpEntry]) -> usize {
     let f = o.flags();
     if f & crate::object::oflags::PROPS_REBUILT != 0
         && f & crate::object::oflags::PROPS_EMPTY_IND == 0
@@ -1140,10 +1135,10 @@ fn intval(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         10
     };
-    if base != 10 {
-        if let Zval::Str(s) = &v {
-            return Zval::Long(super::math::strtol_base(s, base));
-        }
+    if base != 10
+        && let Zval::Str(s) = &v
+    {
+        return Zval::Long(super::math::strtol_base(s, base));
     }
     Zval::Long(vm.to_long_cast(&v))
 }

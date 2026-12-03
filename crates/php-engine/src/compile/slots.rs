@@ -92,58 +92,6 @@ fn produces_temporary(code: Opcode) -> bool {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn op(code: Opcode, op1: Operand, op2: Operand, result: Operand) -> Op {
-        Op {
-            code,
-            op1,
-            op2,
-            result,
-            ext: 0,
-            jmp: 0,
-            line: 1,
-        }
-    }
-
-    #[test]
-    fn adjacent_consumed_temporaries_share_slots_without_crossing_a_jump() {
-        let mut oa = OpArray {
-            num_slots: 41,
-            vars: vec![crate::zval::ZStr::from("value")],
-            ..OpArray::default()
-        };
-        let ignored = Operand::Unused;
-        let value = Operand::Cv(0);
-        for slot in 1..41 {
-            oa.ops
-                .push(op(Opcode::Strlen, value, ignored, Operand::Tmp(slot)));
-            if slot == 20 {
-                let mut jump = op(Opcode::Jmp, ignored, ignored, ignored);
-                jump.jmp = oa.ops.len() as u32 + 1;
-                oa.ops.push(jump);
-            }
-            oa.ops
-                .push(op(Opcode::Assign, value, Operand::Tmp(slot), ignored));
-        }
-        // Echo rules out a whole-function native entry.
-        oa.ops.push(op(Opcode::Echo, value, ignored, ignored));
-        reuse_temporaries(&mut oa);
-        assert_eq!(oa.num_slots, 4);
-        let mut reads = oa.ops.iter().filter(|op| op.code == Opcode::Assign);
-        for (index, assign) in reads.by_ref().enumerate() {
-            let expected = match index {
-                0..19 => 1,
-                19 => 2,
-                _ => 3,
-            };
-            assert_eq!(assign.op2, Operand::Tmp(expected));
-        }
-    }
-}
-
 pub(super) fn reuse_temporaries(oa: &mut OpArray) {
     let cvs = oa.vars.len() as u32;
     let temp_count = (oa.num_slots - cvs) as usize;
@@ -243,4 +191,56 @@ pub(super) fn reuse_temporaries(oa: &mut OpArray) {
         range.slot = mapping[(range.slot - cvs) as usize];
     }
     oa.num_slots = next;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op(code: Opcode, op1: Operand, op2: Operand, result: Operand) -> Op {
+        Op {
+            code,
+            op1,
+            op2,
+            result,
+            ext: 0,
+            jmp: 0,
+            line: 1,
+        }
+    }
+
+    #[test]
+    fn adjacent_consumed_temporaries_share_slots_without_crossing_a_jump() {
+        let mut oa = OpArray {
+            num_slots: 41,
+            vars: vec![crate::zval::ZStr::from("value")],
+            ..OpArray::default()
+        };
+        let ignored = Operand::Unused;
+        let value = Operand::Cv(0);
+        for slot in 1..41 {
+            oa.ops
+                .push(op(Opcode::Strlen, value, ignored, Operand::Tmp(slot)));
+            if slot == 20 {
+                let mut jump = op(Opcode::Jmp, ignored, ignored, ignored);
+                jump.jmp = oa.ops.len() as u32 + 1;
+                oa.ops.push(jump);
+            }
+            oa.ops
+                .push(op(Opcode::Assign, value, Operand::Tmp(slot), ignored));
+        }
+        // Echo rules out a whole-function native entry.
+        oa.ops.push(op(Opcode::Echo, value, ignored, ignored));
+        reuse_temporaries(&mut oa);
+        assert_eq!(oa.num_slots, 4);
+        let mut reads = oa.ops.iter().filter(|op| op.code == Opcode::Assign);
+        for (index, assign) in reads.by_ref().enumerate() {
+            let expected = match index {
+                0..19 => 1,
+                19 => 2,
+                _ => 3,
+            };
+            assert_eq!(assign.op2, Operand::Tmp(expected));
+        }
+    }
 }

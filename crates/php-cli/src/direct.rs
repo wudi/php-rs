@@ -260,11 +260,11 @@ pub fn run_shell(s: &Scan, args: &[String]) -> ExitCode {
             None => (None, args),
         },
     };
-    if let Some(f) = &script {
-        if std::fs::File::open(f).is_err() {
-            eprintln!("Could not open input file: {f}");
-            return ExitCode::from(1);
-        }
+    if let Some(f) = &script
+        && std::fs::File::open(f).is_err()
+    {
+        eprintln!("Could not open input file: {f}");
+        return ExitCode::from(1);
     }
     let self_name = script
         .clone()

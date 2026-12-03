@@ -635,7 +635,7 @@ fn php_filter_float(vm: &mut Vm, ctx: &Ctx, value: &mut Zval) -> FilterResult {
             break;
         }
         if ctx.flags & ALLOW_THOUSAND != 0 && tsd_sep.as_bytes().contains(&at(i)) {
-            if if first { n < 1 || n > 3 } else { n != 3 } {
+            if if first { !(1..=3).contains(&n) } else { n != 3 } {
                 return validation_failed(vm, ctx, value);
             }
             first = false;
@@ -1014,13 +1014,13 @@ fn validate_ipv6(s: &[u8], mut ip: Option<&mut [i32; 8]>) -> bool {
 }
 
 fn fixup_ipv6(
-    mut ip: Option<&mut [i32; 8]>,
+    ip: Option<&mut [i32; 8]>,
     ipv4: bool,
     ip4elm: &[i32; 4],
     compressed_pos: i64,
     blocks: usize,
 ) -> bool {
-    if let Some(o) = ip.as_deref_mut() {
+    if let Some(o) = ip {
         if ipv4 {
             for v in o.iter_mut().take(5) {
                 *v = 0;
@@ -1047,7 +1047,7 @@ fn fixup_ipv6(
 
 /// `ipv4_get_status_flags`: (handled, global, reserved, private)
 fn ipv4_status(ip: &[i32; 8]) -> (bool, bool, bool, bool) {
-    let (a, b, c, d) = (ip[0], ip[1], ip[2], ip[3]);
+    let (a, b, c) = (ip[0], ip[1], ip[2]);
     let (mut global, mut reserved, mut private) = (false, false, false);
     let handled = if a == 0 {
         reserved = true;
@@ -1057,18 +1057,13 @@ fn ipv4_status(ip: &[i32; 8]) -> (bool, bool, bool, bool) {
         true
     } else if a == 100 && (64..=127).contains(&b) {
         true
-    } else if a == 127 {
-        reserved = true;
-        true
-    } else if a == 169 && b == 254 {
+    } else if (a == 127) || (a == 169 && b == 254) {
         reserved = true;
         true
     } else if a == 172 && (16..=31).contains(&b) {
         private = true;
         true
-    } else if a == 192 && b == 0 && c == 0 {
-        true
-    } else if a == 192 && b == 0 && c == 2 {
+    } else if (a == 192 && b == 0 && c == 0) || (a == 192 && b == 0 && c == 2) {
         true
     } else if a == 192 && b == 88 && c == 99 {
         global = true;
@@ -1076,16 +1071,12 @@ fn ipv4_status(ip: &[i32; 8]) -> (bool, bool, bool, bool) {
     } else if a == 192 && b == 168 {
         private = true;
         true
-    } else if a == 198 && (18..=19).contains(&b) {
-        true
-    } else if a == 198 && b == 51 && c == 100 {
-        true
-    } else if a == 203 && b == 0 && c == 113 {
+    } else if (a == 198 && (18..=19).contains(&b))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+    {
         true
     } else if a >= 240 {
-        reserved = true;
-        true
-    } else if a == 255 && b == 255 && c == 255 && d == 255 {
         reserved = true;
         true
     } else {
@@ -1098,10 +1089,7 @@ fn ipv4_status(ip: &[i32; 8]) -> (bool, bool, bool, bool) {
 fn ipv6_status(ip: &[i32; 8]) -> (bool, bool, bool, bool) {
     let (mut global, mut reserved, mut private) = (false, false, false);
     let all = |vals: &[i32]| ip.iter().zip(vals).all(|(a, b)| a == b);
-    let handled = if all(&[0, 0, 0, 0, 0, 0, 0, 0]) {
-        reserved = true;
-        true
-    } else if all(&[0, 0, 0, 0, 0, 0, 0, 1]) {
+    let handled = if all(&[0, 0, 0, 0, 0, 0, 0, 0]) || all(&[0, 0, 0, 0, 0, 0, 0, 1]) {
         reserved = true;
         true
     } else if ip[0] == 0x0064 && ip[1] == 0xff9b {
@@ -1110,19 +1098,14 @@ fn ipv6_status(ip: &[i32; 8]) -> (bool, bool, bool, bool) {
     } else if all(&[0, 0, 0, 0, 0, 0xffff, ip[6], ip[7]]) {
         reserved = true;
         true
-    } else if ip[0] == 0x0100 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0 {
-        true
-    } else if ip[0] == 0x2001 && ip[1] == 0x0000 {
-        true
-    } else if ip[0] == 0x2001 && ip[1] <= 0x01ff {
-        true
-    } else if ip[0] == 0x2001 && ip[1] == 0x0002 && ip[2] == 0 {
-        true
-    } else if ip[0] == 0x2001 && ip[1] == 0x0db8 {
-        true
-    } else if ip[0] == 0x2001 && (0x0010..=0x001f).contains(&ip[1]) {
-        true
-    } else if ip[0] == 0x2002 {
+    } else if (ip[0] == 0x0100 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0)
+        || (ip[0] == 0x2001 && ip[1] == 0x0000)
+        || (ip[0] == 0x2001 && ip[1] <= 0x01ff)
+        || (ip[0] == 0x2001 && ip[1] == 0x0002 && ip[2] == 0)
+        || (ip[0] == 0x2001 && ip[1] == 0x0db8)
+        || (ip[0] == 0x2001 && (0x0010..=0x001f).contains(&ip[1]))
+        || (ip[0] == 0x2002)
+    {
         true
     } else if (0xfc00..=0xfdff).contains(&ip[0]) {
         private = true;

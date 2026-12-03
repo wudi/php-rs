@@ -82,6 +82,8 @@ fn zend_flags(f: u32) -> u32 {
     m
 }
 
+type ReflectedAttribute = (ZStr, Rc<Vec<(Option<ZStr>, crate::constexpr::CExpr)>>);
+
 #[derive(Default)]
 struct Data {
     class: Option<Rc<ClassEntry>>,
@@ -93,7 +95,7 @@ struct Data {
     /// `zend_attribute.args`: the unevaluated argument expressions. They are
     /// evaluated on demand (`getArguments`, `newInstance`), so a `new` in an
     /// attribute does not allocate an object until it is asked for.
-    attr: Option<(ZStr, Rc<Vec<(Option<ZStr>, crate::constexpr::CExpr)>>)>,
+    attr: Option<ReflectedAttribute>,
     /// `attribute_reference`: line and file the attribute is declared at
     attr_line: u32,
     attr_file: Option<ZStr>,
@@ -1661,7 +1663,7 @@ fn rm_construct_with(
     // `Z_PARAM_OBJ_OR_STR` copies only the object handle; the variable keeping
     // it alive is released before the lookup, so the temporary whose only
     // holder is the argument is destroyed now (its destructor may throw)
-    let arg_obj = std::mem::replace(&mut orig_obj, None);
+    let arg_obj = orig_obj.take();
     drop(arg_obj);
     if vm.exception.is_some() {
         return Zval::Null;
@@ -1983,8 +1985,7 @@ fn rm_get_closure(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     // an original closure object: `getClosure` returns it unchanged
-    if o.ce().lcname.as_bytes() == b"closure"
-        && Vm::closure_data(&o, |d| d.fake).unwrap_or(false) == false
+    if o.ce().lcname.as_bytes() == b"closure" && !Vm::closure_data(&o, |d| d.fake).unwrap_or(false)
     {
         return Zval::Obj(o);
     }
@@ -3015,18 +3016,18 @@ fn rprop_is_lazy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 fn rprop_is_initialized(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let p = get_prop(&this(vm));
-    if let Some(p) = &p {
-        if p.is_static() {
-            let ce = crate::class::class_by_id(p.ce);
-            if !vm.init_statics(&ce) {
-                return Zval::Null;
-            }
-            return Zval::Bool(
-                ce.statics
-                    .get(p.slot as usize)
-                    .is_some_and(|c| !c.borrow().is_undef()),
-            );
+    if let Some(p) = &p
+        && p.is_static()
+    {
+        let ce = crate::class::class_by_id(p.ce);
+        if !vm.init_statics(&ce) {
+            return Zval::Null;
         }
+        return Zval::Bool(
+            ce.statics
+                .get(p.slot as usize)
+                .is_some_and(|c| !c.borrow().is_undef()),
+        );
     }
     // ZPP "O!": omitted or null leaves object NULL, and the body then
     // raises "must be provided" for instance properties
@@ -3165,7 +3166,7 @@ fn rprop_get_hook(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         None => Zval::Null,
     }
 }
-fn attr_value(vm: &Vm) -> Option<(ZStr, Rc<Vec<(Option<ZStr>, crate::constexpr::CExpr)>>)> {
+fn attr_value(vm: &Vm) -> Option<ReflectedAttribute> {
     data(&this(vm), |d| d.attr.clone())
 }
 fn rnt_string(vm: &mut Vm, _: &mut CallArgs) -> Zval {
@@ -3736,7 +3737,7 @@ fn zval_text(v: &Zval) -> String {
         // `_const_string` / `_class_const_string` pass `zero_frac=false`
         Zval::Double(d) => crate::vm::fmt::gcvt(*d, 14, 'E'),
         Zval::Arr(_) => "Array".into(),
-        Zval::Obj(_o) => format!("Object"), // resolved by the caller
+        Zval::Obj(_o) => "Object".to_string(), // resolved by the caller
         _ => "Object".into(),
     }
 }
@@ -4298,7 +4299,7 @@ fn escape_str(s: &[u8]) -> String {
             0x0b => o.push_str("\\v"),
             b'\\' => o.push_str("\\\\"),
             0x1b => o.push_str("\\e"),
-            c if c < 0x20 || c > 0x7e => o.push_str(&format!("\\x{c:02X}")),
+            c if !(0x20..=0x7e).contains(&c) => o.push_str(&format!("\\x{c:02X}")),
             c => o.push(c as char),
         }
     }
@@ -4316,7 +4317,7 @@ fn arginfo_escape(v: &[u8]) -> String {
             0x0b => o.push_str("\\v"),
             b'\\' => o.push_str("\\\\"),
             b'"' => o.push_str("\\\""),
-            c if c < 0x20 || c > 0x7e => o.push_str(&format!("\\x{c:02X}")),
+            c if !(0x20..=0x7e).contains(&c) => o.push_str(&format!("\\x{c:02X}")),
             c => o.push(c as char),
         }
     }
@@ -4410,23 +4411,22 @@ fn function_string(vm: &mut Vm, f: &Func, scope: Option<&Rc<ClassEntry>>, indent
         s.push(':');
         s.push_str(m);
     }
-    if let Some(sc) = scope {
-        if let Some(id) = f.scope {
-            let own = crate::class::class_by_id(id);
-            if own.id != sc.id {
-                s.push_str(&format!(", inherits {}", own.name.to_string_lossy()));
-            } else if let Some(p) = &own.parent {
-                if let Some(o) = method(p, &f.name.to_ascii_lowercase())
-                    && o.scope != Some(own.id)
-                    && o.flags & acc::PRIVATE == 0
-                {
-                    let os = o.scope.map(crate::class::class_by_id);
-                    s.push_str(&format!(
-                        ", overwrites {}",
-                        os.map(|c| c.name.to_string_lossy()).unwrap_or_default()
-                    ));
-                }
-            }
+    if let Some(sc) = scope
+        && let Some(id) = f.scope
+    {
+        let own = crate::class::class_by_id(id);
+        if own.id != sc.id {
+            s.push_str(&format!(", inherits {}", own.name.to_string_lossy()));
+        } else if let Some(p) = &own.parent
+            && let Some(o) = method(p, &f.name.to_ascii_lowercase())
+            && o.scope != Some(own.id)
+            && o.flags & acc::PRIVATE == 0
+        {
+            let os = o.scope.map(crate::class::class_by_id);
+            s.push_str(&format!(
+                ", overwrites {}",
+                os.map(|c| c.name.to_string_lossy()).unwrap_or_default()
+            ));
         }
     }
     if let Some(proto) = prototype_of(f, scope) {
@@ -4578,14 +4578,15 @@ fn func_module(vm: &mut Vm, f: &Func) -> Option<&'static str> {
     if let FuncBody::Native(binding) = f.body {
         return Some(binding.module);
     }
-    if f.trait_scope.is_some() && matches!(f.body, FuncBody::Builtin(_)) {
-        if let Some((origin, _)) = f.declaration_origin() {
-            let declaring = crate::class::class_by_id(origin);
-            if declaring.is_internal() {
-                return vm
-                    .extension_registry()
-                    .class_owner(declaring.lcname.as_bytes());
-            }
+    if f.trait_scope.is_some()
+        && matches!(f.body, FuncBody::Builtin(_))
+        && let Some((origin, _)) = f.declaration_origin()
+    {
+        let declaring = crate::class::class_by_id(origin);
+        if declaring.is_internal() {
+            return vm
+                .extension_registry()
+                .class_owner(declaring.lcname.as_bytes());
         }
     }
 
@@ -6552,10 +6553,10 @@ fn rgen_get_function(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     };
     // a method's generator reflects as ReflectionMethod, a closure as
     // ReflectionFunction carrying the closure object
-    if let Some(id) = f.scope {
-        if f.flags & acc::CLOSURE == 0 {
-            return method_object(vm, crate::class::class_by_id(id), f);
-        }
+    if let Some(id) = f.scope
+        && f.flags & acc::CLOSURE == 0
+    {
+        return method_object(vm, crate::class::class_by_id(id), f);
     }
     let name = f.name.clone();
     let scope = f.scope;
@@ -7123,6 +7124,10 @@ pub(crate) fn deprecated_object(
     )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The constructor collects the existing reflection attribute metadata"
+)]
 fn attribute_object(
     vm: &mut Vm,
     name: &ZStr,

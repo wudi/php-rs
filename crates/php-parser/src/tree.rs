@@ -403,7 +403,6 @@ fn ridx(n: &PNode) -> u32 {
 // lists: right-recursion collapsed into Vec by the left-recursive productions
 // ---------------------------------------------------------------------------
 
-/// `list: list ',' item | item` -> Vec<item>, preserving order.
 // ---------------------------------------------------------------------------
 // entry point
 // ---------------------------------------------------------------------------
@@ -597,7 +596,7 @@ fn group_use(ctx: &Ctx, n: &PNode) -> Vec<RawUse> {
     // per-item `use_type`); `inline_use_declarations` may carry one. Both go
     // through `inline_use`, which handles either shape.
     let mut items = match list {
-        Some((_, l)) => comma_list(ctx, l, |ctx, u| inline_use(ctx, u)),
+        Some((_, l)) => comma_list(ctx, l, inline_use),
         None => Vec::new(),
     };
     for u in &mut items {
@@ -776,14 +775,14 @@ fn attributes_rec(ctx: &Ctx, n: &PNode, out: &mut Vec<Attribute>) {
 fn attribute(ctx: &Ctx, n: &PNode) -> Vec<Attribute> {
     // attribute: T_ATTRIBUTE backup_doc_comment attribute_group possible_comma ']'
     let group = &children(n)[2];
-    group_decls(ctx, group)
+    group_decls(group)
         .into_iter()
         .map(|d| attribute_decl_into(ctx, d, None))
         .collect()
 }
 
 /// Flatten the left-recursive attribute_group into its attribute_decl nodes.
-fn group_decls<'a>(ctx: &Ctx, n: &'a PNode) -> Vec<&'a PNode> {
+fn group_decls(n: &PNode) -> Vec<&PNode> {
     let c = children(n);
     match c.len() {
         1 => {
@@ -796,7 +795,7 @@ fn group_decls<'a>(ctx: &Ctx, n: &'a PNode) -> Vec<&'a PNode> {
         }
         3 => {
             // group ',' decl
-            let mut out = group_decls(ctx, &c[0]);
+            let mut out = group_decls(&c[0]);
             out.push(&c[2]);
             out
         }
@@ -1411,7 +1410,7 @@ fn catch_list(ctx: &Ctx, n: &PNode, out: &mut Vec<CatchClause>) {
 }
 
 fn catch_name_list(ctx: &Ctx, n: &PNode) -> Vec<Name> {
-    comma_list(ctx, n, |ctx, c| name_from_class_name(ctx, c))
+    comma_list(ctx, n, name_from_class_name)
 }
 
 // if_stmt: if_stmt_without_else %prec T_NOELSE | if_stmt_without_else T_ELSE statement
@@ -1870,12 +1869,12 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
     // The class-kind keyword terminal.
     let kw_line = c.get(i).map_or(line, |k| ctx.line_of(k));
     i += 1;
-    if i < c.len() {
-        if let Node::Term { .. } = c[i] {
-            name = Some(ctx.tok_text(&c[i]).to_vec());
-            name_span = ctx.span(&c[i]);
-            i += 1;
-        }
+    if i < c.len()
+        && let Node::Term { .. } = c[i]
+    {
+        name = Some(ctx.tok_text(&c[i]).to_vec());
+        name_span = ctx.span(&c[i]);
+        i += 1;
     }
     // enum_backing_type: <empty> | ':' type_expr
     if kind == ClassKind::Enum && i < c.len() {
@@ -1944,7 +1943,7 @@ fn class_like(ctx: &Ctx, n: &PNode, kind: ClassKind, line: u32) -> ClassDecl {
 }
 
 fn class_name_list(ctx: &Ctx, n: &PNode) -> Vec<Name> {
-    comma_list(ctx, n, |ctx, x| name_from_class_name(ctx, x))
+    comma_list(ctx, n, name_from_class_name)
 }
 
 fn class_statement_list(ctx: &Ctx, n: &PNode, out: &mut Vec<Member>) {
@@ -2708,19 +2707,19 @@ fn expr_from_nonterm(ctx: &Ctx, n: &PNode, line: u32) -> Expr {
         }
         _ => {
             // infix operator chain: expr OP expr (OP is a terminal)
-            if c.len() == 3 {
-                if let Node::Term { .. } = &c[1] {
-                    let op = ctx.tok_text(&c[1]);
-                    let lhs = expr_node(ctx, first);
-                    if op.eq_ignore_ascii_case(b"instanceof") {
-                        // expr T_INSTANCEOF class_name_reference
-                        let class = class_name_reference(ctx, &c[2]);
-                        return expr(ExprKind::Instanceof(boxed(lhs), boxed(class)), line, span);
-                    }
-                    let rhs = expr_node(ctx, &c[2]);
-                    if let Some(kind) = binary_kind(op) {
-                        return expr(kind(lhs, rhs), line, span);
-                    }
+            if c.len() == 3
+                && let Node::Term { .. } = &c[1]
+            {
+                let op = ctx.tok_text(&c[1]);
+                let lhs = expr_node(ctx, first);
+                if op.eq_ignore_ascii_case(b"instanceof") {
+                    // expr T_INSTANCEOF class_name_reference
+                    let class = class_name_reference(ctx, &c[2]);
+                    return expr(ExprKind::Instanceof(boxed(lhs), boxed(class)), line, span);
+                }
+                let rhs = expr_node(ctx, &c[2]);
+                if let Some(kind) = binary_kind(op) {
+                    return expr(kind(lhs, rhs), line, span);
                 }
             }
             // post-increment/decrement: expr T_INC / expr T_DEC (2 children)
@@ -3047,7 +3046,7 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> (ClassDecl, Option<Vec<Arg>>) {
         let oc = children(&c[0]);
         if !oc.is_empty() {
             // anonymous_class_modifiers: class_modifier | anonymous_class_modifiers class_modifier
-            for m in modifier_list(ctx, &oc[0]) {
+            for m in modifier_list(&oc[0]) {
                 let kw = ctx.kw(m);
                 // zend_add_anonymous_class_modifier
                 let err = match kw.as_ref() {
@@ -3085,18 +3084,16 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> (ClassDecl, Option<Vec<Arg>>) {
     let mut members = Vec::new();
     while i < c.len() {
         let x = &c[i];
-        if let Node::Nonterm { nodes, .. } = x {
-            if !nodes.is_empty() {
-                match ridx(x) {
-                    zend_y::R_EXTENDS_FROM => {
-                        extends.push(name_from_class_name(ctx, &children(x)[1]))
-                    }
-                    zend_y::R_IMPLEMENTS_LIST => {
-                        implements.extend(class_name_list(ctx, &children(x)[1]))
-                    }
-                    zend_y::R_CLASS_STATEMENT_LIST => class_statement_list(ctx, x, &mut members),
-                    _ => {}
+        if let Node::Nonterm { nodes, .. } = x
+            && !nodes.is_empty()
+        {
+            match ridx(x) {
+                zend_y::R_EXTENDS_FROM => extends.push(name_from_class_name(ctx, &children(x)[1])),
+                zend_y::R_IMPLEMENTS_LIST => {
+                    implements.extend(class_name_list(ctx, &children(x)[1]))
                 }
+                zend_y::R_CLASS_STATEMENT_LIST => class_statement_list(ctx, x, &mut members),
+                _ => {}
             }
         }
         i += 1;
@@ -3125,10 +3122,10 @@ fn anonymous_class(ctx: &Ctx, n: &PNode) -> (ClassDecl, Option<Vec<Arg>>) {
 }
 
 /// The modifier nodes of an `anonymous_class_modifiers` list, left to right.
-fn modifier_list<'a>(ctx: &Ctx, n: &'a PNode) -> Vec<&'a PNode> {
+fn modifier_list(n: &PNode) -> Vec<&PNode> {
     let c = children(n);
     if c.len() == 2 {
-        let mut out = modifier_list(ctx, &c[0]);
+        let mut out = modifier_list(&c[0]);
         out.push(&c[1]);
         out
     } else {

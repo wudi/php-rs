@@ -590,10 +590,7 @@ impl Vm<'_> {
             drop(old);
         } else {
             let v = st.borrow()[idx].clone();
-            let v = match v {
-                Zval::Ref(r) => Zval::Ref(r),
-                v => v,
-            };
+            let v = v;
             let old = std::mem::replace(&mut self.frames[fi].slots[cv as usize], v);
             drop(old);
         }

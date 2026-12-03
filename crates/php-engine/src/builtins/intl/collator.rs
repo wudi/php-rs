@@ -195,8 +195,11 @@ fn zstr_utf16(b: &[u8]) -> Vec<u8> {
 }
 
 fn utf16_of_zstr(b: &[u8]) -> Vec<u16> {
-    b.chunks_exact(2)
-        .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+    b.as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_ne_bytes)
         .collect()
 }
 
@@ -803,10 +806,12 @@ fn set_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut status: i32 = U_ZERO_ERROR;
     unsafe { icu::ucol_setAttribute(coll, attr as i32, value as i32, &mut status) };
     set_obj_error(&o, status, None);
-    if !check_status(vm, &o, status, "Error setting attribute value") {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(check_status(
+        vm,
+        &o,
+        status,
+        "Error setting attribute value",
+    ))
 }
 
 fn get_strength(vm: &mut Vm, a: &mut CallArgs) -> Zval {

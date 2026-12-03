@@ -1197,10 +1197,10 @@ pub fn openssl_library_version() -> String {
 #[cfg(feature = "ext-openssl")]
 fn openssl_conf_filename() -> String {
     for var in ["OPENSSL_CONF", "SSLEAY_CONF"] {
-        if let Ok(v) = std::env::var(var) {
-            if !v.is_empty() {
-                return v;
-            }
+        if let Ok(v) = std::env::var(var)
+            && !v.is_empty()
+        {
+            return v;
         }
     }
     let area = openssl_default_cert_area();
@@ -1833,7 +1833,7 @@ fn display_ini_entries(p: &mut Printer, module: &str, sort: bool) {
     };
     if sort {
         // `zend_binary_strcasecmp` (zend_ini_sort_entries).
-        rows.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        rows.sort_by_key(|a| a.0.to_ascii_lowercase());
     }
     if rows.is_empty() {
         return;

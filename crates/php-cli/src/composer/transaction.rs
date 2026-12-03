@@ -33,6 +33,10 @@ enum Change<'a> {
 }
 
 impl<'a> Plan<'a> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Transaction planning needs the old and new package state and install policy"
+    )]
     pub(super) fn build(
         root: &Path,
         vendor_dir: &Path,

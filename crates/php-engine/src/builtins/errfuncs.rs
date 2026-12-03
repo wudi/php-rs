@@ -405,10 +405,10 @@ fn ini_get(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if !vm.extension_registry().ini_available(&n) {
         return Zval::Bool(false);
     }
-    if let Some(definition) = vm.extension_registry().ini_definition(&n) {
-        if !vm.native_ini.masters.contains_key(definition.name) {
-            return Zval::Bool(false);
-        }
+    if let Some(definition) = vm.extension_registry().ini_definition(&n)
+        && !vm.native_ini.masters.contains_key(definition.name)
+    {
+        return Zval::Bool(false);
     }
     if let Some(v) = vm.ini.get(n.as_slice()) {
         return Zval::Str(v.clone());
@@ -561,10 +561,10 @@ fn ini_get_all(vm: &mut Vm, a: &mut CallArgs) -> Zval {
                 crate::builtins::session::ini_access(&n)
             } else if matches!(n.as_slice(), b"sqlite3.defensive" | b"tidy.clean_output") {
                 1 // PHP_INI_USER
-            } else if matches!(n.as_slice(), b"phar.cache_list" | b"tidy.default_config") {
-                4 // PHP_INI_SYSTEM
-            } else if n.as_slice() == b"sqlite3.extension_dir"
-                || n.as_slice() == b"hard_timeout"
+            } else if matches!(
+                n.as_slice(),
+                b"phar.cache_list" | b"tidy.default_config" | b"sqlite3.extension_dir"
+            ) || n.as_slice() == b"hard_timeout"
                 || n.as_slice() == b"ldap.max_links"
                 || matches!(n.as_slice(), b"ffi.enable" | b"ffi.preload")
                 || pgsql_system_ini(&n)
@@ -827,10 +827,10 @@ pub(crate) fn ini_atoi(s: &[u8]) -> i64 {
 fn ini_constant(vm: &mut Vm, w: &[u8]) -> Vec<u8> {
     // shortcut: every constant is visible here; Zend has only Zend's and
     // main's at this point (ext/standard's SORT_ASC is not yet defined)
-    if !w.contains(&b':') {
-        if let Some(c) = vm.lookup_constant(w, true) {
-            return vm.zval_to_bytes_silent(&c);
-        }
+    if !w.contains(&b':')
+        && let Some(c) = vm.lookup_constant(w, true)
+    {
+        return vm.zval_to_bytes_silent(&c);
     }
     w.to_vec()
 }
@@ -1223,12 +1223,12 @@ pub fn startup_value(vm: &mut Vm, value: &str) -> String {
     let value = value.trim_end();
     // A value the builder quotes never reaches ST_VALUE's operators and keeps
     // its own quotes; everything else goes through the ini scanner.
-    let value = if literal {
+
+    if literal {
         value.to_string()
     } else {
         String::from_utf8_lossy(&ini_eval(vm, value.as_bytes())).into_owned()
-    };
-    value
+    }
 }
 
 /// Apply a value already evaluated by the INI scanner (configuration files).
@@ -1286,7 +1286,7 @@ pub fn startup_ini_parsed(vm: &mut Vm, name: &str, value: &str) {
             let mut a = CallArgs::from([Zval::from(name), Zval::from(value)]);
             let rejected = matches!(ini_set_impl(vm, &mut a, true), Zval::Bool(false));
             if !rejected
-                && vm.ini.get(name.as_bytes()).is_none()
+                && !vm.ini.contains_key(name.as_bytes())
                 && vm
                     .extension_registry()
                     .ini_definition(name.as_bytes())
@@ -1326,34 +1326,33 @@ pub fn startup_ini_finish(vm: &mut Vm) {
     let multibyte = vm.ini.get(b"zend.multibyte".as_slice()).is_some_and(|v| {
         !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
     });
-    if multibyte {
-        if let Some(v) = vm
+    if multibyte
+        && let Some(v) = vm
             .ini
             .get(b"zend.script_encoding".as_slice())
             .filter(|v| !v.is_empty())
-        {
-            let list = v.as_bytes().to_vec();
-            for entry in list.split(|&b| b == b',') {
-                let name = entry.trim_ascii();
-                if name.eq_ignore_ascii_case(b"auto")
-                    || crate::builtins::mbstring::lookup(name).is_some()
-                {
-                    continue;
-                }
-                vm.error_at(
-                    crate::vm::E::WARNING,
-                    &format!(
-                        "PHP Startup: INI setting contains invalid encoding \"{}\"",
-                        String::from_utf8_lossy(name)
-                    ),
-                    ZStr::from("Unknown"),
-                    0,
-                );
-                break;
+    {
+        let list = v.as_bytes().to_vec();
+        for entry in list.split(|&b| b == b',') {
+            let name = entry.trim_ascii();
+            if name.eq_ignore_ascii_case(b"auto")
+                || crate::builtins::mbstring::lookup(name).is_some()
+            {
+                continue;
             }
+            vm.error_at(
+                crate::vm::E::WARNING,
+                &format!(
+                    "PHP Startup: INI setting contains invalid encoding \"{}\"",
+                    String::from_utf8_lossy(name)
+                ),
+                ZStr::from("Unknown"),
+                0,
+            );
+            break;
         }
     }
-    let unset = |vm: &Vm, k: &[u8]| vm.ini.get(k).map_or(true, |v| v.is_empty());
+    let unset = |vm: &Vm, k: &[u8]| vm.ini.get(k).is_none_or(|v| v.is_empty());
     // REGISTER_INI_ENTRIES runs each handler once with its default (NULL),
     // which re-reads the core encoding settings, and mbstring's MINIT then
     // calls the changed hook, which does it again
@@ -1374,7 +1373,7 @@ pub fn startup_ini_finish(vm: &mut Vm) {
     let configured = |vm: &Vm, name: &str| {
         vm.cfg
             .get(name.as_bytes())
-            .map(|v| crate::vm::ops::to_long(v))
+            .map(crate::vm::ops::to_long)
             .is_some_and(|v| v != 0)
     };
     for name in [
@@ -2716,9 +2715,7 @@ fn sapi_getenv(vm: &Vm, name: &[u8]) -> Option<Vec<u8>> {
     if name.eq_ignore_ascii_case(b"HTTP_PROXY") {
         return None;
     }
-    let Some(req) = vm.server_request.as_ref() else {
-        return None;
-    };
+    let req = vm.server_request.as_ref()?;
     // Last match wins, matching FCGI_GETENV's overwrite semantics.
     req.server
         .iter()
@@ -2827,7 +2824,7 @@ fn time_sleep_until(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let target = crate::vm::ops::to_double(&arg(a, 0));
     // UINT64_MAX / 1e9
     const TOP: f64 = (u64::MAX / 1_000_000_000) as f64;
-    if !(target >= 0.0 && target <= TOP) {
+    if !(0.0..=TOP).contains(&target) {
         vm.arg_value_error(1, &format!("must be between 0 and {}", TOP as u64));
         return Zval::Null;
     }
@@ -2842,10 +2839,7 @@ fn time_sleep_until(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     }
     let dur = std::time::Duration::from_secs_f64(target - now);
-    if !vm.sleep_interruptible(dur) {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(vm.sleep_interruptible(dur))
 }
 
 fn usleep(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -3007,10 +3001,11 @@ fn php_getopt(
                     invalid: true,
                 });
             }
-            if let Some(n) = &o.name {
-                if cur[2..].starts_with(n) && arg_end == n.len() {
-                    break;
-                }
+            if let Some(n) = &o.name
+                && cur[2..].starts_with(n)
+                && arg_end == n.len()
+            {
+                break;
             }
         }
         *optchr = 0;
@@ -3315,10 +3310,10 @@ fn get_extension_funcs(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn sys_get_temp_dir(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
-    if let Some(d) = vm.ini.get(b"sys_temp_dir".as_slice()) {
-        if !d.is_empty() {
-            return Zval::Str(d.clone());
-        }
+    if let Some(d) = vm.ini.get(b"sys_temp_dir".as_slice())
+        && !d.is_empty()
+    {
+        return Zval::Str(d.clone());
     }
     Zval::from(
         std::env::temp_dir()
@@ -3486,10 +3481,10 @@ fn headers_sent(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         (Some((f, l)), true) => (f.clone(), *l),
         _ => (ZStr::empty(), 0),
     };
-    if a.len() >= 2 {
-        if let Zval::Ref(r) = &(*a.at(1)) {
-            r.set(Zval::Long(line as i64));
-        }
+    if a.len() >= 2
+        && let Zval::Ref(r) = &(*a.at(1))
+    {
+        r.set(Zval::Long(line as i64));
     }
     if let Some(Zval::Ref(r)) = a.first().as_deref() {
         if r.has_sources() {

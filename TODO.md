@@ -17,7 +17,7 @@ fresh corpus results.
   driver parity. The MySQL drivers use libmysqlclient, whose handshake and
   connection attributes differ from mysqlnd.
 - **FFI.** Continue coverage of callbacks, aggregate values passed by value
-  and external pointer storage. See [the architecture notes](CLAUDE.md).
+  and external pointer storage. See [the FFI notes](AGENTS.md#ini-browscap-and-ffi).
 - **Performance.** Track the current benchmark commands, measurements and
   optimization work in the [interpreter roadmap](docs/performance-roadmap.md).
 

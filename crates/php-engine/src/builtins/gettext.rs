@@ -116,7 +116,7 @@ fn taken(p: *mut c_char) -> Option<Zval> {
 /// pointer the message was not translated, and PHP returns the whole original
 /// string (`RETURN_STR_COPY(msgid)`) rather than the truncated C prefix.
 fn translated(p: *mut c_char, input: &CString, full: &[u8]) -> Zval {
-    if !p.is_null() && p as *const c_char == input.as_ptr() {
+    if !p.is_null() && std::ptr::eq(p, input.as_ptr()) {
         return Zval::Str(ZStr::new(full.to_vec()));
     }
     taken(p).unwrap_or_else(|| Zval::Str(ZStr::new(full.to_vec())))

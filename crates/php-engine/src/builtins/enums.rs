@@ -109,11 +109,10 @@ fn ensure_backed(vm: &mut Vm, ce: &Rc<ClassEntry>) -> bool {
             return false;
         };
         let v = case_value(o);
-        let ok = match (&v, ce.enum_backing) {
-            (Zval::Long(_), mask::LONG) => true,
-            (Zval::Str(_), mask::STRING) => true,
-            _ => false,
-        };
+        let ok = matches!(
+            (&v, ce.enum_backing),
+            (Zval::Long(_), mask::LONG) | (Zval::Str(_), mask::STRING)
+        );
         if !ok {
             // `zend_type_error`: catchable TypeError, same message as Zend
             vm.type_error(format!(
@@ -234,10 +233,10 @@ fn from_impl(vm: &mut Vm, args: &CallArgs, try_: bool) -> Zval {
         let Some(case) = enum_case(vm, &ce, &n) else {
             return Zval::Null;
         };
-        if let Zval::Obj(o) = &case {
-            if crate::vm::ops::is_identical(vm, &case_value(o), &v) {
-                return case;
-            }
+        if let Zval::Obj(o) = &case
+            && crate::vm::ops::is_identical(vm, &case_value(o), &v)
+        {
+            return case;
         }
     }
     if try_ {

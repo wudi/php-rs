@@ -151,8 +151,8 @@ fn inspect(
         .map(|entry| entry.data)
         .collect();
     let secure = manifest["config"]["secure-http"] != false;
-    let offline =
-        env::var_os("COMPOSER_DISABLE_NETWORK").is_some_and(|value| value != "" && value != "0");
+    let offline = env::var_os("COMPOSER_DISABLE_NETWORK")
+        .is_some_and(|value| !value.is_empty() && value != "0");
     let comparison = tempfile::tempdir()?;
     let baseline = comparison.path().join("vendor");
     let failed = if zips.is_empty() {
@@ -189,7 +189,7 @@ fn inspect(
         let data = entry.data;
         let destination = &entry.path;
         let symbolic =
-            fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.is_symlink());
+            fs::symlink_metadata(destination).is_ok_and(|metadata| metadata.is_symlink());
         let mut changes = symbolic.then(|| format!("{} is a symbolic link.", entry.path.display()));
         let mut compare_from = None;
         let mut check_version = false;

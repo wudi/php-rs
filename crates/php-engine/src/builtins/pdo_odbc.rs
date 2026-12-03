@@ -157,6 +157,10 @@ fn sql_error(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep the ODBC diagnostic fields explicit at their C API boundary"
+)]
 fn fill_einfo(
     e: &mut ErrInfo,
     rc: SQLRETURN,
@@ -790,11 +794,9 @@ impl OdbcStmt {
         if ind == unixodbc::SQL_NULL_DATA {
             return Zval::Null;
         }
-        if !succeeded(rc) && rc != unixodbc::SQL_NO_DATA {
-            if rc != unixodbc::SQL_SUCCESS_WITH_INFO {
-                odbc_err!(None, &self.db, None, h, "SQLGetData");
-                return Zval::Null;
-            }
+        if !succeeded(rc) && rc != unixodbc::SQL_NO_DATA && rc != unixodbc::SQL_SUCCESS_WITH_INFO {
+            odbc_err!(None, &self.db, None, h, "SQLGetData");
+            return Zval::Null;
         }
         if succeeded(rc) && ind >= 0 && (ind as usize) < LONG_COLUMN_BUFFER_SIZE {
             let n = (ind as usize).min(chunk.len());
@@ -1155,7 +1157,7 @@ impl PdoDriver for OdbcDriver {
                 unixodbc::SQLSetStmtAttr(
                     h,
                     SQL_ATTR_CURSOR_SCROLLABLE,
-                    int_as_ptr(SQL_SCROLLABLE as usize),
+                    int_as_ptr(SQL_SCROLLABLE),
                     0,
                 )
             };
@@ -1492,16 +1494,8 @@ fn long_attr(vm: &mut Vm, v: &Zval) -> Option<i64> {
     match v.deref() {
         Zval::Long(l) => Some(l),
         Zval::Bool(b) => Some(b as i64),
-        Zval::Str(s) => {
-            if crate::vm::ops::is_numeric_str(s.as_bytes(), false).is_some() {
-                Some(to_long(&v.deref()))
-            } else {
-                vm.type_error(format!(
-                    "Attribute value must be of type int for selected attribute, {} given",
-                    v.deref().value_name()
-                ));
-                None
-            }
+        Zval::Str(s) if crate::vm::ops::is_numeric_str(s.as_bytes(), false).is_some() => {
+            Some(to_long(&v.deref()))
         }
         _ => {
             vm.type_error(format!(

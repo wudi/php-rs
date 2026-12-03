@@ -76,7 +76,7 @@ pub(super) fn timestamp_seconds(ticks: i64) -> libc::time_t {
 
 pub(super) fn valid_timestamp(timestamp: libc::time_t) -> bool {
     let max = if size_of::<libc::time_t>() > 4 {
-        0x3aff_f487_cf_i64
+        0x003a_fff4_87cf_i64
     } else {
         i64::from(i32::MAX)
     };
@@ -93,9 +93,9 @@ pub(super) fn ctime(timestamp: libc::time_t) -> [u8; 128] {
     let mut text = [0u8; 128];
     let mut output = &mut text[..25];
     if timestamp == 0 {
-        let _ = write!(output, "*Bad* {:016x}\n", 0);
+        let _ = writeln!(output, "*Bad* {:016x}", 0);
     } else {
-        let _ = write!(output, "*Bad* 0x{:016x}\n", timestamp as u64);
+        let _ = writeln!(output, "*Bad* 0x{:016x}", timestamp as u64);
     }
     text
 }
@@ -105,8 +105,8 @@ mod tests {
     use super::*;
     #[test]
     fn bad_timestamp_retains_twenty_five_byte_diagnostic_and_nul() {
-        assert!(valid_timestamp(0x3aff_f487_cf));
-        assert!(!valid_timestamp(0x3aff_f487_d0));
+        assert!(valid_timestamp(0x003a_fff4_87cf));
+        assert!(!valid_timestamp(0x003a_fff4_87d0));
         assert!(valid_timestamp(-1));
         let bytes = ctime(i64::MAX);
         assert_eq!(&bytes[..26], b"*Bad* 0x7fffffffffffffff\n\0");

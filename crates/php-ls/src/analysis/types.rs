@@ -241,7 +241,7 @@ impl ConstantLiteral {
         }
     }
 
-    pub(super) fn as_type(self) -> TypeRef {
+    pub(super) fn into_type(self) -> TypeRef {
         match self {
             Self::Integer(value) => TypeRef::IntegerArgument(value),
             Self::String(value) => TypeRef::StringLiteral(value),
@@ -2360,7 +2360,7 @@ impl DocumentedCall<'_> {
                     TypeRef::IntegerArgument(_) => value.clone(),
                     TypeRef::Constant(reference) => reference
                         .literal(self.index)
-                        .map_or(TypeRef::Unknown, ConstantLiteral::as_type),
+                        .map_or(TypeRef::Unknown, ConstantLiteral::into_type),
                     value => resolve_value(self.index, value),
                 };
                 // This type is used only to select the PHPDoc branch. A
@@ -2507,7 +2507,7 @@ fn default_argument(
         };
         return class
             .and_then(|class| class_constant(index, &class, name.trim(), scope))
-            .map_or(TypeRef::Unknown, ConstantLiteral::as_type);
+            .map_or(TypeRef::Unknown, ConstantLiteral::into_type);
     }
     match default.to_ascii_lowercase().as_str() {
         "true" => TypeRef::Scalar("true"),
@@ -3349,7 +3349,7 @@ fn resolve_literal_value(index: &WorkspaceIndex, ty: &TypeRef) -> TypeRef {
     match ty {
         TypeRef::Constant(reference) => reference
             .literal(index)
-            .map_or(TypeRef::Unknown, ConstantLiteral::as_type),
+            .map_or(TypeRef::Unknown, ConstantLiteral::into_type),
         ty if ty.literal_scalar().is_some() => ty.clone(),
         TypeRef::ArrayShape(fields, open) => TypeRef::ArrayShape(
             fields
@@ -3509,7 +3509,7 @@ fn backed_enum_values(index: &WorkspaceIndex, class: &str) -> Option<TypeRef> {
         else {
             return Some(TypeRef::Scalar(backing));
         };
-        let value = file.literal_constants[position].1.clone().as_type();
+        let value = file.literal_constants[position].1.clone().into_type();
         if value.literal_scalar() != Some(backing) {
             return Some(TypeRef::Scalar(backing));
         }
@@ -4206,7 +4206,7 @@ pub fn resolve_value(index: &WorkspaceIndex, ty: &TypeRef) -> TypeRef {
         ty if let Some(scalar) = ty.literal_scalar() => TypeRef::Scalar(scalar),
         TypeRef::Constant(reference) => {
             reference.literal(index).map_or(TypeRef::Unknown, |value| {
-                resolve_value(index, &value.as_type())
+                resolve_value(index, &value.into_type())
             })
         }
         TypeRef::FunctionReturn(call) => function_return(index, &call.candidates, &call.args),
@@ -4347,7 +4347,7 @@ pub fn template_bindings(
         for edge in file
             .heritage
             .iter()
-            .filter(|edge| edge.child.eq_ignore_ascii_case(&class))
+            .filter(|edge| edge.child.eq_ignore_ascii_case(class))
         {
             let annotations = match edge.kind {
                 HeritageKind::Extends => doc.extends.as_slice(),
@@ -6487,8 +6487,7 @@ pub(crate) fn infer_var_type_at(
     let last = analysis
         .assignments
         .iter()
-        .filter(|assign| assign.function == function && assign.var == var && assign.at <= at)
-        .next_back();
+        .rfind(|assign| assign.function == function && assign.var == var && assign.at <= at);
     if let Some(assign) = last {
         return match index {
             Some(index) => Some(resolve_value(index, &assign.ty)),
@@ -6564,7 +6563,7 @@ pub fn receiver_class(
 }
 
 /// Trait/interface/class names for `Foo` written at `ctx`.
-pub fn class_text<'a>(analysis: &'a FileAnalysis, name: &php_ast::Name, ctx: u32) -> String {
+pub fn class_text(analysis: &FileAnalysis, name: &php_ast::Name, ctx: u32) -> String {
     analysis
         .contexts
         .get(ctx as usize)

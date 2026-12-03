@@ -58,7 +58,7 @@ enabled modules and native library versions before updating the table:
 
 ```bash
 docker run --rm -v "$PWD:/src" -w /src php-rs-linux-ref \
-  /opt/php-reference/bin/php scripts/gen_stub_constants.php \
+  /opt/php-reference/bin/php -n scripts/gen_stub_constants.php \
   /opt/php-reference/bin/php \
   crates/php-engine/src/builtins/stub_consts_linux.rs
 ```

@@ -129,11 +129,11 @@ mod tests {
                 A::Size(17),
                 A::from(19 as libc::c_ulong)
             ],
-            256 as u32,
-            65536 as u32,
+            256_u32,
+            65536_u32,
             u32::MAX,
             u64::MAX,
-            17 as usize,
+            17_usize,
             19 as libc::c_ulong
         );
         compare!(

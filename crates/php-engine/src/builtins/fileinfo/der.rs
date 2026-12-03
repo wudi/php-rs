@@ -122,14 +122,17 @@ fn format_value(tag: u32, data: &[u8], output: &mut [u8; 128]) {
         }
         23 if data.len() >= 12 => {
             let mut date = *b"20YY-MM-DD HH:MM:SS GMT";
-            for (offset, pair) in [2, 5, 8, 11, 14, 17].into_iter().zip(data.chunks_exact(2)) {
+            for (offset, pair) in [2, 5, 8, 11, 14, 17]
+                .into_iter()
+                .zip(data.as_chunks::<2>().0)
+            {
                 date[offset..offset + 2].copy_from_slice(pair);
             }
             output[..date.len()].copy_from_slice(&date);
         }
         _ => {
             const HEX: &[u8; 16] = b"0123456789abcdef";
-            for (pair, &byte) in output[..126].chunks_exact_mut(2).zip(data) {
+            for (pair, &byte) in output[..126].as_chunks_mut::<2>().0.iter_mut().zip(data) {
                 pair[0] = HEX[usize::from(byte >> 4)];
                 pair[1] = HEX[usize::from(byte & 15)];
             }

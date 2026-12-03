@@ -450,7 +450,10 @@ fn get_region(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if !super::check_status(vm, status, "error obtaining region") {
         return Zval::Bool(false);
     }
-    let s: Vec<u8> = out[..n.max(0) as usize].iter().map(|&c| c as u8).collect();
+    let s: Vec<u8> = out[..n.max(0) as usize]
+        .iter()
+        .map(|&c| c.to_ne_bytes()[0])
+        .collect();
     Zval::Str(ZStr::new(s))
 }
 
@@ -867,7 +870,7 @@ pub fn debug_info(o: &ZObj) -> ZArray {
 
 /// The `intlcal_get_debug_info` time zone sub-array (calendar_class.cpp:341
 /// builds it from a clone of the calendar, whose zone is the same).
-pub fn debug_of(cal: *mut icu::UCalendar) -> ZArray {
+pub(crate) fn debug_of(cal: *mut icu::UCalendar) -> ZArray {
     let mut status: i32 = U_ZERO_ERROR;
     let mut buf = vec![0u16; 128];
     let mut n =

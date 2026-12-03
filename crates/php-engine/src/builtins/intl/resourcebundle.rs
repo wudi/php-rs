@@ -269,7 +269,7 @@ fn array_fetch(
     let mut status: i32 = U_ZERO_ERROR;
     let (key, index) = match offset.deref() {
         Zval::Str(s) => {
-            if s.len() == 0 {
+            if s.is_empty() {
                 if arg_num > 0 {
                     vm.arg_value_error(arg_num, "must not be empty");
                 } else {
@@ -417,10 +417,10 @@ fn ctor(
         vm.throw_error("Error", "ResourceBundle object is already constructed");
         return false;
     }
-    if let Some(l) = locale {
-        if !super::check_locale_len(vm, l.len()) {
-            return false;
-        }
+    if let Some(l) = locale
+        && !super::check_locale_len(vm, l.len())
+    {
+        return false;
     }
     let loc = match locale {
         Some(l) => String::from_utf8_lossy(l).into_owned(),
@@ -577,7 +577,7 @@ fn locales(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         }
         let s = if len > 0 {
             // SAFETY: uenum_next returned `len` bytes
-            unsafe { std::slice::from_raw_parts(p as *const u8, len as usize) }.to_vec()
+            unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len as usize) }.to_vec()
         } else {
             Vec::new()
         };

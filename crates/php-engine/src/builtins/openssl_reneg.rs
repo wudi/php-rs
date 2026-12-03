@@ -33,12 +33,12 @@ struct Session {
 }
 
 thread_local! {
-    static PREPARED: RefCell<Option<Zval>> = RefCell::new(None);
+    static PREPARED: RefCell<Option<Zval>> = const { RefCell::new(None) };
     static SESSIONS: RefCell<HashMap<usize, Session>> = RefCell::new(HashMap::new());
     /// Set from the info callback, which runs inside `SSL_read`/`SSL_accept`.
     /// `after_read` takes it. Kept apart from the session map so a drop of the
     /// `SSL*` between the callback and the read's return cannot lose the notice.
-    static PENDING: RefCell<Option<Option<Zval>>> = RefCell::new(None);
+    static PENDING: RefCell<Option<Option<Zval>>> = const { RefCell::new(None) };
 }
 
 unsafe extern "C" {
@@ -118,9 +118,7 @@ pub fn after_read(vm: &mut Vm, owner_id: i64, ssl_ptr: usize) -> bool {
                     .find(|(_, session)| session.pending_notify)
                     .map(|(key, _)| *key)
             };
-            let Some(key) = key else {
-                return None;
-            };
+            let key = key?;
             let session = sessions.get_mut(&key)?;
             session.pending_notify = false;
             Some(session.callback.clone())

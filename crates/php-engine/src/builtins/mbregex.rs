@@ -373,12 +373,13 @@ fn compile(vm: &mut Vm, pat: &[u8], opts: u32, syntax: usize, ei: usize) -> Opti
     }
     // php_mbregex_compile_pattern: a cache hit on the same pattern compiled
     // with other options replaces the regex MBREX(search_re) points at
-    if let Some((p, o, s, e)) = &vm.ext.mb_regex.search_re_key {
-        if p.as_slice() == pat && (*o, *s, *e) != (opts, syntax, ei) {
-            vm.ext.mb_regex.search_re = None;
-            vm.ext.mb_regex.search_re_key = None;
-            vm.ext.mb_regex.search_regs = None;
-        }
+    if let Some((p, o, s, e)) = &vm.ext.mb_regex.search_re_key
+        && p.as_slice() == pat
+        && (*o, *s, *e) != (opts, syntax, ei)
+    {
+        vm.ext.mb_regex.search_re = None;
+        vm.ext.mb_regex.search_re_key = None;
+        vm.ext.mb_regex.search_regs = None;
     }
     Some(Box::new(Re(reg)))
 }
@@ -1110,10 +1111,10 @@ fn mb_ereg_search_getpos(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
 fn mb_ereg_search_setpos(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut pos = to_long(&arg(a, 0));
     let len = vm.ext.mb_regex.search_str.as_ref().map(|s| s.len());
-    if pos < 0 {
-        if let Some(len) = len {
-            pos += len as i64;
-        }
+    if pos < 0
+        && let Some(len) = len
+    {
+        pos += len as i64;
     }
     if pos < 0 || len.is_some_and(|len| pos > len as i64) {
         vm.arg_value_error(1, "is out of range");

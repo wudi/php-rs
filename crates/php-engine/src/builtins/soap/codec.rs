@@ -772,6 +772,10 @@ fn write_value(
     )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep SOAP wire options and encoding context explicit"
+)]
 fn write_value_with_header(
     out: &mut String,
     version: SoapVersion,
@@ -973,7 +977,7 @@ fn write_value_with_header(
             };
             let kind = namespaces.qname(kind, version)?;
             write_array_type(out, version, &kind, &[items.len()]);
-            if let Some(kind) = explicit.or_else(|| match value {
+            if let Some(kind) = explicit.or(match value {
                 SoapValue::Typed(kind, _) => Some(kind.as_str()),
                 _ => None,
             }) {
@@ -1183,6 +1187,10 @@ fn write_array_type(out: &mut String, version: SoapVersion, kind: &str, dimensio
     out.push('"');
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep SOAP wire options and encoding context explicit"
+)]
 pub(super) fn encode_message(
     version: SoapVersion,
     uri: &str,
@@ -1206,6 +1214,10 @@ pub(super) fn encode_message(
     )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep SOAP wire options and encoding context explicit"
+)]
 pub(super) fn encode_message_ex(
     version: SoapVersion,
     uri: &str,
@@ -1288,10 +1300,14 @@ pub(super) fn encode_message_ex(
         }
         write!(out, "</{prefix}:{tag}>").unwrap();
     }
-    write!(out, "</{env}:Body></{env}:Envelope>\n").unwrap();
+    writeln!(out, "</{env}:Body></{env}:Envelope>").unwrap();
     Ok(out)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep SOAP wire options and encoding context explicit"
+)]
 fn envelope_open<'a>(
     version: SoapVersion,
     uri: &'a str,
@@ -1477,7 +1493,7 @@ pub(super) fn encode_document(
         }
         write!(out, "</{env}:Body>").unwrap();
     }
-    write!(out, "</{env}:Envelope>\n").unwrap();
+    writeln!(out, "</{env}:Envelope>").unwrap();
     Ok(out)
 }
 
@@ -1653,7 +1669,7 @@ fn encode_fault_xml(
         }
         None => {}
     }
-    write!(out, "</{env}:Fault></{env}:Body></{env}:Envelope>\n").unwrap();
+    writeln!(out, "</{env}:Fault></{env}:Body></{env}:Envelope>").unwrap();
     Ok(out)
 }
 

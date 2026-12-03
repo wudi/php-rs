@@ -523,7 +523,7 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &CallArgs) -> bool {
     }
     // `datefmt_process_calendar_arg` + `setCalendar` then `adoptTimeZone`
     let (cal, owned) = match &cal_obj {
-        Some(ob) => match super::calendar::cal_of(&ob) {
+        Some(ob) => match super::calendar::cal_of(ob) {
             Some(c) if !c.is_null() => (c, false),
             _ => {
                 errors_set(
@@ -1148,7 +1148,7 @@ fn set_calendar(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let cloc = icu::cstring(loc.as_bytes());
     let mut status: i32 = U_ZERO_ERROR;
     let newcal = match &cal_obj {
-        Some(ob) => match super::calendar::cal_of(&ob) {
+        Some(ob) => match super::calendar::cal_of(ob) {
             Some(c) if !c.is_null() => unsafe { icu::ucal_clone(c, &mut status) },
             _ => {
                 errors_set(
@@ -1272,10 +1272,7 @@ fn set_pattern(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let u = utf16_of(&value);
     let p = udat_of(&o).unwrap_or(std::ptr::null_mut());
     unsafe { icu::udat_applyPattern(p, 0, u.as_ptr(), u.len() as i32) };
-    if !check(vm, &o, "Error setting symbol value") {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(check(vm, &o, "Error setting symbol value"))
 }
 
 fn get_locale(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -1389,10 +1386,7 @@ fn set_time_zone(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let u = utf16_of(id.as_bytes());
     unsafe { icu::phprs_udat_set_time_zone(p, u.as_ptr(), u.len() as i32) };
     set_obj(&o, U_ZERO_ERROR, None);
-    if !check(vm, &o, "Error setting formatter timezone") {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(check(vm, &o, "Error setting formatter timezone"))
 }
 
 /// `udat_format` into UTF-8 (the two-call pattern of `internal_format`).

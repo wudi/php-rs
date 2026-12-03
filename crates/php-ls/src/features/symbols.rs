@@ -20,6 +20,8 @@ use crate::features::{cancelled, null, ok, params};
 use crate::server::Server;
 use crate::uri;
 
+type SymbolOffsets = ((usize, usize), (usize, usize));
+
 /// Upper bound for `workspace/symbol` results.
 const SYMBOL_LIMIT: usize = 500;
 
@@ -97,11 +99,7 @@ fn outline(server: &Server, path: &Path) -> Option<Vec<DocumentSymbol>> {
 
 /// A declaration's `(range, selection_range)` in byte offsets, or `None` when
 /// the span is synthetic (zero length or past the end of the text).
-fn offsets(
-    decl: &Decl,
-    len: usize,
-    repaired_tail: bool,
-) -> Option<((usize, usize), (usize, usize))> {
+fn offsets(decl: &Decl, len: usize, repaired_tail: bool) -> Option<SymbolOffsets> {
     let mut written = decl.span;
     if repaired_tail {
         written.end = written.end.min(len as u32);
@@ -146,8 +144,7 @@ fn document_symbols(
     }
 
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); decls.len()];
-    let mut rendered: Vec<Option<((usize, usize), (usize, usize))>> =
-        Vec::with_capacity(decls.len());
+    let mut rendered: Vec<Option<SymbolOffsets>> = Vec::with_capacity(decls.len());
     let mut seen = HashSet::with_capacity(decls.len());
     let mut roots = Vec::new();
     for (index, decl) in decls.iter().enumerate() {
@@ -179,7 +176,7 @@ fn render(
     index: usize,
     decls: &[Decl],
     children: &[Vec<usize>],
-    rendered: &[Option<((usize, usize), (usize, usize))>],
+    rendered: &[Option<SymbolOffsets>],
     lines: &LineIndex,
     text: &str,
 ) -> DocumentSymbol {
@@ -259,7 +256,7 @@ fn workspace_symbols<'a>(server: &'a Server, query: &str) -> Vec<SymbolInformati
                 lowered,
                 SymbolHit {
                     name,
-                    container: container,
+                    container,
                     kind,
                     source,
                 },
@@ -671,8 +668,10 @@ class Other { function getFooBar() {} }
     #[test]
     fn workspace_symbols_filter_namespaces_and_report_containers() {
         let (connection, _client) = lsp_server::Connection::memory();
-        let mut config = crate::config::Config::default();
-        config.builtins = false;
+        let config = crate::config::Config {
+            builtins: false,
+            ..Default::default()
+        };
         let mut server = Server::new(connection, config);
         server.open_document(
             "/symbols.php".into(),
@@ -706,8 +705,10 @@ namespace { class ApiRequest {} }
     #[test]
     fn workspace_symbol_limit_applies_after_ranking() {
         let (connection, _client) = lsp_server::Connection::memory();
-        let mut config = crate::config::Config::default();
-        config.builtins = false;
+        let config = crate::config::Config {
+            builtins: false,
+            ..Default::default()
+        };
         let mut server = Server::new(connection, config);
         let mut text = String::from("<?php\n");
         for n in (0..SYMBOL_LIMIT + 5).rev() {

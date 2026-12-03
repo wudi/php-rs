@@ -139,7 +139,7 @@ impl Context {
             Json::Bool(false)
         );
         let offline = env::var_os("COMPOSER_DISABLE_NETWORK")
-            .is_some_and(|value| value != "" && value != "0");
+            .is_some_and(|value| !value.is_empty() && value != "0");
         if !(url_str.starts_with("https://")
             || (!secure_http && url_str.starts_with("http://"))
             || url_str.starts_with("file://"))

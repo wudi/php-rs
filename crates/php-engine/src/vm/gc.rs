@@ -630,29 +630,29 @@ fn children(graph: &Graph, k: Key) -> Vec<Key> {
 }
 
 /// The values a native or closure `Extra` holds.
-fn extra_children(graph: &Graph, o: &ZObject, mut out: &mut Vec<Key>, visible: bool) {
+fn extra_children(graph: &Graph, o: &ZObject, out: &mut Vec<Key>, visible: bool) {
     match &*o.extra.borrow() {
         Extra::Closure(c) => {
             if let Some(t) = &c.this {
                 out.push(graph.object(t.rc()));
             }
             for v in c.statics.borrow().iter() {
-                zval_key(graph, v, &mut out);
+                zval_key(graph, v, out);
             }
         }
         Extra::Generator(g) => {
             if let Some(f) = &g.frame {
-                frame_children(graph, f, &mut out);
+                frame_children(graph, f, out);
             }
             if let Some(c) = &g.closure {
                 out.push(graph.object(c.rc()));
             }
             for v in [&g.value, &g.key, &g.retval] {
-                zval_key(graph, v, &mut out);
+                zval_key(graph, v, out);
             }
             match &g.delegate {
                 Some(crate::vm::generator::Delegate::Array { arr, .. }) => {
-                    zval_key(graph, &Zval::Arr(arr.clone()), &mut out);
+                    zval_key(graph, &Zval::Arr(arr.clone()), out);
                     // the clone above is temporary; count the real holder only
                 }
                 Some(crate::vm::generator::Delegate::Gen(o))
@@ -664,9 +664,9 @@ fn extra_children(graph: &Graph, o: &ZObject, mut out: &mut Vec<Key>, visible: b
         }
         Extra::Native(b) => {
             if visible {
-                b.gc_trace(&mut |v| zval_key(graph, v, &mut out));
+                b.gc_trace(&mut |v| zval_key(graph, v, out));
             } else {
-                b.trace(&mut |v| zval_key(graph, v, &mut out));
+                b.trace(&mut |v| zval_key(graph, v, out));
             }
         }
         _ => {}

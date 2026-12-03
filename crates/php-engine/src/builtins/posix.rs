@@ -238,7 +238,7 @@ fn uname(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
         let bytes: Vec<u8> = f
             .iter()
             .take_while(|&&c| c != 0)
-            .map(|&c| c as u8)
+            .map(|&c| c.to_ne_bytes()[0])
             .collect();
         zs(bytes)
     };
@@ -279,7 +279,7 @@ fn fd_arg(vm: &mut Vm, v: &Zval, func: &str, want_coerce: bool) -> Result<Option
         let coerced = match v.deref() {
             Zval::Long(l) => Some(l),
             Zval::Ref(_) | Zval::Double(_) | Zval::Str(_) | Zval::Bool(_) | Zval::Null => {
-                match vm.parse_arg_long_weak(&v) {
+                match vm.parse_arg_long_weak(v) {
                     Some(Some(l)) => Some(l),
                     Some(None) | None => None,
                 }
@@ -435,14 +435,12 @@ fn mknod(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         .as_deref()
         .map(crate::vm::ops::to_long)
         .unwrap_or(0);
-    if (mode & libc::S_IFCHR as i64) != 0 || (mode & libc::S_IFBLK as i64) != 0 {
-        if major == 0 {
-            vm.arg_value_error(
-                3,
-                "cannot be 0 for the POSIX_S_IFCHR and POSIX_S_IFBLK modes",
-            );
-            return Zval::Null;
-        }
+    if ((mode & libc::S_IFCHR as i64) != 0 || (mode & libc::S_IFBLK as i64) != 0) && major == 0 {
+        vm.arg_value_error(
+            3,
+            "cannot be 0 for the POSIX_S_IFCHR and POSIX_S_IFBLK modes",
+        );
+        return Zval::Null;
     }
     // makedev on macOS sits behind a deprecated macro; the raw bit layout is
     // major<<24 | minor (BSD), matching sys/sysmacros.h on Linux glibc
@@ -456,7 +454,7 @@ fn mknod(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn access_impl(vm: &mut Vm, a: &CallArgs, eaccess: bool) -> Zval {
-    let path = vm.zval_to_bytes_silent(&a.first().as_deref().unwrap_or(&Zval::Null));
+    let path = vm.zval_to_bytes_silent(a.first().as_deref().unwrap_or(&Zval::Null));
     if path.is_empty() {
         if eaccess {
             // posix.c: zend_argument_must_not_be_empty_error(1)
@@ -628,19 +626,19 @@ fn lim_val(v: libc::rlim_t) -> Zval {
 }
 
 fn getrlimit(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    if let Some(v) = a.first() {
-        if !matches!(v.deref(), Zval::Null) {
-            let res = crate::vm::ops::to_long(&v);
-            let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
-            if unsafe { libc::getrlimit(res as RlimitResource, &mut rl) } < 0 {
-                last_error(vm, errno());
-                return Zval::Bool(false);
-            }
-            let mut out = ZArray::new();
-            out.push(lim_val(rl.rlim_cur));
-            out.push(lim_val(rl.rlim_max));
-            return Zval::arr(out);
+    if let Some(v) = a.first()
+        && !matches!(v.deref(), Zval::Null)
+    {
+        let res = crate::vm::ops::to_long(&v);
+        let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrlimit(res as RlimitResource, &mut rl) } < 0 {
+            last_error(vm, errno());
+            return Zval::Bool(false);
         }
+        let mut out = ZArray::new();
+        out.push(lim_val(rl.rlim_cur));
+        out.push(lim_val(rl.rlim_max));
+        return Zval::arr(out);
     }
     let mut out = ZArray::new();
     for (limit, name) in rlimit_list() {

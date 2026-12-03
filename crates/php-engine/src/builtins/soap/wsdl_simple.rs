@@ -168,7 +168,7 @@ fn describe_restriction(
                 }
             })
         })
-        .unwrap_or_else(|| match resolved {
+        .unwrap_or(match resolved {
             SimpleType::Primitive(kind) => kind.as_str(),
             _ => "anyType",
         });

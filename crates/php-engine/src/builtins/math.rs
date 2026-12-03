@@ -164,11 +164,10 @@ pub fn strtol_base(s: &[u8], base: i64) -> i64 {
         } else {
             base = 10;
         }
-    } else if base == 16 && (s[i..].starts_with(b"0x") || s[i..].starts_with(b"0X")) {
-        i += 2;
-    } else if base == 2 && (s[i..].starts_with(b"0b") || s[i..].starts_with(b"0B")) {
-        i += 2;
-    } else if base == 8 && (s[i..].starts_with(b"0o") || s[i..].starts_with(b"0O")) {
+    } else if (base == 16 && (s[i..].starts_with(b"0x") || s[i..].starts_with(b"0X")))
+        || (base == 2 && (s[i..].starts_with(b"0b") || s[i..].starts_with(b"0B")))
+        || (base == 8 && (s[i..].starts_with(b"0o") || s[i..].starts_with(b"0O")))
+    {
         i += 2;
     }
     if !(2..=36).contains(&base) {
@@ -493,9 +492,9 @@ fn base_to_dec(vm: &mut Vm, s: &[u8], base: u32, fname: &str) -> Zval {
         }
     }
     if invalid {
-        vm.deprecated(format!(
-            "Invalid characters passed for attempted conversion, these have been ignored"
-        ));
+        vm.deprecated(
+            "Invalid characters passed for attempted conversion, these have been ignored",
+        );
     }
     let _ = fname;
     if use_float {

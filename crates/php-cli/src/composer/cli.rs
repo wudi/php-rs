@@ -1139,8 +1139,8 @@ pub(super) fn complete(mut args: impl Iterator<Item = OsString>) -> Result<ExitC
     Ok(ExitCode::SUCCESS)
 }
 
-pub(super) fn self_update(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
-    while let Some(arg) = args.next() {
+pub(super) fn self_update(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
+    for arg in args {
         if matches!(arg.to_str(), Some("-h" | "--help")) {
             println!("Usage: php-rs composer self-update [options] [--] [<version>]");
             println!();

@@ -127,13 +127,12 @@ pub(crate) fn normalize_vpath(path: &[u8]) -> Vec<u8> {
     buf
 }
 
+type TranslatedPath = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+
 /// `php_cli_server_request_translate_vpath`: map the vpath onto the document
 /// root, resolving a directory to its index file and splitting off PATH_INFO.
 /// Returns (vpath, path_translated, path_info).
-pub(crate) fn translate_vpath(
-    docroot: &[u8],
-    vpath: Option<&[u8]>,
-) -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>) {
+pub(crate) fn translate_vpath(docroot: &[u8], vpath: Option<&[u8]>) -> TranslatedPath {
     const INDEX_FILES: [&[u8]; 2] = [b"index.php", b"index.html"];
     let mut buf = docroot.to_vec();
     if let Some(vpath) = vpath
@@ -879,10 +878,9 @@ fn parse_request(buf: &[u8]) -> Parse {
             return Parse::Bad;
         }
         let head = &buf[..end];
-        let mut lines = head.split(|&c| c == b'\n').map(|l| {
-            let l = l.strip_suffix(b"\r").unwrap_or(l);
-            l
-        });
+        let mut lines = head
+            .split(|&c| c == b'\n')
+            .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
         let Some(request_line) = lines.next() else {
             return Parse::NeedMore;
         };

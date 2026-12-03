@@ -374,11 +374,11 @@ fn run_cli(args: &[String], ini: Vec<(String, String)>) -> ExitCode {
         eprintln!("PHP Fatal error: {err}");
         return ExitCode::from(1);
     }
-    if cfg.shared_store {
-        if let Err(err) = crate::configure_shared_store(true, Some(cfg.shared_store_mb)) {
-            eprintln!("PHP Fatal error: {err}");
-            return ExitCode::from(1);
-        }
+    if cfg.shared_store
+        && let Err(err) = crate::configure_shared_store(true, Some(cfg.shared_store_mb))
+    {
+        eprintln!("PHP Fatal error: {err}");
+        return ExitCode::from(1);
     }
     if cfg.http_pool {
         crate::configure_http_pool(true);
@@ -393,11 +393,11 @@ fn run_cli(args: &[String], ini: Vec<(String, String)>) -> ExitCode {
             }),
         );
     }
-    if cfg.task_workers > 0 {
-        if let Err(err) = crate::configure_task_queue(true, Some(cfg.task_workers)) {
-            eprintln!("PHP Fatal error: {err}");
-            return ExitCode::from(1);
-        }
+    if cfg.task_workers > 0
+        && let Err(err) = crate::configure_task_queue(true, Some(cfg.task_workers))
+    {
+        eprintln!("PHP Fatal error: {err}");
+        return ExitCode::from(1);
     }
 
     if !cfg.docroot.is_dir() {
@@ -407,11 +407,11 @@ fn run_cli(args: &[String], ini: Vec<(String, String)>) -> ExitCode {
         );
         return ExitCode::from(1);
     }
-    if let Some(router) = &cfg.router {
-        if !Path::new(router).is_file() {
-            eprintln!("php-rs serve: router script '{router}' does not exist");
-            return ExitCode::from(1);
-        }
+    if let Some(router) = &cfg.router
+        && !Path::new(router).is_file()
+    {
+        eprintln!("php-rs serve: router script '{router}' does not exist");
+        return ExitCode::from(1);
     }
 
     let server = match AppServer::bind(cfg) {
@@ -1179,11 +1179,12 @@ impl AppServer {
                 draining = true;
                 drain_started = Some(Instant::now());
             }
-            if let Some(limit) = self.cfg.max_requests {
-                if dispatched_total >= limit && !draining {
-                    draining = true;
-                    drain_started = Some(Instant::now());
-                }
+            if let Some(limit) = self.cfg.max_requests
+                && dispatched_total >= limit
+                && !draining
+            {
+                draining = true;
+                drain_started = Some(Instant::now());
             }
             if draining {
                 let all_done = conns
@@ -1510,92 +1511,90 @@ fn try_fast_path(
             false,
         ));
     }
-    if let Some(health) = &shared.health_path {
-        if matches!(req.method.as_str(), "GET" | "HEAD")
-            && req.vpath.as_deref() == Some(health.as_slice())
-        {
-            let shared_json = match &shared.shared_store {
-                Some(store) => {
-                    let st = store.stats();
-                    format!(
-                        ",\"shared_store\":{{\"entries\":{},\"bytes\":{},\"hits\":{},\"misses\":{}}}",
-                        st.entries, st.bytes, st.hits, st.misses
-                    )
-                }
-                None => String::new(),
-            };
-            let task_json = match &shared.task_queue {
-                Some(tq) => {
-                    let st = tq.stats();
-                    format!(
-                        ",\"task_queue\":{{\"workers\":{},\"pending\":{},\"delayed\":{},\"running\":{},\"completed\":{},\"failed\":{},\"schedules\":{}}}",
-                        st.workers,
-                        st.pending,
-                        st.delayed,
-                        st.running,
-                        st.completed,
-                        st.failed,
-                        st.schedules
-                    )
-                }
-                None => String::new(),
-            };
-            let pdo_json = if shared.pdo_pool {
-                let st = php_engine::pdo_pool::stats();
+    if let Some(health) = &shared.health_path
+        && matches!(req.method.as_str(), "GET" | "HEAD")
+        && req.vpath.as_deref() == Some(health.as_slice())
+    {
+        let shared_json = match &shared.shared_store {
+            Some(store) => {
+                let st = store.stats();
                 format!(
-                    ",\"pdo_pool\":{{\"open_connections\":{},\"hits\":{},\"misses\":{},\"liveness_failures\":{},\"idle_evictions\":{},\"lru_evictions\":{},\"txn_rollbacks\":{}}}",
-                    st.open_connections,
-                    st.hits,
-                    st.misses,
-                    st.liveness_failures,
-                    st.idle_evictions,
-                    st.lru_evictions,
-                    st.txn_rollbacks
+                    ",\"shared_store\":{{\"entries\":{},\"bytes\":{},\"hits\":{},\"misses\":{}}}",
+                    st.entries, st.bytes, st.hits, st.misses
                 )
-            } else {
-                String::new()
-            };
-            let body = format!(
-                "{{\"status\":\"ok\",\"workers\":{},\"requests\":{},\"active_connections\":{},\"keep_alive_reuses\":{},\"reload_generation\":{},\"reloads\":{},\"uptime_ms\":{}{}{}{}}}",
-                shared.workers,
-                shared.requests_served.load(Ordering::Relaxed),
-                active_conns,
-                shared.keep_alive_reuses.load(Ordering::Relaxed),
-                crate::reload_generation(),
-                shared.reloads_total.load(Ordering::Relaxed),
-                shared.started_at.elapsed().as_millis(),
-                shared_json,
-                task_json,
-                pdo_json
-            );
-            return Some(format_raw_response(
-                req.protocol,
-                200,
-                "application/json",
-                body.as_bytes(),
-                req.method == "HEAD",
-                keep_alive,
-                shared.keep_alive_timeout_secs,
-                remaining,
-            ));
-        }
+            }
+            None => String::new(),
+        };
+        let task_json = match &shared.task_queue {
+            Some(tq) => {
+                let st = tq.stats();
+                format!(
+                    ",\"task_queue\":{{\"workers\":{},\"pending\":{},\"delayed\":{},\"running\":{},\"completed\":{},\"failed\":{},\"schedules\":{}}}",
+                    st.workers,
+                    st.pending,
+                    st.delayed,
+                    st.running,
+                    st.completed,
+                    st.failed,
+                    st.schedules
+                )
+            }
+            None => String::new(),
+        };
+        let pdo_json = if shared.pdo_pool {
+            let st = php_engine::pdo_pool::stats();
+            format!(
+                ",\"pdo_pool\":{{\"open_connections\":{},\"hits\":{},\"misses\":{},\"liveness_failures\":{},\"idle_evictions\":{},\"lru_evictions\":{},\"txn_rollbacks\":{}}}",
+                st.open_connections,
+                st.hits,
+                st.misses,
+                st.liveness_failures,
+                st.idle_evictions,
+                st.lru_evictions,
+                st.txn_rollbacks
+            )
+        } else {
+            String::new()
+        };
+        let body = format!(
+            "{{\"status\":\"ok\",\"workers\":{},\"requests\":{},\"active_connections\":{},\"keep_alive_reuses\":{},\"reload_generation\":{},\"reloads\":{},\"uptime_ms\":{}{}{}{}}}",
+            shared.workers,
+            shared.requests_served.load(Ordering::Relaxed),
+            active_conns,
+            shared.keep_alive_reuses.load(Ordering::Relaxed),
+            crate::reload_generation(),
+            shared.reloads_total.load(Ordering::Relaxed),
+            shared.started_at.elapsed().as_millis(),
+            shared_json,
+            task_json,
+            pdo_json
+        );
+        return Some(format_raw_response(
+            req.protocol,
+            200,
+            "application/json",
+            body.as_bytes(),
+            req.method == "HEAD",
+            keep_alive,
+            shared.keep_alive_timeout_secs,
+            remaining,
+        ));
     }
-    if let Some(metrics) = &shared.metrics_path {
-        if matches!(req.method.as_str(), "GET" | "HEAD")
-            && req.vpath.as_deref() == Some(metrics.as_slice())
-        {
-            let body = format_prometheus_metrics(shared, active_conns);
-            return Some(format_raw_response(
-                req.protocol,
-                200,
-                "text/plain; version=0.0.4; charset=utf-8",
-                body.as_bytes(),
-                req.method == "HEAD",
-                keep_alive,
-                shared.keep_alive_timeout_secs,
-                remaining,
-            ));
-        }
+    if let Some(metrics) = &shared.metrics_path
+        && matches!(req.method.as_str(), "GET" | "HEAD")
+        && req.vpath.as_deref() == Some(metrics.as_slice())
+    {
+        let body = format_prometheus_metrics(shared, active_conns);
+        return Some(format_raw_response(
+            req.protocol,
+            200,
+            "text/plain; version=0.0.4; charset=utf-8",
+            body.as_bytes(),
+            req.method == "HEAD",
+            keep_alive,
+            shared.keep_alive_timeout_secs,
+            remaining,
+        ));
     }
     if shared.router.is_none() {
         let (vpath, translated, _) = translate_vpath(&shared.docroot, req.vpath.as_deref());

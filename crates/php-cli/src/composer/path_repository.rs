@@ -244,7 +244,7 @@ fn directories(root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     let mut matches = unsafe { matches.assume_init() };
     let mut paths = Vec::new();
     if status == 0 {
-        for index in 0..matches.gl_pathc as usize {
+        for index in 0..matches.gl_pathc {
             // gl_pathv contains gl_pathc NUL-terminated strings owned by matches.
             let matched = unsafe { CStr::from_ptr(*matches.gl_pathv.add(index)) }.to_bytes();
             let Some(directory) = matched.strip_suffix(b"/") else {
@@ -421,8 +421,8 @@ pub(super) fn install(
         .get("transport-options")
         .unwrap_or(&Value::Null);
     let force = transport["symlink"].as_bool();
-    let mirror =
-        env::var_os("COMPOSER_MIRROR_PATH_REPOS").is_some_and(|value| value != "" && value != "0");
+    let mirror = env::var_os("COMPOSER_MIRROR_PATH_REPOS")
+        .is_some_and(|value| !value.is_empty() && value != "0");
     if force.unwrap_or(!mirror) {
         let target = if transport["relative"] != false {
             relative_path(&parent.canonicalize()?, &source)

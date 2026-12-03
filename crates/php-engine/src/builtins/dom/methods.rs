@@ -1366,10 +1366,8 @@ fn nodes_equal(vm: &mut Vm, a: *mut ffi::xmlNode, b: *mut ffi::xmlNode, modern: 
                     == xmlbytes(ffi::php_dom_shim_entity_system_id(eb))
                 && content(a) == content(b);
         },
-        XML_PI_NODE => {
-            if node_name_bytes(a) != node_name_bytes(b) {
-                return false;
-            }
+        XML_PI_NODE if node_name_bytes(a) != node_name_bytes(b) => {
+            return false;
         }
         _ => {}
     }
@@ -2326,56 +2324,56 @@ pub fn doc_create_attribute_ns(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         throw_err(vm, &o, DomErr::InvalidState);
         return Zval::Bool(false);
     }
-    if let Some(uri) = &uri {
-        if !uri.is_empty() {
-            let h = cstr(uri);
-            let p = prefix.as_ref().map(|p| cstr(p));
-            let pptr = p.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
-            let ns = if modern {
-                // the mapper's declarations are not tied to a tree; keep them
-                // on the document's oldNs list until insertion
-                let mut ns = unsafe { ffi::xmlNewNs(std::ptr::null_mut(), h.as_ptr(), pptr) };
-                if ns.is_null() {
-                    // `xmlNewNs` refuses the reserved `xml` prefix
-                    ns = unsafe { ffi::php_dom_shim_new_detached_ns(h.as_ptr(), pptr) };
+    if let Some(uri) = &uri
+        && !uri.is_empty()
+    {
+        let h = cstr(uri);
+        let p = prefix.as_ref().map(|p| cstr(p));
+        let pptr = p.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        let ns = if modern {
+            // the mapper's declarations are not tied to a tree; keep them
+            // on the document's oldNs list until insertion
+            let mut ns = unsafe { ffi::xmlNewNs(std::ptr::null_mut(), h.as_ptr(), pptr) };
+            if ns.is_null() {
+                // `xmlNewNs` refuses the reserved `xml` prefix
+                ns = unsafe { ffi::php_dom_shim_new_detached_ns(h.as_ptr(), pptr) };
+            }
+            if !ns.is_null() {
+                unsafe {
+                    let head = ffi::php_dom_shim_doc_old_ns(docp);
+                    ffi::php_dom_shim_ns_set_next(ns, head);
+                    ffi::php_dom_shim_doc_set_old_ns(docp, ns);
                 }
-                if !ns.is_null() {
+            }
+            ns
+        } else {
+            let mut ns = unsafe { ffi::xmlSearchNsByHref(docp, root, h.as_ptr()) };
+            if qname == b"xmlns" || prefix.as_deref() == Some(b"xml") {
+                if ns.is_null() {
+                    ns = unsafe { ffi::xmlNewNs(std::ptr::null_mut(), h.as_ptr(), pptr) };
                     unsafe {
                         let head = ffi::php_dom_shim_doc_old_ns(docp);
                         ffi::php_dom_shim_ns_set_next(ns, head);
                         ffi::php_dom_shim_doc_set_old_ns(docp, ns);
                     }
                 }
-                ns
-            } else {
-                let mut ns = unsafe { ffi::xmlSearchNsByHref(docp, root, h.as_ptr()) };
-                if qname == b"xmlns" || prefix.as_deref() == Some(b"xml") {
-                    if ns.is_null() {
-                        ns = unsafe { ffi::xmlNewNs(std::ptr::null_mut(), h.as_ptr(), pptr) };
-                        unsafe {
-                            let head = ffi::php_dom_shim_doc_old_ns(docp);
-                            ffi::php_dom_shim_ns_set_next(ns, head);
-                            ffi::php_dom_shim_doc_set_old_ns(docp, ns);
-                        }
-                    }
-                } else if ns.is_null() || unsafe { ffi::php_dom_shim_ns_prefix(ns) }.is_null() {
-                    let default = cstr(b"default");
-                    let pref = if prefix.is_some() {
-                        pptr
-                    } else {
-                        default.as_ptr()
-                    };
-                    ns = unsafe { ffi::php_dom_shim_dom_get_ns_unchecked(root, h.as_ptr(), pref) };
-                    if ns.is_null() {
-                        throw_err(vm, &o, DomErr::Namespace);
-                        return Zval::Bool(false);
-                    }
+            } else if ns.is_null() || unsafe { ffi::php_dom_shim_ns_prefix(ns) }.is_null() {
+                let default = cstr(b"default");
+                let pref = if prefix.is_some() {
+                    pptr
+                } else {
+                    default.as_ptr()
+                };
+                ns = unsafe { ffi::php_dom_shim_dom_get_ns_unchecked(root, h.as_ptr(), pref) };
+                if ns.is_null() {
+                    throw_err(vm, &o, DomErr::Namespace);
+                    return Zval::Bool(false);
                 }
-                ns
-            };
-            if !ns.is_null() {
-                unsafe { ffi::php_dom_shim_attr_set_ns(attr, ns) };
             }
+            ns
+        };
+        if !ns.is_null() {
+            unsafe { ffi::php_dom_shim_attr_set_ns(attr, ns) };
         }
     }
     ret_obj(vm, &o, attr as *mut ffi::xmlNode)
@@ -3835,10 +3833,11 @@ pub fn element_set_attribute_node(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if !parent.is_null() {
         unsafe { ffi::xmlUnlinkNode(attr) };
     }
-    if adoc.is_null() && !pdoc.is_null() {
-        if let Some(d) = docref_of(&o) {
-            adopt_docref(attr, &d);
-        }
+    if adoc.is_null()
+        && !pdoc.is_null()
+        && let Some(d) = docref_of(&o)
+    {
+        adopt_docref(attr, &d);
     }
     let attached = unsafe { ffi::xmlAddChild(n, attr) };
     if !modern {
@@ -6033,6 +6032,8 @@ pub fn node_rename(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Null
 }
 
+type NamespaceEntry = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+
 /// (decoded prefix or `None`, namespace URI or `None`, node the entry belongs to)
 type NsEntry = (Option<Vec<u8>>, Option<Vec<u8>>, *mut ffi::xmlNode);
 
@@ -6041,7 +6042,7 @@ type NsEntry = (Option<Vec<u8>>, Option<Vec<u8>>, *mut ffi::xmlNode);
 /// then the collected order is reversed (with the empty-prefix sentinel
 /// dropped when its URI is empty).
 fn collect_in_scope_namespaces(nodep: *mut ffi::xmlNode, out: &mut Vec<NsEntry>) {
-    let mut entries: Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> = Vec::new();
+    let mut entries: Vec<NamespaceEntry> = Vec::new();
     let mut seen: Vec<Vec<u8>> = Vec::new();
     let mut cur = nodep;
     while !cur.is_null() && node_type(cur) == XML_ELEMENT_NODE {

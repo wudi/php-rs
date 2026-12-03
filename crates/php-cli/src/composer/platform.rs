@@ -173,7 +173,7 @@ fn numeric_bound(value: &str, exclusive: bool) -> Result<Minimum> {
     if matches!(value, "*" | "x" | "X") || value.starts_with('@') {
         return Ok(Minimum::default());
     }
-    let wildcard = value.trim_end_matches(|c| matches!(c, 'x' | 'X' | '*' | '.'));
+    let wildcard = value.trim_end_matches(['x', 'X', '*', '.']);
     let normalized = version::normalize(wildcard)
         .ok_or_else(|| format!("unsupported platform version {value}"))?;
     let mut parts = [0; 3];

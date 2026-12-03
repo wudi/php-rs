@@ -1,10 +1,8 @@
 //! The FastCGI wire protocol (`sapi/fpm/fpm/fastcgi.c`, 8-byte records).
 //!
-//! Hand-written rather than taken from a crate: the framing is 60 lines and
-//! the only Rust FastCGI crates are server *frameworks* that bring their own
-//! request model; CLAUDE.md's reuse rule asks for behaviour parity, and the
-//! reference implementation here is the specification. The parser is
-//! incremental (`feed`), so a record split across reads is fine.
+//! The framing follows the PHP reference implementation, as required by
+//! AGENTS.md. The incremental parser (`feed`) accepts records split across
+//! reads.
 
 pub const VERSION_1: u8 = 1;
 pub const BEGIN_REQUEST: u8 = 1;
@@ -147,9 +145,13 @@ pub fn is_supported_role(role: u16) -> bool {
     role == RESPONDER
 }
 
-/// Decode `PARAMS`/`GET_VALUES` name-value pairs. `Err(())` means the record
-/// is truncated, which `fcgi_read_nvpair` rejects.
-pub fn parse_nvpair(data: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ()> {
+#[derive(Debug)]
+pub struct InvalidNameValuePair;
+
+type NameValuePair = (Vec<u8>, Vec<u8>);
+
+/// Decode `PARAMS`/`GET_VALUES` pairs, rejecting truncated records.
+pub fn parse_nvpair(data: &[u8]) -> Result<Vec<NameValuePair>, InvalidNameValuePair> {
     let mut out = Vec::new();
     let mut p = 0usize;
     while p < data.len() {
@@ -160,9 +162,9 @@ pub fn parse_nvpair(data: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ()> {
         let end = p
             .checked_add(nlen)
             .and_then(|x| x.checked_add(vlen))
-            .ok_or(())?;
+            .ok_or(InvalidNameValuePair)?;
         if end > data.len() {
-            return Err(());
+            return Err(InvalidNameValuePair);
         }
         out.push((data[p..p + nlen].to_vec(), data[p + nlen..end].to_vec()));
         p = end;
@@ -170,13 +172,13 @@ pub fn parse_nvpair(data: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ()> {
     Ok(out)
 }
 
-fn read_len(data: &[u8], p: usize) -> Result<(usize, usize), ()> {
-    let b = *data.get(p).ok_or(())?;
+fn read_len(data: &[u8], p: usize) -> Result<(usize, usize), InvalidNameValuePair> {
+    let b = *data.get(p).ok_or(InvalidNameValuePair)?;
     if b & 0x80 == 0 {
         return Ok((b as usize, 1));
     }
     if p + 4 > data.len() {
-        return Err(());
+        return Err(InvalidNameValuePair);
     }
     let n = (((b & 0x7f) as usize) << 24)
         | ((data[p + 1] as usize) << 16)

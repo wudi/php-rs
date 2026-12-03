@@ -321,7 +321,12 @@ impl Output<'_> {
     }
 
     fn directory(&mut self, entries: &[DirectoryEntry]) -> c_int {
-        const TYPES: &[(&CStr, &CStr, &[(&CStr, c_int)])] = &[
+        type StorageType = (
+            &'static CStr,
+            &'static CStr,
+            &'static [(&'static CStr, c_int)],
+        );
+        const TYPES: &[StorageType] = &[
             (
                 c"CDFV2 Encrypted",
                 c"application/encrypted",
@@ -445,16 +450,15 @@ pub(super) fn detect(ms: &mut magic_set, buffer: &Buffer<'_>, flags: c_int) -> c
         entries,
         root,
     };
-    if let Some(stream) = doc.stream(c"FileHeader") {
-        if stream
+    if let Some(stream) = doc.stream(c"FileHeader")
+        && stream
             .bytes()
             .is_some_and(|data| data.starts_with(b"HWP Document File"))
-        {
-            return output.classify(
-                c"Hancom HWP (Hangul Word Processor) file, version 5.0",
-                c"application/x-hwp",
-            );
-        }
+    {
+        return output.classify(
+            c"Hancom HWP (Hangul Word Processor) file, version 5.0",
+            c"application/x-hwp",
+        );
     }
     for name in [c"\x05SummaryInformation", c"\x05DocumentSummaryInformation"] {
         if let Some(stream) = doc.stream(name) {

@@ -421,23 +421,12 @@ fn parse_every_duration(s: &str) -> Result<Duration, String> {
 }
 
 /// Options for [`TaskQueue::schedule`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct ScheduleOptions {
     pub immediate: bool,
     pub overlap: bool,
     pub max_runs: u64,
     pub dispatch: DispatchOptions,
-}
-
-impl Default for ScheduleOptions {
-    fn default() -> Self {
-        Self {
-            immediate: false,
-            overlap: false,
-            max_runs: 0,
-            dispatch: DispatchOptions::default(),
-        }
-    }
 }
 
 /// Public snapshot of an active recurring schedule (`phprs_task_schedules()`).
@@ -1228,7 +1217,7 @@ fn require_queue(vm: &mut Vm) -> Option<Arc<TaskQueue>> {
         None => {
             vm.throw_error(
                 "RuntimeException",
-                "Background task queue is not enabled in this runtime".to_string(),
+                "Background task queue is not enabled in this runtime",
             );
             None
         }
@@ -1252,7 +1241,7 @@ fn parse_dispatch_options(vm: &mut Vm, arr: &ZArray) -> Option<DispatchOptions> 
                 if n < 0 {
                     vm.throw_error(
                         "ValueError",
-                        "phprs_task_dispatch(): option 'delay_ms' must be >= 0".to_string(),
+                        "phprs_task_dispatch(): option 'delay_ms' must be >= 0",
                     );
                     return None;
                 }
@@ -1262,7 +1251,7 @@ fn parse_dispatch_options(vm: &mut Vm, arr: &ZArray) -> Option<DispatchOptions> 
                 if n < 0 {
                     vm.throw_error(
                         "ValueError",
-                        "phprs_task_dispatch(): option 'timeout_ms' must be >= 0".to_string(),
+                        "phprs_task_dispatch(): option 'timeout_ms' must be >= 0",
                     );
                     return None;
                 }
@@ -1272,8 +1261,7 @@ fn parse_dispatch_options(vm: &mut Vm, arr: &ZArray) -> Option<DispatchOptions> 
                 if !(0..=10).contains(&n) {
                     vm.throw_error(
                         "ValueError",
-                        "phprs_task_dispatch(): option 'max_retries' must be between 0 and 10"
-                            .to_string(),
+                        "phprs_task_dispatch(): option 'max_retries' must be between 0 and 10",
                     );
                     return None;
                 }
@@ -1283,7 +1271,7 @@ fn parse_dispatch_options(vm: &mut Vm, arr: &ZArray) -> Option<DispatchOptions> 
                 if n < 0 {
                     vm.throw_error(
                         "ValueError",
-                        "phprs_task_dispatch(): option 'retry_delay_ms' must be >= 0".to_string(),
+                        "phprs_task_dispatch(): option 'retry_delay_ms' must be >= 0",
                     );
                     return None;
                 }
@@ -1293,7 +1281,7 @@ fn parse_dispatch_options(vm: &mut Vm, arr: &ZArray) -> Option<DispatchOptions> 
                 if n < 0 {
                     vm.throw_error(
                         "ValueError",
-                        "phprs_task_dispatch(): option 'ttl' must be >= 0".to_string(),
+                        "phprs_task_dispatch(): option 'ttl' must be >= 0",
                     );
                     return None;
                 }
@@ -1314,7 +1302,7 @@ fn fn_task_dispatch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => {
             vm.throw_error(
                 "TypeError",
-                "phprs_task_dispatch(): Argument #1 ($target) must be of type string".to_string(),
+                "phprs_task_dispatch(): Argument #1 ($target) must be of type string",
             );
             return Zval::Null;
         }
@@ -1322,7 +1310,7 @@ fn fn_task_dispatch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if target.is_empty() || target.contains('\0') {
         vm.throw_error(
             "ValueError",
-            "phprs_task_dispatch(): Argument #1 ($target) must be a non-empty target without null bytes".to_string(),
+            "phprs_task_dispatch(): Argument #1 ($target) must be a non-empty target without null bytes",
         );
         return Zval::Null;
     }
@@ -1358,7 +1346,7 @@ fn fn_task_dispatch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => {
             vm.throw_error(
                 "TypeError",
-                "phprs_task_dispatch(): Argument #3 ($options) must be of type array".to_string(),
+                "phprs_task_dispatch(): Argument #3 ($options) must be of type array",
             );
             return Zval::Null;
         }
@@ -1425,7 +1413,7 @@ fn fn_task_await(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => {
             vm.throw_error(
                 "ValueError",
-                "phprs_task_await(): Argument #1 ($task_id) must be a positive integer".to_string(),
+                "phprs_task_await(): Argument #1 ($task_id) must be a positive integer",
             );
             return Zval::Null;
         }
@@ -1436,7 +1424,7 @@ fn fn_task_await(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => {
             vm.throw_error(
                 "ValueError",
-                "phprs_task_await(): Argument #2 ($timeout_ms) must be >= 0".to_string(),
+                "phprs_task_await(): Argument #2 ($timeout_ms) must be >= 0",
             );
             return Zval::Null;
         }
@@ -1595,7 +1583,7 @@ fn parse_schedule_options(vm: &mut Vm, arr: &ZArray) -> Option<ScheduleOptions> 
                 if n < 0 {
                     vm.throw_error(
                         "ValueError",
-                        "phprs_task_schedule(): option 'max_runs' must be >= 0".to_string(),
+                        "phprs_task_schedule(): option 'max_runs' must be >= 0",
                     );
                     return None;
                 }
@@ -1616,7 +1604,7 @@ fn fn_task_schedule(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => {
             vm.throw_error(
                 "TypeError",
-                "phprs_task_schedule(): Argument #1 ($name) must be of type string".to_string(),
+                "phprs_task_schedule(): Argument #1 ($name) must be of type string",
             );
             return Zval::Bool(false);
         }
@@ -1624,7 +1612,7 @@ fn fn_task_schedule(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if name.is_empty() || name.contains('\0') {
         vm.throw_error(
             "ValueError",
-            "phprs_task_schedule(): Argument #1 ($name) must be a non-empty string".to_string(),
+            "phprs_task_schedule(): Argument #1 ($name) must be a non-empty string",
         );
         return Zval::Bool(false);
     }
@@ -1634,7 +1622,7 @@ fn fn_task_schedule(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => {
             vm.throw_error(
                 "TypeError",
-                "phprs_task_schedule(): Argument #2 ($target) must be of type string".to_string(),
+                "phprs_task_schedule(): Argument #2 ($target) must be of type string",
             );
             return Zval::Bool(false);
         }
@@ -1642,7 +1630,7 @@ fn fn_task_schedule(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if target.is_empty() || target.contains('\0') {
         vm.throw_error(
             "ValueError",
-            "phprs_task_schedule(): Argument #2 ($target) must be a non-empty target".to_string(),
+            "phprs_task_schedule(): Argument #2 ($target) must be a non-empty target",
         );
         return Zval::Bool(false);
     }
@@ -1678,7 +1666,7 @@ fn fn_task_schedule(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => {
             vm.throw_error(
                 "TypeError",
-                "phprs_task_schedule(): Argument #3 ($spec) must be of type int|string".to_string(),
+                "phprs_task_schedule(): Argument #3 ($spec) must be of type int|string",
             );
             return Zval::Bool(false);
         }
@@ -1708,7 +1696,7 @@ fn fn_task_schedule(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => {
             vm.throw_error(
                 "TypeError",
-                "phprs_task_schedule(): Argument #5 ($options) must be of type array".to_string(),
+                "phprs_task_schedule(): Argument #5 ($options) must be of type array",
             );
             return Zval::Bool(false);
         }
@@ -1732,7 +1720,7 @@ fn fn_task_unschedule(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => {
             vm.throw_error(
                 "TypeError",
-                "phprs_task_unschedule(): Argument #1 ($name) must be of type string".to_string(),
+                "phprs_task_unschedule(): Argument #1 ($name) must be of type string",
             );
             return Zval::Bool(false);
         }

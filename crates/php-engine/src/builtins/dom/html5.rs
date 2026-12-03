@@ -359,7 +359,7 @@ fn explicit_wrappers(source: &str) -> [bool; 3] {
         match tokenizer.next_token() {
             Token::Eof => break,
             Token::Comment(_) | Token::Doctype { .. } => {}
-            Token::Character(ch) if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c') => {}
+            Token::Character(' ' | '\t' | '\n' | '\r' | '\x0c') => {}
             Token::StartTag { name, .. } => match name.as_str() {
                 "html" if phase == 0 => {
                     explicit[0] = true;

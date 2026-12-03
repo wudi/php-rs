@@ -74,12 +74,10 @@ fn fgetcsv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     };
     let enclosure = e.unwrap_or(b'"');
-    let Some(escape) = (|| {
-        let e = handle_escape(vm, csv_escape_arg(args, nargs, 5), 5);
-        (e != ESCAPE_ERROR).then_some(e)
-    })() else {
+    let escape = handle_escape(vm, csv_escape_arg(args, nargs, 5), 5);
+    if escape == ESCAPE_ERROR {
         return Zval::Bool(false);
-    };
+    }
     // file.c:1799: null or 0 means "no limit"; any other negative throws.
     let len = if has_arg(args, 1) {
         match &arg(args, 1) {
@@ -89,7 +87,7 @@ fn fgetcsv(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         0
     };
-    if len != 0 && (len < 0 || len > i64::MAX - 1) {
+    if len != 0 && !(0..=i64::MAX - 1).contains(&len) {
         vm.arg_value_error(2, "must be between 0 and 9223372036854775806");
         return Zval::Bool(false);
     }
@@ -130,7 +128,7 @@ fn arg2(args: &CallArgs, i: usize) -> Option<Zval> {
 /// deprecate even when the vm filled it. `escape_idx` is the escape slot
 /// (4 for str_getcsv, 5 for fputcsv, 5 for fgetcsv counting $length).
 fn csv_escape_arg(args: &CallArgs, nargs: usize, escape_idx: usize) -> Option<Zval> {
-    if nargs <= escape_idx - 1 {
+    if nargs < escape_idx {
         None
     } else {
         arg2(args, escape_idx - 1)

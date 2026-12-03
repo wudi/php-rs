@@ -193,7 +193,7 @@ fn application_string(vm: &Vm, utf8: String) -> ZStr {
         .ext
         .soap_encoding
         .as_ref()
-        .and_then(|encoding| encoding.from_utf8(utf8.as_bytes()))
+        .and_then(|encoding| encoding.encode_utf8(utf8.as_bytes()))
         .unwrap_or_else(|| utf8.into_bytes());
     ZStr::new(bytes)
 }
@@ -414,7 +414,7 @@ fn to_wire(
                         Some(schema) => schema.unresolved(),
                     });
             let encoded = if as_map {
-                let entries = array
+                array
                     .iter()
                     .map(|(key, value)| {
                         let key = match &*key {
@@ -425,8 +425,7 @@ fn to_wire(
                         Ok((key, value))
                     })
                     .collect::<Result<Vec<_>, &'static str>>()
-                    .map(apache_map);
-                entries
+                    .map(apache_map)
             } else if context.literal_arrays {
                 array
                     .iter()

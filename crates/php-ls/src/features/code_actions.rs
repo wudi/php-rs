@@ -3,6 +3,10 @@
 //! Both actions are computed eagerly (there is nothing to resolve later), so
 //! `codeAction/resolve` just returns the action it was handed.
 
+// lsp-types hashes and compares URI text. The underlying URI's interior
+// mutability does not participate in either operation.
+#![allow(clippy::mutable_key_type)]
+
 use std::collections::{HashMap, HashSet};
 
 use lsp_server::{Request, Response};
@@ -93,15 +97,14 @@ fn code_actions(server: &Server, params: &CodeActionParams) -> Vec<CodeActionOrC
     if wanted(
         &params.context.only,
         &CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
-    ) {
-        if let Some(edit) = organize_edit(server, &analysis, &text, &path) {
-            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                title: "Organize imports".to_owned(),
-                kind: Some(CodeActionKind::SOURCE_ORGANIZE_IMPORTS),
-                edit: Some(edit),
-                ..CodeAction::default()
-            }));
-        }
+    ) && let Some(edit) = organize_edit(server, &analysis, &text, &path)
+    {
+        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+            title: "Organize imports".to_owned(),
+            kind: Some(CodeActionKind::SOURCE_ORGANIZE_IMPORTS),
+            edit: Some(edit),
+            ..CodeAction::default()
+        }));
     }
     actions
 }
@@ -373,12 +376,9 @@ fn import_candidates(server: &Server, kind: RefKind, short: &str) -> Vec<String>
 /// namespace declaration, else a leading `declare`, else the open tag.
 pub(crate) fn import_anchor(analysis: &FileAnalysis, before: usize) -> Option<usize> {
     let scope = namespace_scope(analysis, before);
-    if let Some(last) = top_level_uses(analysis)
-        .into_iter()
-        .filter(|statement| same_scope(analysis, statement.start, scope.as_ref()))
-        .filter(|statement| statement.start < before)
-        .last()
-    {
+    if let Some(last) = top_level_uses(analysis).into_iter().rfind(|statement| {
+        same_scope(analysis, statement.start, scope.as_ref()) && statement.start < before
+    }) {
         return Some(last.end);
     }
     if let Some(scope) = scope {
@@ -638,18 +638,19 @@ fn top_level_uses(analysis: &FileAnalysis) -> Vec<UseStmt> {
             }
             TokenKind::Use => {
                 let top_level = braces.iter().all(|namespace| *namespace);
-                if top_level && !closure_use(tokens, index) {
-                    if let Some(end) = use_end(tokens, index) {
-                        uses.push(UseStmt {
-                            start: token.start,
-                            end,
-                        });
-                        index = tokens
-                            .iter()
-                            .position(|candidate| candidate.start >= end)
-                            .unwrap_or(tokens.len());
-                        continue;
-                    }
+                if top_level
+                    && !closure_use(tokens, index)
+                    && let Some(end) = use_end(tokens, index)
+                {
+                    uses.push(UseStmt {
+                        start: token.start,
+                        end,
+                    });
+                    index = tokens
+                        .iter()
+                        .position(|candidate| candidate.start >= end)
+                        .unwrap_or(tokens.len());
+                    continue;
                 }
             }
             _ => {}

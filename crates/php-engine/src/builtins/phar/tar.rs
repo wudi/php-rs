@@ -279,7 +279,7 @@ pub fn parse_tarfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
         if fname_entry.last() == Some(&b'/') {
             fname_entry.pop();
         }
-        if sum1 != sum2 as u64 {
+        if sum1 != sum2 {
             return Err(prefix(&format!(
                 "\"{}\" is a corrupted tar file (checksum mismatch of file \"{}\")",
                 String::from_utf8_lossy(fname),
@@ -376,17 +376,17 @@ pub fn parse_tarfile(all: &[u8], fname: &[u8], alias: Option<&[u8]>) -> Result<A
                         )));
                     }
                     a.metadata = Some(data);
-                } else if let Some(target_name) = metadata_target(&e.filename) {
-                    if let Some(target) = a.find_mut(target_name) {
-                        if target.metadata.is_some() {
-                            return Err(prefix(&format!(
-                                "tar-based phar \"{}\" has invalid metadata in magic file \"{}\"",
-                                String::from_utf8_lossy(fname),
-                                String::from_utf8_lossy(&e.filename)
-                            )));
-                        }
-                        target.metadata = Some(data);
+                } else if let Some(target_name) = metadata_target(&e.filename)
+                    && let Some(target) = a.find_mut(target_name)
+                {
+                    if target.metadata.is_some() {
+                        return Err(prefix(&format!(
+                            "tar-based phar \"{}\" has invalid metadata in magic file \"{}\"",
+                            String::from_utf8_lossy(fname),
+                            String::from_utf8_lossy(&e.filename)
+                        )));
                     }
+                    target.metadata = Some(data);
                 }
             }
         }

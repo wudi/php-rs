@@ -627,7 +627,7 @@ pub fn validate_and_extract(
 
 /// `dom_get_ns`: find or create a namespace declaration for `href` with
 /// `prefix` in `node`'s scope.
-pub fn get_ns(
+pub(crate) fn get_ns(
     node: *mut ffi::xmlNode,
     href: &[u8],
     prefix: Option<&[u8]>,
@@ -663,13 +663,17 @@ pub fn get_ns(
     {
         return std::ptr::null_mut();
     }
-    unsafe { ffi::php_dom_shim_new_ns(node, h.as_ptr(), pp as *const u8) }
+    unsafe { ffi::php_dom_shim_new_ns(node, h.as_ptr(), pp.cast::<u8>()) }
 }
 
 // ---- import / adopt -------------------------------------------------------------------------
 
 /// `php_dom_adopt_node`: move a node into another document.
-pub fn adopt(vm: &mut Vm, node: *mut ffi::xmlNode, newdoc: *mut ffi::xmlDoc) -> *mut ffi::xmlNode {
+pub(crate) fn adopt(
+    vm: &mut Vm,
+    node: *mut ffi::xmlNode,
+    newdoc: *mut ffi::xmlDoc,
+) -> *mut ffi::xmlNode {
     let _ = vm;
     if node.is_null() || newdoc.is_null() {
         return std::ptr::null_mut();
@@ -678,12 +682,12 @@ pub fn adopt(vm: &mut Vm, node: *mut ffi::xmlNode, newdoc: *mut ffi::xmlDoc) -> 
     if doc == newdoc {
         return node;
     }
-    let copy = unsafe { ffi::xmlDocCopyNode(node, newdoc, 1) };
-    copy
+
+    unsafe { ffi::xmlDocCopyNode(node, newdoc, 1) }
 }
 
 /// `DOMDocument::importNode`: a deep copy from another document.
-pub fn import_node(
+pub(crate) fn import_node(
     vm: &mut Vm,
     node: *mut ffi::xmlNode,
     newdoc: *mut ffi::xmlDoc,

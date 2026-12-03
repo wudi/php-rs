@@ -567,21 +567,10 @@ unsafe extern "C" {
 
 /// `UParseError` (parseerr.h): line, offset and two 16-UChar contexts.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct UParseError {
     pub line: i32,
     pub offset: i32,
     pub pre_context: [UChar; 16],
     pub post_context: [UChar; 16],
-}
-
-impl Default for UParseError {
-    fn default() -> Self {
-        UParseError {
-            line: 0,
-            offset: 0,
-            pre_context: [0; 16],
-            post_context: [0; 16],
-        }
-    }
 }

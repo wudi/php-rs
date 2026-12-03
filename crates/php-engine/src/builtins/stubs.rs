@@ -144,10 +144,9 @@ pub fn make_builtin_func(vm: &mut Vm, lcname: &[u8], handler: BuiltinFn) -> Func
             .function_owner(lcname)
             .and_then(|owner| vm.extension_registry().find(owner.as_bytes()))
             .and_then(|definition| definition.native)
+            && let Some(binding) = module.binding(None, definition.name)
         {
-            if let Some(binding) = module.binding(None, definition.name) {
-                FuncRef::make_mut(&mut function).body = FuncBody::Native(binding);
-            }
+            FuncRef::make_mut(&mut function).body = FuncBody::Native(binding);
         }
         return function;
     }

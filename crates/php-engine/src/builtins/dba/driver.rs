@@ -123,9 +123,9 @@ impl Store {
                     if key.is_empty() || key[0] == 0 {
                         return Ok(false);
                     }
-                    write!(bytes, "{}\n", key.len())?;
+                    writeln!(bytes, "{}", key.len())?;
                     bytes.extend_from_slice(key);
-                    write!(bytes, "{}\n", value.len())?;
+                    writeln!(bytes, "{}", value.len())?;
                     bytes.extend_from_slice(&value);
                     store.write(&bytes).map(|_| true)
                 }

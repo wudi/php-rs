@@ -114,7 +114,7 @@ pub fn init_class_defaults(ce: &Rc<ClassEntry>, defaults: &mut [Zval]) {
         if let Some(slot) = ce.props.get(name).map(|i| i.slot as usize)
             && let Some(d) = defaults.get_mut(slot)
         {
-            *d = Zval::Long(v as i64);
+            *d = Zval::Long(v);
         }
     }
 }

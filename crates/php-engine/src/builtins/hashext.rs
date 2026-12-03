@@ -128,9 +128,9 @@ fn opts_from(vm: &mut Vm, algo: &str, options: Option<&Zval>) -> Option<Opts> {
             if !matches!(s, Zval::Str(_)) {
                 vm.deprecated("hash_init(): Passing a secret of a type other than string is deprecated because it implicitly converts to a string, potentially hiding bugs");
             }
-            let bytes = match vm.to_zstr(&s) {
-                Some(b) => b.to_vec(),
-                None => return None,
+            let bytes = {
+                let b = vm.to_zstr(&s)?;
+                b.to_vec()
             };
             // hash_xxhash.c: PHP_XXH3_SECRET_SIZE_MIN
             if bytes.len() < 136 {
@@ -381,6 +381,10 @@ fn hash_hmac_algos(_vm: &mut Vm, _args: &mut CallArgs) -> Zval {
 }
 
 /// `php_hash_bin2hex` of the first `length` bytes of `result`, as pbkdf2 emits.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The wrapper receives the PHP arguments and selected hash operation"
+)]
 fn pbkdf2(
     algo: &str,
     digest_size: usize,
@@ -987,10 +991,7 @@ fn hash_context_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 
 fn hash_context_construct(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
-    vm.throw_error(
-        "Error",
-        "Illegal call to private/final constructor".to_string(),
-    );
+    vm.throw_error("Error", "Illegal call to private/final constructor");
     Zval::Null
 }
 

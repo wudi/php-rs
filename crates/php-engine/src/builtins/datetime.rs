@@ -158,7 +158,7 @@ fn first_error(err: *mut tl::timelib_error_container) -> Option<(i32, u8, Vec<u8
     let m = unsafe { &*e.error_messages };
     Some((
         m.position,
-        m.character as u8,
+        m.character.to_ne_bytes()[0],
         cstr_bytes(m.message as *const c_char),
     ))
 }
@@ -422,18 +422,16 @@ fn initialize_date(
     update_errors_warnings(vm, err);
     let mut parsed = parsed;
     let had_error = err.is_null() || unsafe { (*err).error_count } > 0;
-    if had_error {
-        if let Some((pos, ch, msg)) = first_error(err) {
-            let ch = if ch == 0 { b' ' } else { ch };
-            let mut m = b"Failed to parse time string (".to_vec();
-            m.extend_from_slice(&time_str);
-            m.extend_from_slice(format!(") at position {pos} (").as_bytes());
-            m.push(ch);
-            m.extend_from_slice(b"): ");
-            m.extend_from_slice(&msg);
-            free_errors(err);
-            return InitResult::ParseError(m);
-        }
+    if had_error && let Some((pos, ch, msg)) = first_error(err) {
+        let ch = if ch == 0 { b' ' } else { ch };
+        let mut m = b"Failed to parse time string (".to_vec();
+        m.extend_from_slice(&time_str);
+        m.extend_from_slice(format!(") at position {pos} (").as_bytes());
+        m.push(ch);
+        m.extend_from_slice(b"): ");
+        m.extend_from_slice(&msg);
+        free_errors(err);
+        return InitResult::ParseError(m);
     }
     free_errors(err);
 
@@ -1294,7 +1292,7 @@ fn instantiate_period(vm: &mut Vm) -> ZObj {
 
 fn this_date(vm: &mut Vm) -> Option<ZObj> {
     let o = this_obj(vm)?;
-    if !is_date_class(&o.ce()) {
+    if !is_date_class(o.ce()) {
         return None;
     }
     Some(o)
@@ -1673,7 +1671,7 @@ fn date_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     if !initialize_from_hash(vm, &o, &a) {
         // the message names the internal base class, not the subclass
-        let name: &str = if is_immutable(&o.ce()) {
+        let name: &str = if is_immutable(o.ce()) {
             "DateTimeImmutable"
         } else {
             "DateTime"
@@ -1859,10 +1857,9 @@ fn date_modify(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if vm.exception.is_some() {
         return Zval::Null;
     }
-    let immutable = is_immutable(&o.ce());
+    let immutable = is_immutable(o.ce());
     let target = if immutable {
-        let n = clone_date(vm, &o);
-        n
+        clone_date(vm, &o)
     } else {
         o.clone()
     };
@@ -2034,7 +2031,7 @@ fn date_add_sub(vm: &mut Vm, args: &mut CallArgs, sub: bool) -> Zval {
         vm.throw_error("DateInvalidOperationException", format!("{name}(): {msg}"));
         return Zval::Null;
     }
-    let immutable = is_immutable(&o.ce());
+    let immutable = is_immutable(o.ce());
     let target = if immutable {
         clone_date(vm, &o)
     } else {
@@ -2105,7 +2102,7 @@ fn date_set_timestamp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     let ts = crate::vm::ops::to_long(&arg(args, 0));
-    let immutable = is_immutable(&o.ce());
+    let immutable = is_immutable(o.ce());
     let target = if immutable {
         clone_date(vm, &o)
     } else {
@@ -2138,7 +2135,7 @@ fn date_set_timezone(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(z) = tz_object_zone(&tzo) else {
         return Zval::Null;
     };
-    let immutable = is_immutable(&o.ce());
+    let immutable = is_immutable(o.ce());
     let target = if immutable {
         clone_date(vm, &o)
     } else {
@@ -2176,7 +2173,7 @@ fn date_set_date(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         crate::vm::ops::to_long(&arg(args, 1)),
         crate::vm::ops::to_long(&arg(args, 2)),
     );
-    let immutable = is_immutable(&o.ce());
+    let immutable = is_immutable(o.ce());
     let target = if immutable {
         clone_date(vm, &o)
     } else {
@@ -2216,7 +2213,7 @@ fn date_set_time(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         0
     };
-    let immutable = is_immutable(&o.ce());
+    let immutable = is_immutable(o.ce());
     let target = if immutable {
         clone_date(vm, &o)
     } else {
@@ -2253,7 +2250,7 @@ fn date_set_isodate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         1
     };
-    let immutable = is_immutable(&o.ce());
+    let immutable = is_immutable(o.ce());
     let target = if immutable {
         clone_date(vm, &o)
     } else {
@@ -2293,7 +2290,7 @@ fn date_set_microsecond(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if vm.exception.is_some() {
         return Zval::Null;
     }
-    let immutable = is_immutable(&o.ce());
+    let immutable = is_immutable(o.ce());
     let target = if immutable {
         clone_date(vm, &o)
     } else {
@@ -2429,7 +2426,7 @@ fn offset_of(vm: &mut Vm, o: &ZObj, dt: &Zval) -> Zval {
     if vm.exception.is_some() {
         return Zval::Null;
     }
-    let Some(t) = time_of(&d) else {
+    let Some(t) = time_of(d) else {
         return Zval::Null;
     };
     match z.kind {
@@ -2995,8 +2992,8 @@ fn interval_from_hash(vm: &mut Vm, o: &ZObj, a: &ZArray) {
     r.invert = long(b"invert", 0) as c_int;
     r.days = match a.get_str(b"days").as_deref() {
         Some(Zval::Bool(false)) => tl::TIMELIB_UNSET,
-        Some(v) if !matches!(&*v, Zval::Arr(_) | Zval::Obj(_) | Zval::Resource(_)) => {
-            crate::vm::ops::to_long(&v)
+        Some(v) if !matches!(v, Zval::Arr(_) | Zval::Obj(_) | Zval::Resource(_)) => {
+            crate::vm::ops::to_long(v)
         }
         _ => -1,
     };
@@ -3125,7 +3122,7 @@ fn period_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Obj(start) = arg(args, 0) else {
         return period_construct_from_string(vm, &o, args);
     };
-    if !crate::vm::errors::is_instance_of_name(&start.ce(), b"datetimeinterface") {
+    if !crate::vm::errors::is_instance_of_name(start.ce(), b"datetimeinterface") {
         return period_construct_from_string(vm, &o, args);
     }
     check_date_init_as(vm, &start, Some("DateTimeInterface"));
@@ -4157,17 +4154,17 @@ fn strftime_impl(vm: &mut Vm, args: &mut CallArgs, gmt: bool) -> Zval {
         now_secs()
     };
     let mut t = TimeBox::new();
-    let offset;
-    if gmt {
+
+    let offset = if gmt {
         unsafe { tl::timelib_unixtime2gmt(t.0, ts) };
-        offset = std::ptr::null_mut();
+        std::ptr::null_mut()
     } else {
         let tzi = default_tz(vm);
         t.m().tz_info = tzi;
         t.m().zone_type = tl::TIMELIB_ZONETYPE_ID as u32;
         unsafe { tl::timelib_unixtime2local(t.0, ts) };
-        offset = unsafe { tl::timelib_get_time_zone_info(ts, tzi) };
-    }
+        unsafe { tl::timelib_get_time_zone_info(ts, tzi) }
+    };
     let m = t.t();
     let gmt_zone = c"GMT";
     let mut ta = tl::tm {
@@ -4312,7 +4309,7 @@ fn sun_rise_set(vm: &mut Vm, args: &mut CallArgs, sunset: bool) -> Zval {
         return Zval::Long(if sunset { set } else { rise });
     }
     let mut n = (if sunset { h_set } else { h_rise }) + gmt_offset;
-    if n > 24.0 || n < 0.0 {
+    if !n.is_nan() && !(0.0..=24.0).contains(&n) {
         n -= (n / 24.0).floor() * 24.0;
     }
     if !(0.0..=24.0).contains(&n) {
@@ -4605,10 +4602,7 @@ fn checkdate_fn(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let m = crate::vm::ops::to_long(&arg(args, 0));
     let d = crate::vm::ops::to_long(&arg(args, 1));
     let y = crate::vm::ops::to_long(&arg(args, 2));
-    if !(1..=32767).contains(&y) || unsafe { tl::timelib_valid_date(y, m, d) } == 0 {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool((1..=32767).contains(&y) && unsafe { tl::timelib_valid_date(y, m, d) } != 0)
 }
 
 fn date_default_timezone_set_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -5194,7 +5188,7 @@ fn date_modify_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         m.push(ch);
         m.extend_from_slice(b"): ");
         m.extend_from_slice(&msg);
-        vm.warn(String::from_utf8_lossy(&m).into_owned());
+        vm.warn(String::from_utf8_lossy(&m));
         return Zval::Bool(false);
     }
     free_errors(err);
@@ -5458,7 +5452,7 @@ fn date_interval_create_from_date_string_fn(vm: &mut Vm, args: &mut CallArgs) ->
         m.push(ch);
         m.extend_from_slice(b"): ");
         m.extend_from_slice(&msg);
-        vm.warn(String::from_utf8_lossy(&m).into_owned());
+        vm.warn(String::from_utf8_lossy(&m));
         return Zval::Bool(false);
     }
     free_errors(err);
@@ -5466,7 +5460,7 @@ fn date_interval_create_from_date_string_fn(vm: &mut Vm, args: &mut CallArgs) ->
         let mut m = b"date_interval_create_from_date_string(): String '".to_vec();
         m.extend_from_slice(&s);
         m.extend_from_slice(b"' contains non-relative elements");
-        vm.warn(String::from_utf8_lossy(&m).into_owned());
+        vm.warn(String::from_utf8_lossy(&m));
         return Zval::Bool(false);
     }
     let iv = instantiate_interval(vm);

@@ -19,6 +19,8 @@ use crate::array_storage::ArraySlot;
 use crate::owned_vec::{DropStack, OwnedVec};
 use crate::zval::{ZStr, Zval};
 
+pub type BucketSplit = (Vec<(Key, Zval)>, Vec<(Key, Zval)>);
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Key {
     Int(i64),
@@ -101,14 +103,10 @@ fn hash_int(i: i64) -> u64 {
 #[inline]
 pub(crate) fn hash_bytes(b: &[u8]) -> u64 {
     let mut h: u64 = 0x1319_8a2e_0370_7344 ^ b.len() as u64;
-    let mut chunks = b.chunks_exact(8);
-    for c in &mut chunks {
-        h = fold_mul(
-            h ^ u64::from_le_bytes(c.try_into().unwrap()),
-            0x9e37_79b9_7f4a_7c15,
-        );
+    let (chunks, rest) = b.as_chunks::<8>();
+    for &chunk in chunks {
+        h = fold_mul(h ^ u64::from_le_bytes(chunk), 0x9e37_79b9_7f4a_7c15);
     }
-    let rest = chunks.remainder();
     if !rest.is_empty() {
         let mut buf = [0u8; 8];
         buf[..rest.len()].copy_from_slice(rest);
@@ -187,8 +185,8 @@ pub(crate) struct BucketToken {
 impl BucketToken {
     fn source(&self) -> Option<Rc<RefCell<ArrayBody>>> {
         let storage = self.storage.upgrade()?;
-        let source = storage.source.borrow().as_ref().and_then(Weak::upgrade);
-        source
+
+        storage.source.borrow().as_ref().and_then(Weak::upgrade)
     }
 
     pub(crate) fn query<R>(&self, query: impl FnOnce(&Zval) -> R) -> Option<R> {
@@ -852,7 +850,7 @@ impl ArrayBody {
     /// Force hash mode: `unserialize()` can never produce a packed array
     /// (var_unserializer.re calls `zend_hash_real_init_mixed`).
     pub fn make_hash(&mut self) {
-        self.to_hash();
+        self.convert_to_hash();
     }
 
     // ---- lookup -----------------------------------------------------------
@@ -976,7 +974,7 @@ impl ArrayBody {
         }
     }
 
-    fn to_hash(&mut self) {
+    fn convert_to_hash(&mut self) {
         if self.index.is_some() {
             return;
         }
@@ -1063,7 +1061,7 @@ impl ArrayBody {
         if self.index.is_some() {
             let storage = self.bucket_storage.take();
             self.index = None;
-            self.to_hash();
+            self.convert_to_hash();
             self.bucket_storage = storage;
         }
     }
@@ -1122,7 +1120,7 @@ impl ArrayBody {
                 }
             }
         }
-        self.to_hash();
+        self.convert_to_hash();
         (self.hash_insert_new(k, default), true)
     }
 
@@ -1273,7 +1271,7 @@ impl ArrayBody {
         self.data.len()
     }
     /// Live entries with bucket index `< at`, then the rest, in table order.
-    pub fn split_at_bucket(&self, at: usize) -> (Vec<(Key, Zval)>, Vec<(Key, Zval)>) {
+    pub fn split_at_bucket(&self, at: usize) -> BucketSplit {
         let mut early = Vec::new();
         let mut late = Vec::new();
         for (i, b) in self.data.iter().enumerate() {
@@ -1342,14 +1340,9 @@ impl ArrayBody {
 
     /// `zend_array_is_list`.
     pub fn is_list(&self) -> bool {
-        let mut i = 0i64;
-        for (k, _) in self.iter() {
-            if *k != Key::Int(i) {
-                return false;
-            }
-            i += 1;
-        }
-        true
+        self.iter()
+            .enumerate()
+            .all(|(i, (k, _))| *k == Key::Int(i as i64))
     }
 
     /// Rebuild from (key, value) pairs in order (sorting helpers).
@@ -1875,7 +1868,6 @@ mod escaping_bucket_tests {
             table
                 .query(&Key::Int(99), move |_| {
                     let _keep = &cleanup;
-                    ()
                 })
                 .is_none()
         );
@@ -1884,7 +1876,6 @@ mod escaping_bucket_tests {
             table
                 .query_int(99, move |_| {
                     let _keep = &cleanup;
-                    ()
                 })
                 .is_none()
         );
@@ -1893,7 +1884,6 @@ mod escaping_bucket_tests {
             table
                 .query_str(b"missing", move |_| {
                     let _keep = &cleanup;
-                    ()
                 })
                 .is_none()
         );
@@ -1902,7 +1892,6 @@ mod escaping_bucket_tests {
             table
                 .query_entry_at(99, move |_, _| {
                     let _keep = &cleanup;
-                    ()
                 })
                 .is_none()
         );
@@ -1911,7 +1900,6 @@ mod escaping_bucket_tests {
             table
                 .query_nth_value(99, move |_| {
                     let _keep = &cleanup;
-                    ()
                 })
                 .is_none()
         );

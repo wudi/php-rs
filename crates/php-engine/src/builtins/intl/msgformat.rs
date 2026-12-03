@@ -619,7 +619,9 @@ fn do_format(vm: &mut Vm, o: &ZObj, values: &ZArray) -> Zval {
                     Zval::Double(d) => {
                         // (double)U_INT64_MAX / (double)U_INT64_MIN, as php
                         // compares them; both round to +-2^63
-                        if d > 9223372036854775807.0f64 || d < -9223372036854775808.0f64 {
+                        if !d.is_nan()
+                            && !(-9223372036854775808.0f64..=9223372036854775807.0f64).contains(&d)
+                        {
                             errors_set(
                                 vm,
                                 o,

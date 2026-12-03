@@ -280,9 +280,8 @@ pub(crate) fn destroy_object(vm: &mut Vm, o: &ZObj) {
     }
     // `phar_spl_foreign_dtor`: release the archive ref the Phar/PharData
     // object held before the stream/dir handles go away.
-    let (archive, entry) = with_fs(o, |d| (d.phar.take(), d.phar_entry.take()))
-        .map(|(a, e)| (a, e))
-        .unwrap_or((None, None));
+    let (archive, entry) =
+        with_fs(o, |d| (d.phar.take(), d.phar_entry.take())).unwrap_or((None, None));
     with_fs(o, |d| match d.ty {
         FsType::File => d.stream = None,
         FsType::Dir => d.dir_stream = None,
@@ -395,9 +394,7 @@ fn set_info_filename(d: &mut FsData, path: &[u8]) {
     while n > 1 && path[n - 1] != b'/' {
         n -= 1;
     }
-    if n > 0 {
-        n -= 1;
-    }
+    n = n.saturating_sub(1);
     d.path = Some(ZStr::from_slice(&path[..n]));
 }
 
@@ -1391,9 +1388,6 @@ fn fs_dir_current(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         })
         .unwrap_or(Zval::Null);
     }
-    if mode == SPL_FILE_DIR_CURRENT_AS_SELF & 0 {
-        // unreachable: CURRENT_AS_SELF is 0x10 and handled below
-    }
     if mode == SPL_FILE_DIR_CURRENT_AS_SELF {
         return Zval::Obj(o);
     }
@@ -1607,12 +1601,10 @@ fn read_ex(vm: &mut Vm, d: &mut FsData, silent: bool, line_add: i64, csv: bool) 
     match buf {
         None => d.current_line = Some(ZStr::empty()),
         Some(mut b) => {
-            if !csv && d.flags & SPL_FILE_OBJECT_DROP_NEW_LINE != 0 {
-                if b.last() == Some(&b'\n') {
+            if !csv && d.flags & SPL_FILE_OBJECT_DROP_NEW_LINE != 0 && b.last() == Some(&b'\n') {
+                b.pop();
+                if b.last() == Some(&b'\r') {
                     b.pop();
-                    if b.last() == Some(&b'\r') {
-                        b.pop();
-                    }
                 }
             }
             d.current_line = Some(ZStr::new(b));
@@ -1701,7 +1693,7 @@ fn read_line(vm: &mut Vm, o: &ZObj, silent: bool) -> bool {
         if !skip || !ret {
             break;
         }
-        with_fs(o, |d| free_line(d));
+        with_fs(o, free_line);
         ret = read_line_ex(vm, o, silent);
     }
     ret
@@ -1732,9 +1724,7 @@ fn read_csv(vm: &mut Vm, o: &ZObj, delim: u8, encl: u8, esc: i32, silent: bool) 
         .flatten()
         .unwrap_or_default();
     let values = with_fs(o, |d| {
-        let Some(mut s) = stream_mut(vm, d) else {
-            return None;
-        };
+        let mut s = stream_mut(vm, d)?;
         super::csv::php_fgetcsv(vm, &mut Some(&mut s), delim, encl, esc, line.to_vec())
     })
     .flatten();
@@ -1747,9 +1737,7 @@ fn read_csv(vm: &mut Vm, o: &ZObj, delim: u8, encl: u8, esc: i32, silent: bool) 
 
 fn file_rewind(vm: &mut Vm, o: &ZObj) -> bool {
     let ok = with_fs(o, |d| {
-        let Some(mut s) = stream_mut(vm, d) else {
-            return None;
-        };
+        let mut s = stream_mut(vm, d)?;
         Some(s.seek(0, 0, vm))
     })
     .flatten();
@@ -2373,9 +2361,7 @@ fn file_flock(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         mode |= libc::LOCK_NB;
     }
     let rc = with_fs(&o, |d| {
-        let Some(s) = stream_mut(vm, d) else {
-            return None;
-        };
+        let s = stream_mut(vm, d)?;
         // a memory stream has no set_option handler: NOTIMPL fails the lock
         let StreamData::File(f) = &s.data else {
             return Some(-1);
@@ -2387,11 +2373,11 @@ fn file_flock(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     match rc {
         Some(0) => Zval::Bool(true),
         _ => {
-            if op != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+            if op != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+                && let Some(Zval::Ref(r)) = &wouldblock
             {
-                if let Some(Zval::Ref(r)) = &wouldblock {
-                    *r.0.val.borrow_mut() = Zval::Long(1);
-                }
+                *r.0.val.borrow_mut() = Zval::Long(1);
             }
             Zval::Bool(false)
         }
@@ -2625,10 +2611,8 @@ fn file_to_string(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         vm.plain_error("Object not initialized");
         return Zval::Null;
     }
-    if with_fs(&o, |d| d.current_line.is_none()).unwrap_or(false) {
-        if !read_line(vm, &o, false) {
-            return Zval::Null;
-        }
+    if with_fs(&o, |d| d.current_line.is_none()).unwrap_or(false) && !read_line(vm, &o, false) {
+        return Zval::Null;
     }
     with_fs(&o, |d| match &d.current_line {
         Some(s) => Zval::Str(s.clone()),

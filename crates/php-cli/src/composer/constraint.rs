@@ -1,3 +1,5 @@
+type ConstraintBounds = (Option<(String, bool)>, Option<(String, bool)>);
+
 use std::cmp::Ordering;
 use std::sync::LazyLock;
 
@@ -256,7 +258,7 @@ impl Constraint {
             })
     }
 
-    pub(super) fn bounds(&self) -> (Option<(String, bool)>, Option<(String, bool)>) {
+    pub(super) fn bounds(&self) -> ConstraintBounds {
         let mut lower: Option<Bound> = None;
         let mut upper: Option<Bound> = None;
         let mut any_non_empty = false;

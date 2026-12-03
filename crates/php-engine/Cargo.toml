@@ -52,7 +52,7 @@ ext-openssl = ["native-openssl"]
 ftp-tls = ["native-openssl"]
 ext-zlib = ["dep:flate2", "dep:libz-sys"]
 ext-bz2 = ["dep:bzip2-sys"]
-ext-mbstring = ["dep:onig", "dep:onig_sys"]
+ext-mbstring = ["dep:onig_sys"]
 ext-soap = ["ext-libxml"]
 ext-libxml = []
 ext-dom = ["ext-libxml"]
@@ -116,8 +116,7 @@ md2 = "0.11.0"
 allthehashes = "0.1.3"
 murmur3 = "0.5.2"
 xxhash-rust = { version = "0.8.19", features = ["xxh32", "xxh64", "xxh3"] }
-onig = { version = "6.5.3", optional = true }
-onig_sys = { version = "69.9.3", default-features = false, optional = true }
+onig_sys = { version = "69.9.3", default-features = false, features = ["generate"], optional = true }
 # UTC calendar arithmetic for the recurring task scheduler.
 time = { version = "0.3.55", default-features = false }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }

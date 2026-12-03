@@ -217,7 +217,7 @@ fn ini_permissions_reentry_rejection_and_restore_use_the_accepted_master() {
         vm.ini.get(b"sdk.number".as_slice()).unwrap().as_bytes(),
         b"3"
     );
-    assert!(vm.ini.get(b"sdk.null".as_slice()).is_none());
+    assert!(!vm.ini.contains_key(b"sdk.null".as_slice()));
     assert_eq!(
         settings
             .events

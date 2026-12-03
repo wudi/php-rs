@@ -61,7 +61,9 @@ pub struct DbShared {
     authorizer: RefCell<Option<Zval>>,
     /// registered functions and collations; their box addresses are sqlite's
     /// `pApp` and must stay put
+    #[allow(clippy::vec_box, reason = "SQLite retains the callback address")]
     funcs: RefCell<Vec<Box<FuncCb>>>,
+    #[allow(clippy::vec_box, reason = "SQLite retains the collation address")]
     collations: RefCell<Vec<Box<CollCb>>>,
     /// `db_obj->free_list`: statements finalized when the db closes
     free_list: RefCell<Vec<Weak<StmtShared>>>,
@@ -94,11 +96,11 @@ impl DbShared {
     /// left un-initialised, so its object reports "already closed".
     fn finalize_statements(&self) {
         for w in std::mem::take(&mut *self.free_list.borrow_mut()) {
-            if let Some(st) = w.upgrade() {
-                if st.initialised.get() {
-                    unsafe { ffi::sqlite3_finalize(st.stmt.get()) };
-                    st.initialised.set(false);
-                }
+            if let Some(st) = w.upgrade()
+                && st.initialised.get()
+            {
+                unsafe { ffi::sqlite3_finalize(st.stmt.get()) };
+                st.initialised.set(false);
             }
         }
     }
@@ -533,7 +535,7 @@ fn column_to_zval(
                 } else {
                     let n = ffi::sqlite3_column_bytes(stmt, col);
                     Zval::Str(ZStr::new(
-                        std::slice::from_raw_parts(p as *const u8, n as usize).to_vec(),
+                        std::slice::from_raw_parts(p.cast::<u8>(), n as usize).to_vec(),
                     ))
                 }
             }
@@ -616,9 +618,7 @@ unsafe fn value_to_zval(v: *mut ffi::sqlite3_value) -> Zval {
                 if p.is_null() {
                     Zval::Str(ZStr::empty())
                 } else {
-                    Zval::Str(ZStr::new(
-                        std::slice::from_raw_parts(p as *const u8, n).to_vec(),
-                    ))
+                    Zval::Str(ZStr::new(std::slice::from_raw_parts(p, n).to_vec()))
                 }
             }
         }
@@ -839,10 +839,10 @@ unsafe extern "C" fn authorizer_cb(
             if name.starts_with(b"file:") {
                 return ffi::SQLITE_DENY;
             }
-            if let Some(vm) = vm.as_deref_mut() {
-                if super::fs::check_open_basedir(vm, &name) {
-                    return ffi::SQLITE_DENY;
-                }
+            if let Some(vm) = vm.as_deref_mut()
+                && super::fs::check_open_basedir(vm, &name)
+            {
+                return ffi::SQLITE_DENY;
             }
         }
     }
@@ -966,7 +966,7 @@ fn open_db(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         ffi::sqlite3_set_authorizer(
             handle,
             Some(authorizer_cb),
-            Rc::as_ptr(&db) as *const DbShared as *mut c_void,
+            Rc::as_ptr(&db).cast_mut().cast(),
         );
     }
     if defensive_on(vm) {
@@ -2167,7 +2167,7 @@ impl Drop for BlobStream {
 
 impl BlobStream {
     /// A freshly opened blob handle as stream state.
-    pub fn new(blob: *mut ffi::sqlite3_blob, flags: c_int) -> BlobStream {
+    pub(crate) fn new(blob: *mut ffi::sqlite3_blob, flags: c_int) -> BlobStream {
         let size = unsafe { ffi::sqlite3_blob_bytes(blob) }.max(0) as usize;
         BlobStream {
             blob,

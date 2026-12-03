@@ -88,7 +88,7 @@ unsafe fn save_ps_args_darwin() {
     let environ_ptr = unsafe { environ };
     let mut env_count = 0usize;
     if !environ_ptr.is_null() {
-        while unsafe { *environ_ptr.add(env_count) }.is_null() == false {
+        while !unsafe { *environ_ptr.add(env_count) }.is_null() {
             let e = unsafe { *environ_ptr.add(env_count) };
             if unsafe { end_of_area.add(1) } == e {
                 end_of_area = unsafe { e.add(libc::strlen(e)) };
@@ -171,7 +171,7 @@ pub fn set_ps_title(title: &[u8]) -> PsTitleStatus {
         *buffer.add(title.len()) = 0;
         let size = PS_BUFFER_SIZE.load(Ordering::SeqCst);
         std::ptr::write_bytes(
-            buffer.add(title.len()) as *mut u8,
+            buffer.add(title.len()).cast::<u8>(),
             b'\0',
             size - title.len(),
         );

@@ -214,8 +214,8 @@ impl Vm<'_> {
                 // is a stack check around the diagnostic
                 // const-expr fetches are `zend_get_class_constant_ex`: they mark
                 // the constant visited. The VM opcode does not.
-                let v = self.class_constant_named(&ce, &n, scope, false, src, true)?;
-                v
+
+                self.class_constant_named(&ce, &n, scope, false, src, true)?
             }
             CExpr::ClassName(c) => {
                 // `ZEND_AST_CLASS_NAME`: no scope always says "self", even for
@@ -460,9 +460,7 @@ impl Vm<'_> {
                     return Some(Zval::Null);
                 }
                 let n = self.eval_const_expr(name, scope, called)?;
-                let Some(n) = self.to_zstr(&n) else {
-                    return None;
-                };
+                let n = self.to_zstr(&n)?;
                 match &o {
                     Zval::Obj(ob) if ob.ce().is_enum() => {
                         let ob = ob.clone();
@@ -529,10 +527,11 @@ impl Vm<'_> {
                 let mut f = cache.borrow().clone();
                 if f.is_none() {
                     let mut found = self.find_function(name);
-                    if found.is_none() && *attr != crate::constexpr::NameAttr::Fq {
-                        if let Some(p) = name.iter().rposition(|&c| c == b'\\') {
-                            found = self.find_function(&name[p + 1..]);
-                        }
+                    if found.is_none()
+                        && *attr != crate::constexpr::NameAttr::Fq
+                        && let Some(p) = name.iter().rposition(|&c| c == b'\\')
+                    {
+                        found = self.find_function(&name[p + 1..]);
                     }
                     let Some(found) = found else {
                         self.plain_error(format!(

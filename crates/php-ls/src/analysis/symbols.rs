@@ -2005,10 +2005,10 @@ impl Walker<'_> {
         if method.body.is_none() && !method.modifiers.is_abstract {
             modifiers.insert_str(0, "abstract ");
         }
-        if name.eq_ignore_ascii_case("__construct") {
-            if let Some(class) = class {
-                self.declare_promoted(&method.params, class);
-            }
+        if name.eq_ignore_ascii_case("__construct")
+            && let Some(class) = class
+        {
+            self.declare_promoted(&method.params, class);
         }
         let index = self.push_function_decl(
             DeclKind::Method,
@@ -4151,6 +4151,10 @@ impl Walker<'_> {
         Some(())
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Keep the try clauses and the shared callback analysis state explicit"
+    )]
     fn callback_try<'a>(
         &self,
         body: &'a [Stmt],
@@ -5805,7 +5809,8 @@ fn indexed_array_type(
         ExprKind::Array(_, items) => {
             indexed_array_type(items, remaining, depth + 1).unwrap_or_default()
         }
-        _ => indexed_constant_literal(value).map_or(TypeRef::Unknown, |literal| literal.as_type()),
+        _ => indexed_constant_literal(value)
+            .map_or(TypeRef::Unknown, types::ConstantLiteral::into_type),
     })?;
     Some(TypeRef::ArrayShape(fields, false))
 }

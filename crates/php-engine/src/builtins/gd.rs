@@ -508,7 +508,7 @@ pub static GD_FONT: BuiltinClass = BuiltinClass {
     ctor_error: Some("You cannot initialize a GdFont object except through helper functions"),
 };
 
-pub fn wrap_image(vm: &mut Vm, im: *mut gdImage) -> Zval {
+pub(crate) fn wrap_image(vm: &mut Vm, im: *mut gdImage) -> Zval {
     if im.is_null() {
         return Zval::Bool(false);
     }
@@ -539,10 +539,10 @@ fn find_font(vm: &mut Vm, val: &Zval, arg_idx: usize) -> Option<*mut gdFont> {
     match val.deref() {
         Zval::Obj(obj) => {
             let extra = obj.extra.borrow();
-            if let Extra::Native(b) = &*extra {
-                if let Some(d) = b.downcast_ref::<GdFontData>() {
-                    return Some(d.ptr);
-                }
+            if let Extra::Native(b) = &*extra
+                && let Some(d) = b.downcast_ref::<GdFontData>()
+            {
+                return Some(d.ptr);
             }
             vm.arg_type_error(
                 arg_idx,
@@ -575,10 +575,10 @@ pub fn get_image(vm: &mut Vm, val: &Zval, arg_idx: usize) -> Option<*mut gdImage
     match val.deref() {
         Zval::Obj(obj) => {
             let extra = obj.extra.borrow();
-            if let Extra::Native(b) = &*extra {
-                if let Some(d) = b.downcast_ref::<GdImageData>() {
-                    return Some(d.ptr);
-                }
+            if let Extra::Native(b) = &*extra
+                && let Some(d) = b.downcast_ref::<GdImageData>()
+            {
+                return Some(d.ptr);
             }
             vm.arg_type_error(
                 arg_idx,
@@ -1604,11 +1604,11 @@ fn check_output_target(vm: &mut Vm, file_arg: Option<&Zval>) -> bool {
             return false;
         }
     }
-    if let Some(Zval::Str(s)) = file_arg {
-        if s.contains(&0) {
-            vm.arg_type_error(2, "must not contain null bytes");
-            return false;
-        }
+    if let Some(Zval::Str(s)) = file_arg
+        && s.contains(&0)
+    {
+        vm.arg_type_error(2, "must not contain null bytes");
+        return false;
     }
     true
 }
@@ -1794,7 +1794,7 @@ fn imagepng(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let quality = if has_arg(args, 2) && !arg(args, 2).is_null() {
         let q = crate::vm::ops::to_long(&arg(args, 2));
-        if q < -1 || q > 9 {
+        if !(-1..=9).contains(&q) {
             vm.arg_value_error(3, "must be between -1 and 9");
             return Zval::Null;
         }
@@ -1818,7 +1818,7 @@ fn imagejpeg(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let quality = if has_arg(args, 2) && !arg(args, 2).is_null() {
         let q = crate::vm::ops::to_long(&arg(args, 2));
-        if q < -1 || q > 100 {
+        if !(-1..=100).contains(&q) {
             vm.arg_value_error(3, "must be at between -1 and 100");
             return Zval::Null;
         }
@@ -1880,7 +1880,7 @@ fn imageavif(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let quality = if has_arg(args, 2) && !arg(args, 2).is_null() {
         let q = crate::vm::ops::to_long(&arg(args, 2));
-        if q < -1 || q > 100 {
+        if !(-1..=100).contains(&q) {
             vm.arg_value_error(3, "must be between -1 and 100");
             return Zval::Null;
         }
@@ -1890,7 +1890,7 @@ fn imageavif(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let speed = if has_arg(args, 3) && !arg(args, 3).is_null() {
         let s = crate::vm::ops::to_long(&arg(args, 3));
-        if s < -1 || s > 10 {
+        if !(-1..=10).contains(&s) {
             vm.arg_value_error(4, "must be between -1 and 10");
             return Zval::Null;
         }
@@ -2071,7 +2071,7 @@ fn imagegd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let Ok(c_path) = CString::new(full) else {
             return Zval::Bool(false);
         };
-        let fp = unsafe { libc::fopen(c_path.as_ptr(), b"wb\0".as_ptr() as *const c_char) };
+        let fp = unsafe { libc::fopen(c_path.as_ptr(), c"wb".as_ptr()) };
         if fp.is_null() {
             vm.warn(format!(
                 "imagegd(): Unable to open \"{path_lossy}\" for writing"
@@ -2140,7 +2140,7 @@ fn imagegd2(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let Ok(c_path) = CString::new(full) else {
             return Zval::Bool(false);
         };
-        let fp = unsafe { libc::fopen(c_path.as_ptr(), b"wb\0".as_ptr() as *const c_char) };
+        let fp = unsafe { libc::fopen(c_path.as_ptr(), c"wb".as_ptr()) };
         if fp.is_null() {
             vm.warn(format!(
                 "imagegd2(): Unable to open \"{path_lossy}\" for writing"
@@ -2326,7 +2326,7 @@ fn imagecreatefromxbm(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok(c_path) = CString::new(full) else {
         return Zval::Bool(false);
     };
-    let fp = unsafe { libc::fopen(c_path.as_ptr(), b"rb\0".as_ptr() as *const c_char) };
+    let fp = unsafe { libc::fopen(c_path.as_ptr(), c"rb".as_ptr()) };
     if fp.is_null() {
         vm.warn(format!(
             "imagecreatefromxbm({filename_lossy}): Failed to open stream: No such file or directory"
@@ -2840,38 +2840,35 @@ fn imageconvolution(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     let mut matrix = [[0f32; 3]; 3];
-    for i in 0..3usize {
+    for (i, matrix_row) in matrix.iter_mut().enumerate() {
         // a row that is not an array is skipped silently (gd.c:3675)
-        match m.get_int(i as i64).map(|z| z.deref().clone()) {
-            Some(Zval::Arr(row)) => {
-                if row.len() != 3 {
-                    vm.arg_value_error(
-                        2,
-                        &format!(
-                            "must be a 3x3 array, matrix[{}] only has {} elements",
-                            i,
-                            row.len()
-                        ),
-                    );
-                    return Zval::Null;
-                }
-                for j in 0..3usize {
-                    match row.get_int(j as i64) {
-                        Some(v) => matrix[i][j] = crate::vm::ops::to_double(&v) as f32,
-                        None => {
-                            vm.arg_value_error(
-                                2,
-                                &format!(
-                                    "must be a 3x3 array, matrix[{}][{}] cannot be found (missing integer key)",
-                                    i, j
-                                ),
-                            );
-                            return Zval::Null;
-                        }
+        if let Some(Zval::Arr(row)) = m.get_int(i as i64).map(|z| z.deref().clone()) {
+            if row.len() != 3 {
+                vm.arg_value_error(
+                    2,
+                    &format!(
+                        "must be a 3x3 array, matrix[{}] only has {} elements",
+                        i,
+                        row.len()
+                    ),
+                );
+                return Zval::Null;
+            }
+            for (j, cell) in matrix_row.iter_mut().enumerate() {
+                match row.get_int(j as i64) {
+                    Some(v) => *cell = crate::vm::ops::to_double(&v) as f32,
+                    None => {
+                        vm.arg_value_error(
+                            2,
+                            &format!(
+                                "must be a 3x3 array, matrix[{}][{}] cannot be found (missing integer key)",
+                                i, j
+                            ),
+                        );
+                        return Zval::Null;
                     }
                 }
             }
-            _ => {}
         }
     }
     if !div.is_finite() {
@@ -2904,7 +2901,7 @@ fn imageaffine(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     let mut affine = [0f64; 6];
-    for i in 0..6usize {
+    for (i, cell) in affine.iter_mut().enumerate() {
         match aff.get_int(i as i64).map(|z| z.deref().clone()) {
             Some(z @ (Zval::Long(_) | Zval::Double(_) | Zval::Str(_))) => {
                 let v = crate::vm::ops::to_double(&z);
@@ -2920,7 +2917,7 @@ fn imageaffine(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     );
                     return Zval::Null;
                 }
-                affine[i] = v;
+                *cell = v;
             }
             _ => {
                 vm.arg_type_error(3, &format!("contains invalid type for element {}", i));
@@ -2950,8 +2947,8 @@ fn imageaffinematrixget(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ty = crate::vm::ops::to_long(&arg(args, 0));
     let options = arg(args, 1);
     let mut affine = [0f64; 6];
-    let res;
-    match ty {
+
+    let res = match ty {
         0 | 1 => {
             let Zval::Arr(ref o) = options else {
                 vm.arg_type_error(2, "must be of type array when using translate or scale");
@@ -2971,29 +2968,29 @@ fn imageaffinematrixget(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     return Zval::Null;
                 }
             };
-            res = unsafe {
+            unsafe {
                 if ty == 0 {
                     gdAffineTranslate(affine.as_mut_ptr(), x, y)
                 } else {
                     gdAffineScale(affine.as_mut_ptr(), x, y)
                 }
-            };
+            }
         }
-        2 | 3 | 4 => {
+        2..=4 => {
             let angle = vm.to_double_cast(&options.deref().clone());
-            res = unsafe {
+            unsafe {
                 match ty {
                     3 => gdAffineShearHorizontal(affine.as_mut_ptr(), angle),
                     4 => gdAffineShearVertical(affine.as_mut_ptr(), angle),
                     _ => gdAffineRotate(affine.as_mut_ptr(), angle),
                 }
-            };
+            }
         }
         _ => {
             vm.arg_value_error(1, "must be a valid element type");
             return Zval::Null;
         }
-    }
+    };
     if res == 0 {
         return Zval::Bool(false);
     }
@@ -3014,11 +3011,11 @@ fn matrix_from_array(vm: &mut Vm, val: &Zval, argno: usize) -> Option<[f64; 6]> 
         return None;
     }
     let mut m = [0f64; 6];
-    for i in 0..6usize {
+    for (i, cell) in m.iter_mut().enumerate() {
         // zend_hash_index_find_deref: a reference element resolves to its value
         match a.get_int(i as i64).map(|z| z.deref().clone()) {
             Some(z @ (Zval::Long(_) | Zval::Double(_) | Zval::Str(_))) => {
-                m[i] = crate::vm::ops::to_double(&z)
+                *cell = crate::vm::ops::to_double(&z)
             }
             _ => {
                 vm.arg_type_error(argno, &format!("contains invalid type for element {}", i));
@@ -3279,7 +3276,7 @@ fn imageloadfont(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         (*font).w = w;
         (*font).h = h;
         (*font).data = data;
-        std::ptr::copy_nonoverlapping(bytes[HDR..].as_ptr(), data as *mut u8, n);
+        std::ptr::copy_nonoverlapping(bytes[HDR..].as_ptr(), data.cast::<u8>(), n);
     }
     wrap_font(vm, font)
 }
@@ -3353,13 +3350,12 @@ fn helper_fttext(vm: &mut Vm, args: &mut CallArgs, bbox: bool) -> Zval {
         xshow: std::ptr::null_mut(),
         fontpath: std::ptr::null_mut(),
     };
-    if ext_arg {
-        if let Zval::Arr(ref opts) = arg(args, text_idx + 1) {
-            if let Some(v) = opts.get_str(b"linespacing") {
-                strex.flags |= GD_FTEX_LINESPACE;
-                strex.linespacing = crate::vm::ops::to_double(&v);
-            }
-        }
+    if ext_arg
+        && let Zval::Arr(ref opts) = arg(args, text_idx + 1)
+        && let Some(v) = opts.get_str(b"linespacing")
+    {
+        strex.flags |= GD_FTEX_LINESPACE;
+        strex.linespacing = crate::vm::ops::to_double(&v);
     }
 
     let error = unsafe {

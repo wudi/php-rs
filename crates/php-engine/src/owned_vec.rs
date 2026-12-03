@@ -483,6 +483,8 @@ impl<T> IntoIterator for OwnedVec<T> {
     }
 }
 
+type RowIter<'a, T> = std::iter::Map<std::slice::Iter<'a, Vec<T>>, fn(&Vec<T>) -> &[T]>;
+
 /// Preserve Vec<Vec<T>>'s charged row stride. Only leases live out of line;
 /// neither an inline OwnedVec nor a boxed row changes the original payload.
 pub(crate) struct OwnedRows<T> {
@@ -527,7 +529,7 @@ impl<T> OwnedRows<T> {
 
     // Keep the concrete std adapters: downstream argument Vec collection must
     // retain slice/map's TrustedLen preallocation before its first projection.
-    pub(crate) fn iter(&self) -> std::iter::Map<std::slice::Iter<'_, Vec<T>>, fn(&Vec<T>) -> &[T]> {
+    pub(crate) fn iter(&self) -> RowIter<'_, T> {
         self.rows.iter().map(Vec::as_slice)
     }
 
@@ -1233,7 +1235,7 @@ mod tests {
                 mem::raw_next();
             }
             let mut produce = |index: usize, source: &ZArray, owned| {
-                if index % 2 == 0 {
+                if index.is_multiple_of(2) {
                     mem::raw_next();
                 }
                 let mut project = |_: &Key, value: &Zval| {

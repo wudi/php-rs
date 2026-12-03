@@ -101,7 +101,7 @@ pub fn throw_err_msg(vm: &mut Vm, o: &ZObj, err: DomErr, msg: &str) {
 // ---- wrapper construction ------------------------------------------------------------------
 
 /// The `class` for a node type, matching `php_dom_create_object`'s switch.
-pub fn class_for_node(n: *mut ffi::xmlNode, modern: bool) -> (NodeKind, &'static str) {
+pub(crate) fn class_for_node(n: *mut ffi::xmlNode, modern: bool) -> (NodeKind, &'static str) {
     let t = node_type(n);
     if t == XML_NAMESPACE_DECL {
         return (
@@ -1022,7 +1022,7 @@ fn node_value(vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode, kind: NodeKind) -
     }
 }
 
-pub fn node_content_bytes(n: *mut ffi::xmlNode) -> Vec<u8> {
+pub(crate) fn node_content_bytes(n: *mut ffi::xmlNode) -> Vec<u8> {
     unsafe { xmlbytes(ffi::php_dom_shim_node_content(n)) }.unwrap_or_default()
 }
 
@@ -1243,7 +1243,7 @@ fn internal_subset(vm: &mut Vm, o: &ZObj, nodep: *mut ffi::xmlNode) -> Zval {
 
 /// `dom_node_is_read_only`: a node with no document, or one of the
 /// declaration types, cannot be modified.
-pub fn is_read_only(n: *mut ffi::xmlNode) -> bool {
+pub(crate) fn is_read_only(n: *mut ffi::xmlNode) -> bool {
     match node_type(n) {
         XML_ENTITY_REF_NODE
         | XML_ENTITY_NODE
@@ -1593,7 +1593,7 @@ pub fn handler_names(kind: NodeKind) -> Vec<&'static [u8]> {
         if *n == b"ownerDocument" && kind == NodeKind::Modern(M::Notation) {
             continue;
         }
-        if !out.iter().any(|x| *x == *n) {
+        if !out.contains(n) {
             out.push(n);
         }
     }

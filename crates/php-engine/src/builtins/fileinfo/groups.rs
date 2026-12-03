@@ -93,6 +93,10 @@ fn find_named(ms: &magic_set, name: &[u8]) -> Option<super::rule_database::RuleG
     None
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The libmagic port keeps rule inputs and evaluation state explicit"
+)]
 pub(super) fn match_named(
     ms: &mut magic_set,
     caller: &Rule,

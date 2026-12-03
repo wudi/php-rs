@@ -140,6 +140,11 @@ impl FtpBuf {
     }
 }
 
+type FtpState = (
+    Rc<std::cell::RefCell<Option<FtpBuf>>>,
+    Rc<std::cell::Cell<bool>>,
+);
+
 /// `Extra::Native` state holding the `ftpbuf_t`. The `Rc`s are cloned out
 /// before anything runs, so a stream callback can re-enter the same
 /// connection: a failed `state` borrow means a transfer is running, which is
@@ -158,12 +163,7 @@ fn create(_vm: &mut Vm, _ce: &Rc<crate::class::ClassEntry>) -> Extra {
 
 /// The object's state handles, cloned out so no `extra` borrow is held while
 /// the caller runs (that is what lets a stream callback call back into ftp).
-fn ftp_state(
-    o: &ZObj,
-) -> Option<(
-    Rc<std::cell::RefCell<Option<FtpBuf>>>,
-    Rc<std::cell::Cell<bool>>,
-)> {
+fn ftp_state(o: &ZObj) -> Option<FtpState> {
     let e = o.extra.try_borrow().ok()?;
     let Extra::Native(b) = &*e else { return None };
     let s = b.downcast_ref::<FtpObj>()?;
@@ -236,9 +236,7 @@ fn stream_arg(vm: &mut Vm, args: &CallArgs, n: usize) -> Option<Rc<Resource>> {
         vm.arg_type_error(n, "must be an open stream resource");
         return None;
     }
-    if stream_of(vm, &v).is_none() {
-        return None;
-    }
+    stream_of(vm, &v)?;
     Some(r.clone())
 }
 
@@ -1023,11 +1021,7 @@ fn ftp_get_inner(
         let ok = if t == FTPTYPE_ASCII {
             let (buf, pending) = ascii_recv_chunk(chunk, cr_pending);
             cr_pending = pending;
-            if buf.is_empty() || stream_write(vm, out, &buf) == Some(buf.len()) {
-                true
-            } else {
-                false
-            }
+            buf.is_empty() || stream_write(vm, out, &buf) == Some(buf.len())
         } else {
             stream_write(vm, out, chunk) == Some(chunk.len())
         };
@@ -1036,10 +1030,7 @@ fn ftp_get_inner(
         }
     }
     drop(data);
-    if !ftp.getresp(vm) || (ftp.resp != 226 && ftp.resp != 250) {
-        return false;
-    }
-    true
+    !(!ftp.getresp(vm) || (ftp.resp != 226 && ftp.resp != 250))
 }
 
 /// The non-Windows ASCII branch of `ftp_get`: `\r\n` becomes `\n`, a `\r`
@@ -1119,10 +1110,7 @@ fn send_stream_to_data(
                 }
             }
         }
-        if !out.is_empty() && ftp.my_send(vm, fd, &out) != out.len() as i32 {
-            return false;
-        }
-        true
+        !(!out.is_empty() && ftp.my_send(vm, fd, &out) != out.len() as i32)
     } else {
         loop {
             if stream_eof(vm, src) {
@@ -1215,10 +1203,7 @@ fn ftp_put_inner(
         return false;
     }
     drop(data);
-    if !ftp.getresp(vm) || (ftp.resp != 226 && ftp.resp != 250 && ftp.resp != 200) {
-        return false;
-    }
-    true
+    !(!ftp.getresp(vm) || (ftp.resp != 226 && ftp.resp != 250 && ftp.resp != 200))
 }
 
 // ---------------------------------------------------------------------------
@@ -1444,9 +1429,7 @@ fn ftp_genlist(vm: &mut Vm, ftp: &mut FtpBuf, cmd: &[u8], path: &[u8]) -> Option
         return Some(Vec::new());
     }
     let data = ftp.data.take().unwrap();
-    let Some(mut data) = ftp.data_accept(vm, data) else {
-        return None;
-    };
+    let mut data = ftp.data_accept(vm, data)?;
     let mut text: Vec<u8> = Vec::new();
     loop {
         let n = ftp.my_recv(vm, data.fd, &mut data.buf);
@@ -2062,8 +2045,7 @@ fn fget_common(vm: &mut Vm, args: &mut CallArgs, nonblocking: bool) -> Zval {
     let Some(o) = ftp_obj(vm, args, 1) else {
         return fail();
     };
-    let kind = if nonblocking { 2 } else { 2 };
-    let Some(sr) = stream_arg(vm, args, kind) else {
+    let Some(sr) = stream_arg(vm, args, 2) else {
         return fail();
     };
     let remote = vm.zval_to_bytes_silent(&arg(args, 2));

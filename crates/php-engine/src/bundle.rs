@@ -715,10 +715,10 @@ impl PrxBundleBuilder {
         if payload.len() < PRX_HEADER_SIZE {
             return Err(BundleError::Format("payload smaller than header"));
         }
-        if let Some(parent) = output_exe.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = output_exe.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         std::fs::copy(runtime_exe, output_exe)?;
         // If `runtime_exe` itself already had an embedded bundle, strip it so

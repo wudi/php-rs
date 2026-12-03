@@ -172,10 +172,10 @@ fn ctor(vm: &mut Vm, o: &ZObj, locale: Option<&[u8]>) -> bool {
         set_custom_msg(vm, "Cannot call constructor twice");
         return false;
     }
-    if let Some(l) = locale {
-        if !super::check_locale_len(vm, l.len()) {
-            return false;
-        }
+    if let Some(l) = locale
+        && !super::check_locale_len(vm, l.len())
+    {
+        return false;
     }
     let loc = match locale {
         Some(l) if !l.is_empty() => String::from_utf8_lossy(l).into_owned(),

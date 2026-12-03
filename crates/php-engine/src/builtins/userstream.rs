@@ -130,10 +130,7 @@ impl UserStream {
                 return None;
             }
             Called::Value(Zval::Bool(false)) => return None,
-            Called::Value(v) => match self.to_string(vm, v) {
-                Some(s) => s,
-                None => return None,
-            },
+            Called::Value(v) => self.coerce_read_value(vm, v)?,
         };
         let mut out = data;
         if out.len() > count {
@@ -166,10 +163,10 @@ impl UserStream {
 
     /// `try_convert_to_string` (userspace.c:617): an object without
     /// __toString is a fatal "Object of class X could not be converted".
-    fn to_string(&mut self, vm: &mut Vm, v: Zval) -> Option<Vec<u8>> {
+    fn coerce_read_value(&mut self, vm: &mut Vm, v: Zval) -> Option<Vec<u8>> {
         match v {
             Zval::Obj(o) => vm.object_to_string(&o).map(|s| s.to_vec()),
-            Zval::Ref(r) => self.to_string(vm, r.get()),
+            Zval::Ref(r) => self.coerce_read_value(vm, r.get()),
             Zval::Undef | Zval::Null | Zval::Bool(false) => Some(Vec::new()),
             other => Some(vm.zval_to_bytes_silent(&other)),
         }
@@ -290,7 +287,7 @@ impl UserStream {
                             }
                             fd
                         }
-                        _ => s.as_raw_fd().map(|fd| fd as i32),
+                        _ => s.as_raw_fd(),
                     },
                     _ => None,
                 },

@@ -552,7 +552,7 @@ fn install_packages(
         auth,
         secure_http,
         offline: env::var_os("COMPOSER_DISABLE_NETWORK")
-            .is_some_and(|value| value != "" && value != "0"),
+            .is_some_and(|value| !value.is_empty() && value != "0"),
     };
     let trees = vendor
         .and(cache)

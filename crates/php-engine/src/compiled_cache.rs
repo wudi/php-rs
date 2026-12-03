@@ -204,7 +204,7 @@ impl CompileEnv for PrecompileEnv<'_> {
     }
 }
 
-type Output = CResult<(CompiledFile, Vec<(i64, String, u32)>)>;
+type Output = CResult<(CompiledFile, crate::compile::CompileWarnings)>;
 
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum Scalar {
@@ -701,7 +701,7 @@ pub(crate) fn compile_for_index(
     short_tags: bool,
 ) -> CResult<(
     CompiledFile,
-    Vec<(i64, String, u32)>,
+    crate::compile::CompileWarnings,
     Option<Arc<CompiledEntry>>,
 )> {
     let recorder = Recorder {
@@ -746,16 +746,17 @@ pub(crate) fn compile(
     };
     let rtd = crate::compile::rtd_key();
     let result = crate::compile::compile(&recorder, prog, filename, src, false, short_tags);
-    if let Ok((file, warnings)) = &result {
-        if warnings.is_empty() && recorder.supported.get() && rtd == crate::compile::rtd_key() {
-            if let Some(entry) = freeze_entry(&recorder, file, src, short_tags) {
-                let bytes = {
-                    let _arena = crate::mem::pause();
-                    retained_bytes(&entry)
-                };
-                store(filename, Arc::new(entry), bytes);
-            }
-        }
+    if let Ok((file, warnings)) = &result
+        && warnings.is_empty()
+        && recorder.supported.get()
+        && rtd == crate::compile::rtd_key()
+        && let Some(entry) = freeze_entry(&recorder, file, src, short_tags)
+    {
+        let bytes = {
+            let _arena = crate::mem::pause();
+            retained_bytes(&entry)
+        };
+        store(filename, Arc::new(entry), bytes);
     }
     result
 }

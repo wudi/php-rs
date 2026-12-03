@@ -237,21 +237,20 @@ fn ser_nested(
     buf.extend_from_slice(b":{");
     if count > 0 {
         for (k, v) in entries {
-            if incomplete {
-                if let Key::Str(s) = k {
-                    if s.as_bytes() == MAGIC_MEMBER {
-                        incomplete = false;
-                        continue;
-                    }
-                }
+            if incomplete
+                && let Key::Str(s) = k
+                && s.as_bytes() == MAGIC_MEMBER
+            {
+                incomplete = false;
+                continue;
             }
             ser_key(buf, k);
-            if let (Some(pa), Zval::Arr(a)) = (parent_arr, v) {
-                if ArrayHandle::ptr_eq(pa, a) {
-                    add_var_hash(st, &Zval::Arr(pa.clone()));
-                    buf.extend_from_slice(b"N;");
-                    continue;
-                }
+            if let (Some(pa), Zval::Arr(a)) = (parent_arr, v)
+                && ArrayHandle::ptr_eq(pa, a)
+            {
+                add_var_hash(st, &Zval::Arr(pa.clone()));
+                buf.extend_from_slice(b"N;");
+                continue;
             }
             ser_intern(vm, buf, v, st);
         }
@@ -403,52 +402,51 @@ fn ser_object(vm: &mut Vm, buf: &mut impl ByteOutput, o: &ZObj, st: &RefCell<Ser
         }
         return;
     }
-    if !is_incomplete(&ce) {
-        if let Some(f) = ce.methods.get(b"__sleep".as_slice()).cloned() {
-            vm.ext.serialize_lock += 1;
-            let r = vm.call_method_func(o.clone(), f, Vec::new());
-            vm.ext.serialize_lock -= 1;
-            if vm.exception.is_some() {
-                return;
-            }
-            let names = match r {
-                Some(Zval::Arr(a)) => a,
-                _ => {
-                    vm.warn(format!(
+    if !is_incomplete(&ce)
+        && let Some(f) = ce.methods.get(b"__sleep".as_slice()).cloned()
+    {
+        vm.ext.serialize_lock += 1;
+        let r = vm.call_method_func(o.clone(), f, Vec::new());
+        vm.ext.serialize_lock -= 1;
+        if vm.exception.is_some() {
+            return;
+        }
+        let names = match r {
+            Some(Zval::Arr(a)) => a,
+            _ => {
+                vm.warn(format!(
                         "serialize(): {}::__sleep() should return an array only containing the names of instance-variables to serialize",
                         cname(&ce.name)
                     ));
-                    buf.extend_from_slice(b"N;");
-                    return;
-                }
-            };
-            // zend_get_properties_for(ZEND_PROP_PURPOSE_SERIALIZE) runs after
-            // __sleep(), which may itself have initialized the object
-            let resolved;
-            let o = if crate::builtins::lazy::must_init(o)
-                && !crate::builtins::lazy::skip_on_serialize(o)
-            {
-                match crate::builtins::lazy::init_lazy(vm, o) {
-                    Some(inst) => {
-                        resolved = inst;
-                        &resolved
-                    }
-                    None => return,
-                }
-            } else {
-                // `zend_get_properties_no_lazy_init`: an initialized proxy
-                // still reports its real instance's table
-                &crate::builtins::lazy::unwrap_instance(o.clone())
-            };
-            let Some(props) = sleep_props(vm, o, &names) else {
+                buf.extend_from_slice(b"N;");
                 return;
-            };
-            ser_class_name(buf, o);
-            let entries: Vec<(Key, Zval)> =
-                props.into_iter().map(|(k, v)| (Key::Str(k), v)).collect();
-            ser_nested(vm, buf, &entries, entries.len(), false, st, None);
+            }
+        };
+        // zend_get_properties_for(ZEND_PROP_PURPOSE_SERIALIZE) runs after
+        // __sleep(), which may itself have initialized the object
+        let resolved;
+        let o = if crate::builtins::lazy::must_init(o)
+            && !crate::builtins::lazy::skip_on_serialize(o)
+        {
+            match crate::builtins::lazy::init_lazy(vm, o) {
+                Some(inst) => {
+                    resolved = inst;
+                    &resolved
+                }
+                None => return,
+            }
+        } else {
+            // `zend_get_properties_no_lazy_init`: an initialized proxy
+            // still reports its real instance's table
+            &crate::builtins::lazy::unwrap_instance(o.clone())
+        };
+        let Some(props) = sleep_props(vm, o, &names) else {
             return;
-        }
+        };
+        ser_class_name(buf, o);
+        let entries: Vec<(Key, Zval)> = props.into_iter().map(|(k, v)| (Key::Str(k), v)).collect();
+        ser_nested(vm, buf, &entries, entries.len(), false, st, None);
+        return;
     }
     // zend_std_get_properties(): an initialized proxy reports its instance's
     // table; otherwise initialize unless SKIP_INITIALIZATION_ON_SERIALIZE
@@ -529,10 +527,10 @@ fn sleep_props(vm: &mut Vm, o: &ZObj, names: &ArrayHandle) -> Option<Vec<(ZStr, 
                 return Found::Val(v);
             }
         }
-        if let Some(d) = o.dyn_props.borrow().as_ref() {
-            if let Some(v) = d.get_str(name) {
-                return Found::Val(v.clone());
-            }
+        if let Some(d) = o.dyn_props.borrow().as_ref()
+            && let Some(v) = d.get_str(name)
+        {
+            return Found::Val(v.clone());
         }
         Found::No
     };
@@ -901,19 +899,17 @@ impl<'a> Fixup<'a> {
                         continue;
                     }
                     self.fix(&mut x);
-                    if let Zval::Ref(r) = &x {
-                        if let Some(info) = ce.slots.iter().find(|s| s.slot as usize == i) {
-                            if info.ty.is_some()
-                                && !r
-                                    .0
-                                    .sources
-                                    .borrow()
-                                    .iter()
-                                    .any(|s| PropInfoRef::ptr_eq(s, info))
-                            {
-                                r.0.sources.borrow_mut().push(info.clone());
-                            }
-                        }
+                    if let Zval::Ref(r) = &x
+                        && let Some(info) = ce.slots.iter().find(|s| s.slot as usize == i)
+                        && info.ty.is_some()
+                        && !r
+                            .0
+                            .sources
+                            .borrow()
+                            .iter()
+                            .any(|s| PropInfoRef::ptr_eq(s, info))
+                    {
+                        r.0.sources.borrow_mut().push(info.clone());
                     }
                     o.props.borrow_mut()[i] = x;
                 }
@@ -986,8 +982,8 @@ impl<'a> Parser<'a> {
             return None;
         }
         let mut v: u64 = 0;
-        for k in i..e {
-            v = v.wrapping_mul(10).wrapping_add((self.buf[k] - b'0') as u64);
+        for &digit in &self.buf[i..e] {
+            v = v.wrapping_mul(10).wrapping_add(u64::from(digit - b'0'));
         }
         Some((e, v))
     }
@@ -1007,10 +1003,10 @@ impl<'a> Parser<'a> {
         let i = s + 2;
         match c0 {
             b'R' | b'r' => {
-                if let Some((e, v)) = self.uiv(i) {
-                    if self.at(e) == b';' {
-                        return (Tok::Ref(c0 == b'R', v), e + 1);
-                    }
+                if let Some((e, v)) = self.uiv(i)
+                    && self.at(e) == b';'
+                {
+                    return (Tok::Ref(c0 == b'R', v), e + 1);
                 }
             }
             b'b' => {
@@ -1071,24 +1067,26 @@ impl<'a> Parser<'a> {
                 }
             }
             b's' | b'S' | b'O' | b'C' | b'E' => {
-                if let Some((e, v)) = self.uiv(i) {
-                    if self.at(e) == b':' && self.at(e + 1) == b'"' {
-                        let t = match c0 {
-                            b's' => Tok::Str(false, v),
-                            b'S' => Tok::Str(true, v),
-                            b'O' => Tok::Obj(false, v),
-                            b'C' => Tok::Obj(true, v),
-                            _ => Tok::Enum(v),
-                        };
-                        return (t, e + 2);
-                    }
+                if let Some((e, v)) = self.uiv(i)
+                    && self.at(e) == b':'
+                    && self.at(e + 1) == b'"'
+                {
+                    let t = match c0 {
+                        b's' => Tok::Str(false, v),
+                        b'S' => Tok::Str(true, v),
+                        b'O' => Tok::Obj(false, v),
+                        b'C' => Tok::Obj(true, v),
+                        _ => Tok::Enum(v),
+                    };
+                    return (t, e + 2);
                 }
             }
             b'a' => {
-                if let Some((e, _)) = self.uiv(i) {
-                    if self.at(e) == b':' && self.at(e + 1) == b'{' {
-                        return (Tok::Arr, e + 2);
-                    }
+                if let Some((e, _)) = self.uiv(i)
+                    && self.at(e) == b':'
+                    && self.at(e + 1) == b'{'
+                {
+                    return (Tok::Arr, e + 2);
                 }
             }
             _ => {}
@@ -1597,10 +1595,10 @@ impl<'a> Parser<'a> {
             }
             return Ok((vm.find_class_noload(INCOMPLETE_CLASS).unwrap(), true));
         }
-        if let Some(ce) = vm.classes.get(lc.as_bytes()).cloned() {
-            if ce.flags & cflags::ANON == 0 {
-                return Ok((ce, false));
-            }
+        if let Some(ce) = vm.classes.get(lc.as_bytes()).cloned()
+            && ce.flags & cflags::ANON == 0
+        {
+            return Ok((ce, false));
         }
         if !valid_class_name(name) {
             return Err(());
@@ -1702,10 +1700,11 @@ impl<'a> Parser<'a> {
         }
         if custom {
             let ret = self.object_custom(vm, p, rval, &ce);
-            if ret && incomplete {
-                if let Zval::Obj(o) = rval.get() {
-                    store_class_name(&o, name);
-                }
+            if ret
+                && incomplete
+                && let Zval::Obj(o) = rval.get()
+            {
+                store_class_name(&o, name);
             }
             return ret;
         }
@@ -1795,10 +1794,10 @@ impl<'a> Parser<'a> {
             if let Some(f) = ce.methods.get(b"unserialize".as_slice()).cloned() {
                 let data = Zval::Str(ZStr::from_slice(payload));
                 let _ = vm.call_method_func(o, f, vec![data]);
-            } else if let Some(r) = super::classes::c_unserialize(vm, &o, payload) {
-                if !r {
-                    return false;
-                }
+            } else if let Some(r) = super::classes::c_unserialize(vm, &o, payload)
+                && !r
+            {
+                return false;
             }
             if vm.exception.is_some() {
                 return false;
@@ -2157,15 +2156,15 @@ pub fn unserialize_with_options(
     };
     if let Some(opts) = options {
         let classes = opts.query_str(b"allowed_classes", Zval::deref);
-        if let Some(c) = &classes {
-            if !matches!(c, Zval::Arr(_) | Zval::Bool(_)) {
-                vm.type_error(format!(
-                    "{fname}(): Option \"allowed_classes\" must be of type array|bool, {} given",
-                    c.value_name()
-                ));
-                restore(vm, &st);
-                return Zval::Null;
-            }
+        if let Some(c) = &classes
+            && !matches!(c, Zval::Arr(_) | Zval::Bool(_))
+        {
+            vm.type_error(format!(
+                "{fname}(): Option \"allowed_classes\" must be of type array|bool, {} given",
+                c.value_name()
+            ));
+            restore(vm, &st);
+            return Zval::Null;
         }
         let mut class_hash: Option<HashSet<Vec<u8>>> = None;
         match &classes {

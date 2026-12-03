@@ -406,7 +406,7 @@ fn read_params(
                 }
                 match fcgi::parse_nvpair(&rec.content) {
                     Ok(kv) => req.params.extend(kv),
-                    Err(()) => return Read::Close,
+                    Err(_) => return Read::Close,
                 }
             }
             _ => return Read::Close,
@@ -1034,12 +1034,12 @@ fn handle(pool: &Pool, st: &mut WorkerState, conn: &mut Conn, req: FpmRequest) {
 
     // `fpm_main.c` applies `fastcgi.error_header` before
     // `php_request_shutdown` flushes the output buffer and sends headers.
-    if vm.exit_status == 255 && !vm.headers_sent {
-        if let Some(h) = vm.ini.get(b"fastcgi.error_header".as_slice()).cloned() {
-            if !h.is_empty() {
-                vm.header_op(h.as_bytes());
-            }
-        }
+    if vm.exit_status == 255
+        && !vm.headers_sent
+        && let Some(h) = vm.ini.get(b"fastcgi.error_header".as_slice()).cloned()
+        && !h.is_empty()
+    {
+        vm.header_op(h.as_bytes());
     }
     // request shutdown: ob handlers, shutdown functions, the final flush
     vm.shutdown();
@@ -1370,8 +1370,7 @@ fn init_request_info(pool: &Pool, req: &FpmRequest) -> ResolvedRequest {
         // walk back to the first regular file
         let mut pt = script_path.clone();
         let mut found = false;
-        loop {
-            let Some(i) = pt.rfind('/') else { break };
+        while let Some(i) = pt.rfind('/') {
             pt.truncate(i);
             if pt.is_empty() {
                 break;
@@ -1592,7 +1591,7 @@ enum Script {
 
 /// `memcpy` of the cookie header for `$_COOKIE` and `$_REQUEST` ordering.
 #[allow(dead_code)]
-fn cookie_value<'a>(req: &'a FpmRequest) -> Option<&'a [u8]> {
+fn cookie_value(req: &FpmRequest) -> Option<&[u8]> {
     req.param(b"HTTP_COOKIE")
 }
 /// The status and ping pages are answered before the script lookup, exactly
@@ -1645,8 +1644,7 @@ fn resolve_script(pool: &Pool, cfg: &PoolConfig, request: &ResolvedRequest) -> S
         path
     } else {
         let mut walk = path.clone();
-        loop {
-            let Some(i) = walk.rfind('/') else { break };
+        while let Some(i) = walk.rfind('/') {
             walk.truncate(i);
             if walk.is_empty() {
                 break;
@@ -1672,7 +1670,7 @@ fn resolve_script(pool: &Pool, cfg: &PoolConfig, request: &ResolvedRequest) -> S
         None => return Script::NoInput(path),
     };
     let allowed = &cfg.limit_extensions;
-    if !allowed.is_empty() && !allowed.iter().any(|e| *e == ext) {
+    if !allowed.is_empty() && !allowed.contains(&ext) {
         pool.shared.log.notice(&format!(
             "Access to the script '{}' has been denied (see security.limit_extensions)",
             path

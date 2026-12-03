@@ -92,10 +92,10 @@ fn is_callable(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         vm.is_callable(&v, Some(&mut name))
     };
-    if args.len() > 2 {
-        if let Zval::Ref(r) = &(*args.at(2)) {
-            r.set(Zval::Str(crate::vm::calls::callable_name(&v)));
-        }
+    if args.len() > 2
+        && let Zval::Ref(r) = &(*args.at(2))
+    {
+        r.set(Zval::Str(crate::vm::calls::callable_name(&v)));
     }
     Zval::Bool(r)
 }
@@ -638,14 +638,15 @@ fn closure_bind_impl(vm: &mut Vm, c: &ZObj, new_this: Zval, scope_arg: Option<Zv
         vm.warn("Cannot unbind $this of closure using $this, this will be an error in PHP 9");
         return Zval::Null;
     }
-    if let Some(s) = &new_scope {
-        if s.is_internal() && Some(s.id) != func.scope {
-            vm.warn(format!(
-                "Cannot bind closure to scope of internal class {}, this will be an error in PHP 9",
-                s.name.to_string_lossy()
-            ));
-            return Zval::Null;
-        }
+    if let Some(s) = &new_scope
+        && s.is_internal()
+        && Some(s.id) != func.scope
+    {
+        vm.warn(format!(
+            "Cannot bind closure to scope of internal class {}, this will be an error in PHP 9",
+            s.name.to_string_lossy()
+        ));
+        return Zval::Null;
     }
     if fake && new_scope.as_ref().map(|s| s.id) != func.scope {
         let what = if func.scope.is_some() {

@@ -265,7 +265,7 @@ fn hash_nodes(ht: *mut std::os::raw::c_void) -> Vec<*mut ffi::xmlNode> {
     out
 }
 
-pub fn qname_eq(n: *mut ffi::xmlNode, want: &[u8], match_qname: bool) -> bool {
+pub(crate) fn qname_eq(n: *mut ffi::xmlNode, want: &[u8], match_qname: bool) -> bool {
     if want == b"*" {
         return true;
     }
@@ -308,7 +308,7 @@ fn ns_eq(n: *mut ffi::xmlNode, ns: Option<&[u8]>) -> bool {
     match ns {
         None => true,
         // an empty string matches "no namespace", as `dom_get_elements_by_tag_name_ns_raw`
-        Some(want) if want.is_empty() => node_ns_href(n).is_none_or(|h| h.is_empty()),
+        Some([]) => node_ns_href(n).is_none_or(|h| h.is_empty()),
         Some(want) if want == b"*" => true,
         Some(want) => node_ns_href(n).as_deref() == Some(want),
     }
@@ -454,7 +454,7 @@ fn element_has_classes(n: *mut ffi::xmlNode, want: &[Vec<u8>], quirks: bool) -> 
     })
 }
 
-pub fn element_attribute(n: *mut ffi::xmlNode, name: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn element_attribute(n: *mut ffi::xmlNode, name: &[u8]) -> Option<Vec<u8>> {
     // `php_libxml_attr_value`'s fast path over `xmlHasProp`
     let c = cstr(name);
     let attr = unsafe { ffi::xmlHasProp(n, c.as_ptr()) };
@@ -467,7 +467,7 @@ pub fn element_attribute(n: *mut ffi::xmlNode, name: &[u8]) -> Option<Vec<u8>> {
 /// The value of the element's `name` attribute in **no** namespace:
 /// `xmlHasNsProp(..., NULL)`, which unlike `xmlHasProp` does not match
 /// `prefix:name` or a `name` in some other namespace.
-pub fn element_attribute_no_ns(n: *mut ffi::xmlNode, name: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn element_attribute_no_ns(n: *mut ffi::xmlNode, name: &[u8]) -> Option<Vec<u8>> {
     let c = cstr(name);
     let attr = unsafe { ffi::xmlHasNsProp(n, c.as_ptr(), std::ptr::null()) };
     if attr.is_null() {
@@ -850,9 +850,7 @@ fn list_probe(o: &ZObj) -> Option<ListProbe> {
 /// The iterator's next item: `php_dom_iterator_move_forward` follows
 /// `curnode->next` for legacy childNodes/attributes, otherwise get_item(index).
 pub fn iter_advance(vm: &mut Vm, list: &ZObj, index: i64, prev: Option<&Zval>) -> Option<Zval> {
-    let Some(probe) = list_probe(list) else {
-        return None;
-    };
+    let probe = list_probe(list)?;
     if !probe.doc.modern.get()
         && matches!(probe.kind, ListKind::Children | ListKind::Attributes)
         && let Some(Zval::Obj(prev)) = prev
@@ -1318,7 +1316,7 @@ pub fn svg_title_element(root: *mut ffi::xmlNode) -> *mut ffi::xmlNode {
 }
 
 /// `dom_get_title_element` or `dom_get_svg_title_element`, depending on the root.
-pub fn first_title_element(docp: *mut ffi::xmlDoc) -> *mut ffi::xmlNode {
+pub(crate) fn first_title_element(docp: *mut ffi::xmlDoc) -> *mut ffi::xmlNode {
     let root = unsafe { ffi::xmlDocGetRootElement(docp) };
     if root.is_null() {
         return root;

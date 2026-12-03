@@ -2473,10 +2473,10 @@ impl WorkspaceIndex {
 
     /// Class name for hover, preferring the declared spelling.
     pub fn class_display_name(&self, class_lower: &str) -> Option<String> {
-        if let Some(location) = self.class_decls(class_lower).first() {
-            if let Some(decl) = self.decl(location) {
-                return Some(decl.fqn.clone());
-            }
+        if let Some(location) = self.class_decls(class_lower).first()
+            && let Some(decl) = self.decl(location)
+        {
+            return Some(decl.fqn.clone());
         }
         super::builtins::class(self.canonical_class(class_lower)).map(|class| class.fqn.to_owned())
     }

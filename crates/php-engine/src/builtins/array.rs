@@ -160,7 +160,7 @@ fn array_merge(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         .map(|a| a.deref().as_arr().map_or(0, |a| a.len() as u64))
         .sum();
     if count >= HT_MAX_SIZE {
-        vm.plain_error(&format!(
+        vm.plain_error(format!(
             "The total number of elements must be lower than {HT_MAX_SIZE}"
         ));
         return Zval::Null;
@@ -225,7 +225,7 @@ fn merge_recursive(vm: &mut Vm, dst: &mut ZArray, src: &ZArray, seen: &mut Vec<u
                 }
             }
             k => {
-                if let Some(existing) = dst.query(&k, Zval::clone) {
+                if let Some(existing) = dst.query(k, Zval::clone) {
                     // array.c:4096: the destination array being merged into
                     // is recursion-protected while the nested merge runs
                     let id = match existing.deref() {
@@ -290,10 +290,10 @@ fn array_merge_recursive(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut out = ZArray::new();
     let mut seen = Vec::new();
     for a in args.iter() {
-        if let Zval::Arr(a) = a.deref() {
-            if !merge_recursive(vm, &mut out, &a, &mut seen) {
-                return Zval::Null;
-            }
+        if let Zval::Arr(a) = a.deref()
+            && !merge_recursive(vm, &mut out, &a, &mut seen)
+        {
+            return Zval::Null;
         }
     }
     Zval::arr(out)
@@ -353,10 +353,10 @@ fn array_replace_recursive(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut out = (*arr(args, 0)).clone();
     let mut seen = Vec::new();
     for a in args.slice(1..).iter() {
-        if let Zval::Arr(a) = a.deref() {
-            if !replace_recursive(vm, &mut out, &a, &mut seen) {
-                return Zval::Null;
-            }
+        if let Zval::Arr(a) = a.deref()
+            && !replace_recursive(vm, &mut out, &a, &mut seen)
+        {
+            return Zval::Null;
         }
     }
     Zval::arr(out)
@@ -935,25 +935,23 @@ fn walk(
         if let Zval::Arr(a) = &*r.borrow() {
             table = ArrayHandle::as_ptr(a) as usize;
         }
-        if recursive {
-            if matches!(&*er.borrow(), Zval::Arr(_)) {
-                // Zend protects the reference chain (array.c:1567), not the
-                // table pointer: by-ref self-references can have a separated
-                // table after copy-on-write. Only ancestors count; siblings
-                // may share the same table and must not look like recursion.
-                let id = Rc::as_ptr(&er.0) as usize;
-                if stack.contains(&id) {
-                    vm.throw_error("Error", "Recursion detected");
-                    break;
-                }
-                stack.push(id);
-                walk(vm, &er, call, extra, true, stack);
-                stack.pop();
-                if vm.exception.is_some() {
-                    break;
-                }
-                continue;
+        if recursive && matches!(&*er.borrow(), Zval::Arr(_)) {
+            // Zend protects the reference chain (array.c:1567), not the
+            // table pointer: by-ref self-references can have a separated
+            // table after copy-on-write. Only ancestors count; siblings
+            // may share the same table and must not look like recursion.
+            let id = Rc::as_ptr(&er.0) as usize;
+            if stack.contains(&id) {
+                vm.throw_error("Error", "Recursion detected");
+                break;
             }
+            stack.push(id);
+            walk(vm, &er, call, extra, true, stack);
+            stack.pop();
+            if vm.exception.is_some() {
+                break;
+            }
+            continue;
         }
         let mut cargs = ArgumentValues::from([Zval::Ref(er), k.to_zval()]);
         if let Some(e) = extra {
@@ -1100,10 +1098,10 @@ fn array_pop(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
         };
         let v = a.remove(&k).unwrap_or(Zval::Null);
         // nNextFreeElement only decreases when the popped key was the last one
-        if let Key::Int(i) = k {
-            if i + 1 == a.next_index() {
-                a.set_next_free(i);
-            }
+        if let Key::Int(i) = k
+            && i + 1 == a.next_index()
+        {
+            a.set_next_free(i);
         }
         a.reset_ip();
         v
@@ -1233,7 +1231,7 @@ fn sum_product(vm: &mut Vm, args: &CallArgs, product: bool) -> Zval {
             // BC: a string used to cast to 0, a resource to its id (array.c:6531)
             let fallback = match &v {
                 Zval::Str(_) => Some(Zval::Long(0)),
-                Zval::Resource(r) => Some(Zval::Long(r.id as i64)),
+                Zval::Resource(r) => Some(Zval::Long(r.id)),
                 _ => None,
             };
             if let Some(f) = fallback {
@@ -1604,8 +1602,8 @@ pub fn sort_compare(vm: &mut Vm, a: &Zval, b: &Zval, flags: i64) -> i32 {
                 return 0;
             };
             if fold {
-                x = ZStr::from(x.to_ascii_lowercase());
-                y = ZStr::from(y.to_ascii_lowercase());
+                x = x.to_ascii_lowercase();
+                y = y.to_ascii_lowercase();
             }
             crate::vm::ops::strcmp_norm(&x, &y)
         }
@@ -1614,7 +1612,7 @@ pub fn sort_compare(vm: &mut Vm, a: &Zval, b: &Zval, flags: i64) -> i32 {
             let (Some(x), Some(y)) = (vm.to_zstr(a), vm.to_zstr(b)) else {
                 return 0;
             };
-            super::locale::strcoll_bytes(&x, &y) as i32
+            super::locale::strcoll_bytes(&x, &y)
         }
         6 => {
             let (Some(x), Some(y)) = (vm.to_zstr(a), vm.to_zstr(b)) else {
@@ -1678,6 +1676,10 @@ fn zcmp(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The fixed-size sort passes each value and its comparator explicitly"
+)]
 fn zsort3(
     vm: &mut Vm,
     e: &[(Key, Zval)],
@@ -1708,6 +1710,10 @@ fn zsort3(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The fixed-size sort passes each value and its comparator explicitly"
+)]
 fn zsort4(
     vm: &mut Vm,
     e: &[(Key, Zval)],
@@ -1731,6 +1737,10 @@ fn zsort4(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The fixed-size sort passes each value and its comparator explicitly"
+)]
 fn zsort5(
     vm: &mut Vm,
     e: &[(Key, Zval)],
@@ -1967,7 +1977,7 @@ fn sort_source_unchanged(a: &ZArray, source: &[(Key, Zval)]) -> bool {
     a.len() == source.len()
         && a.iter()
             .zip(source)
-            .all(|((ak, av), (bk, bv))| *ak == *bk && same_sort_value(&av, &bv))
+            .all(|((ak, av), (bk, bv))| *ak == *bk && same_sort_value(&av, bv))
 }
 
 fn do_sort(
@@ -2820,11 +2830,11 @@ fn array_diff(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             return Zval::Null;
         };
         if !exclude.iter().any(|e| e == s.as_bytes()) {
-            if let Zval::Ref(r) = &*v {
-                if r.refcount() == 1 {
-                    out.set(k.clone(), r.get());
-                    continue;
-                }
+            if let Zval::Ref(r) = &*v
+                && r.refcount() == 1
+            {
+                out.set(k.clone(), r.get());
+                continue;
             }
             out.set(k.clone(), v.clone());
         }
@@ -2946,7 +2956,7 @@ fn range_input(vm: &mut Vm, v: &Zval, argno: usize, lval: &mut i64, dval: &mut f
             *dval = *d;
             finite(vm, *d, argno).then_some(RANGE_DOUBLE)
         }
-        Zval::Str(s) if s.len() == 0 => {
+        Zval::Str(s) if s.is_empty() => {
             vm.warn(format!(
                 "range(): Argument #{argno} (${}) must not be empty, casted to 0",
                 range_arg_name(argno)

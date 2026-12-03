@@ -124,7 +124,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>, as_show: bool) -> Re
 }
 
 fn report(root: &Path, filter: Option<&str>, options: Options) -> Result<ExitCode> {
-    let manifest_path = super::manifest_path(&root);
+    let manifest_path = super::manifest_path(root);
     let bytes = std::fs::read(&manifest_path)?;
     let manifest = install::json_from_bytes(&manifest_path, &bytes)?;
     let manifest = super::root_package::enrich(root, &manifest, None);
@@ -363,6 +363,10 @@ struct Lookup<'a> {
     withheld: Option<(&'a Value, i64)>,
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep lookup inputs and repository policy explicit"
+)]
 fn lookup<'a>(
     installed: &'a Value,
     current: &str,

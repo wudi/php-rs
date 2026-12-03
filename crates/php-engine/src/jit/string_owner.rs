@@ -371,9 +371,13 @@ mod tests {
             })
         };
         {
-            let _scope =
-                Scope::enter_with_inlines(&[Zval::Str(caller.clone())], &[code.clone()], 0, 14)
-                    .unwrap();
+            let _scope = Scope::enter_with_inlines(
+                &[Zval::Str(caller.clone())],
+                std::slice::from_ref(&code),
+                0,
+                14,
+            )
+            .unwrap();
             let root = literal(0).unwrap();
             switch_literals(1).unwrap();
             let leaf = literal(0).unwrap();

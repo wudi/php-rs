@@ -181,10 +181,10 @@ fn cmd_bytes(vm: &mut Vm, a: &mut CallArgs, fname: &str) -> Option<Vec<u8>> {
 }
 
 fn set_code(args: &CallArgs, i: usize, code: i64) {
-    if let Some(v) = args.get(i) {
-        if matches!(&*v, Zval::Ref(_)) {
-            set_ref(&v, Zval::Long(code));
-        }
+    if let Some(v) = args.get(i)
+        && matches!(&*v, Zval::Ref(_))
+    {
+        set_ref(&v, Zval::Long(code));
     }
 }
 
@@ -202,20 +202,20 @@ fn php_exec_ex(vm: &mut Vm, args: &mut CallArgs, mode: u8, fname: &str) -> Zval 
     };
     // exec's $output: present non-array -> replaced with a fresh array
     // (zend_try_array_init); present array -> appended to.
-    if let Some(Zval::Ref(r)) = args.get(1).as_deref() {
-        if !matches!(&*r.borrow(), Zval::Arr(_)) {
-            r.set(Zval::Arr(ArrayHandle::new(ZArray::new())));
-        }
+    if let Some(Zval::Ref(r)) = args.get(1).as_deref()
+        && !matches!(&*r.borrow(), Zval::Arr(_))
+    {
+        r.set(Zval::Arr(ArrayHandle::new(ZArray::new())));
     }
     let Some((status, out)) = run_shell(&cmd) else {
         vm.warn(format!(
             "{fname}(): Unable to fork [{}]",
             String::from_utf8_lossy(&cmd)
         ));
-        if let Some(Zval::Ref(r)) = args.get(1).as_deref() {
-            if !matches!(&*r.borrow(), Zval::Arr(_)) {
-                r.set(Zval::Arr(ArrayHandle::new(ZArray::new())));
-            }
+        if let Some(Zval::Ref(r)) = args.get(1).as_deref()
+            && !matches!(&*r.borrow(), Zval::Arr(_))
+        {
+            r.set(Zval::Arr(ArrayHandle::new(ZArray::new())));
         }
         return Zval::Bool(false);
     };
@@ -238,12 +238,12 @@ fn php_exec_ex(vm: &mut Vm, args: &mut CallArgs, mode: u8, fname: &str) -> Zval 
                 .last()
                 .map(|l| strip_trailing_ws(l).to_vec())
                 .unwrap_or_default();
-            if let Some(Zval::Ref(r)) = args.get(1).as_deref() {
-                if let Zval::Arr(a) = &mut *r.borrow_mut() {
-                    let a = ArrayHandle::make_mut(a);
-                    for l in &lines {
-                        a.push(Zval::Str(ZStr::new(strip_trailing_ws(l).to_vec())));
-                    }
+            if let Some(Zval::Ref(r)) = args.get(1).as_deref()
+                && let Zval::Arr(a) = &mut *r.borrow_mut()
+            {
+                let a = ArrayHandle::make_mut(a);
+                for l in &lines {
+                    a.push(Zval::Str(ZStr::new(strip_trailing_ws(l).to_vec())));
                 }
             }
             set_code(args, 2, status);
@@ -410,11 +410,11 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Bool(false);
         }
     };
-    if let Zval::Str(_) = arg(args, 0) {
-        if command.contains(&0) {
-            // "must not contain any null bytes" never fires: ZPP rejects the
-            // NUL byte in strings before the function body runs.
-        }
+    if let Zval::Str(_) = arg(args, 0)
+        && command.contains(&0)
+    {
+        // "must not contain any null bytes" never fires: ZPP rejects the
+        // NUL byte in strings before the function body runs.
     }
 
     // descspec: fd => ["pipe", "r"|"w"] | ["file", path, mode] | ["redirect", fd]
@@ -629,7 +629,7 @@ fn proc_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
             continue;
         }
-        if target < 0 || target > 2 {
+        if !(0..=2).contains(&target) {
             vm.warn(format!(
                 "proc_open(): Redirection target {target} not found"
             ));
@@ -1001,26 +1001,23 @@ fn proc_get_status(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if !p.cached {
         // waitpid(WNOHANG|WUNTRACED): non-blocking reap, cache when exited
         use std::os::unix::process::ExitStatusExt;
-        match p.child.try_wait() {
-            Ok(Some(st)) => {
-                let raw = st.into_raw() as libc::c_int;
-                if libc::WIFEXITED(raw) {
-                    p.running = false;
-                    p.exitcode = libc::WEXITSTATUS(raw) as i64;
-                }
-                if libc::WIFSIGNALED(raw) {
-                    p.running = false;
-                    p.signaled = true;
-                    p.termsig = libc::WTERMSIG(raw) as i64;
-                    p.exitcode = -1;
-                }
-                if libc::WIFSTOPPED(raw) {
-                    p.stopped = true;
-                    p.stopsig = libc::WSTOPSIG(raw) as i64;
-                }
-                p.cached = libc::WIFEXITED(raw) as libc::c_int == 1;
+        if let Ok(Some(st)) = p.child.try_wait() {
+            let raw = st.into_raw() as libc::c_int;
+            if libc::WIFEXITED(raw) {
+                p.running = false;
+                p.exitcode = libc::WEXITSTATUS(raw) as i64;
             }
-            _ => {}
+            if libc::WIFSIGNALED(raw) {
+                p.running = false;
+                p.signaled = true;
+                p.termsig = libc::WTERMSIG(raw) as i64;
+                p.exitcode = -1;
+            }
+            if libc::WIFSTOPPED(raw) {
+                p.stopped = true;
+                p.stopsig = libc::WSTOPSIG(raw) as i64;
+            }
+            p.cached = libc::WIFEXITED(raw) as libc::c_int == 1;
         }
     }
     let mut a = ZArray::new();

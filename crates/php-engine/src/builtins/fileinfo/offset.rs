@@ -142,6 +142,10 @@ pub(super) fn indirect_offset(
 }
 
 /// Compute the next continuation offset without retaining any state borrows.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The libmagic port keeps rule inputs and evaluation state explicit"
+)]
 pub(super) fn continuation_offset(
     rule: &super::evaluator::Rule,
     len: usize,
@@ -305,6 +309,10 @@ fn regex_region(data: &[u8], range: usize, by_line: bool, limit: usize) -> usize
     data.len()
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The libmagic port keeps rule inputs and evaluation state explicit"
+)]
 pub(super) fn copy_input(
     search: &mut Search,
     value: &mut [u8; 128],

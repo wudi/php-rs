@@ -196,8 +196,9 @@ function rust_value(mixed $v): ?string
         if (is_infinite($v)) {
             return 'ConstVal::Float(' . ($v > 0 ? 'f64::INFINITY' : 'f64::NEG_INFINITY') . ')';
         }
-        $s = var_export($v, true);
-        return 'ConstVal::Float(' . (str_contains($s, '.') || stripos($s, 'e') !== false ? $s : "$s.0") . ')';
+        // Encode the reference's exact IEEE 754 value, including signed zero.
+        $bits = implode('_', str_split(bin2hex(pack('E', $v)), 4));
+        return "ConstVal::Float(f64::from_bits(0x$bits))";
     }
     if (is_string($v)) {
         if (preg_match('//u', $v) !== 1) {
@@ -341,7 +342,7 @@ foreach ($emit as $k => $line) {
 
 $rust = "//! Generated stub constant values (see scripts/gen_stub_constants.php).\n";
 $rust .= "//!\n";
-$rust .= "//! See CLAUDE.md for platform-specific regeneration instructions.\n";
+$rust .= "//! See AGENTS.md for platform-specific regeneration instructions.\n";
 $rust .= "//! Do not edit by hand.\n\n";
 $rust .= "/// Value of a stub constant resolved from the reference PHP build.\n";
 $rust .= "#[derive(Clone, Copy)]\n";

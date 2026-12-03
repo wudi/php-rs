@@ -205,75 +205,75 @@ fn open_magic(
     fname: &str,
 ) -> Option<MagicHandle> {
     let mut resolved_cstr: Option<CString> = None;
-    if let Some(file_bytes) = db_file {
-        if !file_bytes.is_empty() {
-            if file_bytes.contains(&0) {
-                vm.value_error(format!(
-                    "{fname}(): Argument #2 ($magic_database) must not contain any null bytes"
-                ));
-                return None;
-            }
+    if let Some(file_bytes) = db_file
+        && !file_bytes.is_empty()
+    {
+        if file_bytes.contains(&0) {
+            vm.value_error(format!(
+                "{fname}(): Argument #2 ($magic_database) must not contain any null bytes"
+            ));
+            return None;
+        }
 
-            let maxpathlen = libc::PATH_MAX as usize;
-            if file_bytes.len() >= maxpathlen {
-                let basedir_set = vm
-                    .ini
-                    .get(b"open_basedir".as_slice())
-                    .is_some_and(|v| !v.is_empty());
-                let shown = String::from_utf8_lossy(file_bytes);
-                if basedir_set {
-                    if is_ctor {
-                        vm.throw_error(
+        let maxpathlen = libc::PATH_MAX as usize;
+        if file_bytes.len() >= maxpathlen {
+            let basedir_set = vm
+                .ini
+                .get(b"open_basedir".as_slice())
+                .is_some_and(|v| !v.is_empty());
+            let shown = String::from_utf8_lossy(file_bytes);
+            if basedir_set {
+                if is_ctor {
+                    vm.throw_error(
                             "Exception",
                             format!(
                                 "finfo::__construct(): File name is longer than the maximum allowed path length on this platform ({maxpathlen}): {shown}"
                             ),
                         );
-                    } else {
-                        vm.warn(format!(
+                } else {
+                    vm.warn(format!(
                             "finfo_open(): File name is longer than the maximum allowed path length on this platform ({maxpathlen}): {shown}"
                         ));
-                    }
-                } else if is_ctor {
-                    vm.throw_error("Exception", "Constructor failed");
                 }
-                return None;
+            } else if is_ctor {
+                vm.throw_error("Exception", "Constructor failed");
             }
+            return None;
+        }
 
-            if crate::builtins::fs::check_open_basedir(vm, file_bytes) {
-                if is_ctor {
-                    vm.throw_error("Exception", "Constructor failed");
-                }
-                return None;
+        if crate::builtins::fs::check_open_basedir(vm, file_bytes) {
+            if is_ctor {
+                vm.throw_error("Exception", "Constructor failed");
             }
-            let abs = crate::builtins::fs::abs_path(vm, file_bytes);
-            let shown = String::from_utf8_lossy(&abs);
-            if !std::path::Path::new(std::str::from_utf8(&abs).unwrap_or("")).exists() {
-                if is_ctor {
-                    vm.throw_error(
+            return None;
+        }
+        let abs = crate::builtins::fs::abs_path(vm, file_bytes);
+        let shown = String::from_utf8_lossy(&abs);
+        if !std::path::Path::new(std::str::from_utf8(&abs).unwrap_or("")).exists() {
+            if is_ctor {
+                vm.throw_error(
                         "Exception",
                         format!("finfo::__construct({shown}): Failed to open stream: No such file or directory"),
                     );
+            } else {
+                vm.warn(format!(
+                    "{fname}({shown}): Failed to open stream: No such file or directory"
+                ));
+                vm.warn(format!(
+                    "{fname}({shown}): Failed to open stream: No such file or directory"
+                ));
+                let quote = if vm.ini_on(b"html_errors") {
+                    "&quot;"
                 } else {
-                    vm.warn(format!(
-                        "{fname}({shown}): Failed to open stream: No such file or directory"
-                    ));
-                    vm.warn(format!(
-                        "{fname}({shown}): Failed to open stream: No such file or directory"
-                    ));
-                    let quote = if vm.ini_on(b"html_errors") {
-                        "&quot;"
-                    } else {
-                        "\""
-                    };
-                    vm.warn(format!(
-                        "{fname}(): Failed to load magic database at {quote}{shown}{quote}"
-                    ));
-                }
-                return None;
+                    "\""
+                };
+                vm.warn(format!(
+                    "{fname}(): Failed to load magic database at {quote}{shown}{quote}"
+                ));
             }
-            resolved_cstr = Some(CString::new(abs).unwrap());
+            return None;
         }
+        resolved_cstr = Some(CString::new(abs).unwrap());
     }
 
     let Some(magic) = magic_open(flags as c_int) else {
@@ -767,7 +767,7 @@ fn mime_content_type_func(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
         Zval::Obj(o) => {
-            let name = String::from_utf8_lossy(&o.class_name()).to_string();
+            let name = String::from_utf8_lossy(o.class_name()).to_string();
             vm.type_error(format!(
                 "mime_content_type(): Argument #1 ($filename) must be of type resource|string, {name} given"
             ));

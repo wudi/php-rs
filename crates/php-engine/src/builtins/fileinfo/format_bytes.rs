@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn bounded_copy_keeps_embedded_nuls_and_does_not_touch_the_remaining_capacity() {
         write_bytes(&mut [], b"abc");
-        let mut one = [b'#'];
+        let mut one = *b"#";
         write_bytes(&mut one, b"abc");
         assert_eq!(one, [0]);
         let mut short = [b'#'; 4];
@@ -199,8 +199,8 @@ mod tests {
         assert_eq!(decode_varint(&[0x81, 2], false), 130);
         assert_eq!(decode_varint(&[0x81, 2], true), 32896);
         assert_eq!(decode_varint(&[0x81], false), 128);
-        assert_eq!(decode_varint(&[0xff; 128], false), u64::MAX & !0x7f);
-        assert_eq!(decode_varint(&[0xff; 128], true), u64::MAX & !0x7f);
+        assert_eq!(decode_varint(&[0xff; 128], false), !0x7f);
+        assert_eq!(decode_varint(&[0xff; 128], true), !0x7f);
         let mut output = [0; 32];
         file_fmtvarint(&mut output, &[0xff; 128], 51);
         assert_eq!(c_text(&output), c"-128");

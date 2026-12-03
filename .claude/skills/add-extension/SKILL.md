@@ -5,7 +5,7 @@ description: Port a php-src extension to php-rs, including stubs, registration, 
 
 # Adding a php-src extension
 
-Read [AGENTS.md](../../../AGENTS.md), [CLAUDE.md](../../../CLAUDE.md) and
+Read [AGENTS.md](../../../AGENTS.md) and
 [Extension architecture](../../../docs/extension-architecture.md) for the
 pinned reference, generated tables and registration contracts.
 

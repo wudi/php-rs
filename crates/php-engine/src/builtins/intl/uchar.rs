@@ -530,8 +530,8 @@ fn enum_char_names(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             let r = vm.call_value(
                 &cb,
                 vec![
-                    Zval::Long(cp as i64),
-                    Zval::Long(choice as i64),
+                    Zval::Long(cp),
+                    Zval::Long(choice),
                     Zval::Str(ZStr::new(buf)),
                 ],
             );

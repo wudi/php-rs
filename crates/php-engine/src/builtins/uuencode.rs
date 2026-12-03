@@ -20,7 +20,7 @@ fn uuencode(src: &[u8]) -> Vec<u8> {
         if ee > e {
             ee = e;
             len = ee - s;
-            if len % 3 != 0 {
+            if !len.is_multiple_of(3) {
                 ee = s + (len / 3) * 3;
             }
         }

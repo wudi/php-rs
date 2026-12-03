@@ -565,25 +565,25 @@ fn decode(st: &[u8], flags: i64, all: bool, cs: Charset) -> Vec<u8> {
     let mut out = Vec::with_capacity(st.len());
     let mut i = 0;
     while i < st.len() {
-        if st[i] == b'&' {
-            if let Some((cp, cp2, used)) = entity_at(st, i, flags, all, list) {
-                match cs {
-                    Charset::Utf8 => {
-                        for cp in [cp, cp2] {
-                            if cp != 0 {
-                                let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
-                                out.extend_from_slice(ch.to_string().as_bytes());
-                            }
+        if st[i] == b'&'
+            && let Some((cp, cp2, used)) = entity_at(st, i, flags, all, list)
+        {
+            match cs {
+                Charset::Utf8 => {
+                    for cp in [cp, cp2] {
+                        if cp != 0 {
+                            let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+                            out.extend_from_slice(ch.to_string().as_bytes());
                         }
                     }
-                    Charset::Single(_) | Charset::Multi(_) => match from_uni(cs, cp) {
-                        Some(b) if cp2 == 0 => out.push(b),
-                        _ => out.extend_from_slice(&st[i..i + used]),
-                    },
                 }
-                i += used;
-                continue;
+                Charset::Single(_) | Charset::Multi(_) => match from_uni(cs, cp) {
+                    Some(b) if cp2 == 0 => out.push(b),
+                    _ => out.extend_from_slice(&st[i..i + used]),
+                },
             }
+            i += used;
+            continue;
         }
         out.push(st[i]);
         i += 1;
@@ -684,7 +684,7 @@ fn charset_arg(vm: &mut Vm, args: &CallArgs) -> Charset {
             String::from_utf8_lossy(&hint)
         );
         let f = vm.current_function_name();
-        vm.warn(&format!("{f}(): {m}"));
+        vm.warn(format!("{f}(): {m}"));
     }
     cs
 }
@@ -785,10 +785,10 @@ fn get_html_translation_table(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if which == 0 {
         // the fixed special-character set, ordered by code point
         for (cp, e) in [(0x22, "quot"), (0x26, "amp"), (0x3C, "lt"), (0x3E, "gt")] {
-            if quoted(cp) {
-                if let Some(k) = key_of(cs, cp) {
-                    put(k, e);
-                }
+            if quoted(cp)
+                && let Some(k) = key_of(cs, cp)
+            {
+                put(k, e);
             }
         }
         if flags & QUOTE_SINGLE != 0 {

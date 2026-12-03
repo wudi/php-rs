@@ -356,6 +356,10 @@ pub(super) fn scripts<'a>(
     Ok(scripts)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep install inputs and execution options explicit at this boundary"
+)]
 pub(super) fn install_locked(
     root: &Path,
     source: &[u8],
@@ -960,6 +964,10 @@ pub(super) fn install_locked(
     )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep install inputs and execution options explicit at this boundary"
+)]
 fn finish_install(
     root: &Path,
     source: &[u8],
@@ -1216,7 +1224,7 @@ pub(super) fn parse_options(mut args: impl Iterator<Item = OsString>) -> Result<
         prefer_install
     };
     options.no_dev |=
-        env::var_os("COMPOSER_NO_DEV").is_some_and(|value| value != "" && value != "0");
+        env::var_os("COMPOSER_NO_DEV").is_some_and(|value| !value.is_empty() && value != "0");
     Ok(Some(options))
 }
 

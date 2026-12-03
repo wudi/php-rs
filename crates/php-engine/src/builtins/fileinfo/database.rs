@@ -91,15 +91,11 @@ fn load_one(ms: &mut magic_set, source: Option<(&CStr, &CStr)>) -> c_int {
     if state.database.is_none() {
         let mut maps = Vec::new();
         if maps.try_reserve(1).is_err() {
-            {
-                file_oomem(ms, size_of::<MagicMap>())
-            };
+            file_oomem(ms, size_of::<MagicMap>());
             return -1;
         }
         if crate::mem::overflow_pending() || crate::mem::demand(size_of::<RuleMaps>()) {
-            {
-                file_oomem(ms, size_of::<RuleMaps>())
-            };
+            file_oomem(ms, size_of::<RuleMaps>());
             return -1;
         }
         maps.push(map);
@@ -110,9 +106,7 @@ fn load_one(ms: &mut magic_set, source: Option<(&CStr, &CStr)>) -> c_int {
     let maps =
         Rc::get_mut(state.database.as_mut().unwrap()).expect("database is private while loading");
     if maps.0.try_reserve(1).is_err() {
-        {
-            file_oomem(ms, size_of::<MagicMap>())
-        };
+        file_oomem(ms, size_of::<MagicMap>());
         return -1;
     }
     maps.0.push(map);
@@ -125,16 +119,12 @@ fn load_named(ms: &mut magic_set, path: &CStr) -> c_int {
     if flags & (MIME_TYPE | MIME_ENCODING) != 0 {
         let mime = database_name(bytes, b".mime.mgc");
         if native::readable(&mime) {
-            {
-                (*ms).flags &= MIME_TYPE
-            };
+            ms.flags &= MIME_TYPE;
             return load_one(ms, Some((path, &mime)));
         }
     }
     if bytes.windows(5).any(|part| part == b".mime") {
-        {
-            (*ms).flags &= MIME_TYPE
-        };
+        ms.flags &= MIME_TYPE;
     }
     let name = database_name(bytes, b".mgc");
     load_one(ms, Some((path, &name)))
@@ -146,13 +136,13 @@ pub(super) fn load(ms: &mut magic_set, paths: Option<&CStr>) -> c_int {
         clear_database(ms);
     }
     let env = paths.is_none().then(|| std::env::var_os("MAGIC")).flatten();
-    let paths = if paths.is_none() {
+    let paths = if let Some(paths) = paths {
+        paths.to_bytes()
+    } else {
         let Some(env) = env.as_deref() else {
             return load_one(ms, None);
         };
         env.as_bytes()
-    } else {
-        paths.unwrap().to_bytes()
     };
 
     let mut loaded = false;
@@ -175,6 +165,8 @@ pub(super) fn load(ms: &mut magic_set, paths: Option<&CStr>) -> c_int {
 
 #[derive(Default)]
 struct TextEntry {
+    // Keep TextEntry at the same stride as the native sort entry.
+    #[allow(clippy::box_collection)]
     rules: Option<Box<Vec<Rule>>>,
     count: u32,
     capacity: u32,
@@ -206,6 +198,10 @@ fn skip_numeric_suffix(mut input: &CStr) -> &CStr {
     input
 }
 
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "Native C integer widths vary by target ABI"
+)]
 fn sign_extend_rule(ms: &mut magic_set, rule: &Rule, value: u64) -> u64 {
     if rule.flags & 8 != 0 {
         return value;
@@ -548,9 +544,7 @@ fn parse_value<'a>(
         if input.to_bytes().len() < 36 {
             return None;
         }
-        let Some(guid) = native::guid(input) else {
-            return None;
-        };
+        let guid = native::guid(input)?;
         rule.operands[8..24].copy_from_slice(&guid);
         return Some(&input[36..]);
     }
@@ -968,7 +962,7 @@ fn parse_strength(ms: &mut magic_set, rule: &mut Rule, line: &CStr) -> bool {
         let mut text = [0; 512];
         let value = &rule.operands[8..];
         {
-            super::format::file_printable((*ms).flags, &mut text, value);
+            super::format::file_printable(ms.flags, &mut text, value);
             let name = &text;
             file_magwarn!(
                 c"%s: Strength setting is not supported in \"name\" magic entries",
@@ -1332,9 +1326,7 @@ fn parse_rule(
             rules.try_reserve_exact(capacity - rules.len())
         };
         if reserved.is_err() {
-            {
-                file_oomem(ms, size)
-            };
+            file_oomem(ms, size);
             return -1;
         }
         if entry.rules.is_none() {
@@ -1343,7 +1335,7 @@ fn parse_rule(
         }
         entry.capacity = capacity as u32;
     }
-    let rules = entry.rules.as_deref_mut().unwrap();
+    let rules = entry.rules.as_mut().unwrap();
     rules.push(Rule::ZERO);
     let rule = &mut rules[entry.count as usize];
     entry.count += 1;
@@ -1412,7 +1404,7 @@ fn parse_text_file(
     let mut success = true;
     while let Some(len) = read_text_line(&mut source, &mut line) {
         {
-            (*ms).line = chunk as usize;
+            ms.line = chunk as usize;
         }
         chunk = chunk.wrapping_add(1);
         if len == 0 {
@@ -1451,16 +1443,14 @@ fn parse_text_file(
                 };
             }
             _ => loop {
-                match {
-                    parse_rule(
-                        ms,
-                        &mut entry,
-                        conditions,
-                        path,
-                        c_text(&line),
-                        newline_count,
-                    )
-                } {
+                match parse_rule(
+                    ms,
+                    &mut entry,
+                    conditions,
+                    path,
+                    c_text(&line),
+                    newline_count,
+                ) {
                     0 => break,
                     1 if add_entry(ms, &mut entry, sets) => continue,
                     _ => {
@@ -1471,9 +1461,7 @@ fn parse_text_file(
             },
         }
     }
-    {
-        (*ms).line = chunk as usize
-    };
+    ms.line = chunk as usize;
     if entry.rules.is_some() {
         success &= add_entry(ms, &mut entry, sets);
     }
@@ -1592,9 +1580,7 @@ fn strength_without_warning(rule: &Rule) -> usize {
 fn add_entry(ms: &mut magic_set, entry: &mut TextEntry, sets: &mut [Vec<TextEntry>; 2]) -> bool {
     let set = usize::from(entry.rules.as_ref().unwrap()[0].kind == 45);
     if sets[set].try_reserve(1).is_err() {
-        {
-            file_oomem(ms, size_of::<TextEntry>())
-        };
+        file_oomem(ms, size_of::<TextEntry>());
         return false;
     }
     sets[set].push(std::mem::take(entry));
@@ -1775,9 +1761,7 @@ fn load_text_database(ms: &mut magic_set, path: &CStr) -> Option<MagicMap> {
             file_magwarn!(c"using regular magic file \x60%s'", &(path),)
         };
     }
-    {
-        super::magic_setflags(ms, flags | CHECK)
-    };
+    super::magic_setflags(ms, flags | CHECK);
     let mut sets = [Vec::new(), Vec::new()];
     let success = { visit_text_files(ms, path, &mut sets) };
     if !success {
@@ -1788,23 +1772,19 @@ fn load_text_database(ms: &mut magic_set, path: &CStr) -> Option<MagicMap> {
         if entries.is_empty() {
             continue;
         }
-        {
-            classify_entries(ms, entries)
-        };
+        classify_entries(ms, entries);
         // PHP uses the host's qsort. Equal roots may have distinct continuations.
         sort_entries(entries)?;
         if let Some(default) = entries.iter().position(|entry| {
             entry.rules.as_ref().unwrap()[0].level == 0
                 && entry.rules.as_ref().unwrap()[0].kind == 3
-        }) {
-            if let Some(next) = entries[default + 1..]
-                .iter()
-                .find(|entry| entry.rules.as_ref().unwrap()[0].level == 0)
+        }) && let Some(next) = entries[default + 1..]
+            .iter()
+            .find(|entry| entry.rules.as_ref().unwrap()[0].level == 0)
+        {
             {
-                {
-                    (*ms).line = next.rules.as_ref().unwrap()[0].line as usize;
-                    file_magwarn!(c"level 0 \"default\" did not sort last");
-                }
+                ms.line = next.rules.as_ref().unwrap()[0].line as usize;
+                file_magwarn!(c"level 0 \"default\" did not sort last");
             }
         }
         let count = entries
@@ -1812,9 +1792,7 @@ fn load_text_database(ms: &mut magic_set, path: &CStr) -> Option<MagicMap> {
             .try_fold(0u32, |total, entry| total.checked_add(entry.count))?;
         let size = count as usize * RECORD_SIZE;
         if crate::mem::overflow_pending() || crate::mem::demand(size) {
-            {
-                file_oomem(ms, size)
-            };
+            file_oomem(ms, size);
             return None;
         }
         let rules = &mut groups[index];
@@ -1823,9 +1801,7 @@ fn load_text_database(ms: &mut magic_set, path: &CStr) -> Option<MagicMap> {
             rules.try_reserve_exact(count as usize)
         };
         if reserved.is_err() {
-            {
-                file_oomem(ms, size)
-            };
+            file_oomem(ms, size);
             return None;
         }
         for entry in entries {
@@ -1884,9 +1860,7 @@ fn load_file(ms: &mut magic_set, path: &CStr, name: &CStr) -> Option<Vec<u8>> {
                     super::capture_diagnostic(8, &bytes);
                 }
             }
-            {
-                file_badread(ms)
-            };
+            file_badread(ms);
             None
         }
     }
@@ -1944,7 +1918,7 @@ fn map_database(ms: &mut magic_set, source: Option<(&CStr, &CStr)>) -> Option<Ma
         }
     };
     let mut groups = [Vec::new(), Vec::new()];
-    let mut records = bytes[RECORD_SIZE..].chunks_exact(RECORD_SIZE);
+    let mut records = bytes[RECORD_SIZE..].as_chunks::<RECORD_SIZE>().0.iter();
     for (group, count) in groups.iter_mut().zip(counts) {
         let _pause = crate::mem::pause();
         group.try_reserve_exact(count as usize).ok()?;

@@ -250,10 +250,7 @@ fn non_file_url(path: &[u8]) -> bool {
     if lower.starts_with(b"data:") {
         return true;
     }
-    match super::streams::path_scheme(path) {
-        Some(scheme) if !scheme.eq_ignore_ascii_case(b"file") => true,
-        _ => false,
-    }
+    matches!(super::streams::path_scheme(path), Some(scheme) if !scheme.eq_ignore_ascii_case(b"file"))
 }
 
 /// Lock-stream fopen mode for `php_dba_open`'s lock open (dba.c).

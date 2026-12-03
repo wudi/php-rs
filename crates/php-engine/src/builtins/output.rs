@@ -78,13 +78,12 @@ fn ob_start(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         } else {
             112
         };
-        let started: Vec<&[u8]> = vm
+        let started = vm
             .ob
             .iter()
             .map(|b| b.name.as_bytes())
-            .filter(|n| *n == b"zlib output compression" || *n == b"ob_gzhandler")
-            .collect();
-        for old in started {
+            .find(|n| *n == b"zlib output compression" || *n == b"ob_gzhandler");
+        if let Some(old) = started {
             if old == b"ob_gzhandler" {
                 vm.warn("ob_start(): Output handler 'ob_gzhandler' cannot be used twice");
             } else {

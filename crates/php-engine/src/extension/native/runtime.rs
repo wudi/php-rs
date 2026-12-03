@@ -207,16 +207,15 @@ pub(super) fn allocate(vm: &mut Vm, ce: &Rc<crate::class::ClassEntry>) -> Extra 
                 .class_owner(name.as_bytes())
                 .and_then(|owner| vm.extension_registry().find(owner.as_bytes()))
                 .and_then(|definition| definition.native);
-            if let Some(module) = module {
-                if let Some(hooks) = module
+            if let Some(module) = module
+                && let Some(hooks) = module
                     .classes
                     .get(name)
                     .copied()
                     .filter(|hooks| hooks.allocate.is_some())
-                {
-                    provider = Some((module, hooks));
-                    break;
-                }
+            {
+                provider = Some((module, hooks));
+                break;
             }
         }
         class = entry.parent.clone();

@@ -843,10 +843,10 @@ impl Drop for IterHandle {
             return;
         }
         let _ = STORE.try_with(|s| {
-            if let Ok(mut s) = s.try_borrow_mut() {
-                if (h as usize) < s.objects.len() {
-                    s.free.push(h);
-                }
+            if let Ok(mut s) = s.try_borrow_mut()
+                && (h as usize) < s.objects.len()
+            {
+                s.free.push(h);
             }
         });
     }

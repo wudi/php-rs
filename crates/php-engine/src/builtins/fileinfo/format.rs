@@ -399,12 +399,9 @@ pub(super) fn description(ms: &mut magic_set, rule: &Rule, current_input: &[u8])
             };
         }
         17 | 20 => {
-            let search = &*search;
             let Some(matched) = search.matched(current_input) else {
                 let size = search.match_len;
-                {
-                    file_oomem(ms, size)
-                };
+                file_oomem(ms, size);
                 return -1;
             };
             let data = before_nul(matched);
@@ -468,7 +465,7 @@ mod printable_tests {
         file_printable(0x100, &mut raw, b"\x01\0ignored");
         assert_eq!(raw, [1, 0, b'#']);
         file_printable(0, &mut [], b"abc");
-        let mut single = [b'#'];
+        let mut single = *b"#";
         file_printable(0, &mut single, b"abc");
         assert_eq!(single, [0]);
     }

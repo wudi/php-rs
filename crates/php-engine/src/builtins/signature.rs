@@ -772,7 +772,7 @@ fn literal_default_text(v: &Zval) -> String {
             out
         }
         Zval::Arr(a) => {
-            if a.len() == 0 {
+            if a.is_empty() {
                 "[]".to_string()
             } else {
                 "[...]".to_string()

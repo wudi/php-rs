@@ -327,6 +327,10 @@ pub(super) fn script_loader(
     }))?)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep the output paths, autoload settings and package inputs explicit"
+)]
 pub(super) fn write(
     root: &Path,
     vendor: &Path,
@@ -350,6 +354,10 @@ pub(super) fn write(
     )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep the output paths, autoload settings and package inputs explicit"
+)]
 pub(super) fn write_to(
     root: &Path,
     vendor: &Path,

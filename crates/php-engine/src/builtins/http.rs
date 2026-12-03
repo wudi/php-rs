@@ -601,6 +601,9 @@ fn set_local_var(vm: &mut Vm, name: &[u8], v: Zval) {
     }
 }
 
+#[cfg(feature = "ext-openssl")]
+type ProxyAddress = (Vec<u8>, u16, Option<Vec<u8>>);
+
 #[allow(clippy::too_many_arguments)]
 fn connect(
     vm: &mut Vm,
@@ -615,7 +618,7 @@ fn connect(
     #[cfg(feature = "ext-openssl")] tls: Option<&net::TlsOptions>,
     // `(proxy host, proxy port, Proxy-Authorization line)` when the context
     // routes the request through an HTTP proxy (http_fopen_wrapper.c:507).
-    #[cfg(feature = "ext-openssl")] proxy: Option<&(Vec<u8>, u16, Option<Vec<u8>>)>,
+    #[cfg(feature = "ext-openssl")] proxy: Option<&ProxyAddress>,
 ) -> Option<net::NetSocket> {
     // HTTPS through a proxy connects to the proxy plainly; the TLS handshake
     // happens only after the CONNECT tunnel is up.
@@ -1046,7 +1049,7 @@ fn wrap(
     }
     if have & H_HOST == 0 {
         req.extend_from_slice(b"Host: ");
-        req.extend_from_slice(&host);
+        req.extend_from_slice(host);
         if (use_ssl && port != 443) || (!use_ssl && port != 80) {
             req.extend_from_slice(format!(":{port}").as_bytes());
         }
@@ -1098,8 +1101,9 @@ fn wrap(
         && req
             .split(|&c| c == b'\n')
             .any(|line| starts_ci(line, b"Connection:") && header_has_token(&line[11..], b"close"));
-    if (header_init || keep_method) && content.is_some() {
-        let c = content.as_ref().unwrap();
+    if (header_init || keep_method)
+        && let Some(c) = &content
+    {
         if have & H_CONTENT_LENGTH == 0 {
             req.extend_from_slice(format!("Content-Length: {}\r\n", c.len()).as_bytes());
         }
@@ -1268,8 +1272,7 @@ fn wrap(
             }
             {
                 let _pause = crate::mem::pause();
-                let mut bytes =
-                    std::mem::replace(&mut exchange.response_headers, ByteBuffer::new()).to_vec();
+                let mut bytes = std::mem::take(&mut exchange.response_headers).to_vec();
                 bytes.extend_from_slice(&line);
                 exchange.response_headers = ByteBuffer::from(bytes);
             }
@@ -2294,7 +2297,7 @@ fn request_parse_body(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let mut post_max_override: Option<i64> = None;
     if let Some(a) = opt.as_arr() {
-        if !cache_request_parse_body_options(vm, &a) {
+        if !cache_request_parse_body_options(vm, a) {
             return Zval::Null;
         }
         for (k, v) in a.iter() {

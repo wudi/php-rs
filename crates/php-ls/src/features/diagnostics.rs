@@ -634,7 +634,7 @@ fn snapshot_diagnostics(
             {
                 continue;
             }
-            let instance = util::is_named_instance_property(reference, &text);
+            let instance = util::is_named_instance_property(reference, text);
             if types::member_sources(&server.index, &receiver)
                 .iter()
                 .any(|(owner, _)| {
@@ -1020,6 +1020,10 @@ fn check_call_arguments(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The diagnostic shares call-site and type-resolution context with its caller"
+)]
 fn callback_contract_error(
     server: &Server,
     records: &IndexedRecords,

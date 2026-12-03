@@ -186,7 +186,7 @@ pub fn is_numeric_str(s: &[u8], allow_errors: bool) -> Option<NumInfo> {
 
 #[inline]
 pub fn fits_long(d: f64) -> bool {
-    !(d >= 9223372036854775808.0 || d < -9223372036854775808.0)
+    d.is_nan() || (-9223372036854775808.0..9223372036854775808.0).contains(&d)
 }
 
 /// `zend_dval_to_lval_slow`: modular conversion.
@@ -237,7 +237,7 @@ pub fn to_long(v: &Zval) -> i64 {
                 ..
             }) => dval_to_lval_cap(d),
         },
-        Zval::Arr(a) => (a.len() > 0) as i64,
+        Zval::Arr(a) => (!a.is_empty()) as i64,
         Zval::Obj(_) => 1,
         Zval::Resource(r) => r.id,
         Zval::Ref(r) => to_long(&r.borrow()),
@@ -252,7 +252,7 @@ pub fn to_double(v: &Zval) -> f64 {
         Zval::Long(l) => *l as f64,
         Zval::Double(d) => *d,
         Zval::Str(s) => strtod_prefix(skip_ws(s)).0,
-        Zval::Arr(a) => (a.len() > 0) as i64 as f64,
+        Zval::Arr(a) => (!a.is_empty()) as i64 as f64,
         Zval::Obj(_) => 1.0,
         Zval::Resource(r) => r.id as f64,
         Zval::Ref(r) => to_double(&r.borrow()),
@@ -275,7 +275,7 @@ pub fn truthy(v: &Zval) -> bool {
         Zval::Long(l) => *l != 0,
         Zval::Double(d) => *d != 0.0,
         Zval::Str(s) => !(s.is_empty() || s.as_bytes() == b"0"),
-        Zval::Arr(a) => a.len() > 0,
+        Zval::Arr(a) => !a.is_empty(),
         Zval::Obj(o) => {
             // zend_object_is_true -> cast_object(_IS_BOOL); the hook is pure
             // (no vm access needed)
@@ -291,11 +291,11 @@ pub fn is_identical(vm: &mut Vm, a: &Zval, b: &Zval) -> bool {
     match (a, b) {
         (Zval::Ref(r), _) => {
             let a = r.borrow();
-            return is_identical(vm, &a, b);
+            is_identical(vm, &a, b)
         }
         (_, Zval::Ref(r)) => {
             let b = r.borrow();
-            return is_identical(vm, a, &b);
+            is_identical(vm, a, &b)
         }
         (Zval::Undef | Zval::Null, Zval::Undef | Zval::Null) => true,
         (Zval::Bool(x), Zval::Bool(y)) => x == y,
@@ -532,10 +532,10 @@ pub fn str_increment(s: &[u8]) -> ByteBuffer {
 impl Vm<'_> {
     /// `zend_is_true` (8.5 warns when NAN is coerced).
     pub fn is_true(&mut self, v: &Zval) -> bool {
-        if let Zval::Double(d) = v {
-            if d.is_nan() {
-                self.warn("unexpected NAN value was coerced to bool");
-            }
+        if let Zval::Double(d) = v
+            && d.is_nan()
+        {
+            self.warn("unexpected NAN value was coerced to bool");
         }
         truthy(v)
     }
@@ -751,7 +751,7 @@ impl Vm<'_> {
     }
 
     /// `zendi_try_convert_scalar_to_number`: None = TypeError raised.
-    fn to_number(&mut self, v: &Zval, op: &str, a: &Zval, b: &Zval) -> Option<Num> {
+    fn coerce_number(&mut self, v: &Zval, op: &str, a: &Zval, b: &Zval) -> Option<Num> {
         match v {
             Zval::Long(l) => Some(Num::Long(*l)),
             Zval::Double(d) => Some(Num::Double(*d)),
@@ -787,7 +787,7 @@ impl Vm<'_> {
             },
             Zval::Ref(r) => {
                 let v = r.get();
-                self.to_number(&v, op, a, b)
+                self.coerce_number(&v, op, a, b)
             }
         }
     }
@@ -795,7 +795,7 @@ impl Vm<'_> {
     /// `zendi_try_get_long`: string operands of `%`, `<<`, `>>`, `&`, `|`
     /// and `^` saturate silently and then report the precision loss as a
     /// float-*string* deprecation (zend_operators.c).
-    fn to_int_operand(&mut self, v: &Zval, op: &str, a: &Zval, b: &Zval) -> Option<i64> {
+    fn coerce_int_operand(&mut self, v: &Zval, op: &str, a: &Zval, b: &Zval) -> Option<i64> {
         match v {
             Zval::Long(l) => Some(*l),
             Zval::Double(d) => {
@@ -859,7 +859,7 @@ impl Vm<'_> {
             },
             Zval::Ref(r) => {
                 let v = r.get();
-                self.to_int_operand(&v, op, a, b)
+                self.coerce_int_operand(&v, op, a, b)
             }
         }
     }
@@ -944,10 +944,10 @@ impl Vm<'_> {
                 if self.exception.is_some() {
                     return Undef;
                 }
-                let Some(x) = self.to_int_operand(a, opname, a, b) else {
+                let Some(x) = self.coerce_int_operand(a, opname, a, b) else {
                     return Undef;
                 };
-                let Some(y) = self.to_int_operand(b, opname, a, b) else {
+                let Some(y) = self.coerce_int_operand(b, opname, a, b) else {
                     return Undef;
                 };
                 if y < 0 {
@@ -988,10 +988,10 @@ impl Vm<'_> {
                     Opcode::BwAnd => "&",
                     _ => "^",
                 };
-                let Some(x) = self.to_int_operand(&ad, opname, &ad, &bd) else {
+                let Some(x) = self.coerce_int_operand(&ad, opname, &ad, &bd) else {
                     return Undef;
                 };
-                let Some(y) = self.to_int_operand(&bd, opname, &ad, &bd) else {
+                let Some(y) = self.coerce_int_operand(&bd, opname, &ad, &bd) else {
                     return Undef;
                 };
                 Long(match code {
@@ -1018,10 +1018,10 @@ impl Vm<'_> {
 
     /// `%` on ints (zend_mod_operator after `zendi_try_get_long`).
     fn arith_mod(&mut self, a: &Zval, b: &Zval) -> Zval {
-        let Some(x) = self.to_int_operand(a, "%", a, b) else {
+        let Some(x) = self.coerce_int_operand(a, "%", a, b) else {
             return Zval::Undef;
         };
-        let Some(y) = self.to_int_operand(b, "%", a, b) else {
+        let Some(y) = self.coerce_int_operand(b, "%", a, b) else {
             return Zval::Undef;
         };
         if y == 0 {
@@ -1035,10 +1035,10 @@ impl Vm<'_> {
     }
 
     fn arith(&mut self, code: Opcode, op: &str, a: &Zval, b: &Zval) -> Zval {
-        let Some(x) = self.to_number(a, op, a, b) else {
+        let Some(x) = self.coerce_number(a, op, a, b) else {
             return Zval::Undef;
         };
-        let Some(y) = self.to_number(b, op, a, b) else {
+        let Some(y) = self.coerce_number(b, op, a, b) else {
             return Zval::Undef;
         };
         match code {
@@ -1573,7 +1573,7 @@ impl Vm<'_> {
             Zval::Double(d) => Zval::Double(d + 1.0),
             Zval::Undef | Zval::Null => Zval::Long(1),
             Zval::Bool(_) => {
-                self.warn(format!("Increment on type bool has no effect, this will change in the next major version of PHP"));
+                self.warn("Increment on type bool has no effect, this will change in the next major version of PHP");
                 v.clone()
             }
             Zval::Str(s) => {
@@ -1778,10 +1778,10 @@ impl Vm<'_> {
         use crate::compile::expr::*;
         match kind {
             CAST_NULL => {
-                if let Zval::Double(d) = v {
-                    if d.is_nan() {
-                        self.warn("unexpected NAN value was coerced to null");
-                    }
+                if let Zval::Double(d) = v
+                    && d.is_nan()
+                {
+                    self.warn("unexpected NAN value was coerced to null");
                 }
                 Zval::Null
             }

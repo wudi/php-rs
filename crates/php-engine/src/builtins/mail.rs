@@ -433,11 +433,11 @@ pub(crate) fn mail_call(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             String::from_utf8_lossy(&base)
         )
         .into_bytes();
-        if let Some(h) = &headers {
-            if !h.is_empty() {
-                x.extend_from_slice(sep);
-                x.extend_from_slice(h);
-            }
+        if let Some(h) = &headers
+            && !h.is_empty()
+        {
+            x.extend_from_slice(sep);
+            x.extend_from_slice(h);
         }
         hdr = Some(x);
     }

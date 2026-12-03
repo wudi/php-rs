@@ -1364,7 +1364,7 @@ fn append_append(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     return false;
                 }
                 match (d.inner.as_obj(), it.as_obj()) {
-                    (Some(a), Some(b)) => ZObj::ptr_eq(&a, &b),
+                    (Some(a), Some(b)) => ZObj::ptr_eq(a, b),
                     _ => false,
                 }
             })
@@ -1597,7 +1597,7 @@ fn recursive_regex_accept(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let data = with_dit(&o, |d| d.current_data.clone()).unwrap_or(Zval::Undef);
     match data {
         Zval::Undef => Zval::Bool(false),
-        Zval::Arr(a) => Zval::Bool(a.len() > 0),
+        Zval::Arr(a) => Zval::Bool(!a.is_empty()),
         _ => match vm
             .find_class(b"RegexIterator")
             .and_then(|re| re.methods.get(b"accept".as_slice()).cloned())
@@ -1801,11 +1801,7 @@ pub(crate) fn fe_precheck(vm: &mut Vm, o: &ZObj, by_ref: bool) -> bool {
 /// `spl_dual_it_get_method` / `spl_recursive_it_get_method`: unknown methods are
 /// looked up on the inner iterator's class, bypassing visibility. Returns the
 /// object to bind as `$this`, the function, and whether it is `__call`.
-pub(crate) fn forward(
-    vm: &mut Vm,
-    o: &ZObj,
-    name: &[u8],
-) -> Option<(ZObj, crate::func::FuncRef, bool)> {
+pub(crate) fn forward(o: &ZObj, name: &[u8]) -> Option<(ZObj, crate::func::FuncRef, bool)> {
     let lc = name.to_ascii_lowercase();
     let inner = if is_dit(o) {
         with_dit(o, |d| inner_of(d)).flatten()?.0
@@ -1819,7 +1815,7 @@ pub(crate) fn forward(
         return Some((inner, f, false));
     }
     if is_dit(&inner) || is_rii(&inner) {
-        return forward(vm, &inner, name);
+        return forward(&inner, name);
     }
     inner.ce().magic.call.clone().map(|f| (inner, f, true))
 }
@@ -2276,7 +2272,7 @@ fn sub_sxe_idle(o: &ZObj) -> bool {
         .flatten()
         .is_some_and(|it| {
             crate::builtins::simplexml::is_sxe(&it)
-                && !user_iterator(&it.ce())
+                && !user_iterator(it.ce())
                 && crate::builtins::simplexml::iter_view(&it).is_none()
         })
 }

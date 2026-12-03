@@ -85,12 +85,12 @@ impl Drop for BzHandle {
         }
         // php_bz2iop_close frees the inner stream with the BZFILE (bz2.c:117),
         // also when the handle dies without an explicit bzclose
-        if let Some(inner) = self.inner.take() {
-            if let Ok(mut k) = inner.kind.try_borrow_mut() {
-                // a GC drop has no Vm: the filter chains of the inner stream
-                // (never used by bzopen's resource path) are skipped here
-                *k = crate::resource::ResourceKind::Closed;
-            }
+        if let Some(inner) = self.inner.take()
+            && let Ok(mut k) = inner.kind.try_borrow_mut()
+        {
+            // a GC drop has no Vm: the filter chains of the inner stream
+            // (never used by bzopen's resource path) are skipped here
+            *k = crate::resource::ResourceKind::Closed;
         }
     }
 }

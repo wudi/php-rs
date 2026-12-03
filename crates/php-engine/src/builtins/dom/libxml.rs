@@ -548,7 +548,7 @@ unsafe extern "C" fn streams_io_read(
         return -1;
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), bytes.len());
         *out_data = buf;
         *out_len = bytes.len() as c_int;
     }
@@ -624,7 +624,7 @@ unsafe extern "C" fn streams_io_write(
     let bytes = if data.is_null() || len <= 0 {
         &[][..]
     } else {
-        unsafe { std::slice::from_raw_parts(data as *const u8, len as usize) }
+        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len as usize) }
     };
     let ctx = match vm.ext.libxml.streams_context.clone() {
         Some(c) => Some(c),

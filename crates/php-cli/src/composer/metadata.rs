@@ -366,6 +366,10 @@ fn ordered_sorted_object(value: &Value) -> Json {
     Json::Object(ordered)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Inventory generation takes the transaction and manifest metadata"
+)]
 pub(super) fn write_inventory(
     root: &Path,
     directory: &Path,
@@ -557,10 +561,10 @@ fn add_virtual_versions(
 
 fn add_value(fields: &mut Fields, key: &'static str, value: &str) {
     if let Some((_, existing)) = fields.iter_mut().find(|(name, _)| *name == key) {
-        if let Some(values) = existing.as_array_mut() {
-            if !values.iter().any(|v| v.as_str() == Some(value)) {
-                values.push(json!(value));
-            }
+        if let Some(values) = existing.as_array_mut()
+            && !values.iter().any(|v| v.as_str() == Some(value))
+        {
+            values.push(json!(value));
         }
     } else {
         fields.push((key, json!([value])));

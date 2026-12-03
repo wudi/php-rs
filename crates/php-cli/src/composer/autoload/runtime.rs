@@ -9,6 +9,10 @@ use crate::composer::lockfile::Json;
 
 type Prefixes = BTreeMap<String, Vec<Located>>;
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The generator takes the supplied autoload files, maps and settings"
+)]
 pub(super) fn write(
     root: &Path,
     vendor_dir: &Path,

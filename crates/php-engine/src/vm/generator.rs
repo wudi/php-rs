@@ -123,10 +123,10 @@ impl Vm<'_> {
         with_gen(&o, |g| g.frame = Some(OwnedFrame::new(f)));
         if nested {
             self.nested_ret = Zval::Obj(o);
-        } else if let Some(caller) = self.frames.last_mut() {
-            if let Operand::Tmp(i) | Operand::Cv(i) = ret {
-                caller.slots[i as usize] = Zval::Obj(o);
-            }
+        } else if let Some(caller) = self.frames.last_mut()
+            && let Operand::Tmp(i) | Operand::Cv(i) = ret
+        {
+            caller.slots[i as usize] = Zval::Obj(o);
         }
     }
 
@@ -302,10 +302,10 @@ impl Vm<'_> {
                 self.frames.push(frame.take_frame());
                 (self.frames.len() - 1, Some(cur.clone()))
             };
-            if let Some(v) = send.take() {
-                if let Operand::Tmp(i) | Operand::Cv(i) = target {
-                    self.frames[fi].slots[i as usize] = v;
-                }
+            if let Some(v) = send.take()
+                && let Operand::Tmp(i) | Operand::Cv(i) = target
+            {
+                self.frames[fi].slots[i as usize] = v;
             }
             let pending = with_gen(&cur, |g| g.pending_throw.take()).flatten();
             if lifted.is_some() {
@@ -603,10 +603,10 @@ impl Vm<'_> {
         with_gen(&g, |gd| {
             match key {
                 Some(k) => {
-                    if let Zval::Long(l) = k {
-                        if l > gd.largest_int_key {
-                            gd.largest_int_key = l;
-                        }
+                    if let Zval::Long(l) = k
+                        && l > gd.largest_int_key
+                    {
+                        gd.largest_int_key = l;
                     }
                     gd.key = k;
                 }
@@ -692,10 +692,10 @@ impl Vm<'_> {
                 self.gen_close(o);
                 self.report_shutdown_exception();
                 return;
-            } else if op_num < tc.finally_end {
-                if let Operand::Tmp(t) = oa.ops[tc.finally_end as usize].op1 {
-                    frame.slots[t as usize] = Zval::Undef;
-                }
+            } else if op_num < tc.finally_end
+                && let Operand::Tmp(t) = oa.ops[tc.finally_end as usize].op1
+            {
+                frame.slots[t as usize] = Zval::Undef;
             }
             cur = i.checked_sub(1);
         }

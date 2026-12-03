@@ -118,16 +118,16 @@ fn ct_eval_binary(op: BinOp, a: &Zval, b: &Zval) -> Option<Zval> {
     }
 
     // `&`, `|`, `^` on two strings work on the bytes
-    if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor) {
-        if let (Zval::Str(x), Zval::Str(y)) = (a, b) {
-            use crate::vm::ops::StringBitwise;
-            let op = match op {
-                BinOp::BitOr => StringBitwise::Or,
-                BinOp::BitAnd => StringBitwise::And,
-                _ => StringBitwise::Xor,
-            };
-            return Some(Zval::Str(ZStr::from_buffer(op.apply(x, y))));
-        }
+    if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+        && let (Zval::Str(x), Zval::Str(y)) = (a, b)
+    {
+        use crate::vm::ops::StringBitwise;
+        let op = match op {
+            BinOp::BitOr => StringBitwise::Or,
+            BinOp::BitAnd => StringBitwise::And,
+            _ => StringBitwise::Xor,
+        };
+        return Some(Zval::Str(ZStr::from_buffer(op.apply(x, y))));
     }
 
     // `%`, `<<`, `>>`, `&`, `|`, `^` cast both operands to long first
@@ -889,12 +889,10 @@ impl<'e> Compiler<'e> {
                         // ZEND_ADD_ARRAY_ELEMENT reports the null offset at
                         // run time, so such a literal must not be folded
                         Zval::Null => return Ok(None),
-                        Zval::Double(d) => {
-                            if d.is_finite() && d.fract() == 0.0 && d.abs() < 9.2e18 {
-                                Key::Int(d as i64)
-                            } else {
-                                return Ok(None);
-                            }
+                        Zval::Double(d)
+                            if d.is_finite() && d.fract() == 0.0 && d.abs() < 9.2e18 =>
+                        {
+                            Key::Int(d as i64)
                         }
                         _ => return Ok(None),
                     };
@@ -1040,10 +1038,9 @@ impl<'e> Compiler<'e> {
         }
         if name.text.eq_ignore_ascii_case(b"__COMPILER_HALT_OFFSET__")
             && name.kind != NameKind::Relative
+            && let Some(off) = self.halt_offset
         {
-            if let Some(off) = self.halt_offset {
-                return Ok(self.lit(Zval::Long(off as i64)));
-            }
+            return Ok(self.lit(Zval::Long(off as i64)));
         }
         let _ = line;
         let (primary, fallback) = self.resolve_const_name(name);
@@ -1377,19 +1374,19 @@ impl<'e> Compiler<'e> {
         let line = e.line;
         match &e.kind {
             ExprKind::Dim(base, idx) => {
-                if Self::is_globals_var(base) {
-                    if let Some(idx) = idx {
-                        let n = self.compile_expr(idx)?;
-                        let t = self.new_tmp();
-                        d.push(self.mk_op(
-                            if is { Opcode::FetchIs } else { Opcode::FetchR },
-                            n,
-                            Operand::Unused,
-                            t,
-                            FETCH_GLOBAL,
-                        ));
-                        return Ok(t);
-                    }
+                if Self::is_globals_var(base)
+                    && let Some(idx) = idx
+                {
+                    let n = self.compile_expr(idx)?;
+                    let t = self.new_tmp();
+                    d.push(self.mk_op(
+                        if is { Opcode::FetchIs } else { Opcode::FetchR },
+                        n,
+                        Operand::Unused,
+                        t,
+                        FETCH_GLOBAL,
+                    ));
+                    return Ok(t);
                 }
                 let Some(idx) = idx else {
                     return err("Cannot use [] for reading", line);
@@ -1617,10 +1614,10 @@ impl<'e> Compiler<'e> {
             MemberName::Ident(s) => Ok(self.lit_str(s)),
             MemberName::Expr(e) => {
                 let n = self.compile_expr(e)?;
-                if let Operand::Const(i) = n {
-                    if !matches!(self.cur().literals.get(i as usize), Some(Zval::Str(_))) {
-                        return err("Method name must be a string", line);
-                    }
+                if let Operand::Const(i) = n
+                    && !matches!(self.cur().literals.get(i as usize), Some(Zval::Str(_)))
+                {
+                    return err("Method name must be a string", line);
                 }
                 Ok(n)
             }
@@ -1714,10 +1711,10 @@ impl<'e> Compiler<'e> {
                 let v = self.compile_expr(class)?;
                 // zend_compile_class_ref: a class operand folded to a
                 // non-string constant is a compile-time error
-                if let Operand::Const(i) = v {
-                    if !matches!(self.cur().literals.get(i as usize), Some(Zval::Str(_))) {
-                        return err("Illegal class name", class.line);
-                    }
+                if let Operand::Const(i) = v
+                    && !matches!(self.cur().literals.get(i as usize), Some(Zval::Str(_)))
+                {
+                    return err("Illegal class name", class.line);
                 }
                 Ok((v, fetch_class::DEFAULT))
             }
@@ -1743,15 +1740,15 @@ impl<'e> Compiler<'e> {
                 format!("Cannot use \"{which}\" when no class scope is active"),
                 line,
             );
-        } else if which == "parent" {
-            if let Some(c) = class_ctx.last() {
-                if !c.has_parent && !c.is_trait {
-                    return err(
-                        "Cannot use \"parent\" when current class scope has no parent",
-                        line,
-                    );
-                }
-            }
+        } else if which == "parent"
+            && let Some(c) = class_ctx.last()
+            && !c.has_parent
+            && !c.is_trait
+        {
+            return err(
+                "Cannot use \"parent\" when current class scope has no parent",
+                line,
+            );
         }
         Ok(())
     }
@@ -1762,10 +1759,10 @@ impl<'e> Compiler<'e> {
         name: &MemberName,
         line: u32,
     ) -> CResult<Operand> {
-        if let MemberName::Ident(n) = name {
-            if n.eq_ignore_ascii_case(b"class") {
-                return self.compile_class_name_fetch(class, line);
-            }
+        if let MemberName::Ident(n) = name
+            && n.eq_ignore_ascii_case(b"class")
+        {
+            return self.compile_class_name_fetch(class, line);
         }
         let (c, ext) = self.compile_class_ref_in_chain(class)?;
         if let Operand::Const(i) = c {
@@ -1778,9 +1775,12 @@ impl<'e> Compiler<'e> {
                     ExprKind::Name(_) | ExprKind::Str(_)
                 )
             {
-                return err("Cannot use dynamic class name in constant expression", line).or_else(
-                    |_: super::CompileError| Ok::<Operand, super::CompileError>(Operand::Unused),
-                );
+                return err("Cannot use dynamic class name in constant expression", line).or(Ok::<
+                    Operand,
+                    super::CompileError,
+                >(
+                    Operand::Unused,
+                ));
             }
         }
         // the name is compiled as an ordinary expression; FETCH_CLASS_CONSTANT
@@ -1809,18 +1809,13 @@ impl<'e> Compiler<'e> {
                             };
                             self.check_class_scope(std::str::from_utf8(&lc).unwrap(), line)?;
                             // self::class in a plain class body is a compile-time literal
-                            if kind == fetch_class::SELF {
-                                if let Some(c) = self.class_ctx.last() {
-                                    if !c.is_trait
-                                        && !matches!(
-                                            self.cur_kind(),
-                                            FnKind::Closure | FnKind::Arrow
-                                        )
-                                    {
-                                        let name = c.name.clone();
-                                        return Ok(self.lit(Zval::Str(name)));
-                                    }
-                                }
+                            if kind == fetch_class::SELF
+                                && let Some(c) = self.class_ctx.last()
+                                && !c.is_trait
+                                && !matches!(self.cur_kind(), FnKind::Closure | FnKind::Arrow)
+                            {
+                                let name = c.name.clone();
+                                return Ok(self.lit(Zval::Str(name)));
                             }
                             let t = self.new_tmp();
                             self.emit_ext(
@@ -3011,32 +3006,33 @@ impl<'e> Compiler<'e> {
         if let ExprKind::Name(n) = &callee.kind {
             // Dedicated opcodes require a statically resolved internal function.
             // Resolve aliases first; namespace fallback calls remain dynamic.
-            if let Some([arg]) = args {
-                if arg.name.is_none() && !arg.unpack {
-                    let (primary, fallback) = self.resolve_function_name(n);
-                    if fallback.is_none() {
-                        let target = primary.to_ascii_lowercase();
-                        let intrinsic = match target.as_bytes() {
-                            b"count" => Some((Opcode::Count, 0)),
-                            b"sizeof" => Some((Opcode::Count, 1)),
-                            b"strlen" => Some((Opcode::Strlen, 0)),
-                            _ => Self::typecheck_mask(&target).map(|m| (Opcode::TypeCheck, m)),
-                        };
-                        if let Some((opcode, extra)) = intrinsic {
-                            if self.env.function_is_builtin(&target) {
-                                if opcode == Opcode::Strlen
-                                    && let ExprKind::Str(bytes) = &Self::unparen(&arg.value).kind
-                                {
-                                    return Ok(self.lit(Zval::Long(bytes.len() as i64)));
-                                }
-                                let value = self.compile_expr(&arg.value)?;
-                                // Keep the operand's line, as Zend does: an
-                                // undefined CV in a multiline call warns there.
-                                let result = self.new_tmp();
-                                self.emit_ext(opcode, value, Operand::Unused, result, extra);
-                                return Ok(result);
-                            }
+            if let Some([arg]) = args
+                && arg.name.is_none()
+                && !arg.unpack
+            {
+                let (primary, fallback) = self.resolve_function_name(n);
+                if fallback.is_none() {
+                    let target = primary.to_ascii_lowercase();
+                    let intrinsic = match target.as_bytes() {
+                        b"count" => Some((Opcode::Count, 0)),
+                        b"sizeof" => Some((Opcode::Count, 1)),
+                        b"strlen" => Some((Opcode::Strlen, 0)),
+                        _ => Self::typecheck_mask(&target).map(|m| (Opcode::TypeCheck, m)),
+                    };
+                    if let Some((opcode, extra)) = intrinsic
+                        && self.env.function_is_builtin(&target)
+                    {
+                        if opcode == Opcode::Strlen
+                            && let ExprKind::Str(bytes) = &Self::unparen(&arg.value).kind
+                        {
+                            return Ok(self.lit(Zval::Long(bytes.len() as i64)));
                         }
+                        let value = self.compile_expr(&arg.value)?;
+                        // Keep the operand's line, as Zend does: an
+                        // undefined CV in a multiline call warns there.
+                        let result = self.new_tmp();
+                        self.emit_ext(opcode, value, Operand::Unused, result, extra);
+                        return Ok(result);
                     }
                 }
             }
@@ -3063,25 +3059,26 @@ impl<'e> Compiler<'e> {
                 && lc == b"assert"
                 && self.env.function_is_builtin(b"assert")
                 && (in_global_ns || !self.use_fn.contains_key(&lc))
+                && let Some(args) = args
             {
-                if let Some(args) = args {
-                    return self.compile_assert(n, args, line);
-                }
+                return self.compile_assert(n, args, line);
             }
-            if plain && in_global_ns && args.is_some() {
-                if let Some(r) = self.try_compile_special_call(&lc, args.unwrap(), line)? {
-                    return Ok(r);
-                }
+            if plain
+                && in_global_ns
+                && args.is_some()
+                && let Some(r) = self.try_compile_special_call(&lc, args.unwrap(), line)?
+            {
+                return Ok(r);
             }
         }
         self.compile_call_init(callee, line)?;
         match args {
             None => Ok(self.emit_tmp(Opcode::CallableConvert, Operand::Unused, Operand::Unused)),
             Some(args) => {
-                if let ExprKind::Name(n) = &callee.kind {
-                    if let Some(proto) = self.declared_func_for(n) {
-                        self.check_arg_read_context(args, proto)?;
-                    }
+                if let ExprKind::Name(n) = &callee.kind
+                    && let Some(proto) = self.declared_func_for(n)
+                {
+                    self.check_arg_read_context(args, proto)?;
                 }
                 self.compile_args(args)?;
                 self.line = line;
@@ -3851,10 +3848,10 @@ impl<'e> Compiler<'e> {
         };
         let mut end_jumps = Vec::new();
         for (a, js) in arms.iter().zip(arm_jumps) {
-            if a.conds.is_none() {
-                if let Some(d) = default_jmp {
-                    self.patch_to_here(d);
-                }
+            if a.conds.is_none()
+                && let Some(d) = default_jmp
+            {
+                self.patch_to_here(d);
             }
             for j in js {
                 self.patch_to_here(j);

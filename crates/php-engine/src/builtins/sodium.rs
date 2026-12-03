@@ -2139,6 +2139,10 @@ enum LongCheck {
     Overflow(u64),
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep the PHP AEAD operands and variant choices explicit"
+)]
 fn aead_encrypt(
     vm: &mut Vm,
     a: &mut CallArgs,
@@ -2186,6 +2190,10 @@ fn aead_encrypt(
     out(c)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep the PHP AEAD operands and variant choices explicit"
+)]
 fn aead_decrypt(
     vm: &mut Vm,
     a: &mut CallArgs,

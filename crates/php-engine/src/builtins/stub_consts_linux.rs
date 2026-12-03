@@ -1,6 +1,6 @@
 //! Generated stub constant values (see scripts/gen_stub_constants.php).
 //!
-//! See CLAUDE.md for platform-specific regeneration instructions.
+//! See AGENTS.md for platform-specific regeneration instructions.
 //! Do not edit by hand.
 
 /// Value of a stub constant resolved from the reference PHP build.
@@ -1717,23 +1717,74 @@ pub static GLOBAL_CONSTANTS: &[(&str, ConstVal)] = &[
     ("MYSQLI_UNSIGNED_FLAG", ConstVal::Int(32)),
     ("MYSQLI_USE_RESULT", ConstVal::Int(1)),
     ("MYSQLI_ZEROFILL_FLAG", ConstVal::Int(64)),
-    ("M_1_PI", ConstVal::Float(0.3183098861837907)),
-    ("M_2_PI", ConstVal::Float(0.6366197723675814)),
-    ("M_2_SQRTPI", ConstVal::Float(1.1283791670955126)),
-    ("M_E", ConstVal::Float(2.718281828459045)),
-    ("M_EULER", ConstVal::Float(0.5772156649015329)),
-    ("M_LN10", ConstVal::Float(2.302585092994046)),
-    ("M_LN2", ConstVal::Float(0.6931471805599453)),
-    ("M_LNPI", ConstVal::Float(1.1447298858494002)),
-    ("M_LOG10E", ConstVal::Float(0.4342944819032518)),
-    ("M_LOG2E", ConstVal::Float(1.4426950408889634)),
-    ("M_PI", ConstVal::Float(3.141592653589793)),
-    ("M_PI_2", ConstVal::Float(1.5707963267948966)),
-    ("M_PI_4", ConstVal::Float(0.7853981633974483)),
-    ("M_SQRT1_2", ConstVal::Float(0.7071067811865476)),
-    ("M_SQRT2", ConstVal::Float(1.4142135623730951)),
-    ("M_SQRT3", ConstVal::Float(1.7320508075688772)),
-    ("M_SQRTPI", ConstVal::Float(1.772453850905516)),
+    (
+        "M_1_PI",
+        ConstVal::Float(f64::from_bits(0x3fd4_5f30_6dc9_c883)),
+    ),
+    (
+        "M_2_PI",
+        ConstVal::Float(f64::from_bits(0x3fe4_5f30_6dc9_c883)),
+    ),
+    (
+        "M_2_SQRTPI",
+        ConstVal::Float(f64::from_bits(0x3ff2_0dd7_5042_9b6d)),
+    ),
+    (
+        "M_E",
+        ConstVal::Float(f64::from_bits(0x4005_bf0a_8b14_5769)),
+    ),
+    (
+        "M_EULER",
+        ConstVal::Float(f64::from_bits(0x3fe2_788c_fc6f_b619)),
+    ),
+    (
+        "M_LN10",
+        ConstVal::Float(f64::from_bits(0x4002_6bb1_bbb5_5516)),
+    ),
+    (
+        "M_LN2",
+        ConstVal::Float(f64::from_bits(0x3fe6_2e42_fefa_39ef)),
+    ),
+    (
+        "M_LNPI",
+        ConstVal::Float(f64::from_bits(0x3ff2_50d0_48e7_a1bd)),
+    ),
+    (
+        "M_LOG10E",
+        ConstVal::Float(f64::from_bits(0x3fdb_cb7b_1526_e50e)),
+    ),
+    (
+        "M_LOG2E",
+        ConstVal::Float(f64::from_bits(0x3ff7_1547_652b_82fe)),
+    ),
+    (
+        "M_PI",
+        ConstVal::Float(f64::from_bits(0x4009_21fb_5444_2d18)),
+    ),
+    (
+        "M_PI_2",
+        ConstVal::Float(f64::from_bits(0x3ff9_21fb_5444_2d18)),
+    ),
+    (
+        "M_PI_4",
+        ConstVal::Float(f64::from_bits(0x3fe9_21fb_5444_2d18)),
+    ),
+    (
+        "M_SQRT1_2",
+        ConstVal::Float(f64::from_bits(0x3fe6_a09e_667f_3bcd)),
+    ),
+    (
+        "M_SQRT2",
+        ConstVal::Float(f64::from_bits(0x3ff6_a09e_667f_3bcd)),
+    ),
+    (
+        "M_SQRT3",
+        ConstVal::Float(f64::from_bits(0x3ffb_b67a_e858_4caa)),
+    ),
+    (
+        "M_SQRTPI",
+        ConstVal::Float(f64::from_bits(0x3ffc_5bf8_91b4_ef6b)),
+    ),
     ("NAN", ConstVal::Float(f64::NAN)),
     ("NEGATIVE_SIGN", ConstVal::Int(262150)),
     ("NOEXPR", ConstVal::Int(327681)),
@@ -1924,9 +1975,18 @@ pub static GLOBAL_CONSTANTS: &[(&str, ConstVal)] = &[
     ("PHP_EOL", ConstVal::Str("\u{a}")),
     ("PHP_FD_SETSIZE", ConstVal::Int(1024)),
     ("PHP_FLOAT_DIG", ConstVal::Int(15)),
-    ("PHP_FLOAT_EPSILON", ConstVal::Float(2.220446049250313E-16)),
-    ("PHP_FLOAT_MAX", ConstVal::Float(1.7976931348623157E+308)),
-    ("PHP_FLOAT_MIN", ConstVal::Float(2.2250738585072014E-308)),
+    (
+        "PHP_FLOAT_EPSILON",
+        ConstVal::Float(f64::from_bits(0x3cb0_0000_0000_0000)),
+    ),
+    (
+        "PHP_FLOAT_MAX",
+        ConstVal::Float(f64::from_bits(0x7fef_ffff_ffff_ffff)),
+    ),
+    (
+        "PHP_FLOAT_MIN",
+        ConstVal::Float(f64::from_bits(0x0010_0000_0000_0000)),
+    ),
     ("PHP_INT_MAX", ConstVal::Int(9223372036854775807)),
     ("PHP_INT_MIN", ConstVal::Int(-9223372036854775808)),
     ("PHP_INT_SIZE", ConstVal::Int(8)),
@@ -4643,7 +4703,7 @@ pub static CLASS_CONSTANTS: &[(&str, &str, ConstVal)] = &[
     (
         "intlchar",
         "NO_NUMERIC_VALUE",
-        ConstVal::Float(-123456789.0),
+        ConstVal::Float(f64::from_bits(0xc19d_6f34_5400_0000)),
     ),
     ("intlchar", "NT_COUNT", ConstVal::Int(4)),
     ("intlchar", "NT_DECIMAL", ConstVal::Int(1)),

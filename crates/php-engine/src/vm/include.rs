@@ -32,6 +32,12 @@ fn include_reject_non_regular(path: &std::path::Path) -> Result<(), String> {
 }
 
 /// Second include/require diagnostic after "Failed to open stream".
+type EncodedSource = (Vec<u8>, &'static mb_tables::Info, &'static mb_tables::Info);
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preserve the original include operand and failure diagnostic context"
+)]
 fn include_failed_opening(
     vm: &mut Vm,
     kind: u32,
@@ -64,6 +70,10 @@ fn include_failed_opening(
 /// Plain-files include/require: `php_check_open_basedir` on the path the
 /// opener sees, then `EPERM` ("Operation not permitted"), then the failed-
 /// opening diagnostic that quotes the original argument.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preserve the original include operand and failure diagnostic context"
+)]
 fn deny_include_basedir(
     vm: &mut Vm,
     kind: u32,
@@ -842,8 +852,7 @@ impl Vm<'_> {
         src: &[u8],
         filename: &[u8],
         short_tags: bool,
-    ) -> Result<Option<(Vec<u8>, &'static mb_tables::Info, &'static mb_tables::Info)>, CompileFail>
-    {
+    ) -> Result<Option<EncodedSource>, CompileFail> {
         let ini_on = |vm: &Vm, k: &[u8]| {
             vm.ini.get(k).is_some_and(|v| {
                 !matches!(v.as_bytes(), b"" | b"0") && !v.as_bytes().eq_ignore_ascii_case(b"off")
@@ -862,11 +871,12 @@ impl Vm<'_> {
         // to the zend.script_encoding option, and its BOM is not source text
         let mut src = src;
         let mut detected = None;
-        if on && detect {
-            if let Some((skip, e)) = detect_unicode_source(src) {
-                src = &src[skip..];
-                detected = Some(e);
-            }
+        if on
+            && detect
+            && let Some((skip, e)) = detect_unicode_source(src)
+        {
+            src = &src[skip..];
+            detected = Some(e);
         }
         // a raw parse needs a source the lexer can scan; a UTF-16/32 file has
         // to be converted first
@@ -974,10 +984,7 @@ impl Vm<'_> {
         // zend.multibyte: the scanner's output filter converts string
         // literals, identifiers and inline HTML from zend.script_encoding to
         // the internal encoding; the code itself is scanned in place
-        let mb = match self.script_encoding(&src, filename, short_tags) {
-            Ok(m) => m,
-            Err(e) => return Err(e),
-        };
+        let mb = self.script_encoding(&src, filename, short_tags)?;
         let lex_src = mb.as_ref().map_or(src.as_ref(), |(s, _, _)| s.as_slice());
         // Check the compiled template cache BEFORE touching `source_cache` so a
         // warm hit avoids locking SOURCE_CACHE and re-hashing the raw source.
@@ -1200,10 +1207,9 @@ impl Vm<'_> {
                 }
             } else if let Some(dir) =
                 std::path::Path::new(std::ffi::OsStr::from_bytes(&caller)).parent()
+                && let Some(resolved) = realpath_buf(&dir.join(pb))
             {
-                if let Some(resolved) = realpath_buf(&dir.join(pb)) {
-                    return Some(resolved);
-                }
+                return Some(resolved);
             }
         }
         realpath_buf(&cwd.join(pb))
@@ -1608,10 +1614,11 @@ impl Vm<'_> {
                 || crate::compiled_cache::classify_exec_mode(&cf.main),
                 |e| e.exec_mode(),
             );
-            if let Some(entry) = maybe_entry {
-                if mtime_ok && (src.len() == raw_len || cf.main.halt_offset.is_none()) {
-                    index.cache_template(file_id, entry);
-                }
+            if let Some(entry) = maybe_entry
+                && mtime_ok
+                && (src.len() == raw_len || cf.main.halt_offset.is_none())
+            {
+                index.cache_template(file_id, entry);
             }
             for (level, msg, line) in warnings {
                 self.error_at(level, &msg, fname.clone(), line);
@@ -1849,11 +1856,12 @@ impl Vm<'_> {
     /// back into plain values.
     fn unref_frame_vars(&mut self, fi: usize) {
         for v in self.frames[fi].slots.iter_mut() {
-            if let Zval::Ref(r) = v {
-                if r.refcount() == 1 && !r.has_sources() {
-                    let inner = r.get();
-                    *v = inner;
-                }
+            if let Zval::Ref(r) = v
+                && r.refcount() == 1
+                && !r.has_sources()
+            {
+                let inner = r.get();
+                *v = inner;
             }
         }
     }
@@ -2008,11 +2016,12 @@ impl Vm<'_> {
         if let Some(sym) = self.frames[0].sym.as_mut() {
             for position in 0..sym.used() {
                 let old = sym.update_entry_at(position, |_, v| {
-                    if let Zval::Ref(r) = v {
-                        if r.refcount() == 1 && !r.has_sources() {
-                            let value = r.get();
-                            return Some(std::mem::replace(v, value));
-                        }
+                    if let Zval::Ref(r) = v
+                        && r.refcount() == 1
+                        && !r.has_sources()
+                    {
+                        let value = r.get();
+                        return Some(std::mem::replace(v, value));
                     }
                     None
                 });

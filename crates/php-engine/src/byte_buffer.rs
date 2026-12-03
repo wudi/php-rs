@@ -392,7 +392,13 @@ mod tests {
             let repeated = ByteBuffer::repeat(b"a\0\xff", count);
             assert_eq!(repeated.len(), count * 3);
             assert_eq!(repeated.capacity(), count * 3);
-            assert!(repeated.chunks_exact(3).all(|chunk| chunk == b"a\0\xff"));
+            assert!(
+                repeated
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .all(|chunk| chunk == b"a\0\xff")
+            );
         }
         assert_eq!(ByteBuffer::repeat(b"", usize::MAX).capacity(), 0);
         let old = ByteBuffer::repeat(b"ab", 4096);

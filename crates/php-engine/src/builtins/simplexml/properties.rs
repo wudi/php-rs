@@ -415,10 +415,10 @@ pub fn prop_dim_write(
             if !is_long(&m) {
                 let bytes = match &m {
                     Zval::Str(s) => s.as_bytes().to_vec(),
-                    other => match vm.to_zstr(other) {
-                        Some(s) => s.as_bytes().to_vec(),
-                        None => return None,
-                    },
+                    other => {
+                        let s = vm.to_zstr(other)?;
+                        s.as_bytes().to_vec()
+                    }
                 };
                 // `php_trim(member, NULL, 0, 3)` over the converted member
                 let trimmed = trim_bytes(&bytes);
@@ -499,16 +499,12 @@ pub fn prop_dim_write(
     if let Some(v) = value {
         match v.deref() {
             Zval::Long(_) | Zval::Bool(_) | Zval::Double(_) | Zval::Null | Zval::Str(_) => {
-                match vm.to_zstr(&v.deref()) {
-                    Some(s) => value_str = Some(s.as_bytes().to_vec()),
-                    None => return None,
-                }
+                let s = vm.to_zstr(&v.deref())?;
+                value_str = Some(s.as_bytes().to_vec())
             }
             Zval::Obj(vo) if vo.ce().lcname.as_bytes() == b"simplexmlelement" => {
-                match cast_string(vm, &vo) {
-                    Some(s) => value_str = Some(s),
-                    None => return None,
-                }
+                let s = cast_string(vm, &vo)?;
+                value_str = Some(s)
             }
             other => {
                 let what = if access_mode == AccessMode::Attribs {

@@ -677,10 +677,10 @@ fn run_build(args: &[String]) -> ExitCode {
     };
 
     if prx_only {
-        if let Some(parent) = output_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
         }
         if let Err(e) = std::fs::write(&output_path, &payload) {
             eprintln!("Failed to write '{}': {e}", output_path.display());

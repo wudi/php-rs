@@ -427,9 +427,7 @@ pub fn read_dim(vm: &mut Vm, map: &ZObj, key: Option<&Zval>, want_ref: bool, is:
         return Zval::Undef;
     };
     let v = with_live_map(map, |d| {
-        let Some(i) = find(d, &key) else {
-            return None;
-        };
+        let i = find(d, &key)?;
         let cur = d.entries[i].1.clone();
         if want_ref {
             // `zend_weakmap_read_dimension`: ZVAL_MAKE_REF, then the caller's
@@ -744,9 +742,7 @@ fn set_readonly_prop(vm: &mut Vm, o: &ZObj, slot: usize, name: &str, v: Zval) ->
             return None;
         }
         // an uninitialized readonly slot may be written once
-        if o.props.borrow().get(slot).is_none() {
-            return None;
-        }
+        o.props.borrow().get(slot)?;
     }
     set_prop(o, slot, v);
     Some(())
@@ -1156,7 +1152,7 @@ fn method_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Bool(true);
         }
         // SPL delegating iterators forward to the inner iterator
-        if super::spl_iterators::forward(vm, &o, &m).is_some() {
+        if super::spl_iterators::forward(&o, &m).is_some() {
             return Zval::Bool(true);
         }
     }
@@ -1575,7 +1571,7 @@ fn spl_autoload_register(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     }
     if has_arg(a, 1) && !crate::vm::ops::truthy(&arg(a, 1)) {
         vm.error(crate::vm::E::NOTICE,
-            "spl_autoload_register(): Argument #2 ($do_throw) has been ignored, spl_autoload_register() will always throw".to_string());
+            "spl_autoload_register(): Argument #2 ($do_throw) has been ignored, spl_autoload_register() will always throw");
     }
     // the `?callable` parameter check (ZPP) already validated it
     let cb = arg(a, 0);
@@ -1604,7 +1600,7 @@ fn spl_autoload_unregister(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if matches!(cb.deref(), Zval::Str(s) if s.as_bytes().eq_ignore_ascii_case(b"spl_autoload_call"))
     {
         vm.error(crate::vm::E::DEPRECATED,
-            "spl_autoload_unregister(): Using spl_autoload_call() as a callback for spl_autoload_unregister() is deprecated, to remove all registered autoloaders, call spl_autoload_unregister() for all values returned from spl_autoload_functions()".to_string());
+            "spl_autoload_unregister(): Using spl_autoload_call() as a callback for spl_autoload_unregister() is deprecated, to remove all registered autoloaders, call spl_autoload_unregister() for all values returned from spl_autoload_functions()");
         vm.autoloaders.clear();
         return Zval::Bool(true);
     }
@@ -1658,10 +1654,10 @@ fn spl_autoload(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 fn spl_autoload_extensions(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    if let Zval::Str(s) = arg(a, 0) {
-        if has_arg(a, 0) {
-            vm.autoload_extensions = Some(s.clone());
-        }
+    if let Zval::Str(s) = arg(a, 0)
+        && has_arg(a, 0)
+    {
+        vm.autoload_extensions = Some(s.clone());
     }
     Zval::Str(
         vm.autoload_extensions
@@ -1967,7 +1963,7 @@ fn clone_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(n) = vm.clone_object_scoped(&o, scope.as_ref()) else {
         return Zval::Null;
     };
-    if with.len() > 0 {
+    if !with.is_empty() {
         // readonly properties are reinitializable once more
         super::classes::enter_clone(vm, &n);
         for (k, v) in with.iter() {

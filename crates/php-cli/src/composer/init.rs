@@ -562,17 +562,17 @@ fn interact(
             ),
             default.as_deref(),
         )?;
-        if let Some(value) = value.as_deref() {
-            if !matches!(value, "stable" | "RC" | "beta" | "alpha" | "dev") {
-                let error = format!(
-                    "Invalid minimum stability \"{value}\". Must be empty or one of: stable, RC, beta, alpha, dev"
-                );
-                if default.as_deref() == Some(value) {
-                    return Err(error.into());
-                }
-                eprintln!("{error}");
-                continue;
+        if let Some(value) = value.as_deref()
+            && !matches!(value, "stable" | "RC" | "beta" | "alpha" | "dev")
+        {
+            let error = format!(
+                "Invalid minimum stability \"{value}\". Must be empty or one of: stable, RC, beta, alpha, dev"
+            );
+            if default.as_deref() == Some(value) {
+                return Err(error.into());
             }
+            eprintln!("{error}");
+            continue;
         }
         options.set("stability", value);
         break;

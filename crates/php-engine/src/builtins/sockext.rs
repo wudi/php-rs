@@ -234,7 +234,7 @@ fn new_socket(vm: &mut Vm, fd: i32, domain: i32) -> Zval {
 fn create(_vm: &mut Vm, _ce: &Rc<ClassEntry>) -> Extra {
     Extra::Native(Box::new(RefCell::new(SockState {
         fd: -1,
-        domain: libc::PF_UNSPEC as i32,
+        domain: libc::PF_UNSPEC,
         error: 0,
         blocking: true,
         zstream: None,
@@ -300,9 +300,7 @@ fn set_inet_addr(vm: &mut Vm, st: &mut SockState, s: &[u8]) -> Option<[u8; 4]> {
             if p.is_null() {
                 Lookup::NoAddr
             } else {
-                Lookup::Addr(unsafe {
-                    [*p as u8, *p.add(1) as u8, *p.add(2) as u8, *p.add(3) as u8]
-                })
+                Lookup::Addr(unsafe { *p.cast::<[u8; 4]>() })
             }
         }
     };
@@ -450,11 +448,7 @@ fn add4_to_if_index(vm: &mut Vm, addr: u32) -> Option<u32> {
             let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) };
             let i = if_index(vm, name.to_bytes());
             unsafe { libc::freeifaddrs(ifs) };
-            return match i {
-                Some(i) => Some(i),
-                // php_string_to_if_index already warned
-                None => None,
-            };
+            return i;
         }
         cur = ifa.ifa_next;
     }
@@ -515,7 +509,7 @@ fn un_path(sa: &libc::sockaddr_un) -> Vec<u8> {
     let bytes: Vec<u8> = sa
         .sun_path
         .iter()
-        .map(|&c| c as u8)
+        .map(|&c| c.to_ne_bytes()[0])
         .take_while(|&c| c != 0)
         .collect();
     bytes
@@ -1798,7 +1792,7 @@ fn socket_get_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     return Zval::Bool(false);
                 }
                 let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-                let bytes: Vec<u8> = name[..n].iter().map(|&c| c as u8).collect();
+                let bytes: Vec<u8> = name[..n].iter().map(|&c| c.to_ne_bytes()[0]).collect();
                 let mut a = ZArray::new();
                 a.set(Key::from("name"), Zval::Str(ZStr::from_slice(&bytes)));
                 return Zval::arr(a);
@@ -2385,7 +2379,7 @@ fn socket_import_stream(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if libc::getsockname(fd, &mut sa as *mut _ as *mut libc::sockaddr, &mut len) == 0 {
             (*sa_as_sockaddr(&sa)).sa_family as i32
         } else {
-            libc::PF_UNSPEC as i32
+            libc::PF_UNSPEC
         }
     };
     let blocking = unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK == 0;
@@ -2608,7 +2602,7 @@ fn socket_select(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             if fd >= 0 && unsafe { libc::FD_ISSET(fd, &sets[i]) } {
                 match &*k {
                     Key::Str(s) => {
-                        kept.set(Key::from_zstr(&s), el.clone());
+                        kept.set(Key::from_zstr(s), el.clone());
                     }
                     Key::Int(n) => {
                         kept.set(Key::Int(*n), el.clone());
@@ -3074,7 +3068,7 @@ fn conv_int_field(c: &mut Conv, vm: &mut Vm, v: &Zval) -> Option<libc::c_int> {
 
 fn conv_uint32(c: &mut Conv, vm: &mut Vm, v: &Zval) -> Option<u32> {
     let l = conv_int(c, vm, v)?;
-    if l < 0 || l > 0xFFFF_FFFF {
+    if !(0..=0xFFFF_FFFF).contains(&l) {
         c.fail("given PHP integer is out of bounds for an unsigned 32-bit integer");
         return None;
     }
@@ -3555,22 +3549,22 @@ fn conv_control(
 
 /// `from_zval_write_fd_array_aux`: a Socket's fd or a stream's fd.
 fn fd_of(c: &mut Conv, vm: &mut Vm, v: &Zval) -> Option<libc::c_int> {
-    if let Zval::Obj(o) = v {
-        if is_socket(o) {
-            return match with_sock(o, |st| st.fd) {
-                Some(fd) if fd >= 0 => Some(fd),
-                _ => {
-                    c.fail("socket is already closed");
-                    None
-                }
-            };
-        }
+    if let Zval::Obj(o) = v
+        && is_socket(o)
+    {
+        return match with_sock(o, |st| st.fd) {
+            Some(fd) if fd >= 0 => Some(fd),
+            _ => {
+                c.fail("socket is already closed");
+                None
+            }
+        };
     }
     if let Zval::Resource(r) = v {
-        if let ResourceKind::Stream(s) = &*r.kind.borrow() {
-            if let Some(fd) = stream_raw_fd(s) {
-                return Some(fd);
-            }
+        if let ResourceKind::Stream(s) = &*r.kind.borrow()
+            && let Some(fd) = stream_raw_fd(s)
+        {
+            return Some(fd);
         }
         c.fail("resource is not a stream");
         return None;
@@ -3926,6 +3920,10 @@ fn read_name(vm: &mut Vm, hdr: &libc::msghdr) -> Zval {
 }
 
 /// `to_zval_read_control_array`.
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "The native control length fields have different widths on Darwin and Linux"
+)]
 fn read_control(vm: &mut Vm, hdr: &libc::msghdr) -> Zval {
     let mut out = ZArray::new();
     if hdr.msg_control.is_null() || hdr.msg_controllen == 0 {
@@ -4013,7 +4011,7 @@ fn read_fds(vm: &mut Vm, data: *const u8, len: usize) -> ZArray {
             break;
         }
         if st.st_mode & libc::S_IFMT == libc::S_IFSOCK {
-            let mut domain = libc::PF_UNSPEC as i32;
+            let mut domain = libc::PF_UNSPEC;
             unsafe {
                 let mut sa: libc::sockaddr_storage = std::mem::zeroed();
                 let mut salen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;

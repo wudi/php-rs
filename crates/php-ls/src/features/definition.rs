@@ -6,6 +6,10 @@
 //! Type definition maps a value to the class of its declared type, and
 //! implementation walks heritage edges and member overrides.
 
+// lsp-types hashes and compares URI text. The underlying URI's interior
+// mutability does not participate in either operation.
+#![allow(clippy::mutable_key_type)]
+
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 
@@ -876,11 +880,11 @@ pub(crate) fn descendants(server: &Server, root: &str) -> Vec<String> {
     let mut queue = VecDeque::from([root.to_owned()]);
     while let Some(current) = queue.pop_front() {
         for location in server.index.subclass_locations(&current) {
-            if let Some(edge) = server.index.heritage_at(&location) {
-                if !result.contains(&edge.child) {
-                    result.push(edge.child.clone());
-                    queue.push_back(edge.child.clone());
-                }
+            if let Some(edge) = server.index.heritage_at(&location)
+                && !result.contains(&edge.child)
+            {
+                result.push(edge.child.clone());
+                queue.push_back(edge.child.clone());
             }
         }
     }
@@ -1715,8 +1719,8 @@ class Bag implements \Countable { public function count(): int { return 0; } }
         assert!(server.text(&target).is_none());
         let offset = source.find("UserController").unwrap();
         assert_eq!(
-            definition(&server, caller, offset).unwrap(),
-            [expected.clone()]
+            definition(&server, caller, offset).unwrap().as_slice(),
+            std::slice::from_ref(&expected)
         );
         assert_eq!(
             type_definition(&server, caller, offset).unwrap(),

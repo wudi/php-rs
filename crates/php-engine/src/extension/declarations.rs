@@ -373,12 +373,12 @@ pub(crate) fn validate_constant(value: ConstantValue) -> Result<(), String> {
                     }
                     None => Some(next),
                 };
-                if let Some(key) = key {
-                    if key >= next {
-                        match key.checked_add(1) {
-                            Some(key) => next = key,
-                            None => exhausted = true,
-                        }
+                if let Some(key) = key
+                    && key >= next
+                {
+                    match key.checked_add(1) {
+                        Some(key) => next = key,
+                        None => exhausted = true,
                     }
                 }
             }

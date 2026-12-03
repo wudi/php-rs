@@ -465,8 +465,8 @@ fn map_phar(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let expanded =
         crate::builtins::fs::expand_filepath(vm, &name, None).unwrap_or_else(|| name.clone());
     if vm.ext.phar.get(&expanded).is_none()
-        && vm.halt_offsets.get(&ZStr::from_slice(&name)).is_none()
-        && vm.halt_offsets.get(&ZStr::from_slice(&expanded)).is_none()
+        && !vm.halt_offsets.contains_key(&ZStr::from_slice(&name))
+        && !vm.halt_offsets.contains_key(&ZStr::from_slice(&expanded))
     {
         throw_phar(vm, "__HALT_COMPILER(); must be declared in a phar");
         return Zval::Null;
@@ -521,7 +521,7 @@ fn mount(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         )
     } else if vm.ext.phar.get(filename).is_some()
         || (filename.windows(5).any(|p| p == b".phar")
-            && vm.halt_offsets.get(&ZStr::from_slice(filename)).is_some()
+            && vm.halt_offsets.contains_key(&ZStr::from_slice(filename))
             && !fs::check_open_basedir(vm, filename)
             && crate::sandbox::check_fs(vm, filename, false)
             && pstream::archive_for(vm, filename).is_ok())
@@ -1099,10 +1099,10 @@ fn metadata_options(vm: &mut Vm, args: &mut CallArgs) -> Option<ArrayHandle> {
         let v = arg(args, 0);
         let _ = vm;
         // phar.c: empty options hash is treated as "no options".
-        if let Zval::Arr(a) = v {
-            if a.len() > 0 {
-                return Some(a);
-            }
+        if let Zval::Arr(a) = v
+            && !a.is_empty()
+        {
+            return Some(a);
         }
     }
     None
@@ -1633,10 +1633,11 @@ fn copy(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let ar = a.borrow();
         (ar.find(&from).cloned(), ar.mounts.get(&from).cloned())
     };
-    if old.is_none() && mount.is_some() {
+    if old.is_none()
+        && let Some(mount) = mount
+    {
         // Mounts live outside the manifest; Phar::copy still duplicates them
         // as real entries (gh25092.phpt).
-        let mount = mount.unwrap();
         let content = match mount.target {
             super::MountTarget::Local(path) => {
                 std::fs::read(crate::builtins::fs::os_path(&path)).unwrap_or_default()

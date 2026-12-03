@@ -35,6 +35,8 @@ mod diagnostic_updates;
 mod scan_queue;
 use scan_queue::{Rank, ScanQueue, class_filename_alias, file_stem};
 
+pub type SemanticCacheEntry = (i32, u64, Vec<RawToken>);
+
 pub struct Server {
     pub(crate) stub_files: crate::analysis::builtins::StubFiles,
     pub connection: Connection,
@@ -57,7 +59,7 @@ pub struct Server {
     pub initialized: bool,
     shutdown_received: bool,
     /// Classified semantic tokens per document: `(version, index epoch, raw)`.
-    pub semantic_cache: RefCell<HashMap<PathBuf, (i32, u64, Vec<RawToken>)>>,
+    pub semantic_cache: RefCell<HashMap<PathBuf, SemanticCacheEntry>>,
     /// Messages read while a long request ran; the loop handles them first.
     parked: RefCell<VecDeque<Message>>,
     /// The in-flight request id, in JSON form, and its cancellation flag.
@@ -91,9 +93,9 @@ const PUBLICATION_POSTINGS: usize = 512;
 const SCAN_CLASS_LIMIT: usize = 512;
 
 enum IndexEvent {
-    ScanStarted { files: usize, truncated: bool },
-    ScanFile(Option<Box<PreparedFile>>),
-    ScanFinished { cache_hits: Option<usize> },
+    Started { files: usize, truncated: bool },
+    File(Option<Box<PreparedFile>>),
+    Finished { cache_hits: Option<usize> },
 }
 
 enum RefreshEvent {
@@ -250,10 +252,7 @@ fn parse_index_files(
         if let Some(file) = &file {
             work.lock().expect("index work queue").follow_heritage(file);
         }
-        if events
-            .send(IndexEvent::ScanFile(file.map(Box::new)))
-            .is_err()
-        {
+        if events.send(IndexEvent::File(file.map(Box::new))).is_err() {
             break;
         }
     }
@@ -389,7 +388,7 @@ impl Server {
                     (files, truncated, composer)
                 });
                 if events
-                    .send(IndexEvent::ScanStarted {
+                    .send(IndexEvent::Started {
                         files: files.len(),
                         truncated,
                     })
@@ -430,7 +429,7 @@ impl Server {
                     }
                     parse_index_files(&work, &config, &events, cache.as_ref());
                 });
-                let _ = events.send(IndexEvent::ScanFinished {
+                let _ = events.send(IndexEvent::Finished {
                     cache_hits: cache.as_ref().map(DiskCache::hits),
                 });
             })
@@ -442,13 +441,13 @@ impl Server {
             return;
         }
         match event {
-            IndexEvent::ScanStarted { files, truncated } => {
+            IndexEvent::Started { files, truncated } => {
                 self.scan_pending = files;
                 self.index.overflowed = truncated;
                 self.announce_indexing();
             }
-            IndexEvent::ScanFile(file) => self.insert_scan_file(file.map(|file| *file)),
-            IndexEvent::ScanFinished { cache_hits } => {
+            IndexEvent::File(file) => self.insert_scan_file(file.map(|file| *file)),
+            IndexEvent::Finished { cache_hits } => {
                 self.scan_priorities = None;
                 self.scan_superseded.clear();
                 if let Some(hits) = cache_hits {
@@ -2015,7 +2014,7 @@ return ['Library\\Failure' => $vendorDir . '/library/exceptions.php'];
         server
             .index_events
             .0
-            .send(IndexEvent::ScanFile(Some(Box::new(file))))
+            .send(IndexEvent::File(Some(Box::new(file))))
             .unwrap();
         client
             .sender
@@ -2099,7 +2098,7 @@ return ['Library\\Failure' => $vendorDir . '/library/exceptions.php'];
                 .1
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap(),
-            IndexEvent::ScanStarted {
+            IndexEvent::Started {
                 files: 0,
                 truncated: false
             }
@@ -2147,7 +2146,7 @@ return ['Library\\Failure' => $vendorDir . '/library/exceptions.php'];
                 .1
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap(),
-            IndexEvent::ScanStarted {
+            IndexEvent::Started {
                 files: 0,
                 truncated: false
             }
@@ -2418,8 +2417,10 @@ return ['Library\\Failure' => $vendorDir . '/library/exceptions.php'];
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.php"), "<?php class A {}").unwrap();
         let (connection, client) = Connection::memory();
-        let mut config = Config::default();
-        config.max_index_files = 0;
+        let config = Config {
+            max_index_files: 0,
+            ..Default::default()
+        };
         let mut server = Server::new(connection, config);
         server.initialized = true;
         server.set_roots(vec![dir.clone()]);

@@ -25,6 +25,7 @@ pub struct Config {
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 pub struct Diagnostics {
     pub undefined_class: bool,
     pub undefined_function: bool,
@@ -82,25 +83,6 @@ impl Diagnostics {
             || self.phpdoc_types
             || self.unreachable_code
             || self.deprecated_symbols
-    }
-}
-
-impl Default for Diagnostics {
-    fn default() -> Self {
-        Self {
-            undefined_class: false,
-            undefined_function: false,
-            undefined_member: false,
-            undefined_variable: false,
-            undefined_property: false,
-            undefined_constant: false,
-            undefined_class_constant: false,
-            type_errors: false,
-            return_types: false,
-            phpdoc_types: false,
-            unreachable_code: false,
-            deprecated_symbols: false,
-        }
     }
 }
 

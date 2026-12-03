@@ -42,8 +42,10 @@ pub struct CompileError {
     pub throw: bool,
     /// Warnings raised before this error, in compile order
     /// (`self.warnings` drained at the point the error was raised).
-    pub warnings: Vec<(i64, String, u32)>,
+    pub warnings: CompileWarnings,
 }
+
+pub(crate) type CompileWarnings = Vec<(i64, String, u32)>;
 
 pub type CResult<T> = Result<T, CompileError>;
 
@@ -433,7 +435,7 @@ pub struct Compiler<'e> {
     pub(crate) in_namespace: bool,
     pub(crate) is_eval: bool,
     /// compiled warnings (E_COMPILE_WARNING / E_DEPRECATED at compile time)
-    pub warnings: Vec<(i64, String, u32)>,
+    pub warnings: CompileWarnings,
     /// nullsafe chain nesting and pending JmpNull ops
     pub(crate) chain_depth: u32,
     pub(crate) short_circuit: Vec<usize>,
@@ -580,10 +582,7 @@ impl<'e> Compiler<'e> {
     }
 
     /// Compile a whole file/eval body.
-    pub fn compile_file(
-        mut self,
-        prog: &Program,
-    ) -> CResult<(CompiledFile, Vec<(i64, String, u32)>)> {
+    pub fn compile_file(mut self, prog: &Program) -> CResult<(CompiledFile, CompileWarnings)> {
         self.fns.push(FnCtx::new(FnKind::Main, ZStr::empty(), 1));
         if let Err(e) = self.compile_top_stmts(prog) {
             let e = self.with_warnings(e);
@@ -1203,7 +1202,7 @@ pub fn compile(
     src: &[u8],
     is_eval: bool,
     short_tags: bool,
-) -> CResult<(CompiledFile, Vec<(i64, String, u32)>)> {
+) -> CResult<(CompiledFile, CompileWarnings)> {
     let mut c = Compiler::new(env, filename);
     c.is_eval = is_eval;
     // Raised while the scanner decodes the literal, before any later

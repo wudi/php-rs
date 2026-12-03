@@ -48,6 +48,12 @@ pub fn cb_vm() -> Option<*mut std::ffi::c_void> {
 /// reference build's libxml 2.9 never did.
 pub struct Quiet;
 
+impl Default for Quiet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Quiet {
     pub fn new() -> Quiet {
         unsafe { ffi::php_xmlrw_quiet_errors(1) };

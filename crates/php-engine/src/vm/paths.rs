@@ -233,14 +233,11 @@ impl Vm<'_> {
                         Some(position) => position,
                         None => return ArrayFetch::Full,
                     },
-                    Some(key) => {
-                        let pos = match array.find_pos(&key) {
-                            Some(pos) => pos,
-                            None if create => array.lookup_or_insert(key, Zval::Null).0,
-                            None => return ArrayFetch::Missing(key),
-                        };
-                        pos
-                    }
+                    Some(key) => match array.find_pos(&key) {
+                        Some(pos) => pos,
+                        None if create => array.lookup_or_insert(key, Zval::Null).0,
+                        None => return ArrayFetch::Missing(key),
+                    },
                 };
                 let slot = Slot::Array(array.escaping_bucket_token(position));
                 ArrayFetch::Found(slot, pin.then(|| owner.clone()))
@@ -327,13 +324,13 @@ impl Vm<'_> {
                 Zval::Ref(r) => Loc::Ptr(reference_location(r, &mut keep)),
                 v => {
                     let p = temporary_location(v, &mut keep);
-                    Loc::Ptr(p.into())
+                    Loc::Ptr(p)
                 }
             },
             PathBase::This => match self.frames[fi].this.clone() {
                 Some(t) => {
                     let p = temporary_location(Zval::Obj(t), &mut keep);
-                    Loc::Ptr(p.into())
+                    Loc::Ptr(p)
                 }
                 None => {
                     self.plain_error("Using $this when not in object context");
@@ -546,11 +543,9 @@ impl Vm<'_> {
                 // (slow_index_convert_w's != 1 check)
                 let write_fetch = !matches!(mode, FetchMode::Unset | FetchMode::RwQuiet);
                 if write_fetch {
-                    {
-                        p.array_update(self, |a| {
-                            ArrayHandle::make_mut(a);
-                        })
-                    };
+                    p.array_update(self, |a| {
+                        ArrayHandle::make_mut(a);
+                    });
                 }
                 let slow = write_fetch
                     && k.as_ref().is_some_and(|k| {
@@ -578,13 +573,12 @@ impl Vm<'_> {
                     },
                     None => None,
                 };
-                if let Some(g) = guard {
-                    if p.array_read(self, |a| {
+                if let Some(g) = guard
+                    && p.array_read(self, |a| {
                         ArrayHandle::ptr_eq(a, &g) && ArrayHandle::strong_count(a) == 2
                     }) != Some(true)
-                    {
-                        return Loc::Stop;
-                    }
+                {
+                    return Loc::Stop;
                 }
                 let fetch = self.fetch_array_slot(&p, key, false, true);
                 match fetch {
@@ -778,14 +772,14 @@ impl Vm<'_> {
                     Zval::Ref(r) => {
                         let p = reference_location(r, &mut keep);
                         WLoc {
-                            loc: Loc::Ptr(p.into()),
+                            loc: Loc::Ptr(p),
                             keep,
                         }
                     }
                     v => {
                         let p = temporary_location(v, &mut keep);
                         WLoc {
-                            loc: Loc::Ptr(p.into()),
+                            loc: Loc::Ptr(p),
                             keep,
                         }
                     }
@@ -796,7 +790,7 @@ impl Vm<'_> {
                 Some(t) => {
                     let p = temporary_location(Zval::Obj(t), &mut keep);
                     WLoc {
-                        loc: Loc::Ptr(p.into()),
+                        loc: Loc::Ptr(p),
                         keep,
                     }
                 }
@@ -1079,10 +1073,10 @@ impl Vm<'_> {
             Operand::Path => {
                 self.ref_prop = None;
                 let w = self.resolve_path_for_ref_target(fi, FetchMode::RefAssign);
-                if let Some(info) = self.ref_prop.clone() {
-                    if !self.check_typed_ref_target(fi, &info, &r) {
-                        return;
-                    }
+                if let Some(info) = self.ref_prop.clone()
+                    && !self.check_typed_ref_target(fi, &info, &r)
+                {
+                    return;
                 }
                 match w.loc {
                     Loc::Ptr(p) => {
@@ -1092,30 +1086,27 @@ impl Vm<'_> {
                                 return;
                             }
                         }
-                        {
-                            p.read(self, |value| {
-                                if let Zval::Ref(old) = value
-                                    && let Some(info) = &self.ref_prop
-                                {
-                                    old.0
-                                        .sources
-                                        .borrow_mut()
-                                        .retain(|source| !PropInfoRef::ptr_eq(source, info));
-                                }
-                            })
-                        };
+                        p.read(self, |value| {
+                            if let Zval::Ref(old) = value
+                                && let Some(info) = &self.ref_prop
+                            {
+                                old.0
+                                    .sources
+                                    .borrow_mut()
+                                    .retain(|source| !PropInfoRef::ptr_eq(source, info));
+                            }
+                        });
                         let old = p.replace(self, Zval::Ref(r.clone()));
                         drop(old);
-                        if let Some(info) = &self.ref_prop {
-                            if !r
+                        if let Some(info) = &self.ref_prop
+                            && !r
                                 .0
                                 .sources
                                 .borrow()
                                 .iter()
                                 .any(|s| PropInfoRef::ptr_eq(s, info))
-                            {
-                                r.0.sources.borrow_mut().push(info.clone());
-                            }
+                        {
+                            r.0.sources.borrow_mut().push(info.clone());
                         }
                     }
                     _ => {
@@ -1204,7 +1195,7 @@ impl Vm<'_> {
                         // property as a source so writes are checked
                         self.ref_prop = Some(info);
                         WLoc {
-                            loc: Loc::Ptr(p.into()),
+                            loc: Loc::Ptr(p),
                             keep: vec![Keep::Cell(owner)],
                         }
                     }
@@ -1387,18 +1378,18 @@ impl Vm<'_> {
                     self.ref_prop.clone_from(&info);
                 }
                 // ZEND_FETCH_REF binds the property to the reference
-                if mode == FetchMode::Ref {
-                    if let (Loc::Ptr(p), Some(info)) = (&loc, info) {
-                        let r = p.make_ref(self);
-                        if !r
-                            .0
-                            .sources
-                            .borrow()
-                            .iter()
-                            .any(|s| PropInfoRef::ptr_eq(s, &info))
-                        {
-                            r.0.sources.borrow_mut().push(info.clone());
-                        }
+                if mode == FetchMode::Ref
+                    && let (Loc::Ptr(p), Some(info)) = (&loc, info)
+                {
+                    let r = p.make_ref(self);
+                    if !r
+                        .0
+                        .sources
+                        .borrow()
+                        .iter()
+                        .any(|s| PropInfoRef::ptr_eq(s, &info))
+                    {
+                        r.0.sources.borrow_mut().push(info.clone());
                     }
                 }
                 o.drop_borrow();
@@ -1588,7 +1579,7 @@ impl Vm<'_> {
             }
             return true;
         }
-        match self.coerce_prop_value_strict(&info, t, v, strict) {
+        match self.coerce_prop_value_strict(info, t, v, strict) {
             Some(nv) => {
                 r.set(nv);
                 if !r
@@ -1758,10 +1749,10 @@ impl Vm<'_> {
                 } else {
                     self.assign_dim_at(p, key, v, !matches!(op.result, Operand::Unused))
                 };
-                if let Some(r) = r {
-                    if self.exception.is_none() {
-                        self.set(fi, op.result, r);
-                    }
+                if let Some(r) = r
+                    && self.exception.is_none()
+                {
+                    self.set(fi, op.result, r);
                 }
                 return;
             }
@@ -1787,10 +1778,10 @@ impl Vm<'_> {
             self.assign_dim_at(p, key, v, !matches!(op.result, Operand::Unused))
         };
         drop(w.keep);
-        if let Some(r) = r {
-            if self.exception.is_none() {
-                self.set(fi, op.result, r);
-            }
+        if let Some(r) = r
+            && self.exception.is_none()
+        {
+            self.set(fi, op.result, r);
         }
     }
 
@@ -1819,11 +1810,9 @@ impl Vm<'_> {
                 // SEPARATE_ARRAY precedes the offset conversion. A slow
                 // conversion whose warning handler captured the array
                 // abandons the write (slow_index_convert_w's != 1 check).
-                {
-                    p.array_update(self, |array| {
-                        ArrayHandle::make_mut(array);
-                    })
-                };
+                p.array_update(self, |array| {
+                    ArrayHandle::make_mut(array);
+                });
                 let slow = key.as_ref().is_some_and(|k| {
                     matches!(
                         k.deref(),
@@ -1842,15 +1831,14 @@ impl Vm<'_> {
                     Some(k) => Some(self.dim_to_key(k, DimCtx::Write)?),
                     None => None,
                 };
-                if let Some(g) = guard {
-                    if {
+                if let Some(g) = guard
+                    && {
                         p.array_read(self, |array| {
                             ArrayHandle::ptr_eq(array, &g) && ArrayHandle::strong_count(array) == 2
                         })
                     } != Some(true)
-                    {
-                        return None;
-                    }
+                {
+                    return None;
                 }
                 // Zend dereferences a CV/TMP OP_DATA only after SEPARATE_ARRAY,
                 // so a reference to the container itself appends the very
@@ -2134,17 +2122,10 @@ impl Vm<'_> {
                     Zval::Undef | Zval::Null => "null".to_string(),
                     v => v.value_name(),
                 };
-                if compound {
-                    self.plain_error(format!(
-                        "Attempt to assign property \"{}\" on {t}",
-                        name.to_string_lossy()
-                    ));
-                } else {
-                    self.plain_error(format!(
-                        "Attempt to assign property \"{}\" on {t}",
-                        name.to_string_lossy()
-                    ));
-                }
+                self.plain_error(format!(
+                    "Attempt to assign property \"{}\" on {t}",
+                    name.to_string_lossy()
+                ));
                 return;
             }
         };
@@ -2671,12 +2652,10 @@ mod declared_location_tests {
         assert_eq!(crate::mem::usage_now(), charge);
         assert_eq!(object.refcount(), 2);
         assert_eq!(keep.capacity(), capacity);
-        {
-            slot.read(&vm, |value| {
-                assert!(matches!(value, Zval::Long(1)));
-                assert_eq!(object.refcount(), 2);
-            })
-        };
+        slot.read(&vm, |value| {
+            assert!(matches!(value, Zval::Long(1)));
+            assert_eq!(object.refcount(), 2);
+        });
         assert!(matches!(
             slot.replace(&mut vm, Zval::Long(2)).into_value(),
             Zval::Long(1)

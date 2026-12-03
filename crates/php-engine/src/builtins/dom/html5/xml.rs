@@ -580,13 +580,14 @@ fn serialize(
                             let uri = node::node_content_bytes(child);
                             default_declaration = Some(uri == namespace && uri != XML);
                             default_value = Some(uri);
-                        } else if attr_prefix.as_deref() == Some(b"xmlns") {
-                            if node_type(child) == XML_TEXT_NODE && node_next(child).is_null() {
-                                let uri = node::node_content_bytes(child);
-                                local_decls.insert(attr_name.to_vec(), uri.clone());
-                                if attr_name == prefix && uri == namespace {
-                                    explicit_element_binding = true;
-                                }
+                        } else if attr_prefix.as_deref() == Some(b"xmlns")
+                            && node_type(child) == XML_TEXT_NODE
+                            && node_next(child).is_null()
+                        {
+                            let uri = node::node_content_bytes(child);
+                            local_decls.insert(attr_name.to_vec(), uri.clone());
+                            if attr_name == prefix && uri == namespace {
+                                explicit_element_binding = true;
                             }
                         }
                     }

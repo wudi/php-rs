@@ -49,13 +49,9 @@ pub(super) fn append_formatted(ms: &mut magic_set, bytes: &[u8], len: c_int) -> 
     let len = len.max(0) as usize;
     let previous = { state::printed_len(ms) };
     if len > 1024 || previous + len > 1024 * 1024 {
-        {
-            state::clear_output(ms)
-        };
+        state::clear_output(ms);
         let message = format!("Output buffer space exceeded {len}+{previous}");
-        {
-            error(ms, 0, 0, message.as_bytes())
-        };
+        error(ms, 0, 0, message.as_bytes());
         return -1;
     }
     if !{ state::append_output(ms, &bytes[..len]) } {
@@ -77,15 +73,11 @@ pub(super) fn error(ms: &mut magic_set, errno: c_int, line: usize, bytes: &[u8])
     let existing =
         state::output(ms).is_some_and(|bytes| bytes.first().is_some_and(|&byte| byte != 0));
     if existing {
-        {
-            state::append_output(ms, b" ")
-        };
+        state::append_output(ms, b" ");
     }
     let previous = { state::printed_len(ms) };
     if bytes.len() <= 1024 && previous + bytes.len() <= 1024 * 1024 {
-        {
-            state::append_output(ms, bytes)
-        };
+        state::append_output(ms, bytes);
         if errno > 0 {
             let text = super::format_native::error_text(errno);
             {
@@ -103,9 +95,7 @@ pub(super) fn error(ms: &mut magic_set, errno: c_int, line: usize, bytes: &[u8])
             );
         }
     }
-    {
-        state::set_error(ms, errno)
-    };
+    state::set_error(ms, errno);
 }
 
 fn current_errno() -> c_int {
@@ -114,20 +104,16 @@ fn current_errno() -> c_int {
 
 pub(super) fn file_oomem(ms: &mut magic_set, len: usize) {
     let errno = current_errno();
-    {
-        error(
-            ms,
-            errno,
-            0,
-            format!("cannot allocate {len} bytes").as_bytes(),
-        )
-    };
+    error(
+        ms,
+        errno,
+        0,
+        format!("cannot allocate {len} bytes").as_bytes(),
+    );
 }
 
 pub(super) fn file_badread(ms: &mut magic_set) {
-    {
-        error(ms, current_errno(), 0, b"error reading")
-    };
+    error(ms, current_errno(), 0, b"error reading");
 }
 
 pub(super) fn file_separator(ms: &mut magic_set) -> c_int {

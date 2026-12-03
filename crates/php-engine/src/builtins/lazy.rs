@@ -215,10 +215,10 @@ pub fn make_lazy(
                 // flag it non-lazy before releasing the instance, so a
                 // destructor that reads/re-dumps the proxy sees a plain object
                 o.clear_flag(oflags::LAZY_UNINIT | oflags::LAZY_PROXY);
-                if let Some(i) = info(o) {
-                    if let Some(inst) = i.borrow_mut().instance.take() {
-                        drop(inst);
-                    }
+                if let Some(i) = info(o)
+                    && let Some(inst) = i.borrow_mut().instance.take()
+                {
+                    drop(inst);
                 }
                 del_info(o);
                 // `zend_lazy_object_del_info` releases the instance, whose

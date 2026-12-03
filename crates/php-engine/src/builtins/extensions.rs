@@ -56,7 +56,7 @@ const fn same_name(left: &[u8], right: &[u8]) -> bool {
     }
     let mut i = 0;
     while i < left.len() {
-        if left[i].to_ascii_lowercase() != right[i].to_ascii_lowercase() {
+        if !left[i].eq_ignore_ascii_case(&right[i]) {
             return false;
         }
         i += 1;
@@ -110,6 +110,8 @@ impl std::fmt::Display for RequestStartError {
 
 impl std::error::Error for RequestStartError {}
 
+type FallibleRequestStart = fn(&mut Vm) -> Result<(), String>;
+
 /// Immutable metadata and native handlers for one PHP extension.
 ///
 /// Request-owned state remains in `Vm::ext`; definitions contain no PHP values
@@ -130,7 +132,7 @@ pub struct ExtensionDefinition {
     install: Option<fn(&mut Vm)>,
     install_order: usize,
     request_start: Option<fn(&mut Vm)>,
-    fallible_start: Option<fn(&mut Vm) -> Result<(), String>>,
+    fallible_start: Option<FallibleRequestStart>,
     process_init: Option<crate::extension::ProcessInit>,
     request_shutdown: Option<fn(&mut Vm)>,
     post_shutdown: Option<fn(&mut Vm)>,
@@ -236,10 +238,7 @@ impl ExtensionDefinition {
     /// Startup may fail after partially initializing native state. Cleanup
     /// includes this attempted module, then its dependencies, in reverse order.
     /// Custom modules not yet attempted receive no shutdown/post-shutdown hook.
-    pub const fn with_fallible_request_start(
-        mut self,
-        start: fn(&mut Vm) -> Result<(), String>,
-    ) -> Self {
+    pub const fn with_fallible_request_start(mut self, start: FallibleRequestStart) -> Self {
         self.request_start = None;
         self.fallible_start = Some(start);
         self
@@ -748,12 +747,12 @@ impl ExtensionRegistry {
             }
             marks[index] = 1;
             for dependency in definitions[index].dependencies {
-                if dependency.kind != DependencyKind::Conflict {
-                    if let Some(next) = definitions.iter().position(|module| {
+                if dependency.kind != DependencyKind::Conflict
+                    && let Some(next) = definitions.iter().position(|module| {
                         same_name(module.name.as_bytes(), dependency.name.as_bytes())
-                    }) {
-                        visit(next, definitions, marks, order)?;
-                    }
+                    })
+                {
+                    visit(next, definitions, marks, order)?;
                 }
             }
             marks[index] = 2;
@@ -1359,6 +1358,8 @@ impl ExtensionRegistry {
         }
 
         let builtin_fns = std::mem::take(&mut vm.builtin_fns);
+        // ZStr caches its hash through a Cell; the key bytes never change.
+        #[allow(clippy::mutable_key_type)]
         let const_map = std::mem::take(&mut vm.constants);
         let const_order = std::mem::take(&mut vm.constant_order);
         let builtin_constants = std::rc::Rc::new(crate::vm::BuiltinConstants {
@@ -1552,9 +1553,11 @@ impl Drop for CachedStartupTemplate {
     }
 }
 
+type StartupTemplateEntry = ((Weak<()>, &'static str), std::rc::Rc<CachedStartupTemplate>);
+
 thread_local! {
     static STARTUP_TEMPLATES: std::cell::RefCell<
-        Vec<((Weak<()>, &'static str), std::rc::Rc<CachedStartupTemplate>)>,
+        Vec<StartupTemplateEntry>,
     > = const { std::cell::RefCell::new(Vec::new()) };
 }
 

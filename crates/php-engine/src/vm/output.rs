@@ -517,9 +517,7 @@ impl Vm<'_> {
             let _ = name;
             return Some(out);
         }
-        let Some(cb) = self.ob[level].callback.clone() else {
-            return None;
-        };
+        let cb = self.ob[level].callback.clone()?;
         if self.ob[level].disabled {
             return None;
         }

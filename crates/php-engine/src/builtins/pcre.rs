@@ -502,7 +502,7 @@ pub fn match_caseless(vm: &mut Vm, pattern: &[u8], subject: &[u8]) -> Option<boo
     }
     let md = unsafe { pcre2_match_data_create_from_pattern_8(re, std::ptr::null_mut()) };
     let ptr = if subject.is_empty() {
-        b"\0".as_ptr()
+        c"".as_ptr().cast()
     } else {
         subject.as_ptr()
     };
@@ -569,7 +569,7 @@ impl<'a> Matcher<'a> {
     }
     fn ptr(&self) -> *const u8 {
         if self.subject.is_empty() {
-            b"\0".as_ptr()
+            c"".as_ptr().cast()
         } else {
             self.subject.as_ptr()
         }
@@ -1357,10 +1357,10 @@ fn preg_replace_common(vm: &mut Vm, args: &mut CallArgs, is_filter: bool) -> Zva
                 };
                 let sv = vm.to_zstr(&value).unwrap_or_default();
                 drop(value);
-                if let Some(r) = replace_in_subject(vm, &regex, &replace, sv, limit, &mut rc) {
-                    if !is_filter || rc > old {
-                        out.set(k.clone(), Zval::Str(r));
-                    }
+                if let Some(r) = replace_in_subject(vm, &regex, &replace, sv, limit, &mut rc)
+                    && (!is_filter || rc > old)
+                {
+                    out.set(k.clone(), Zval::Str(r));
                 }
             }
             Zval::arr(out)
@@ -1374,7 +1374,7 @@ fn preg_replace_common(vm: &mut Vm, args: &mut CallArgs, is_filter: bool) -> Zva
         }
     };
     if args.len() > 4 {
-        set_ref(&(*args.at(4)), Zval::Long(rc as i64));
+        set_ref(&args.at(4), Zval::Long(rc as i64));
     }
     ret
 }
@@ -1468,7 +1468,7 @@ fn preg_replace_callback(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut rc = 0usize;
     let r = preg_replace_func_impl(vm, &regex, &call, &subject, limit, flags, &mut rc);
     if args.len() > 4 {
-        set_ref(&(*args.at(4)), Zval::Long(rc as i64));
+        set_ref(&args.at(4), Zval::Long(rc as i64));
     }
     r
 }
@@ -1517,7 +1517,7 @@ fn preg_replace_callback_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     }
     if args.len() > 3 {
-        set_ref(&(*args.at(3)), Zval::Long(rc as i64));
+        set_ref(&args.at(3), Zval::Long(rc as i64));
     }
     subject
 }
@@ -1720,16 +1720,12 @@ fn preg_grep(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     vm.current_function_name()
                 ));
             }
-            if !invert {
-                if let Some(value) = entry.query(|_, v| v.clone()) {
-                    out.set(k.clone(), value);
-                }
+            if !invert && let Some(value) = entry.query(|_, v| v.clone()) {
+                out.set(k.clone(), value);
             }
         } else if count == PCRE2_ERROR_NOMATCH {
-            if invert {
-                if let Some(value) = entry.query(|_, v| v.clone()) {
-                    out.set(k.clone(), value);
-                }
+            if invert && let Some(value) = entry.query(|_, v| v.clone()) {
+                out.set(k.clone(), value);
             }
         } else {
             handle_exec_error(vm, count);

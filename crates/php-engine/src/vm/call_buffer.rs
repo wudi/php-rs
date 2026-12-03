@@ -101,7 +101,7 @@ impl<T> FrameControlBuffer<T> {
             release,
         }
     }
-    fn from_values(&self, values: OwnedVec<T>) -> Self {
+    fn with_replaced_values(&self, values: OwnedVec<T>) -> Self {
         let mut result = Self::with_policy(self.acquire, self.release);
         result.replace_payload(values);
         result
@@ -177,7 +177,7 @@ impl<T: Clone> Clone for FrameControlBuffer<T> {
     fn clone(&self) -> Self {
         // Preallocate the exact outer payload before any child clone runs.
         // from_exact_iter ends its first-allocation marker before callbacks.
-        self.from_values(OwnedVec::from_exact_iter(self.iter().cloned()))
+        self.with_replaced_values(OwnedVec::from_exact_iter(self.iter().cloned()))
     }
 }
 impl<T> Deref for FrameControlBuffer<T> {

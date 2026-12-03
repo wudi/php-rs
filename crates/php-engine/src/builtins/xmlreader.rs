@@ -200,7 +200,7 @@ unsafe extern "C" fn io_read(ctx: *mut c_void, buffer: *mut c_char, len: c_int) 
     };
     match s.read_some(len as usize, vm) {
         Some(b) if !b.is_empty() => {
-            unsafe { ptr::copy_nonoverlapping(b.as_ptr(), buffer as *mut u8, b.len()) };
+            unsafe { ptr::copy_nonoverlapping(b.as_ptr(), buffer.cast::<u8>(), b.len()) };
             b.len() as c_int
         }
         Some(_) => 0,

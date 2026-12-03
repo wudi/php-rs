@@ -26,6 +26,10 @@ enum Frozen {
     Node(usize),
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Closure payloads share the graph allocation with other nodes"
+)]
 enum Node {
     Array(Vec<(SharedKey, Frozen)>, i64),
     Reference(Frozen),

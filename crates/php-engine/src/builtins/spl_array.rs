@@ -870,8 +870,7 @@ fn hash_key(vm: &mut Vm, o: &ZObj, v: &Zval, ctx: OffsetCtx) -> Option<Key> {
         Zval::Null => {
             vm.error(
                 crate::vm::E::DEPRECATED,
-                "Using null as an array offset is deprecated, use an empty string instead"
-                    .to_string(),
+                "Using null as an array offset is deprecated, use an empty string instead",
             );
             Key::Str(ZStr::new(Vec::new()))
         }
@@ -1368,7 +1367,7 @@ fn load_members(vm: &mut Vm, o: &ZObj, members: &ArrayHandle) {
             }
             k => (
                 k.clone(),
-                match &*k {
+                match k {
                     Key::Int(i) => i.to_string(),
                     _ => continue,
                 },
@@ -1507,10 +1506,7 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     );
     let flags_ok = matches!(flags, Some(Zval::Long(_)));
     let members_ok = matches!(members, Some(Zval::Arr(_)));
-    let iter_ok = match iter {
-        None | Some(Zval::Null) | Some(Zval::Str(_)) => true,
-        _ => false,
-    };
+    let iter_ok = matches!(iter, None | Some(Zval::Null) | Some(Zval::Str(_)));
     if !flags_ok || !members_ok || storage.is_none() || !iter_ok {
         vm.throw_error(
             "UnexpectedValueException",
@@ -1746,10 +1742,11 @@ fn get_children(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     };
     let flags = with_data(&o, |d| d.flags).unwrap_or(0);
     let ce = o.ce().clone();
-    if let Zval::Obj(child) = &v {
-        if flags & SPL_ARRAY_CHILD_ARRAYS_ONLY == 0 && child.ce().instance_of(&ce) {
-            return v.clone();
-        }
+    if let Zval::Obj(child) = &v
+        && flags & SPL_ARRAY_CHILD_ARRAYS_ONLY == 0
+        && child.ce().instance_of(&ce)
+    {
+        return v.clone();
     }
     // spl_instantiate_child_arg: new self(current, flags), constructor errors fatal
     let Some(iter) = vm.instantiate(&ce) else {

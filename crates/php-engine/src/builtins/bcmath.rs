@@ -49,7 +49,7 @@ impl Bc {
     }
     fn from_long(l: i64) -> Bc {
         Bc {
-            mag: (l.unsigned_abs() as u64).into(),
+            mag: l.unsigned_abs().into(),
             scale: 0,
             neg: l < 0,
         }
@@ -67,7 +67,7 @@ impl Bc {
     /// `bc_is_zero_for_scale`: zero when truncated to `scale` fraction digits.
     fn is_zero_for_scale(&self, scale: usize) -> bool {
         let s = scale.min(self.scale);
-        let m = (&self.mag).clone();
+        let m = self.mag.clone();
         m < BigInt::from(10u32).pow(if self.scale > s {
             (self.scale - s) as u32
         } else {
@@ -138,16 +138,14 @@ fn num2str(n: &Bc, scale: usize) -> Vec<u8> {
     let want = n_len + n.scale;
     let mut digits: Vec<u8> = Vec::with_capacity(want);
     if bytes.len() < want {
-        digits.extend(std::iter::repeat(b'0').take(want - bytes.len()));
+        digits.extend(std::iter::repeat_n(b'0', want - bytes.len()));
     }
     digits.extend_from_slice(&bytes[..bytes.len().min(want)]);
     out.extend_from_slice(&digits[..n_len]);
     if scale > 0 {
         out.push(b'.');
         out.extend_from_slice(&digits[n_len..n_len + min_scale]);
-        for _ in n.scale..scale {
-            out.push(b'0');
-        }
+        out.extend(std::iter::repeat_n(b'0', scale.saturating_sub(n.scale)));
     }
     out
 }
@@ -530,7 +528,7 @@ fn bc_round(a: &Bc, precision: i64, mode: i64) -> (Bc, usize) {
     let want = n_len + a.scale;
     let mut digits: Vec<u8> = Vec::new();
     if s.len() < want {
-        digits.extend(std::iter::repeat(b'0').take(want - s.len()));
+        digits.extend(std::iter::repeat_n(b'0', want - s.len()));
     }
     digits.extend_from_slice(s.as_bytes());
     let digit = |i: i64| -> u8 {
@@ -552,10 +550,8 @@ fn bc_round(a: &Bc, precision: i64, mode: i64) -> (Bc, usize) {
                     return (Bc::zero(0), 0);
                 }
             }
-            ROUND_FLOOR => {
-                if !neg {
-                    return (Bc::zero(0), 0);
-                }
+            ROUND_FLOOR if !neg => {
+                return (Bc::zero(0), 0);
             }
             _ => {}
         }
@@ -636,8 +632,8 @@ fn bc_round(a: &Bc, precision: i64, mode: i64) -> (Bc, usize) {
         // digits (bc_new_num zeroes the rest); up adds 1 at that place
         let keep = rounded_len.max(0) as usize;
         let mut m = BigInt::zero();
-        for i in 0..keep {
-            m = m * 10 + (digits[i] - b'0') as u32;
+        for &digit in &digits[..keep] {
+            m = m * 10 + (digit - b'0') as u32;
         }
         m *= BigInt::from(10u32).pow((n_len - keep) as u32);
         if up {
@@ -975,11 +971,11 @@ fn bccomp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(scale) = get_scale(vm, args, 2, 3) else {
         return Zval::Null;
     };
-    let Some(a) = str2num(&arg_str(&arg(args, 0)).as_bytes(), scale, false) else {
+    let Some(a) = str2num(arg_str(&arg(args, 0)).as_bytes(), scale, false) else {
         vm.arg_value_error(1, "is not well-formed");
         return Zval::Null;
     };
-    let Some(b) = str2num(&arg_str(&arg(args, 1)).as_bytes(), scale, false) else {
+    let Some(b) = str2num(arg_str(&arg(args, 1)).as_bytes(), scale, false) else {
         vm.arg_value_error(2, "is not well-formed");
         return Zval::Null;
     };
@@ -1006,7 +1002,7 @@ fn bcround(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         0
     };
-    if precision > I32_MAX || precision < i64::MIN + 1 {
+    if !(i64::MIN + 1..=I32_MAX).contains(&precision) {
         vm.arg_value_error(2, "must be between -9223372036854775808 and 2147483647");
         return Zval::Null;
     }
@@ -1150,7 +1146,7 @@ pub fn number_isset_property(_vm: &mut Vm, o: &ZObj, name: &ZStr, empty: bool) -
         b"value" => {
             let s = value_str(_vm, o);
             Some(if empty {
-                !(s.len() != 0 && s.as_bytes() != b"0")
+                !(!s.is_empty() && s.as_bytes() != b"0")
             } else {
                 true
             })
@@ -1859,7 +1855,7 @@ fn number_round(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         0
     };
-    if precision > I32_MAX || precision < i64::MIN + 1 {
+    if !(i64::MIN + 1..=I32_MAX).contains(&precision) {
         vm.arg_value_error(1, "must be between -9223372036854775808 and 2147483647");
         return Zval::Null;
     }

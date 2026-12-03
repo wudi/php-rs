@@ -125,8 +125,8 @@ pub(super) fn file_buffer(ms: &mut magic_set, file: Option<FileInfo<'_>>, input:
     let buffer = Buffer::new(file, input);
     let len = input.len();
     let encoding_max = {
-        (*ms).mode = buffer.mode();
-        (*ms).encoding_max
+        ms.mode = buffer.mode();
+        ms.encoding_max
     };
 
     let mut matched = 0;
@@ -158,18 +158,16 @@ pub(super) fn file_buffer(ms: &mut magic_set, file: Option<FileInfo<'_>>, input:
                 &mut result,
             )
         } {
-            {
-                rule_probe(
-                    ms,
-                    &buffer,
-                    input,
-                    flags,
-                    encoding_max,
-                    looks_text,
-                    &mut matched,
-                    &mut result,
-                )
-            };
+            rule_probe(
+                ms,
+                &buffer,
+                input,
+                flags,
+                encoding_max,
+                looks_text,
+                &mut matched,
+                &mut result,
+            );
         }
     }
     if matched == 0 {
@@ -183,6 +181,10 @@ pub(super) fn file_buffer(ms: &mut magic_set, file: Option<FileInfo<'_>>, input:
     if result != 0 { result } else { matched }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The libmagic port keeps rule inputs and evaluation state explicit"
+)]
 fn probe(
     ms: &mut magic_set,
     buffer: &Buffer<'_>,
@@ -242,6 +244,10 @@ fn stop_after_match(ms: &mut magic_set, flags: c_int, result: &mut c_int) -> boo
     false
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The libmagic port keeps rule inputs and evaluation state explicit"
+)]
 fn rule_probe(
     ms: &mut magic_set,
     buffer: &Buffer<'_>,

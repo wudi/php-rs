@@ -216,7 +216,7 @@ fn put(target: &mut Ns, name: Vec<u8>, cb: Zval) {
 /// `php_dom_xpath_callbacks_delayed_lib_registration`: the transform context
 /// only learns the names when the transform starts.
 #[cfg(feature = "ext-xsl")]
-pub fn delayed_lib_registration(
+pub(crate) fn delayed_lib_registration(
     ctxt: crate::builtins::xsl::ffi::xsltTransformContextPtr,
     cbs: &Callbacks,
 ) {
@@ -238,6 +238,10 @@ pub fn delayed_lib_registration(
 
 /// `xsl_ext_function_php` for `php:functionString` (0) and `php:function` (1),
 /// `php_dom_xpath_callbacks_call_custom_ns` for a registered namespace (2).
+///
+/// # Safety
+/// `ctxt` and its Rust callback state must belong to a live transform.
+/// `nargs` must describe its active XPath argument stack, and `mode` must be 0–2.
 #[cfg(feature = "ext-xsl")]
 pub unsafe extern "C" fn trampoline(ctxt: *mut c_void, nargs: c_int, mode: c_int) {
     // SAFETY: libxslt calls this with the live transform context. Its
@@ -246,6 +250,9 @@ pub unsafe extern "C" fn trampoline(ctxt: *mut c_void, nargs: c_int, mode: c_int
     unsafe { dispatch_native(data, ctxt, nargs, mode) };
 }
 
+/// # Safety
+/// `fragment` must be readable for `length` bytes, and `data` must point to the
+/// live `Transform` that owns this error callback.
 #[cfg(feature = "ext-xsl")]
 pub unsafe extern "C" fn xsl_error_fragment(
     fragment: *const std::ffi::c_char,
@@ -279,14 +286,23 @@ pub unsafe extern "C" fn xsl_error_fragment(
     }
 }
 
+/// # Safety
+/// `ctxt` must be the active libxml2 callback context with live Rust userdata.
+/// `nargs` must be the number of arguments on the evaluator's stack.
 pub unsafe extern "C" fn xpath_string(ctxt: *mut c_void, nargs: c_int) {
     xpath_trampoline(ctxt, nargs, 0);
 }
 
+/// # Safety
+/// `ctxt` must be the active libxml2 callback context with live Rust userdata.
+/// `nargs` must be the number of arguments on the evaluator's stack.
 pub unsafe extern "C" fn xpath_object(ctxt: *mut c_void, nargs: c_int) {
     xpath_trampoline(ctxt, nargs, 1);
 }
 
+/// # Safety
+/// `ctxt` must be the active libxml2 callback context with live Rust userdata.
+/// `nargs` must be the number of arguments on the evaluator's stack.
 pub unsafe extern "C" fn xpath_custom(ctxt: *mut c_void, nargs: c_int) {
     xpath_trampoline(ctxt, nargs, 2);
 }
@@ -543,7 +559,8 @@ fn fetch_args(
             XPATH_NUMBER => Zval::Double(unsafe { ffi::php_dom_shim_xpath_number(obj) }),
             XPATH_NODESET if to_string => {
                 let s = unsafe { domffi::xmlXPathCastToString(obj) };
-                let v = if s.is_null() {
+
+                if s.is_null() {
                     Zval::Str(ZStr::empty())
                 } else {
                     let bytes = unsafe { std::ffi::CStr::from_ptr(s as *const _) }
@@ -551,8 +568,7 @@ fn fetch_args(
                         .to_vec();
                     unsafe { ffi::php_dom_shim_free(s as *mut c_void) };
                     Zval::Str(ZStr::from_slice(&bytes))
-                };
-                v
+                }
             }
             XPATH_NODESET => {
                 let n = unsafe { ffi::php_dom_shim_xpath_nodeset_count(obj) };
@@ -567,7 +583,8 @@ fn fetch_args(
             }
             _ => {
                 let s = unsafe { domffi::xmlXPathCastToString(obj) };
-                let v = if s.is_null() {
+
+                if s.is_null() {
                     Zval::Str(ZStr::empty())
                 } else {
                     let bytes = unsafe { std::ffi::CStr::from_ptr(s as *const _) }
@@ -575,8 +592,7 @@ fn fetch_args(
                         .to_vec();
                     unsafe { ffi::php_dom_shim_free(s as *mut c_void) };
                     Zval::Str(ZStr::from_slice(&bytes))
-                };
-                v
+                }
             }
         };
         unsafe { domffi::xmlXPathFreeObject(obj) };

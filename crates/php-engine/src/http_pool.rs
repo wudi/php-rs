@@ -162,16 +162,15 @@ impl ConnStream {
     }
 
     fn is_probably_alive(&self) -> bool {
+        #[cfg(not(feature = "native-openssl"))]
+        let ConnStream::Plain(tcp) = self;
+        #[cfg(feature = "native-openssl")]
         let tcp = match self {
             ConnStream::Plain(s) => s,
-            #[cfg(feature = "native-openssl")]
             ConnStream::Tls(tls) => &tls.get_ref().0,
         };
         let mut peek = [0u8; 1];
-        match tcp.try_read(&mut peek) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
-            _ => false,
-        }
+        matches!(tcp.try_read(&mut peek), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
     }
 }
 
@@ -1013,7 +1012,7 @@ fn require_pool(vm: &mut Vm) -> Option<Arc<HttpPool>> {
         None => {
             vm.throw_error(
                 "RuntimeException",
-                "Async HTTP client pool is not enabled for this VM".to_string(),
+                "Async HTTP client pool is not enabled for this VM",
             );
             None
         }

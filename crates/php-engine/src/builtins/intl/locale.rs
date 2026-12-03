@@ -124,12 +124,11 @@ fn language_subtag(locale: &[u8]) -> Option<Vec<u8>> {
     if has_prefix {
         language[1] = b'-';
     }
-    if len == 3 {
-        if let Ok(index) =
+    if len == 3
+        && let Ok(index) =
             LANGUAGE_ALIASES.binary_search_by_key(&language.as_slice(), |&(id, _)| id)
-        {
-            return Some(LANGUAGE_ALIASES[index].1.to_vec());
-        }
+    {
+        return Some(LANGUAGE_ALIASES[index].1.to_vec());
     }
     Some(language)
 }
@@ -492,7 +491,7 @@ fn get_disp_value(vm: &mut Vm, a: &mut CallArgs, tag: &str) -> Zval {
     let cml = icu::cstring(&mod_loc);
     let cdl = icu::cstring(&disp_loc);
     let mut status: icu::UErrorCode = U_ZERO_ERROR;
-    let mut buf: Vec<u16> = Vec::new();
+    let mut buf: Vec<u16> = vec![0; 512];
     loop {
         buf.resize(512.max(buf.len()), 0);
         let cap = buf.len() as i32;
@@ -1034,8 +1033,11 @@ fn add_array_entry(out: &mut ZArray, loc: &[u8], key: &str) {
     };
     if key == LOC_PRIVATE_TAG || key == LOC_VARIANT_TAG {
         if let Some(v) = value {
-            let mut cnt = 0;
-            for tok in v.split(|&c| is_separator(c)).filter(|tok| !tok.is_empty()) {
+            for (cnt, tok) in v
+                .split(|&c| is_separator(c))
+                .filter(|tok| !tok.is_empty())
+                .enumerate()
+            {
                 if cnt > 0 && tok.len() <= 1 {
                     break;
                 }
@@ -1043,7 +1045,6 @@ fn add_array_entry(out: &mut ZArray, loc: &[u8], key: &str) {
                     Key::from_bytes(format!("{key}{cnt}").as_bytes()),
                     Zval::Str(ZStr::new(tok.to_vec())),
                 );
-                cnt += 1;
             }
         }
     } else if let Some(v) = value {

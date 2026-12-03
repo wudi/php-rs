@@ -161,22 +161,17 @@ fn dom_call(source: &str, quote: usize, delimiter: u8) -> Option<bool> {
     if delimiter == b'`' {
         return None;
     }
-    let Some(call) = source[..quote]
+    let call = source[..quote]
         .trim_end()
         .strip_suffix('(')
-        .map(str::trim_end)
-    else {
-        return None;
-    };
-    let Some((receiver, selector)) = [
+        .map(str::trim_end)?;
+    let (receiver, selector) = [
         ("document.getElementById", false),
         ("document.querySelector", true),
         ("document.querySelectorAll", true),
     ]
     .into_iter()
-    .find_map(|(method, selector)| call.strip_suffix(method).map(|prefix| (prefix, selector))) else {
-        return None;
-    };
+    .find_map(|(method, selector)| call.strip_suffix(method).map(|prefix| (prefix, selector)))?;
     if receiver.trim_end().ends_with('.')
         || receiver.ends_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$'))
     {

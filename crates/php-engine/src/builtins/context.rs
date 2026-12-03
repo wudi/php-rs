@@ -19,6 +19,10 @@ use crate::zval::{ZStr, Zval};
 /// `user_space_stream_notifier` (streamsfuncs.c:843) as the callback. No
 /// notifier means no call at all, so a context without `notification` costs
 /// nothing.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "These parameters mirror the PHP stream notification callback"
+)]
 pub fn notify(
     vm: &mut Vm,
     ctx: &Option<Zval>,
@@ -549,10 +553,7 @@ fn stream_context_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 );
                 return Zval::Bool(false);
             }
-            if !parse_options(vm, &c, &w) {
-                return Zval::Bool(false);
-            }
-            Zval::Bool(true)
+            Zval::Bool(parse_options(vm, &c, &w))
         }
         None => {
             let wrapper = vm.zval_to_bytes_silent(&w);
@@ -584,10 +585,7 @@ fn stream_context_set_options(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(c) = decode(vm, &v) else {
         return Zval::Bool(false);
     };
-    if !parse_options(vm, &c, &o) {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(parse_options(vm, &c, &o))
 }
 
 fn stream_context_set_params(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -596,10 +594,7 @@ fn stream_context_set_params(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(c) = decode(vm, &v) else {
         return Zval::Bool(false);
     };
-    if !parse_params(vm, &c, &p) {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(parse_params(vm, &c, &p))
 }
 
 fn stream_context_get_default(vm: &mut Vm, args: &mut CallArgs) -> Zval {

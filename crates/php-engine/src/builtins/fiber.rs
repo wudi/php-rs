@@ -96,10 +96,11 @@ impl Drop for FiberData {
     fn drop(&mut self) {
         // A coroutine still suspended here (process teardown) would be
         // force-unwound through VM code; leak its stack instead.
-        if let Some(co) = self.co.take() {
-            if co.stack.started() && !co.stack.done() {
-                std::mem::forget(co);
-            }
+        if let Some(co) = self.co.take()
+            && co.stack.started()
+            && !co.stack.done()
+        {
+            std::mem::forget(co);
         }
     }
 }
@@ -185,17 +186,16 @@ fn construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // `call.closure` would be a second one, and `get_gc` reports only the
     // callable, so an unstarted fiber in a cycle would stay black
     // (`gc-cycle-callback`). The clone is taken again in `start`.
-    if let Zval::Obj(cb_obj) = &cb {
-        if call
+    if let Zval::Obj(cb_obj) = &cb
+        && call
             .closure
             .as_ref()
             .is_some_and(|c| ZObj::ptr_eq(c, cb_obj))
-        {
-            // A read-clone: the callable zval still owns the closure, so
-            // releasing this one must not buffer a GC root.
-            if let Some(c) = call.closure.take() {
-                c.drop_borrow();
-            }
+    {
+        // A read-clone: the callable zval still owns the closure, so
+        // releasing this one must not buffer a GC root.
+        if let Some(c) = call.closure.take() {
+            c.drop_borrow();
         }
     }
     with_fiber(&o, |f| {
@@ -233,13 +233,13 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
     })
     .unwrap_or_default();
     vm.frames.extend_owned(saved);
-    if let Some(f) = vm.frames.get_mut(1) {
-        if f.flags & fflags::FIBER_ENTRY != 0 {
-            if linked {
-                f.flags &= !fflags::FIBER_UNLINKED;
-            } else {
-                f.flags |= fflags::FIBER_UNLINKED;
-            }
+    if let Some(f) = vm.frames.get_mut(1)
+        && f.flags & fflags::FIBER_ENTRY != 0
+    {
+        if linked {
+            f.flags &= !fflags::FIBER_UNLINKED;
+        } else {
+            f.flags |= fflags::FIBER_UNLINKED;
         }
     }
     vm.ext.fiber_chain.push(o.clone());
@@ -254,10 +254,10 @@ fn switch_into_ex(vm: &mut Vm, o: &ZObj, input: Transfer, linked: bool) -> Zval 
     // restore the one saved when the fiber suspended, like
     // zend_fiber_restore_vm_state (zend_fibers.c:152).
     let saved_limit = vm.stack_limit;
-    if let Some(lim) = with_fiber(o, |f| f.stack_limit) {
-        if lim != 0 {
-            vm.stack_limit = lim;
-        }
+    if let Some(lim) = with_fiber(o, |f| f.stack_limit)
+        && lim != 0
+    {
+        vm.stack_limit = lim;
     }
     debug_assert!(!co.stack.done());
     let r = catch_unwind(AssertUnwindSafe(|| {
@@ -463,16 +463,16 @@ fn start_with(vm: &mut Vm, o: &ZObj, call: Call, args: ArgumentValues, gc_dtor: 
             }
         },
     );
-    with_fiber(&o, |f| f.co = Some(NativeFiber { stack, recovery }));
+    with_fiber(o, |f| f.co = Some(NativeFiber { stack, recovery }));
     o.set_flag(oflags::NATIVE_DTOR);
     // The fiber's frames live on its own stack, outside every GC-visible
     // zval, so the fiber itself must be a possible root: it is the only
     // holder its suspended frames can reach (zend_fiber_object_gc). From here
     // on it can reference itself (`$f = Fiber::getCurrent()`).
-    crate::vm::gc::possible_root(&o.rc());
+    crate::vm::gc::possible_root(o.rc());
     switch_into(
         vm,
-        &o,
+        o,
         Transfer {
             value: Zval::Null,
             error: false,
@@ -534,11 +534,11 @@ fn gc_dtor_run(vm: &mut Vm, yielder: &FiberYielder) {
         );
         // `fiber->flags & ZEND_FIBER_FLAG_DESTROYED`: shutdown is unwinding
         // the collector's fiber; forget it and return
-        if let Some(me) = GC_DTOR_FIBER.with(|f| f.borrow().clone()) {
-            if with_fiber(&me, |f| f.destroyed).unwrap_or(false) {
-                GC_DTOR_FIBER.with(|f| *f.borrow_mut() = None);
-                return;
-            }
+        if let Some(me) = GC_DTOR_FIBER.with(|f| f.borrow().clone())
+            && with_fiber(&me, |f| f.destroyed).unwrap_or(false)
+        {
+            GC_DTOR_FIBER.with(|f| *f.borrow_mut() = None);
+            return;
         }
     }
 }
@@ -907,10 +907,10 @@ pub fn gc_values(d: &FiberData, f: &mut dyn FnMut(&Zval, Option<&ZObj>)) {
     // the callable resolves to the caller's $this, which the fiber holds until
     // the call is released. Report it so a fiber stored on that object is a
     // collectable cycle (zend_fiber_get_gc_callable).
-    if let Some(c) = &d.call {
-        if let Some(t) = &c.this {
-            f(&Zval::Null, Some(t));
-        }
+    if let Some(c) = &d.call
+        && let Some(t) = &c.this
+    {
+        f(&Zval::Null, Some(t));
     }
     let frames = d.saved_frames.iter().chain(d.caller_frames.iter());
     for fr in frames {

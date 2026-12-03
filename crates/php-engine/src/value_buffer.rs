@@ -17,6 +17,7 @@ const MAX_CACHED_SLOTS: usize = 512;
 const FIRST_ARGUMENT_CAPACITY: usize = 4;
 thread_local! {
     // Every cached descriptor is empty: no PHP values, capacity or live lease.
+    #[allow(clippy::vec_box, reason = "Cache the Box allocations for reuse by subsequent calls")]
     static DESCRIPTORS: RefCell<Vec<Box<ArgumentValues>>> = const { RefCell::new(Vec::new()) };
     static CACHE_INITIALIZED: Cell<bool> = const { Cell::new(false) };
     // Exact slots for small capacities, and a bounded direct-mapped cache

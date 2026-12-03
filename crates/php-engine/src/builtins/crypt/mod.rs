@@ -134,7 +134,7 @@ fn sha2_crypt(
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
             salt = &num[end + 1..];
-            if srounds < ROUNDS_MIN || srounds > ROUNDS_MAX {
+            if !(ROUNDS_MIN..=ROUNDS_MAX).contains(&srounds) {
                 return None;
             }
             rounds = srounds as usize;
@@ -528,8 +528,8 @@ fn bf_crypt(key: &[u8], setting: &[u8]) -> Option<Vec<u8>> {
     }
 
     for _ in 0..count {
-        for i in 0..18 {
-            ctx.p[i] ^= expanded[i];
+        for (word, key) in ctx.p.iter_mut().zip(expanded) {
+            *word ^= key;
         }
         ctx.body();
         for i in 0..16 {
@@ -734,10 +734,10 @@ fn build_masks() -> DesTables {
     };
     // `u_sbox` inverts the bit order of each S-box entry
     let mut u_sbox = [[0u8; 64]; 8];
-    for i in 0..8 {
-        for j in 0..64 {
+    for (inverted, original) in u_sbox.iter_mut().zip(DES_SBOX) {
+        for (j, entry) in inverted.iter_mut().enumerate() {
             let b = (j & 0x20) | ((j & 1) << 4) | ((j >> 1) & 0xf);
-            u_sbox[i][j] = DES_SBOX[i][b];
+            *entry = original[b];
         }
     }
     for b in 0..4 {
@@ -764,9 +764,9 @@ fn build_masks() -> DesTables {
     let bits8: [u32; 8] = [0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01];
     for k in 0..8 {
         for i in 0..256usize {
-            for j in 0..8 {
+            for (j, bit) in bits8.iter().enumerate() {
                 let inbit = 8 * k + j;
-                if i as u32 & bits8[j] != 0 {
+                if i as u32 & bit != 0 {
                     let obit = init_perm[inbit] as usize;
                     if obit < 32 {
                         t.ip_l[k][i] |= DES_BITS32[obit];
@@ -824,15 +824,15 @@ fn build_masks() -> DesTables {
     for (i, &p) in DES_P.iter().enumerate() {
         un_pbox[p as usize - 1] = i;
     }
-    for b in 0..4 {
-        for i in 0..256usize {
+    for (b, table) in t.psbox.iter_mut().enumerate() {
+        for (i, entry) in table.iter_mut().enumerate() {
             let mut p = 0u32;
-            for j in 0..8 {
-                if i as u32 & bits8[j] != 0 {
+            for (j, bit) in bits8.iter().enumerate() {
+                if i as u32 & bit != 0 {
                     p |= DES_BITS32[un_pbox[8 * b + j]];
                 }
             }
-            t.psbox[b][i] = p;
+            *entry = p;
         }
     }
     t
@@ -954,24 +954,24 @@ fn des_crypt(key: &[u8], setting: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         let mut c = 0u32;
-        for i in 1..5 {
-            let v = des_ascii_to_bin(setting[i]);
-            if ITOA64[v as usize] != setting[i] {
+        for (i, &digit) in setting[1..5].iter().enumerate() {
+            let v = des_ascii_to_bin(digit);
+            if ITOA64[v as usize] != digit {
                 return None;
             }
-            c |= (v as u32) << ((i - 1) * 6);
+            c |= (v as u32) << (i * 6);
         }
         if c == 0 {
             return None;
         }
         count = c;
         let mut s = 0u32;
-        for i in 5..9 {
-            let v = des_ascii_to_bin(setting[i]);
-            if ITOA64[v as usize] != setting[i] {
+        for (i, &digit) in setting[5..9].iter().enumerate() {
+            let v = des_ascii_to_bin(digit);
+            if ITOA64[v as usize] != digit {
                 return None;
             }
-            s |= (v as u32) << ((i - 5) * 6);
+            s |= (v as u32) << (i * 6);
         }
         salt = s;
         // `key` has already advanced past the 8 bytes folded into keybuf
@@ -1028,10 +1028,10 @@ pub(crate) fn crypt_dispatch(pw: &[u8], salt: &[u8]) -> Option<Vec<u8>> {
     if salt.starts_with(b"*0") || salt.starts_with(b"*1") {
         None
     } else if salt.starts_with(b"$1$") {
-        Some(md5_crypt(&pw, salt))
+        Some(md5_crypt(pw, salt))
     } else if salt.starts_with(b"$6$") {
         sha2_crypt(
-            &pw,
+            pw,
             salt,
             b"$6$",
             64,
@@ -1041,7 +1041,7 @@ pub(crate) fn crypt_dispatch(pw: &[u8], salt: &[u8]) -> Option<Vec<u8>> {
         )
     } else if salt.starts_with(b"$5$") {
         sha2_crypt(
-            &pw,
+            pw,
             salt,
             b"$5$",
             32,
@@ -1055,12 +1055,12 @@ pub(crate) fn crypt_dispatch(pw: &[u8], salt: &[u8]) -> Option<Vec<u8>> {
         && salt[3] == b'$'
         && salt[2] != 0
     {
-        bf_crypt(&pw, salt)
+        bf_crypt(pw, salt)
     } else if !salt.is_empty()
         && (salt[0] == b'_'
             || (salt.len() >= 2 && is_valid_des_salt(salt[0]) && is_valid_des_salt(salt[1])))
     {
-        des_crypt(&pw, salt)
+        des_crypt(pw, salt)
     } else {
         None
     }
@@ -1078,7 +1078,7 @@ fn crypt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     // Zend pads the salt with '$' to PHP_MAX_SALT_LEN before dispatching
     let n = salt_in.len().min(MAX_SALT_LEN);
-    let mut salt = vec![b'$'; MAX_SALT_LEN];
+    let mut salt = [b'$'; MAX_SALT_LEN];
     salt[..n].copy_from_slice(&salt_in[..n]);
     let salt = &salt[..n];
 
@@ -1104,7 +1104,7 @@ mod tests {
 
     fn run(pw: &[u8], salt: &[u8]) -> String {
         let n = salt.len().min(MAX_SALT_LEN);
-        let mut s = vec![b'$'; MAX_SALT_LEN];
+        let mut s = [b'$'; MAX_SALT_LEN];
         s[..n].copy_from_slice(&salt[..n]);
         let salt = &s[..n];
         let out = if salt.starts_with(b"$1$") {
@@ -1184,7 +1184,7 @@ mod tests {
                 c.extend_from_slice(pw);
             }
             final_ = md5_digest(&c);
-            if k < 3 || k > 997 {
+            if !(3..=997).contains(&k) {
                 eprintln!("iter {} {}", k, hex(&final_));
             }
         }

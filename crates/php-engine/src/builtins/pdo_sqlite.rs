@@ -102,7 +102,9 @@ pub struct SqliteDb {
     /// `pdo_sqlite_error_info`
     err: RefCell<(i64, Vec<u8>)>,
     txn_mode: Cell<i64>,
+    #[allow(clippy::vec_box, reason = "SQLite retains the callback address")]
     funcs: RefCell<Vec<Box<FuncCb>>>,
+    #[allow(clippy::vec_box, reason = "SQLite retains the collation address")]
     collations: RefCell<Vec<Box<CollCb>>>,
     authorizer: RefCell<Option<Zval>>,
     owner: RefCell<Weak<Db>>,
@@ -344,7 +346,7 @@ pub fn open(
         ffi::sqlite3_set_authorizer(
             handle,
             Some(authorizer_cb),
-            Rc::as_ptr(&sh) as *const SqliteDb as *mut c_void,
+            Rc::as_ptr(&sh).cast_mut().cast(),
         );
     }
     let timeout = opt_lval(options, pdo::attr::TIMEOUT, 60);
@@ -588,16 +590,8 @@ fn long_attr(vm: &mut Vm, v: &Zval) -> Option<i64> {
     match v.deref() {
         Zval::Long(l) => Some(l),
         Zval::Bool(b) => Some(b as i64),
-        Zval::Str(s) => {
-            if crate::vm::ops::is_numeric_str(s.as_bytes(), false).is_some() {
-                Some(to_long(&v.deref()))
-            } else {
-                vm.type_error(format!(
-                    "Attribute value must be of type int for selected attribute, {} given",
-                    v.deref().value_name()
-                ));
-                None
-            }
+        Zval::Str(s) if crate::vm::ops::is_numeric_str(s.as_bytes(), false).is_some() => {
+            Some(to_long(&v.deref()))
         }
         _ => {
             vm.type_error(format!(
@@ -765,7 +759,7 @@ impl SqliteStmt {
                         Zval::Str(ZStr::empty())
                     } else {
                         Zval::Str(ZStr::new(
-                            std::slice::from_raw_parts(p as *const u8, n as usize).to_vec(),
+                            std::slice::from_raw_parts(p.cast::<u8>(), n as usize).to_vec(),
                         ))
                     }
                 }
@@ -776,7 +770,7 @@ impl SqliteStmt {
                         Zval::Str(ZStr::empty())
                     } else {
                         Zval::Str(ZStr::new(
-                            std::slice::from_raw_parts(p as *const u8, n as usize).to_vec(),
+                            std::slice::from_raw_parts(p, n as usize).to_vec(),
                         ))
                     }
                 }
@@ -1006,9 +1000,7 @@ unsafe fn value_to_zval(v: *mut ffi::sqlite3_value) -> Zval {
                 if p.is_null() {
                     Zval::Str(ZStr::empty())
                 } else {
-                    Zval::Str(ZStr::new(
-                        std::slice::from_raw_parts(p as *const u8, n).to_vec(),
-                    ))
+                    Zval::Str(ZStr::new(std::slice::from_raw_parts(p, n).to_vec()))
                 }
             }
         }

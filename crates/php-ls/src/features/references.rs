@@ -1042,7 +1042,7 @@ fn highlights(server: &Server, path: &Path, target: &Target) -> Vec<DocumentHigh
             (server.range(path, hit.span.start, hit.span.end), kind)
         })
         .collect();
-    entries.sort_by(|a, b| range_key(&a.0).cmp(&range_key(&b.0)));
+    entries.sort_by_key(|a| range_key(&a.0));
     entries.dedup_by(|a, b| a.0 == b.0);
     entries
         .into_iter()

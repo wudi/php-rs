@@ -133,10 +133,10 @@ fn data_url_decode(path: &[u8]) -> Result<Vec<u8>, String> {
             .map(|&c| b64(c))
             .collect();
         let pad = data.iter().rev().take_while(|&&c| c == b'=').count().min(2);
-        if vals.len() % 4 != 0 || pad as usize > vals.len() % 4.max(1) {
-            if data.iter().any(|&c| c != b'=' && b64(c) == 255) || data.ends_with(b"===") {
-                return Err("rfc2397: unable to decode".into());
-            }
+        if (!vals.len().is_multiple_of(4) || pad > vals.len() % 4)
+            && (data.iter().any(|&c| c != b'=' && b64(c) == 255) || data.ends_with(b"==="))
+        {
+            return Err("rfc2397: unable to decode".into());
         }
         let mut i = 0;
         while i + 4 <= vals.len() {
@@ -253,11 +253,11 @@ fn fopen(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
             attach_user_res(&z);
             // filter->chain->stream: the resource a filter's $this->stream sees
-            if let Zval::Resource(r) = &z {
-                if let ResourceKind::Stream(s) = &mut *r.kind.borrow_mut() {
-                    for f in s.read_filters.iter().chain(s.write_filters.iter()) {
-                        f.borrow_mut().stream = Some(Rc::downgrade(r));
-                    }
+            if let Zval::Resource(r) = &z
+                && let ResourceKind::Stream(s) = &mut *r.kind.borrow_mut()
+            {
+                for f in s.read_filters.iter().chain(s.write_filters.iter()) {
+                    f.borrow_mut().stream = Some(Rc::downgrade(r));
                 }
             }
             z
@@ -721,6 +721,10 @@ pub(crate) fn open_read(
 /// `open_read`, but a user filter needs `$this->stream`: Zend's stream carries
 /// `stream->res` from allocation, so even an internal read hands the filter a
 /// live resource. The caller owns it and closes it like `php_stream_close`.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The plain stream path owns its stream directly"
+)]
 pub(crate) enum OpenedRead {
     Plain(Stream),
     WithResource(std::rc::Rc<crate::resource::Resource>),
@@ -808,6 +812,10 @@ pub(crate) fn burn_stream_id(vm: &mut Vm, s: &Stream) {
 /// under the wrapper machinery with STREAM_MUST_SEEK|STREAM_WILL_CAST, cast it
 /// to a descriptor and hand that to `gzdopen`.
 #[cfg(feature = "ext-zlib")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The function mirrors the PHP stream wrapper arguments"
+)]
 pub(crate) fn open_gz(
     vm: &mut Vm,
     path: &[u8],
@@ -860,13 +868,9 @@ pub(crate) fn open_gz(
             }
             // a network stream reads to the end into an unlinked temp file
             StreamData::Net(_) => {
-                let Some(mut tmp) = crate::resource::tempfile_in() else {
-                    return None;
-                };
+                let mut tmp = crate::resource::tempfile_in()?;
                 loop {
-                    let Some(chunk) = s.read_some(8192, vm) else {
-                        return None;
-                    };
+                    let chunk = s.read_some(8192, vm)?;
                     if chunk.is_empty() {
                         break;
                     }
@@ -1649,10 +1653,10 @@ pub fn open_user_dir(vm: &mut Vm, path: &[u8], class: &ZStr, fname: &str) -> Zva
 /// that closes it can be refused (PHP_STREAM_FLAG_NO_FCLOSE).
 fn attach_user_res(z: &Zval) {
     let Zval::Resource(r) = z else { return };
-    if let ResourceKind::Stream(s) = &mut *r.kind.borrow_mut() {
-        if let StreamData::User(us) = &mut s.data {
-            us.res = std::rc::Rc::downgrade(r);
-        }
+    if let ResourceKind::Stream(s) = &mut *r.kind.borrow_mut()
+        && let StreamData::User(us) = &mut s.data
+    {
+        us.res = std::rc::Rc::downgrade(r);
     }
 }
 
@@ -1811,6 +1815,10 @@ fn memory_mode(mode: &[u8]) -> &'static [u8] {
 
 /// php:// sub-wrappers (ext/standard/php_fopen_wrapper.c:158).
 /// `lower`/`orig` are the URL part after `php://` (lowercased / original).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The function mirrors the PHP stream wrapper arguments"
+)]
 fn open_php(
     vm: &mut Vm,
     path: &[u8],
@@ -2346,10 +2354,10 @@ pub(crate) fn fwrite(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 pub(crate) fn feof(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     // inside a filter callback the stream is borrowed by the running read
-    if let Zval::Resource(r) = &v {
-        if r.kind.try_borrow().is_err() {
-            return Zval::Bool(r.nested_eof.get());
-        }
+    if let Zval::Resource(r) = &v
+        && r.kind.try_borrow().is_err()
+    {
+        return Zval::Bool(r.nested_eof.get());
     }
     let Some(mut s) = stream_of(vm, &v) else {
         return Zval::Bool(false);
@@ -2426,10 +2434,10 @@ pub(crate) fn close_stream(
         let _guard = super::filters::lock_chain(&filters);
         let out =
             super::filters::flush_chain(vm, &filters, super::filters::PSFS_FLAG_FLUSH_CLOSE, false);
-        if let Some(out) = out {
-            if let Some(mut s) = crate::resource::stream_of_resource(vm, r) {
-                s.absorb_flush(super::filters::Chain::Write, &out, vm);
-            }
+        if let Some(out) = out
+            && let Some(mut s) = crate::resource::stream_of_resource(vm, r)
+        {
+            s.absorb_flush(super::filters::Chain::Write, &out, vm);
         }
         if let Some(mut s) = crate::resource::stream_of_resource(vm, r) {
             match &mut s.data {
@@ -2622,10 +2630,10 @@ pub(crate) fn fflush(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let ok = s.flush(vm);
     drop(s);
-    if let Zval::Resource(r) = &v {
-        if r.pending_close.replace(false) {
-            close_stream(vm, r, false);
-        }
+    if let Zval::Resource(r) = &v
+        && r.pending_close.replace(false)
+    {
+        close_stream(vm, r, false);
     }
     Zval::Bool(ok)
 }
@@ -2677,14 +2685,14 @@ fn select_fd(s: &mut Stream) -> Option<i32> {
         // their memory backing to a tmpfile (memory.c:460)
         StreamData::Memory { .. } => match s.stream_type {
             "MEMORY" => None,
-            _ => s.spill_for_select().map(|fd| fd as i32),
+            _ => s.spill_for_select(),
         },
         // an ssl stream casts to its socket (xp_ssl.c's
         // PHP_STREAM_AS_FD_FOR_SELECT); a placeholder has no descriptor and
         // is skipped silently like Sock::None
         StreamData::Net(n) if n.raw_fd() < 0 => Some(-1),
-        StreamData::Net(n) => Some(n.raw_fd() as i32),
-        _ => s.as_raw_fd().map(|fd| fd as i32),
+        StreamData::Net(n) => Some(n.raw_fd()),
+        _ => s.as_raw_fd(),
     }
 }
 
@@ -2895,6 +2903,8 @@ fn stream_select(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Long(n)
 }
 
+type ReadyDescriptors = (i64, Vec<i32>, Vec<i32>, Vec<i32>);
+
 /// `select(2)` over the three fd lists: the ready count and the fds that came
 /// back set.  A `None` timeout waits forever (PHP's `$seconds = null`).
 fn select_syscall(
@@ -2902,7 +2912,7 @@ fn select_syscall(
     w: &[i32],
     e: &[i32],
     tv: Option<libc::timeval>,
-) -> Result<(i64, Vec<i32>, Vec<i32>, Vec<i32>), i32> {
+) -> Result<ReadyDescriptors, i32> {
     let max = r.iter().chain(w).chain(e).copied().max().unwrap_or(0);
     let mut rfds: libc::fd_set = unsafe { std::mem::zeroed() };
     let mut wfds: libc::fd_set = unsafe { std::mem::zeroed() };
@@ -2983,10 +2993,10 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if let crate::net::Sock::Tls(t) = &n.sock {
             let mut m = ZArray::new();
             #[cfg(feature = "ext-openssl")]
-            if let Some(pem) = &n.peer_cert {
-                if let Some(c) = crate::builtins::openssl::cert_object_in(vm, pem) {
-                    m.set(Key::from("peer_certificate"), c);
-                }
+            if let Some(pem) = &n.peer_cert
+                && let Some(c) = crate::builtins::openssl::cert_object_in(vm, pem)
+            {
+                m.set(Key::from("peer_certificate"), c);
             }
             #[cfg(feature = "ext-openssl")]
             if let Some(chain) = &n.peer_chain {
@@ -3007,10 +3017,7 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     } else if !matches!(s.stream_type, "TEMP" | "RFC2397") {
         // plain_wrapper.c:1034 reads O_NONBLOCK off the descriptor
-        let blocked = match s.as_raw_fd() {
-            Some(fd) if unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK != 0 => false,
-            _ => true,
-        };
+        let blocked = !matches!(s.as_raw_fd(), Some(fd) if unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK != 0);
         a.set(Key::from("timed_out"), Zval::Bool(false));
         a.set(Key::from("blocked"), Zval::Bool(blocked));
         a.set(Key::from("eof"), Zval::Bool(s.eof));
@@ -3026,10 +3033,10 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
     }
     // userspace.c:360: a user wrapper's stream carries the wrapper object
-    if let StreamData::User(us) | StreamData::UserDir(us) = &s.data {
-        if let Some(o) = us.obj.borrow().clone() {
-            a.set(Key::from("wrapper_data"), Zval::Obj(o));
-        }
+    if let StreamData::User(us) | StreamData::UserDir(us) = &s.data
+        && let Some(o) = us.obj.borrow().clone()
+    {
+        a.set(Key::from("wrapper_data"), Zval::Obj(o));
     }
     if let Some(w) = s.wrapper_type {
         a.set(Key::from("wrapper_type"), Zval::Str(ZStr::from(w)));

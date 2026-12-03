@@ -180,8 +180,8 @@ pub fn parse_zipfile(
             raw_name
         };
         // the local header decides where the contents really start
-        let offset;
-        if !is_dir {
+
+        let offset = if !is_dir {
             if header_offset + 30 > all.len() || &all[header_offset..header_offset + 4] != LOCAL_SIG
             {
                 return Err(prefix(
@@ -195,10 +195,10 @@ pub fn parse_zipfile(
                     "phar error: internal corruption (local file header does not match central directory)",
                 ));
             }
-            offset = header_offset + 30 + name.len() + local_extra_len;
+            header_offset + 30 + name.len() + local_extra_len
         } else {
-            offset = header_offset + 30 + name.len() + extra_len;
-        }
+            header_offset + 30 + name.len() + extra_len
+        };
         if name == b".phar/signature.bin" {
             // zip.c:496 — OpenSSL RSA signatures can be large, but not unbounded
             if uncompsize > 0x10000 {
@@ -259,7 +259,7 @@ pub fn parse_zipfile(
         }
         // the ASi "nu" extra field carries the unix permissions
         let extra = &all[name_start + name_len..name_start + name_len + extra_len];
-        process_extra(extra, &mut e).map_err(|m| prefix(m))?;
+        process_extra(extra, &mut e).map_err(&prefix)?;
         a.add_virtual_dirs(&e.filename);
         match method {
             COMP_NONE => {}
@@ -583,23 +583,20 @@ pub fn flush_zip_stub(
             true,
         );
         count += 1;
-        a.manifest
-            .iter_mut()
-            .find(|x| x.filename == e.filename)
-            .map(|x| {
-                x.header_offset = e.header_offset;
-                x.crc32 = e.crc32;
-                x.compressed_filesize = e.compressed_filesize;
-                x.uncompressed_filesize = e.uncompressed_filesize;
-                x.timestamp = e.timestamp;
-                x.is_modified = false;
-                x.content = None;
-                // 30-byte local header, the name (plus a '/' for a dir) and the
-                // 18-byte "nu" extra field
-                x.offset = e.header_offset
-                    + 30
-                    + (e.filename.len() + usize::from(e.is_dir) + PERMISSIONS_EXTRA_SIZE) as u64;
-            });
+        if let Some(x) = a.manifest.iter_mut().find(|x| x.filename == e.filename) {
+            x.header_offset = e.header_offset;
+            x.crc32 = e.crc32;
+            x.compressed_filesize = e.compressed_filesize;
+            x.uncompressed_filesize = e.uncompressed_filesize;
+            x.timestamp = e.timestamp;
+            x.is_modified = false;
+            x.content = None;
+            // 30-byte local header, the name (plus a '/' for a dir) and the
+            // 18-byte "nu" extra field
+            x.offset = e.header_offset
+                + 30
+                + (e.filename.len() + usize::from(e.is_dir) + PERMISSIONS_EXTRA_SIZE) as u64;
+        }
     }
 
     // `.phar/signature.bin`, over local files + central directory + comment

@@ -932,7 +932,7 @@ fn require_store(vm: &mut Vm) -> Option<Arc<SharedStore>> {
         None => {
             vm.throw_error(
                 "RuntimeException",
-                "Shared memory store is not enabled for this VM".to_string(),
+                "Shared memory store is not enabled for this VM",
             );
             None
         }

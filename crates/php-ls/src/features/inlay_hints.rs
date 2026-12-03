@@ -125,19 +125,19 @@ fn hints(server: &Server, path: &Path, range: Range) -> Vec<InlayHint> {
             } else {
                 None
             };
-            if let Some(return_type) = inferred.as_ref().or(signature.return_type.as_ref()) {
-                if !matches!(return_type.as_str(), "void" | "never" | "mixed" | "null") {
-                    hints.push(InlayHint {
-                        position: document.position(analysis.tokens[close].end),
-                        label: InlayHintLabel::String(format!(": {return_type}")),
-                        kind: Some(InlayHintKind::TYPE),
-                        text_edits: None,
-                        tooltip: None,
-                        padding_left: Some(true),
-                        padding_right: None,
-                        data: None,
-                    });
-                }
+            if let Some(return_type) = inferred.as_ref().or(signature.return_type.as_ref())
+                && !matches!(return_type.as_str(), "void" | "never" | "mixed" | "null")
+            {
+                hints.push(InlayHint {
+                    position: document.position(analysis.tokens[close].end),
+                    label: InlayHintLabel::String(format!(": {return_type}")),
+                    kind: Some(InlayHintKind::TYPE),
+                    text_edits: None,
+                    tooltip: None,
+                    padding_left: Some(true),
+                    padding_right: None,
+                    data: None,
+                });
             }
         }
     }

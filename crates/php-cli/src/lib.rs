@@ -159,10 +159,10 @@ pub(crate) fn prepare_preload(
             .filter(|(_, cached_sapi, _)| *cached_sapi == sapi)
             .map(|(generation, _, snap)| (*generation, snap.clone()))
     });
-    if let Some((generation, snap)) = &prev {
-        if *generation == cur_gen {
-            return Ok(Some(snap.clone()));
-        }
+    if let Some((generation, snap)) = &prev
+        && *generation == cur_gen
+    {
+        return Ok(Some(snap.clone()));
     }
 
     let path_str = path.to_string_lossy().into_owned();
@@ -480,18 +480,16 @@ pub fn configure_ini(seq: &[(char, Option<String>)]) {
             loaded = path.canonicalize().ok().filter(|p| p.is_file());
         }
     }
-    if !ignore {
-        if let Some(dirs) = std::env::var_os("PHP_INI_SCAN_DIR") {
-            for dir in std::env::split_paths(&dirs).filter(|d| !d.as_os_str().is_empty()) {
-                if let Ok(entries) = std::fs::read_dir(dir) {
-                    let mut paths: Vec<_> = entries
-                        .filter_map(Result::ok)
-                        .map(|e| e.path())
-                        .filter(|p| p.extension().is_some_and(|s| s == "ini") && p.is_file())
-                        .collect();
-                    paths.sort();
-                    scanned.extend(paths);
-                }
+    if !ignore && let Some(dirs) = std::env::var_os("PHP_INI_SCAN_DIR") {
+        for dir in std::env::split_paths(&dirs).filter(|d| !d.as_os_str().is_empty()) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                let mut paths: Vec<_> = entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|s| s == "ini") && p.is_file())
+                    .collect();
+                paths.sort();
+                scanned.extend(paths);
             }
         }
     }

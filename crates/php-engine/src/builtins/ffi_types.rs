@@ -157,9 +157,9 @@ impl RecordTag {
     }
 
     pub(super) fn attributes(&self) -> i64 {
-        2 | i64::from(self.0.stored) * 1024
-            | i64::from(self.0.union) * 32
-            | i64::from(self.0.packed) * 64
+        2 | (i64::from(self.0.stored) * 1024)
+            | (i64::from(self.0.union) * 32)
+            | (i64::from(self.0.packed) * 64)
     }
 }
 
@@ -236,7 +236,9 @@ impl Record {
     }
 
     pub(super) fn attributes(&self) -> i64 {
-        i64::from(self.stored) * 1024 | i64::from(self.union) * 32 | i64::from(self.packed) * 64
+        (i64::from(self.stored) * 1024)
+            | (i64::from(self.union) * 32)
+            | (i64::from(self.packed) * 64)
     }
 }
 
@@ -297,7 +299,7 @@ impl Type {
         let records = self.3.take();
         let mut ty = Self::new(Kind::Array(self, extent));
         ty.3 = records;
-        ty.4.attributes = extent.attributes() | i64::from(stored) * 1024;
+        ty.4.attributes = extent.attributes() | (i64::from(stored) * 1024);
         Some(ty)
     }
 

@@ -288,7 +288,7 @@ pub static PARTS_ITER: BuiltinClass = BuiltinClass {
 
 /// `IntlTimeZone::createEnumeration()` and friends: materialize the ICU
 /// string enumeration into the iterator.
-pub fn from_enumeration(vm: &mut Vm, e: *mut super::icu::UEnumeration) -> Zval {
+pub(crate) fn from_enumeration(vm: &mut Vm, e: *mut super::icu::UEnumeration) -> Zval {
     let mut items = Vec::new();
     if !e.is_null() {
         let mut status: i32 = super::U_ZERO_ERROR;

@@ -1137,10 +1137,8 @@ fn repair_incomplete_tail(
             K::Char(b'(') => closers.push(')'),
             K::Char(b'[') | K::Attribute => closers.push(']'),
             K::Char(b'{') | K::CurlyOpen | K::DollarOpenCurlyBraces => closers.push('}'),
-            K::Char(close @ (b')' | b']' | b'}')) => {
-                if closers.pop() != Some(char::from(close)) {
-                    return None;
-                }
+            K::Char(close @ (b')' | b']' | b'}')) if closers.pop() != Some(char::from(close)) => {
+                return None;
             }
             _ => {}
         }

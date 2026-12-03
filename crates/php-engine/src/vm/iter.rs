@@ -761,25 +761,25 @@ impl Vm<'_> {
                 } => (tracked.as_ref().map(|r| r.get()), Some(checked)),
                 _ => (None, None),
             };
-            if let Some(t) = target {
-                if !matches!(t, Zval::Arr(_) | Zval::Obj(_)) {
-                    if checked.as_ref().is_none_or(|c| !**c) {
-                        self.warn(format!(
-                            "foreach() argument must be of type array|object, {} given",
-                            t.value_name()
-                        ));
-                        if let Some(c) = checked {
-                            *c = true;
-                        }
+            if let Some(t) = target
+                && !matches!(t, Zval::Arr(_) | Zval::Obj(_))
+            {
+                if checked.as_ref().is_none_or(|c| !**c) {
+                    self.warn(format!(
+                        "foreach() argument must be of type array|object, {} given",
+                        t.value_name()
+                    ));
+                    if let Some(c) = checked {
+                        *c = true;
                     }
-                    let iters = &mut self.frames[fi].iters;
-                    match iters.iter().position(|(s, _)| *s == slot) {
-                        Some(p) => iters[p].1 = it,
-                        None => iters.push((slot, it)),
-                    }
-                    self.frames[fi].ip = op.jmp;
-                    return;
                 }
+                let iters = &mut self.frames[fi].iters;
+                match iters.iter().position(|(s, _)| *s == slot) {
+                    Some(p) => iters[p].1 = it,
+                    None => iters.push((slot, it)),
+                }
+                self.frames[fi].ip = op.jmp;
+                return;
             }
         }
         let item = self.fe_next(fi, &mut it, op.result.is_unused());
@@ -961,10 +961,7 @@ impl Vm<'_> {
                     if !same {
                         *src = cur.downgrade();
                         let cur = if crate::builtins::lazy::must_init(&cur) {
-                            match crate::builtins::lazy::init_lazy(self, &cur) {
-                                Some(inst) => inst,
-                                None => return None,
-                            }
+                            crate::builtins::lazy::init_lazy(self, &cur)?
                         } else {
                             cur
                         };

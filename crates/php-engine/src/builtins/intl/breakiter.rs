@@ -700,7 +700,7 @@ fn rbbi_construct(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         if icu::u_failure(status) || r.is_null() {
             vm.throw_error(
                 "IntlException",
-                &format!(
+                format!(
                     "IntlRuleBasedBreakIterator::__construct(): unable to create RuleBasedBreakIterator from rules ({})",
                     super::msgformat::parse_error_string(&pe)
                 ),

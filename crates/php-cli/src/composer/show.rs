@@ -365,7 +365,7 @@ impl<'a> TreeIndex<'a> {
 
     fn matching(&self, name: &str, requirement: Option<&Constraint>) -> Option<&'a Value> {
         let name = name.to_ascii_lowercase();
-        let candidates = self
+        let mut candidates = self
             .providers
             .get(&name)?
             .iter()
@@ -383,7 +383,7 @@ impl<'a> TreeIndex<'a> {
                         .cmp(&0)
                 })
         } else {
-            candidates.last()
+            candidates.next_back()
         }
     }
 

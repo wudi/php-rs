@@ -85,7 +85,7 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode> 
 }
 
 fn archive(root: &Path, options: Options) -> Result<ExitCode> {
-    let manifest_path = super::manifest_path(&root);
+    let manifest_path = super::manifest_path(root);
     let bytes = update::read_optional(&manifest_path)?;
     if bytes.is_none() && options.parameters.is_empty() {
         return Err("archive requires a composer.json file or a package name".into());
@@ -327,6 +327,10 @@ fn filename(package: &Value, settings: &Value) -> (String, String) {
     (base, parts.join("-"))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Package selection takes explicit request and repository inputs"
+)]
 fn select_package(
     root: &Path,
     vendor: &Path,
@@ -417,11 +421,10 @@ fn select_package(
         }
     }
     let compare = |package: &Value| {
-        let version = package["version"]
+        package["version"]
             .as_str()
             .and_then(version::normalize)
-            .expect("valid matching version");
-        version
+            .expect("valid matching version")
     };
     let selected = candidates.iter().max_by(|a, b| {
         php_engine::builtins::funcs::version_cmp(compare(a).as_bytes(), compare(b).as_bytes())

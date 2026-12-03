@@ -365,10 +365,10 @@ fn run_build(args: &[String]) -> ExitCode {
     let root_bytes = path_to_bytes(&root);
     let image = builder.build(&root_bytes, flags);
 
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
     }
     if let Err(e) = std::fs::write(&output_path, &image) {
         eprintln!("Failed to write '{}': {e}", output_path.display());
@@ -426,10 +426,8 @@ pub(crate) fn discover_composer_paths(
     if let Some(autoload) = json.get("autoload") {
         collect_autoload_section(root, autoload, &mut scan_paths, &mut files);
     }
-    if include_dev {
-        if let Some(autoload_dev) = json.get("autoload-dev") {
-            collect_autoload_section(root, autoload_dev, &mut scan_paths, &mut files);
-        }
+    if include_dev && let Some(autoload_dev) = json.get("autoload-dev") {
+        collect_autoload_section(root, autoload_dev, &mut scan_paths, &mut files);
     }
 
     let vendor_dir = json
@@ -439,43 +437,37 @@ pub(crate) fn discover_composer_paths(
         .unwrap_or("vendor");
     let composer_dir = root.join(vendor_dir).join("composer");
     let installed_path = composer_dir.join("installed.json");
-    if installed_path.is_file() {
-        if let Ok(inst_raw) = std::fs::read_to_string(&installed_path) {
-            if let Ok(inst_json) = serde_json::from_str::<Value>(&inst_raw) {
-                let dev_names: HashSet<String> = inst_json
-                    .get("dev-package-names")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(ToString::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let packages = inst_json
-                    .get("packages")
-                    .and_then(Value::as_array)
-                    .or_else(|| inst_json.as_array());
-                if let Some(packages) = packages {
-                    for pkg in packages {
-                        let name = pkg.get("name").and_then(Value::as_str).unwrap_or("");
-                        if !include_dev && dev_names.contains(name) {
-                            continue;
-                        }
-                        let pkg_base = pkg
-                            .get("install-path")
-                            .and_then(Value::as_str)
-                            .map(|rel| composer_dir.join(rel))
-                            .unwrap_or_else(|| root.join(vendor_dir).join(name));
-                        if let Some(autoload) = pkg.get("autoload") {
-                            collect_autoload_section(
-                                &pkg_base,
-                                autoload,
-                                &mut scan_paths,
-                                &mut files,
-                            );
-                        }
-                    }
+    if installed_path.is_file()
+        && let Ok(inst_raw) = std::fs::read_to_string(&installed_path)
+        && let Ok(inst_json) = serde_json::from_str::<Value>(&inst_raw)
+    {
+        let dev_names: HashSet<String> = inst_json
+            .get("dev-package-names")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let packages = inst_json
+            .get("packages")
+            .and_then(Value::as_array)
+            .or_else(|| inst_json.as_array());
+        if let Some(packages) = packages {
+            for pkg in packages {
+                let name = pkg.get("name").and_then(Value::as_str).unwrap_or("");
+                if !include_dev && dev_names.contains(name) {
+                    continue;
+                }
+                let pkg_base = pkg
+                    .get("install-path")
+                    .and_then(Value::as_str)
+                    .map(|rel| composer_dir.join(rel))
+                    .unwrap_or_else(|| root.join(vendor_dir).join(name));
+                if let Some(autoload) = pkg.get("autoload") {
+                    collect_autoload_section(&pkg_base, autoload, &mut scan_paths, &mut files);
                 }
             }
         }
@@ -832,27 +824,25 @@ pub(crate) fn scan_file_symbols(source: &[u8]) -> ScannedSymbols {
                     ) =>
             {
                 let txt = token.text(source);
-                if txt.eq_ignore_ascii_case(b"define") || txt.eq_ignore_ascii_case(b"\\define") {
-                    if matches!(tokens.peek().map(|t| t.kind), Some(TokenKind::Char(b'('))) {
+                if (txt.eq_ignore_ascii_case(b"define") || txt.eq_ignore_ascii_case(b"\\define"))
+                    && matches!(tokens.peek().map(|t| t.kind), Some(TokenKind::Char(b'(')))
+                {
+                    tokens.next();
+                    if let Some(arg) = tokens
+                        .peek()
+                        .copied()
+                        .filter(|t| t.kind == TokenKind::ConstantEncapsedString)
+                    {
                         tokens.next();
-                        if let Some(arg) = tokens
-                            .peek()
-                            .copied()
-                            .filter(|t| t.kind == TokenKind::ConstantEncapsedString)
+                        if matches!(tokens.peek().map(|t| t.kind), Some(TokenKind::Char(b',')))
+                            && let Some(decoded) = decode_php_string_literal(arg.text(source))
                         {
-                            tokens.next();
-                            if matches!(tokens.peek().map(|t| t.kind), Some(TokenKind::Char(b',')))
-                            {
-                                if let Some(decoded) = decode_php_string_literal(arg.text(source)) {
-                                    let trimmed =
-                                        decoded.strip_prefix(b"\\").unwrap_or(&decoded).to_vec();
-                                    if !trimmed.is_empty() {
-                                        if brace_depth > namespace_depth {
-                                            result.has_conditional = true;
-                                        }
-                                        result.constants.push(trimmed);
-                                    }
+                            let trimmed = decoded.strip_prefix(b"\\").unwrap_or(&decoded).to_vec();
+                            if !trimmed.is_empty() {
+                                if brace_depth > namespace_depth {
+                                    result.has_conditional = true;
                                 }
+                                result.constants.push(trimmed);
                             }
                         }
                     }

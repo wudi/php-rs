@@ -557,10 +557,11 @@ impl Vm<'_> {
             // ZEND_HANDLE_EXCEPTION: a loop var freed on return carries the
             // distance to the loop's own FE_FREE, because an exception from
             // destroying it is logically thrown at the end of the loop
-            if let Some(op) = oa.ops.get(throw_op as usize) {
-                if (op.code == Opcode::Free || op.code == Opcode::FeFree) && op.ext & 1 != 0 {
-                    throw_op += op.jmp;
-                }
+            if let Some(op) = oa.ops.get(throw_op as usize)
+                && (op.code == Opcode::Free || op.code == Opcode::FeFree)
+                && op.ext & 1 != 0
+            {
+                throw_op += op.jmp;
             }
             let mut current: Option<usize> = None;
             for (i, tc) in oa.try_catch.iter().enumerate() {
@@ -577,14 +578,14 @@ impl Vm<'_> {
             while let Some(call) = self.frames[fi].calls.pop() {
                 drop(call);
             }
-            self.free_live_new(fi, &oa, throw_op as u32);
+            self.free_live_new(fi, &oa, throw_op);
             // `zend_cleanup_live_vars` release of a NEW result whose TMPVAR
             // range still covers the throwing op (the object lives past its
             // DO_FCALL, as in `new A() + new B()`). Its `OBJ_RELEASE` runs the
             // destructor before the catch block (bug #29368).
             let to_catch = current.is_some_and(|i| throw_op < oa.try_catch[i].catch_op);
             if to_catch {
-                self.free_new_tmpvars(fi, &oa, throw_op as u32);
+                self.free_new_tmpvars(fi, &oa, throw_op);
                 self.run_dtors_keep_exception();
             }
             if self.dispatch_try_catch_finally(fi, &oa, current, throw_op) {
@@ -1170,18 +1171,19 @@ impl Vm<'_> {
             Assign => {
                 // `$cv = v` with the result unused is the hottest assignment
                 // shape; `assign_to_slot` would clone `v` only to return it.
-                if op.result.is_unused() && op.op2 != Operand::Path {
-                    if let Operand::Cv(i) = op.op1 {
-                        let plain = !matches!(self.frames[fi].slots[i as usize], Zval::Ref(_));
-                        if plain {
-                            let v = self.rd(fi, op.op2);
-                            if self.exception.is_some() {
-                                return;
-                            }
-                            let slot = &mut self.frames[fi].slots[i as usize];
-                            drop(std::mem::replace(slot, v.unref()));
+                if op.result.is_unused()
+                    && op.op2 != Operand::Path
+                    && let Operand::Cv(i) = op.op1
+                {
+                    let plain = !matches!(self.frames[fi].slots[i as usize], Zval::Ref(_));
+                    if plain {
+                        let v = self.rd(fi, op.op2);
+                        if self.exception.is_some() {
                             return;
                         }
+                        let slot = &mut self.frames[fi].slots[i as usize];
+                        drop(std::mem::replace(slot, v.unref()));
+                        return;
                     }
                 }
                 self.op_assign(fi, op)
@@ -1445,20 +1447,18 @@ impl Vm<'_> {
                 let is = op.code == FetchObjIs;
                 // Zend's SPEC_CV/SPEC_CONST FETCH_OBJ_R borrows the receiver.
                 // A Rust handle pins it across hooks that can replace the CV.
-                if !is {
-                    if let (Operand::Cv(i), Operand::Const(li)) = (op.op1, op.op2) {
-                        let scope = self.frames[fi].scope.clone();
-                        let obj = self.frames[fi].slots[i as usize].clone();
-                        if let Zval::Obj(o) = obj {
-                            let name = self.lit(fi, li);
-                            if let Zval::Str(name) = name {
-                                let r = self.read_property(&o, &name, scope.as_ref(), false);
-                                if self.exception.is_none() {
-                                    self.set(fi, op.result, r);
-                                }
-                                o.drop_borrow();
-                                return;
+                if !is && let (Operand::Cv(i), Operand::Const(li)) = (op.op1, op.op2) {
+                    let scope = self.frames[fi].scope.clone();
+                    let obj = self.frames[fi].slots[i as usize].clone();
+                    if let Zval::Obj(o) = obj {
+                        let name = self.lit(fi, li);
+                        if let Zval::Str(name) = name {
+                            let r = self.read_property(&o, &name, scope.as_ref(), false);
+                            if self.exception.is_none() {
+                                self.set(fi, op.result, r);
                             }
+                            o.drop_borrow();
+                            return;
                         }
                     }
                 }
@@ -2002,9 +2002,7 @@ impl Vm<'_> {
                 };
                 crate::builtins::errfuncs::exit_fn(self, &mut crate::args::Arguments::from(args));
                 // an output handler that throws aborts the exit
-                if self.exception.is_some() {
-                    return;
-                }
+                if self.exception.is_some() {}
             }
             BeginSilence => {
                 let old = self.error_reporting;
@@ -2513,13 +2511,12 @@ impl Vm<'_> {
             self.set(fi, op.result, v);
             return;
         }
-        if let Operand::Const(i) = op.op2 {
-            if let Zval::Str(fb) = self.lit(fi, i) {
-                if let Some(v) = self.lookup_constant(&fb, false) {
-                    self.set(fi, op.result, v);
-                    return;
-                }
-            }
+        if let Operand::Const(i) = op.op2
+            && let Zval::Str(fb) = self.lit(fi, i)
+            && let Some(v) = self.lookup_constant(&fb, false)
+        {
+            self.set(fi, op.result, v);
+            return;
         }
         if self.exception.is_none() {
             self.plain_error(format!("Undefined constant \"{}\"", name.to_string_lossy()));
@@ -2756,10 +2753,10 @@ impl Vm<'_> {
         if name == b"GLOBALS" && target == 0 {
             return Zval::arr(self.frame_symbols(0));
         }
-        if name == b"this" {
-            if let Some(t) = &self.frames[target].this {
-                return Zval::Obj(t.clone());
-            }
+        if name == b"this"
+            && let Some(t) = &self.frames[target].this
+        {
+            return Zval::Obj(t.clone());
         }
         match self.var_read(target, name, Zval::deref) {
             Some(v) => v,
@@ -3086,18 +3083,18 @@ impl Vm<'_> {
         match d {
             Zval::Long(l) => Some(*l),
             Zval::Str(st) => {
-                if let Some(info) = super::ops::is_numeric_str(st, true) {
-                    if let super::ops::Num::Long(l) = info.num {
-                        // trailing data warns in every mode but BP_VAR_UNSET
-                        if info.trailing {
-                            let mut m = b"Illegal string offset \"".to_vec();
-                            m.extend_from_slice(st);
-                            m.push(b'"');
-                            let (f, line) = self.current_location();
-                            self.error_at_bytes(E::WARNING, &m, f, line);
-                        }
-                        return Some(l);
+                if let Some(info) = super::ops::is_numeric_str(st, true)
+                    && let super::ops::Num::Long(l) = info.num
+                {
+                    // trailing data warns in every mode but BP_VAR_UNSET
+                    if info.trailing {
+                        let mut m = b"Illegal string offset \"".to_vec();
+                        m.extend_from_slice(st);
+                        m.push(b'"');
+                        let (f, line) = self.current_location();
+                        self.error_at_bytes(E::WARNING, &m, f, line);
                     }
+                    return Some(l);
                 }
                 if is {
                     return None;

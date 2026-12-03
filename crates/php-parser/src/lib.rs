@@ -42,17 +42,16 @@ pub(crate) fn build_num_offset(t: &[u8], line: u32, span: php_ast::Span) -> php_
     let digits = if negative { &t[1..] } else { t };
     let canonical =
         digits == b"0" || (digits.first() != Some(&b'0') && digits.iter().all(u8::is_ascii_digit));
-    if canonical {
-        if let Ok(v) = std::str::from_utf8(digits).unwrap().parse::<i64>() {
-            if !(negative && v == 0) {
-                let v = if negative { -v } else { v };
-                return php_ast::Expr {
-                    kind: php_ast::ExprKind::Int(v),
-                    line,
-                    span,
-                };
-            }
-        }
+    if canonical
+        && let Ok(v) = std::str::from_utf8(digits).unwrap().parse::<i64>()
+        && !(negative && v == 0)
+    {
+        let v = if negative { -v } else { v };
+        return php_ast::Expr {
+            kind: php_ast::ExprKind::Int(v),
+            line,
+            span,
+        };
     }
     php_ast::Expr {
         kind: php_ast::ExprKind::Str(t.to_vec()),
@@ -386,15 +385,15 @@ fn parse_lexed_tree(
             scanner: true,
         });
     }
-    if let Some((start, line)) = overflow {
-        if parse_fail.is_none_or(|(s, _)| start <= s) {
-            return Err(ParseError {
-                line,
-                message: "memory exhausted".into(),
-                offset: start,
-                scanner: false,
-            });
-        }
+    if let Some((start, line)) = overflow
+        && parse_fail.is_none_or(|(s, _)| start <= s)
+    {
+        return Err(ParseError {
+            line,
+            message: "memory exhausted".into(),
+            offset: start,
+            scanner: false,
+        });
     }
     match errs.first() {
         None => tree.ok_or_else(|| ParseError {

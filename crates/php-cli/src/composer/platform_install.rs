@@ -175,7 +175,7 @@ fn add_openssl(platform: &mut BTreeMap<String, String>, name: &str, version: &st
     let suffix = &parts[3];
     if !suffix.is_empty() {
         pretty.push('-');
-        pretty.push_str(&suffix.trim_start_matches('-'));
+        pretty.push_str(suffix.trim_start_matches('-'));
         pretty = pretty.replace("-fips", "").replace("-pre", "-alpha");
     }
     let name = if suffix.contains("fips") {
@@ -222,6 +222,7 @@ pub(super) fn show_packages(overrides: &Value) -> Result<Vec<Value>> {
             )
         })
         .collect();
+    let fallback = Regex::new(r"^\d+\.\d+\.\d+(?:\.\d+)?").expect("platform version pattern");
     let mut packages = BTreeMap::new();
     for (name, pretty) in actual {
         let extension = extensions.get(&name);
@@ -231,8 +232,6 @@ pub(super) fn show_packages(overrides: &Value) -> Result<Vec<Value>> {
         );
         let (version, description) = if version::normalize(&pretty).is_none() && extension.is_some()
         {
-            let fallback =
-                Regex::new(r"^\d+\.\d+\.\d+(?:\.\d+)?").expect("platform version pattern");
             let version = fallback
                 .find(&pretty)
                 .map_or("0", |found| found.as_str())

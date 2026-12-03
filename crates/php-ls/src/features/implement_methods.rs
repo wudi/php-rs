@@ -1,5 +1,9 @@
 //! Generate method skeletons from indexed project contracts.
 
+// lsp-types hashes and compares URI text. The underlying URI's interior
+// mutability does not participate in either operation.
+#![allow(clippy::mutable_key_type)]
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lsp_types::{Range, TextEdit, WorkspaceEdit};

@@ -117,15 +117,17 @@ fn cstr(b: &[u8]) -> &[u8] {
     &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]
 }
 
+type ReverseEncodingMap = Vec<(u32, u8)>;
+
 /// `php_mb_get_encoding`: the name is read as a C string, and a bad one is a
 /// ValueError. `None` means the caller must return without a value.
 /// Reverse map (codepoint -> first byte) for a single-byte encoding table,
 /// built once per table. The linear scan it replaces dominated conversion
 /// profiles; the cache is a short vec keyed by table address because there are
 /// only ~20 tables and a hash map cost more than the scan.
-fn single_rev(t: &'static [u16; 256]) -> std::rc::Rc<Vec<(u32, u8)>> {
+fn single_rev(t: &'static [u16; 256]) -> std::rc::Rc<ReverseEncodingMap> {
     thread_local! {
-        static CACHE: std::cell::RefCell<Vec<(usize, std::rc::Rc<Vec<(u32, u8)>>)>> =
+        static CACHE: std::cell::RefCell<Vec<(usize, std::rc::Rc<ReverseEncodingMap>)>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
     CACHE.with(|c| {
@@ -134,7 +136,7 @@ fn single_rev(t: &'static [u16; 256]) -> std::rc::Rc<Vec<(u32, u8)>> {
         if let Some((_, m)) = c.iter().find(|(k, _)| *k == key) {
             return m.clone();
         }
-        let mut m: Vec<(u32, u8)> = Vec::with_capacity(256);
+        let mut m: ReverseEncodingMap = Vec::with_capacity(256);
         for (b, &cp) in t.iter().enumerate() {
             if cp != 0xFFFF {
                 m.push((cp as u32, b as u8));
@@ -267,10 +269,10 @@ pub fn current(vm: &Vm) -> Enc {
         b"internal_encoding",
         b"default_charset",
     ] {
-        if let Some(v) = vm.ini.get(k).filter(|v| !v.is_empty()) {
-            if let Some(e) = lookup(v.as_bytes()) {
-                return e;
-            }
+        if let Some(v) = vm.ini.get(k).filter(|v| !v.is_empty())
+            && let Some(e) = lookup(v.as_bytes())
+        {
+            return e;
         }
     }
     utf8()
@@ -933,28 +935,28 @@ fn uni2code(c: u32, keys: &[u16], codes: &[u16], shift: u32) -> Option<u32> {
 fn emoji_uni2code(vendor: Kind, c: u32) -> Option<u32> {
     let (k2, v2, k3, v3, k5, v5) = match vendor {
         Kind::SjisDocomo | Kind::Utf8Docomo => (
-            &mb_tables::EMOJI_UNI2CODE_DOCOMO2_KEY[..],
-            &mb_tables::EMOJI_UNI2CODE_DOCOMO2_CODE[..],
-            &mb_tables::EMOJI_UNI2CODE_DOCOMO3_KEY[..],
-            &mb_tables::EMOJI_UNI2CODE_DOCOMO3_CODE[..],
-            &mb_tables::EMOJI_UNI2CODE_DOCOMO5_KEY[..],
-            &mb_tables::EMOJI_UNI2CODE_DOCOMO5_CODE[..],
+            mb_tables::EMOJI_UNI2CODE_DOCOMO2_KEY,
+            mb_tables::EMOJI_UNI2CODE_DOCOMO2_CODE,
+            mb_tables::EMOJI_UNI2CODE_DOCOMO3_KEY,
+            mb_tables::EMOJI_UNI2CODE_DOCOMO3_CODE,
+            mb_tables::EMOJI_UNI2CODE_DOCOMO5_KEY,
+            mb_tables::EMOJI_UNI2CODE_DOCOMO5_CODE,
         ),
         Kind::SjisKddi | Kind::Utf8KddiA | Kind::Utf8KddiB | Kind::Iso2022JpKddi => (
-            &mb_tables::EMOJI_UNI2CODE_KDDI2_KEY[..],
-            &mb_tables::EMOJI_UNI2CODE_KDDI2_CODE[..],
-            &mb_tables::EMOJI_UNI2CODE_KDDI3_KEY[..],
-            &mb_tables::EMOJI_UNI2CODE_KDDI3_CODE[..],
-            &mb_tables::EMOJI_UNI2CODE_KDDI5_KEY[..],
-            &mb_tables::EMOJI_UNI2CODE_KDDI5_CODE[..],
+            mb_tables::EMOJI_UNI2CODE_KDDI2_KEY,
+            mb_tables::EMOJI_UNI2CODE_KDDI2_CODE,
+            mb_tables::EMOJI_UNI2CODE_KDDI3_KEY,
+            mb_tables::EMOJI_UNI2CODE_KDDI3_CODE,
+            mb_tables::EMOJI_UNI2CODE_KDDI5_KEY,
+            mb_tables::EMOJI_UNI2CODE_KDDI5_CODE,
         ),
         _ => (
-            &mb_tables::EMOJI_UNI2CODE_SB2_KEY[..],
-            &mb_tables::EMOJI_UNI2CODE_SB2_CODE[..],
-            &mb_tables::EMOJI_UNI2CODE_SB3_KEY[..],
-            &mb_tables::EMOJI_UNI2CODE_SB3_CODE[..],
-            &mb_tables::EMOJI_UNI2CODE_SB5_KEY[..],
-            &mb_tables::EMOJI_UNI2CODE_SB5_CODE[..],
+            mb_tables::EMOJI_UNI2CODE_SB2_KEY,
+            mb_tables::EMOJI_UNI2CODE_SB2_CODE,
+            mb_tables::EMOJI_UNI2CODE_SB3_KEY,
+            mb_tables::EMOJI_UNI2CODE_SB3_CODE,
+            mb_tables::EMOJI_UNI2CODE_SB5_KEY,
+            mb_tables::EMOJI_UNI2CODE_SB5_CODE,
         ),
     };
     if (0x2000..0x10000).contains(&c) {
@@ -1104,10 +1106,10 @@ fn keypad_kuten(kind: Kind, w: u32) -> u32 {
 /// the vendor emoji Private Use map (`mbfl_*2uni_pua`)
 fn mob_pua(kind: Kind) -> &'static [[u16; 3]] {
     match kind {
-        Kind::Utf8Docomo => &mb_tables::PUA_DOCOMO,
-        Kind::Utf8KddiA => &mb_tables::PUA_KDDI_A,
-        Kind::Utf8KddiB => &mb_tables::PUA_KDDI_B,
-        _ => &mb_tables::PUA_SB,
+        Kind::Utf8Docomo => mb_tables::PUA_DOCOMO,
+        Kind::Utf8KddiA => mb_tables::PUA_KDDI_A,
+        Kind::Utf8KddiB => mb_tables::PUA_KDDI_B,
+        _ => mb_tables::PUA_SB,
     }
 }
 
@@ -1543,13 +1545,13 @@ fn sjis2004_units(s: &[u8]) -> Vec<Unit> {
 /// A Shift_JIS-2004 character as its codepoint(s): a combining form yields
 /// two. `s` is the flat kuten index the byte tables produce.
 fn jis0213_plane1(s: u32) -> Option<(u32, Option<u32>)> {
-    if (0x170..=0x3F1).contains(&s) {
-        if let Some(k) = bisec2(s, &mb_tables::JISX0213_U2_KEY_B) {
-            return Some((
-                mb_tables::JISX0213_U2_TBL[2 * k] as u32,
-                Some(mb_tables::JISX0213_U2_TBL[2 * k + 1] as u32),
-            ));
-        }
+    if (0x170..=0x3F1).contains(&s)
+        && let Some(k) = bisec2(s, &mb_tables::JISX0213_U2_KEY_B)
+    {
+        return Some((
+            mb_tables::JISX0213_U2_TBL[2 * k] as u32,
+            Some(mb_tables::JISX0213_U2_TBL[2 * k + 1] as u32),
+        ));
     }
     let w = jis0213_at(s);
     (w != 0).then_some((w, None))
@@ -1558,10 +1560,10 @@ fn jis0213_plane1(s: u32) -> Option<(u32, Option<u32>)> {
 /// `jisx0213_ucs_table`, falling back to the extension B list.
 fn jis0213_at(i: u32) -> u32 {
     let mut w = tbl_at(&mb_tables::JISX0213, i as usize);
-    if w == 0 {
-        if let Some(k) = bisec2(i, &mb_tables::JISX0213_JIS_U5_KEY) {
-            w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
-        }
+    if w == 0
+        && let Some(k) = bisec2(i, &mb_tables::JISX0213_JIS_U5_KEY)
+    {
+        w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
     }
     w
 }
@@ -1658,10 +1660,7 @@ fn eucjpwin_212(c2: u8, c3: u8) -> u32 {
     } else if (82 * 94..84 * 94).contains(&s) {
         // the vendor rows 115-119 use the EUC byte pair as their key
         let key = ((c2 as u32) << 8) | c3 as u32;
-        match cp932ext3_eucjp(key) {
-            Some(w) => w,
-            None => 0,
-        }
+        cp932ext3_eucjp(key).unwrap_or_default()
     } else if (84 * 94..94 * 94).contains(&s) {
         s - 84 * 94 + 0xE000 + 94 * 10
     } else {
@@ -1777,13 +1776,11 @@ fn eucjp2004_units(s: &[u8]) -> Vec<Unit> {
                         || w1 == 0x2B44
                         || (0x2B48..=0x2B4F).contains(&w1)
                         || (0x2B65..=0x2B66).contains(&w1);
-                    if pairs {
-                        if let Some(k) = bisec2(w1, &mb_tables::JISX0213_U2_KEY) {
-                            unit(mb_tables::JISX0213_U2_TBL[2 * k] as u32, 2);
-                            unit(mb_tables::JISX0213_U2_TBL[2 * k + 1] as u32, 2);
-                            i += 2;
-                            continue;
-                        }
+                    if pairs && let Some(k) = bisec2(w1, &mb_tables::JISX0213_U2_KEY) {
+                        unit(mb_tables::JISX0213_U2_TBL[2 * k] as u32, 2);
+                        unit(mb_tables::JISX0213_U2_TBL[2 * k + 1] as u32, 2);
+                        i += 2;
+                        continue;
                     }
                     let idx = (c as u32 - 0xA1) * 94 + t as u32 - 0xA1;
                     let w = jis0213_at(idx);
@@ -1860,7 +1857,7 @@ fn jis0213_plane2(s1: u32, s2: u32) -> u32 {
         .find(|&k| s1 == mb_tables::JISX0213_P2_OFS[k] as u32)
         .unwrap_or(0);
     k -= mb_tables::JISX0213_P2_OFS[k] as usize;
-    jis0213_at(((s1 + 94 + k as u32) * 94 + s2) as u32)
+    jis0213_at((s1 + 94 + k as u32) * 94 + s2)
 }
 
 /// GB2312 pair of 7-bit bytes, as `mb_hz_to_wchar` computes it.
@@ -2053,7 +2050,7 @@ pub(crate) fn utf7_libiconv(cps: &[u32]) -> (Vec<u8>, usize) {
 /// `decode_base64` of the fast decoder: a 6-bit value, or DASH/DIRECT/ASCII/
 /// ILLEGAL for a byte which ends the section.
 fn utf7_b64(c: u8, imap: bool) -> u8 {
-    let n = match c {
+    match c {
         b'A'..=b'Z' => c - 65,
         b'a'..=b'z' => c - 71,
         b'0'..=b'9' => c + 4,
@@ -2073,8 +2070,7 @@ fn utf7_b64(c: u8, imap: bool) -> u8 {
                 ILLEGAL
             }
         }
-    };
-    n
+    }
 }
 
 fn is_base64_end(n: u8) -> bool {
@@ -2490,7 +2486,7 @@ fn kddi2unicode(s: u32) -> (u32, u32) {
             _ => {
                 return (
                     convert_emoji_cp(tbl_at(
-                        &mb_tables::EMOJI_CODE2UNI_KDDI1,
+                        mb_tables::EMOJI_CODE2UNI_KDDI1,
                         (s - 0x24B8) as usize,
                     )),
                     0,
@@ -2507,7 +2503,7 @@ fn kddi2unicode(s: u32) -> (u32, u32) {
             _ => {
                 return (
                     convert_emoji_cp(tbl_at(
-                        &mb_tables::EMOJI_CODE2UNI_KDDI2,
+                        mb_tables::EMOJI_CODE2UNI_KDDI2,
                         (s - 0x26EC) as usize,
                     )),
                     0,
@@ -2816,24 +2812,22 @@ fn iso2022jp2004_units(s: &[u8]) -> Vec<Unit> {
                 || w1 == 0x2B44
                 || (0x2B48..=0x2B4F).contains(&w1)
                 || (0x2B65..=0x2B66).contains(&w1);
-            if comb {
-                if let Some(k) = bisec2(w1, &mb_tables::JISX0213_U2_KEY) {
-                    for &u in &mb_tables::JISX0213_U2_TBL[2 * k..2 * k + 2] {
-                        out.push(Unit {
-                            cp: u as u32,
-                            start,
-                            len: 2,
-                        });
-                    }
-                    continue;
+            if comb && let Some(k) = bisec2(w1, &mb_tables::JISX0213_U2_KEY) {
+                for &u in &mb_tables::JISX0213_U2_TBL[2 * k..2 * k + 2] {
+                    out.push(Unit {
+                        cp: u as u32,
+                        start,
+                        len: 2,
+                    });
                 }
+                continue;
             }
             let i = (c as usize - 0x21) * 94 + c2 as usize - 0x21;
             let mut w = tbl_at(&mb_tables::JISX0213, i);
-            if w == 0 {
-                if let Some(k) = bisec2(i as u32, &mb_tables::JISX0213_JIS_U5_KEY) {
-                    w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
-                }
+            if w == 0
+                && let Some(k) = bisec2(i as u32, &mb_tables::JISX0213_JIS_U5_KEY)
+            {
+                w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
             }
             out.push(Unit {
                 cp: if w == 0 { BAD } else { w },
@@ -2862,10 +2856,10 @@ fn iso2022jp2004_units(s: &[u8]) -> Vec<Unit> {
             k -= mb_tables::JISX0213_P2_OFS[k] as usize;
             let idx = (s1 as usize + 94 + k) * 94 + s2 as usize;
             let mut w = tbl_at(&mb_tables::JISX0213, idx);
-            if w == 0 {
-                if let Some(k) = bisec2(idx as u32, &mb_tables::JISX0213_JIS_U5_KEY) {
-                    w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
-                }
+            if w == 0
+                && let Some(k) = bisec2(idx as u32, &mb_tables::JISX0213_JIS_U5_KEY)
+            {
+                w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
             }
             out.push(Unit {
                 cp: if w == 0 { BAD } else { w },
@@ -3920,24 +3914,23 @@ fn euctw_units(s: &[u8]) -> Vec<Unit> {
                 let c3 = s[p];
                 p += 1;
                 let ok3 = (0xA1..=0xA6).contains(&c3) || (0xC2..=0xFD).contains(&c3);
-                if (plane == 0 && ok3 && c3 != 0xC3)
-                    || (plane == 1 && c3 >= 0xA1 && c3 <= 0xF2)
-                    || (plane == 13 && c3 >= 0xA1 && c3 <= 0xE7)
+                if ((plane == 0 && ok3 && c3 != 0xC3)
+                    || (plane == 1 && (0xA1..=0xF2).contains(&c3))
+                    || (plane == 13 && (0xA1..=0xE7).contains(&c3)))
+                    && p < e
                 {
-                    if p < e {
-                        let c4 = s[p];
-                        p += 1;
-                        if (0xA1..=0xFE).contains(&c4) {
-                            let i = (c3 as usize - 0xA1) * 94 + c4 as usize - 0xA1;
-                            let t = match plane {
-                                0 => &mb_tables::CNS11643_1[..],
-                                1 => &mb_tables::CNS11643_2[..],
-                                _ => &mb_tables::CNS11643_14[..],
-                            };
-                            let w = tbl_at(t, i);
-                            out.push(unit(if w == 0 { BAD } else { w }, start, p - start));
-                            continue;
-                        }
+                    let c4 = s[p];
+                    p += 1;
+                    if (0xA1..=0xFE).contains(&c4) {
+                        let i = (c3 as usize - 0xA1) * 94 + c4 as usize - 0xA1;
+                        let t = match plane {
+                            0 => &mb_tables::CNS11643_1[..],
+                            1 => &mb_tables::CNS11643_2[..],
+                            _ => &mb_tables::CNS11643_14[..],
+                        };
+                        let w = tbl_at(t, i);
+                        out.push(unit(if w == 0 { BAD } else { w }, start, p - start));
+                        continue;
                     }
                 }
             }
@@ -4466,7 +4459,7 @@ fn ucs_jis(w: u32) -> u32 {
             0
         }
     };
-    if w < 0x0000 + 1120 {
+    if w < 1120 {
         t(&mb_tables::UCS_A1_JIS, 0x0000)
     } else if (0x2000..0x2000 + 4352).contains(&w) {
         t(&mb_tables::UCS_A2_JIS, 0x2000)
@@ -4601,26 +4594,28 @@ fn jis2004_s(w: u32) -> u32 {
             break;
         }
     }
-    if s == 0 && (0x1E00..=0x4DBF).contains(&w) {
-        if let Some(k) = bisec(w, &mb_tables::UCS_C1_JISX0213_TBL) {
-            s = mb_tables::UCS_C1_JISX0213_OFS[k] as u32 + w
-                - mb_tables::UCS_C1_JISX0213_TBL[2 * k] as u32;
-        }
+    if s == 0
+        && (0x1E00..=0x4DBF).contains(&w)
+        && let Some(k) = bisec(w, &mb_tables::UCS_C1_JISX0213_TBL)
+    {
+        s = mb_tables::UCS_C1_JISX0213_OFS[k] as u32 + w
+            - mb_tables::UCS_C1_JISX0213_TBL[2 * k] as u32;
     }
-    if s == 0 && (0x2000B..=0x2A6B2).contains(&w) {
-        if let Some(k) = bisec2(w - 0x20000, &mb_tables::JISX0213_U5_JIS_KEY) {
-            s = mb_tables::JISX0213_U5_JIS_TBL[k] as u32;
-        }
+    if s == 0
+        && (0x2000B..=0x2A6B2).contains(&w)
+        && let Some(k) = bisec2(w - 0x20000, &mb_tables::JISX0213_U5_JIS_KEY)
+    {
+        s = mb_tables::JISX0213_U5_JIS_TBL[k] as u32;
     }
     if s == 0 {
         if w == 0xFE45 {
             s = 0x233E;
         } else if w == 0xFE46 {
             s = 0x233D;
-        } else if (0xF91D..=0xF9DC).contains(&w) {
-            if let Some(k) = bisec2(w, &mb_tables::UCS_R2B_JISX0213_CMAP_KEY) {
-                s = mb_tables::UCS_R2B_JISX0213_CMAP_VAL[k] as u32;
-            }
+        } else if (0xF91D..=0xF9DC).contains(&w)
+            && let Some(k) = bisec2(w, &mb_tables::UCS_R2B_JISX0213_CMAP_KEY)
+        {
+            s = mb_tables::UCS_R2B_JISX0213_CMAP_VAL[k] as u32;
         }
     }
     s
@@ -4834,10 +4829,11 @@ fn cjk_code(k: Kind, w: u32) -> Option<u32> {
             } else {
                 0
             };
-            if s == 0 && w >= mb_tables::GB18030_C_TBL_KEY[0] as u32 {
-                if let Some(i) = bisec2(w, &mb_tables::GB18030_C_TBL_KEY) {
-                    s = mb_tables::GB18030_C_TBL_VAL[i] as u32;
-                }
+            if s == 0
+                && w >= mb_tables::GB18030_C_TBL_KEY[0] as u32
+                && let Some(i) = bisec2(w, &mb_tables::GB18030_C_TBL_KEY)
+            {
+                s = mb_tables::GB18030_C_TBL_VAL[i] as u32;
             }
             // 4-byte codes: the BMP ranges count upwards from 0x81308130
             if s == 0 && (0x80..=0xFFFF).contains(&w) {
@@ -5066,7 +5062,7 @@ struct Encoder {
     mode: Mode,
     out: Vec<u8>,
     /// reverse table of a single-byte encoding, resolved once per encoder
-    rev: Option<std::rc::Rc<Vec<(u32, u8)>>>,
+    rev: Option<std::rc::Rc<ReverseEncodingMap>>,
     /// the ISO-2022 state of the current encoding (`buf->state`)
     iso: u32,
     /// the codepoints of the current `from_wchar` call
@@ -5244,13 +5240,13 @@ impl Encoder {
             self.mob_write_utf8(c1);
         }
         if let Some(c1) = self.mob_flag.take() {
-            if cp >= nflags(b'B') && cp <= nflags(b'U') {
-                if let Some(k) = flag_kuten(kind, c1, cp) {
-                    if let Some(c) = pua_fwd(k, mob_pua(kind)) {
-                        self.mob_write_utf8(c);
-                        return;
-                    }
-                }
+            if cp >= nflags(b'B')
+                && cp <= nflags(b'U')
+                && let Some(k) = flag_kuten(kind, c1, cp)
+                && let Some(c) = pua_fwd(k, mob_pua(kind))
+            {
+                self.mob_write_utf8(c);
+                return;
             }
             self.subst(c1);
         }
@@ -5397,26 +5393,26 @@ impl Encoder {
             let Some(&w) = self.jis2004_pend.first() else {
                 return;
             };
-            if combines_2004(w) {
-                if let Some(k) = u2_index(w) {
-                    if self.jis2004_pend.len() < 2 {
-                        return;
-                    }
-                    let w2 = self.jis2004_pend[1];
-                    let mut k2 = k;
-                    if matches!(w, 0x254 | 0x28C | 0x259 | 0x25A) && w2 == 0x301 {
-                        k2 += 1;
-                    }
-                    if w2 == mb_tables::JISX0213_U2_TBL[2 * k2 + 1] as u32 {
-                        self.jis2004_pend.drain(..2);
-                        self.write_2004(mb_tables::JISX0213_U2_KEY[k2] as u32);
-                    } else {
-                        // the first codepoint falls back, the second is retried
-                        self.jis2004_pend.drain(..1);
-                        self.write_2004(mb_tables::JISX0213_U2_FB_TBL[k] as u32);
-                    }
-                    continue;
+            if combines_2004(w)
+                && let Some(k) = u2_index(w)
+            {
+                if self.jis2004_pend.len() < 2 {
+                    return;
                 }
+                let w2 = self.jis2004_pend[1];
+                let mut k2 = k;
+                if matches!(w, 0x254 | 0x28C | 0x259 | 0x25A) && w2 == 0x301 {
+                    k2 += 1;
+                }
+                if w2 == mb_tables::JISX0213_U2_TBL[2 * k2 + 1] as u32 {
+                    self.jis2004_pend.drain(..2);
+                    self.write_2004(mb_tables::JISX0213_U2_KEY[k2] as u32);
+                } else {
+                    // the first codepoint falls back, the second is retried
+                    self.jis2004_pend.drain(..1);
+                    self.write_2004(mb_tables::JISX0213_U2_FB_TBL[k] as u32);
+                }
+                continue;
             }
             self.jis2004_pend.drain(..1);
             match jis2004_s(w) {
@@ -5549,8 +5545,8 @@ impl Encoder {
                         };
                         if c != row[index] as u32 {
                             // the hint and everything matched so far are errors
-                            for j in 1..index {
-                                self.subst(row[j] as u32);
+                            for &unit in &row[1..index] {
+                                self.subst(unit as u32);
                             }
                             self.subst(c);
                             self.mac_pend.drain(..index);
@@ -5765,9 +5761,9 @@ impl Encoder {
         // cp932 vendor rows: ext1 in row 0x2D, ext2 from row 0x79
         if s.is_none() {
             if let Some(i) = ext_position(&mb_tables::CP932EXT1, w) {
-                s = Some(((i / 94) + 0x2D) << 8 | (i % 94) + 0x21);
+                s = Some((((i / 94) + 0x2D) << 8) | ((i % 94) + 0x21));
             } else if let Some(i) = ext_position(&mb_tables::CP932EXT2, w) {
-                s = Some(((i / 94) + 0x79) << 8 | (i % 94) + 0x21);
+                s = Some((((i / 94) + 0x79) << 8) | ((i % 94) + 0x21));
             }
         }
         if let Some(k) = emoji_uni2kuten(kind, w) {
@@ -5917,10 +5913,7 @@ impl Encoder {
                 Some(())
             }
             Kind::Hz => {
-                let s = match gbk_pos(cp) {
-                    Some(s) => s,
-                    None => return None,
-                };
+                let s = gbk_pos(cp)?;
                 if s < 0x80 {
                     if self.gb {
                         self.out.extend_from_slice(b"~}");
@@ -6208,7 +6201,7 @@ impl Encoder {
                 if (nflags(b'B')..=nflags(b'U')).contains(&w2) {
                     for (n, code) in NFLAGS_S.iter().zip(NFLAGS_CODE_KDDI.iter()) {
                         if w == nflags(n[0]) && w2 == nflags(n[1]) {
-                            s = kddi_code(*code as u32);
+                            s = kddi_code(*code);
                             break;
                         }
                     }
@@ -6221,17 +6214,17 @@ impl Encoder {
             } else if w == 0xAE {
                 s = kddi_code(0x27DD);
             } else if (0x2002..=0x3299).contains(&w) {
-                if let Some(k) = bisec2(w, &mb_tables::EMOJI_UNI2CODE_KDDI2_KEY) {
+                if let Some(k) = bisec2(w, mb_tables::EMOJI_UNI2CODE_KDDI2_KEY) {
                     s = kddi_code(mb_tables::EMOJI_UNI2CODE_KDDI2_CODE[k] as u32);
                 }
             } else if (0x1F004..=0x1F6C0).contains(&w) {
-                if let Some(k) = bisec2(w - 0x10000, &mb_tables::EMOJI_UNI2CODE_KDDI3_KEY) {
+                if let Some(k) = bisec2(w - 0x10000, mb_tables::EMOJI_UNI2CODE_KDDI3_KEY) {
                     s = kddi_code(mb_tables::EMOJI_UNI2CODE_KDDI3_CODE[k] as u32);
                 }
-            } else if (0xFE82D..=0xFEE4A).contains(&w) {
-                if let Some(k) = bisec2(w - 0xF0000, &mb_tables::EMOJI_UNI2CODE_KDDI5_KEY) {
-                    s = kddi_code(mb_tables::EMOJI_UNI2CODE_KDDI5_CODE[k] as u32);
-                }
+            } else if (0xFE82D..=0xFEE4A).contains(&w)
+                && let Some(k) = bisec2(w - 0xF0000, mb_tables::EMOJI_UNI2CODE_KDDI5_KEY)
+            {
+                s = kddi_code(mb_tables::EMOJI_UNI2CODE_KDDI5_CODE[k] as u32);
             }
             if s == 0 || s >= 0xA1A1 {
                 s = 0;
@@ -6298,10 +6291,10 @@ impl Encoder {
                 if let Some(k) = cp932ext1_index(w) {
                     s = ((((k / 94) + 0x2D) << 8) + (k % 94) + 0x21) as u32;
                 }
-                if s == 0 {
-                    if let Some(k) = mb_tables::CP932EXT3.iter().position(|&c| c as u32 == w) {
-                        s = cp932ext3_jis(k as i32);
-                    }
+                if s == 0
+                    && let Some(k) = mb_tables::CP932EXT3.iter().position(|&c| c as u32 == w)
+                {
+                    s = cp932ext3_jis(k as i32);
                 }
             }
             if s == 0 && w != 0 {
@@ -6357,31 +6350,30 @@ impl Encoder {
                 }
             };
             let mut s = 0;
-            if w == 0xE6
+            if (w == 0xE6
                 || (0x254..=0x2E9).contains(&w)
                 || (0x304B..=0x3053).contains(&w)
                 || (0x30AB..=0x30C8).contains(&w)
-                || w == 0x31F7
+                || w == 0x31F7)
+                && let Some(k) = u2_index(w)
             {
-                if let Some(k) = u2_index(w) {
-                    if i == cps.len() {
-                        if !end {
-                            self.u2 = Some(k);
-                            return;
-                        }
+                if i == cps.len() {
+                    if !end {
+                        self.u2 = Some(k);
+                        return;
+                    }
+                } else {
+                    let w2 = cps[i];
+                    i += 1;
+                    let mut k = k;
+                    if matches!(w, 0x254 | 0x28C | 0x259 | 0x25A) && w2 == 0x301 {
+                        k += 1;
+                    }
+                    if w2 == mb_tables::JISX0213_U2_TBL[2 * k + 1] as u32 {
+                        s = mb_tables::JISX0213_U2_KEY[k] as u32;
                     } else {
-                        let w2 = cps[i];
-                        i += 1;
-                        let mut k = k;
-                        if matches!(w, 0x254 | 0x28C | 0x259 | 0x25A) && w2 == 0x301 {
-                            k += 1;
-                        }
-                        if w2 == mb_tables::JISX0213_U2_TBL[2 * k + 1] as u32 {
-                            s = mb_tables::JISX0213_U2_KEY[k] as u32;
-                        } else {
-                            i -= 1;
-                            s = mb_tables::JISX0213_U2_FB_TBL[k] as u32;
-                        }
+                        i -= 1;
+                        s = mb_tables::JISX0213_U2_FB_TBL[k] as u32;
                     }
                 }
             }
@@ -6989,9 +6981,7 @@ fn check_jis(s: &[u8]) -> bool {
             if tab.get(i).copied().unwrap_or(0) == 0 {
                 return false;
             }
-        } else if c < 0x80 {
-            continue;
-        } else if (0xA1..=0xDF).contains(&c) {
+        } else if c < 0x80 || (0xA1..=0xDF).contains(&c) {
             continue;
         } else {
             return false;
@@ -7530,7 +7520,7 @@ fn guess_many(
         let mut pre = 0;
         let mut drop = false;
         for s in strings {
-            if enc_check(*e, s) == Some(false) {
+            if enc_check(e, s) == Some(false) {
                 if strict {
                     drop = true;
                     break;
@@ -7549,7 +7539,7 @@ fn guess_many(
     for (i, (e, pre)) in cands.iter().enumerate() {
         let mut demerits = *pre;
         for s in strings {
-            for x in units(*e, skip_bom(*e, s)) {
+            for x in units(e, skip_bom(e, s)) {
                 if x.is_bad() {
                     if strict {
                         demerits = u64::MAX;
@@ -7777,7 +7767,7 @@ fn mb_substitute_character(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         }
         Some(v) => {
             let c = to_long(v);
-            if c < 0 || c >= 0x110000 || (0xD800..0xE000).contains(&c) {
+            if !(0..0x110000).contains(&c) || (0xD800..0xE000).contains(&c) {
                 vm.value_error(
                     "mb_substitute_character(): Argument #1 ($substitute_character) is not a valid codepoint",
                 );
@@ -7853,11 +7843,11 @@ fn mb_send_mail(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         if !has_arg(a, i) {
             continue;
         }
-        if let Zval::Str(s) = arg(a, i) {
-            if s.as_bytes().contains(&0) {
-                vm.arg_value_error(i + 1, "must not contain any null bytes");
-                return Zval::Null;
-            }
+        if let Zval::Str(s) = arg(a, i)
+            && s.as_bytes().contains(&0)
+        {
+            vm.arg_value_error(i + 1, "must not contain any null bytes");
+            return Zval::Null;
         }
     }
     if !has_arg(a, 2) {
@@ -7891,7 +7881,7 @@ fn mb_send_mail(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             // php_strtok_r(p, "= "): the parameter name, then its value
             let rest = String::from_utf8_lossy(&v[p + 1..]).into_owned();
             let mut it = rest
-                .split(|c: char| c == '=' || c == ' ' || c == '"')
+                .split(['=', ' ', '"'])
                 .filter(|s| !s.is_empty())
                 .skip(1);
             if let Some(charset) = it.next() {
@@ -8241,17 +8231,16 @@ pub(crate) fn input_encoding_name<'a>(vm: &'a Vm<'_>) -> &'a [u8] {
 pub(crate) fn encoding_changed(vm: &mut Vm, startup: bool) {
     // MBSTRG(internal_encoding_set) / (http_input_set) are only set by the
     // deprecated mbstring.* directives, which take precedence
-    if vm
+    if !vm
         .ini
-        .get(b"mbstring.internal_encoding".as_slice())
-        .is_none()
+        .contains_key(b"mbstring.internal_encoding".as_slice())
     {
         let name = internal_encoding_name(vm).to_vec();
         if !name.is_empty() {
             set_internal_encoding(vm, &name, startup);
         }
     }
-    if vm.ini.get(b"mbstring.http_input".as_slice()).is_none() {
+    if !vm.ini.contains_key(b"mbstring.http_input".as_slice()) {
         let name = input_encoding_name(vm).to_vec();
         if !name.is_empty() && lookup(&name).is_none() {
             ini_encoding_list(vm, &name, startup);
@@ -8947,10 +8936,10 @@ impl Scut {
             if let Some(k) = cp932ext1_index(c) {
                 s1 = ((((k / 94) + 0x2D) << 8) + (k % 94) + 0x21) as i64;
             }
-            if s1 <= 0 {
-                if let Some(k) = mb_tables::CP932EXT3.iter().position(|&x| x as u32 == c) {
-                    s1 = cp932ext3_jis(k as i32) as i64;
-                }
+            if s1 <= 0
+                && let Some(k) = mb_tables::CP932EXT3.iter().position(|&x| x as u32 == c)
+            {
+                s1 = cp932ext3_jis(k as i32) as i64;
             }
             if c == 0 {
                 s1 = 0;
@@ -9026,13 +9015,13 @@ impl Scut {
             return true;
         }
         let hit = if (0x2002..=0x3299).contains(&c) {
-            bisec2(c, &mb_tables::EMOJI_UNI2CODE_KDDI2_KEY)
+            bisec2(c, mb_tables::EMOJI_UNI2CODE_KDDI2_KEY)
                 .map(|k| mb_tables::EMOJI_UNI2CODE_KDDI2_CODE[k])
         } else if (0x1F004..=0x1F6C0).contains(&c) {
-            bisec2(c - 0x10000, &mb_tables::EMOJI_UNI2CODE_KDDI3_KEY)
+            bisec2(c - 0x10000, mb_tables::EMOJI_UNI2CODE_KDDI3_KEY)
                 .map(|k| mb_tables::EMOJI_UNI2CODE_KDDI3_CODE[k])
         } else if (0xFE82D..=0xFEE4A).contains(&c) {
-            bisec2(c - 0xF0000, &mb_tables::EMOJI_UNI2CODE_KDDI5_KEY)
+            bisec2(c - 0xF0000, mb_tables::EMOJI_UNI2CODE_KDDI5_KEY)
                 .map(|k| mb_tables::EMOJI_UNI2CODE_KDDI5_CODE[k])
         } else {
             None
@@ -9113,12 +9102,11 @@ impl Scut {
                     || (0x304B..=0x3053).contains(&c)
                     || (0x30AB..=0x30C8).contains(&c)
                     || c == 0x31F7)
+                && let Some(k) = u2_index(c)
             {
-                if let Some(k) = u2_index(c) {
-                    self.f.est += 1;
-                    self.f.ecache = k as u32;
-                    return;
-                }
+                self.f.est += 1;
+                self.f.ecache = k as u32;
+                return;
             }
             if self.f.est & 0xf == 1
                 && (self.f.ecache as usize) <= mb_tables::JISX0213_U2_TBL.len() / 2
@@ -9845,7 +9833,7 @@ fn dec_2004(f: &mut Filt, c: u32, out: &mut [u32; 8], n: &mut usize) {
         }
         1 => {
             f.dst &= !0xf;
-            let c1 = f.dcache as u32;
+            let c1 = f.dcache;
             if !(0x21..=0x7E).contains(&c) {
                 out[*n] = BAD;
                 *n += 1;
@@ -9853,35 +9841,34 @@ fn dec_2004(f: &mut Filt, c: u32, out: &mut [u32; 8], n: &mut usize) {
             }
             let w1 = (c1 << 8) | c;
             let mut w = 0;
-            if (0x2477..=0x2479).contains(&w1)
+            if ((0x2477..=0x2479).contains(&w1)
                 || (0x2479..=0x247B).contains(&w1)
                 || (0x2577..=0x257E).contains(&w1)
                 || w1 == 0x2678
                 || w1 == 0x2B44
                 || (0x2B48..=0x2B4F).contains(&w1)
-                || (0x2B65..=0x2B66).contains(&w1)
+                || (0x2B65..=0x2B66).contains(&w1))
+                && let Some(k) = bisec2(w1, &mb_tables::JISX0213_U2_KEY)
             {
-                if let Some(k) = bisec2(w1, &mb_tables::JISX0213_U2_KEY) {
-                    out[*n] = mb_tables::JISX0213_U2_TBL[2 * k] as u32;
-                    *n += 1;
-                    w = mb_tables::JISX0213_U2_TBL[2 * k + 1] as u32;
-                }
+                out[*n] = mb_tables::JISX0213_U2_TBL[2 * k] as u32;
+                *n += 1;
+                w = mb_tables::JISX0213_U2_TBL[2 * k + 1] as u32;
             }
             let idx = (c1 as usize - 0x21) * 94 + c as usize - 0x21;
             if w == 0 {
                 w = tbl_at(&mb_tables::JISX0213, idx);
             }
-            if w == 0 {
-                if let Some(k) = bisec2(idx as u32, &mb_tables::JISX0213_JIS_U5_KEY) {
-                    w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
-                }
+            if w == 0
+                && let Some(k) = bisec2(idx as u32, &mb_tables::JISX0213_JIS_U5_KEY)
+            {
+                w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
             }
             out[*n] = if w == 0 { BAD } else { w };
             *n += 1;
         }
         4 => {
             f.dst &= !0xF;
-            let c1 = f.dcache as u32;
+            let c1 = f.dcache;
             if !(0x21..=0x7E).contains(&c) {
                 out[*n] = BAD;
                 *n += 1;
@@ -9905,10 +9892,10 @@ fn dec_2004(f: &mut Filt, c: u32, out: &mut [u32; 8], n: &mut usize) {
             k -= mb_tables::JISX0213_P2_OFS[k] as usize;
             let idx = (s1 as usize + 94 + k) * 94 + s2 as usize;
             let mut w = tbl_at(&mb_tables::JISX0213, idx);
-            if w == 0 {
-                if let Some(k) = bisec2(idx as u32, &mb_tables::JISX0213_JIS_U5_KEY) {
-                    w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
-                }
+            if w == 0
+                && let Some(k) = bisec2(idx as u32, &mb_tables::JISX0213_JIS_U5_KEY)
+            {
+                w = mb_tables::JISX0213_JIS_U5_TBL[k] as u32 + 0x20000;
             }
             out[*n] = if w == 0 { BAD } else { w };
             *n += 1;
@@ -9994,7 +9981,7 @@ fn dec_kr(f: &mut Filt, c: u32, out: &mut [u32; 8], n: &mut usize) {
         }
         1 => {
             f.dst = 0x10;
-            let c1 = f.dcache as u32;
+            let c1 = f.dcache;
             let flag = if (0x20..0x47).contains(&c1) {
                 1
             } else if (0x47..=0x7E).contains(&c1) && c1 != 0x49 {
@@ -10513,6 +10500,10 @@ fn mb_str_split(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 
 /// character-wise search inside `hay[from..limit]`, returning the index of
 /// the match's first unit
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The regular expression search shares this entry point across mbregex builtins"
+)]
 fn find(
     e: Enc,
     hay: &[Unit],
@@ -10538,7 +10529,7 @@ fn find(
             let ab = &hay_bytes[a.start..a.start + a.len];
             let bb = &needle_bytes[b.start..b.start + b.len];
             if ci {
-                ab.to_ascii_lowercase() == bb.to_ascii_lowercase()
+                ab.eq_ignore_ascii_case(bb)
             } else {
                 ab == bb
             }
@@ -10585,9 +10576,7 @@ fn find(
 fn strpos_common(vm: &mut Vm, a: &mut CallArgs, reverse: bool, ci: bool) -> Option<usize> {
     let hay = bytes_arg(vm, a, 0);
     let needle = bytes_arg(vm, a, 1);
-    let Some(e) = enc_arg(vm, a, 3, 4) else {
-        return None;
-    };
+    let e = enc_arg(vm, a, 3, 4)?;
     let hu = units(e, &hay);
     let nu = units(e, &needle);
     let n = hu.len() as i64;
@@ -10940,10 +10929,7 @@ fn ulcfirst(vm: &mut Vm, a: &mut CallArgs, title: bool) -> Zval {
 }
 
 /// `mb_convert_kana_flags`: the `i`th flag is bit `1 << i`.
-const KANA_FLAGS: [u8; 17] = [
-    b'A', b'R', b'N', b'S', b'K', b'H', b'M', b'C', b'a', b'r', b'n', b's', b'k', b'h', b'm', b'c',
-    b'V',
-];
+const KANA_FLAGS: [u8; 17] = *b"ARNSKHMCarnskhmcV";
 
 /// `PHP_FUNCTION(mb_convert_kana)`
 fn mb_convert_kana(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -11035,9 +11021,9 @@ fn mb_convert_case(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let st = bytes_arg(vm, a, 0);
     let m = to_long(&arg(a, 1));
     if !(0..=7).contains(&m) {
-        vm.value_error(format!(
-            "mb_convert_case(): Argument #2 ($mode) must be one of the MB_CASE_* constants"
-        ));
+        vm.value_error(
+            "mb_convert_case(): Argument #2 ($mode) must be one of the MB_CASE_* constants",
+        );
         return Zval::Str(ZStr::empty());
     }
     let Some(e) = enc_arg(vm, a, 2, 3) else {
@@ -11179,7 +11165,7 @@ fn mb_convert_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     // remove_non_encodings_from_elist: byte encodings never win detection
     let mut list = list;
     if list.len() > 1 {
-        list.retain(|e| !is_non_encoding(*e));
+        list.retain(|e| !is_non_encoding(e));
     }
     if list.is_empty() {
         vm.value_error(
@@ -11430,7 +11416,7 @@ fn mb_convert_variables(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let from = if list.len() == 1 {
         list[0]
     } else {
-        list.retain(|e| !is_non_encoding(*e));
+        list.retain(|e| !is_non_encoding(e));
         // all strings in all variables are scored together
         let mut strings: Vec<Vec<u8>> = Vec::new();
         for v in &a.slice(2..) {
@@ -11492,11 +11478,11 @@ fn collect_strings(vm: &mut Vm, v: &Zval, out: &mut Vec<Vec<u8>>, seen: &mut Vec
     match v {
         Zval::Ref(r) => {
             let v = r.get();
-            return collect_strings(vm, &v, out, seen);
+            collect_strings(vm, &v, out, seen)
         }
         Zval::Str(s) => {
             out.push(s.to_vec());
-            return false;
+            false
         }
         Zval::Arr(arr) => {
             let id = ArrayHandle::as_ptr(arr) as usize;
@@ -11512,7 +11498,7 @@ fn collect_strings(vm: &mut Vm, v: &Zval, out: &mut Vec<Vec<u8>>, seen: &mut Vec
                 }
             }
             seen.pop();
-            return over;
+            over
         }
         Zval::Obj(o) => {
             let id = o.as_ptr() as usize;
@@ -11528,20 +11514,18 @@ fn collect_strings(vm: &mut Vm, v: &Zval, out: &mut Vec<Vec<u8>>, seen: &mut Vec
                     break;
                 }
             }
-            if !over {
-                if let Some(d) = o.dyn_props.borrow().as_ref() {
-                    for (_, v) in d.iter() {
-                        if collect_strings(vm, &v, out, seen) {
-                            over = true;
-                            break;
-                        }
+            if !over && let Some(d) = o.dyn_props.borrow().as_ref() {
+                for (_, v) in d.iter() {
+                    if collect_strings(vm, &v, out, seen) {
+                        over = true;
+                        break;
                     }
                 }
             }
             seen.pop();
-            return over;
+            over
         }
-        _ => return false,
+        _ => false,
     }
 }
 
@@ -11594,7 +11578,7 @@ fn mb_ord(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 
 fn mb_chr(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let cp = to_long(&arg(a, 0));
-    if cp < 0 || cp > 0x10FFFF {
+    if !(0..=0x10FFFF).contains(&cp) {
         return Zval::Bool(false);
     }
     let Some(e) = enc_arg(vm, a, 1, 2) else {
@@ -11776,11 +11760,11 @@ fn mb_check_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         seen.push(id);
         let mut ok = true;
         for (k, v) in arr.iter() {
-            if let Key::Str(s) = &*k {
-                if !valid_str(enc, s) {
-                    ok = false;
-                    break;
-                }
+            if let Key::Str(s) = &*k
+                && !valid_str(enc, s)
+            {
+                ok = false;
+                break;
             }
             let val = match &*v {
                 Zval::Ref(r) => r.get(),
@@ -11845,7 +11829,7 @@ fn mb_detect_encoding(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let strict = has_arg(a, 2) && crate::vm::ops::truthy(&arg(a, 2));
     // remove_non_encodings_from_elist: byte encodings never win detection
     let mut list = list;
-    list.retain(|e| !is_non_encoding(*e));
+    list.retain(|e| !is_non_encoding(e));
     // mb_detect_encoding(): passing mb_list_encodings() itself means the order
     // of the candidates is not significant
     let order_significant = !list_is_all_encodings(&arg(a, 1));
@@ -11883,26 +11867,25 @@ fn try_long(v: &Zval) -> Option<i64> {
         Zval::Null | Zval::Bool(false) => Some(0),
         Zval::Bool(true) => Some(1),
         Zval::Double(d) => Some(*d as i64),
-        Zval::Str(s) => match crate::vm::ops::is_numeric_str(s.as_bytes(), true) {
-            Some(n) => Some(match n.num {
-                crate::vm::ops::Num::Long(i) => i,
-                crate::vm::ops::Num::Double(d) => d as i64,
-            }),
-            None => None,
-        },
+        Zval::Str(s) => crate::vm::ops::is_numeric_str(s.as_bytes(), true).map(|n| match n.num {
+            crate::vm::ops::Num::Long(i) => i,
+            crate::vm::ops::Num::Double(d) => d as i64,
+        }),
         _ => None,
     }
 }
 
 /// `html_numeric_entity_convert`
 fn entity_convert(w: u32, map: &[u32]) -> Option<u32> {
-    map.chunks_exact(4)
+    map.as_chunks::<4>()
+        .0
+        .iter()
         .find_map(|m| (w >= m[0] && w <= m[1]).then(|| w.wrapping_add(m[2]) & m[3]))
 }
 
 /// `html_numeric_entity_deconvert`
 fn entity_deconvert(n: u32, map: &[u32]) -> Option<u32> {
-    map.chunks_exact(4).find_map(|m| {
+    map.as_chunks::<4>().0.iter().find_map(|m| {
         let cp = n.wrapping_sub(m[2]);
         (cp >= m[0] && cp <= m[1]).then_some(cp)
     })
@@ -12142,8 +12125,7 @@ fn mime_encode_wchars(
         while p < e {
             let w = wbuf[p];
             p += 1;
-            if w < 0x20
-                || w > 0x7E
+            if !(0x20..=0x7E).contains(&w)
                 || w == b'?' as u32
                 || w == b'=' as u32
                 || w == b'_' as u32
@@ -12432,22 +12414,22 @@ fn mb_decode_mimeheader(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut space_pending = false;
     while p < e {
         let c = st[p];
-        if c == b'=' && e - p >= 6 && st[p + 1] == b'?' {
-            if let Some(i) = st[p + 2..].iter().position(|&x| x == b'?') {
-                if e - (p + 2 + i) >= 3 {
-                    if let Some(np) = decode_encoded_word(&st, p, &mut out) {
-                        p = np;
-                        space_pending = false;
-                        if p < e && matches!(st[p], b'\n' | b'\r' | b'\t' | b' ') {
-                            while p < e && matches!(st[p], b'\n' | b'\r' | b'\t' | b' ') {
-                                p += 1;
-                            }
-                            space_pending = true;
-                        }
-                        continue;
-                    }
+        if c == b'='
+            && e - p >= 6
+            && st[p + 1] == b'?'
+            && let Some(i) = st[p + 2..].iter().position(|&x| x == b'?')
+            && e - (p + 2 + i) >= 3
+            && let Some(np) = decode_encoded_word(&st, p, &mut out)
+        {
+            p = np;
+            space_pending = false;
+            if p < e && matches!(st[p], b'\n' | b'\r' | b'\t' | b' ') {
+                while p < e && matches!(st[p], b'\n' | b'\r' | b'\t' | b' ') {
+                    p += 1;
                 }
+                space_pending = true;
             }
+            continue;
         }
         if space_pending {
             out.push(b' ' as u32);
@@ -12506,10 +12488,10 @@ fn mb_encode_mimeheader(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             e
         }
     };
-    if let Some(Zval::Str(s)) = a.get(2).as_deref() {
-        if !s.is_empty() {
-            base64 = !matches!(s.as_bytes()[0], b'Q' | b'q');
-        }
+    if let Some(Zval::Str(s)) = a.get(2).as_deref()
+        && !s.is_empty()
+    {
+        base64 = !matches!(s.as_bytes()[0], b'Q' | b'q');
     }
     let lf = match a.get(3).as_deref() {
         Some(Zval::Str(s)) => s.to_vec(),

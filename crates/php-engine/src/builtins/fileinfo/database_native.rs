@@ -116,6 +116,29 @@ pub(super) fn readable(path: &CStr) -> bool {
     unsafe { libc::access(path.as_ptr(), libc::R_OK) == 0 }
 }
 
+// Keep host qsort's equal-root permutation: equal roots can have distinct children.
+// C only moves initialized Copy proxy records, never Box/Vec owners.
+// The synchronous comparator retains neither pointers nor Rust references.
+#[allow(unsafe_code)]
+pub(super) fn sort_entries(entries: &mut [super::database::SortEntry]) {
+    unsafe extern "C" fn compare(
+        left: *const std::ffi::c_void,
+        right: *const std::ffi::c_void,
+    ) -> c_int {
+        let left = unsafe { &*left.cast::<super::database::SortEntry>() };
+        let right = unsafe { &*right.cast::<super::database::SortEntry>() };
+        super::database::compare_sort_entries(left, right) as c_int
+    }
+    unsafe {
+        libc::qsort(
+            entries.as_mut_ptr().cast(),
+            entries.len(),
+            size_of::<super::database::SortEntry>(),
+            Some(compare),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,28 +191,5 @@ mod tests {
             });
             assert!(result.is_err());
         }
-    }
-}
-
-// Keep host qsort's equal-root permutation: equal roots can have distinct children.
-// C only moves initialized Copy proxy records, never Box/Vec owners.
-// The synchronous comparator retains neither pointers nor Rust references.
-#[allow(unsafe_code)]
-pub(super) fn sort_entries(entries: &mut [super::database::SortEntry]) {
-    unsafe extern "C" fn compare(
-        left: *const std::ffi::c_void,
-        right: *const std::ffi::c_void,
-    ) -> c_int {
-        let left = unsafe { &*left.cast::<super::database::SortEntry>() };
-        let right = unsafe { &*right.cast::<super::database::SortEntry>() };
-        super::database::compare_sort_entries(left, right) as c_int
-    }
-    unsafe {
-        libc::qsort(
-            entries.as_mut_ptr().cast(),
-            entries.len(),
-            size_of::<super::database::SortEntry>(),
-            Some(compare),
-        );
     }
 }

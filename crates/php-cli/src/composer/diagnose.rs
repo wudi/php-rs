@@ -297,6 +297,8 @@ fn nearly_full(_: &Path) -> bool {
     false
 }
 
+type NetworkTarget = (String, Url, bool, Vec<String>, Option<String>);
+
 fn network(
     root: &Path,
     settings: &Value,
@@ -308,7 +310,7 @@ fn network(
         .iter()
         .find(|(host, _)| host == "github.com")
         .map(|(_, tok)| tok.clone());
-    let mut targets: Vec<(String, Url, bool, Vec<String>, Option<String>)> = Vec::new();
+    let mut targets: Vec<NetworkTarget> = Vec::new();
     for proto in ["http", "https"] {
         targets.push((
             format!("Checking {proto} connectivity to packagist"),
@@ -386,7 +388,9 @@ fn network(
         rate_headers,
         None,
     ));
-    if env::var_os("COMPOSER_DISABLE_NETWORK").is_some_and(|value| value != "" && value != "0") {
+    if env::var_os("COMPOSER_DISABLE_NETWORK")
+        .is_some_and(|value| !value.is_empty() && value != "0")
+    {
         for (label, _, _, _, _) in targets {
             println!("{label}: {NETWORK_DISABLED}");
         }

@@ -24,6 +24,12 @@ pub struct ObCtx {
     pub init: bool,
 }
 
+impl Default for ObCtx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ObCtx {
     pub fn new() -> ObCtx {
         ObCtx {
@@ -202,20 +208,18 @@ pub fn stack_handler(vm: &mut Vm, level: usize, data: &[u8], op: i64) -> Vec<u8>
     // the header goes out once, on the first successful pass
     let clean_only = op & OB_CLEAN != 0;
     let start_not_final = op & OB_START != 0 && op & OB_FINAL == 0;
-    if !clean_only || start_not_final {
-        if !(vm.ob[level].flags & 0x1000 != 0) {
-            // ob_start("ob_gzhandler") leaves ZLIBG(output_compression) at 0;
-            // only the INI-started buffer carries it
-            let in_ini = vm.ob[level].name.as_bytes() == b"zlib output compression";
-            if vm.headers_sent || (in_ini && vm.ext.output_compression == 0) {
-                if let Some(c) = vm.ob[level].gz_ctx.as_mut() {
-                    c.end();
-                }
-                return data.to_vec();
+    if (!clean_only || start_not_final) && !(vm.ob[level].flags & 0x1000 != 0) {
+        // ob_start("ob_gzhandler") leaves ZLIBG(output_compression) at 0;
+        // only the INI-started buffer carries it
+        let in_ini = vm.ob[level].name.as_bytes() == b"zlib output compression";
+        if vm.headers_sent || (in_ini && vm.ext.output_compression == 0) {
+            if let Some(c) = vm.ob[level].gz_ctx.as_mut() {
+                c.end();
             }
-            add_header(vm, encoding);
-            vm.ob[level].flags |= 0x1000;
+            return data.to_vec();
         }
+        add_header(vm, encoding);
+        vm.ob[level].flags |= 0x1000;
     }
     out
 }

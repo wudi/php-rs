@@ -1263,37 +1263,37 @@ impl<'e> Compiler<'e> {
         } else {
             "function"
         };
-        if let Some(rt) = f.return_type.clone() {
-            if !is_gen {
-                if rt.is_void() && e.is_some() {
-                    if matches!(e.and_then(Self::literal_value), Some(Zval::Null)) {
-                        return err(
-                            format!(
-                                "A void {what} must not return a value (did you mean \"return;\" instead of \"return null;\"?)"
-                            ),
-                            line,
-                        );
-                    }
-                    return err(format!("A void {what} must not return a value"), line);
-                }
-                if rt.is_never() {
-                    return err(format!("A never-returning {what} must not return"), line);
-                }
-                if e.is_none() && !rt.is_void() {
-                    // mixed allows null, so it takes the "did you mean" form
-                    if rt.allows_null() {
-                        return err(
-                            format!(
-                                "A {what} with return type must return a value (did you mean \"return null;\" instead of \"return;\"?)"
-                            ),
-                            line,
-                        );
-                    }
+        if let Some(rt) = f.return_type.clone()
+            && !is_gen
+        {
+            if rt.is_void() && e.is_some() {
+                if matches!(e.and_then(Self::literal_value), Some(Zval::Null)) {
                     return err(
-                        format!("A {what} with return type must return a value"),
+                        format!(
+                            "A void {what} must not return a value (did you mean \"return;\" instead of \"return null;\"?)"
+                        ),
                         line,
                     );
                 }
+                return err(format!("A void {what} must not return a value"), line);
+            }
+            if rt.is_never() {
+                return err(format!("A never-returning {what} must not return"), line);
+            }
+            if e.is_none() && !rt.is_void() {
+                // mixed allows null, so it takes the "did you mean" form
+                if rt.allows_null() {
+                    return err(
+                        format!(
+                            "A {what} with return type must return a value (did you mean \"return null;\" instead of \"return;\"?)"
+                        ),
+                        line,
+                    );
+                }
+                return err(
+                    format!("A {what} with return type must return a value"),
+                    line,
+                );
             }
         }
         let mut val = match e {
@@ -1310,15 +1310,16 @@ impl<'e> Compiler<'e> {
                 }
             }
         };
-        if self.cur().has_return_type && !is_gen {
-            if let Some(rt) = &self.cur().return_type {
-                if !rt.is_void() && !rt.is_mixed() {
-                    // VERIFY_RETURN_TYPE produces the (possibly coerced) value
-                    let t = self.new_tmp();
-                    self.emit(Opcode::VerifyReturnType, val, Operand::Unused, t);
-                    val = t;
-                }
-            }
+        if self.cur().has_return_type
+            && !is_gen
+            && let Some(rt) = &self.cur().return_type
+            && !rt.is_void()
+            && !rt.is_mixed()
+        {
+            // VERIFY_RETURN_TYPE produces the (possibly coerced) value
+            let t = self.new_tmp();
+            self.emit(Opcode::VerifyReturnType, val, Operand::Unused, t);
+            val = t;
         }
         // run finally blocks / free loop vars before returning
         let has_finally = self

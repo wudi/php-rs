@@ -299,6 +299,10 @@ pub(super) fn resolve_and_install(
     )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The solver entry point receives explicit project and repository settings"
+)]
 pub(super) fn select_project(
     root: &Path,
     source: &[u8],
@@ -1003,6 +1007,14 @@ fn links(value: &Value, version: &str) -> Result<Vec<Link>> {
         .collect()
 }
 
+type PendingLink<'a> = (
+    Option<&'a str>,
+    String,
+    &'a Link,
+    Vec<&'a Candidate<'a>>,
+    HashSet<&'a str>,
+);
+
 struct Candidate<'a> {
     data: &'a Value,
     required_publication_source: Option<&'a str>,
@@ -1124,6 +1136,10 @@ pub(super) fn package_lock_data(data: &Value) -> Value {
 
 type Pool<'a> = HashMap<String, Vec<Candidate<'a>>>;
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The solver entry point receives explicit project and repository settings"
+)]
 fn load_pool<'a>(
     repositories: &'a [repository::Repository<'_>],
     advisories: &Advisories,
@@ -1641,13 +1657,7 @@ impl<'a> Solver<'a> {
                 .map(move |link| (owner, label.clone(), link))
         });
 
-        let mut next: Option<(
-            Option<&'a str>,
-            String,
-            &'a Link,
-            Vec<&'a Candidate<'a>>,
-            HashSet<&'a str>,
-        )> = None;
+        let mut next: Option<PendingLink<'a>> = None;
 
         for (owner, requester, link) in root_links
             .chain(pkg_links)

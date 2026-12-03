@@ -3,6 +3,8 @@
 //! checked JIT executor.
 
 #![forbid(unsafe_code)]
+// ZStr hashes its immutable bytes. Its interior Cell only caches that hash.
+#![allow(clippy::mutable_key_type)]
 
 use crate::array::FastHashMap;
 use std::borrow::Cow;
@@ -797,7 +799,8 @@ pub fn analyze_loop(
                 };
                 dense_arr_slots.insert(arr_slot);
                 fe_reset_slots.insert(iter_slot);
-                if !fe_iter_index.contains_key(&iter_slot) {
+                if let std::collections::hash_map::Entry::Vacant(e) = fe_iter_index.entry(iter_slot)
+                {
                     if fe_iters.len() >= MAX_JIT_ITERS {
                         return None;
                     }
@@ -814,14 +817,15 @@ pub fn analyze_loop(
                         arr_php_slot: Some(arr_slot),
                         elem_ty,
                     });
-                    fe_iter_index.insert(iter_slot, idx);
+                    e.insert(idx);
                 }
             }
             Opcode::FeFetchR => {
                 let Operand::Tmp(iter_slot) = op.op1 else {
                     return None;
                 };
-                if !fe_iter_index.contains_key(&iter_slot) {
+                if let std::collections::hash_map::Entry::Vacant(e) = fe_iter_index.entry(iter_slot)
+                {
                     if fe_iters.len() >= MAX_JIT_ITERS {
                         return None;
                     }
@@ -840,7 +844,7 @@ pub fn analyze_loop(
                         arr_php_slot: None,
                         elem_ty,
                     });
-                    fe_iter_index.insert(iter_slot, idx);
+                    e.insert(idx);
                 }
             }
             Opcode::FetchObjR
@@ -915,9 +919,7 @@ pub fn analyze_loop(
             }
             continue;
         }
-        let Some(v) = frame_slots.get(s as usize) else {
-            return None;
-        };
+        let v = frame_slots.get(s as usize)?;
         if let Some(ty) = ValTy::from_zval(v) {
             if !ty.is_writebackable() && write_slots.contains(&s) {
                 return None;
@@ -1325,9 +1327,7 @@ fn analyze_function_impl(
                 if crate::array::numeric_key(key_str.as_bytes()).is_some() {
                     return None;
                 }
-                let Some(vals) = arg_vals else {
-                    return None;
-                };
+                let vals = arg_vals?;
                 let Some(Zval::Arr(arr)) = vals.get(arr_slot as usize) else {
                     return None;
                 };
@@ -1370,7 +1370,8 @@ fn analyze_function_impl(
                     return None;
                 };
                 dense_arr_slots.insert(arr_slot);
-                if !fe_iter_index.contains_key(&iter_slot) {
+                if let std::collections::hash_map::Entry::Vacant(e) = fe_iter_index.entry(iter_slot)
+                {
                     if fe_iters.len() >= MAX_JIT_ITERS {
                         return None;
                     }
@@ -1380,7 +1381,7 @@ fn analyze_function_impl(
                         arr_php_slot: Some(arr_slot),
                         elem_ty,
                     });
-                    fe_iter_index.insert(iter_slot, idx);
+                    e.insert(idx);
                 }
             }
             Opcode::FeFetchR | Opcode::FeFree => {
@@ -1986,10 +1987,10 @@ fn match_nonrecursive_calls(
             | Opcode::JmpNz
             | Opcode::JmpZEx
             | Opcode::JmpNzEx
-            | Opcode::Return => {
-                if !stack.is_empty() {
-                    return None;
-                }
+            | Opcode::Return
+                if !stack.is_empty() =>
+            {
+                return None;
             }
             _ => {}
         }
@@ -2168,10 +2169,10 @@ fn match_func_calls(
             | Opcode::JmpNz
             | Opcode::JmpZEx
             | Opcode::JmpNzEx
-            | Opcode::Return => {
-                if !stack.is_empty() {
-                    return None;
-                }
+            | Opcode::Return
+                if !stack.is_empty() =>
+            {
+                return None;
             }
             _ => {}
         }

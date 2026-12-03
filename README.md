@@ -83,7 +83,7 @@ for the VM.
 | `php-ls` | the PHP language server |
 | `php-runtime` | the standalone [bundle](docs/bundle.md) runtime |
 
-See [CLAUDE.md](CLAUDE.md) for the deeper design notes.
+See the [architecture notes](AGENTS.md#architecture) for more detail.
 
 ## Extensions
 

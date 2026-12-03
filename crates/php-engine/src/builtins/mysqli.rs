@@ -522,7 +522,7 @@ fn bytes_n(p: *const c_char, n: c_ulong) -> Vec<u8> {
     if p.is_null() {
         return Vec::new();
     }
-    unsafe { std::slice::from_raw_parts(p as *const u8, n as usize).to_vec() }
+    unsafe { std::slice::from_raw_parts(p.cast::<u8>(), n as usize).to_vec() }
 }
 
 fn zstr(b: &[u8]) -> Zval {
@@ -782,7 +782,7 @@ fn throw_uninitialized(vm: &mut Vm, o: &ZObj) {
 // ---- field metadata -----------------------------------------------------------
 
 /// Read the metadata of every column of `res`.
-pub fn read_meta(res: *mut ffi::MysqlRes) -> Vec<ffi::ShimField> {
+pub(crate) fn read_meta(res: *mut ffi::MysqlRes) -> Vec<ffi::ShimField> {
     let n = (unsafe { ffi::pdo_mysql_shim_field_count(res) }) as usize;
     let mut raw = vec![ffi::ShimField::empty(); n];
     if n > 0 {
@@ -909,6 +909,8 @@ fn get_warnings(c: &Conn) -> Vec<Warning> {
 
 // ---- results ------------------------------------------------------------------
 
+type ResultRows = Vec<Vec<Option<Vec<u8>>>>;
+
 /// `MYSQLI_RESOURCE` for `mysqli_result`.
 pub struct ResState {
     pub res: Cell<*mut ffi::MysqlRes>,
@@ -931,7 +933,7 @@ pub struct ResState {
     pub result_type: Cell<i64>,
     /// the rows a `get_result()` result carries (already decoded); a
     /// MYSQL_RES-backed result leaves this `None`
-    pub rows: RefCell<Option<Vec<Vec<Option<Vec<u8>>>>>>,
+    pub rows: RefCell<Option<ResultRows>>,
     /// the query that produced it, for MYSQLI_REPORT_INDEX
     pub query: RefCell<Vec<u8>>,
     /// `mysql_stmt_result_metadata()`'s row-less result: never hand it to
@@ -939,6 +941,12 @@ pub struct ResState {
     pub is_meta: Cell<bool>,
     /// `mysql_field_tell` for a result without a MYSQL_RES (`get_result`)
     pub field_tell: Cell<usize>,
+}
+
+impl Default for ResState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ResState {
@@ -1001,6 +1009,10 @@ pub enum Fetched {
 }
 
 /// `php_mysqli_fetch_into_hash_aux`: fetch one row into `fetchtype` form.
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "Native C integer widths vary by target ABI"
+)]
 pub fn fetch_row_into(vm: &mut Vm, r: &ResState, fetchtype: i64) -> Fetched {
     // a `get_result()` result reads the statement's buffered binary rows,
     // which are already typed
@@ -1226,7 +1238,7 @@ pub struct StmtState {
     /// `result.buf`: the zvals `bind_result` writes into
     pub bind_result: RefCell<Option<Vec<Zval>>>,
     /// rows materialised by `store_result()`/`get_result()`
-    pub rows: RefCell<Option<Vec<Vec<Option<Vec<u8>>>>>>,
+    pub rows: RefCell<Option<ResultRows>>,
     /// how many rows `fetch()` handed out
     pub fetched: Cell<usize>,
     /// the current row's values, typed, for `bind_result` writes
@@ -1257,6 +1269,12 @@ pub struct StmtState {
     /// A prepared statement that has not been executed has a field count too,
     /// and fetching it crashes once the connection is gone.
     result_live: Cell<bool>,
+}
+
+impl Default for StmtState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StmtState {
@@ -1334,10 +1352,10 @@ impl StmtState {
     /// (`$link->error` after a failed `$stmt->execute()`).
     pub fn copy_err_to_conn(&self) {
         let (code, state, msg) = self.err_tuple();
-        if code != 0 {
-            if let Some(c) = self.conn.borrow().as_ref() {
-                c.err.borrow_mut().set(code, &state, &msg);
-            }
+        if code != 0
+            && let Some(c) = self.conn.borrow().as_ref()
+        {
+            c.err.borrow_mut().set(code, &state, &msg);
         }
     }
 
@@ -1359,10 +1377,10 @@ impl StmtState {
     /// `SET_EMPTY_ERROR(conn->error_info)` at the start of mysqlnd's
     /// `stmt_close`.
     fn clear_conn_err(&self) {
-        if let Ok(conn) = self.conn.try_borrow() {
-            if let Some(c) = conn.as_ref() {
-                c.clear_err();
-            }
+        if let Ok(conn) = self.conn.try_borrow()
+            && let Some(c) = conn.as_ref()
+        {
+            c.clear_err();
         }
     }
 }
@@ -2298,21 +2316,20 @@ fn do_connect(
     } else {
         host.iter().position(|&b| b == b':')
     };
-    if let Some(i) = colon {
-        if let Ok(p) = std::str::from_utf8(&host[i + 1..])
+    if let Some(i) = colon
+        && let Ok(p) = std::str::from_utf8(&host[i + 1..])
             .unwrap_or("")
             .parse::<i64>()
-        {
-            port = p;
-            force_tcp = true;
-            let start = if bracketed { 1 } else { 0 };
-            let end = if bracketed { i - 1 } else { i };
-            // mysqlnd keeps the hostname as given in `host_info`
-            let mut info = original_host.clone();
-            info.extend_from_slice(b" via TCP/IP");
-            *c.host_info_override.borrow_mut() = Some(info);
-            host = host[start..end].to_vec();
-        }
+    {
+        port = p;
+        force_tcp = true;
+        let start = if bracketed { 1 } else { 0 };
+        let end = if bracketed { i - 1 } else { i };
+        // mysqlnd keeps the hostname as given in `host_info`
+        let mut info = original_host.clone();
+        info.extend_from_slice(b" via TCP/IP");
+        *c.host_info_override.borrow_mut() = Some(info);
+        host = host[start..end].to_vec();
     }
 
     // `mysqli.max_links`
@@ -2658,8 +2675,8 @@ fn do_connect(
         STATE.with(|s| s.borrow_mut().num_active_persistent += 1);
     }
     STATE.with(|s| s.borrow_mut().num_links += 1);
-    stat_traffic(&c);
-    stat_add(Some(&c), "connect_success", 1);
+    stat_traffic(c);
+    stat_add(Some(c), "connect_success", 1);
     Some(c.clone())
 }
 
@@ -2790,8 +2807,6 @@ fn free_result(r: &ResState) {
     r.alive.set(false);
 }
 
-/// `php_mysqli_fetch_into_hash`: the shared body of every `fetch_*`
-/// function/method, with `mysql_result` already resolved.
 // ---------------------------------------------------------------------------
 // Function and method handlers
 // ---------------------------------------------------------------------------
@@ -3410,10 +3425,10 @@ fn mysqli_commit_or_rollback(vm: &mut Vm, args: &mut CallArgs, commit: bool) -> 
     } else {
         b"ROLLBACK".to_vec()
     };
-    if let Some(n) = name.as_deref() {
-        if !n.is_empty() {
-            sql.extend_from_slice(&tx_name_comment(vm, n));
-        }
+    if let Some(n) = name.as_deref()
+        && !n.is_empty()
+    {
+        sql.extend_from_slice(&tx_name_comment(vm, n));
     }
     // TRANS_COR_AND_CHAIN 1, AND_NO_CHAIN 2, RELEASE 4, NO_RELEASE 8
     let mut opts: Vec<&[u8]> = Vec::new();
@@ -3889,7 +3904,7 @@ fn mysqli_options(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 // MYSQLND_OPT_INT_AND_FLOAT_NATIVE / NET_CMD_BUFFER_SIZE /
                 // NET_READ_BUFFER_SIZE are mysqlnd's own options; libmysql
                 // rejects the numbers outright, so they are only remembered
-                201 | 202 | 203 => {
+                201..=203 => {
                     if opt == 201 {
                         c.int_and_float_native.set(n != 0);
                     }
@@ -4694,10 +4709,7 @@ fn mysqli_stmt_fetch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let meta = s.meta.borrow().clone();
     write_bound_results(vm, &s, &meta, &raw);
-    if vm.exception.is_some() {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(!vm.exception.is_some())
 }
 
 /// `ZEND_TRY_ASSIGN_VALUE_EX` for each bound result variable: the value is
@@ -4724,11 +4736,8 @@ fn write_bound_results(
         let Some(v) = typed.get(i) else {
             break;
         };
-        match var {
-            Zval::Ref(r) => {
-                r.set(v.clone());
-            }
-            _ => {}
+        if let Zval::Ref(r) = var {
+            r.set(v.clone());
         }
     }
     let _ = vm;
@@ -4774,11 +4783,8 @@ fn mysqli_stmt_free_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             let r = unsafe { ffi::pdo_mysql_shim_result_new(h, n as c_uint) };
             if !r.is_null() {
                 let mut skipped = 0u64;
-                loop {
-                    match unsafe { ffi::pdo_mysql_shim_result_fetch(r) } {
-                        0 => skipped += 1,
-                        _ => break,
-                    }
+                while unsafe { ffi::pdo_mysql_shim_result_fetch(r) } == 0 {
+                    skipped += 1;
                 }
                 unsafe { ffi::pdo_mysql_shim_result_free(r) };
                 if let Some(c) = s.conn.borrow().as_ref() {
@@ -5263,13 +5269,8 @@ fn mysqli_fetch_all(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let mut out = ZArray::new();
-    loop {
-        match fetch_row_into(vm, &r, mode) {
-            Fetched::Row(v) => {
-                out.push(v);
-            }
-            Fetched::Eof | Fetched::Err => break,
-        }
+    while let Fetched::Row(v) = fetch_row_into(vm, &r, mode) {
+        out.push(v);
     }
     Zval::arr(out)
 }
@@ -5329,16 +5330,16 @@ fn mysqli_fetch_object(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         None
     };
-    if let Some(c) = &class {
-        if vm.find_class(c).is_none() {
-            let given = String::from_utf8_lossy(c).into_owned();
-            let f = vm.current_function_name();
-            vm.type_error(format!(
-                "{f}(): Argument #{} ($class) must be a valid class name, {given} given",
-                begin + 1
-            ));
-            return Zval::Null;
-        }
+    if let Some(c) = &class
+        && vm.find_class(c).is_none()
+    {
+        let given = String::from_utf8_lossy(c).into_owned();
+        let f = vm.current_function_name();
+        vm.type_error(format!(
+            "{f}(): Argument #{} ($class) must be a valid class name, {given} given",
+            begin + 1
+        ));
+        return Zval::Null;
     }
     // ZPP parses `$class` and then `$constructor_args` before the resource
     // check, so a bad class above wins over a bad array type here.
@@ -5892,10 +5893,8 @@ fn stat_add(c: Option<&Conn>, key: &'static str, n: u64) {
         *s.counters.entry(key).or_insert(0) += n;
         true
     });
-    if on {
-        if let Some(c) = c {
-            *c.stats.borrow_mut().entry(key).or_insert(0) += n;
-        }
+    if on && let Some(c) = c {
+        *c.stats.borrow_mut().entry(key).or_insert(0) += n;
     }
 }
 
@@ -5915,18 +5914,10 @@ fn stat_traffic(c: &Conn) {
 }
 
 /// `mysqlnd.collect_statistics` (default 0) — the INI toggle for the table.
+#[derive(Default)]
 pub struct Stats {
     pub enabled: bool,
     pub counters: std::collections::HashMap<&'static str, u64>,
-}
-
-impl Default for Stats {
-    fn default() -> Self {
-        Stats {
-            enabled: false,
-            counters: std::collections::HashMap::new(),
-        }
-    }
 }
 
 thread_local! {
@@ -6212,24 +6203,24 @@ fn mysqli_poll(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         r.set(Zval::arr(arr));
     }
     clear_array_arg(args, 1);
-    if let Some(slot) = args.get(2).as_deref() {
-        if let Zval::Ref(r) = slot {
-            let mut arr = ZArray::new();
-            for v in dont {
-                arr.push(v);
-            }
-            r.set(Zval::arr(arr));
+    if let Some(slot) = args.get(2).as_deref()
+        && let Zval::Ref(r) = slot
+    {
+        let mut arr = ZArray::new();
+        for v in dont {
+            arr.push(v);
         }
+        r.set(Zval::arr(arr));
     }
     Zval::Long(count)
 }
 
 /// Replace an array argument with an empty array (the by-ref out-parameters).
 fn clear_array_arg(args: &mut CallArgs, i: usize) {
-    if let Some(slot) = args.get(i).as_deref() {
-        if let Zval::Ref(r) = slot {
-            r.set(Zval::arr(ZArray::new()));
-        }
+    if let Some(slot) = args.get(i).as_deref()
+        && let Zval::Ref(r) = slot
+    {
+        r.set(Zval::arr(ZArray::new()));
     }
 }
 

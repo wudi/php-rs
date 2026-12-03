@@ -596,13 +596,11 @@ mod tests {
         let owner = CellOwner::new(cell.clone());
         let slot = Slot::cell(&owner);
         assert_eq!(Rc::strong_count(&cell), 2);
-        {
-            slot.read(&vm, |value| {
-                assert!(matches!(value, Zval::Ref(_)));
-                assert_eq!(Rc::strong_count(&cell), 2);
-                assert_eq!(reference.refcount(), 2);
-            })
-        };
+        slot.read(&vm, |value| {
+            assert!(matches!(value, Zval::Ref(_)));
+            assert_eq!(Rc::strong_count(&cell), 2);
+            assert_eq!(reference.refcount(), 2);
+        });
         drop(slot.replace(&mut vm, Zval::Long(2)));
         assert_eq!(reference.refcount(), 1);
         *cell.borrow_mut() = Zval::Long(3);
@@ -650,12 +648,10 @@ mod tests {
         let reference = ZRef::new(Zval::Long(2));
         let owner = TemporaryOwner::new(Zval::Ref(reference.clone()));
         let slot = Slot::temporary(&owner);
-        {
-            slot.read(&vm, |value| {
-                assert!(matches!(value, Zval::Ref(_)));
-                assert_eq!(reference.refcount(), 2);
-            })
-        };
+        slot.read(&vm, |value| {
+            assert!(matches!(value, Zval::Ref(_)));
+            assert_eq!(reference.refcount(), 2);
+        });
         drop(owner);
         assert_eq!(reference.refcount(), 1);
         let Slot::Temporary(identity) = slot else {
@@ -740,12 +736,10 @@ mod tests {
         let owner = ReferenceOwner::read(reference.clone());
         let slot = Slot::reference(&owner);
         assert_eq!(reference.refcount(), 2);
-        {
-            slot.read(&vm, |value| {
-                assert!(matches!(value, Zval::Long(1)));
-                assert_eq!(reference.refcount(), 2);
-            })
-        };
+        slot.read(&vm, |value| {
+            assert!(matches!(value, Zval::Long(1)));
+            assert_eq!(reference.refcount(), 2);
+        });
         assert!(matches!(
             slot.replace(&mut vm, Zval::Long(2)).into_value(),
             Zval::Long(1)

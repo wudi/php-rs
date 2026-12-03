@@ -68,6 +68,12 @@ pub struct SxeData {
     pub properties: RefCell<Option<crate::array::ZArray>>,
 }
 
+impl Default for SxeData {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SxeData {
     pub fn new() -> SxeData {
         SxeData {
@@ -282,6 +288,10 @@ pub fn io_warning(vm: &mut Vm, func: &str, src: &[u8]) {
 
 /// Parse `src` (string or file) the way `simplexml_load_*` does and wrap the
 /// root element. `None` when the parse failed (the errors are already emitted).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The wrapper shares parser options across SimpleXML entry points"
+)]
 pub fn load_and_wrap(
     vm: &mut Vm,
     func: &str,
@@ -529,11 +539,11 @@ pub fn node_as_view(
         *d.doc.borrow_mut() = doc;
         d.iter_type.set(itertype);
         d.iter_name.replace(name.map(|n| n.to_vec()));
-        if let Some(p) = nsprefix {
-            if !p.is_empty() {
-                d.iter_nsprefix.replace(Some(p.to_vec()));
-                d.iter_isprefix.set(isprefix);
-            }
+        if let Some(p) = nsprefix
+            && !p.is_empty()
+        {
+            d.iter_nsprefix.replace(Some(p.to_vec()));
+            d.iter_isprefix.set(isprefix);
         }
     });
     Zval::Obj(o)
@@ -654,7 +664,7 @@ pub fn is_modern_doc(o: &ZObj) -> bool {
 }
 
 /// `sxe_xmlNodeListGetString`: the sibling run's text, no element descent.
-pub fn node_list_string(doc: *mut ffi::xmlDoc, list: *mut ffi::xmlNode) -> Vec<u8> {
+pub(crate) fn node_list_string(doc: *mut ffi::xmlDoc, list: *mut ffi::xmlNode) -> Vec<u8> {
     if list.is_null() {
         return Vec::new();
     }

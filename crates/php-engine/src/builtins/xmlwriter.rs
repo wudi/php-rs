@@ -65,7 +65,7 @@ impl Drop for WriterData {
 
 unsafe extern "C" fn out_write(ctx: *mut c_void, buffer: *const c_char, len: c_int) -> c_int {
     let out = unsafe { &mut *(ctx as *mut WriterOut) };
-    let data = unsafe { std::slice::from_raw_parts(buffer as *const u8, len as usize) };
+    let data = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), len as usize) };
     match &out.stream {
         None => {
             out.buf.extend_from_slice(data);

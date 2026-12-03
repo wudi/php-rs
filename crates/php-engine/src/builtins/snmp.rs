@@ -329,7 +329,7 @@ fn value_to_zval(vm: &mut Vm, v: &PhpRsSnmpValue) -> Zval {
             if v.bytes.is_null() {
                 Zval::Str(ZStr::from(""))
             } else {
-                let slice = unsafe { std::slice::from_raw_parts(v.bytes as *const u8, v.len) };
+                let slice = unsafe { std::slice::from_raw_parts(v.bytes.cast::<u8>(), v.len) };
                 Zval::Str(ZStr::from_slice(slice))
             }
         }
@@ -415,10 +415,10 @@ unsafe extern "C" fn result_cb(
                     ctx.result = Zval::arr(ZArray::new());
                     ctx.have_array = true;
                 }
-                if let Zval::Arr(ref mut a) = ctx.result {
-                    if !value.is_null() {
-                        ArrayHandle::make_mut(a).push(value_to_zval(vm, &*value));
-                    }
+                if let Zval::Arr(ref mut a) = ctx.result
+                    && !value.is_null()
+                {
+                    ArrayHandle::make_mut(a).push(value_to_zval(vm, &*value));
                 }
             }
             RES_ARRAY_ASSOC => {
@@ -503,7 +503,7 @@ fn parse_oid_args(
             q.oids.push(oid_c);
         }
         Zval::Arr(a) => {
-            if a.len() == 0 {
+            if a.is_empty() {
                 vm.value_error("Array of object IDs must not be empty");
                 return None;
             }
@@ -617,7 +617,7 @@ fn session_init(
     timeout_argument_offset: i32,
 ) -> Option<*mut PhpRsSnmpSession> {
     ensure_init();
-    if hostname.iter().any(|&b| b == 0) {
+    if hostname.contains(&0) {
         vm.arg_value_error(2, "must not contain any null bytes");
         return None;
     }
@@ -625,7 +625,7 @@ fn session_init(
         vm.arg_value_error(2, &format!("length must be lower than {MAX_NAME_LEN}"));
         return None;
     }
-    if community.iter().any(|&b| b == 0) {
+    if community.contains(&0) {
         vm.arg_value_error(3, "must not contain any null bytes");
         return None;
     }
@@ -773,6 +773,10 @@ unsafe extern "C" fn security_warn_cb(ctx: *mut std::ffi::c_void, msg: *const c_
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The fields mirror the Net-SNMP session security parameters"
+)]
 fn set_security(
     vm: &mut Vm,
     session: *mut PhpRsSnmpSession,
@@ -1059,29 +1063,29 @@ fn php_snmp(vm: &mut Vm, args: &mut CallArgs, mut st: c_int, version: i64) -> Zv
             return Zval::Bool(false);
         };
         session_owned = true;
-        if version == VERSION_3 {
-            if let Some((level, auth_p, auth_pass, priv_p, priv_pass)) = security {
-                let level_c = CString::new(level.unwrap_or_default()).unwrap_or_default();
-                let auth_p_c = auth_p.and_then(|b| CString::new(b).ok());
-                let auth_pass_c = auth_pass.and_then(|b| CString::new(b).ok());
-                let priv_p_c = priv_p.and_then(|b| CString::new(b).ok());
-                let priv_pass_c = priv_pass.and_then(|b| CString::new(b).ok());
-                let ok = set_security(
-                    vm,
-                    s,
-                    &level_c,
-                    auth_p_c.as_ref(),
-                    auth_pass_c.as_ref(),
-                    priv_p_c.as_ref(),
-                    priv_pass_c.as_ref(),
-                    None,
-                    None,
-                    4,
-                );
-                if !ok {
-                    free_session(s);
-                    return Zval::Bool(false);
-                }
+        if version == VERSION_3
+            && let Some((level, auth_p, auth_pass, priv_p, priv_pass)) = security
+        {
+            let level_c = CString::new(level.unwrap_or_default()).unwrap_or_default();
+            let auth_p_c = auth_p.and_then(|b| CString::new(b).ok());
+            let auth_pass_c = auth_pass.and_then(|b| CString::new(b).ok());
+            let priv_p_c = priv_p.and_then(|b| CString::new(b).ok());
+            let priv_pass_c = priv_pass.and_then(|b| CString::new(b).ok());
+            let ok = set_security(
+                vm,
+                s,
+                &level_c,
+                auth_p_c.as_ref(),
+                auth_pass_c.as_ref(),
+                priv_p_c.as_ref(),
+                priv_pass_c.as_ref(),
+                None,
+                None,
+                4,
+            );
+            if !ok {
+                free_session(s);
+                return Zval::Bool(false);
             }
         }
         s
@@ -1115,9 +1119,7 @@ fn php_snmp(vm: &mut Vm, args: &mut CallArgs, mut st: c_int, version: i64) -> Zv
     }
 
     let mut array_output = 0;
-    if st & CMD_WALK != 0 {
-        array_output = 1;
-    } else if matches!(oid_z.deref(), Zval::Arr(_)) && st & CMD_SET == 0 {
+    if st & CMD_WALK != 0 || (matches!(oid_z.deref(), Zval::Arr(_)) && st & CMD_SET == 0) {
         array_output = 1;
     }
 
@@ -1282,7 +1284,7 @@ fn snmp_read_mib(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Ok(c) = CString::new(path.clone()) else {
         return Zval::Bool(false);
     };
-    let mut err = [0i8; 256];
+    let mut err: [c_char; 256] = [0; 256];
     let ok = unsafe { php_rs_snmp_read_mib(c.as_ptr(), err.as_mut_ptr(), err.len()) };
     if ok == 0 {
         let e = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();

@@ -227,7 +227,7 @@ impl RandState {
         if data.len() != N + 2 {
             return false;
         }
-        for i in 0..N {
+        for (i, entry) in self.state.iter_mut().enumerate() {
             let s_entry = data.get_int(i as i64);
             let Some(Zval::Str(s)) = s_entry.as_deref() else {
                 return false;
@@ -238,7 +238,7 @@ impl RandState {
             let Some(raw) = unhex(s.as_bytes()) else {
                 return false;
             };
-            self.state[i] = u32::from_le_bytes(raw.try_into().unwrap());
+            *entry = u32::from_le_bytes(raw.try_into().unwrap());
         }
         match data.get_int(N as i64).as_deref() {
             Some(Zval::Long(c)) if (0..=N as i64).contains(c) => self.count = *c as usize,
@@ -285,6 +285,10 @@ fn pcg_advance(r: &mut Lcg128Xsl64, advance: u64) {
 }
 
 /// Per-object engine state.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the native RNG state inline in its owning object"
+)]
 enum EngineState {
     Mt(RandState),
     Pcg(Lcg128Xsl64),
@@ -582,7 +586,7 @@ fn hex_zval(v: &[u8]) -> Zval {
 
 /// `php_random_hex2bin_le`: exactly 2*len hex digits, either case.
 fn unhex(s: &[u8]) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -1649,13 +1653,24 @@ fn user_generate(o: &ZObj) -> Option<FuncRef> {
     o.ce().find_method(b"generate").cloned()
 }
 
+impl crate::object::NativeData for EngineState {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        let _ = visit;
+        match self {
+            Self::Mt(_) | Self::Pcg(_) | Self::Xo(_) | Self::Secure => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn mt_seq(seed: u32, mode_php: bool, n: usize) -> Vec<u32> {
-        let mut s = RandState::default();
-        s.php_mode = mode_php;
+        let mut s = RandState {
+            php_mode: mode_php,
+            ..RandState::default()
+        };
         s.seed(seed);
         (0..n).map(|_| s.next_u32()).collect()
     }
@@ -1781,14 +1796,5 @@ mod tests {
             format!("{:016x}", xo.next_u64().swap_bytes()),
             "90a025df9300cfd1"
         );
-    }
-}
-
-impl crate::object::NativeData for EngineState {
-    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
-        let _ = visit;
-        match self {
-            Self::Mt(_) | Self::Pcg(_) | Self::Xo(_) | Self::Secure => {}
-        }
     }
 }

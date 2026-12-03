@@ -442,13 +442,8 @@ impl RandState {
         seed1.set_bit(19936, false);
         // mpz_export(order -1, size 4, endian 0, nail 32)
         let words = export_words(&seed1);
-        let mut cnt = 1;
-        for w in words {
-            if cnt >= MT_N {
-                break;
-            }
-            mt[cnt] = w;
-            cnt += 1;
+        for (slot, word) in mt[1..].iter_mut().zip(words) {
+            *slot = word;
         }
         for _ in 0..WARM_UP / MT_N {
             mt_recalc_buffer(&mut mt);
@@ -635,7 +630,7 @@ pub fn probab_prime_p(n: &BigInt, reps: i64) -> i64 {
     {
         let r = mod_u64(&nn, 0xE221_F97C_30E9_4E1D);
         for p in [3u64, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53] {
-            if r % p == 0 {
+            if r.is_multiple_of(p) {
                 return 0;
             }
         }
@@ -655,7 +650,7 @@ pub fn probab_prime_p(n: &BigInt, reps: i64) -> i64 {
                     let r = mod_u64(&nn, p as u64);
                     while nprimes > 0 {
                         nprimes -= 1;
-                        if r % primes[nprimes] == 0 {
+                        if r.is_multiple_of(primes[nprimes]) {
                             return 0;
                         }
                     }
@@ -735,30 +730,32 @@ fn mod_eq_m1(x: &BigInt, m: &BigInt) -> bool {
 /// `mpz_stronglucas` (BPSW's Lucas half), with the D selection chain.
 fn stronglucas(n: &BigInt) -> bool {
     let pow2 = |x: u64| x.is_power_of_two();
-    let d: u64;
-    // (5/n) = -1 iff n = 2 or 3 (mod 5): the Fibonacci shortcut
-    if mod_u64(n, 5) & 2 != 0 {
-        return strongfibo(n);
-    }
-    if !pow2(mod_u64(n, 7)) {
-        d = 7; // Q = 2
-    } else if oddjacobi_ui(n, 11) == -1 {
-        d = 11; // Q = 3
-    } else if {
+    let jacobi_13_is_negative = || {
         // (13/n) = -1 iff n = 2,5,6,7,8,11 (mod 13)
         let g = mod_u64(n, 13);
         let v = (g - (g >> 3)) & 7;
         v > 4 || v == 2
-    } {
-        d = 13; // Q = -3
-    } else if mod_u64(n, 3) == 2 {
-        d = 15; // Q = 4
-    } else if {
+    };
+    let jacobi_17_is_negative = || {
         // (17/n) = -1 iff n != +-1,+-2,+-4,+-8 (mod 17)
         let g = mod_u64(n, 17);
         !pow2(g) && !pow2(17 - g)
-    } {
-        d = 17; // Q = -4
+    };
+
+    // (5/n) = -1 iff n = 2 or 3 (mod 5): the Fibonacci shortcut
+    if mod_u64(n, 5) & 2 != 0 {
+        return strongfibo(n);
+    }
+    let d: u64 = if !pow2(mod_u64(n, 7)) {
+        7 // Q = 2
+    } else if oddjacobi_ui(n, 11) == -1 {
+        11 // Q = 3
+    } else if jacobi_13_is_negative() {
+        13 // Q = -3
+    } else if mod_u64(n, 3) == 2 {
+        15 // Q = 4
+    } else if jacobi_17_is_negative() {
+        17 // Q = -4
     } else {
         // a square would never be found by the D search
         if n.magnitude().to_u64_digits().first().copied().unwrap_or(0) & 6 == 0 && perfect_square(n)
@@ -782,8 +779,8 @@ fn stronglucas(n: &BigInt) -> bool {
             dd += ddiff;
             ddiff = 6 - ddiff;
         }
-        d = dd;
-    }
+        dd
+    };
     // D = P^2 - 4Q with P = 1; Q = (1 - D)/4, D the alternating magnitude
     let q = if d & 2 != 0 {
         (d >> 2) as i64 + 1
@@ -1135,7 +1132,7 @@ fn perfect_power(n: &BigInt) -> bool {
     let bits = mag.bits();
     let mut k: u64 = 2;
     while k <= bits {
-        if !(neg && k % 2 == 0) {
+        if !(neg && k.is_multiple_of(2)) {
             let r = num_integer::Roots::nth_root(&mag, k as u32);
             if !r.is_one() && pow_biguint(&r, k) == mag {
                 return true;
@@ -1714,7 +1711,7 @@ fn gmp_strval(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         10
     };
-    if (base < 2 && base > -2) || base > 62 || base < -36 {
+    if (base < 2 && base > -2) || !(-36..=62).contains(&base) {
         vm.arg_value_error(2, "must be between 2 and 62, or -2 and -36");
         return Zval::Null;
     }
@@ -2281,7 +2278,7 @@ fn gmp_export(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     let size = size as usize;
     let bits_per_word = size * 8;
-    let count = (size_in_base_2 + bits_per_word - 1) / bits_per_word;
+    let count = size_in_base_2.div_ceil(bits_per_word);
     Zval::Str(ZStr::from(mpz_export(&n, count, order, size, endian)))
 }
 
@@ -2352,10 +2349,7 @@ pub fn cast_object(o: &ZObj, want: CastWant) -> Option<Zval> {
 
 /// The `_IS_BOOL` half alone (function-pointer safe for `truthy`).
 pub fn cast_bool(o: &ZObj) -> bool {
-    match o.native(|d: &mut GmpData| !d.num.is_zero()) {
-        Some(b) => b,
-        None => true,
-    }
+    o.native(|d: &mut GmpData| !d.num.is_zero()).unwrap_or(true)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2528,7 +2522,7 @@ fn shift_op(vm: &mut Vm, code: crate::opcode::Opcode, a: &Zval, b: &Zval) -> Opt
                 "Unsupported operand types: {} {} {}",
                 crate::vm::ops::binop_type_name(a),
                 name,
-                crate::vm::ops::binop_type_name(&other)
+                crate::vm::ops::binop_type_name(other)
             ));
             return None;
         }

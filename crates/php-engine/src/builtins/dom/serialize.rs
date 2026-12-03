@@ -53,7 +53,7 @@ fn take_buf(p: *mut c_char, len: usize) -> Option<Vec<u8>> {
 }
 
 /// `php_libxml_default_dump_node_to_str`: one node, no XML declaration.
-pub fn dump_node(
+pub(crate) fn dump_node(
     doc: *mut ffi::xmlDoc,
     node: *mut ffi::xmlNode,
     format: bool,
@@ -82,7 +82,7 @@ pub fn dump_modern(doc: *mut ffi::xmlDoc, node: Option<*mut ffi::xmlNode>) -> Op
 }
 
 /// `php_libxml_default_dump_doc_to_str`.
-pub fn dump_doc(
+pub(crate) fn dump_doc(
     doc: *mut ffi::xmlDoc,
     options: i32,
     modern: bool,
@@ -114,7 +114,7 @@ pub fn with_no_empty_tags<T>(no_empty: bool, f: impl FnOnce() -> T) -> T {
 }
 
 /// `dom_document_save_xml`: `saveXML(?DOMNode $node, int $options)`.
-pub fn save_xml(
+pub(crate) fn save_xml(
     vm: &mut crate::vm::Vm,
     doc: *mut ffi::xmlDoc,
     props: &DocProps,
@@ -149,7 +149,7 @@ pub fn save_xml(
 }
 
 /// `DOMDocument::saveHTML(?DOMNode $node)`.
-pub fn save_html(
+pub(crate) fn save_html(
     doc: *mut ffi::xmlDoc,
     props: &DocProps,
     node: Option<*mut ffi::xmlNode>,
@@ -167,7 +167,7 @@ pub fn save_html(
 }
 
 /// The DTD's `[ ... ]` internal subset, for `DOMDocumentType::$internalSubset`.
-pub fn internal_subset(doc: *mut ffi::xmlDoc, dtd: *mut ffi::xmlNode) -> Option<Vec<u8>> {
+pub(crate) fn internal_subset(doc: *mut ffi::xmlDoc, dtd: *mut ffi::xmlNode) -> Option<Vec<u8>> {
     let mut len = 0usize;
     let p =
         unsafe { ffi::php_dom_shim_dtd_internal_subset(doc, dtd as *mut ffi::xmlDtd, &mut len) };
@@ -175,7 +175,7 @@ pub fn internal_subset(doc: *mut ffi::xmlDoc, dtd: *mut ffi::xmlNode) -> Option<
 }
 
 /// Canonicalize the document, a subtree, or an XPath-selected node set.
-pub fn c14n(
+pub(crate) fn c14n(
     doc: *mut ffi::xmlDoc,
     subtree: *mut ffi::xmlNode,
     nodes: *mut ffi::xmlNodeSet,

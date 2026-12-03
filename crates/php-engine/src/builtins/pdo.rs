@@ -385,6 +385,8 @@ impl Drop for DbObj {
     }
 }
 
+type BoundParameterMap = Vec<(Vec<u8>, i64)>;
+
 /// `php_pdo_stmt_fetch_object`: the statement state. `driver` is None for an
 /// object that was never prepared by a PDO connection.
 pub struct Stmt {
@@ -416,7 +418,7 @@ pub struct Stmt {
     pub in_param_event: Cell<bool>,
     /// `stmt->bound_param_map`: `:name` -> position, filled by
     /// `pdo_parse_params`. Present means the query uses the `?` style.
-    pub bound_param_map: RefCell<Option<Vec<(Vec<u8>, i64)>>>,
+    pub bound_param_map: RefCell<Option<BoundParameterMap>>,
     /// `pdo_parse_params` failed and already reported: `execute` returns false
     /// without raising the error a second time, as Zend's early return does
     pub parse_failed: Cell<bool>,
@@ -426,7 +428,7 @@ pub struct Stmt {
 }
 
 /// `stmt->fetch` (the `pdo_fetch` union plus the column).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct FetchCfg {
     pub column: i64,
     pub cls: Option<Rc<ClassEntry>>,
@@ -449,20 +451,6 @@ impl Drop for FetchRestore {
 }
 fn save_fetch_config(st: &Rc<Stmt>) -> FetchRestore {
     FetchRestore(st.clone(), Some(st.fetch.borrow().clone()))
-}
-
-impl Default for FetchCfg {
-    fn default() -> Self {
-        // `stmt->fetch` is ecalloc'd, so `column` starts at 0
-        FetchCfg {
-            column: 0,
-            cls: None,
-            ctor_args: None,
-            into: None,
-            func: None,
-            func_call: None,
-        }
-    }
 }
 
 impl Stmt {
@@ -629,7 +617,7 @@ thread_local! {
     /// Non-persistent dbh handles created by this request. A PDOStatement can
     /// keep `Rc<Db>` in a cycle the collector has not run, so request teardown
     /// closes these explicitly instead of waiting for `Db::drop`.
-    static REQUEST_DBS: RefCell<Vec<std::rc::Weak<Db>>> = RefCell::new(Vec::new());
+    static REQUEST_DBS: RefCell<Vec<std::rc::Weak<Db>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn detach_or_close_pooled(entry: PooledDb) {
@@ -784,10 +772,10 @@ pub fn close_request_connections() {
     let dbs = REQUEST_DBS.with(|d| std::mem::take(&mut *d.borrow_mut()));
     for w in dbs {
         let Some(db) = w.upgrade() else { continue };
-        if let Some(d) = db.driver() {
-            if !db.is_persistent.get() {
-                d.close_connection();
-            }
+        if let Some(d) = db.driver()
+            && !db.is_persistent.get()
+        {
+            d.close_connection();
         }
     }
     // A persistent connection may survive, never its request's PHP objects,
@@ -904,7 +892,7 @@ pub fn handle_error(vm: &mut Vm, db: &Rc<Db>, st: Option<&Rc<Stmt>>) {
         Some(s) => s.error_code.borrow().clone(),
         None => db.error_code.borrow().clone(),
     };
-    handle_error_with(vm, db, code, st.as_deref().map(|s| &**s));
+    handle_error_with(vm, db, code, st.map(|s| &**s));
 }
 
 /// `PDO_HANDLE_STMT_ERR` for a driver that holds only the inner `Stmt`.
@@ -1308,32 +1296,32 @@ fn construct_driver(vm: &mut Vm, args: &CallArgs, creating: bool) -> Option<ZObj
     // before the driver's factory runs; the key uses the constructor's own
     // user/password, not the DSN's
     let mut key: Option<Vec<u8>> = None;
-    if let Some(opts) = &options {
-        if let Some(p) = opts.query_int(attr::PERSISTENT, Zval::deref) {
-            // a non-empty, non-numeric string is a user-chosen key suffix
-            let suffix = match &p {
-                Zval::Str(s)
-                    if !s.as_bytes().is_empty()
-                        && crate::vm::ops::is_numeric_str(s.as_bytes(), false).is_none() =>
-                {
-                    Some(s.as_bytes().to_vec())
-                }
-                _ => None,
-            };
-            if suffix.is_some() || crate::vm::ops::truthy(&p) {
-                let mut k = b"PDO:DBH:DSN=".to_vec();
-                k.extend_from_slice(&data_source);
-                k.push(b':');
-                k.extend_from_slice(username.as_deref().unwrap_or_default());
-                k.push(b':');
-                k.extend_from_slice(password.as_deref().unwrap_or_default());
-                if let Some(sfx) = suffix {
-                    k.push(b':');
-                    k.extend_from_slice(&sfx);
-                }
-                db.is_persistent.set(true);
-                key = Some(k);
+    if let Some(opts) = &options
+        && let Some(p) = opts.query_int(attr::PERSISTENT, Zval::deref)
+    {
+        // a non-empty, non-numeric string is a user-chosen key suffix
+        let suffix = match &p {
+            Zval::Str(s)
+                if !s.as_bytes().is_empty()
+                    && crate::vm::ops::is_numeric_str(s.as_bytes(), false).is_none() =>
+            {
+                Some(s.as_bytes().to_vec())
             }
+            _ => None,
+        };
+        if suffix.is_some() || crate::vm::ops::truthy(&p) {
+            let mut k = b"PDO:DBH:DSN=".to_vec();
+            k.extend_from_slice(&data_source);
+            k.push(b':');
+            k.extend_from_slice(username.as_deref().unwrap_or_default());
+            k.push(b':');
+            k.extend_from_slice(password.as_deref().unwrap_or_default());
+            if let Some(sfx) = suffix {
+                k.push(b':');
+                k.extend_from_slice(&sfx);
+            }
+            db.is_persistent.set(true);
+            key = Some(k);
         }
     }
     let mut fresh = true;
@@ -1362,7 +1350,7 @@ fn construct_driver(vm: &mut Vm, args: &CallArgs, creating: bool) -> Option<ZObj
         if let Some(cached) = cached {
             // `check_liveness`: a handle whose server side went away is
             // dropped and the factory runs again
-            if cached.driver().map_or(true, |d| d.check_liveness()) {
+            if cached.driver().is_none_or(|d| d.check_liveness()) {
                 PERSISTENT.with(|p| {
                     if let Some(e) = p.borrow_mut().entries.get_mut(k) {
                         e.last_used_at = now;
@@ -1462,11 +1450,11 @@ fn construct_driver(vm: &mut Vm, args: &CallArgs, creating: bool) -> Option<ZObj
     // numeric option keys are applied after the connection exists
     if let Some(opts) = &options {
         for (k, v) in opts.iter() {
-            if let Key::Int(_) = &*k {
-                if let Key::Int(i) = &*k {
-                    if let Zval::Long(_) = v.deref() {}
-                    let _ = i;
-                }
+            if let Key::Int(_) = &*k
+                && let Key::Int(i) = &*k
+            {
+                if let Zval::Long(_) = v.deref() {}
+                let _ = i;
             }
         }
     }
@@ -1591,13 +1579,12 @@ fn set_db_attribute(vm: &mut Vm, db: &Rc<Db>, attrno: i64, value: &Zval, argno: 
         attr::DEFAULT_FETCH_MODE => {
             let l = match value.deref() {
                 Zval::Arr(a) => {
-                    if let Some(first) = a.get_int(0) {
-                        if let Zval::Long(f) = first.deref() {
-                            if f == fetch::INTO || f == fetch::CLASS {
-                                vm.arg_value_error(argno, "PDO::FETCH_INTO and PDO::FETCH_CLASS cannot be set as the default fetch mode");
-                                return false;
-                            }
-                        }
+                    if let Some(first) = a.get_int(0)
+                        && let Zval::Long(f) = first.deref()
+                        && (f == fetch::INTO || f == fetch::CLASS)
+                    {
+                        vm.arg_value_error(argno, "PDO::FETCH_INTO and PDO::FETCH_CLASS cannot be set as the default fetch mode");
+                        return false;
                     }
                     crate::vm::ops::to_long(&value.deref())
                 }
@@ -1663,7 +1650,7 @@ fn set_db_attribute(vm: &mut Vm, db: &Rc<Db>, attrno: i64, value: &Zval, argno: 
                 type_err(vm, "PDO::ATTR_STATEMENT_CLASS class must be a valid class");
                 return false;
             };
-            let Some(pce) = vm.find_class(&name.as_bytes().to_vec()) else {
+            let Some(pce) = vm.find_class(name.as_bytes()) else {
                 type_err(vm, "PDO::ATTR_STATEMENT_CLASS class must be a valid class");
                 return false;
             };
@@ -1677,14 +1664,14 @@ fn set_db_attribute(vm: &mut Vm, db: &Rc<Db>, attrno: i64, value: &Zval, argno: 
                 );
                 return false;
             }
-            if let Some(ctor) = &pce.magic.ctor {
-                if ctor.flags & crate::func::acc::PPP_MASK == crate::func::acc::PUBLIC {
-                    type_err(
-                        vm,
-                        "User-supplied statement class cannot have a public constructor",
-                    );
-                    return false;
-                }
+            if let Some(ctor) = &pce.magic.ctor
+                && ctor.flags & crate::func::acc::PPP_MASK == crate::func::acc::PUBLIC
+            {
+                type_err(
+                    vm,
+                    "User-supplied statement class cannot have a public constructor",
+                );
+                return false;
             }
             let mut args_val = None;
             if let Some(item) = a.get_int(1) {
@@ -1863,7 +1850,7 @@ fn prepare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 vm.type_error("PDO::ATTR_STATEMENT_CLASS class must be a valid class");
                 return Zval::Null;
             };
-            let Some(pce) = vm.find_class(&name.as_bytes().to_vec()) else {
+            let Some(pce) = vm.find_class(name.as_bytes()) else {
                 vm.type_error("PDO::ATTR_STATEMENT_CLASS class must be a valid class");
                 return Zval::Null;
             };
@@ -1874,11 +1861,11 @@ fn prepare(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 vm.type_error("PDO::ATTR_STATEMENT_CLASS class must be derived from PDOStatement");
                 return Zval::Null;
             }
-            if let Some(ctor) = &pce.magic.ctor {
-                if ctor.flags & crate::func::acc::PPP_MASK == crate::func::acc::PUBLIC {
-                    vm.type_error("User-supplied statement class cannot have a public constructor");
-                    return Zval::Null;
-                }
+            if let Some(ctor) = &pce.magic.ctor
+                && ctor.flags & crate::func::acc::PPP_MASK == crate::func::acc::PUBLIC
+            {
+                vm.type_error("User-supplied statement class cannot have a public constructor");
+                return Zval::Null;
             }
             if let Some(item) = a.get_int(1) {
                 if let Zval::Arr(_) = item.deref() {
@@ -2041,11 +2028,6 @@ fn quote(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     let s = vm.zval_to_bytes_silent(&arg(args, 0));
-    if has_arg(args, 1) {
-        let t = crate::vm::ops::to_long(&arg(args, 1).deref());
-        let t = t & !(crate::vm::ops::to_long(&arg(args, 1).deref()) & 0);
-        let _ = t;
-    }
     let typ = if has_arg(args, 1) {
         crate::vm::ops::to_long(&arg(args, 1).deref())
     } else {
@@ -2335,10 +2317,12 @@ fn next_token(s: &[u8], i: usize) -> (usize, ScanTok) {
         offer(1, 6, ScanTok::Text);
     }
     // 7: COMMENTS
-    if s[i] == b'/' && i + 1 < n && s[i + 1] == b'*' {
-        if let Some(off) = s[i + 2..].windows(2).position(|w| w == b"*/") {
-            offer(i + 2 + off + 2 - i, 7, ScanTok::Text);
-        }
+    if s[i] == b'/'
+        && i + 1 < n
+        && s[i + 1] == b'*'
+        && let Some(off) = s[i + 2..].windows(2).position(|w| w == b"*/")
+    {
+        offer(i + 2 + off + 2 - i, 7, ScanTok::Text);
     }
     if s[i] == b'-' && i + 1 < n && s[i + 1] == b'-' {
         let j = s[i..].iter().position(|&c| c == b'\n').map_or(n, |p| i + p);
@@ -2389,7 +2373,7 @@ fn scan_placeholders(query: &[u8]) -> (Vec<Placeholder>, i64) {
 /// `pdo_parse_params` for a driver with `PDO_PLACEHOLDER_NONE` and a quoter.
 /// `Ok(None)` means nothing changed (`active_query_string` stays a copy of the
 /// query); `Err(())` means the error was already reported.
-pub fn parse_params(
+fn parse_params(
     vm: &mut Vm,
     st: &Rc<Stmt>,
     d: &Rc<dyn PdoDriver>,
@@ -2593,77 +2577,75 @@ fn fetch_value(vm: &mut Vm, st: &Rc<Stmt>, colno: i64, type_override: Option<i64
     {
         dest = v;
     }
-    if let Zval::Str(s) = &dest {
-        if s.as_bytes().is_empty() && st.db.oracle_nulls.get() == nulls::EMPTY_STRING {
-            dest = Zval::Null;
-        }
+    if let Zval::Str(s) = &dest
+        && s.as_bytes().is_empty()
+        && st.db.oracle_nulls.get() == nulls::EMPTY_STRING
+    {
+        dest = Zval::Null;
     }
     let mut over = type_override;
     if st.db.stringify.get() {
         over = Some(param::STR);
     }
-    if let Some(t) = over {
-        if !dest.is_null() {
-            dest = match t {
-                param::INT => Zval::Long(vm.to_long_cast(&dest)),
-                param::BOOL => Zval::Bool(crate::vm::ops::truthy(&dest)),
-                param::STR => match dest {
-                    Zval::Bool(false) => Zval::from("0"),
-                    Zval::Bool(true) => Zval::from("1"),
-                    Zval::Double(_) | Zval::Long(_) => match vm.to_zstr(&dest) {
-                        Some(s) => Zval::Str(s),
-                        None => Zval::empty_str(),
-                    },
-                    Zval::Str(s) => Zval::Str(s),
-                    Zval::Null => Zval::Null,
-                    // a LOB stream turns back into a string when
-                    // stringify_fetches is on
-                    Zval::Resource(r) => {
-                        if let Some(mut s) = crate::resource::stream_of_resource(vm, &r) {
-                            let mut data = Vec::new();
-                            while let Some(chunk) = s.read_some(8192, vm) {
-                                if chunk.is_empty() {
-                                    break;
-                                }
-                                data.extend_from_slice(&chunk);
+    if let Some(t) = over
+        && !dest.is_null()
+    {
+        dest = match t {
+            param::INT => Zval::Long(vm.to_long_cast(&dest)),
+            param::BOOL => Zval::Bool(crate::vm::ops::truthy(&dest)),
+            param::STR => match dest {
+                Zval::Bool(false) => Zval::from("0"),
+                Zval::Bool(true) => Zval::from("1"),
+                Zval::Double(_) | Zval::Long(_) => match vm.to_zstr(&dest) {
+                    Some(s) => Zval::Str(s),
+                    None => Zval::empty_str(),
+                },
+                Zval::Str(s) => Zval::Str(s),
+                Zval::Null => Zval::Null,
+                // a LOB stream turns back into a string when
+                // stringify_fetches is on
+                Zval::Resource(r) => {
+                    if let Some(mut s) = crate::resource::stream_of_resource(vm, &r) {
+                        let mut data = Vec::new();
+                        while let Some(chunk) = s.read_some(8192, vm) {
+                            if chunk.is_empty() {
+                                break;
                             }
-                            Zval::Str(ZStr::new(data))
-                        } else {
-                            Zval::empty_str()
+                            data.extend_from_slice(&chunk);
                         }
+                        Zval::Str(ZStr::new(data))
+                    } else {
+                        Zval::empty_str()
                     }
-                    _ => match vm.to_zstr(&dest) {
-                        Some(s) => Zval::Str(s),
-                        None => Zval::empty_str(),
-                    },
+                }
+                _ => match vm.to_zstr(&dest) {
+                    Some(s) => Zval::Str(s),
+                    None => Zval::empty_str(),
                 },
-                param::NULL => Zval::Null,
-                // pdo_stmt.c:584: PARAM_LOB hands a string back as a read-only
-                // memory stream (only a string: other types pass through)
-                param::LOB => match dest {
-                    Zval::Str(s) => {
-                        let o = super::streams::Opened::new(
-                            crate::resource::StreamData::Memory {
-                                buf: s.as_bytes().to_vec(),
-                                pos: 0,
-                                smax: usize::MAX,
-                                spill: None,
-                            },
-                            None,
-                            "MEMORY",
-                            b"rb",
-                        );
-                        let st = o.into_stream(vm, b"", true, false, "PDO");
-                        crate::resource::make_resource(
-                            vm,
-                            crate::resource::ResourceKind::Stream(st),
-                        )
-                    }
-                    _ => dest,
-                },
+            },
+            param::NULL => Zval::Null,
+            // pdo_stmt.c:584: PARAM_LOB hands a string back as a read-only
+            // memory stream (only a string: other types pass through)
+            param::LOB => match dest {
+                Zval::Str(s) => {
+                    let o = super::streams::Opened::new(
+                        crate::resource::StreamData::Memory {
+                            buf: s.as_bytes().to_vec(),
+                            pos: 0,
+                            smax: usize::MAX,
+                            spill: None,
+                        },
+                        None,
+                        "MEMORY",
+                        b"rb",
+                    );
+                    let st = o.into_stream(vm, b"", true, false, "PDO");
+                    crate::resource::make_resource(vm, crate::resource::ResourceKind::Stream(st))
+                }
                 _ => dest,
-            };
-        }
+            },
+            _ => dest,
+        };
     }
     if dest.is_null() && st.db.oracle_nulls.get() == nulls::TO_STRING {
         dest = Zval::empty_str();
@@ -2692,11 +2674,11 @@ fn do_fetch_common(vm: &mut Vm, st: &Rc<Stmt>) -> bool {
     }
     let cols = st.bound_columns.borrow().clone();
     for p in &cols {
-        if p.paramno >= 0 {
-            if let Zval::Ref(r) = &p.value {
-                let v = fetch_value(vm, st, p.paramno, Some(p.param_type));
-                r.set(v);
-            }
+        if p.paramno >= 0
+            && let Zval::Ref(r) = &p.value
+        {
+            let v = fetch_value(vm, st, p.paramno, Some(p.param_type));
+            r.set(v);
         }
     }
     true
@@ -2982,17 +2964,16 @@ fn do_fetch(
                 _ => None,
             });
             let props_late = flags & (fetch::PROPS_LATE | fetch::SERIALIZE) != 0;
-            if let Some(class) = class {
-                if let Some(ctor) = class.magic.ctor.clone() {
-                    if !props_late {
-                        let o = match &ret {
-                            Zval::Obj(o) => o.clone(),
-                            _ => unreachable!(),
-                        };
-                        let ctor_args = st.fetch.borrow().ctor_args.clone();
-                        call_fetch_constructor(vm, &o, ctor, ctor_args);
-                    }
-                }
+            if let Some(class) = class
+                && let Some(ctor) = class.magic.ctor.clone()
+                && !props_late
+            {
+                let o = match &ret {
+                    Zval::Obj(o) => o.clone(),
+                    _ => unreachable!(),
+                };
+                let ctor_args = st.fetch.borrow().ctor_args.clone();
+                call_fetch_constructor(vm, &o, ctor, ctor_args);
             }
         }
         fetch::FUNC => {
@@ -3312,9 +3293,7 @@ fn fetch_object(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         handle_stmt_err(vm, &st);
         return Zval::Bool(false);
     }
-    let r = r.unwrap();
-    if matches!(&r, Zval::Obj(o) if o.ce().lcname.as_bytes() == b"stdclass") && !r.is_null() {}
-    r
+    r.unwrap()
 }
 
 fn row_count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -3611,7 +3590,7 @@ fn verify_fetch_mode(
     argno: usize,
     fetch_all: bool,
 ) -> bool {
-    if mode_and_flags < 0 || mode_and_flags >= fetch::FIRST_INVALID {
+    if !(0..fetch::FIRST_INVALID).contains(&mode_and_flags) {
         vm.arg_value_error(argno, "must be a bitmask of PDO::FETCH_* constants");
         return false;
     }
@@ -3788,8 +3767,8 @@ fn setup_fetch_mode_values(
                 vm.arg_type_error(2, "must be a callable, null given");
                 return false;
             }
-            if !vm.is_callable_ex(&(*rest.at(0)), None, true) {
-                let reason = super::funcs::validate_reason(vm, &(*rest.at(0)), 2)
+            if !vm.is_callable_ex(&rest.at(0), None, true) {
+                let reason = super::funcs::validate_reason(vm, &rest.at(0), 2)
                     .unwrap_or_else(|| "no array or string given".into());
                 vm.type_error(reason);
                 return false;
@@ -3852,49 +3831,47 @@ fn register_bound_param(vm: &mut Vm, st: &Rc<Stmt>, mut p: BoundParam, is_param:
                 value = l;
             }
         }
-    } else if p.param_type & 0xff == param::BOOL {
-        if let Zval::Long(l) = target {
-            let b = Zval::Bool(l != 0);
-            if let Zval::Ref(r) = &value {
-                r.set(b);
-            } else {
-                value = b;
-            }
+    } else if p.param_type & 0xff == param::BOOL
+        && let Zval::Long(l) = target
+    {
+        let b = Zval::Bool(l != 0);
+        if let Zval::Ref(r) = &value {
+            r.set(b);
+        } else {
+            value = b;
         }
     }
     p.value = value;
     p.is_param = is_param;
-    if !is_param {
-        if let Some(n) = p.name.clone() {
-            let cols = st.columns.borrow();
-            if !cols.is_empty() {
-                match cols.iter().position(|c| c.name.as_bytes() == n.as_slice()) {
-                    Some(i) => p.paramno = i as i64,
-                    None => {
-                        raise_impl_error(
-                            vm,
-                            &st.db,
-                            Some(st),
-                            b"HY000",
-                            Some(&format!(
-                                "Did not find column name '{}' in the defined columns; it will not be bound",
-                                String::from_utf8_lossy(&n)
-                            )),
-                        );
-                        return false;
-                    }
+    if !is_param && let Some(n) = p.name.clone() {
+        let cols = st.columns.borrow();
+        if !cols.is_empty() {
+            match cols.iter().position(|c| c.name.as_bytes() == n.as_slice()) {
+                Some(i) => p.paramno = i as i64,
+                None => {
+                    raise_impl_error(
+                        vm,
+                        &st.db,
+                        Some(st),
+                        b"HY000",
+                        Some(&format!(
+                            "Did not find column name '{}' in the defined columns; it will not be bound",
+                            String::from_utf8_lossy(&n)
+                        )),
+                    );
+                    return false;
                 }
             }
         }
     }
     if is_param {
-        if let Some(n) = &mut p.name {
-            if n.first() != Some(&b':') {
-                let mut v = Vec::with_capacity(n.len() + 1);
-                v.push(b':');
-                v.extend_from_slice(n);
-                *n = v;
-            }
+        if let Some(n) = &mut p.name
+            && n.first() != Some(&b':')
+        {
+            let mut v = Vec::with_capacity(n.len() + 1);
+            v.push(b':');
+            v.extend_from_slice(n);
+            *n = v;
         }
         // `rewrite_name_to_position` + PDO_PARAM_EVT_NORMALIZE/ALLOC: a driver
         // maps the name onto its placeholder number and may reject it.
@@ -4300,11 +4277,12 @@ pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, _v: &Zval) -> Option<O
         vm.plain_error("Cannot write to PDORow property");
         return Some(None);
     }
-    if lc == b"pdostatement" || o.ce().is_subclass_of_name(b"pdostatement") {
-        if name.as_bytes() == b"queryString" && !o.props.borrow()[0].is_undef() {
-            vm.plain_error("Property queryString is read only");
-            return Some(None);
-        }
+    if (lc == b"pdostatement" || o.ce().is_subclass_of_name(b"pdostatement"))
+        && name.as_bytes() == b"queryString"
+        && !o.props.borrow()[0].is_undef()
+    {
+        vm.plain_error("Property queryString is read only");
+        return Some(None);
     }
     None
 }
@@ -4678,7 +4656,7 @@ fn driver_method_names(driver: &str) -> &'static [&'static [u8]] {
 thread_local! {
     /// Those methods' arginfo, lifted from the PDO stub at class load because
     /// php's copies are built-in functions created per handle.
-    static DRIVER_METHODS: RefCell<Vec<FuncRef>> = RefCell::new(Vec::new());
+    static DRIVER_METHODS: RefCell<Vec<FuncRef>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Split the driver-specific methods out of the `PDO` class table (they are
@@ -4823,6 +4801,30 @@ pub static PDO_ROW: BuiltinClass = BuiltinClass {
     ctor_error: None,
 };
 
+impl crate::object::NativeData for RowObj {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.for_each_zval(visit);
+    }
+}
+
+impl crate::object::NativeData for PdoIterData {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.for_each_zval(visit);
+    }
+}
+
+impl crate::object::NativeData for DbObj {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.d.for_each_zval(visit);
+    }
+}
+
+impl crate::object::NativeData for StmtObj {
+    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
+        self.s.for_each_zval(visit);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4948,29 +4950,5 @@ mod tests {
         close_request_connections();
         assert_eq!(closes.get(), 1);
         assert!(REQUEST_DBS.with(|d| d.borrow().is_empty()));
-    }
-}
-
-impl crate::object::NativeData for RowObj {
-    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
-        self.for_each_zval(visit);
-    }
-}
-
-impl crate::object::NativeData for PdoIterData {
-    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
-        self.for_each_zval(visit);
-    }
-}
-
-impl crate::object::NativeData for DbObj {
-    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
-        self.d.for_each_zval(visit);
-    }
-}
-
-impl crate::object::NativeData for StmtObj {
-    fn trace(&self, visit: &mut dyn FnMut(&crate::zval::Zval)) {
-        self.s.for_each_zval(visit);
     }
 }

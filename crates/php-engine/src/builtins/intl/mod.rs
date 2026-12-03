@@ -32,6 +32,7 @@ pub struct IntlError {
 
 /// The globals `INTL_G(...)` holds: the shared error, the INI-managed default
 /// locale and the two error-reporting knobs.
+#[derive(Default)]
 pub struct IntlState {
     /// `INTL_G(g_error)`
     pub error: IntlError,
@@ -45,18 +46,6 @@ pub struct IntlState {
     /// `INTL_G(current_collator)`, set by `collator_set_default`; the pointer
     /// is the object's address so the entry does not keep it alive.
     pub current_collator: Option<usize>,
-}
-
-impl Default for IntlState {
-    fn default() -> Self {
-        IntlState {
-            error: IntlError::default(),
-            default_locale: None,
-            error_level: 0,
-            use_exceptions: false,
-            current_collator: None,
-        }
-    }
 }
 
 fn posix_locale_id() -> Vec<u8> {

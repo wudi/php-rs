@@ -101,8 +101,7 @@ pub(super) fn sdn_to_gregorian(sdn: i64) -> (i32, i32, i32) {
 
 pub(super) fn gregorian_to_sdn(year: i32, month: i32, day: i32) -> i64 {
     if year == 0
-        || year < -4714
-        || year > i32::MAX - 4800
+        || !(-4714..=i32::MAX - 4800).contains(&year)
         || month <= 0
         || month > 12
         || day <= 0
@@ -140,7 +139,7 @@ pub(super) fn gregorian_to_sdn(year: i32, month: i32, day: i32) -> i64 {
 const JULIAN_SDN_OFFSET: i64 = 32083;
 
 fn sdn_to_julian(sdn: i64) -> (i32, i32, i32) {
-    if sdn <= 0 || sdn > (i64::MAX - JULIAN_SDN_OFFSET * 4 + 1) / 4 || sdn < i64::MIN / 4 {
+    if sdn <= 0 || !(i64::MIN / 4..=(i64::MAX - JULIAN_SDN_OFFSET * 4 + 1) / 4).contains(&sdn) {
         return (0, 0, 0);
     }
     let mut temp = sdn * 4 + (JULIAN_SDN_OFFSET * 4 - 1);
@@ -168,8 +167,7 @@ fn sdn_to_julian(sdn: i64) -> (i32, i32, i32) {
 
 fn julian_to_sdn(year: i32, month: i32, day: i32) -> i64 {
     if year == 0
-        || year < -4713
-        || year > i32::MAX - 4800
+        || !(-4713..=i32::MAX - 4800).contains(&year)
         || month <= 0
         || month > 12
         || day <= 0
@@ -346,8 +344,8 @@ fn tishri1(metonic_year: i32, molad_day: i64, molad_halakim: i64) -> i64 {
 
 fn molad_of_metonic_cycle(metonic_cycle: i32) -> (i64, i64) {
     let chk = metonic_cycle as i64;
-    let low = (HALAKIM_PER_METONIC_CYCLE & 0xFFFF) as i64;
-    let high = ((HALAKIM_PER_METONIC_CYCLE >> 16) & 0xFFFF) as i64;
+    let low = HALAKIM_PER_METONIC_CYCLE & 0xFFFF;
+    let high = (HALAKIM_PER_METONIC_CYCLE >> 16) & 0xFFFF;
     let mut r1 = NEW_MOON_OF_CREATION as u64;
     if chk > (i64::MAX - NEW_MOON_OF_CREATION) / low {
         return (0, 0);
@@ -501,15 +499,15 @@ fn jewish_to_sdn(year: i32, month: i32, day: i32) -> i64 {
     if year <= 0 || year >= i32::MAX - 1 || day <= 0 || day > 30 {
         return 0;
     }
-    let sdn: i64;
-    match month {
+
+    let sdn: i64 = match month {
         1 | 2 => {
             let (_, _, t) = find_start_of_year(year);
-            sdn = if month == 1 {
+            if month == 1 {
                 t + day as i64 - 1
             } else {
                 t + day as i64 + 29
-            };
+            }
         }
         3 => {
             let (mut molad_day, mut molad_halakim, t) = find_start_of_year(year);
@@ -520,20 +518,20 @@ fn jewish_to_sdn(year: i32, month: i32, day: i32) -> i64 {
             molad_halakim %= HALAKIM_PER_DAY;
             let t_after = tishri1((metonic_year + 1) % 19, molad_day, molad_halakim);
             let year_length = t_after - t;
-            sdn = if year_length == 355 || year_length == 385 {
+            if year_length == 355 || year_length == 385 {
                 t + day as i64 + 59
             } else {
                 t + day as i64 + 58
-            };
+            }
         }
-        4 | 5 | 6 => {
+        4..=6 => {
             let (_, _, t_after) = find_start_of_year(year + 1);
             let length_of_adar = if MONTHS_PER_YEAR[((year - 1) % 19) as usize] == 12 {
                 29
             } else {
                 59
             };
-            sdn = t_after + day as i64
+            t_after + day as i64
                 - length_of_adar
                 - if month == 4 {
                     237
@@ -541,7 +539,7 @@ fn jewish_to_sdn(year: i32, month: i32, day: i32) -> i64 {
                     208
                 } else {
                     178
-                };
+                }
         }
         _ => {
             let (_, _, t_after) = find_start_of_year(year + 1);
@@ -555,9 +553,9 @@ fn jewish_to_sdn(year: i32, month: i32, day: i32) -> i64 {
                 13 => 30,
                 _ => return 0,
             };
-            sdn = t_after + day as i64 - offset;
+            t_after + day as i64 - offset
         }
-    }
+    };
     sdn + JEWISH_SDN_OFFSET
 }
 
@@ -588,7 +586,7 @@ fn cal_days_in_month(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let cal = long_arg(args, 0);
     let month = long_arg(args, 1);
     let year = long_arg(args, 2);
-    if cal < 0 || cal >= CAL_NUM_CALS {
+    if !(0..CAL_NUM_CALS).contains(&cal) {
         vm.arg_value_error(1, "must be a valid calendar ID");
         return Zval::Null;
     }
@@ -625,7 +623,7 @@ fn cal_to_jd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let month = long_arg(args, 1);
     let day = long_arg(args, 2);
     let year = long_arg(args, 3);
-    if cal < 0 || cal >= CAL_NUM_CALS {
+    if !(0..CAL_NUM_CALS).contains(&cal) {
         vm.arg_value_error(1, "must be a valid calendar ID");
         return Zval::Null;
     }
@@ -647,7 +645,7 @@ fn cal_to_jd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn cal_from_jd(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let jd = long_arg(args, 0);
     let cal = long_arg(args, 1);
-    if cal < 0 || cal >= CAL_NUM_CALS {
+    if !(0..CAL_NUM_CALS).contains(&cal) {
         vm.arg_value_error(2, "must be a valid calendar ID");
         return Zval::Null;
     }
@@ -729,7 +727,7 @@ fn frenchtojd(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn heb_number_to_chars(mut n: i64, fl: i64) -> Option<Vec<u8>> {
     const ALEF_BET: &[u8; 25] =
         b"0\xE0\xE1\xE2\xE3\xE4\xE5\xE6\xE7\xE8\xE9\xEB\xEC\xEE\xF0\xF1\xF2\xF4\xF6\xF7\xF8\xF9\xFA\0\0";
-    if n > 9999 || n < 1 {
+    if !(1..=9999).contains(&n) {
         return None;
     }
     let mut out = Vec::new();
@@ -935,8 +933,7 @@ fn cal_easter(vm: &mut Vm, args: &mut CallArgs, gm: bool) -> Zval {
     let golden = year % 19 + 1;
     let (mut dom, mut pfm);
     if (year <= 1582 && method != CAL_EASTER_ALWAYS_GREGORIAN)
-        || (year >= 1583
-            && year <= 1752
+        || ((1583..=1752).contains(&year)
             && method != CAL_EASTER_ROMAN
             && method != CAL_EASTER_ALWAYS_GREGORIAN)
         || method == CAL_EASTER_ALWAYS_JULIAN
@@ -1067,7 +1064,7 @@ fn cal_info(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         return Zval::arr(out);
     }
-    if cal < 0 || cal >= CAL_NUM_CALS {
+    if !(0..CAL_NUM_CALS).contains(&cal) {
         vm.arg_value_error(1, "must be a valid calendar ID");
         return Zval::Null;
     }

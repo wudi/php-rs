@@ -431,10 +431,7 @@ fn register_xpath_namespace(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     }
     let p = cstr(&prefix);
     let u = cstr(&uri);
-    if unsafe { ffi::xmlXPathRegisterNs(ctx, p.as_ptr(), u.as_ptr()) } != 0 {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(unsafe { ffi::xmlXPathRegisterNs(ctx, p.as_ptr(), u.as_ptr()) } == 0)
 }
 
 fn ensure_xpath(o: &ZObj, doc: *mut ffi::xmlDoc) -> *mut ffi::xmlXPathContext {

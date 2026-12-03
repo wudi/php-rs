@@ -556,7 +556,7 @@ fn filled_opt(
 fn get_str_opt(ld: *mut c_void, option: c_int) -> Option<Vec<u8>> {
     let mut val: *mut c_char = ptr::null_mut();
     let rc = unsafe { ldapc_get_option(ld, option, &mut val as *mut *mut c_char as *mut c_void) };
-    if rc != LDAP_SUCCESS || val.is_null() || val == ptr::null_mut() {
+    if rc != LDAP_SUCCESS || val.is_null() || val.is_null() {
         return None;
     }
     let out = unsafe { CStr::from_ptr(val) }.to_bytes().to_vec();
@@ -2027,10 +2027,7 @@ fn ldap_value(vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
             Zval::Long(_) => Some(vm.zval_to_bytes_silent(&d)),
             Zval::Bool(true) => Some(b"TRUE".to_vec()),
             Zval::Bool(false) => Some(b"FALSE".to_vec()),
-            Zval::Obj(o) => match vm.object_to_string(o) {
-                Some(s) => Some(s.as_bytes().to_vec()),
-                None => None,
-            },
+            Zval::Obj(o) => vm.object_to_string(o).map(|s| s.as_bytes().to_vec()),
             other => ldap_value_default(vm, other),
         },
     }
@@ -2045,9 +2042,7 @@ fn ldap_value_default(vm: &mut Vm, v: &Zval) -> Option<Vec<u8>> {
     None
 }
 
-/// `PHP_LD_FULL_ADD` (ldap.c:2140).
-
-/// `php_ldap_do_modify` (ldap.c:2147).
+/// `php_ldap_do_modify` (ldap.c:2147), including `PHP_LD_FULL_ADD`.
 fn do_modify(vm: &mut Vm, args: &mut CallArgs, oper: c_int, ext: bool) -> Zval {
     let Some(l) = link_arg(vm, args, 0) else {
         return Zval::Null;
@@ -2292,7 +2287,9 @@ fn ldap_modify_batch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let attrib_key = Key::Str(ZStr::from("attrib"));
     let modtype_key = Key::Str(ZStr::from("modtype"));
     let values_key = Key::Str(ZStr::from("values"));
-    let mut parsed: Vec<(Vec<u8>, c_int, Option<Vec<Vec<u8>>>)> = Vec::new();
+    type ParsedModification = (Vec<u8>, c_int, Option<Vec<Vec<u8>>>);
+
+    let mut parsed: Vec<ParsedModification> = Vec::new();
     for (_, mv) in mods_in.iter() {
         let dv = mv.deref();
         let Zval::Arr(m) = &dv else {
@@ -3242,7 +3239,8 @@ fn control_to_array(ld: *mut c_void, ctrl: *mut LDAPControl, request: bool) -> Z
                 let rc = unsafe {
                     ldapc_parse_sortresponse_control(ld, ctrl, &mut errcode, &mut attribute)
                 };
-                let v = if rc == LDAP_SUCCESS {
+
+                if rc == LDAP_SUCCESS {
                     let mut v = ZArray::new();
                     v.set(Key::Str(ZStr::from("errcode")), Zval::Long(errcode as i64));
                     if !attribute.is_null() {
@@ -3254,8 +3252,7 @@ fn control_to_array(ld: *mut c_void, ctrl: *mut LDAPControl, request: bool) -> Z
                     Zval::arr(v)
                 } else {
                     Zval::Null
-                };
-                v
+                }
             }
         }
         _ => {
@@ -3508,10 +3505,7 @@ fn ldap_set_option(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         vm.arg_value_error(2, "must be a valid LDAP option");
         return Zval::Null;
     };
-    if rc != LDAP_SUCCESS {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(rc == LDAP_SUCCESS)
 }
 
 /// `zval_try_get_long` for an int option: a TypeError when it is not an int.

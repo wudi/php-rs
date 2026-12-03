@@ -59,16 +59,15 @@ pub fn parse_url(vm: &mut Vm, url: &[u8], mode: &[u8], quiet: bool) -> Result<Ph
             String::from_utf8_lossy(url)
         ));
     };
-    if for_create == 2 || (mode.first() == Some(&b'r') && mode.get(1) == Some(&b'+')) {
-        if readonly(vm) {
-            let existing = vm.ext.phar.get(&arch);
-            let is_data = existing.as_ref().is_some_and(|a| a.borrow().is_data);
-            if !is_data {
-                return Err(
-                    "phar error: write operations disabled by the php.ini setting phar.readonly"
-                        .into(),
-                );
-            }
+    if (for_create == 2 || (mode.first() == Some(&b'r') && mode.get(1) == Some(&b'+')))
+        && readonly(vm)
+    {
+        let existing = vm.ext.phar.get(&arch);
+        let is_data = existing.as_ref().is_some_and(|a| a.borrow().is_data);
+        if !is_data {
+            return Err(
+                "phar error: write operations disabled by the php.ini setting phar.readonly".into(),
+            );
         }
     }
     let _ = quiet;
@@ -351,6 +350,10 @@ pub fn open(
 }
 
 /// Same as [`open`], with `STREAM_OPEN_FOR_INCLUDE` when `for_include` is set.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The stream opener mirrors the Phar wrapper operation"
+)]
 pub fn open_ex(
     vm: &mut Vm,
     url: &[u8],
@@ -778,6 +781,10 @@ impl PharStream {
         self.writable = true;
         archive.is_modified = true;
         Some(data.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn len(&self) -> usize {

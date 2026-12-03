@@ -211,25 +211,25 @@ fn ctor(vm: &mut Vm, o: &ZObj, a: &CallArgs) -> bool {
         return false;
     }
     let mut spattern: Vec<u16> = Vec::new();
-    if let Some(p) = &pattern {
-        if !p.is_empty() {
-            if utf16_failed(p) {
-                set_obj(o, U_ZERO_ERROR, None);
-                let code = obj_code(o);
-                super::set_error_code(vm, code);
-                set_obj(
-                    o,
-                    code,
-                    Some(format!(
-                        "{}(): error converting pattern to UTF-16",
-                        vm.current_function_name()
-                    )),
-                );
-                super::set_custom_msg(vm, "error converting pattern to UTF-16");
-                return false;
-            }
-            spattern = utf16_of(p);
+    if let Some(p) = &pattern
+        && !p.is_empty()
+    {
+        if utf16_failed(p) {
+            set_obj(o, U_ZERO_ERROR, None);
+            let code = obj_code(o);
+            super::set_error_code(vm, code);
+            set_obj(
+                o,
+                code,
+                Some(format!(
+                    "{}(): error converting pattern to UTF-16",
+                    vm.current_function_name()
+                )),
+            );
+            super::set_custom_msg(vm, "error converting pattern to UTF-16");
+            return false;
         }
+        spattern = utf16_of(p);
     }
     let loc = if locale.is_empty() {
         super::default_locale(&vm.ext.intl)
@@ -608,24 +608,24 @@ fn parse(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let argoff = base + 2;
     let p = fmt(&o).unwrap_or(std::ptr::null_mut());
     let mut status: i32 = U_ZERO_ERROR;
-    let out;
-    match type_ {
+
+    let out = match type_ {
         TYPE_INT32 => {
             let v =
                 unsafe { icu::unum_parse(p, u.as_ptr(), u.len() as i32, position_p, &mut status) };
-            out = Zval::Long(v as i64);
+            Zval::Long(v as i64)
         }
         TYPE_INT64 => {
             let v = unsafe {
                 icu::unum_parseInt64(p, u.as_ptr(), u.len() as i32, position_p, &mut status)
             };
-            out = Zval::Long(v);
+            Zval::Long(v)
         }
         TYPE_DOUBLE => {
             let v = unsafe {
                 icu::unum_parseDouble(p, u.as_ptr(), u.len() as i32, position_p, &mut status)
             };
-            out = Zval::Double(v);
+            Zval::Double(v)
         }
         TYPE_CURRENCY => {
             let msg = if vm.this().is_some() {
@@ -640,7 +640,7 @@ fn parse(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             vm.arg_value_error(argoff, "must be a NumberFormatter::TYPE_* constant");
             return Zval::Null;
         }
-    }
+    };
     if let Some(r) = &offset_ref {
         let newpos = utf16_offset_to_utf8(&u, position);
         vm.assign_to_typed_ref(r, Zval::Long(newpos as i64));
@@ -781,10 +781,7 @@ fn set_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     } else {
         set_obj(&o, super::U_UNSUPPORTED_ERROR, None);
     }
-    if !check(vm, &o, "Error setting attribute value") {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(check(vm, &o, "Error setting attribute value"))
 }
 
 fn get_text_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -837,10 +834,7 @@ fn set_text_attribute(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut status: i32 = U_ZERO_ERROR;
     unsafe { icu::unum_setTextAttribute(p, attr as i32, u.as_ptr(), u.len() as i32, &mut status) };
     set_obj(&o, status, None);
-    if !check(vm, &o, "Error setting text attribute") {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(check(vm, &o, "Error setting text attribute"))
 }
 
 fn get_symbol(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -898,10 +892,7 @@ fn set_symbol(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut status: i32 = U_ZERO_ERROR;
     unsafe { icu::unum_setSymbol(p, symbol as i32, u.as_ptr(), u.len() as i32, &mut status) };
     set_obj(&o, status, None);
-    if !check(vm, &o, "Error setting symbol value") {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(check(vm, &o, "Error setting symbol value"))
 }
 
 fn get_pattern(vm: &mut Vm, a: &mut CallArgs) -> Zval {

@@ -202,12 +202,12 @@ fn prop_is_virtual(kind: ClassKind, name: &[u8], hooks: Option<&[PropertyHook]>)
         }
         let mut uses = false;
         let mut check = |e: &Expr| {
-            if let ExprKind::Prop(obj, php_ast::MemberName::Ident(n)) = &e.kind {
-                if let ExprKind::Var(v) = &obj.kind {
-                    if v.as_slice() == b"this" && n.as_slice() == name {
-                        uses = true;
-                    }
-                }
+            if let ExprKind::Prop(obj, php_ast::MemberName::Ident(n)) = &e.kind
+                && let ExprKind::Var(v) = &obj.kind
+                && v.as_slice() == b"this"
+                && n.as_slice() == name
+            {
+                uses = true;
             }
             !uses
         };
@@ -250,10 +250,8 @@ impl<'e> Compiler<'e> {
         if force_null && !marked_nullable && m & mask::NULL == 0 && !td.is_mixed() {
             forced = true;
         }
-        if marked_nullable || force_null {
-            if !td.is_mixed() {
-                td.mask |= mask::NULL;
-            }
+        if (marked_nullable || force_null) && !td.is_mixed() {
+            td.mask |= mask::NULL;
         }
         let m = td.mask;
         if m & mask::VOID != 0 && (!td.classes.is_empty() || m != mask::VOID) {
@@ -807,16 +805,13 @@ impl<'e> Compiler<'e> {
                     return err("Cannot use unpacking in attribute argument list", self.line);
                 }
                 let n = arg.name.as_ref().map(|n| ZStr::from_slice(n));
-                if n.is_some() {
+                if let Some(name) = &n {
                     if args
                         .iter()
-                        .any(|(x, _): &(Option<ZStr>, CExpr)| x.as_ref() == n.as_ref())
+                        .any(|(x, _): &(Option<ZStr>, CExpr)| x.as_ref() == Some(name))
                     {
                         return err(
-                            format!(
-                                "Duplicate named parameter ${}",
-                                n.unwrap().to_string_lossy()
-                            ),
+                            format!("Duplicate named parameter ${}", name.to_string_lossy()),
                             self.line,
                         );
                     }
@@ -936,31 +931,35 @@ impl<'e> Compiler<'e> {
                 if td.is_never() {
                     return err("never cannot be used as a parameter type", line);
                 }
-                if let Some(CExpr::Lit(Zval::Long(l))) = &default_node {
-                    if td.mask & mask::DOUBLE != 0 && td.mask & mask::LONG == 0 && !td.is_mixed() {
-                        default_node = Some(CExpr::Lit(Zval::Double(*l as f64)));
-                    }
+                if let Some(CExpr::Lit(Zval::Long(l))) = &default_node
+                    && td.mask & mask::DOUBLE != 0
+                    && td.mask & mask::LONG == 0
+                    && !td.is_mixed()
+                {
+                    default_node = Some(CExpr::Lit(Zval::Double(*l as f64)));
                 }
-                if let Some(CExpr::Lit(v)) = &default_node {
-                    if !force_nullable && !default_valid_for(&td, v) {
-                        return err(
-                            format!(
-                                "Cannot use {} as default value for parameter ${} of type {}",
-                                lit_type_name(v),
-                                String::from_utf8_lossy(&p.name),
-                                td.to_string_plain()
-                            ),
-                            line,
-                        );
-                    }
+                if let Some(CExpr::Lit(v)) = &default_node
+                    && !force_nullable
+                    && !default_valid_for(&td, v)
+                {
+                    return err(
+                        format!(
+                            "Cannot use {} as default value for parameter ${} of type {}",
+                            lit_type_name(v),
+                            String::from_utf8_lossy(&p.name),
+                            td.to_string_plain()
+                        ),
+                        line,
+                    );
                 }
                 ty = Some(td);
             }
-            if let (Some(lr), Some(_)) = (last_required, &default_node) {
-                if i < lr {
-                    if !forced {
-                        let req = String::from_utf8_lossy(&params[lr].name).into_owned();
-                        self.compile_warning(
+            if let (Some(lr), Some(_)) = (last_required, &default_node)
+                && i < lr
+            {
+                if !forced {
+                    let req = String::from_utf8_lossy(&params[lr].name).into_owned();
+                    self.compile_warning(
                             8192,
                             format!(
                                 "{}(): Optional parameter ${} declared before required parameter ${} is implicitly treated as a required parameter",
@@ -970,11 +969,10 @@ impl<'e> Compiler<'e> {
                             ),
                             p.line,
                         );
-                    }
-                    default_node = None;
-                    required = i as u32 + 1;
-                    required = required.max(lr as u32 + 1);
                 }
+                default_node = None;
+                required = i as u32 + 1;
+                required = required.max(lr as u32 + 1);
             }
             // RECV ops
             let argno = self.lit(Zval::Long(i as i64 + 1));
@@ -1060,18 +1058,18 @@ impl<'e> Compiler<'e> {
                     p.line,
                 )?;
                 flags = finalize_prop_flags(flags);
-                if let Some(t) = &pty {
-                    if t.mask & mask::CALLABLE != 0 {
-                        return err(
-                            format!(
-                                "Property {}::${} cannot have type {}",
-                                cname.to_string_lossy(),
-                                String::from_utf8_lossy(&p.name),
-                                t.to_string_plain()
-                            ),
-                            p.line,
-                        );
-                    }
+                if let Some(t) = &pty
+                    && t.mask & mask::CALLABLE != 0
+                {
+                    return err(
+                        format!(
+                            "Property {}::${} cannot have type {}",
+                            cname.to_string_lossy(),
+                            String::from_utf8_lossy(&p.name),
+                            t.to_string_plain()
+                        ),
+                        p.line,
+                    );
                 }
                 if pty.is_none() && flags & acc::READONLY != 0 && p.hooks.is_none() {
                     return err(
@@ -1130,7 +1128,7 @@ impl<'e> Compiler<'e> {
                 ty,
                 by_ref: p.by_ref,
                 variadic: p.variadic,
-                default_text: p.default.as_ref().map(|d| super::export::export_expr(d)),
+                default_text: p.default.as_ref().map(super::export::export_expr),
                 default: default_node,
                 attrs,
                 promoted: promoted_flags,
@@ -1144,11 +1142,7 @@ impl<'e> Compiler<'e> {
             }
             let n = self.lit_str(&p.name);
             self.emit_ext(
-                if p.by_ref {
-                    Opcode::AssignObj
-                } else {
-                    Opcode::AssignObj
-                },
+                Opcode::AssignObj,
                 Operand::Unused,
                 n,
                 Operand::Unused,
@@ -1509,7 +1503,10 @@ impl<'e> Compiler<'e> {
                 return err("Cannot use $this as lexical variable", line);
             }
             if walk::is_auto_global(&u.name) {
-                return err(format!("Cannot use auto-global as lexical variable"), line);
+                return err(
+                    "Cannot use auto-global as lexical variable".to_string(),
+                    line,
+                );
             }
             if uses.iter().any(|(n, _)| n.as_bytes() == u.name.as_slice()) {
                 return err(
@@ -2016,6 +2013,10 @@ impl<'e> Compiler<'e> {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Hook compilation uses the property declaration and its enclosing class context"
+    )]
     pub(crate) fn compile_hooks(
         &mut self,
         hooks: &[PropertyHook],
@@ -2335,17 +2336,17 @@ impl<'e> Compiler<'e> {
                 };
                 self.check_class_name_valid(n, line, what)?;
                 let full = self.join_ns_pub(n);
-                if let Some(imported) = self.use_class.get(&lc) {
-                    if imported.to_ascii_lowercase() != full.to_ascii_lowercase() {
-                        return err(
-                            format!(
-                                "Cannot redeclare {} {} (previously declared as local import)",
-                                kind_word(c.kind),
-                                full.to_string_lossy()
-                            ),
-                            line,
-                        );
-                    }
+                if let Some(imported) = self.use_class.get(&lc)
+                    && imported.to_ascii_lowercase() != full.to_ascii_lowercase()
+                {
+                    return err(
+                        format!(
+                            "Cannot redeclare {} {} (previously declared as local import)",
+                            kind_word(c.kind),
+                            full.to_string_lossy()
+                        ),
+                        line,
+                    );
                 }
                 self.register_seen_symbol(full.to_ascii_lowercase().as_bytes(), SEEN_CLASS);
                 full
@@ -2777,10 +2778,10 @@ impl<'e> Compiler<'e> {
             ) else {
                 continue;
             };
-            if let Some(ct) = &cp.ty {
-                if !self.type_resolves(pt) || !self.type_resolves(ct) {
-                    return false;
-                }
+            if let Some(ct) = &cp.ty
+                && (!self.type_resolves(pt) || !self.type_resolves(ct))
+            {
+                return false;
             }
         }
         for pc in &parent.consts {
@@ -2793,10 +2794,10 @@ impl<'e> Compiler<'e> {
             ) else {
                 continue;
             };
-            if let Some(ct) = &cc.ty {
-                if !self.type_resolves(pt) || !self.type_resolves(ct) {
-                    return false;
-                }
+            if let Some(ct) = &cc.ty
+                && (!self.type_resolves(pt) || !self.type_resolves(ct))
+            {
+                return false;
             }
         }
         true
@@ -2901,16 +2902,16 @@ impl<'e> Compiler<'e> {
                         let pname = String::from_utf8_lossy(&p.name).into_owned();
                         check_set_visibility(raw_flags, td.is_some(), &cn, &pname, self.line)?;
                         let prop_doc = p.doc.as_ref().map(|d| ZStr::from_slice(d));
-                        if let Some(t) = &td {
-                            if t.is_void() || t.is_never() || t.mask & mask::CALLABLE != 0 {
-                                return err(
-                                    format!(
-                                        "Property {cn}::${pname} cannot have type {}",
-                                        t.to_string_plain()
-                                    ),
-                                    p.line,
-                                );
-                            }
+                        if let Some(t) = &td
+                            && (t.is_void() || t.is_never() || t.mask & mask::CALLABLE != 0)
+                        {
+                            return err(
+                                format!(
+                                    "Property {cn}::${pname} cannot have type {}",
+                                    t.to_string_plain()
+                                ),
+                                p.line,
+                            );
                         }
                         if flags & acc::ABSTRACT != 0 && p.hooks.is_none() {
                             return err(
@@ -2946,43 +2947,42 @@ impl<'e> Compiler<'e> {
                         let default = match &p.default {
                             Some(d) => {
                                 let mut ce = self.compile_const_expr_ex(d, false)?;
-                                if let (Some(t), CExpr::Lit(Zval::Long(l))) = (&td, &ce) {
-                                    if t.mask & mask::DOUBLE != 0
-                                        && t.mask & mask::LONG == 0
-                                        && !t.is_mixed()
-                                    {
-                                        ce = CExpr::Lit(Zval::Double(*l as f64));
-                                    }
+                                if let (Some(t), CExpr::Lit(Zval::Long(l))) = (&td, &ce)
+                                    && t.mask & mask::DOUBLE != 0
+                                    && t.mask & mask::LONG == 0
+                                    && !t.is_mixed()
+                                {
+                                    ce = CExpr::Lit(Zval::Double(*l as f64));
                                 }
-                                if let (Some(t), CExpr::Lit(v)) = (&td, &ce) {
-                                    if !default_valid_for(t, v) {
-                                        if matches!(v, Zval::Null)
-                                            && !t.allows_null()
-                                            && t.classes
-                                                .iter()
-                                                .all(|c| !matches!(c, TypeClass::Inter(_)))
-                                        {
-                                            // `ZEND_TYPE_FULL_MASK(type) |= MAY_BE_NULL`
-                                            let mut nullable = t.clone();
-                                            nullable.mask |= crate::types::mask::NULL;
-                                            return err(
-                                                format!(
-                                                    "Default value for property of type {} may not be null. Use the nullable type {} to allow null default value",
-                                                    t.to_string_plain(),
-                                                    nullable.to_string_plain()
-                                                ),
-                                                p.line,
-                                            );
-                                        }
+                                if let (Some(t), CExpr::Lit(v)) = (&td, &ce)
+                                    && !default_valid_for(t, v)
+                                {
+                                    if matches!(v, Zval::Null)
+                                        && !t.allows_null()
+                                        && t.classes
+                                            .iter()
+                                            .all(|c| !matches!(c, TypeClass::Inter(_)))
+                                    {
+                                        // `ZEND_TYPE_FULL_MASK(type) |= MAY_BE_NULL`
+                                        let mut nullable = t.clone();
+                                        nullable.mask |= crate::types::mask::NULL;
                                         return err(
                                             format!(
-                                                "Cannot use {} as default value for property {cn}::${pname} of type {}",
-                                                lit_type_name(v),
-                                                t.to_string_plain()
+                                                "Default value for property of type {} may not be null. Use the nullable type {} to allow null default value",
+                                                t.to_string_plain(),
+                                                nullable.to_string_plain()
                                             ),
                                             p.line,
                                         );
                                     }
+                                    return err(
+                                        format!(
+                                            "Cannot use {} as default value for property {cn}::${pname} of type {}",
+                                            lit_type_name(v),
+                                            t.to_string_plain()
+                                        ),
+                                        p.line,
+                                    );
                                 }
                                 Some(ce)
                             }
@@ -3172,17 +3172,17 @@ impl<'e> Compiler<'e> {
                         {
                             e = CExpr::Lit(Zval::Double(*l as f64));
                         }
-                        if let (Some(t), CExpr::Lit(v)) = (&td, &e) {
-                            if !default_valid_for(t, v) {
-                                return err(
-                                    format!(
-                                        "Cannot use {} as value for class constant {cn}::{kname} of type {}",
-                                        lit_type_name(v),
-                                        t.to_string_plain()
-                                    ),
-                                    k.value.line,
-                                );
-                            }
+                        if let (Some(t), CExpr::Lit(v)) = (&td, &e)
+                            && !default_valid_for(t, v)
+                        {
+                            return err(
+                                format!(
+                                    "Cannot use {} as value for class constant {cn}::{kname} of type {}",
+                                    lit_type_name(v),
+                                    t.to_string_plain()
+                                ),
+                                k.value.line,
+                            );
                         }
                         // `#[\Deprecated]` marks the constant deprecated
                         let flags = if attrs

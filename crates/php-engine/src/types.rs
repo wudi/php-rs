@@ -111,11 +111,11 @@ impl TypeDecl {
                     let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
                     return String::from_utf8_lossy(&s[..end]).into_owned();
                 }
-            } else if lc.as_bytes() == b"parent" {
-                if let Some(s) = parent_name {
-                    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
-                    return String::from_utf8_lossy(&s[..end]).into_owned();
-                }
+            } else if lc.as_bytes() == b"parent"
+                && let Some(s) = parent_name
+            {
+                let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+                return String::from_utf8_lossy(&s[..end]).into_owned();
             }
             n.c_str()
         };

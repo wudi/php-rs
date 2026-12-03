@@ -65,7 +65,7 @@ impl Settings {
 }
 
 fn env_flag_enabled(name: &str) -> bool {
-    env::var_os(name).is_some_and(|value| value != "" && value != "0")
+    env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 pub(super) struct ScopeGuard {

@@ -676,7 +676,7 @@ pub fn token_context(tokens: &[Token], text: &str, offset: usize) -> NsContext {
     while let Some(i) = next_significant(tokens, index) {
         let token = &tokens[i];
         index = i + 1;
-        if token.start as usize >= offset {
+        if token.start >= offset {
             break;
         }
         match token.kind {
@@ -744,7 +744,7 @@ pub fn token_class(tokens: &[Token], text: &str, offset: usize) -> Option<String
     while let Some(i) = next_significant(tokens, index) {
         let token = &tokens[i];
         index = i + 1;
-        if token.start as usize >= offset {
+        if token.start >= offset {
             break;
         }
         match token.kind {
@@ -776,7 +776,7 @@ pub fn token_var_class(tokens: &[Token], text: &str, before: usize, var: &str) -
     while let Some(i) = next_significant(tokens, index) {
         let token = &tokens[i];
         index = i + 1;
-        if token.start as usize >= before {
+        if token.start >= before {
             break;
         }
         if token.kind != K::Variable || token_text(token, text).trim_start_matches('$') != var {
@@ -786,12 +786,12 @@ pub fn token_var_class(tokens: &[Token], text: &str, before: usize, var: &str) -
             continue;
         };
         if tokens[next].kind == K::Char(b'=') {
-            if let Some(value) = next_significant(tokens, next + 1) {
-                if tokens[value].kind == K::New {
-                    let (written, _) = name_run(tokens, text, value + 1);
-                    if !written.is_empty() {
-                        class = Some(context.class_name(&name_of(&written)));
-                    }
+            if let Some(value) = next_significant(tokens, next + 1)
+                && tokens[value].kind == K::New
+            {
+                let (written, _) = name_run(tokens, text, value + 1);
+                if !written.is_empty() {
+                    class = Some(context.class_name(&name_of(&written)));
                 }
             }
             continue;
@@ -806,12 +806,12 @@ pub fn token_var_class(tokens: &[Token], text: &str, before: usize, var: &str) -
                 K::Char(b'(') | K::Char(b',') | K::Char(b'?') => Some(()),
                 _ => None,
             });
-        if boundary.is_some() && is_name_token(tokens[previous].kind) {
-            if let Some(found) =
+        if boundary.is_some()
+            && is_name_token(tokens[previous].kind)
+            && let Some(found) =
                 types::class_from_type_text(token_text(&tokens[previous], text), &context)
-            {
-                class = Some(found);
-            }
+        {
+            class = Some(found);
         }
     }
     class
@@ -1010,13 +1010,13 @@ fn collect_members(tokens: &[Token], text: &str, body: usize, out: &mut Vec<Toke
                 }
             }
             K::Case => {
-                if let Some(next) = next_significant(tokens, i + 1) {
-                    if is_name_token(tokens[next].kind) {
-                        add(
-                            DeclKind::EnumCase,
-                            token_text(&tokens[next], text).to_owned(),
-                        );
-                    }
+                if let Some(next) = next_significant(tokens, i + 1)
+                    && is_name_token(tokens[next].kind)
+                {
+                    add(
+                        DeclKind::EnumCase,
+                        token_text(&tokens[next], text).to_owned(),
+                    );
                 }
             }
             K::Variable => {

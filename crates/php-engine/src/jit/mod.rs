@@ -17,6 +17,7 @@ mod string_owner;
 mod string_summary;
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -94,8 +95,8 @@ pub fn global_stats() -> GlobalJitStats {
 
 /// Swap out the process-wide shared JIT code cache (used on `SIGHUP` hot reload).
 ///
-/// Any worker thread currently executing a previously compiled `Arc<CompiledFunc>`
-/// or `Arc<CompiledLoop>` keeps the checked instructions alive across reload.
+/// Any worker thread currently executing a previously compiled `Rc<CompiledFunc>`
+/// or `Rc<CompiledLoop>` keeps the checked instructions alive across reload.
 pub fn clear_process_jit_cache() {
     if !process_jit_is_local() {
         return;
@@ -207,7 +208,7 @@ impl ValTy {
 }
 
 /// Live dense-packed `foreach` iterator state shared between VM and JIT code.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct JitIterBuf {
     /// Checked execution-local snapshot word (zero when inactive).
     pub arr: i64,
@@ -215,16 +216,6 @@ pub struct JitIterBuf {
     pub pos: i64,
     /// Cached array length (`arr.len()`).
     pub len: i64,
-}
-
-impl Default for JitIterBuf {
-    fn default() -> Self {
-        Self {
-            arr: 0,
-            pos: 0,
-            len: 0,
-        }
-    }
 }
 
 /// Request-local execution state supplied by the VM.
@@ -368,7 +359,7 @@ impl CompiledFunc {
 pub enum FuncJitState {
     #[default]
     Unprofiled,
-    Compiled(Arc<CompiledFunc>),
+    Compiled(Rc<CompiledFunc>),
     Unsupported,
 }
 
@@ -382,7 +373,7 @@ pub struct LoopCacheEntry {
 
 pub enum LoopJitState {
     Profiling,
-    Compiled(Arc<CompiledLoop>),
+    Compiled(Rc<CompiledLoop>),
     Unsupported,
 }
 
@@ -549,7 +540,7 @@ impl JitRuntime {
         oa_fp: u64,
         plan: &analyze::FuncPlan,
         allow_persistent: bool,
-    ) -> Option<Arc<CompiledFunc>> {
+    ) -> Option<Rc<CompiledFunc>> {
         let _pause = crate::mem::pause();
         if allow_persistent && !plan.uses_ns_builtins && plan.class_ids.len() <= MAX_JIT_CLASSES {
             let key = make_func_cache_key(oa_fp, plan);
@@ -578,7 +569,7 @@ impl JitRuntime {
         oa_fp: u64,
         plan: &analyze::LoopPlan,
         allow_persistent: bool,
-    ) -> Option<Arc<CompiledLoop>> {
+    ) -> Option<Rc<CompiledLoop>> {
         let _pause = crate::mem::pause();
         if allow_persistent && !plan.uses_ns_builtins && plan.class_ids.len() <= MAX_JIT_CLASSES {
             let key = make_loop_cache_key(oa_fp, plan);
@@ -687,8 +678,8 @@ fn compile_scalar_loop(oa: &OpArray, plan: &analyze::LoopPlan) -> Option<SharedL
     })
 }
 
-fn bind_shared_func(shared: SharedFuncCode, plan: &analyze::FuncPlan) -> Arc<CompiledFunc> {
-    Arc::new(CompiledFunc {
+fn bind_shared_func(shared: SharedFuncCode, plan: &analyze::FuncPlan) -> Rc<CompiledFunc> {
+    Rc::new(CompiledFunc {
         param_tys: plan.param_tys.clone(),
         ret_ty: plan.ret_ty,
         is_recursive: shared.is_recursive,
@@ -708,8 +699,8 @@ fn bind_shared_func(shared: SharedFuncCode, plan: &analyze::FuncPlan) -> Arc<Com
     })
 }
 
-fn bind_shared_loop(shared: SharedLoopCode, plan: &analyze::LoopPlan) -> Arc<CompiledLoop> {
-    Arc::new(CompiledLoop {
+fn bind_shared_loop(shared: SharedLoopCode, plan: &analyze::LoopPlan) -> Rc<CompiledLoop> {
+    Rc::new(CompiledLoop {
         header_ip: plan.header_ip as u32,
         backedge_ip: plan.backedge_ip as u32,
         slots: plan.slots.clone(),

@@ -638,7 +638,7 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
                 let lcm = f.name.to_ascii_lowercase();
                 // `@implementation-alias Target::method`: the stub declares the
                 // method under its own name but the body is the target's
-                let alias = f.doc.as_ref().and_then(|d| alias_target(d));
+                let alias = f.doc.as_ref().and_then(alias_target);
                 let (alias, target_ce) = match &alias {
                     Some((ce, m)) => (m.clone(), Some(ce.as_bytes())),
                     None => (lcm.clone(), None),
@@ -676,13 +676,13 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
     // methods that belong to each object rather than the class (PDO drivers)
     super::pdo::split_instance_methods(lc, &mut d.methods);
     // gen_stub stores only `@genstubs-expose-comment-block` docblocks
-    d.doc = d.doc.take().filter(|d| exposed_doc(d));
+    d.doc = d.doc.take().filter(exposed_doc);
     for m in &mut d.methods {
         let m = FuncRef::make_mut(m);
-        m.doc = m.doc.take().filter(|d| exposed_doc(d));
+        m.doc = m.doc.take().filter(exposed_doc);
     }
     for p in &mut d.props {
-        p.doc = p.doc.take().filter(|d| exposed_doc(d));
+        p.doc = p.doc.take().filter(exposed_doc);
         // gen_stub marks @virtual properties with ZEND_ACC_VIRTUAL
         // (BcMath\Number's value/scale have no backing slot)
         if crate::builtins::stubs::is_virtual_prop(lc, &p.name.as_bytes().to_ascii_lowercase()) {
@@ -690,10 +690,10 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
         }
     }
     for c in &mut d.consts {
-        c.doc = c.doc.take().filter(|d| exposed_doc(d));
+        c.doc = c.doc.take().filter(exposed_doc);
     }
     for c in &mut d.cases {
-        c.doc = c.doc.take().filter(|d| exposed_doc(d));
+        c.doc = c.doc.take().filter(exposed_doc);
     }
     let d = crate::compile::ClassDeclRef::new(d);
     vm.pending_builtin = builtin;
@@ -828,7 +828,7 @@ pub(crate) fn property_location_hook(
     }
     #[cfg(feature = "ext-xsl")]
     {
-        return super::xsl::property_location(vm, o, name, mode);
+        super::xsl::property_location(vm, o, name, mode)
     }
     #[cfg(not(feature = "ext-xsl"))]
     {
@@ -1822,10 +1822,10 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
         super::classobj::set_dim(vm, o, d.cloned(), v.clone());
         return true;
     }
-    if super::spl_multiple::is_mi(o) {
-        if let Some(k) = d {
-            return super::spl_multiple::write_dim(vm, o, k, v.clone());
-        }
+    if super::spl_multiple::is_mi(o)
+        && let Some(k) = d
+    {
+        return super::spl_multiple::write_dim(vm, o, k, v.clone());
     }
     if super::spl_fixed::is_fixed(o) && !super::spl_fixed::overrides(o, b"offsetset") {
         super::spl_fixed::write_at(vm, o, d, v.clone());
@@ -1964,11 +1964,12 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
         super::spl_fixed::unset_at(vm, o, d);
         return true;
     }
-    if super::spl_storage::is_storage(o) && !super::spl_storage::overrides_unset_dim(o) {
-        if let Zval::Obj(key) = d.deref() {
-            super::spl_storage::unset_dim(vm, o, &key);
-            return true;
-        }
+    if super::spl_storage::is_storage(o)
+        && !super::spl_storage::overrides_unset_dim(o)
+        && let Zval::Obj(key) = d.deref()
+    {
+        super::spl_storage::unset_dim(vm, o, &key);
+        return true;
     }
     false
 }

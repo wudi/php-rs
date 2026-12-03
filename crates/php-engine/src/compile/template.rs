@@ -489,7 +489,7 @@ impl Freeze {
                 nullsafe,
                 line,
             } => Expr::Prop(self.boxed(obj)?, self.boxed(name)?, *nullsafe, *line),
-            CExpr::Cast(k, a) => Expr::Cast(k.clone(), self.boxed(a)?),
+            CExpr::Cast(k, a) => Expr::Cast(*k, self.boxed(a)?),
             CExpr::Closure(f) => Expr::Closure(self.function(f)?),
             CExpr::FuncRef {
                 name,
@@ -904,7 +904,7 @@ impl Thaw<'_> {
                 nullsafe: *s,
                 line: *l,
             },
-            Expr::Cast(k, a) => CExpr::Cast(k.clone(), self.boxed(a)),
+            Expr::Cast(k, a) => CExpr::Cast(*k, self.boxed(a)),
             Expr::Closure(f) => CExpr::Closure(self.function(*f)),
             Expr::FuncRef(n, a, l, id) => CExpr::FuncRef {
                 name: self.string(*n),

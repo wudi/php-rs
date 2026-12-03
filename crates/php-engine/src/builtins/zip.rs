@@ -294,7 +294,7 @@ fn bytes_at(p: *const c_char, len: usize) -> Vec<u8> {
     if p.is_null() {
         return Vec::new();
     }
-    unsafe { std::slice::from_raw_parts(p as *const u8, len) }.to_vec()
+    unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) }.to_vec()
 }
 
 // ---- archive state -----------------------------------------------------------
@@ -368,13 +368,10 @@ fn try_long(v: &Zval) -> Option<i64> {
         Zval::Null | Zval::Bool(false) => Some(0),
         Zval::Bool(true) => Some(1),
         Zval::Double(d) => Some(*d as i64),
-        Zval::Str(s) => match crate::vm::ops::is_numeric_str(s.as_bytes(), true) {
-            Some(n) => Some(match n.num {
-                crate::vm::ops::Num::Long(i) => i,
-                crate::vm::ops::Num::Double(d) => d as i64,
-            }),
-            None => None,
-        },
+        Zval::Str(s) => crate::vm::ops::is_numeric_str(s.as_bytes(), true).map(|n| match n.num {
+            crate::vm::ops::Num::Long(i) => i,
+            crate::vm::ops::Num::Double(d) => d as i64,
+        }),
         _ => None,
     }
 }
@@ -543,8 +540,8 @@ pub fn read_property(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<Zval> {
                 _ => match &d.archive {
                     Some(a) if !a.borrow().za().is_null() => unsafe {
                         let za = a.borrow().za();
-                        let num = zip_get_num_entries(za, 0);
-                        num.min(i64::MAX)
+
+                        zip_get_num_entries(za, 0)
                     },
                     _ => 0,
                 },
@@ -848,26 +845,26 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
     }
 
     let is_dir_only = cleaned.len() > 1 && is_slash(cleaned[cleaned.len() - 1]);
-    let dir_full;
-    let file_basename;
-    if is_dir_only {
+
+    let (dir_full, file_basename) = if is_dir_only {
         let mut v = dest.to_vec();
         v.push(b'/');
         v.extend_from_slice(&cleaned);
-        dir_full = v;
-        file_basename = Vec::new();
+        (v, Vec::new())
     } else {
         let d = dirname(&cleaned);
-        dir_full = if d == b"." {
-            dest.to_vec()
-        } else {
-            let mut v = dest.to_vec();
-            v.push(b'/');
-            v.extend_from_slice(&d);
-            v
-        };
-        file_basename = basename(&cleaned);
-    }
+        (
+            if d == b"." {
+                dest.to_vec()
+            } else {
+                let mut v = dest.to_vec();
+                v.push(b'/');
+                v.extend_from_slice(&d);
+                v
+            },
+            basename(&cleaned),
+        )
+    };
 
     if !std::fs::metadata(crate::builtins::fs::os_path(&dir_full)).is_ok()
         && std::fs::create_dir_all(crate::builtins::fs::os_path(&dir_full)).is_err()
@@ -976,6 +973,10 @@ fn extract_file(vm: &mut Vm, za: *mut zip_t, dest: &[u8], file: &[u8], idx: i64)
 
 // ---- php_zip.c:335 php_zip_add_file ------------------------------------------
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep ZipArchive inputs and operating flags explicit"
+)]
 fn add_file(
     za: *mut zip_t,
     vm: &mut Vm,
@@ -1216,13 +1217,12 @@ fn z_open(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     with_obj(&o, |d| d.filename = None);
 
     // libzip >= 1.6 refuses an empty file as an archive; PHP flips the flag
-    if flags & (ZIP_TRUNCATE | ZIP_RDONLY) == 0 {
-        if let Ok(m) = std::fs::metadata(crate::builtins::fs::os_path(&resolved)) {
-            if m.len() == 0 {
-                vm.deprecated("ZipArchive::open(): Using empty file as ZipArchive is deprecated");
-                flags |= ZIP_TRUNCATE;
-            }
-        }
+    if flags & (ZIP_TRUNCATE | ZIP_RDONLY) == 0
+        && let Ok(m) = std::fs::metadata(crate::builtins::fs::os_path(&resolved))
+        && m.len() == 0
+    {
+        vm.deprecated("ZipArchive::open(): Using empty file as ZipArchive is deprecated");
+        flags |= ZIP_TRUNCATE;
     }
 
     let c = cstr(&resolved);
@@ -1330,7 +1330,7 @@ fn z_count(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let n = unsafe { zip_get_num_entries(za, 0) };
-    Zval::Long(n.min(i64::MAX))
+    Zval::Long(n)
 }
 
 fn z_clear_error(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
@@ -1620,7 +1620,7 @@ fn add_from_pattern(vm: &mut Vm, args: &mut CallArgs, pcre: bool) -> Zval {
         vm.arg_value_error(1, "must not be empty");
         return Zval::Null;
     }
-    let opts = if matches!(opts_z.deref(), Zval::Arr(ref a) if a.len() > 0) {
+    let opts = if matches!(opts_z.deref(), Zval::Arr(ref a) if !a.is_empty()) {
         match parse_options(vm, &opts_z) {
             Ok(o) => o,
             Err(()) => return Zval::Null,
@@ -2015,7 +2015,7 @@ fn get_external_attributes(vm: &mut Vm, args: &mut CallArgs, by_name: bool) -> Z
         i
     };
     let _ = (opsys_i, attr_i, flags_i);
-    let flags = crate::vm::ops::to_long(&arg(args, if by_name { 3 } else { 3 })) as zip_flags_t;
+    let flags = crate::vm::ops::to_long(&arg(args, 3)) as zip_flags_t;
     let mut opsys: u8 = 0;
     let mut attr: u32 = 0;
     if unsafe { zip_file_get_external_attributes(za, index as u64, flags, &mut opsys, &mut attr) }
@@ -2353,15 +2353,15 @@ fn z_extract_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
         Zval::Arr(a) => {
-            if a.len() == 0 {
+            if a.is_empty() {
                 return Zval::Bool(false);
             }
             let list: ArraySnapshot<Zval> = a.map_entries_owned(|_, v| v.deref());
             for v in list {
-                if let Zval::Str(s) = v {
-                    if !extract_file(vm, za, &pathto, s.as_bytes(), -1) {
-                        return Zval::Bool(false);
-                    }
+                if let Zval::Str(s) = v
+                    && !extract_file(vm, za, &pathto, s.as_bytes(), -1)
+                {
+                    return Zval::Bool(false);
                 }
             }
         }
@@ -2494,11 +2494,7 @@ fn get_stream(vm: &mut Vm, args: &mut CallArgs, by_name: bool) -> Zval {
     let Some(o) = this_obj(vm) else {
         return Zval::Null;
     };
-    let flags = if by_name {
-        crate::vm::ops::to_long(&arg(args, 1)) as zip_flags_t
-    } else {
-        crate::vm::ops::to_long(&arg(args, 1)) as zip_flags_t
-    };
+    let flags = crate::vm::ops::to_long(&arg(args, 1)) as zip_flags_t;
     let (filename, za_opt) = (
         with_obj(&o, |d| d.filename.clone()).flatten(),
         za_for_mutation(vm, &o),
@@ -2835,9 +2831,7 @@ pub fn open_zip_url(
     mode: &[u8],
     ctx: &Option<Zval>,
 ) -> Option<super::streams::Opened> {
-    let Some(hash) = path.iter().position(|&c| c == b'#') else {
-        return None;
-    };
+    let hash = path.iter().position(|&c| c == b'#')?;
     let p = if path.len() >= 6 && path[..6].eq_ignore_ascii_case(b"zip://") {
         &path[6..]
     } else {
@@ -3028,10 +3022,10 @@ fn zip_read_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if zf.is_null() {
         return Zval::Bool(false);
     }
-    if let Ok(mut k) = rr.kind.try_borrow_mut() {
-        if let ResourceKind::ZipDir(d) = &mut *k {
-            d.index_current += 1;
-        }
+    if let Ok(mut k) = rr.kind.try_borrow_mut()
+        && let ResourceKind::ZipDir(d) = &mut *k
+    {
+        d.index_current += 1;
     }
     let name = stat_name(&sb).unwrap_or_default();
     make_resource(

@@ -248,19 +248,19 @@ fn escape_string(
         buf.extend_from_slice(b"\"\"");
         return true;
     }
-    if options & NUMERIC_CHECK != 0 {
-        if let Some(info) = is_numeric_str(s, false) {
-            match info.num {
-                Num::Long(l) => {
-                    buf.extend_from_slice(l.to_string().as_bytes());
-                    return true;
-                }
-                Num::Double(d) if d.is_finite() => {
-                    encode_double(vm, buf, d, options);
-                    return true;
-                }
-                _ => {}
+    if options & NUMERIC_CHECK != 0
+        && let Some(info) = is_numeric_str(s, false)
+    {
+        match info.num {
+            Num::Long(l) => {
+                buf.extend_from_slice(l.to_string().as_bytes());
+                return true;
             }
+            Num::Double(d) if d.is_finite() => {
+                encode_double(vm, buf, d, options);
+                return true;
+            }
+            _ => {}
         }
     }
     let checkpoint = buf.len();
@@ -443,10 +443,11 @@ fn object_entries(vm: &mut Vm, o: &ZObj) -> Option<ArraySnapshot<(Key, Zval)>> {
     }
     if let Some(d) = o.dyn_props.borrow().as_ref() {
         for (k, v) in d.iter() {
-            if let Key::Str(s) = &*k {
-                if s.first() == Some(&0) && s.len() > 0 {
-                    continue;
-                }
+            if let Key::Str(s) = &*k
+                && s.first() == Some(&0)
+                && !s.is_empty()
+            {
+                continue;
             }
             out.push((k.clone(), v.clone()));
         }
@@ -624,11 +625,11 @@ fn encode_serializable_object(
         }
     };
     let retval = retval.unref();
-    if let Zval::Obj(r) = &retval {
-        if ZObj::ptr_eq(r, o) {
-            unguard(vm);
-            return encode_array(vm, buf, &retval, options, enc);
-        }
+    if let Zval::Obj(r) = &retval
+        && ZObj::ptr_eq(r, o)
+    {
+        unguard(vm);
+        return encode_array(vm, buf, &retval, options, enc);
     }
     let rc = encode_zval(vm, buf, &retval, options, enc);
     unguard(vm);
@@ -1023,11 +1024,10 @@ impl<'a, 'stack> Parser<'a, 'stack> {
                     if (0xd800..=0xdbff).contains(&cp)
                         && self.at(p) == b'\\'
                         && self.at(p + 1) == b'u'
+                        && let Some(lo @ 0xdc00..=0xdfff) = self.hex4(p + 2)
                     {
-                        if let Some(lo @ 0xdc00..=0xdfff) = self.hex4(p + 2) {
-                            cp = ((cp & 0x3ff) << 10) + (lo & 0x3ff) + 0x10000;
-                            p += 6;
-                        }
+                        cp = ((cp & 0x3ff) << 10) + (lo & 0x3ff) + 0x10000;
+                        p += 6;
                     }
                     let ch = char::from_u32(cp).ok_or(ERROR_UTF16)?;
                     emit(ch.encode_utf8(&mut [0; 4]).as_bytes());

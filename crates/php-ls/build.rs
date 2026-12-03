@@ -433,7 +433,7 @@ fn function_entry(decl: &FuncDecl, namespace: &str, src: &[u8]) -> Option<Functi
 fn class_entry(decl: &ClassDecl, namespace: &str, src: &[u8]) -> Option<Class> {
     let name_bytes = decl.name.as_ref()?;
     let name = bytes_str(name_bytes);
-    let fqn = qualify(namespace, &name);
+    let fqn = qualify(namespace, name);
     let kind = match decl.kind {
         ClassKind::Class => "class",
         ClassKind::Interface => "interface",
@@ -794,7 +794,7 @@ fn render_params(params: &[Param], src: &[u8]) -> String {
         }
         out.push_str(&format!(
             "BuiltinParam {{ name: {}, ty: {}, default: {}, by_ref: {}, variadic: {} }}",
-            lit(&bytes_str(&param.name)),
+            lit(bytes_str(&param.name)),
             lit(&param.ty.as_ref().map(render_type).unwrap_or_default()),
             opt(&param
                 .default

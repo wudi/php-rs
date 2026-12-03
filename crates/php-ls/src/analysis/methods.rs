@@ -396,7 +396,7 @@ pub(crate) fn method_detail(
             }
         }
         if !replaced {
-            detail.insert_str(start, " ");
+            detail.insert(start, ' ');
             detail.insert_str(start, label);
         }
     }

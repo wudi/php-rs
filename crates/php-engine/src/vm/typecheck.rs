@@ -107,12 +107,11 @@ impl Vm<'_> {
                         }
                     }
                 }
-                if m & mask::STATIC != 0 {
-                    if let Some(c) = &ctx.called {
-                        if o.ce().instance_of(c) {
-                            return true;
-                        }
-                    }
+                if m & mask::STATIC != 0
+                    && let Some(c) = &ctx.called
+                    && o.ce().instance_of(c)
+                {
+                    return true;
                 }
                 if m & mask::ITERABLE != 0 && o.ce().is_subclass_of_name(b"traversable") {
                     return true;
@@ -158,10 +157,10 @@ impl Vm<'_> {
     pub(crate) fn coerce_scalar(&mut self, v: &Zval, m: u32, ctx: &TypeCtx) -> Option<Zval> {
         if ctx.strict {
             // only int -> float widening
-            if let Zval::Long(l) = v {
-                if m & mask::DOUBLE != 0 {
-                    return Some(Zval::Double(*l as f64));
-                }
+            if let Zval::Long(l) = v
+                && m & mask::DOUBLE != 0
+            {
+                return Some(Zval::Double(*l as f64));
             }
             return None;
         }
@@ -373,6 +372,10 @@ impl Vm<'_> {
     }
 
     /// ZPP coercion for builtin args.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Parameter coercion uses the target signature and caller context"
+    )]
     pub(crate) fn coerce_arg(
         &mut self,
         v: &Zval,
@@ -598,19 +601,20 @@ impl Vm<'_> {
         v: Zval,
         inc: bool,
     ) -> Option<Zval> {
-        if let Zval::Double(_) = v {
-            if t.mask & mask::LONG != 0 && t.mask & mask::DOUBLE == 0 {
-                let decl = crate::class::class_by_id(info.ce);
-                self.type_error(format!(
-                    "Cannot {} property {}::${} of type {} past its {} value",
-                    if inc { "increment" } else { "decrement" },
-                    decl.name.c_str(),
-                    info.name.to_string_lossy(),
-                    t.to_string_plain(),
-                    if inc { "maximal" } else { "minimal" }
-                ));
-                return None;
-            }
+        if let Zval::Double(_) = v
+            && t.mask & mask::LONG != 0
+            && t.mask & mask::DOUBLE == 0
+        {
+            let decl = crate::class::class_by_id(info.ce);
+            self.type_error(format!(
+                "Cannot {} property {}::${} of type {} past its {} value",
+                if inc { "increment" } else { "decrement" },
+                decl.name.c_str(),
+                info.name.to_string_lossy(),
+                t.to_string_plain(),
+                if inc { "maximal" } else { "minimal" }
+            ));
+            return None;
         }
         self.coerce_prop_value(info, t, v)
     }
@@ -619,10 +623,12 @@ impl Vm<'_> {
         if let Zval::Double(_) = v {
             let sources = r.0.sources.borrow();
             for info in sources.iter() {
-                if let Some(t) = &info.ty {
-                    if t.mask & mask::LONG != 0 && t.mask & mask::DOUBLE == 0 {
-                        let decl = crate::class::class_by_id(info.ce);
-                        self.type_error(format!(
+                if let Some(t) = &info.ty
+                    && t.mask & mask::LONG != 0
+                    && t.mask & mask::DOUBLE == 0
+                {
+                    let decl = crate::class::class_by_id(info.ce);
+                    self.type_error(format!(
                             "Cannot {} a reference held by property {}::${} of type {} past its {} value",
                             if inc { "increment" } else { "decrement" },
                             decl.name.c_str(),
@@ -630,8 +636,7 @@ impl Vm<'_> {
                             t.to_string_plain(),
                             if inc { "maximal" } else { "minimal" }
                         ));
-                        return None;
-                    }
+                    return None;
                 }
             }
         }

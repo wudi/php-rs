@@ -1113,11 +1113,7 @@ fn convert_any_to_int(v: &[u8], format: u32, motorola: i32) -> u64 {
         TAG_FMT_ULONG => get32u(v, motorola) as u64,
         TAG_FMT_URATIONAL => {
             let den = get32u(&v[4..], motorola);
-            if den == 0 {
-                0
-            } else {
-                (get32u(v, motorola) / den) as u64
-            }
+            u64::from(get32u(v, motorola).checked_div(den).unwrap_or(0))
         }
         TAG_FMT_SRATIONAL => {
             let num = get32s(v, motorola);
@@ -1183,6 +1179,10 @@ struct Thumbnail {
     data: Option<Vec<u8>>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep owned streams inline to avoid a second allocation per EXIF reader"
+)]
 enum Src<'a> {
     Owned(Stream),
     Borrowed(RefMut<'a, Stream>),
@@ -1320,6 +1320,10 @@ impl<'a> ImageInfo<'a> {
     }
 
     /// `exif_iif_add_value`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Keep the EXIF tag fields and decoding context explicit"
+    )]
     fn add_value(
         &mut self,
         vm: &mut Vm,
@@ -1505,6 +1509,10 @@ impl<'a> ImageInfo<'a> {
     }
 
     /// `exif_iif_add_tag`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Keep the EXIF tag fields and decoding context explicit"
+    )]
     fn add_tag(
         &mut self,
         vm: &mut Vm,
@@ -2857,16 +2865,16 @@ impl ImageInfo<'_> {
                 };
                 let entry_offset = get32u(&data[entry + 8..], self.motorola_intel) as u64;
                 self.process_ifd_in_tiff(vm, entry_offset, sub_section_index);
-                if section_index != SECTION_THUMBNAIL && entry_tag == TAG_SUB_IFD {
-                    if self.thumbnail.filetype != IMAGE_FILETYPE_UNKNOWN
-                        && self.thumbnail.size != 0
-                        && self.thumbnail.offset != 0
-                        && self.read_thumbnail
-                        && self.thumbnail.data.is_none()
-                        && !self.read_tiff_thumbnail(vm)
-                    {
-                        return false;
-                    }
+                if section_index != SECTION_THUMBNAIL
+                    && entry_tag == TAG_SUB_IFD
+                    && self.thumbnail.filetype != IMAGE_FILETYPE_UNKNOWN
+                    && self.thumbnail.size != 0
+                    && self.thumbnail.offset != 0
+                    && self.read_thumbnail
+                    && self.thumbnail.data.is_none()
+                    && !self.read_tiff_thumbnail(vm)
+                {
+                    return false;
                 }
             } else {
                 // TIFF offsets are absolute file positions: buffer index 0 is
@@ -3030,23 +3038,23 @@ impl ImageInfo<'_> {
         let file_size = self.file_size as usize;
         if byte_count > 4 {
             let offset_val = get32u(&entry[8..], motorola) as usize;
-            if let Some(p) = oi.try_get(offset_val, byte_count) {
-                if p + byte_count <= buf.len() {
-                    value = &buf[p..p + byte_count];
-                    return self.process_ifd_tag_value(
-                        vm,
-                        buf,
-                        value,
-                        tag,
-                        format,
-                        byte_count,
-                        oi,
-                        displacement,
-                        section_index,
-                        read_next_ifd,
-                        tag_table,
-                    );
-                }
+            if let Some(p) = oi.try_get(offset_val, byte_count)
+                && p + byte_count <= buf.len()
+            {
+                value = &buf[p..p + byte_count];
+                return self.process_ifd_tag_value(
+                    vm,
+                    buf,
+                    value,
+                    tag,
+                    format,
+                    byte_count,
+                    oi,
+                    displacement,
+                    section_index,
+                    read_next_ifd,
+                    tag_table,
+                );
             }
             if byte_count > file_size
                 || offset_val > file_size - byte_count
@@ -3193,15 +3201,15 @@ impl ImageInfo<'_> {
                             motorola,
                         )
                     }
-                    TAG_JPEG_INTERCHANGE_FORMAT_LEN => {
-                        if self.thumbnail.filetype == IMAGE_FILETYPE_UNKNOWN {
-                            self.thumbnail.filetype = IMAGE_FILETYPE_JPEG;
-                            self.thumbnail.size = convert_any_to_int(
-                                value_ptr,
-                                rewrite_tag_format_to_unsigned(format),
-                                motorola,
-                            );
-                        }
+                    TAG_JPEG_INTERCHANGE_FORMAT_LEN
+                        if self.thumbnail.filetype == IMAGE_FILETYPE_UNKNOWN =>
+                    {
+                        self.thumbnail.filetype = IMAGE_FILETYPE_JPEG;
+                        self.thumbnail.size = convert_any_to_int(
+                            value_ptr,
+                            rewrite_tag_format_to_unsigned(format),
+                            motorola,
+                        );
                     }
                     _ => {}
                 }
@@ -3368,47 +3376,47 @@ impl ImageInfo<'_> {
                         return false;
                     }
                 }
-                TAG_EXIF_IFD_POINTER | TAG_GPS_IFD_POINTER | TAG_INTEROP_IFD_POINTER => {
-                    if read_next_ifd != 0 {
-                        if byte_count == 0 {
-                            let name = tagname_debug(tag, tag_table);
-                            self.err(
-                                vm,
-                                E::WARNING,
-                                &format!("Process tag(x{tag:04X}={name}): Cannot be empty"),
-                            );
-                            return false;
-                        }
-                        let sub_section_index = match tag {
-                            TAG_EXIF_IFD_POINTER => {
-                                self.sections_found |= FOUND_EXIF;
-                                SECTION_EXIF
-                            }
-                            TAG_GPS_IFD_POINTER => {
-                                self.sections_found |= FOUND_GPS;
-                                SECTION_GPS
-                            }
-                            _ => {
-                                self.sections_found |= FOUND_INTEROP;
-                                SECTION_INTEROP
-                            }
-                        };
-                        let offset_val = get32u(value_ptr, motorola) as usize;
-                        let Some(subdir_start) = oi.try_get(offset_val, 0) else {
-                            self.err(vm, E::WARNING, "Illegal IFD Pointer");
-                            return false;
-                        };
-                        if !self.process_ifd_in_jpeg(
+                TAG_EXIF_IFD_POINTER | TAG_GPS_IFD_POINTER | TAG_INTEROP_IFD_POINTER
+                    if read_next_ifd != 0 =>
+                {
+                    if byte_count == 0 {
+                        let name = tagname_debug(tag, tag_table);
+                        self.err(
                             vm,
-                            buf,
-                            subdir_start,
-                            oi,
-                            displacement,
-                            sub_section_index,
-                            tag,
-                        ) {
-                            return false;
+                            E::WARNING,
+                            &format!("Process tag(x{tag:04X}={name}): Cannot be empty"),
+                        );
+                        return false;
+                    }
+                    let sub_section_index = match tag {
+                        TAG_EXIF_IFD_POINTER => {
+                            self.sections_found |= FOUND_EXIF;
+                            SECTION_EXIF
                         }
+                        TAG_GPS_IFD_POINTER => {
+                            self.sections_found |= FOUND_GPS;
+                            SECTION_GPS
+                        }
+                        _ => {
+                            self.sections_found |= FOUND_INTEROP;
+                            SECTION_INTEROP
+                        }
+                    };
+                    let offset_val = get32u(value_ptr, motorola) as usize;
+                    let Some(subdir_start) = oi.try_get(offset_val, 0) else {
+                        self.err(vm, E::WARNING, "Illegal IFD Pointer");
+                        return false;
+                    };
+                    if !self.process_ifd_in_jpeg(
+                        vm,
+                        buf,
+                        subdir_start,
+                        oi,
+                        displacement,
+                        sub_section_index,
+                        tag,
+                    ) {
+                        return false;
                     }
                 }
                 _ => {}
@@ -3558,9 +3566,7 @@ impl ImageInfo<'_> {
                 // strncmp stops at the first NUL of the C literal, so only the
                 // bytes before it are actually compared
                 let n = cstr(id).len();
-                if value_len >= m.id_string_len
-                    && value_ptr.len() >= n
-                    && &value_ptr[..n] != &id[..n]
+                if value_len >= m.id_string_len && value_ptr.len() >= n && value_ptr[..n] != id[..n]
                 {
                     continue;
                 }
@@ -3800,8 +3806,8 @@ fn isobmff_parse_meta(data: &[u8]) -> (u32, u32) {
 
 impl ImageInfo<'_> {
     /// `exif_scan_HEIF_header`.
-    fn scan_heif_header(&mut self, vm: &mut Vm, buf: &mut Vec<u8>) -> bool {
-        let file_size = self.file_size as u64;
+    fn scan_heif_header(&mut self, vm: &mut Vm, buf: &mut [u8]) -> bool {
+        let file_size = self.file_size;
         let mut offset = get32u(buf, 1) as u64;
         while file_size.saturating_sub(16) > offset {
             if !self.out().seek(offset as i64, 0, vm) {
@@ -3820,7 +3826,7 @@ impl ImageInfo<'_> {
                 break;
             }
             if box_type == fourcc(b"meta") {
-                let mut limit = box_size - box_header_size as u64;
+                let limit = box_size - box_header_size as u64;
                 if limit < 36 || limit > file_size {
                     break;
                 }
@@ -3844,12 +3850,7 @@ impl ImageInfo<'_> {
                     && file_size - pos.1 as u64 >= pos.0 as u64
                     && self.out().seek(pos.0 as i64 + 2, 0, vm)
                 {
-                    limit = if limit >= pos.1 as u64 - 2 {
-                        pos.1 as u64 - 2
-                    } else {
-                        pos.1 as u64 - 2
-                    };
-                    let limit = limit as usize;
+                    let limit = (pos.1 - 2) as usize;
                     let got = {
                         let s = self.infile.as_mut().unwrap();
                         read_looped(s, limit, vm)
@@ -4017,10 +4018,10 @@ impl<'a> ImageInfo<'a> {
             stream.seek(0, 0, vm);
         }
         let r = self.read_from_impl(vm, stream);
-        if old_pos != 0 {
-            if let Some(s) = self.infile.as_mut() {
-                s.seek(old_pos as i64, 0, vm);
-            }
+        if old_pos != 0
+            && let Some(s) = self.infile.as_mut()
+        {
+            s.seek(old_pos as i64, 0, vm);
         }
         r
     }
@@ -4269,10 +4270,10 @@ fn exif_read_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if let Some(uc) = info.user_comment.clone() {
         let n = info.user_comment_length;
         info.add_buffer(SECTION_COMPUTED, "UserComment", n, &uc);
-        if let Some(e) = info.user_comment_encoding.clone() {
-            if !cstr(&e).is_empty() {
-                info.add_str(SECTION_COMPUTED, "UserCommentEncoding", Some(&e));
-            }
+        if let Some(e) = info.user_comment_encoding.clone()
+            && !cstr(&e).is_empty()
+        {
+            info.add_str(SECTION_COMPUTED, "UserCommentEncoding", Some(&e));
         }
     }
     let c = info.copyright.clone();
@@ -4345,7 +4346,7 @@ fn truthy(v: &Zval) -> bool {
         Zval::Long(l) => *l != 0,
         Zval::Double(d) => *d != 0.0,
         Zval::Str(s) => !s.as_bytes().is_empty() && s.as_bytes() != b"0",
-        Zval::Arr(a) => a.len() != 0,
+        Zval::Arr(a) => !a.is_empty(),
         Zval::Null | Zval::Undef => false,
         Zval::Ref(r) => truthy(&r.borrow()),
         _ => true,
@@ -4403,11 +4404,12 @@ fn exif_thumbnail(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     else {
         return Zval::Bool(false);
     };
-    if args.len() > 1 && (info.thumbnail.width == 0 || info.thumbnail.height == 0) {
-        if !info.scan_thumbnail(vm) {
-            info.thumbnail.width = 0;
-            info.thumbnail.height = 0;
-        }
+    if args.len() > 1
+        && (info.thumbnail.width == 0 || info.thumbnail.height == 0)
+        && !info.scan_thumbnail(vm)
+    {
+        info.thumbnail.width = 0;
+        info.thumbnail.height = 0;
     }
     let w = info.thumbnail.width;
     let h = info.thumbnail.height;
@@ -4437,7 +4439,7 @@ fn exif_tagname(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Zval::Long(l) => l,
         _ => return Zval::Bool(false),
     };
-    if tag < 0 || tag > 0xFFFF {
+    if !(0..=0xFFFF).contains(&tag) {
         return Zval::Bool(false);
     }
     match tagname(tag as u32, TAG_TABLE_IFD) {
@@ -4523,10 +4525,7 @@ fn handle_jpc(vm: &mut Vm, bytes: &[u8], mut pos: usize) -> Option<GfxInfo> {
 /// `php_handle_jp2` (image.c:654): the box wrapper around a codestream.
 fn handle_jp2(vm: &mut Vm, bytes: &[u8], mut pos: usize) -> Option<GfxInfo> {
     let mut result = None;
-    loop {
-        let Some(h) = bytes.get(pos..pos + 8) else {
-            break;
-        };
+    while let Some(h) = bytes.get(pos..pos + 8) {
         let box_length = be32(&h[0..4]);
         let box_type = &h[4..8];
         pos += 8;
@@ -4854,11 +4853,11 @@ fn handle_avif(bytes: &[u8]) -> Option<GfxInfo> {
     }
     let mut bits = 0u32;
     let mut channels = 0u32;
-    if let Some(p) = bytes.windows(4).position(|w| w == b"pixi") {
-        if let Some(px) = bytes.get(p + 8..p + 12) {
-            channels = u32::from(px[0]);
-            bits = u32::from(px[1]);
-        }
+    if let Some(p) = bytes.windows(4).position(|w| w == b"pixi")
+        && let Some(px) = bytes.get(p + 8..p + 12)
+    {
+        channels = u32::from(px[0]);
+        bits = u32::from(px[1]);
     }
     // an alpha auxiliary plane adds one more channel (avifinfo.c:280)
     const ALPHA: &[u8] = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
@@ -5065,7 +5064,7 @@ fn handle_wbmp(bytes: &[u8]) -> Option<GfxInfo> {
     i += 1;
     // skip the extended header
     loop {
-        let Some(&b) = bytes.get(i) else { return None };
+        let &b = bytes.get(i)?;
         i += 1;
         if b & 0x80 == 0 {
             break;
@@ -5073,7 +5072,7 @@ fn handle_wbmp(bytes: &[u8]) -> Option<GfxInfo> {
     }
     let mut width = 0u32;
     loop {
-        let Some(&b) = bytes.get(i) else { return None };
+        let &b = bytes.get(i)?;
         i += 1;
         width = (width << 7) | u32::from(b & 0x7f);
         if width > 2048 {
@@ -5085,7 +5084,7 @@ fn handle_wbmp(bytes: &[u8]) -> Option<GfxInfo> {
     }
     let mut height = 0u32;
     loop {
-        let Some(&b) = bytes.get(i) else { return None };
+        let &b = bytes.get(i)?;
         i += 1;
         height = (height << 7) | u32::from(b & 0x7f);
         if height > 2048 {
@@ -5293,9 +5292,7 @@ fn handle_tiff(bytes: &[u8], motorola_intel: bool) -> Option<GfxInfo> {
     let mut height = 0u32;
     for e in 0..num_entries {
         let off = start + 2 + e * 12;
-        let Some(entry) = bytes.get(off..off + 12) else {
-            return None;
-        };
+        let entry = bytes.get(off..off + 12)?;
         let tag = get16(&entry[0..2]);
         let typ = get16(&entry[2..4]);
         let value = match typ {
@@ -6036,14 +6033,15 @@ pub fn ini_handler(vm: &mut Vm, name: &[u8], value: &[u8]) -> bool {
             ));
             return false;
         }
-    } else if name == b"exif.encode_jis" || name.starts_with(b"exif.decode_jis") {
-        if !value.is_empty() && super::mbstring::lookup(value).is_none() {
-            vm.warn(format!(
-                "Illegal encoding ignored: '{}'",
-                String::from_utf8_lossy(value)
-            ));
-            return false;
-        }
+    } else if (name == b"exif.encode_jis" || name.starts_with(b"exif.decode_jis"))
+        && !value.is_empty()
+        && super::mbstring::lookup(value).is_none()
+    {
+        vm.warn(format!(
+            "Illegal encoding ignored: '{}'",
+            String::from_utf8_lossy(value)
+        ));
+        return false;
     }
     true
 }

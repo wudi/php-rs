@@ -357,10 +357,10 @@ impl Conv {
     pub fn is_zlib(&self) -> bool {
         #[cfg(feature = "ext-zlib")]
         {
-            return matches!(
+            matches!(
                 self.mode,
                 Mode::ZlibDeflate { .. } | Mode::ZlibInflate { .. }
-            );
+            )
         }
         #[cfg(not(feature = "ext-zlib"))]
         false

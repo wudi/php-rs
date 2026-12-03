@@ -363,7 +363,7 @@ pub fn register(vm: &mut Vm) {
         ("M_SQRT3", 1.732_050_807_568_877_2),
         ("M_SQRT1_2", std::f64::consts::FRAC_1_SQRT_2),
         ("M_LNPI", 1.144_729_885_849_400_2),
-        ("M_EULER", 0.577_215_664_901_532_9),
+        ("M_EULER", f64::from_bits(0x3fe2_788c_fc6f_b619)),
         ("INF", f64::INFINITY),
         ("NAN", f64::NAN),
     ];

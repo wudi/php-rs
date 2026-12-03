@@ -82,7 +82,9 @@ fn is_utf8(label: &[u8]) -> bool {
     label.eq_ignore_ascii_case(b"UTF-8") || label.eq_ignore_ascii_case(b"UTF8")
 }
 
-fn xml_encoding_declaration(text: &str, external: bool) -> Option<Option<(Option<&[u8]>, usize)>> {
+type EncodingDeclaration<'a> = (Option<&'a [u8]>, usize);
+
+fn xml_encoding_declaration(text: &str, external: bool) -> Option<Option<EncodingDeclaration<'_>>> {
     use xmlparser::{Token, Tokenizer};
 
     if !text.starts_with("<?xml") || !text.as_bytes().get(5).is_some_and(u8::is_ascii_whitespace) {

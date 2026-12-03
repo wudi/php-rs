@@ -588,7 +588,7 @@ unsafe extern "C" fn notice_handler(arg: *mut c_void, message: *const c_char) {
         let f = vm.current_function_name();
         let mut m = format!("{f}(): ").into_bytes();
         m.extend_from_slice(&text);
-        vm.notice(String::from_utf8_lossy(&m).into_owned());
+        vm.notice(String::from_utf8_lossy(&m));
     }
     sh.notices
         .borrow_mut()
@@ -807,7 +807,7 @@ fn connect_db(vm: &mut Vm, conninfo: &[u8]) -> *mut PGconn {
         let f = vm.current_function_name();
         let mut m = format!("{f}(): Unable to connect to PostgreSQL server: ").into_bytes();
         m.extend_from_slice(&msg);
-        vm.warn(String::from_utf8_lossy(&m).into_owned());
+        vm.warn(String::from_utf8_lossy(&m));
         return std::ptr::null_mut();
     }
     conn
@@ -825,7 +825,7 @@ fn connect_start(vm: &mut Vm, conninfo: &[u8]) -> *mut PGconn {
         let f = vm.current_function_name();
         let mut m = format!("{f}(): Unable to connect to PostgreSQL server: ").into_bytes();
         m.extend_from_slice(&msg);
-        vm.warn(String::from_utf8_lossy(&m).into_owned());
+        vm.warn(String::from_utf8_lossy(&m));
         return std::ptr::null_mut();
     }
     conn
@@ -1384,7 +1384,7 @@ pub fn pg_set_error_verbosity(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let verbosity = crate::vm::ops::to_long(&arg(args, value_at)) as c_int;
     // pgsql.c: `verbosity & (PQERRORS_TERSE|PQERRORS_DEFAULT|PQERRORS_VERBOSE|PQERRORS_SQLSTATE)`
     // is a bitwise OR of 0|1|2|3, so any non-zero value with a low bit passes
-    let mask = 0 | 1 | 2 | 3;
+    let mask = 0b11;
     if verbosity & mask != 0 {
         Zval::Long(unsafe { libpq::PQsetErrorVerbosity(conn, verbosity) } as i64)
     } else {
@@ -1422,13 +1422,7 @@ fn wrong_param_count(vm: &mut Vm, func: &str, min: usize, max: usize, given: usi
     } else {
         "at most"
     };
-    let n = if min == max {
-        min
-    } else if given < min {
-        min
-    } else {
-        max
-    };
+    let n = if min == max || given < min { min } else { max };
     vm.throw_error(
         "ArgumentCountError",
         format!(
@@ -1628,7 +1622,7 @@ fn get_result_info(vm: &mut Vm, args: &CallArgs, entry: u8) -> Zval {
         RES_NUM_FIELDS => Zval::Long(unsafe { libpq::PQnfields(res) } as i64),
         RES_CMD_TUPLES => {
             let p = unsafe { libpq::PQcmdTuples(res) };
-            Zval::Long(c_atoi(&libpq::cstr(p)) as i64)
+            Zval::Long(c_atoi(&libpq::cstr(p)))
         }
         _ => Zval::Null,
     }
@@ -1941,8 +1935,8 @@ pub fn pg_fetch_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         }
         (crate::vm::ops::to_long(&r), is_null, arg(args, 2))
     };
-    let row_index;
-    if nargs == 2 || row_is_null {
+
+    let row_index = if nargs == 2 || row_is_null {
         if sh.row.get() < 0 {
             sh.row.set(0);
         }
@@ -1951,7 +1945,7 @@ pub fn pg_fetch_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             return Zval::Bool(false);
         }
         sh.row.set(r + 1);
-        row_index = r;
+        r
     } else {
         if row < 0 {
             vm.arg_value_error(2, "must be greater than or equal to 0");
@@ -1961,8 +1955,8 @@ pub fn pg_fetch_result(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             row_out_of_range(vm, row, args);
             return Zval::Bool(false);
         }
-        row_index = row as i32;
-    }
+        row as i32
+    };
     let (name, offset) = field_arg(&field_v);
     let offset = field_arg_to_offset(vm, res, name.as_deref(), offset, nargs);
     if offset < 0 {
@@ -2313,8 +2307,8 @@ fn data_info(vm: &mut Vm, args: &mut CallArgs, entry: u8, nullable_row: bool) ->
         }
         (crate::vm::ops::to_long(&r), is_null, arg(args, 2))
     };
-    let row_index;
-    if nargs == 2 || row_is_null {
+
+    let row_index = if nargs == 2 || row_is_null {
         if sh.row.get() < 0 {
             sh.row.set(0);
         }
@@ -2322,7 +2316,7 @@ fn data_info(vm: &mut Vm, args: &mut CallArgs, entry: u8, nullable_row: bool) ->
         if r < 0 || r >= unsafe { libpq::PQntuples(res) } {
             return Zval::Bool(false);
         }
-        row_index = r;
+        r
     } else {
         if row < 0 {
             vm.arg_value_error(2, "must be greater than or equal to 0");
@@ -2332,8 +2326,8 @@ fn data_info(vm: &mut Vm, args: &mut CallArgs, entry: u8, nullable_row: bool) ->
             row_out_of_range(vm, row, args);
             return Zval::Bool(false);
         }
-        row_index = row as i32;
-    }
+        row as i32
+    };
     let (name, offset) = field_arg(&field_v);
     let offset = field_arg_to_offset(vm, res, name.as_deref(), offset, nargs);
     if offset < 0 {
@@ -2566,7 +2560,7 @@ pub fn pg_unescape_bytea(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // the end of the value.
     let cs = libpq::cstring(&from);
     let mut to_len: usize = 0;
-    let p = unsafe { libpq::PQunescapeBytea(cs.as_ptr() as *const u8, &mut to_len) };
+    let p = unsafe { libpq::PQunescapeBytea(cs.as_ptr().cast::<u8>(), &mut to_len) };
     if p.is_null() {
         vm.plain_error("Out of memory");
         return Zval::Null;
@@ -2916,7 +2910,7 @@ fn copy_query(
     } else {
         b"\\\\N".to_vec()
     };
-    let mut q = format!("COPY ").into_bytes();
+    let mut q = "COPY ".to_string().into_bytes();
     q.extend_from_slice(&table);
     q.extend_from_slice(format!(" {dir} STDIN DELIMITER E'").as_bytes());
     if dir == "TO" {
@@ -3648,14 +3642,13 @@ pub fn pg_lo_import(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let mut conn_obj: Option<ZObj> = None;
     let mut file_at = 0;
     let mut matched = false;
-    if n >= 2 {
-        if let Some((o, at)) = lo_try_conn(vm, args, 2) {
-            if lo_try_string(vm, args, at).is_some() {
-                conn_obj = Some(o);
-                file_at = at;
-                matched = true;
-            }
-        }
+    if n >= 2
+        && let Some((o, at)) = lo_try_conn(vm, args, 2)
+        && lo_try_string(vm, args, at).is_some()
+    {
+        conn_obj = Some(o);
+        file_at = at;
+        matched = true;
     }
     if !matched && n >= 1 && lo_try_string(vm, args, 0).is_some() {
         matched = true;
@@ -3951,7 +3944,7 @@ fn meta_data(
     if first.is_empty() && second.is_empty() {
         vm.arg_value_error(
             2,
-            &String::from_utf8_lossy(&bmsg!(b"must be specified (", table_name, b")")).into_owned(),
+            &String::from_utf8_lossy(&bmsg!(b"must be specified (", table_name, b")")),
         );
         return Err(());
     }

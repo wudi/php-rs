@@ -108,18 +108,18 @@ fn resolve(
         let decl = &analysis.decls[index];
         return Some((decl_entry(server, decl).render(), decl.name_span));
     }
-    if let Some(reference) = util::member_ref_at(analysis, offset) {
-        if let Some(entry) = member_hover(server, analysis, text, reference).or_else(|| {
+    if let Some(reference) = util::member_ref_at(analysis, offset)
+        && let Some(entry) = member_hover(server, analysis, text, reference).or_else(|| {
             let method = util::incomplete_tail_method(analysis, reference)?;
             member_hover(server, analysis, text, &method)
-        }) {
-            return Some((entry, reference.span));
-        }
+        })
+    {
+        return Some((entry, reference.span));
     }
-    if let Some(reference) = util::name_ref_at(analysis, offset) {
-        if let Some(entry) = name_entry(server, analysis, reference, offset) {
-            return Some((entry.render(), reference.name.span));
-        }
+    if let Some(reference) = util::name_ref_at(analysis, offset)
+        && let Some(entry) = name_entry(server, analysis, reference, offset)
+    {
+        return Some((entry.render(), reference.name.span));
     }
     if let Some(var) = util::var_at(analysis, offset).or_else(|| util::var_at(analysis, offset + 1))
     {
@@ -282,10 +282,10 @@ fn name_entry(
     reference: &crate::analysis::NameRef,
     offset: usize,
 ) -> Option<Entry> {
-    if let Some(location) = util::name_ref_target(server, analysis, reference) {
-        if let Some(decl) = util::decl(server, &location) {
-            return Some(decl_entry(server, decl));
-        }
+    if let Some(location) = util::name_ref_target(server, analysis, reference)
+        && let Some(decl) = util::decl(server, &location)
+    {
+        return Some(decl_entry(server, decl));
     }
     let written = name_text(&reference.name);
     if reference.kind == RefKind::Class {
@@ -310,20 +310,20 @@ fn name_entry(
             .function_candidates(&reference.name)
             .into_iter()
             .find_map(|candidate| builtins::function(&candidate))
-            .map(|function| builtin_function_entry(function)),
+            .map(builtin_function_entry),
         RefKind::Const => context
             .const_candidates(&reference.name)
             .into_iter()
             .find_map(|candidate| builtins::constant(&candidate))
-            .map(|constant| builtin_constant_entry(constant)),
+            .map(builtin_constant_entry),
     }
 }
 
 fn builtin_or_project_class(server: &Server, fqn: &str) -> Option<Entry> {
-    if let Some(location) = server.index.class_decls(fqn).into_iter().next() {
-        if let Some(decl) = util::decl(server, &location) {
-            return Some(decl_entry(server, decl));
-        }
+    if let Some(location) = server.index.class_decls(fqn).into_iter().next()
+        && let Some(decl) = util::decl(server, &location)
+    {
+        return Some(decl_entry(server, decl));
     }
     builtins::class(fqn).map(|class| builtin_class_entry(server, class))
 }
@@ -473,14 +473,13 @@ fn binding_kind(analysis: &FileAnalysis, offset: usize, var: &VarOccurrence) -> 
     if SUPERGLOBALS.iter().any(|name| *name == var.name) {
         return "superglobal";
     }
-    if let Some(index) = enclosing_function_index(analysis, offset) {
-        if analysis.decls[index]
+    if let Some(index) = enclosing_function_index(analysis, offset)
+        && analysis.decls[index]
             .params
             .iter()
             .any(|param| param.name == var.name)
-        {
-            return "parameter";
-        }
+    {
+        return "parameter";
     }
     if var.scope == 0 {
         return "global variable";

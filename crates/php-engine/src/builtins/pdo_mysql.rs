@@ -664,6 +664,10 @@ pub struct Field {
     ty: c_uint,
 }
 
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "Native C integer widths vary by target ABI"
+)]
 fn read_fields(res: *mut ffi::MysqlRes) -> Vec<Field> {
     let n = unsafe { ffi::pdo_mysql_shim_field_count(res) } as usize;
     let mut raw = vec![ffi::ShimField::empty(); n];
@@ -694,7 +698,7 @@ fn bytes_n(p: *const c_char, n: c_ulong) -> Vec<u8> {
     if n == 0 {
         return cstr_bytes(p);
     }
-    unsafe { std::slice::from_raw_parts(p as *const u8, n as usize).to_vec() }
+    unsafe { std::slice::from_raw_parts(p.cast::<u8>(), n as usize).to_vec() }
 }
 
 // ---- DSN parsing -------------------------------------------------------------
@@ -771,7 +775,7 @@ fn parse_data_source(source: &[u8], names: &[&str]) -> Vec<Option<Vec<u8>>> {
 /// a quoted string may contain backslash escapes, and an unterminated quote
 /// or comment is not a token at all (re2c's longest match), so the single byte
 /// is skipped and a `:name` after it is still a placeholder.
-pub fn mysql_parse_params(
+fn mysql_parse_params(
     vm: &mut Vm,
     st: &Stmt,
     sql: &[u8],
@@ -1044,6 +1048,10 @@ pub(crate) fn atoi_prefix_pub(raw: &[u8]) -> i64 {
     atoi_prefix(raw)
 }
 
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "Native C integer widths vary by target ABI"
+)]
 fn field_from_shim(f: &ffi::ShimField) -> Field {
     Field {
         name: bytes_n(f.name, f.name_length),
@@ -1481,18 +1489,18 @@ pub fn open(
             // open_basedir: the check happens per FILE request instead
             sh.local_infile.set(true);
         }
-        if let Some(dir) = opt_bytes(Some(opts), attr::LOCAL_INFILE_DIRECTORY) {
-            if super::fs::open_basedir_violation(vm, &dir).is_none() {
-                let c = cstring(&dir);
-                unsafe {
-                    ffi::mysql_options(
-                        h,
-                        ffi::MYSQL_OPT_LOAD_DATA_LOCAL_DIR,
-                        c.as_ptr() as *const c_void,
-                    )
-                };
-                *sh.local_infile_directory.borrow_mut() = Some(dir);
-            }
+        if let Some(dir) = opt_bytes(Some(opts), attr::LOCAL_INFILE_DIRECTORY)
+            && super::fs::open_basedir_violation(vm, &dir).is_none()
+        {
+            let c = cstring(&dir);
+            unsafe {
+                ffi::mysql_options(
+                    h,
+                    ffi::MYSQL_OPT_LOAD_DATA_LOCAL_DIR,
+                    c.as_ptr() as *const c_void,
+                )
+            };
+            *sh.local_infile_directory.borrow_mut() = Some(dir);
         }
         // `pdo_attr_strval`: a NULL value still yields `""`
         init_command = opt_strval(Some(opts), attr::INIT_COMMAND);
@@ -2174,15 +2182,15 @@ impl Drop for MysqlStmtState {
 impl MysqlStmtState {
     /// `pdo_mysql_free_result`.
     fn free_result(&self) {
-        if let Some(b) = self.bind.borrow_mut().take() {
-            if let Some(r) = b.result {
-                unsafe { ffi::pdo_mysql_shim_result_free(r) };
-            }
+        if let Some(b) = self.bind.borrow_mut().take()
+            && let Some(r) = b.result
+        {
+            unsafe { ffi::pdo_mysql_shim_result_free(r) };
         }
-        if let Some(t) = self.result.borrow_mut().take() {
-            if !t.res.is_null() {
-                unsafe { ffi::mysql_free_result(t.res) };
-            }
+        if let Some(t) = self.result.borrow_mut().take()
+            && !t.res.is_null()
+        {
+            unsafe { ffi::mysql_free_result(t.res) };
         }
     }
 
@@ -2482,7 +2490,7 @@ impl MysqlStmtState {
             let raw = if buf.is_null() {
                 &[][..]
             } else {
-                unsafe { std::slice::from_raw_parts(buf as *const u8, len as usize) }
+                unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len as usize) }
             };
             out.push(binary_value(raw, &fields[i], native));
         }

@@ -442,7 +442,7 @@ thread_local! {
 }
 
 /// The live wrapper for `node`, if there is one.
-pub fn cached_object(node: *mut ffi::xmlNode) -> Option<ZObj> {
+pub(crate) fn cached_object(node: *mut ffi::xmlNode) -> Option<ZObj> {
     if node.is_null() {
         return None;
     }
@@ -468,7 +468,7 @@ pub fn cached_object(node: *mut ffi::xmlNode) -> Option<ZObj> {
     })
 }
 
-pub fn remember_object(node: *mut ffi::xmlNode, o: &ZObj) {
+pub(crate) fn remember_object(node: *mut ffi::xmlNode, o: &ZObj) {
     if node.is_null() {
         return;
     }
@@ -487,7 +487,7 @@ pub fn remember_object(node: *mut ffi::xmlNode, o: &ZObj) {
 }
 
 /// Forget a node's wrapper (a document swap or an unlinked namespace node).
-pub fn forget_object(node: *mut ffi::xmlNode) {
+pub(crate) fn forget_object(node: *mut ffi::xmlNode) {
     if node.is_null() {
         return;
     }
@@ -570,7 +570,7 @@ pub struct CStr8(CString);
 
 impl CStr8 {
     pub fn as_ptr(&self) -> *const u8 {
-        self.0.as_ptr() as *const u8
+        self.0.as_ptr().cast::<u8>()
     }
 }
 
@@ -578,7 +578,7 @@ pub fn cstr(s: &[u8]) -> CStr8 {
     CStr8(CString::new(crate::zval::prefix_nul(s)).unwrap_or_default())
 }
 
-pub fn node_type(n: *const ffi::xmlNode) -> c_int {
+pub(crate) fn node_type(n: *const ffi::xmlNode) -> c_int {
     if n.is_null() {
         0
     } else {
@@ -586,26 +586,26 @@ pub fn node_type(n: *const ffi::xmlNode) -> c_int {
     }
 }
 
-pub fn node_parent(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
+pub(crate) fn node_parent(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
     unsafe { ffi::php_dom_shim_node_parent(n) }
 }
 
-pub fn node_children(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
+pub(crate) fn node_children(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
     unsafe { ffi::php_dom_shim_node_children(n) }
 }
 
-pub fn node_last(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
+pub(crate) fn node_last(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
     unsafe { ffi::php_dom_shim_node_last(n) }
 }
 
-pub fn node_next(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
+pub(crate) fn node_next(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
     unsafe { ffi::php_dom_shim_node_next(n) }
 }
 
 /// `dom_entity_reference_fetch_and_sync_declaration`: entity references borrow
 /// the DTD's declaration, so it is re-resolved on every read and the node's
 /// children/children last/content are refreshed from it.
-pub fn sync_entity_ref(n: *mut ffi::xmlNode) -> *mut ffi::xmlNode {
+pub(crate) fn sync_entity_ref(n: *mut ffi::xmlNode) -> *mut ffi::xmlNode {
     if node_type(n) != XML_ENTITY_REF_NODE {
         return n;
     }
@@ -634,16 +634,16 @@ pub(super) fn next_in_tree_order(
     std::ptr::null_mut()
 }
 
-pub fn node_prev(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
+pub(crate) fn node_prev(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
     unsafe { ffi::php_dom_shim_node_prev(n) }
 }
 
-pub fn node_name_bytes(n: *const ffi::xmlNode) -> Vec<u8> {
+pub(crate) fn node_name_bytes(n: *const ffi::xmlNode) -> Vec<u8> {
     unsafe { xmlbytes(ffi::php_dom_shim_node_name(n)) }.unwrap_or_default()
 }
 
 /// `node->ns->prefix`
-pub fn ns_prefix(n: *mut ffi::xmlNs) -> Option<Vec<u8>> {
+pub(crate) fn ns_prefix(n: *mut ffi::xmlNs) -> Option<Vec<u8>> {
     if n.is_null() {
         return None;
     }
@@ -651,14 +651,14 @@ pub fn ns_prefix(n: *mut ffi::xmlNs) -> Option<Vec<u8>> {
 }
 
 /// `node->ns->href`
-pub fn ns_href(n: *mut ffi::xmlNs) -> Option<Vec<u8>> {
+pub(crate) fn ns_href(n: *mut ffi::xmlNs) -> Option<Vec<u8>> {
     if n.is_null() {
         return None;
     }
     unsafe { xmlbytes(ffi::php_dom_shim_ns_href(n)) }
 }
 
-pub fn node_ns(n: *const ffi::xmlNode) -> *mut ffi::xmlNs {
+pub(crate) fn node_ns(n: *const ffi::xmlNode) -> *mut ffi::xmlNs {
     unsafe { ffi::php_dom_shim_node_ns(n) }
 }
 
@@ -683,7 +683,7 @@ thread_local! {
 
 /// `php_dom_ns_is_fast(node, php_dom_ns_is_html_magic_token) &&
 /// xmlStrEqual(node->name, "template")`.
-pub fn is_html_template(n: *const ffi::xmlNode) -> bool {
+pub(crate) fn is_html_template(n: *const ffi::xmlNode) -> bool {
     node_type(n) == XML_ELEMENT_NODE
         && unsafe { ffi::php_dom_shim_ns_is_html(n) } != 0
         && node_name_bytes(n) == b"template"
@@ -700,7 +700,7 @@ pub fn templated_content(n: *const ffi::xmlNode) -> *mut ffi::xmlNode {
 }
 
 /// `php_dom_ensure_templated_content`.
-pub fn ensure_templated_content(n: *mut ffi::xmlNode) -> *mut ffi::xmlNode {
+pub(crate) fn ensure_templated_content(n: *mut ffi::xmlNode) -> *mut ffi::xmlNode {
     let existing = templated_content(n);
     if !existing.is_null() {
         return existing;
@@ -742,13 +742,13 @@ pub fn is_connected(n: *const ffi::xmlNode) -> bool {
 /// `dom_node_get_node_name_attribute_or_element`.
 pub fn qualified_name(n: *const ffi::xmlNode, uppercase: bool) -> Vec<u8> {
     let mut name = node_name_bytes(n);
-    if let Some(p) = node_prefix(n) {
-        if !p.is_empty() {
-            let mut q = p;
-            q.push(b':');
-            q.extend_from_slice(&name);
-            name = q;
-        }
+    if let Some(p) = node_prefix(n)
+        && !p.is_empty()
+    {
+        let mut q = p;
+        q.push(b':');
+        q.extend_from_slice(&name);
+        name = q;
     }
     if uppercase {
         name.make_ascii_uppercase();
@@ -876,7 +876,7 @@ pub fn opt_bstr(b: Option<Vec<u8>>) -> Zval {
 // ---- shared method helpers used from several modules ------------------------------------------
 
 /// `DOMNode::cloneNode(bool $deep)`.
-pub fn clone_node_value(vm: &mut Vm, o: &ZObj, n: *mut ffi::xmlNode, deep: bool) -> Zval {
+pub(crate) fn clone_node_value(vm: &mut Vm, o: &ZObj, n: *mut ffi::xmlNode, deep: bool) -> Zval {
     let Some(doc) = docref_of(o) else {
         return Zval::Bool(false);
     };

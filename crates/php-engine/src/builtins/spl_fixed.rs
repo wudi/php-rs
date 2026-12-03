@@ -165,9 +165,7 @@ fn to_index(vm: &mut Vm, v: &Zval) -> Option<u64> {
 
 /// `spl_fixedarray_object_read_dimension_helper`.
 pub(crate) fn read_at(vm: &mut Vm, o: &ZObj, index: &Zval) -> Option<Zval> {
-    let Some(i) = to_index(vm, index) else {
-        return None;
-    };
+    let i = to_index(vm, index)?;
     let v = with_fixed(o, |d| {
         if i as usize >= d.elems.len() {
             None
@@ -382,10 +380,11 @@ fn from_array(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             elems.resize(size as usize, Zval::Null);
         }
         for (k, v) in data.iter() {
-            if let Key::Int(i) = &*k {
-                if *i >= 0 && (*i as usize) < elems.len() {
-                    elems[*i as usize] = v.deref();
-                }
+            if let Key::Int(i) = &*k
+                && *i >= 0
+                && (*i as usize) < elems.len()
+            {
+                elems[*i as usize] = v.deref();
             }
         }
     } else if n > 0 {

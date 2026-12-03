@@ -489,7 +489,7 @@ fn ini_handler_stage(vm: &mut Vm, name: &[u8], v: &[u8], startup: bool) -> bool 
             // session.c:693: the open_basedir check is runtime-only and looks
             // at the path component after at most two ';' separators
             if !startup && !v.is_empty() {
-                let mut p = &v[..];
+                let mut p = v;
                 if let Some(i) = v.iter().position(|&c| c == b';') {
                     p = &v[i + 1..];
                     if let Some(j) = p.iter().position(|&c| c == b';') {
@@ -1486,8 +1486,8 @@ fn path_create(data: &FilesData, key: &[u8]) -> Option<Vec<u8>> {
     }
     let mut buf = data.basedir.clone();
     buf.push(b'/');
-    for i in 0..data.dirdepth {
-        buf.push(key[i]);
+    for &digit in &key[..data.dirdepth] {
+        buf.push(digit);
         buf.push(b'/');
     }
     buf.extend_from_slice(FILE_PREFIX);
@@ -1778,7 +1778,7 @@ fn files_open(vm: &mut Vm, save_path: &[u8], _name: &[u8]) -> bool {
     }
     if parts.len() > 2 {
         let (v, erange) = strtol_c(&parts[1], 8);
-        if erange || v < 0 || v > 0o7777 {
+        if erange || !(0..=0o7777).contains(&v) {
             perr_plain(
                 vm,
                 crate::vm::errors::E::WARNING,
@@ -1806,10 +1806,10 @@ fn files_open(vm: &mut Vm, save_path: &[u8], _name: &[u8]) -> bool {
 }
 
 fn temp_dir(vm: &Vm) -> String {
-    if let Some(d) = vm.ini.get(b"sys_temp_dir".as_slice()) {
-        if !d.is_empty() {
-            return d.to_string_lossy();
-        }
+    if let Some(d) = vm.ini.get(b"sys_temp_dir".as_slice())
+        && !d.is_empty()
+    {
+        return d.to_string_lossy();
     }
     std::env::temp_dir()
         .to_string_lossy()
@@ -2392,12 +2392,12 @@ fn session_destroy(vm: &mut Vm) -> bool {
         return false;
     }
     let mut retval = true;
-    if let Some(id) = vm.ext.session.id.clone() {
-        if !handler_destroy(vm, id.as_bytes()) {
-            retval = false;
-            if vm.exception.is_none() {
-                warn_str(vm, "Session object destruction failed");
-            }
+    if let Some(id) = vm.ext.session.id.clone()
+        && !handler_destroy(vm, id.as_bytes())
+    {
+        retval = false;
+        if vm.exception.is_none() {
+            warn_str(vm, "Session object destruction failed");
         }
     }
     rshutdown_globals(vm);
@@ -2463,15 +2463,15 @@ fn session_start_run(vm: &mut Vm) -> bool {
             }
         }
     }
-    if let Some(id) = vm.ext.session.id.clone() {
-        if id.as_bytes().iter().any(|c| {
+    if let Some(id) = vm.ext.session.id.clone()
+        && id.as_bytes().iter().any(|c| {
             matches!(
                 c,
                 b'\r' | b'\n' | b'\t' | b' ' | b'<' | b'>' | b'\'' | b'"' | b'\\'
             )
-        }) {
-            vm.ext.session.id = None;
-        }
+        })
+    {
+        vm.ext.session.id = None;
     }
     if !initialize(vm) || cache_limiter(vm) == -2 {
         vm.ext.session.status = Status::None;
@@ -2925,10 +2925,7 @@ fn session_regenerate_id(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if vm.ext.session.use_cookies {
         vm.ext.session.send_cookie = true;
     }
-    if !reset_id(vm) {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(reset_id(vm))
 }
 
 fn session_decode_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
@@ -3153,9 +3150,7 @@ fn session_set_cookie_params(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 if has_arg(args, i) && !arg(args, i).is_null() {
                     vm.arg_value_error(
                         i + 1,
-                        &format!(
-                            "must be null when argument #1 ($lifetime_or_options) is an array"
-                        ),
+                        "must be null when argument #1 ($lifetime_or_options) is an array",
                     );
                     let _ = which;
                     return Zval::Null;
@@ -3172,7 +3167,7 @@ fn session_set_cookie_params(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 };
                 let lower = key.to_ascii_lowercase();
                 let v = v.deref();
-                match &lower.as_bytes()[..] {
+                match lower.as_bytes() {
                     b"lifetime" => {
                         lifetime = vm.to_zstr(&v).map(|s| s.to_vec());
                         found += 1;
@@ -3228,36 +3223,36 @@ fn session_set_cookie_params(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         }
     }
-    if let Some(v) = lifetime {
-        if !alter_ini(vm, "session.cookie_lifetime", &v) {
-            return Zval::Bool(false);
-        }
+    if let Some(v) = lifetime
+        && !alter_ini(vm, "session.cookie_lifetime", &v)
+    {
+        return Zval::Bool(false);
     }
-    if let Some(v) = path {
-        if !alter_ini(vm, "session.cookie_path", &v) {
-            return Zval::Bool(false);
-        }
+    if let Some(v) = path
+        && !alter_ini(vm, "session.cookie_path", &v)
+    {
+        return Zval::Bool(false);
     }
-    if let Some(v) = domain {
-        if !alter_ini(vm, "session.cookie_domain", &v) {
-            return Zval::Bool(false);
-        }
+    if let Some(v) = domain
+        && !alter_ini(vm, "session.cookie_domain", &v)
+    {
+        return Zval::Bool(false);
     }
     for (name, val) in [
         ("session.cookie_secure", secure),
         ("session.cookie_partitioned", partitioned),
         ("session.cookie_httponly", httponly),
     ] {
-        if let Some(b) = val {
-            if !alter_ini(vm, name, if b { b"1" } else { b"0" }) {
-                return Zval::Bool(false);
-            }
-        }
-    }
-    if let Some(v) = samesite {
-        if !alter_ini(vm, "session.cookie_samesite", &v) {
+        if let Some(b) = val
+            && !alter_ini(vm, name, if b { b"1" } else { b"0" })
+        {
             return Zval::Bool(false);
         }
+    }
+    if let Some(v) = samesite
+        && !alter_ini(vm, "session.cookie_samesite", &v)
+    {
+        return Zval::Bool(false);
     }
     Zval::Bool(true)
 }
@@ -3590,7 +3585,7 @@ fn sh_close(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     }
     vm.ext.session.mod_user_is_open = false;
     Zval::Bool(with_default_mod(vm, |vm| {
-        !matches!(vm.ext.session.save_handler, None) && {
+        !vm.ext.session.save_handler.is_none() && {
             if vm.ext.session.save_handler == Some(Handler::Files) {
                 if let Some(d) = vm.ext.session.mod_data.as_mut() {
                     files_close(d);

@@ -265,10 +265,28 @@ pub fn apply_initialize(server: &mut Server, params: &InitializeParams) {
         .filter_map(|folder| uri::to_path(&folder.uri))
         .collect();
     if roots.is_empty() {
-        roots.extend(params.root_uri.as_ref().and_then(|uri| uri::to_path(uri)));
+        roots.extend(params.root_uri.as_ref().and_then(uri::to_path));
     }
     if !roots.is_empty() {
         server.set_roots(roots);
+    }
+}
+
+// Keep the method constants referenced so a typo in a handler's string
+// comparison is caught at compile time where possible.
+#[allow(dead_code)]
+fn method_constants() -> (&'static str, &'static str) {
+    (
+        r::DocumentDiagnosticRequest::METHOD,
+        r::SemanticTokensFullRequest::METHOD,
+    )
+}
+
+pub(crate) fn initialized(server: &mut Server) {
+    if !server.initialized {
+        server.initialized = true;
+        server.register_watchers();
+        server.announce_indexing();
     }
 }
 
@@ -289,23 +307,5 @@ mod tests {
         display_only.diagnostics.undefined_class = true;
         display_only.inlay_hints.return_types = true;
         assert!(!index_settings_changed(&base, &display_only));
-    }
-}
-
-// Keep the method constants referenced so a typo in a handler's string
-// comparison is caught at compile time where possible.
-#[allow(dead_code)]
-fn method_constants() -> (&'static str, &'static str) {
-    (
-        r::DocumentDiagnosticRequest::METHOD,
-        r::SemanticTokensFullRequest::METHOD,
-    )
-}
-
-pub(crate) fn initialized(server: &mut Server) {
-    if !server.initialized {
-        server.initialized = true;
-        server.register_watchers();
-        server.announce_indexing();
     }
 }

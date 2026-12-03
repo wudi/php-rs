@@ -5,6 +5,10 @@
 //! Qualified written names keep their qualification style; alias identifiers
 //! are left alone because changing them would change the import's meaning.
 
+// lsp-types hashes and compares URI text. The underlying URI's interior
+// mutability does not participate in either operation.
+#![allow(clippy::mutable_key_type)]
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -630,15 +634,9 @@ pub(crate) fn promoted_property_parameter(
     else {
         return None;
     };
-    let Some(file) = server.index.file_for(location) else {
-        return None;
-    };
-    let Some(property) = file.decls.get(location.index) else {
-        return None;
-    };
-    let Some(owner) = property.container.as_deref() else {
-        return None;
-    };
+    let file = server.index.file_for(location)?;
+    let property = file.decls.get(location.index)?;
+    let owner = property.container.as_deref()?;
     let range = if server.documents.contains_key(&location.path) {
         Some(server.range(
             &location.path,
@@ -647,10 +645,7 @@ pub(crate) fn promoted_property_parameter(
         ))
     } else {
         file.decl_range(location.index)
-    };
-    let Some(range) = range else {
-        return None;
-    };
+    }?;
     server
         .index
         .member_decls(owner, MemberKind::Method, "__construct")
@@ -2161,7 +2156,7 @@ fn rename_target(server: &Server, target: Target, new_name: &str) -> Result<Work
         return Err("no occurrences found".to_owned());
     }
     for edits in changes.values_mut() {
-        edits.sort_by(|a, b| references::range_key(&a.range).cmp(&references::range_key(&b.range)));
+        edits.sort_by_key(|a| references::range_key(&a.range));
         edits.dedup_by(|a, b| a.range == b.range);
     }
     if server.rename_file_support

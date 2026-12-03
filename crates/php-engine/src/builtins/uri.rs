@@ -83,10 +83,10 @@ struct RfcUri {
 
 impl Drop for UriObj {
     fn drop(&mut self) {
-        if let Some(Handle::Wg(p)) = &self.inner {
-            if !p.is_null() {
-                unsafe { ffi::lxb_url_destroy(*p) };
-            }
+        if let Some(Handle::Wg(p)) = &self.inner
+            && !p.is_null()
+        {
+            unsafe { ffi::lxb_url_destroy(*p) };
         }
     }
 }
@@ -146,7 +146,7 @@ impl UriObj {
         }
     }
 
-    fn to_string(&mut self, mode: Mode, exclude_fragment: bool) -> Option<Vec<u8>> {
+    fn serialize(&mut self, mode: Mode, exclude_fragment: bool) -> Option<Vec<u8>> {
         match &mut self.inner {
             Some(Handle::Rfc(r)) => rfc_to_string(r, mode, exclude_fragment),
             Some(Handle::Wg(p)) => Some(wg_to_string(*p, mode, exclude_fragment)),
@@ -1126,7 +1126,7 @@ fn to_string_method(vm: &mut Vm, mode: Mode) -> Zval {
         return Zval::Null;
     };
     let s = this
-        .native(|d: &mut UriObj| d.to_string(mode, false))
+        .native(|d: &mut UriObj| d.serialize(mode, false))
         .flatten();
     match s {
         Some(b) => Zval::Str(ZStr::new(b)),
@@ -1155,14 +1155,14 @@ fn equals_impl(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         _ => true,
     };
     let sa = this
-        .native(|d: &mut UriObj| d.to_string(Mode::Ascii, exclude_fragment))
+        .native(|d: &mut UriObj| d.serialize(Mode::Ascii, exclude_fragment))
         .flatten();
     let Some(sa) = sa else {
         cannot_recompose(vm, &this);
         return Zval::Null;
     };
     let sb = that
-        .native(|d: &mut UriObj| d.to_string(Mode::Ascii, exclude_fragment))
+        .native(|d: &mut UriObj| d.serialize(Mode::Ascii, exclude_fragment))
         .flatten();
     let Some(sb) = sb else {
         cannot_recompose(vm, &that);
@@ -1176,7 +1176,7 @@ fn serialize_method(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let s = this
-        .native(|d: &mut UriObj| d.to_string(Mode::Raw, false))
+        .native(|d: &mut UriObj| d.serialize(Mode::Raw, false))
         .flatten();
     let Some(b) = s else {
         cannot_recompose(vm, &this);
@@ -1234,7 +1234,7 @@ fn unserialize_method(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let Some(Zval::Arr(props)) = data.query_int(1, Zval::clone) else {
         return invalid_serialization(vm, &class);
     };
-    if props.len() > 0 {
+    if !props.is_empty() {
         return invalid_serialization(vm, &class);
     }
     this.native(|d: &mut UriObj| d.inner = Some(parsed));
@@ -1450,12 +1450,11 @@ fn wg_parse_static(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let base = wg_base_ptr(&arg(args, 1));
     let want = want_errors(args, 2);
     let r = wg_parse(vm, &data, base, true, want);
-    if want {
-        if let Some(e) = &r.errors {
-            if !assign_ref(vm, &(*args.at(2)), e) {
-                return Zval::Null;
-            }
-        }
+    if want
+        && let Some(e) = &r.errors
+        && !assign_ref(vm, &args.at(2), e)
+    {
+        return Zval::Null;
     }
     let Some(url) = r.url else {
         return Zval::Null;
@@ -1482,12 +1481,11 @@ fn wg_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if vm.exception.is_some() {
         return Zval::Null;
     }
-    if want {
-        if let Some(e) = &r.errors {
-            if !assign_ref(vm, &(*args.at(2)), e) {
-                return Zval::Null;
-            }
-        }
+    if want
+        && let Some(e) = &r.errors
+        && !assign_ref(vm, &args.at(2), e)
+    {
+        return Zval::Null;
     }
     if let Some(url) = r.url {
         this.native(|d: &mut UriObj| d.inner = Some(Handle::Wg(url)));
@@ -1522,12 +1520,11 @@ fn wg_resolve(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     if vm.exception.is_some() {
         return Zval::Null;
     }
-    if want {
-        if let Some(e) = &r.errors {
-            if !assign_ref(vm, &(*args.at(1)), e) {
-                return Zval::Null;
-            }
-        }
+    if want
+        && let Some(e) = &r.errors
+        && !assign_ref(vm, &args.at(1), e)
+    {
+        return Zval::Null;
     }
     let Some(url) = r.url else {
         return Zval::Null;
@@ -1541,7 +1538,7 @@ fn w_to_ascii_string(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let s = this
-        .native(|d: &mut UriObj| d.to_string(Mode::Ascii, false))
+        .native(|d: &mut UriObj| d.serialize(Mode::Ascii, false))
         .flatten()
         .unwrap_or_default();
     Zval::Str(ZStr::new(s))
@@ -1552,7 +1549,7 @@ fn w_to_unicode_string(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let s = this
-        .native(|d: &mut UriObj| d.to_string(Mode::Unicode, false))
+        .native(|d: &mut UriObj| d.serialize(Mode::Unicode, false))
         .flatten()
         .unwrap_or_default();
     Zval::Str(ZStr::new(s))
@@ -1568,15 +1565,15 @@ fn invalid_url_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     // `zend_update_exception_properties`: message if given, code if non-zero,
     // previous if given.
     let message = arg(args, 0);
-    if let Zval::Str(s) = &message {
-        if !s.as_bytes().is_empty() {
-            set_ex_prop(&this, EX_MESSAGE, message.clone());
-        }
+    if let Zval::Str(s) = &message
+        && !s.as_bytes().is_empty()
+    {
+        set_ex_prop(&this, EX_MESSAGE, message.clone());
     }
-    if let Zval::Long(l) = arg(args, 2) {
-        if l != 0 {
-            set_ex_prop(&this, EX_CODE, Zval::Long(l));
-        }
+    if let Zval::Long(l) = arg(args, 2)
+        && l != 0
+    {
+        set_ex_prop(&this, EX_CODE, Zval::Long(l));
     }
     let previous = arg(args, 3);
     if matches!(previous, Zval::Obj(_)) {

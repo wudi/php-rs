@@ -1060,10 +1060,10 @@ fn mime_decode(s: &[u8], enc: &[u8], mode: i64) -> Decoded {
                 b'\r' => scan = ST_CR,
                 b'\n' => scan = ST_LF,
                 b'=' => {
-                    if let Some(sp) = spaces {
-                        if encoded_word.is_none() {
-                            plain!(&s[sp..i]);
-                        }
+                    if let Some(sp) = spaces
+                        && encoded_word.is_none()
+                    {
+                        plain!(&s[sp..i]);
                     }
                     spaces = None;
                     encoded_word = Some(i);
@@ -1491,13 +1491,13 @@ fn iconv_mime_encode(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut lfchars = b"\r\n".to_vec();
     let mut base64_scheme = true;
     if let Some(Zval::Arr(pref)) = a.get(2).map(|v| v.deref()) {
-        if let Some(Zval::Str(s)) = pref.query_str(b"scheme", Zval::deref) {
-            if let Some(&c) = s.as_bytes().first() {
-                if c == b'B' || c == b'b' {
-                    base64_scheme = true;
-                } else if c == b'Q' || c == b'q' {
-                    base64_scheme = false;
-                }
+        if let Some(Zval::Str(s)) = pref.query_str(b"scheme", Zval::deref)
+            && let Some(&c) = s.as_bytes().first()
+        {
+            if c == b'B' || c == b'b' {
+                base64_scheme = true;
+            } else if c == b'Q' || c == b'q' {
+                base64_scheme = false;
             }
         }
         for (key, slot) in [
@@ -1666,9 +1666,11 @@ fn incomplete_tail(enc: Enc, input: &[u8]) -> usize {
     if last.cp != BAD || last.start + last.len < input.len() {
         return 0;
     }
-    short_tail(enc, &input[last.start..])
-        .then(|| input.len() - last.start)
-        .unwrap_or(0)
+    if short_tail(enc, &input[last.start..]) {
+        input.len() - last.start
+    } else {
+        0
+    }
 }
 
 /// `php_iconv_output_handler`: internal -> output encoding.

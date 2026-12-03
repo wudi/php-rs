@@ -237,6 +237,10 @@ fn outside_string(v: i64, len: usize) -> bool {
 /// `grapheme_strpos_utf16` (grapheme_util.c:95). `last` searches backwards,
 /// `ignore_case` lowers the collator strength; `uchar_pos` receives the UTF-16
 /// index the match starts at.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The ICU search receives the converted strings, offsets and comparison mode"
+)]
 fn strpos_utf16(
     vm: &mut Vm,
     haystack: &[u8],
@@ -692,7 +696,7 @@ fn substr_ascii(s: &[u8], f: i32, l: i32) -> (Option<Vec<u8>>, usize) {
     let n = s.len() as i32;
     let mut f = f;
     if f < 0 {
-        f = n + f;
+        f += n;
         if f < 0 {
             f = 0;
         }
@@ -701,7 +705,7 @@ fn substr_ascii(s: &[u8], f: i32, l: i32) -> (Option<Vec<u8>>, usize) {
     }
     let mut l = l;
     if l < 0 {
-        l = (n - f) + l;
+        l += n - f;
         if l < 0 {
             l = 0;
         }

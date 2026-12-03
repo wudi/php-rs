@@ -182,7 +182,7 @@ fn tls_control(vm: &mut Vm, c: &mut Conn, ctx: &Option<Zval>, host: &[u8]) -> bo
     #[cfg(not(feature = "ext-openssl"))]
     {
         let _ = (vm, c, ctx, host);
-        return false;
+        false
     }
     #[cfg(feature = "ext-openssl")]
     {
@@ -364,7 +364,7 @@ fn tls_data(vm: &mut Vm, ctx: &Option<Zval>, host: &[u8], net: NetSocket) -> Opt
     #[cfg(not(feature = "ext-openssl"))]
     {
         let _ = (vm, ctx, host, net);
-        return None;
+        None
     }
     #[cfg(feature = "ext-openssl")]
     {
@@ -572,7 +572,7 @@ fn read_listing(net: &mut NetSocket) -> Vec<Vec<u8>> {
         let room = DIRENT_MAX - 1;
         let end = raw[i..].iter().position(|&b| b == b'\n');
         let take = match end {
-            Some(j) if j + 1 <= room => j + 1,
+            Some(j) if j < room => j + 1,
             _ => room.min(raw.len() - i),
         };
         let mut name = basename(&raw[i..i + take]);
@@ -736,7 +736,7 @@ pub(crate) fn mkdir(vm: &mut Vm, path: &[u8], recursive: bool, ctx: &Option<Zval
                     result = get_result(&mut c, &mut tmp);
                     if !(200..=299).contains(&result) {
                         if !tmp.msg().is_empty() {
-                            vm.warn(String::from_utf8_lossy(&tmp.msg()).into_owned());
+                            vm.warn(String::from_utf8_lossy(&tmp.msg()));
                         }
                         break;
                     }

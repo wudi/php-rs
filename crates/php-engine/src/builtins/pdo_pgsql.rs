@@ -256,12 +256,12 @@ struct PgsqlStmt {
 impl Drop for PgsqlStmt {
     fn drop(&mut self) {
         finish(self, FIN_DISCARD | FIN_CLOSE);
-        if let Some(cursor) = &self.cursor_name {
-            if self.is_cursor_declared.get() {
-                let h = self.db.conn.get();
-                if !h.is_null() {
-                    try_cmd(h, cursor, b"34000");
-                }
+        if let Some(cursor) = &self.cursor_name
+            && self.is_cursor_declared.get()
+        {
+            let h = self.db.conn.get();
+            if !h.is_null() {
+                try_cmd(h, cursor, b"34000");
             }
         }
     }
@@ -367,10 +367,8 @@ fn finish(s: &PgsqlStmt, mode: u32) {
         // libpq is single-flight: a CLOSE sent while another statement's
         // unbuffered stream is in progress would consume one of its rows.
         let busy = !s.db.running_stmt.get().is_null() && !s.running_self();
-        if !busy {
-            if let Some(name) = &*s.stmt_name.borrow() {
-                close_prepared(h, name);
-            }
+        if !busy && let Some(name) = &*s.stmt_name.borrow() {
+            close_prepared(h, name);
         }
         // either way the statement is gone from our side
         s.is_prepared.set(false);
@@ -637,10 +635,11 @@ fn build_plan(vm: &mut Vm, sql: &[u8], st: &Stmt, native: bool) -> Plan {
         i = end;
         if custom.is_some() {
             if tok == Tok::CustomQuote {
-                if let Some((pos, len)) = custom {
-                    if len == end - start && sql[pos..pos + len] == sql[start..end] {
-                        custom = None;
-                    }
+                if let Some((pos, len)) = custom
+                    && len == end - start
+                    && sql[pos..pos + len] == sql[start..end]
+                {
+                    custom = None;
                 }
             } else if tok == Tok::EscapedQuestion {
                 vm.deprecated(format!(
@@ -1542,9 +1541,7 @@ impl PgsqlStmt {
             }
         }
         // ALLOC: the position has to exist in the map
-        if self.plan.has_map
-            && (p.paramno < 0 || !self.plan.by_index.iter().any(|&i| i == p.paramno))
-        {
+        if self.plan.has_map && (p.paramno < 0 || !self.plan.by_index.contains(&p.paramno)) {
             return Err((b"HY093".to_vec(), b"parameter was not defined".to_vec()));
         }
         Ok(())
@@ -1571,28 +1568,26 @@ impl PgsqlStmt {
                 Zval::Ref(r) => r.get(),
                 v => v,
             };
-            if is_lob {
-                if let Zval::Resource(r) = value.clone() {
-                    if let Some(oid) = lob_stream_oid(&r) {
-                        // a Pdo\Pgsql LOB stream binds its OID, not its bytes
-                        b.set(i, oid.to_be_bytes().to_vec());
-                        b.formats[i] = 1;
-                        b.types[i] = OIDOID;
-                        continue;
+            if is_lob && let Zval::Resource(r) = value.clone() {
+                if let Some(oid) = lob_stream_oid(&r) {
+                    // a Pdo\Pgsql LOB stream binds its OID, not its bytes
+                    b.set(i, oid.to_be_bytes().to_vec());
+                    b.formats[i] = 1;
+                    b.types[i] = OIDOID;
+                    continue;
+                }
+                // any other stream is read to the end and bound as bytea
+                let mut s = crate::resource::stream_of_resource(vm, &r)?;
+                let mut data = Vec::new();
+                while let Some(chunk) = s.read_some(8192, vm) {
+                    if chunk.is_empty() {
+                        break;
                     }
-                    // any other stream is read to the end and bound as bytea
-                    let mut s = crate::resource::stream_of_resource(vm, &r)?;
-                    let mut data = Vec::new();
-                    while let Some(chunk) = s.read_some(8192, vm) {
-                        if chunk.is_empty() {
-                            break;
-                        }
-                        data.extend_from_slice(&chunk);
-                    }
-                    value = Zval::Str(ZStr::new(data));
-                    if let Zval::Ref(r) = &p.value {
-                        r.set(value.clone());
-                    }
+                    data.extend_from_slice(&chunk);
+                }
+                value = Zval::Str(ZStr::new(data));
+                if let Zval::Ref(r) = &p.value {
+                    r.set(value.clone());
                 }
             }
             if value.is_null() || p.param_type & 0xff == pdo::param::NULL {

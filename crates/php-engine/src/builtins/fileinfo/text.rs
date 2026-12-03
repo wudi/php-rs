@@ -187,13 +187,11 @@ pub(super) fn probe(
         return 0;
     }
     // Keep the last UTF-16 LE code unit intact when trimming padding.
-    let len = trimmed + usize::from(trimmed % 2 != 0 && input.len() % 2 == 0);
+    let len = trimmed + usize::from(trimmed % 2 != 0 && input.len().is_multiple_of(2));
     let input = &input[..len.min(encoding_max)];
     let mut decoded = Vec::new();
     if decoded.try_reserve_exact(input.len()).is_err() {
-        {
-            file_oomem(ms, input.len().saturating_mul(size_of::<c_ulong>()))
-        };
+        file_oomem(ms, input.len().saturating_mul(size_of::<c_ulong>()));
         return -1;
     }
     decoded.resize(input.len(), 0);
@@ -208,9 +206,7 @@ pub(super) fn probe(
         let mut encoded = Vec::new();
         let capacity = decoded.len().saturating_mul(6);
         if encoded.try_reserve_exact(capacity).is_err() {
-            {
-                file_oomem(ms, capacity)
-            };
+            file_oomem(ms, capacity);
             return -1;
         }
         if encode_text(decoded, &mut encoded).is_none() {
@@ -252,8 +248,8 @@ pub(super) fn probe(
 
     let mut executable = false;
     if printed {
-        match { replace_text_suffix(ms, b" text") } {
-            0 => match { replace_text_suffix(ms, b" text executable") } {
+        match replace_text_suffix(ms, b" text") {
+            0 => match replace_text_suffix(ms, b" text executable") {
                 0 => {
                     if { file_printf!(ms, c", ") } == -1 {
                         return rule_result;

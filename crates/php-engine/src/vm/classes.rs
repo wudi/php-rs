@@ -215,18 +215,16 @@ impl Vm<'_> {
         // `ZEND_ACC_NEARLY_LINKED` path only: a class without unresolved
         // variance must not drain `CG(delayed_autoloads)` — those names belong
         // to a class still mid-`load_delayed_classes` above us on the stack.
-        if self.unresolved_variance.contains(&ce.id) {
-            if !self.finish_delayed_variance(&ce) {
-                // Variance resolution is still part of linking: a failure here
-                // removes the class the same way a failed `zend_do_link_class`
-                // would (so an autoloader's trailing `var_dump(new Self)` never
-                // runs against a half-linked entry).
-                self.classes.remove(&lc);
-                self.class_order.pop();
-                self.delayed_obligations.remove(&ce.id);
-                self.unresolved_variance.remove(&ce.id);
-                return None;
-            }
+        if self.unresolved_variance.contains(&ce.id) && !self.finish_delayed_variance(&ce) {
+            // Variance resolution is still part of linking: a failure here
+            // removes the class the same way a failed `zend_do_link_class`
+            // would (so an autoloader's trailing `var_dump(new Self)` never
+            // runs against a half-linked entry).
+            self.classes.remove(&lc);
+            self.class_order.pop();
+            self.delayed_obligations.remove(&ce.id);
+            self.unresolved_variance.remove(&ce.id);
+            return None;
         }
         Some(ce)
     }
@@ -362,14 +360,9 @@ impl Vm<'_> {
                 Some(c) => c,
                 None => {
                     if self.exception.is_none() {
-                        let what = if decl.kind == php_ast::ClassKind::Interface {
-                            "Interface"
-                        } else {
-                            "Interface"
-                        };
                         self.throw_error_bytes(
                             "Error",
-                            &[what.as_bytes(), b" \"", iname, b"\" not found"].concat(),
+                            &[b"Interface \"".as_slice(), iname, b"\" not found"].concat(),
                         );
                     }
                     self.check_unrecoverable_load_failure(id, &name);
@@ -377,19 +370,11 @@ impl Vm<'_> {
                 }
             };
             if !ic.is_interface() {
-                let msg = if decl.kind == php_ast::ClassKind::Interface {
-                    format!(
-                        "{} cannot implement {} - it is not an interface",
-                        name.c_str(),
-                        ic.name.c_str()
-                    )
-                } else {
-                    format!(
-                        "{} cannot implement {} - it is not an interface",
-                        name.c_str(),
-                        ic.name.c_str()
-                    )
-                };
+                let msg = format!(
+                    "{} cannot implement {} - it is not an interface",
+                    name.c_str(),
+                    ic.name.c_str()
+                );
                 self.link_error(msg, decl);
                 return None;
             }
@@ -712,7 +697,7 @@ impl Vm<'_> {
                                 self.rule_error(msg, decl);
                                 return None;
                             }
-                            if exclude_tables[xi].iter().any(|m| *m == lc) {
+                            if exclude_tables[xi].contains(&lc) {
                                 let msg = format!(
                                     "Failed to evaluate a trait precedence ({}). Method of trait {} was defined to be excluded multiple times",
                                     method.c_str(),
@@ -1120,65 +1105,65 @@ impl Vm<'_> {
             // `inherit_property_hook` for each kind. A redeclared property
             // without a hook inherits the parent's; an override of a final
             // hook is rejected, and a satisfied `#[\Override]` is cleared.
-            if let Some(pi) = &parent_info {
-                if pi.flags & (acc::PRIVATE | acc::CHANGED) == 0 {
-                    for i in 0..2 {
-                        let parent_h = pi.hooks[i].clone();
-                        if let Some(ch) = &hooks[i]
-                            && ch.flags & acc::OVERRIDE != 0
-                            && prop_has_hook_op(pi, i)
-                        {
-                            let mut nf = (**ch).clone();
-                            nf.flags &= !acc::OVERRIDE;
-                            hooks[i] = Some(FuncRef::new(nf));
-                        }
-                        let Some(ph) = parent_h else { continue };
-                        let Some(ch) = hooks[i].clone() else {
-                            // `property_has_operation`: a backed property
-                            // (not virtual, not readonly for `set`) always
-                            // has the operation, so an inherited abstract
-                            // hook is already implemented.
-                            if ph.is_abstract() && property_has_operation(flags, i) {
-                                continue;
-                            }
-                            // `zend_duplicate_function` keeps the parent's
-                            // scope, so the abstract method is reported as
-                            // `P::$prop::set`, not `C::$prop::set`
-                            hooks[i] = Some(ph);
-                            continue;
-                        };
-                        if ph.flags & acc::PRIVATE != 0 {
-                            let mut nf = (*ch).clone();
-                            nf.flags |= acc::CHANGED;
-                            hooks[i] = Some(FuncRef::new(nf));
-                            continue;
-                        }
-                        if ph.flags & acc::FINAL != 0 {
-                            self.link_error(
-                                format!(
-                                    "Cannot override final property hook {}::{}()",
-                                    crate::class::class_by_id(ph.scope.unwrap_or(pi.ce))
-                                        .name
-                                        .to_string_lossy(),
-                                    ph.name.c_str()
-                                ),
-                                decl,
-                            );
-                            return None;
-                        }
-                        // `inherit_property_hook` runs the full signature check
-                        // on the child hook against the parent's
-                        if !self.check_method_inheritance(
-                            &ch, ch.scope, &ph, ph.scope, &name, decl, id, true,
-                        ) {
-                            return None;
-                        }
-                        let mut nf = (*ch).clone();
-                        if ph.flags & (acc::PRIVATE | acc::CHANGED) != 0 {
-                            nf.flags |= acc::CHANGED;
-                        }
-                        hooks[i] = Some(FuncRef::new(nf));
+            if let Some(pi) = &parent_info
+                && pi.flags & (acc::PRIVATE | acc::CHANGED) == 0
+            {
+                for (i, hook) in hooks.iter_mut().enumerate() {
+                    let parent_h = pi.hooks[i].clone();
+                    if let Some(ch) = &*hook
+                        && ch.flags & acc::OVERRIDE != 0
+                        && prop_has_hook_op(pi, i)
+                    {
+                        let mut nf = (**ch).clone();
+                        nf.flags &= !acc::OVERRIDE;
+                        *hook = Some(FuncRef::new(nf));
                     }
+                    let Some(ph) = parent_h else { continue };
+                    let Some(ch) = hook.clone() else {
+                        // `property_has_operation`: a backed property
+                        // (not virtual, not readonly for `set`) always
+                        // has the operation, so an inherited abstract
+                        // hook is already implemented.
+                        if ph.is_abstract() && property_has_operation(flags, i) {
+                            continue;
+                        }
+                        // `zend_duplicate_function` keeps the parent's
+                        // scope, so the abstract method is reported as
+                        // `P::$prop::set`, not `C::$prop::set`
+                        *hook = Some(ph);
+                        continue;
+                    };
+                    if ph.flags & acc::PRIVATE != 0 {
+                        let mut nf = (*ch).clone();
+                        nf.flags |= acc::CHANGED;
+                        *hook = Some(FuncRef::new(nf));
+                        continue;
+                    }
+                    if ph.flags & acc::FINAL != 0 {
+                        self.link_error(
+                            format!(
+                                "Cannot override final property hook {}::{}()",
+                                crate::class::class_by_id(ph.scope.unwrap_or(pi.ce))
+                                    .name
+                                    .to_string_lossy(),
+                                ph.name.c_str()
+                            ),
+                            decl,
+                        );
+                        return None;
+                    }
+                    // `inherit_property_hook` runs the full signature check
+                    // on the child hook against the parent's
+                    if !self.check_method_inheritance(
+                        &ch, ch.scope, &ph, ph.scope, &name, decl, id, true,
+                    ) {
+                        return None;
+                    }
+                    let mut nf = (*ch).clone();
+                    if ph.flags & (acc::PRIVATE | acc::CHANGED) != 0 {
+                        nf.flags |= acc::CHANGED;
+                    }
+                    *hook = Some(FuncRef::new(nf));
                 }
             }
             // `do_inherit_property` verifies the types only after the hooks
@@ -1526,9 +1511,9 @@ impl Vm<'_> {
         // trait methods (before own methods so own methods win)
         let mut trait_methods: IndexMap<ZStr, FuncRef> = IndexMap::default();
         if !traits.is_empty() {
-            match self.collect_trait_methods(decl, &traits, id) {
-                Some(m) => trait_methods = m,
-                None => return None,
+            {
+                let m = self.collect_trait_methods(decl, &traits, id)?;
+                trait_methods = m
             }
         }
 
@@ -2054,10 +2039,10 @@ impl Vm<'_> {
             self.error_at(E::CORE_ERROR, &msg, ZStr::from("Unknown"), 0);
             return None;
         }
-        if decl.kind == php_ast::ClassKind::Interface || decl.kind == php_ast::ClassKind::Trait {
-            if b.methods.values().any(|m| m.is_abstract()) {
-                flags |= cflags::IMPLICIT_ABSTRACT;
-            }
+        if (decl.kind == php_ast::ClassKind::Interface || decl.kind == php_ast::ClassKind::Trait)
+            && b.methods.values().any(|m| m.is_abstract())
+        {
+            flags |= cflags::IMPLICIT_ABSTRACT;
         }
 
         // ZEND_ACC_NOT_SERIALIZABLE: @not-serializable stubs, anonymous
@@ -2195,10 +2180,10 @@ impl Vm<'_> {
         let _ = b.defaults_n;
         register_class(ce.clone());
         self.linking.remove(&name.to_ascii_lowercase());
-        if let Some(bc) = builtin {
-            if let Some(on_inherit) = bc.on_inherit {
-                on_inherit(self, &ce);
-            }
+        if let Some(bc) = builtin
+            && let Some(on_inherit) = bc.on_inherit
+        {
+            on_inherit(self, &ce);
         }
         // interface_gets_implemented hooks (e.g. Stringable auto-impl is compile-time)
         if decl.flags & cflags::INTERNAL == 0
@@ -2455,7 +2440,7 @@ impl Vm<'_> {
             for (lc, f) in &t.methods {
                 if f.scope != Some(t.id)
                     && f.trait_scope != Some(t.id)
-                    && f.scope.is_some_and(|s| class_by_id(s).is_trait()) == false
+                    && !f.scope.is_some_and(|s| class_by_id(s).is_trait())
                 {
                     // methods the trait itself got from other traits are included
                 }
@@ -2509,13 +2494,15 @@ impl Vm<'_> {
                                 let file = decl.filename.clone();
                                 self.error_at(E::COMPILE_WARNING, msg, file, decl.line_start);
                             }
-                            if let Some(existing) = out.get(&alc) {
-                                if existing.trait_scope != Some(t.id) && !existing.is_abstract() {
-                                    let et = existing
-                                        .trait_scope
-                                        .map(|x| class_by_id(x).name.c_str())
-                                        .unwrap_or_default();
-                                    self.link_error(
+                            if let Some(existing) = out.get(&alc)
+                                && existing.trait_scope != Some(t.id)
+                                && !existing.is_abstract()
+                            {
+                                let et = existing
+                                    .trait_scope
+                                    .map(|x| class_by_id(x).name.c_str())
+                                    .unwrap_or_default();
+                                self.link_error(
                                         format!(
                                             "Trait method {}::{} has not been applied as {}::{}, because of collision with {}::{}",
                                             t.name.c_str(),
@@ -2527,8 +2514,7 @@ impl Vm<'_> {
                                         ),
                                         decl,
                                     );
-                                    return None;
-                                }
+                                return None;
                             }
                             out.insert(alc, FuncRef::new(nf));
                         }
@@ -2743,6 +2729,10 @@ impl Vm<'_> {
     /// `emit_set_hook_type_error`: an abstract parent property with a set hook
     /// that the child does not implement requires the child property type to
     /// be a supertype of the parent hook's value parameter.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The linker needs both sides of the inheritance comparison and its diagnostic context"
+    )]
     fn verify_property_set_type(
         &mut self,
         pi: &PropInfo,
@@ -2807,6 +2797,10 @@ impl Vm<'_> {
     /// `ce_id` is the class currently being linked — used to park
     /// `INHERITANCE_UNRESOLVED` obligations (looking the name up in
     /// `self.linking` can miss when the check runs after a nested link).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The linker needs both sides of the inheritance comparison and its diagnostic context"
+    )]
     fn check_method_inheritance(
         &mut self,
         child: &FuncRef,
@@ -2828,16 +2822,7 @@ impl Vm<'_> {
         }
         // Zend's messages name the parent scope with the child's method name
         // (original case) and the child's effective scope as the class
-        let scope_name = |s: Option<u32>| {
-            s.map(|id| {
-                let ce = class_by_id(id);
-                if ce.name.contains(&0) {
-                    ce.name.c_str()
-                } else {
-                    ce.name.c_str()
-                }
-            })
-        };
+        let scope_name = |s: Option<u32>| s.map(|id| class_by_id(id).name.c_str());
         // `ZEND_FN_SCOPE_NAME` reads the function's own scope, which for a
         // trait method is still the trait here
         let parent_method = match scope_name(parent.scope.or(parent_scope)) {
@@ -3027,11 +3012,11 @@ impl Vm<'_> {
             // inherited slots reuse the parent's evaluated default
             if info.ce != ce.id {
                 let owner = class_by_id(info.ce);
-                if owner.defaults_ready.get() {
-                    if let Some(v) = owner.defaults.borrow().get(i) {
-                        defaults[i] = v.clone();
-                        continue;
-                    }
+                if owner.defaults_ready.get()
+                    && let Some(v) = owner.defaults.borrow().get(i)
+                {
+                    defaults[i] = v.clone();
+                    continue;
                 }
             }
             // Zend consumes a compiled literal into the default table, so the
@@ -3107,10 +3092,10 @@ impl Vm<'_> {
         if ce.statics_ready.get() {
             return true;
         }
-        if let Some(p) = &ce.parent {
-            if !self.init_statics(p) {
-                return false;
-            }
+        if let Some(p) = &ce.parent
+            && !self.init_statics(p)
+        {
+            return false;
         }
         ce.statics_ready.set(true);
         for info in ce.props.values() {
@@ -3289,10 +3274,10 @@ impl Vm<'_> {
     /// `zend_update_class_constants`: evaluate every constant AST of `ce` (and
     /// its parents) up front, e.g. before reflection reads the statics.
     pub(crate) fn update_class_constants(&mut self, ce: &Rc<ClassEntry>) -> bool {
-        if let Some(p) = &ce.parent {
-            if !self.update_class_constants(p) {
-                return false;
-            }
+        if let Some(p) = &ce.parent
+            && !self.update_class_constants(p)
+        {
+            return false;
         }
         let consts: Vec<Rc<ClassConst>> = ce.consts.values().cloned().collect();
         for c in consts {

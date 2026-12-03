@@ -14,12 +14,12 @@ thread_local! {
     static READING: Tables = RefCell::default();
 }
 
-fn with_table<T: 'static, R>(
+fn with_table<T, R>(
     tables: &'static std::thread::LocalKey<Tables>,
     use_table: impl FnOnce(&mut T) -> R,
 ) -> R
 where
-    T: Default,
+    T: Default + 'static,
 {
     tables.with_borrow_mut(|tables| {
         let table = tables

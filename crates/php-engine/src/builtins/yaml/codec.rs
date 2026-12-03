@@ -249,9 +249,10 @@ unsafe fn event_string(raw: *const u8) -> Option<Vec<u8>> {
     (!raw.is_null()).then(|| unsafe { CStr::from_ptr(raw.cast()).to_bytes().to_vec() })
 }
 
-fn error_string(raw: *const std::ffi::c_char) -> Option<String> {
+// libyaml-rs represents these C string pointers using signed bytes.
+fn error_string(raw: *const i8) -> Option<String> {
     // Only used on LibYAML's static error strings, which are NUL-terminated.
-    (!raw.is_null()).then(|| unsafe { CStr::from_ptr(raw).to_string_lossy().into_owned() })
+    (!raw.is_null()).then(|| unsafe { CStr::from_ptr(raw.cast()).to_string_lossy().into_owned() })
 }
 
 pub(super) struct Emitter {

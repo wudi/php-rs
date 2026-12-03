@@ -763,26 +763,26 @@ fn expand_ini_env(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'$' && b.get(i + 1) == Some(&b'{') {
-            if let Some(rel) = b[i + 2..].iter().position(|&c| c == b'}') {
-                let inner = &value[i + 2..i + 2 + rel];
-                let (name, fallback) = inner
-                    .split_once(":-")
-                    .map(|(n, f)| (n, Some(f)))
-                    .unwrap_or((inner, None));
-                if !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                {
-                    match std::env::var(name) {
-                        Ok(v) => out.push_str(&v),
-                        Err(_) => {
-                            if let Some(f) = fallback {
-                                out.push_str(f);
-                            }
+        if b[i] == b'$'
+            && b.get(i + 1) == Some(&b'{')
+            && let Some(rel) = b[i + 2..].iter().position(|&c| c == b'}')
+        {
+            let inner = &value[i + 2..i + 2 + rel];
+            let (name, fallback) = inner
+                .split_once(":-")
+                .map(|(n, f)| (n, Some(f)))
+                .unwrap_or((inner, None));
+            if !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                match std::env::var(name) {
+                    Ok(v) => out.push_str(&v),
+                    Err(_) => {
+                        if let Some(f) = fallback {
+                            out.push_str(f);
                         }
                     }
-                    i = i + 2 + rel + 1;
-                    continue;
                 }
+                i = i + 2 + rel + 1;
+                continue;
             }
         }
         let ch = value[i..].chars().next().unwrap();
@@ -835,9 +835,7 @@ impl Parser {
         let data = std::fs::read(filename).map_err(|e| {
             // `zlog(ZLOG_SYSERROR, "failed to open configuration file '%s'")`
             err(format!(
-                "failed to open configuration file '{}' ({})",
-                filename,
-                std::io::Error::from(e).to_string()
+                "failed to open configuration file '{filename}' ({e})"
             ))
         })?;
         if self.recursion > 4 {
@@ -1099,9 +1097,9 @@ fn post_process(
     let euid_root = unsafe { libc::geteuid() } == 0;
     let allow_root = std::env::var("TEST_FPM_RUN_AS_ROOT").is_ok();
     let num_pools = p.cfg.pools.len();
-    for i in 0..num_pools {
-        let prefix_dir = p.cfg.pools[i].prefix.clone();
-        let name = p.cfg.pools[i].name.clone();
+    for pool in &mut p.cfg.pools {
+        let prefix_dir = pool.prefix.clone();
+        let name = pool.name.clone();
         if let Some(pf) = prefix_dir {
             let pf = evaluate_full_path(&pf, None, prefix, None, false);
             if !std::path::Path::new(&pf).is_dir() {
@@ -1111,9 +1109,9 @@ fn post_process(
                 )));
                 return errors;
             }
-            p.cfg.pools[i].prefix = Some(pf);
+            pool.prefix = Some(pf);
         }
-        if p.cfg.pools[i].user.is_none() && euid_root && !allow_root {
+        if pool.user.is_none() && euid_root && !allow_root {
             errors.push(err_at(
                 level::ALERT,
                 format!(
@@ -1124,16 +1122,15 @@ fn post_process(
             return errors;
         }
         // listen
-        let listen = p.cfg.pools[i].listen.clone();
+        let listen = pool.listen.clone();
         match listen {
             Some(l) if !l.is_empty() => {
                 // a bare port is an inet listen, not a relative socket path
                 let port_only = l.bytes().all(|b| b.is_ascii_digit());
                 if !l.starts_with('/') && !l.contains(':') && !port_only {
                     // a relative UDS path resolves against the pool prefix
-                    let pf = p.cfg.pools[i].prefix.clone();
-                    p.cfg.pools[i].listen =
-                        Some(evaluate_full_path(&l, pf.as_deref(), prefix, None, false));
+                    let pf = pool.prefix.clone();
+                    pool.listen = Some(evaluate_full_path(&l, pf.as_deref(), prefix, None, false));
                 }
             }
             _ => {
@@ -1144,16 +1141,14 @@ fn post_process(
                 return errors;
             }
         }
-        if p.cfg.pools[i].process_priority != 64
-            && !(-19..=20).contains(&p.cfg.pools[i].process_priority)
-        {
+        if pool.process_priority != 64 && !(-19..=20).contains(&pool.process_priority) {
             errors.push(err(format!(
                 "[pool {}] process.priority must be included into [-19,20]",
                 name
             )));
             return errors;
         }
-        let pm = p.cfg.pools[i].pm;
+        let pm = pool.pm;
         if pm.is_none() {
             errors.push(err_at(
                 level::ALERT,
@@ -1164,7 +1159,7 @@ fn post_process(
             ));
             return errors;
         }
-        if p.cfg.pools[i].pm_max_children < 1 {
+        if pool.pm_max_children < 1 {
             errors.push(err_at(
                 level::ALERT,
                 format!("[pool {}] pm.max_children must be a positive value", name),
@@ -1172,54 +1167,53 @@ fn post_process(
             return errors;
         }
         if pm == Some(Pm::Dynamic) {
-            let c = &mut p.cfg.pools[i];
-            if c.pm_min_spare_servers <= 0 {
+            if pool.pm_min_spare_servers <= 0 {
                 errors.push(err_at(
                     level::ALERT,
                     format!(
                         "[pool {}] pm.min_spare_servers({}) must be a positive value",
-                        name, c.pm_min_spare_servers
+                        name, pool.pm_min_spare_servers
                     ),
                 ));
                 return errors;
             }
-            if c.pm_max_spare_servers <= 0 {
+            if pool.pm_max_spare_servers <= 0 {
                 errors.push(err_at(
                     level::ALERT,
                     format!(
                         "[pool {}] pm.max_spare_servers({}) must be a positive value",
-                        name, c.pm_max_spare_servers
+                        name, pool.pm_max_spare_servers
                     ),
                 ));
                 return errors;
             }
-            if c.pm_min_spare_servers > c.pm_max_children
-                || c.pm_max_spare_servers > c.pm_max_children
+            if pool.pm_min_spare_servers > pool.pm_max_children
+                || pool.pm_max_spare_servers > pool.pm_max_children
             {
                 errors.push(err_at(
                     level::ALERT,
                     format!(
                         "[pool {}] pm.min_spare_servers({}) and pm.max_spare_servers({}) cannot be greater than pm.max_children({})",
-                        name, c.pm_min_spare_servers, c.pm_max_spare_servers, c.pm_max_children
+                        name, pool.pm_min_spare_servers, pool.pm_max_spare_servers, pool.pm_max_children
                     ),
                 ));
                 return errors;
             }
-            if c.pm_max_spare_servers < c.pm_min_spare_servers {
+            if pool.pm_max_spare_servers < pool.pm_min_spare_servers {
                 errors.push(err_at(
                     level::ALERT,
                     format!(
                         "[pool {}] pm.max_spare_servers({}) must not be less than pm.min_spare_servers({})",
-                        name, c.pm_max_spare_servers, c.pm_min_spare_servers
+                        name, pool.pm_max_spare_servers, pool.pm_min_spare_servers
                     ),
                 ));
                 return errors;
             }
-            if c.pm_start_servers <= 0 {
-                c.pm_start_servers =
-                    c.pm_min_spare_servers + (c.pm_max_spare_servers - c.pm_min_spare_servers) / 2;
+            if pool.pm_start_servers <= 0 {
+                pool.pm_start_servers = pool.pm_min_spare_servers
+                    + (pool.pm_max_spare_servers - pool.pm_min_spare_servers) / 2;
                 // the notice is logged before the failure can stop the run
-                let start = c.pm_start_servers;
+                let start = pool.pm_start_servers;
                 errors.push(err_at(
                     level::NOTICE,
                     format!(
@@ -1227,19 +1221,19 @@ fn post_process(
                         name, start
                     ),
                 ));
-            } else if c.pm_start_servers < c.pm_min_spare_servers
-                || c.pm_start_servers > c.pm_max_spare_servers
+            } else if pool.pm_start_servers < pool.pm_min_spare_servers
+                || pool.pm_start_servers > pool.pm_max_spare_servers
             {
                 errors.push(err_at(
                     level::ALERT,
                     format!(
                         "[pool {}] pm.start_servers({}) must not be less than pm.min_spare_servers({}) and not greater than pm.max_spare_servers({})",
-                        name, c.pm_start_servers, c.pm_min_spare_servers, c.pm_max_spare_servers
+                        name, pool.pm_start_servers, pool.pm_min_spare_servers, pool.pm_max_spare_servers
                     ),
                 ));
                 return errors;
             }
-            if c.pm_max_spawn_rate < 1 {
+            if pool.pm_max_spawn_rate < 1 {
                 errors.push(err_at(
                     level::ALERT,
                     format!("[pool {}] pm.max_spawn_rate must be a positive value", name),
@@ -1247,35 +1241,34 @@ fn post_process(
                 return errors;
             }
         } else if pm == Some(Pm::Ondemand) {
-            let c = &mut p.cfg.pools[i];
-            if c.pm_process_idle_timeout < 1 {
+            if pool.pm_process_idle_timeout < 1 {
                 errors.push(err_at(
                     level::ALERT,
                     format!(
                         "[pool {}] pm.process_idle_timeout({}s) must be greater than 0s",
-                        name, c.pm_process_idle_timeout
+                        name, pool.pm_process_idle_timeout
                     ),
                 ));
                 return errors;
             }
-            if c.listen_backlog < BACKLOG_DEFAULT {
+            if pool.listen_backlog < BACKLOG_DEFAULT {
                 errors.push(err_at(
                     level::WARNING,
                     format!(
                         "[pool {}] listen.backlog({}) was too low for the ondemand process manager. I updated it for you to {}.",
-                        name, c.listen_backlog, BACKLOG_DEFAULT
+                        name, pool.listen_backlog, BACKLOG_DEFAULT
                     ),
                 ));
-                c.listen_backlog = BACKLOG_DEFAULT;
+                pool.listen_backlog = BACKLOG_DEFAULT;
             }
-            c.pm_start_servers = 0;
-            c.pm_min_spare_servers = 0;
-            c.pm_max_spare_servers = 0;
+            pool.pm_start_servers = 0;
+            pool.pm_min_spare_servers = 0;
+            pool.pm_max_spare_servers = 0;
         }
         // status / ping paths
-        let mut status = p.cfg.pools[i].pm_status_path.clone();
+        let mut status = pool.pm_status_path.clone();
         if status.is_none() {
-            status = p.cfg.pools[i].pm_status_path.clone();
+            status = pool.pm_status_path.clone();
         }
         if let Some(st) = status.filter(|s| !s.is_empty()) {
             if !st.starts_with('/') {
@@ -1302,9 +1295,9 @@ fn post_process(
                 )));
                 return errors;
             }
-            p.cfg.pools[i].pm_status_path = Some(st);
+            pool.pm_status_path = Some(st);
         }
-        if let Some(ping) = p.cfg.pools[i].ping_path.clone().filter(|s| !s.is_empty()) {
+        if let Some(ping) = pool.ping_path.clone().filter(|s| !s.is_empty()) {
             if !ping.starts_with('/') {
                 errors.push(err(format!(
                     "[pool {}] the ping path '{}' must start with a '/'",
@@ -1329,9 +1322,8 @@ fn post_process(
                 )));
                 return errors;
             }
-            let c = &mut p.cfg.pools[i];
-            match c.ping_response.clone() {
-                None => c.ping_response = Some("pong".to_string()),
+            match pool.ping_response.clone() {
+                None => pool.ping_response = Some("pong".to_string()),
                 Some(r) if r.is_empty() => {
                     errors.push(err(format!(
                         "[pool {}] the ping response page '{}' is not long enough",
@@ -1342,50 +1334,40 @@ fn post_process(
                 Some(_) => {}
             }
         } else {
-            p.cfg.pools[i].ping_response = None;
+            pool.ping_response = None;
         }
         // access log
-        if p.cfg.pools[i]
-            .access_log
-            .clone()
-            .is_some_and(|l| !l.is_empty())
-        {
-            let pf = p.cfg.pools[i].prefix.clone();
-            let log = p.cfg.pools[i].access_log.clone().unwrap();
-            p.cfg.pools[i].access_log =
-                Some(evaluate_full_path(&log, pf.as_deref(), prefix, None, false));
+        if pool.access_log.clone().is_some_and(|l| !l.is_empty()) {
+            let pf = pool.prefix.clone();
+            let log = pool.access_log.clone().unwrap();
+            pool.access_log = Some(evaluate_full_path(&log, pf.as_deref(), prefix, None, false));
             // `fpm_log_open` creates the file at startup, before any request,
             // so a prefixed access log exists for expectFile (main-global-prefix).
-            if let Some(log) = &p.cfg.pools[i].access_log {
+            if let Some(log) = &pool.access_log {
                 let _ = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(log);
             }
-            if p.cfg.pools[i].access_format.is_none() {
-                p.cfg.pools[i].access_format = Some("%R - %u %t \"%m %r\" %s".to_string());
+            if pool.access_format.is_none() {
+                pool.access_format = Some("%R - %u %t \"%m %r\" %s".to_string());
             }
         }
         // slowlog
-        if p.cfg.pools[i]
-            .slowlog
-            .clone()
-            .is_some_and(|l| !l.is_empty())
-        {
-            let pf = p.cfg.pools[i].prefix.clone();
-            let log = p.cfg.pools[i].slowlog.clone().unwrap();
-            p.cfg.pools[i].slowlog =
-                Some(evaluate_full_path(&log, pf.as_deref(), prefix, None, false));
+        if pool.slowlog.clone().is_some_and(|l| !l.is_empty()) {
+            let pf = pool.prefix.clone();
+            let log = pool.slowlog.clone().unwrap();
+            pool.slowlog = Some(evaluate_full_path(&log, pf.as_deref(), prefix, None, false));
         }
-        if p.cfg.pools[i].request_slowlog_timeout > 0 {
-            if p.cfg.pools[i].slowlog.as_ref().is_none_or(|l| l.is_empty()) {
+        if pool.request_slowlog_timeout > 0 {
+            if pool.slowlog.as_ref().is_none_or(|l| l.is_empty()) {
                 errors.push(err(format!(
                     "[pool {}] 'slowlog' must be specified for use with 'request_slowlog_timeout'",
                     name
                 )));
                 return errors;
             }
-            if let Some(log) = &p.cfg.pools[i].slowlog {
+            if let Some(log) = &pool.slowlog {
                 // `open(..., O_WRONLY|O_APPEND|O_CREAT, 0600)`
                 if std::fs::OpenOptions::new()
                     .append(true)
@@ -1397,8 +1379,8 @@ fn post_process(
                     return errors;
                 }
             }
-            let slow = p.cfg.pools[i].request_slowlog_timeout;
-            let term = p.cfg.pools[i].request_terminate_timeout;
+            let slow = pool.request_slowlog_timeout;
+            let term = pool.request_terminate_timeout;
             if term > 0 && slow > term {
                 errors.push(err(format!(
                     "[pool {}] 'request_slowlog_timeout' ({}) can't be greater than 'request_terminate_timeout' ({})",
@@ -1407,8 +1389,8 @@ fn post_process(
                 return errors;
             }
         }
-        if p.cfg.pools[i].request_slowlog_trace_depth > 0
-            && p.cfg.pools[i].slowlog.as_ref().is_none_or(|l| l.is_empty())
+        if pool.request_slowlog_trace_depth > 0
+            && pool.slowlog.as_ref().is_none_or(|l| l.is_empty())
         {
             errors.push(err(format!(
                 "[pool {}] 'slowlog' must be specified for use with 'request_slowlog_trace_depth'",
@@ -1416,12 +1398,12 @@ fn post_process(
             )));
             return errors;
         }
-        if p.cfg.pools[i].request_slowlog_trace_depth == 0 {
-            p.cfg.pools[i].request_slowlog_trace_depth = 20;
+        if pool.request_slowlog_trace_depth == 0 {
+            pool.request_slowlog_trace_depth = 20;
         }
         // chroot / chdir
-        if let Some(chroot) = p.cfg.pools[i].chroot.clone().filter(|s| !s.is_empty()) {
-            let pf = p.cfg.pools[i].prefix.clone();
+        if let Some(chroot) = pool.chroot.clone().filter(|s| !s.is_empty()) {
+            let pf = pool.prefix.clone();
             let chroot = evaluate_full_path(&chroot, pf.as_deref(), prefix, None, true);
             if !chroot.starts_with('/') {
                 errors.push(err(format!(
@@ -1437,10 +1419,10 @@ fn post_process(
                 )));
                 return errors;
             }
-            p.cfg.pools[i].chroot = Some(chroot);
+            pool.chroot = Some(chroot);
         }
-        if let Some(chdir) = p.cfg.pools[i].chdir.clone().filter(|s| !s.is_empty()) {
-            let pf = p.cfg.pools[i].prefix.clone();
+        if let Some(chdir) = pool.chdir.clone().filter(|s| !s.is_empty()) {
+            let pf = pool.prefix.clone();
             let chdir = evaluate_full_path(&chdir, pf.as_deref(), prefix, None, false);
             if !chdir.starts_with('/') {
                 errors.push(err(format!(
@@ -1449,7 +1431,7 @@ fn post_process(
                 )));
                 return errors;
             }
-            let dir = match &p.cfg.pools[i].chroot {
+            let dir = match &pool.chroot {
                 Some(cr) => format!("{}/{}", cr, chdir),
                 None => chdir.clone(),
             };
@@ -1460,17 +1442,14 @@ fn post_process(
                 )));
                 return errors;
             }
-            p.cfg.pools[i].chdir = Some(chdir);
+            pool.chdir = Some(chdir);
         }
         // security.limit_extensions
-        if p.cfg.pools[i].security_limit_extensions.is_none() {
-            p.cfg.pools[i].security_limit_extensions = Some(".php .phar".to_string());
+        if pool.security_limit_extensions.is_none() {
+            pool.security_limit_extensions = Some(".php .phar".to_string());
         }
-        let ext = p.cfg.pools[i]
-            .security_limit_extensions
-            .clone()
-            .unwrap_or_default();
-        p.cfg.pools[i].limit_extensions = ext
+        let ext = pool.security_limit_extensions.clone().unwrap_or_default();
+        pool.limit_extensions = ext
             .split([' ', '\t'])
             .filter(|s| !s.is_empty())
             .map(str::to_string)

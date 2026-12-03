@@ -375,10 +375,10 @@ fn prepare_call(server: &Server, params: &CallHierarchyPrepareParams) -> Vec<Cal
         }
         return Vec::new();
     }
-    if let Some(reference) = util::name_ref_at(&analysis, offset) {
-        if let Some(location) = util::name_ref_target(server, &analysis, reference) {
-            return call_item_at(server, &location).into_iter().collect();
-        }
+    if let Some(reference) = util::name_ref_at(&analysis, offset)
+        && let Some(location) = util::name_ref_target(server, &analysis, reference)
+    {
+        return call_item_at(server, &location).into_iter().collect();
     }
     Vec::new()
 }

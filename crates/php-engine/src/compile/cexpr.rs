@@ -119,16 +119,15 @@ impl<'e> Compiler<'e> {
                             // `zend_ensure_valid_class_fetch_type` for a
                             // `::class` name; `parent::CONST` stays unresolved
                             // and fails at run time instead
-                            if what == "class" {
-                                if let Some(c) = self.attr_scope.as_ref().or(self.class_ctx.last())
-                                {
-                                    if !c.has_parent && !c.is_trait {
-                                        return err(
-                                            "Cannot use \"parent\" when current class scope has no parent",
-                                            line,
-                                        );
-                                    }
-                                }
+                            if what == "class"
+                                && let Some(c) = self.attr_scope.as_ref().or(self.class_ctx.last())
+                                && !c.has_parent
+                                && !c.is_trait
+                            {
+                                return err(
+                                    "Cannot use \"parent\" when current class scope has no parent",
+                                    line,
+                                );
                             }
                             return Ok(CClass::Parent);
                         }
@@ -178,10 +177,10 @@ impl<'e> Compiler<'e> {
                 // ZEND_AST_CONSTANT with the current lineno, so the enclosing
                 // DECLARE_CONST op keeps this line
                 self.line = line;
-                if n.text.eq_ignore_ascii_case(b"__COMPILER_HALT_OFFSET__") {
-                    if let Some(off) = self.halt_offset {
-                        return Ok(CExpr::Lit(Zval::Long(off as i64)));
-                    }
+                if n.text.eq_ignore_ascii_case(b"__COMPILER_HALT_OFFSET__")
+                    && let Some(off) = self.halt_offset
+                {
+                    return Ok(CExpr::Lit(Zval::Long(off as i64)));
                 }
                 let (name, fallback) = self.resolve_const_name(n);
                 CExpr::Const {
@@ -218,47 +217,47 @@ impl<'e> Compiler<'e> {
                 }
             },
             ExprKind::ClassConst(c, n) => {
-                if let MemberName::Ident(id) = n {
-                    if id.eq_ignore_ascii_case(b"class") {
-                        let cc = match &c.kind {
-                            ExprKind::Name(nm)
-                                if nm.kind == NameKind::Unqualified
-                                    && nm.text.eq_ignore_ascii_case(b"static") =>
-                            {
-                                return err(
-                                    "static::class cannot be used for compile-time class name resolution",
-                                    line,
-                                );
-                            }
-                            ExprKind::Name(_) => self.cclass(c, line, "class")?,
-                            // `zend_compile_const_expr_class_name`
-                            _ => {
-                                return err(
-                                    "(expression)::class cannot be used in constant expressions",
-                                    line,
-                                );
-                            }
-                        };
-                        return Ok(match cc {
-                            CClass::Named { name, .. } => CExpr::Lit(Zval::Str(name)),
-                            CClass::SelfRef => {
-                                match self.attr_scope.as_ref().or(self.class_ctx.last()) {
-                                    Some(ctx)
-                                        if !ctx.is_trait
-                                            && !self.attr_in_closure
-                                            && !matches!(
-                                                self.cur_kind(),
-                                                FnKind::Closure | FnKind::Arrow
-                                            ) =>
-                                    {
-                                        CExpr::Lit(Zval::Str(ctx.name.clone()))
-                                    }
-                                    _ => CExpr::ClassName(CClass::SelfRef),
+                if let MemberName::Ident(id) = n
+                    && id.eq_ignore_ascii_case(b"class")
+                {
+                    let cc = match &c.kind {
+                        ExprKind::Name(nm)
+                            if nm.kind == NameKind::Unqualified
+                                && nm.text.eq_ignore_ascii_case(b"static") =>
+                        {
+                            return err(
+                                "static::class cannot be used for compile-time class name resolution",
+                                line,
+                            );
+                        }
+                        ExprKind::Name(_) => self.cclass(c, line, "class")?,
+                        // `zend_compile_const_expr_class_name`
+                        _ => {
+                            return err(
+                                "(expression)::class cannot be used in constant expressions",
+                                line,
+                            );
+                        }
+                    };
+                    return Ok(match cc {
+                        CClass::Named { name, .. } => CExpr::Lit(Zval::Str(name)),
+                        CClass::SelfRef => {
+                            match self.attr_scope.as_ref().or(self.class_ctx.last()) {
+                                Some(ctx)
+                                    if !ctx.is_trait
+                                        && !self.attr_in_closure
+                                        && !matches!(
+                                            self.cur_kind(),
+                                            FnKind::Closure | FnKind::Arrow
+                                        ) =>
+                                {
+                                    CExpr::Lit(Zval::Str(ctx.name.clone()))
                                 }
+                                _ => CExpr::ClassName(CClass::SelfRef),
                             }
-                            other => CExpr::ClassName(other),
-                        });
-                    }
+                        }
+                        other => CExpr::ClassName(other),
+                    });
                 }
                 // `zend_eval_const_expr` folds a constant class expression
                 // first: a non-string constant is the compile "Illegal class

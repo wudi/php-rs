@@ -170,10 +170,10 @@ pub(super) fn sync_get(vm: &mut Vm, _: &mut Arguments) -> Zval {
 }
 
 pub(super) fn sync_set(vm: &mut Vm, args: &mut Arguments) -> Zval {
-    if let (Some(sync), Some(value)) = (receiver(vm), scalar(vm, args)) {
-        if let Some(_guard) = sync.lock(vm) {
-            sync.state.lock().unwrap().value = Some(value);
-        }
+    if let (Some(sync), Some(value)) = (receiver(vm), scalar(vm, args))
+        && let Some(_guard) = sync.lock(vm)
+    {
+        sync.state.lock().unwrap().value = Some(value);
     }
     Zval::Null
 }

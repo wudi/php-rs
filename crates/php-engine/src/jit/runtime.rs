@@ -1,7 +1,6 @@
 //! VM entry and resume logic for compiled functions and loop regions.
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use smallvec::SmallVec;
 
@@ -69,7 +68,7 @@ impl Vm<'_> {
         let back32 = backedge_ip as u32;
 
         // 1. Lookup or increment hit count in per-OpArray loop cache.
-        let mut compiled: Option<Arc<CompiledLoop>> = None;
+        let mut compiled: Option<Rc<CompiledLoop>> = None;
         let mut should_compile = false;
         let mut oa_fp = 0u64;
         {
@@ -394,14 +393,16 @@ impl Vm<'_> {
             // is copied and aliases retain their original header/flags.
             let mut str_writes: SmallVec<[(usize, ZStr); 4]> = SmallVec::new();
             for (idx, &(php_slot, ty)) in cl.slots.iter().enumerate() {
-                if cl.uses_string_owners && (write_mask & (1u64 << idx)) != 0 && ty == ValTy::Str {
-                    if let Some(value) = super::string_owner::value(buf[idx]) {
-                        if str_writes.len() == str_writes.capacity() {
-                            let _metadata = crate::mem::pause();
-                            str_writes.reserve(1);
-                        }
-                        str_writes.push((php_slot as usize, value));
+                if cl.uses_string_owners
+                    && (write_mask & (1u64 << idx)) != 0
+                    && ty == ValTy::Str
+                    && let Some(value) = super::string_owner::value(buf[idx])
+                {
+                    if str_writes.len() == str_writes.capacity() {
+                        let _metadata = crate::mem::pause();
+                        str_writes.reserve(1);
                     }
+                    str_writes.push((php_slot as usize, value));
                 }
             }
             // A moved live-in owner must also return on exits before its first write.
@@ -508,7 +509,7 @@ impl Vm<'_> {
         }
 
         // 1. Lookup or profile in per-OpArray cache.
-        let mut compiled: Option<Arc<CompiledFunc>> = None;
+        let mut compiled: Option<Rc<CompiledFunc>> = None;
         let mut should_compile = false;
         let mut oa_fp = 0u64;
         {
@@ -793,14 +794,13 @@ impl Vm<'_> {
                     if cf.uses_string_owners
                         && (valid_mask & (1u64 << idx)) != 0
                         && ty == ValTy::Str
+                        && let Some(value) = super::string_owner::value(buf[idx])
                     {
-                        if let Some(value) = super::string_owner::value(buf[idx]) {
-                            if str_writes.len() == str_writes.capacity() {
-                                let _metadata = crate::mem::pause();
-                                str_writes.reserve(1);
-                            }
-                            str_writes.push((php_slot as usize, value));
+                        if str_writes.len() == str_writes.capacity() {
+                            let _metadata = crate::mem::pause();
+                            str_writes.reserve(1);
                         }
+                        str_writes.push((php_slot as usize, value));
                     }
                 }
                 for (idx, &(php_slot, ty)) in cf.slots.iter().enumerate() {
@@ -2489,7 +2489,7 @@ for ($i = 0; $i < 40; $i++) { reload_code_owner($i); }
         let FuncJitState::Compiled(current) = &jit.func else {
             panic!("expected cached entrypoint")
         };
-        assert!(std::sync::Arc::ptr_eq(&compiled, current));
+        assert!(std::rc::Rc::ptr_eq(&compiled, current));
         drop(jit);
         vm.shutdown();
     }

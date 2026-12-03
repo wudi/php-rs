@@ -1444,7 +1444,7 @@ fn fields_to_stat(fields: &[(String, i64)]) -> StatBuf {
 impl StatBuf {
     /// filestat.c: the array is numeric 0..12 interleaved with the named keys,
     /// in the order PHP's `stat` macro emits them.
-    pub(crate) fn to_array(&self) -> ZArray {
+    pub(crate) fn to_array(self) -> ZArray {
         let mut a = ZArray::new();
         let pairs: &[(&str, i64)] = &[
             ("dev", self.dev),
@@ -1575,25 +1575,23 @@ pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
         // phar_stream_stat (stream.c:535): phar_dostat's fields
         StreamData::Phar(p) => {
             let ar = p.archive.borrow();
-            let (mode, size, mtime, ino) = match ar.find(&p.name) {
-                Some(e) => {
-                    let mut mode = (e.flags & super::phar::PHAR_ENT_PERM_MASK) as i64;
-                    mode |= if e.is_dir { 0o040000 } else { 0o100000 };
-                    if !ar.is_writeable {
-                        mode = (mode & 0o555) | (mode & !0o777);
-                    }
-                    (
-                        mode,
-                        if e.is_dir {
-                            0
-                        } else {
-                            e.uncompressed_filesize as i64
-                        },
-                        e.timestamp as i64,
-                        e.inode as i64,
-                    )
+            let (mode, size, mtime, ino) = {
+                let e = ar.find(&p.name)?;
+                let mut mode = (e.flags & super::phar::PHAR_ENT_PERM_MASK) as i64;
+                mode |= if e.is_dir { 0o040000 } else { 0o100000 };
+                if !ar.is_writeable {
+                    mode = (mode & 0o555) | (mode & !0o777);
                 }
-                None => return None,
+                (
+                    mode,
+                    if e.is_dir {
+                        0
+                    } else {
+                        e.uncompressed_filesize as i64
+                    },
+                    e.timestamp as i64,
+                    e.inode as i64,
+                )
             };
             Some(StatBuf {
                 dev: 0xc,
@@ -1964,7 +1962,7 @@ fn mkdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         };
     }
     let recursive = has_arg(args, 2) && crate::vm::ops::truthy(&arg(args, 2));
-    let options = (recursive as i64) * 1 | 8; // PHP_STREAM_MKDIR_RECURSIVE | REPORT_ERRORS
+    let options = (recursive as i64) | 8; // PHP_STREAM_MKDIR_RECURSIVE | REPORT_ERRORS
     if let Some(ok) = user_meta(
         vm,
         &path,
@@ -1978,11 +1976,11 @@ fn mkdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Bool(ok);
     }
     // the ftp wrapper's stream_mkdir (ftp_fopen_wrapper.c:1056)
-    if let Some(scheme) = crate::builtins::streams::path_scheme(&path) {
-        if scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps") {
-            let ctx = Some(super::context::resolve(vm, args, 3, false));
-            return Zval::Bool(super::ftp_wrapper::mkdir(vm, &path, recursive, &ctx));
-        }
+    if let Some(scheme) = crate::builtins::streams::path_scheme(&path)
+        && (scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps"))
+    {
+        let ctx = Some(super::context::resolve(vm, args, 3, false));
+        return Zval::Bool(super::ftp_wrapper::mkdir(vm, &path, recursive, &ctx));
     }
     let full = abs_path(vm, &path);
     let shown = String::from_utf8_lossy(&path);
@@ -2591,6 +2589,7 @@ fn touch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         match std::fs::OpenOptions::new()
             .write(true)
             .create(true)
+            .truncate(false)
             .open(os_path(&full))
         {
             Ok(_) => {
@@ -3409,23 +3408,23 @@ fn opendir(vm: &mut Vm, args: &mut CallArgs, fname: &str) -> Zval {
         return z;
     }
     // the ftp wrapper's dir_opener (ftp_fopen_wrapper.c:701)
-    if let Some(scheme) = crate::builtins::streams::path_scheme(&path) {
-        if scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps") {
-            return match super::ftp_wrapper::read_dir(vm, &path, &ctx) {
-                Ok(names) => {
-                    let z = dir_resource(vm, names);
-                    set_default_dir(&z);
-                    z
-                }
-                Err(text) => {
-                    vm.warn(format!(
-                        "{fname}({}): Failed to open directory: {text}",
-                        String::from_utf8_lossy(&path)
-                    ));
-                    Zval::Bool(false)
-                }
-            };
-        }
+    if let Some(scheme) = crate::builtins::streams::path_scheme(&path)
+        && (scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps"))
+    {
+        return match super::ftp_wrapper::read_dir(vm, &path, &ctx) {
+            Ok(names) => {
+                let z = dir_resource(vm, names);
+                set_default_dir(&z);
+                z
+            }
+            Err(text) => {
+                vm.warn(format!(
+                    "{fname}({}): Failed to open directory: {text}",
+                    String::from_utf8_lossy(&path)
+                ));
+                Zval::Bool(false)
+            }
+        };
     }
     // streams.c:2206: a wrapper without dir_opener logs "not implemented",
     // and the caption joins it; an empty path is rejected before any wrapper
@@ -3800,7 +3799,7 @@ fn flock_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     // PHP_LOCK_SH/EX/UN are 1/2/3 (flock_compat.h:46), unlike the
                     // platform LOCK_* values
                     let act = act_of | if op & 4 != 0 { 4 } else { 0 };
-                    let failed = us.set_locking(vm, act as i64) != 0;
+                    let failed = us.set_locking(vm, act) != 0;
                     return Zval::Bool(!failed);
                 }
                 // every other ops lacks set_option LOCKING: NOTIMPL, a silent false

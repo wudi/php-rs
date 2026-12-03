@@ -68,7 +68,7 @@ fn server_error(vm: &mut Vm, method: &str, reason: &str) {
         vm,
         SoapVersion::V11,
         "Server",
-        &format!("SoapServer::{method}(): {reason}"),
+        format!("SoapServer::{method}(): {reason}"),
     );
     let response = encode_fault(SoapVersion::V11, &fault_value(vm, &fault));
     vm.output_write(response.as_bytes());
@@ -555,14 +555,14 @@ fn send(vm: &mut Vm, object: &ZObj, version: SoapVersion, response: String, faul
 }
 
 fn send_fault(vm: &mut Vm, object: &ZObj, version: SoapVersion, response: String) {
-    if !vm.headers_sent {
-        if !vm.server_request.as_ref().is_some_and(|request| {
+    if !vm.headers_sent
+        && !vm.server_request.as_ref().is_some_and(|request| {
             request.headers.iter().any(|(key, value)| {
                 key.eq_ignore_ascii_case(b"user-agent") && value == b"Shockwave Flash"
             })
-        }) {
-            vm.header_op(b"HTTP/1.1 500 Internal Server Error");
-        }
+        })
+    {
+        vm.header_op(b"HTTP/1.1 500 Internal Server Error");
     }
     send(vm, object, version, response, true);
 }
@@ -1232,7 +1232,7 @@ fn handle_request(vm: &mut Vm, args: &mut CallArgs, object: ZObj) -> Zval {
                     vm,
                     version,
                     "Server",
-                    &format!("Function (\"{method}\") is not a valid method for this service"),
+                    format!("Function (\"{method}\") is not a valid method for this service"),
                 );
                 is_fault = true;
                 encode_fault(version, &fault_value(vm, &fault))

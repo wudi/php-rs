@@ -925,10 +925,10 @@ fn str_replace_impl(vm: &mut Vm, args: &mut CallArgs, ci: bool) -> Zval {
             zs(do_subject(vm, sb, &mut count))
         }
     };
-    if args.len() > 3 {
-        if let Zval::Ref(rf) = &(*args.at(3)) {
-            rf.set(Zval::Long(count));
-        }
+    if args.len() > 3
+        && let Zval::Ref(rf) = &(*args.at(3))
+    {
+        rf.set(Zval::Long(count));
     }
     r
 }
@@ -1170,7 +1170,7 @@ fn hebrev(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 block_end -= 1;
             }
             let mut i = block_end as isize + 1;
-            while i >= block_start as isize + 1 {
+            while i > block_start as isize {
                 heb[target as usize] = st[(i - 1) as usize];
                 target -= 1;
                 i -= 1;
@@ -1800,12 +1800,13 @@ fn htmlspecialchars_decode(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
                     break;
                 }
             }
-            if let Some((cp, used)) = hit {
-                if (cp != 0x22 || flags & 2 != 0) && (cp != 0x27 || flags & 1 != 0) {
-                    out.push(cp as u8);
-                    i += used;
-                    continue;
-                }
+            if let Some((cp, used)) = hit
+                && (cp != 0x22 || flags & 2 != 0)
+                && (cp != 0x27 || flags & 1 != 0)
+            {
+                out.push(cp as u8);
+                i += used;
+                continue;
             }
         }
         out.push(st[i]);
@@ -2475,7 +2476,7 @@ fn strtr(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         if pairs.is_empty() {
             return Zval::Str(st);
         }
-        pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        pairs.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
         // php_strtr_array_ex: smart_str growth checks ZEND_HAS_OOM() per match.
         let mut out = ByteBuffer::new();
         let mut i = 0;
@@ -2843,7 +2844,7 @@ fn bin2hex(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 fn hex2bin(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let st = s(args, 0);
-    if st.len() % 2 != 0 {
+    if !st.len().is_multiple_of(2) {
         vm.warn("hex2bin(): Hexadecimal input string must have an even length");
         return Zval::Bool(false);
     }
@@ -2866,6 +2867,10 @@ fn hex2bin(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 const ADJ_WIDTH: u8 = 1;
 const ADJ_PRECISION: u8 = 2;
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The formatter keeps the PHP formatting operands explicit"
+)]
 fn append_string(
     out: &mut Vec<u8>,
     add: &[u8],
@@ -2909,10 +2914,10 @@ pub fn conv_fp(format: u8, num: f64, precision: usize, dec_point: u8) -> (Vec<u8
     let mut s = Vec::new();
     if format == b'F' {
         let mut f = format!("{:.*}", precision, a).into_bytes();
-        if dec_point != b'.' {
-            if let Some(p) = f.iter_mut().find(|c| **c == b'.') {
-                *p = dec_point;
-            }
+        if dec_point != b'.'
+            && let Some(p) = f.iter_mut().find(|c| **c == b'.')
+        {
+            *p = dec_point;
         }
         s.extend_from_slice(&f);
     } else {
@@ -3475,7 +3480,7 @@ fn number_format_long(num: i64, dec: i64, dp: &[u8], ts: &[u8]) -> Vec<u8> {
     let digits = tmpnum.to_string();
     let ib = digits.as_bytes();
     for (i, c) in ib.iter().enumerate() {
-        if i > 0 && (ib.len() - i) % 3 == 0 {
+        if i > 0 && (ib.len() - i).is_multiple_of(3) {
             out.extend_from_slice(ts);
         }
         out.push(*c);
@@ -3606,15 +3611,15 @@ fn similar_text(_vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let a = s(args, 0);
     let c = s(args, 1);
     let sim = similar_text_impl(&a, &c);
-    if args.len() > 2 {
-        if let Zval::Ref(r) = &(*args.at(2)) {
-            let pct = if a.len() + c.len() == 0 {
-                0.0
-            } else {
-                sim as f64 * 2.0 * 100.0 / (a.len() + c.len()) as f64
-            };
-            r.set(Zval::Double(pct));
-        }
+    if args.len() > 2
+        && let Zval::Ref(r) = &(*args.at(2))
+    {
+        let pct = if a.len() + c.len() == 0 {
+            0.0
+        } else {
+            sim as f64 * 2.0 * 100.0 / (a.len() + c.len()) as f64
+        };
+        r.set(Zval::Double(pct));
     }
     Zval::Long(sim as i64)
 }
@@ -3797,7 +3802,7 @@ fn addcslashes(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             continue;
         }
         out.push(b'\\');
-        if c < 32 || c > 126 {
+        if !(32..=126).contains(&c) {
             match c {
                 b'\n' => out.push(b'n'),
                 b'\t' => out.push(b't'),
@@ -4072,7 +4077,7 @@ pub(crate) fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>, allow_tag_spaces: b
                             }
                         }
                     }
-                    b'l' | b'L' => {
+                    b'l' | b'L'
                         // `<?xml` switches back to HTML state
                         if state == 2
                             && p > 4
@@ -4080,13 +4085,12 @@ pub(crate) fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>, allow_tag_spaces: b
                             && (buf[p - 2] == b'x' || buf[p - 2] == b'X')
                             && buf[p - 3] == b'?'
                             && buf[p - 4] == b'<'
-                        {
+                        => {
                             state = 1;
                             is_xml = true;
                             p += 1;
                             continue 'outer;
                         }
-                    }
                     _ => {}
                 }
                 p += 1;
@@ -4120,7 +4124,7 @@ pub(crate) fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>, allow_tag_spaces: b
                             continue 'outer;
                         }
                     }
-                    b'E' | b'e' => {
+                    b'E' | b'e'
                         // `<!DOCTYPE` exception
                         if p > 6
                             && (buf[p - 1] == b'p' || buf[p - 1] == b'P')
@@ -4129,12 +4133,11 @@ pub(crate) fn strip_tags_ex(st: &[u8], allow: Option<&[u8]>, allow_tag_spaces: b
                             && (buf[p - 4] == b'c' || buf[p - 4] == b'C')
                             && (buf[p - 5] == b'o' || buf[p - 5] == b'O')
                             && (buf[p - 6] == b'd' || buf[p - 6] == b'D')
-                        {
+                        => {
                             state = 1;
                             p += 1;
                             continue 'outer;
                         }
-                    }
                     _ => {}
                 }
                 p += 1;

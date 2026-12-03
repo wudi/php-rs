@@ -48,7 +48,7 @@ fn parse_codes(vm: &mut Vm, format: &[u8], args: &CallArgs) -> Option<Vec<Code>>
             // never uses an argument
             b'x' | b'X' | b'@' => {
                 if arg < 0 {
-                    vm.warn(&format!("pack(): Type {}: '*' ignored", code as char));
+                    vm.warn(format!("pack(): Type {}: '*' ignored", code as char));
                     arg = 1;
                 }
             }
@@ -62,7 +62,7 @@ fn parse_codes(vm: &mut Vm, format: &[u8], args: &CallArgs) -> Option<Vec<Code>>
                     return None;
                 }
                 if arg < 0 {
-                    arg = vm.zval_to_bytes_silent(&(*args.at(current + 1))).len() as i64;
+                    arg = vm.zval_to_bytes_silent(&args.at(current + 1)).len() as i64;
                     if code == b'Z' {
                         arg += 1;
                     }
@@ -95,7 +95,7 @@ fn parse_codes(vm: &mut Vm, format: &[u8], args: &CallArgs) -> Option<Vec<Code>>
         out.push(Code { code, arg });
     }
     if current < num_args {
-        vm.warn(&format!("pack(): {} arguments unused", num_args - current));
+        vm.warn(format!("pack(): {} arguments unused", num_args - current));
     }
     Some(out)
 }
@@ -164,7 +164,7 @@ fn pack(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 let st = str_arg(vm, &mut ai);
                 let mut arg = if n < 0 { st.len() as i64 } else { n };
                 if arg as usize > st.len() {
-                    vm.warn(&format!(
+                    vm.warn(format!(
                         "pack(): Type {}: not enough characters in string",
                         code as char
                     ));
@@ -179,7 +179,7 @@ fn pack(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                         b'A'..=b'F' => ch - b'A' + 10,
                         b'a'..=b'f' => ch - b'a' + 10,
                         _ => {
-                            vm.warn(&format!(
+                            vm.warn(format!(
                                 "pack(): Type {}: illegal hex digit {}",
                                 code as char, ch as char
                             ));
@@ -309,7 +309,7 @@ fn unpack(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 match n {
                     Some(n) if n <= i32::MAX as i64 => repetitions = n,
                     _ => {
-                        vm.warn(&format!("unpack(): Type {}: integer overflow", ty as char));
+                        vm.warn(format!("unpack(): Type {}: integer overflow", ty as char));
                         return Zval::Bool(false);
                     }
                 }
@@ -518,7 +518,7 @@ fn unpack(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 pos_i += size;
                 if pos_i < 0 {
                     if size != -1 {
-                        vm.warn(&format!("unpack(): Type {}: outside of string", ty as char));
+                        vm.warn(format!("unpack(): Type {}: outside of string", ty as char));
                     }
                     pos_i = 0;
                 }
@@ -526,7 +526,7 @@ fn unpack(vm: &mut Vm, args: &mut CallArgs) -> Zval {
                 break;
             } else {
                 let have = input.len() as i64 - pos_i;
-                vm.warn(&format!(
+                vm.warn(format!(
                     "unpack(): Type {}: not enough input values, need {} values but only {} {} provided",
                     ty as char,
                     size,

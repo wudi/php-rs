@@ -91,7 +91,7 @@ fn visit_records(file: &mut File, mut visit: impl FnMut(u128, Record)) -> io::Re
         let table = &mut table[..count * TABLE_ENTRY];
         file.read_exact(table)?;
         let payload_start = offset + (FRAME_HEADER + table.len()) as u64;
-        let entries = table.chunks_exact(TABLE_ENTRY).map(|bytes| {
+        let entries = table.as_chunks::<TABLE_ENTRY>().0.iter().map(|bytes| {
             let key = u128::from_le_bytes(bytes[..16].try_into().unwrap());
             let length = u32::from_le_bytes(bytes[16..].try_into().unwrap()) as usize;
             (key, length)
@@ -281,7 +281,7 @@ fn write_frame_table(
     let count = lengths.len();
     table[..4].copy_from_slice(&(count as u32).to_le_bytes());
     table[4..8].copy_from_slice(&(frame as u32).to_le_bytes());
-    for ((key, len), entry) in lengths.zip(table[FRAME_HEADER..].chunks_exact_mut(TABLE_ENTRY)) {
+    for ((key, len), entry) in lengths.zip(table[FRAME_HEADER..].as_chunks_mut::<TABLE_ENTRY>().0) {
         entry[..16].copy_from_slice(&key.to_le_bytes());
         entry[16..].copy_from_slice(&(len as u32).to_le_bytes());
     }

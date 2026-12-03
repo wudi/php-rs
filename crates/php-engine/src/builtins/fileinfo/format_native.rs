@@ -146,22 +146,6 @@ pub(super) fn error_text(errno: c_int) -> Vec<u8> {
     bytes
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    #[allow(unsafe_code)]
-    fn owned_error_text_matches_native_error_bytes() {
-        let _locale = super::super::super::locale::locale_lock();
-        for errno in [0, libc::ENOENT, libc::EINVAL, -1, i32::MAX] {
-            // Only this comparison reads strerror's foreign, immediately copied buffer.
-            let expected = unsafe { std::ffi::CStr::from_ptr(libc::strerror(errno)) }
-                .to_bytes()
-                .to_vec();
-            assert_eq!(super::error_text(errno), expected, "errno {errno}");
-        }
-    }
-}
-
 #[allow(unsafe_code)]
 pub(super) fn is_lower(byte: u8) -> bool {
     unsafe { libc::islower(byte.into()) != 0 }
@@ -182,4 +166,20 @@ pub(super) fn to_upper(byte: u8) -> c_int {
 #[allow(unsafe_code)]
 pub(super) fn compare_guid(left: &[u8; 16], right: &[u8; 16]) -> c_int {
     unsafe { libc::memcmp(left.as_ptr().cast(), right.as_ptr().cast(), 16) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[allow(unsafe_code)]
+    fn owned_error_text_matches_native_error_bytes() {
+        let _locale = super::super::super::locale::locale_lock();
+        for errno in [0, libc::ENOENT, libc::EINVAL, -1, i32::MAX] {
+            // Only this comparison reads strerror's foreign, immediately copied buffer.
+            let expected = unsafe { std::ffi::CStr::from_ptr(libc::strerror(errno)) }
+                .to_bytes()
+                .to_vec();
+            assert_eq!(super::error_text(errno), expected, "errno {errno}");
+        }
+    }
 }

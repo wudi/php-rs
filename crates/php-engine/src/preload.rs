@@ -74,8 +74,10 @@ mod ownership_tests {
         let mut vm = Vm::new();
         let function = FuncRef::new((*vm.dummy_func()).clone());
         let weak = function.downgrade();
-        let mut ops = OpArray::default();
-        ops.fn_cache = vec![RefCell::new(Some(function.clone()))];
+        let mut ops = OpArray {
+            fn_cache: vec![RefCell::new(Some(function.clone()))],
+            ..OpArray::default()
+        };
         ops.fn_cache_dirty.set(true);
         ops.ops.push(Op::new(
             Opcode::InitMethodCall,
@@ -147,6 +149,10 @@ pub struct PreloadStats {
     pub last_hydrate_us: u64,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The preload snapshot stores class data directly in its class list"
+)]
 enum PreloadClassItem {
     /// A builtin class lazily linked into the class arena during preload.
     Builtin { expected_id: ClassId, lcname: ZStr },
@@ -478,10 +484,10 @@ impl Vm<'_> {
             let mut saved_lit_defaults = Vec::new();
             let mut has_hook_statics = false;
             for prop in ce.props.values() {
-                if prop.ce == ce.id {
-                    if let Some(expr @ CExpr::Lit(_)) = &*prop.default.borrow() {
-                        saved_lit_defaults.push((prop.clone(), expr.clone()));
-                    }
+                if prop.ce == ce.id
+                    && let Some(expr @ CExpr::Lit(_)) = &*prop.default.borrow()
+                {
+                    saved_lit_defaults.push((prop.clone(), expr.clone()));
                 }
                 for hook in prop.hooks.iter().flatten() {
                     if func_has_statics(hook) {
@@ -716,10 +722,11 @@ impl Vm<'_> {
         // Capture pure-immutable user constants added during preload.
         let mut constants = Vec::new();
         for key in self.constant_order.iter().skip(baseline.base_const_order) {
-            if let Some(c) = self.constants.get(key) {
-                if !c.internal && is_pure_immutable(&c.value) {
-                    constants.push((key.clone(), c.clone()));
-                }
+            if let Some(c) = self.constants.get(key)
+                && !c.internal
+                && is_pure_immutable(&c.value)
+            {
+                constants.push((key.clone(), c.clone()));
             }
         }
 
@@ -913,10 +920,8 @@ impl Vm<'_> {
                     let needs_hook_remap = prop.hooks.iter().flatten().any(|h| func_has_statics(h));
                     let entry = if needs_hook_remap {
                         let mut p = (**prop).clone();
-                        for h in &mut p.hooks {
-                            if let Some(f) = h {
-                                *f = hydrate_func(f, &mut func_remap);
-                            }
+                        for f in p.hooks.iter_mut().flatten() {
+                            *f = hydrate_func(f, &mut func_remap);
                         }
                         let rc = PropInfoRef::new(p);
                         prop_remap.insert(prop.as_ptr(), rc.clone());

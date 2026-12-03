@@ -371,10 +371,10 @@ unsafe fn prepare(d: abi::Module) -> Result<&'static NativeModule, LoadError> {
         if item.access & 4 != 0 {
             access = access.union(IniAccess::SYSTEM);
         }
-        if let Some(modify) = item.modify {
-            if ini.insert(name, modify).is_some() {
-                return Err(invalid("duplicate native INI callback"));
-            }
+        if let Some(modify) = item.modify
+            && ini.insert(name, modify).is_some()
+        {
+            return Err(invalid("duplicate native INI callback"));
         }
         ini_definitions.push(IniDefinition {
             name,

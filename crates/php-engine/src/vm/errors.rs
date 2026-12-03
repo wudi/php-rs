@@ -236,7 +236,7 @@ impl Vm<'_> {
             linked.extend_from_slice(msg);
             m = linked;
         }
-        self.error(level, String::from_utf8_lossy(&m).into_owned());
+        self.error(level, String::from_utf8_lossy(&m));
     }
 
     pub fn error_at(&mut self, level: i64, msg: &str, file: ZStr, line: u32) {
@@ -278,14 +278,14 @@ impl Vm<'_> {
         }
         // EH_THROW (main.c:1368): only warnings become exceptions, and only
         // when nothing is pending. Fatal errors are still reported.
-        if let Some(class) = self.error_throw {
-            if level & (E::WARNING | E::CORE_WARNING | E::COMPILE_WARNING | E::USER_WARNING) != 0 {
-                if self.exception.is_none() {
-                    let o = self.new_exception(class, msg, 0);
-                    self.throw(o);
-                }
-                return;
+        if let Some(class) = self.error_throw
+            && level & (E::WARNING | E::CORE_WARNING | E::COMPILE_WARNING | E::USER_WARNING) != 0
+        {
+            if self.exception.is_none() {
+                let o = self.new_exception(class, msg, 0);
+                self.throw(o);
             }
+            return;
         }
         let is_fatal = level & E::FATAL != 0;
         // a pending exception is reported first on fatal errors
@@ -385,11 +385,11 @@ impl Vm<'_> {
             m.extend_from_slice(b" in ");
             m.extend_from_slice(file);
             m.extend_from_slice(format!(" on line {line}").as_bytes());
-            if let Some(bt) = &backtrace {
-                if !bt.is_empty() {
-                    m.extend_from_slice(b"\nStack trace:\n");
-                    m.extend_from_slice(bt.as_bytes());
-                }
+            if let Some(bt) = &backtrace
+                && !bt.is_empty()
+            {
+                m.extend_from_slice(b"\nStack trace:\n");
+                m.extend_from_slice(bt.as_bytes());
             }
             self.log_err(&m);
         }
@@ -489,12 +489,12 @@ impl Vm<'_> {
                 let _ = f.write_all(&line);
             }
             _ => {
-                if self.sapi_name == "fpm-fcgi" {
-                    if let Some(pipe) = &self.fpm_pipe {
-                        // `sapi_cgi_log_fastcgi`: the first message of the
-                        // request is raw; later ones are joined with "; ".
-                        crate::builtins::errfuncs::fpm_pipe_external_joined(pipe, msg);
-                    }
+                if self.sapi_name == "fpm-fcgi"
+                    && let Some(pipe) = &self.fpm_pipe
+                {
+                    // `sapi_cgi_log_fastcgi`: the first message of the
+                    // request is raw; later ones are joined with "; ".
+                    crate::builtins::errfuncs::fpm_pipe_external_joined(pipe, msg);
                 }
                 let mut line = msg.to_vec();
                 line.push(b'\n');
@@ -555,10 +555,10 @@ impl Vm<'_> {
 
     /// Throw an exception object (`zend_throw_exception_internal`).
     pub fn throw(&mut self, ex: ZObj) {
-        if let Some(prev) = self.exception.take() {
-            if !ZObj::ptr_eq(&prev, &ex) {
-                set_previous(&ex, &prev);
-            }
+        if let Some(prev) = self.exception.take()
+            && !ZObj::ptr_eq(&prev, &ex)
+        {
+            set_previous(&ex, &prev);
         }
         self.exception = Some(ex);
     }
@@ -1037,11 +1037,11 @@ impl Vm<'_> {
         // Extra named params live outside ZEND_CALL_NUM_ARGS; only a
         // debug trace shows them, and only for a variadic function.
         let f = &self.frames[idx];
-        if f.func.is_variadic() {
-            if let Some(named) = &f.named_extra {
-                for (k, v) in named.iter() {
-                    a.set(k.clone(), v.deref());
-                }
+        if f.func.is_variadic()
+            && let Some(named) = &f.named_extra
+        {
+            for (k, v) in named.iter() {
+                a.set(k.clone(), v.deref());
             }
         }
         a
@@ -1390,8 +1390,8 @@ fn build_trace_string(vm: &mut Vm, s: &mut Vec<u8>, fr: &ArrayHandle, num: usize
         None => s.extend_from_slice(b"[internal function]: "),
     }
     for k in [&b"class"[..], b"type", b"function"] {
-        match fr.get_str(k) {
-            Some(v) => match v.deref() {
+        if let Some(v) = fr.get_str(k) {
+            match v.deref() {
                 // TRACE_APPEND_KEY: smart_str_appends (%s) stops at a NUL,
                 // which is how "class@anonymous\0file:line$0" is displayed
                 Zval::Str(st) => s.extend_from_slice(st.c_str().as_bytes()),
@@ -1404,8 +1404,7 @@ fn build_trace_string(vm: &mut Vm, s: &mut Vec<u8>, fr: &ArrayHandle, num: usize
                     vm.warn(msg);
                     s.extend_from_slice(b"[unknown]");
                 }
-            },
-            None => {}
+            }
         }
     }
     s.push(b'(');

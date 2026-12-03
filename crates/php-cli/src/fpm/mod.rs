@@ -644,14 +644,7 @@ fn run(cfg: conf::Config, args: Args, log: Arc<Log>) -> i32 {
         match Listener::bind(&listen, pc.listen_backlog) {
             Ok(l) => pools.push(Arc::new(make_pool(pc.clone(), Arc::new(l), &log, &args))),
             Err(msg) => {
-                // `fpm_sockets_init_main`'s own errors already carry their
-                // wording ("invalid port value '...'"), the bind ones are
-                // lower-case as zlog prints them
-                if msg.starts_with("unable to bind") {
-                    log.error(&msg);
-                } else {
-                    log.error(&msg);
-                }
+                log.error(&msg);
                 log.error("FPM initialization failed");
                 if let Some(fd) = config_pipe {
                     ack_daemon_parent(fd, false);

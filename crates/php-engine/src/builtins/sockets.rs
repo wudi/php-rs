@@ -496,7 +496,7 @@ pub(crate) fn resolve_cafile(vm: &mut Vm, o: &mut net::TlsOptions) -> bool {
                 .map(|b| parse_pem_certs(&b).1 > 0)
                 .unwrap_or(false);
         if !names_ok {
-            vm.warn("SSL: failed loading CA names from cafile".to_string());
+            vm.warn("SSL: failed loading CA names from cafile");
             return false;
         }
     }
@@ -519,7 +519,7 @@ pub(crate) fn resolve_cafile(vm: &mut Vm, o: &mut net::TlsOptions) -> bool {
             false
         }
         CaStream::Remote => {
-            vm.warn("remote cafile streams are disabled for security purposes".to_string());
+            vm.warn("remote cafile streams are disabled for security purposes");
             false
         }
         CaStream::Empty => {
@@ -559,7 +559,7 @@ fn resolve_sni_certs(vm: &mut Vm, ctx: &Option<Zval>, o: &mut net::TlsOptions) -
         ));
         return false;
     };
-    if a.len() == 0 {
+    if a.is_empty() {
         vm.warn(format!(
             "{fname}(): SNI_server_certs host cert array must not be empty"
         ));
@@ -630,8 +630,14 @@ fn resolve_sni_certs(vm: &mut Vm, ctx: &Option<Zval>, o: &mut net::TlsOptions) -
     true
 }
 
+type ConnectedSocket = (Sock, Option<Vec<u8>>, Option<Vec<Vec<u8>>>);
+
 /// `ssl://` handshakes as part of CONNECT (xp_ssl.c `enable_on_connect`); the
 /// warnings match `php_openssl_enable_crypto`'s caller (xp_ssl.c:1640).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep the socket, endpoint and TLS verification parameters explicit"
+)]
 fn tls_connect(
     vm: &mut Vm,
     sock: Sock,
@@ -641,15 +647,15 @@ fn tls_connect(
     timeout: Option<std::time::Duration>,
     shown: &str,
     fname: &str,
-) -> Result<(Sock, Option<Vec<u8>>, Option<Vec<Vec<u8>>>), ()> {
+) -> Result<ConnectedSocket, ()> {
     #[cfg(not(feature = "ext-openssl"))]
     {
         let _ = (vm, host, ctx, timeout, shown, fname);
-        return if matches!(tls, Tls::Plain) {
+        if matches!(tls, Tls::Plain) {
             Ok((sock, None, None))
         } else {
             Err(())
-        };
+        }
     }
     #[cfg(feature = "ext-openssl")]
     {
@@ -939,12 +945,11 @@ fn wildcard_match(subject: &str, pattern: &str) -> bool {
     }
     let subject = subject.strip_suffix('.').unwrap_or(&subject);
     let (subject, pattern) = (subject.to_string(), pattern);
-    if pattern.starts_with('*') {
+    if let Some(suffix) = pattern.strip_prefix('*') {
         let prefix_len = pattern.find('.').map(|i| i + 1).unwrap_or(pattern.len());
         if prefix_len == 0 || pattern.len() - 1 < prefix_len {
             return false;
         }
-        let suffix = &pattern[1..];
         if subject.len() < suffix.len() {
             return false;
         }
@@ -971,15 +976,15 @@ fn tls_accept(
     tls: &Tls,
     ctx: &Option<Zval>,
     timeout: Option<std::time::Duration>,
-) -> Result<(Sock, Option<Vec<u8>>, Option<Vec<Vec<u8>>>), ()> {
+) -> Result<ConnectedSocket, ()> {
     #[cfg(not(feature = "ext-openssl"))]
     {
         let _ = (vm, ctx, timeout);
-        return if matches!(tls, Tls::Plain) {
+        if matches!(tls, Tls::Plain) {
             Ok((sock, None, None))
         } else {
             Err(())
-        };
+        }
     }
     #[cfg(feature = "ext-openssl")]
     {
@@ -1814,7 +1819,7 @@ fn stream_socket_enable_crypto(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     #[cfg(not(feature = "ext-openssl"))]
     {
         let _ = (enable, kind_arg, s);
-        return Zval::Bool(false);
+        Zval::Bool(false)
     }
     #[cfg(feature = "ext-openssl")]
     {

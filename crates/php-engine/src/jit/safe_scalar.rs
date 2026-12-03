@@ -700,6 +700,10 @@ struct InlineCall {
     preparation: Vec<Step>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The code and method variants share the inline call allocation"
+)]
 enum InlineBody {
     Function {
         code: Function,

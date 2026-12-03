@@ -753,7 +753,7 @@ impl ZArray {
             .splice_cursor_map(offset, length, repl, ret_used)
     }
 
-    pub fn split_at_bucket(&self, position: usize) -> (Vec<(Key, Zval)>, Vec<(Key, Zval)>) {
+    pub fn split_at_bucket(&self, position: usize) -> crate::array::BucketSplit {
         self.body.borrow().split_at_bucket(position)
     }
 

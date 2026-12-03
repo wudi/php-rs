@@ -180,9 +180,8 @@ pub fn write_property(vm: &mut Vm, o: &ZObj, name: &ZStr, v: &Zval) -> Option<Op
     if let Some(info) = o.ce().props.get(name)
         && let Some(ty) = &info.ty
     {
-        return Some(vm.coerce_prop_value(info, ty, v.clone()).map(|value| {
-            super::write_dom_property(vm, o, h, &value);
-            value
+        return Some(vm.coerce_prop_value(info, ty, v.clone()).inspect(|value| {
+            super::write_dom_property(vm, o, h, value);
         }));
     }
     super::write_dom_property(vm, o, h, v);

@@ -987,11 +987,11 @@ pub(crate) fn atoi(s: &[u8]) -> i32 {
         i += 1;
     }
     let mut neg = false;
-    if let Some(&c) = s.get(i) {
-        if c == b'-' || c == b'+' {
-            neg = c == b'-';
-            i += 1;
-        }
+    if let Some(&c) = s.get(i)
+        && (c == b'-' || c == b'+')
+    {
+        neg = c == b'-';
+        i += 1;
     }
     let mut v: i32 = 0;
     while i < s.len() && s[i].is_ascii_digit() {
@@ -1279,13 +1279,10 @@ impl<'a, 'b, 'stack> Parser<'a, 'b, 'stack> {
         };
         let mut fallback = None;
         let mut had_fallback = false;
-        match self.peek()? {
-            Tok::Fallback => {
-                self.next_tok()?;
-                had_fallback = true;
-                fallback = Some(self.fallback()?);
-            }
-            _ => {}
+        if self.peek()? == &Tok::Fallback {
+            self.next_tok()?;
+            had_fallback = true;
+            fallback = Some(self.fallback()?);
         }
         match self.next_tok()? {
             Tok::Char(b'}') => {}
@@ -1313,11 +1310,8 @@ impl<'a, 'b, 'stack> Parser<'a, 'b, 'stack> {
     /// `~`, `!` bind tighter.
     fn expr(&mut self, _min: u8) -> Result<V, String> {
         let mut lhs = self.unary()?;
-        loop {
-            let op = match self.peek()? {
-                Tok::Char(c @ (b'|' | b'&' | b'^')) => *c,
-                _ => break,
-            };
+        while let Tok::Char(c @ (b'|' | b'&' | b'^')) = self.peek()? {
+            let op = *c;
             self.next_tok()?;
             let rhs = self.unary()?;
             lhs = do_op(op, &lhs, Some(&rhs), self.mode);
@@ -1387,17 +1381,12 @@ impl<'a, 'b, 'stack> Parser<'a, 'b, 'stack> {
     /// A PATH/HOST header whose key survives the same trim as `php_ini.c`.
     /// A later non-special header does not restore the global hash.
     fn note_sapi_section(&mut self, name: &[u8]) {
-        let prefix = if name.len() >= 4 && name[..4].eq_ignore_ascii_case(b"PATH") {
-            Some(4)
-        } else if name.len() >= 4 && name[..4].eq_ignore_ascii_case(b"HOST") {
-            Some(4)
-        } else {
-            None
-        };
-        let Some(prefix) = prefix else {
+        let Some((prefix, mut key)) = name.split_at_checked(4) else {
             return;
         };
-        let mut key = &name[prefix..];
+        if !prefix.eq_ignore_ascii_case(b"PATH") && !prefix.eq_ignore_ascii_case(b"HOST") {
+            return;
+        }
         while key.last().is_some_and(|&c| c == b'/' || c == b'\\') {
             key = &key[..key.len() - 1];
         }
@@ -1418,10 +1407,10 @@ impl<'a, 'b, 'stack> Parser<'a, 'b, 'stack> {
             return;
         }
         let val = self.zval(v);
-        if name.eq_ignore_ascii_case(b"extension") {
-            if let (Some(extensions), Zval::Str(value)) = (&mut self.extensions, &val) {
-                extensions.push(value.as_bytes().to_vec());
-            }
+        if name.eq_ignore_ascii_case(b"extension")
+            && let (Some(extensions), Zval::Str(value)) = (&mut self.extensions, &val)
+        {
+            extensions.push(value.as_bytes().to_vec());
         }
         self.with_active(|a| a.set(Key::from_bytes(&name), val));
     }

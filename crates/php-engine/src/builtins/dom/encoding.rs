@@ -30,7 +30,7 @@ impl Encoding {
         self.convert(bytes, ffi::xmlCharEncInFunc)
     }
 
-    pub(crate) fn from_utf8(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn encode_utf8(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         self.convert(bytes, ffi::xmlCharEncOutFunc)
     }
 

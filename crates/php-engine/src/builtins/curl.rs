@@ -1578,8 +1578,7 @@ fn inner_ptr(e: &mut Easy2<CurlData>) -> *mut EasyInner {
 /// with. The fresh handle's callbacks point into its own memory, so cleaning it
 /// up now would free that memory while the duplicate still references it; the
 /// duplicate's own callbacks are reinstalled afterwards.
-fn adopt_dup(easy: Box<Easy2<CurlData>>, dup: *mut curl_sys::CURL) -> Easy2<CurlData> {
-    let mut easy = *easy;
+fn adopt_dup(mut easy: Easy2<CurlData>, dup: *mut curl_sys::CURL) -> Easy2<CurlData> {
     let old = std::mem::replace(&mut unsafe { &mut *inner_ptr(&mut easy) }.handle, dup);
     unsafe { curl_sys::curl_easy_cleanup(old) };
     easy.get_mut().raw = dup;
@@ -1687,7 +1686,7 @@ fn copy_into(vm: &mut Vm, src: &ZObj, dst: &ZObj) {
         unsafe { curl_sys::curl_easy_cleanup(dup) };
         return;
     };
-    *dst.extra.borrow_mut() = Extra::Native(Box::new(adopt_dup(easy, dup)));
+    *dst.extra.borrow_mut() = Extra::Native(Box::new(adopt_dup(*easy, dup)));
     copy_handlers(vm, src, dst);
 }
 
@@ -2162,7 +2161,7 @@ extern "C" fn ssh_hostkey_cb(
     let bytes = if key.is_null() {
         Vec::new()
     } else {
-        unsafe { std::slice::from_raw_parts(key as *const u8, keylen) }.to_vec()
+        unsafe { std::slice::from_raw_parts(key.cast::<u8>(), keylen) }.to_vec()
     };
     let ret = vm.call_value(
         &cb,
@@ -2828,7 +2827,7 @@ extern "C" fn server_push(
     let Some(fresh) = detach_easy(&obj) else {
         return DENY;
     };
-    let mut easy = Box::new(adopt_dup(Box::new(fresh), pushed));
+    let mut easy = Box::new(adopt_dup(fresh, pushed));
     register_detached(&obj, &mut easy);
     copy_handlers(vm, &parent, &obj);
     let mut values = ZArray::new();
@@ -2963,7 +2962,7 @@ fn curl_multi_select(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     })
     .unwrap_or(curl_sys::CURLM_OK);
     if code != curl_sys::CURLM_OK {
-        with_multi(&m, |d| d.errno = code as i32);
+        with_multi(&m, |d| d.errno = code);
         return Zval::Long(-1);
     }
     Zval::Long(numfds as i64)
@@ -3094,7 +3093,7 @@ fn curl_multi_setopt(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         curl_sys::curl_multi_setopt(d.multi, option as curl_sys::CURLMoption, l as c_long)
     })
     .unwrap_or(curl_sys::CURLM_OK);
-    with_multi(&m, |d| d.errno = code as i32);
+    with_multi(&m, |d| d.errno = code);
     Zval::Bool(code == curl_sys::CURLM_OK)
 }
 
@@ -3256,7 +3255,7 @@ fn curl_share_init_persistent(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             }
         };
         match l {
-            3 | 4 | 5 | 6 => {}
+            3..=6 => {}
             2 => {
                 vm.arg_value_error(
                     1,

@@ -328,9 +328,9 @@ fn process_tz(vm: &mut Vm, v: &Zval, outside: Option<&ZObj>) -> Option<Vec<u8>> 
             } else if ob.ce().is_subclass_of_name(b"datetimezone") {
                 (datetimezone_id(vm, &ob, outside)?, true)
             } else {
-                match vm.object_to_string(&ob) {
-                    Some(s) => (s.to_vec(), false),
-                    None => return None,
+                {
+                    let s = vm.object_to_string(&ob)?;
+                    (s.to_vec(), false)
                 }
             }
         }
@@ -890,10 +890,7 @@ fn set_time(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut status: i32 = U_ZERO_ERROR;
     unsafe { icu::ucal_setMillis(cal, t, &mut status) };
     set_obj(&o, status, None);
-    if !check(vm, &o, "Call to underlying method failed") {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(check(vm, &o, "Call to underlying method failed"))
 }
 
 fn get_time_zone(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -1100,10 +1097,7 @@ fn add(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut status: i32 = U_ZERO_ERROR;
     unsafe { icu::ucal_add(cal, field as i32, amount, &mut status) };
     set_obj(&o, status, None);
-    if !check(vm, &o, "Call to underlying method failed") {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(check(vm, &o, "Call to underlying method failed"))
 }
 
 fn roll(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -1134,10 +1128,7 @@ fn roll(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut status: i32 = U_ZERO_ERROR;
     unsafe { icu::ucal_roll(cal, field as i32, value, &mut status) };
     set_obj(&o, status, None);
-    if !check(vm, &o, "Error calling ICU Calendar::roll") {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(check(vm, &o, "Error calling ICU Calendar::roll"))
 }
 
 fn clear(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -1636,10 +1627,7 @@ fn set_gregorian_change(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut status: i32 = U_ZERO_ERROR;
     unsafe { icu::ucal_setGregorianChange(cal, date, &mut status) };
     set_obj(&o, status, None);
-    if !check(vm, &o, "error calling ICU method") {
-        return Zval::Bool(false);
-    }
-    Zval::Bool(true)
+    Zval::Bool(check(vm, &o, "error calling ICU method"))
 }
 
 fn get_gregorian_change(vm: &mut Vm, a: &mut CallArgs) -> Zval {

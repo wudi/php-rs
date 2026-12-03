@@ -319,6 +319,10 @@ fn assign_op_str(op: BinOp) -> &'static str {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Template export needs both operands, destinations and control-flow context"
+)]
 fn binary(
     s: &mut Vec<u8>,
     a: &Expr,
@@ -1269,12 +1273,12 @@ fn ex(s: &mut Vec<u8>, e: &Expr, prio: i32, ind: usize) {
                 push(s, "readonly ");
             }
             push(s, "class");
-            if let Some(a) = a.as_deref() {
-                if !a.is_empty() {
-                    s.push(b'(');
-                    args(s, a, ind);
-                    s.push(b')');
-                }
+            if let Some(a) = a.as_deref()
+                && !a.is_empty()
+            {
+                s.push(b'(');
+                args(s, a, ind);
+                s.push(b')');
             }
             class_decl(s, c, ind, true);
         }

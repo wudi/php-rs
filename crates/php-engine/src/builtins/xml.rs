@@ -435,9 +435,7 @@ unsafe fn call_handler(vm: &mut Vm, d: &XmlData, h: &Handler, args: Vec<Zval>) -
     match h {
         Handler::Callable(v) => vm.call_value(v, args),
         Handler::Method(name) => {
-            let Some(o) = d.object.clone() else {
-                return None;
-            };
+            let o = d.object.clone()?;
             let lc = name.to_ascii_lowercase();
             vm.call_method_by_name(&Zval::Obj(o), lc.as_bytes(), args)
         }
@@ -1392,7 +1390,7 @@ fn xml_error_string(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     if p.is_null() {
         return Zval::Null;
     }
-    Zval::Str(ZStr::from_slice(unsafe { cstr_bytes(p as *const u8) }))
+    Zval::Str(ZStr::from_slice(unsafe { cstr_bytes(p.cast::<u8>()) }))
 }
 
 fn xml_get_current_line_number(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -1416,7 +1414,7 @@ fn xml_get_current_byte_index(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let n = with_data(&obj, |d| unsafe { XML_GetCurrentByteIndex(d.parser) }).unwrap_or(0);
-    Zval::Long(n as i64)
+    Zval::Long(n)
 }
 
 fn xml_parser_free(vm: &mut Vm, a: &mut CallArgs) -> Zval {
@@ -1602,13 +1600,13 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
 pub fn register(vm: &mut Vm) {
     let dotted = unsafe {
         let p = php_xml_shim_libxml_dotted_version();
-        ZStr::from_slice(cstr_bytes(p as *const u8))
+        ZStr::from_slice(cstr_bytes(p.cast::<u8>()))
     };
     let version = unsafe { php_xml_shim_libxml_version() };
     // xmlParserVersion: a string, unlike LIBXML_VERSION
     let loaded = unsafe {
         let p = php_xml_shim_libxml_loaded_version();
-        ZStr::from_slice(cstr_bytes(p as *const u8))
+        ZStr::from_slice(cstr_bytes(p.cast::<u8>()))
     };
     vm.define_constant(
         ZStr::from("LIBXML_VERSION"),
