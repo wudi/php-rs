@@ -513,6 +513,19 @@ fn build_pdo_mysql() {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=PHPRS_BUILD_IDENTITY");
+    let identity = std::env::var_os("PHPRS_BUILD_IDENTITY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("src/builtins/build_identity.rs"));
+    println!("cargo:rerun-if-changed={}", identity.display());
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    fs::copy(&identity, out.join("build_identity.rs")).unwrap_or_else(|err| {
+        panic!(
+            "could not copy build identity {}: {err}",
+            identity.display()
+        )
+    });
+
     println!("cargo:rerun-if-changed=shim/ffi_call.c");
     cc::Build::new()
         .file("shim/ffi_call.c")

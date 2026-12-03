@@ -9,8 +9,8 @@ permissions:
 
 jobs:
   check:
-    # php-ls and its front-end dependencies build anywhere. The engine links
-    # macOS-only native libraries, so the workspace-wide gates run locally.
+    # The language server and frontend crates build without the engine.
+    # See docs/linux-testing.md for the interpreter test container.
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: -Dwarnings

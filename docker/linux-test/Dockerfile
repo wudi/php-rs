@@ -3,7 +3,7 @@
 #
 #   docker build -t php-rs-linux-builder docker/linux-test
 #   docker run -d --name php-rs-linux \
-#     -v "$PWD:/src" -v "$HOME/Sourcecode/php-src:/php-src" \
+#     -v "$PWD:/src" -v "/path/to/php-src:/php-src" \
 #     -v php-rs-linux-target:/build/target \
 #     -w /src php-rs-linux-builder sleep infinity
 #

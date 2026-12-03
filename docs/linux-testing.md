@@ -1,9 +1,8 @@
 # Testing on Linux (Docker)
 
-The workspace build links macOS dylibs, so `cargo build`, `cargo test` and the
-differential suites run locally on macOS only. Linux behavior — `#[cfg]`d code
-paths such as the socket backend — is checked in a Debian container that binds
-the repo at `/src` and a php-src checkout at `/php-src`.
+The default interpreter build is developed on Apple Silicon macOS. To exercise
+Linux paths such as the socket backend, use the Debian test container with the
+repo mounted at `/src` and a php-src checkout mounted at `/php-src`.
 
 Everything needed is in [`docker/linux-test`](../docker/linux-test):
 `Dockerfile` (builder), `reference.Dockerfile` (a Linux reference PHP built from
@@ -30,9 +29,10 @@ The reference build runs with the real `cc`; only that build step overrides the
 ## Start the container
 
 ```bash
+PHP_SRC=/path/to/php-src
 docker run -d --name php-rs-linux \
   -v "$PWD:/src" \
-  -v "$HOME/Sourcecode/php-src:/php-src" \
+  -v "$PHP_SRC:/php-src" \
   -v php-rs-linux-target:/build/target \
   -w /src php-rs-linux-ref sleep infinity
 ```
@@ -49,12 +49,12 @@ Two tables are committed because the values are C header values, not PHP ones:
 constants at all.
 
 - `crates/php-engine/src/builtins/stub_consts.rs` — macOS, from
-  `/opt/homebrew/bin/php`.
+  the pinned reference CLI.
 - `crates/php-engine/src/builtins/stub_consts_linux.rs` — Linux, from the
   reference image. `builtins/mod.rs` selects it for `target_os = "linux"`.
 
-Regenerate the Linux table in the reference image; the output must reproduce
-the committed file byte for byte:
+Generate the Linux table in the reference image. Review any differences in
+enabled modules and native library versions before updating the table:
 
 ```bash
 docker run --rm -v "$PWD:/src" -w /src php-rs-linux-ref \
@@ -96,18 +96,6 @@ DOM must precede its Lexbor dependency: the default-provider engine unit-test
 binary otherwise has unresolved CSS/HTML symbols on ELF linkers, even though
 the same source links with macOS's archive resolution. Both libraries use the
 vendored source; fixing their order requires no replacement symbols.
-
-## Baseline (2026-11-24)
-
-| suite | macOS | Linux |
-|---|---|---|
-| `ext/sockets` (119 tests) | 72 passed / 47 skipped / 0 failed | 92 passed / 27 skipped / 0 failed |
-
-The extra Linux passes are Linux-only tests and options (AF_PACKET, ICMP,
-UDP_SEGMENT, RFC 3678 multicast, SO_MEMINFO, TCP_CONGESTION). The remaining
-skips are Windows/BSD-only tests, online tests, root guards, FreeBSD-only
-options (`SO_ACCEPTFILTER`, `TCP_FUNCTION_BLK`, `SOL_FILTER`) and
-`mcast_ipv6_recv*` in a container without an IPv6 multicast route.
 
 ## What the shims are for
 

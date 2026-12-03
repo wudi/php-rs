@@ -145,13 +145,9 @@ pub mod stub_consts;
 #[cfg(target_os = "linux")]
 #[path = "stub_consts_linux.rs"]
 pub mod stub_consts;
-// The reference build's identity, generated per platform by
-// scripts/gen_build_identity.php. phpinfo() and the path constants read it.
-#[cfg(not(target_os = "linux"))]
-pub mod build_identity;
-#[cfg(target_os = "linux")]
-#[path = "build_identity_linux.rs"]
-pub mod build_identity;
+pub mod build_identity {
+    include!(concat!(env!("OUT_DIR"), "/build_identity.rs"));
+}
 #[cfg(feature = "ext-parallel")]
 pub(crate) mod parallel;
 pub mod stubs;

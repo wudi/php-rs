@@ -9,13 +9,21 @@ be rejected by both.
 """
 import os, pathlib, re, subprocess, sys, tempfile
 
-args = sys.argv[1:]
-src_root = pathlib.Path(args[0] if args else "/Users/eagle/Sourcecode/php-src")
-ref_php = args[1] if len(args) > 1 else "/opt/homebrew/bin/php"
 root = pathlib.Path(__file__).resolve().parent.parent
-ours = root / "target" / "release" / "php-rs"
+sys.path.insert(0, str(root / "scripts"))
+import phpt
 
-scratch = pathlib.Path(tempfile.mkdtemp(prefix="parsecorpus-"))
+args = sys.argv[1:]
+src_root = pathlib.Path(args[0] if args else os.environ.get(
+    "PHP_SRC", root / "target/php-reference-8.5.14-dev",
+))
+ref_php = args[1] if len(args) > 1 else phpt.REF
+ours = phpt.BIN
+if not src_root.is_dir():
+    sys.exit(f"php-src directory not found: {src_root}")
+
+scratch_dir = tempfile.TemporaryDirectory(prefix="parsecorpus-")
+scratch = pathlib.Path(scratch_dir.name)
 files = []
 for dirpath, _, names in os.walk(src_root):
     for n in names:
@@ -40,7 +48,7 @@ print(f"{len(files)} files -> {scratch}")
 agree = disagree = 0
 diffs = []
 for orig, f in files:
-    ours_ok = subprocess.run([str(ours), "--check", str(f)], capture_output=True).returncode == 0
+    ours_ok = subprocess.run([ours, "--check", str(f)], capture_output=True).returncode == 0
     ref_ok = subprocess.run([ref_php, "-n", "-l", str(f)], capture_output=True).returncode == 0
     if ours_ok == ref_ok:
         agree += 1
@@ -51,3 +59,4 @@ for orig, f in files:
 print(f"agree {agree}, disagree {disagree}")
 for orig, kind in diffs:
     print(f"  {kind}: {orig}")
+sys.exit(1 if disagree else 0)

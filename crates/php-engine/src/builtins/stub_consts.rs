@@ -1,12 +1,6 @@
 //! Generated stub constant values (see scripts/gen_stub_constants.php).
 //!
-//! Regenerate with:
-//!
-//! ```text
-//! php scripts/gen_stub_constants.php /opt/homebrew/bin/php \
-//!     > crates/php-engine/src/builtins/stub_consts.rs
-//! ```
-//!
+//! See CLAUDE.md for platform-specific regeneration instructions.
 //! Do not edit by hand.
 
 /// Value of a stub constant resolved from the reference PHP build.
@@ -818,10 +812,6 @@ pub static GLOBAL_CONSTANTS: &[(&str, ConstVal)] = &[
     ("DAY_7", ConstVal::Int(13)),
     ("DEBUG_BACKTRACE_IGNORE_ARGS", ConstVal::Int(2)),
     ("DEBUG_BACKTRACE_PROVIDE_OBJECT", ConstVal::Int(1)),
-    (
-        "DEFAULT_INCLUDE_PATH",
-        ConstVal::Str(".:/opt/homebrew/Cellar/php/8.5.12_1/share/php/pear"),
-    ),
     ("DIRECTORY_SEPARATOR", ConstVal::Str("/")),
     ("DNS_A", ConstVal::Int(1)),
     ("DNS_A6", ConstVal::Int(16777216)),
@@ -1802,14 +1792,6 @@ pub static GLOBAL_CONSTANTS: &[(&str, ConstVal)] = &[
     ("PCRE_VERSION_MAJOR", ConstVal::Int(10)),
     ("PCRE_VERSION_MINOR", ConstVal::Int(49)),
     ("PDO_ODBC_TYPE", ConstVal::Str("unixODBC")),
-    (
-        "PEAR_EXTENSION_DIR",
-        ConstVal::Str("/opt/homebrew/Cellar/php/8.5.12_1/lib/php/20250925"),
-    ),
-    (
-        "PEAR_INSTALL_DIR",
-        ConstVal::Str("/opt/homebrew/Cellar/php/8.5.12_1/share/php/pear"),
-    ),
     ("PGSQL_ASSOC", ConstVal::Int(1)),
     ("PGSQL_BAD_RESPONSE", ConstVal::Int(5)),
     ("PGSQL_BOTH", ConstVal::Int(3)),
@@ -1886,35 +1868,9 @@ pub static GLOBAL_CONSTANTS: &[(&str, ConstVal)] = &[
     ("PGSQL_TRANSACTION_UNKNOWN", ConstVal::Int(4)),
     ("PGSQL_TUPLES_CHUNK", ConstVal::Int(12)),
     ("PGSQL_TUPLES_OK", ConstVal::Int(2)),
-    (
-        "PHP_BINARY",
-        ConstVal::Str("/opt/homebrew/Cellar/php/8.5.12_1/bin/php"),
-    ),
     ("PHP_BINARY_READ", ConstVal::Int(2)),
-    (
-        "PHP_BINDIR",
-        ConstVal::Str("/opt/homebrew/Cellar/php/8.5.12_1/bin"),
-    ),
-    ("PHP_BUILD_PROVIDER", ConstVal::Str("Homebrew")),
-    (
-        "PHP_CONFIG_FILE_PATH",
-        ConstVal::Str("/opt/homebrew/etc/php/8.5"),
-    ),
-    (
-        "PHP_CONFIG_FILE_SCAN_DIR",
-        ConstVal::Str("/opt/homebrew/etc/php/8.5/conf.d"),
-    ),
-    (
-        "PHP_DATADIR",
-        ConstVal::Str("/opt/homebrew/Cellar/php/8.5.12_1/share/php"),
-    ),
     ("PHP_DEBUG", ConstVal::Bool(false)),
     ("PHP_EOL", ConstVal::Str("\u{a}")),
-    (
-        "PHP_EXTENSION_DIR",
-        ConstVal::Str("/opt/homebrew/Cellar/php/8.5.12_1/lib/php/20250925"),
-    ),
-    ("PHP_EXTRA_VERSION", ConstVal::Str("")),
     ("PHP_FD_SETSIZE", ConstVal::Int(1024)),
     ("PHP_FLOAT_DIG", ConstVal::Int(15)),
     ("PHP_FLOAT_EPSILON", ConstVal::Float(2.220446049250313E-16)),
@@ -1923,16 +1879,7 @@ pub static GLOBAL_CONSTANTS: &[(&str, ConstVal)] = &[
     ("PHP_INT_MAX", ConstVal::Int(9223372036854775807)),
     ("PHP_INT_MIN", ConstVal::Int(-9223372036854775808)),
     ("PHP_INT_SIZE", ConstVal::Int(8)),
-    (
-        "PHP_LIBDIR",
-        ConstVal::Str("/opt/homebrew/Cellar/php/8.5.12_1/lib/php"),
-    ),
-    ("PHP_LOCALSTATEDIR", ConstVal::Str("/opt/homebrew/var")),
     ("PHP_MAJOR_VERSION", ConstVal::Int(8)),
-    (
-        "PHP_MANDIR",
-        ConstVal::Str("/opt/homebrew/Cellar/php/8.5.12_1/share/man"),
-    ),
     ("PHP_MAXPATHLEN", ConstVal::Int(1024)),
     ("PHP_MINOR_VERSION", ConstVal::Int(5)),
     ("PHP_NORMAL_READ", ConstVal::Int(1)),
@@ -1952,27 +1899,17 @@ pub static GLOBAL_CONSTANTS: &[(&str, ConstVal)] = &[
     ("PHP_OUTPUT_HANDLER_STARTED", ConstVal::Int(4096)),
     ("PHP_OUTPUT_HANDLER_STDFLAGS", ConstVal::Int(112)),
     ("PHP_OUTPUT_HANDLER_WRITE", ConstVal::Int(0)),
-    (
-        "PHP_PREFIX",
-        ConstVal::Str("/opt/homebrew/Cellar/php/8.5.12_1"),
-    ),
     ("PHP_QUERY_RFC1738", ConstVal::Int(1)),
     ("PHP_QUERY_RFC3986", ConstVal::Int(2)),
-    ("PHP_RELEASE_VERSION", ConstVal::Int(12)),
     ("PHP_ROUND_HALF_DOWN", ConstVal::Int(2)),
     ("PHP_ROUND_HALF_EVEN", ConstVal::Int(3)),
     ("PHP_ROUND_HALF_ODD", ConstVal::Int(4)),
     ("PHP_ROUND_HALF_UP", ConstVal::Int(1)),
     ("PHP_SAPI", ConstVal::Str("cli")),
-    (
-        "PHP_SBINDIR",
-        ConstVal::Str("/opt/homebrew/Cellar/php/8.5.12_1/sbin"),
-    ),
     ("PHP_SESSION_ACTIVE", ConstVal::Int(2)),
     ("PHP_SESSION_DISABLED", ConstVal::Int(0)),
     ("PHP_SESSION_NONE", ConstVal::Int(1)),
     ("PHP_SHLIB_SUFFIX", ConstVal::Str("so")),
-    ("PHP_SYSCONFDIR", ConstVal::Str("/opt/homebrew/etc/php/8.5")),
     ("PHP_URL_FRAGMENT", ConstVal::Int(7)),
     ("PHP_URL_HOST", ConstVal::Int(1)),
     ("PHP_URL_PASS", ConstVal::Int(4)),
@@ -1981,8 +1918,6 @@ pub static GLOBAL_CONSTANTS: &[(&str, ConstVal)] = &[
     ("PHP_URL_QUERY", ConstVal::Int(6)),
     ("PHP_URL_SCHEME", ConstVal::Int(0)),
     ("PHP_URL_USER", ConstVal::Int(3)),
-    ("PHP_VERSION", ConstVal::Str("8.5.12")),
-    ("PHP_VERSION_ID", ConstVal::Int(80512)),
     ("PHP_ZTS", ConstVal::Bool(false)),
     ("PKCS7_BINARY", ConstVal::Int(128)),
     ("PKCS7_CRLFEOL", ConstVal::Int(2048)),
@@ -5294,17 +5229,6 @@ pub static CLASS_CONSTANTS: &[(&str, &str, ConstVal)] = &[
     ("regexiterator", "REPLACE", ConstVal::Int(4)),
     ("regexiterator", "SPLIT", ConstVal::Int(3)),
     ("regexiterator", "USE_KEY", ConstVal::Int(1)),
-    ("spldoublylinkedlist", "IT_MODE_DELETE", ConstVal::Int(1)),
-    ("spldoublylinkedlist", "IT_MODE_FIFO", ConstVal::Int(0)),
-    ("spldoublylinkedlist", "IT_MODE_KEEP", ConstVal::Int(0)),
-    ("spldoublylinkedlist", "IT_MODE_LIFO", ConstVal::Int(2)),
-    ("splfileobject", "DROP_NEW_LINE", ConstVal::Int(1)),
-    ("splfileobject", "READ_AHEAD", ConstVal::Int(2)),
-    ("splfileobject", "READ_CSV", ConstVal::Int(8)),
-    ("splfileobject", "SKIP_EMPTY", ConstVal::Int(4)),
-    ("splpriorityqueue", "EXTR_BOTH", ConstVal::Int(3)),
-    ("splpriorityqueue", "EXTR_DATA", ConstVal::Int(1)),
-    ("splpriorityqueue", "EXTR_PRIORITY", ConstVal::Int(2)),
     ("snmp", "ERRNO_ANY", ConstVal::Int(126)),
     ("snmp", "ERRNO_ERROR_IN_REPLY", ConstVal::Int(8)),
     ("snmp", "ERRNO_GENERIC", ConstVal::Int(2)),
@@ -5317,6 +5241,17 @@ pub static CLASS_CONSTANTS: &[(&str, &str, ConstVal)] = &[
     ("snmp", "VERSION_2C", ConstVal::Int(1)),
     ("snmp", "VERSION_2c", ConstVal::Int(1)),
     ("snmp", "VERSION_3", ConstVal::Int(3)),
+    ("spldoublylinkedlist", "IT_MODE_DELETE", ConstVal::Int(1)),
+    ("spldoublylinkedlist", "IT_MODE_FIFO", ConstVal::Int(0)),
+    ("spldoublylinkedlist", "IT_MODE_KEEP", ConstVal::Int(0)),
+    ("spldoublylinkedlist", "IT_MODE_LIFO", ConstVal::Int(2)),
+    ("splfileobject", "DROP_NEW_LINE", ConstVal::Int(1)),
+    ("splfileobject", "READ_AHEAD", ConstVal::Int(2)),
+    ("splfileobject", "READ_CSV", ConstVal::Int(8)),
+    ("splfileobject", "SKIP_EMPTY", ConstVal::Int(4)),
+    ("splpriorityqueue", "EXTR_BOTH", ConstVal::Int(3)),
+    ("splpriorityqueue", "EXTR_DATA", ConstVal::Int(1)),
+    ("splpriorityqueue", "EXTR_PRIORITY", ConstVal::Int(2)),
     ("spoofchecker", "ADD_CASE_MAPPINGS", ConstVal::Int(4)),
     ("spoofchecker", "ANY_CASE", ConstVal::Int(8)),
     ("spoofchecker", "ASCII", ConstVal::Int(268435456)),

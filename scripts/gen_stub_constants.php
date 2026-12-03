@@ -3,8 +3,7 @@
  * Regenerate crates/php-engine/src/builtins/stub_consts.rs.
  *
  * Usage:
- *   php scripts/gen_stub_constants.php /opt/homebrew/bin/php > /tmp/stub_consts.rs
- *   php scripts/gen_stub_constants.php /opt/homebrew/bin/php crates/php-engine/src/builtins/stub_consts.rs
+ *   php scripts/gen_stub_constants.php /path/to/reference/php [output.rs]
  *
  * The table is platform-specific (AF_INET6, SO_*, CURLOPT_* come from the
  * reference build's headers). Linux builds use the sibling table generated
@@ -237,10 +236,15 @@ function cvalue_class_constant(?string $cvalue): mixed
 
 foreach (stub_constants($STUBS) as $row) {
     $full = $row['full'];
-    // The reference build's `__DATE__ " " __TIME__`: rebuilding the same
-    // php-src changes it, which would make the committed table unreproducible.
-    // The engine defines the build-identity constants in builtins/constants.rs.
-    if ($full === 'PHP_BUILD_DATE') {
+    // These come from the running build or its build-identity table.
+    if (in_array($full, [
+        'DEFAULT_INCLUDE_PATH', 'PHP_BINARY', 'PHP_BUILD_DATE', 'PHP_BUILD_PROVIDER',
+        'PHP_PREFIX', 'PHP_BINDIR', 'PHP_SBINDIR', 'PHP_LIBDIR', 'PHP_DATADIR',
+        'PHP_SYSCONFDIR', 'PHP_LOCALSTATEDIR', 'PHP_CONFIG_FILE_PATH',
+        'PHP_CONFIG_FILE_SCAN_DIR', 'PHP_EXTENSION_DIR', 'PHP_MANDIR',
+        'PEAR_INSTALL_DIR', 'PEAR_EXTENSION_DIR', 'PHP_EXTRA_VERSION',
+        'PHP_RELEASE_VERSION', 'PHP_VERSION', 'PHP_VERSION_ID',
+    ], true)) {
         continue;
     }
     if (str_contains($full, '::')) {
@@ -337,13 +341,7 @@ foreach ($emit as $k => $line) {
 
 $rust = "//! Generated stub constant values (see scripts/gen_stub_constants.php).\n";
 $rust .= "//!\n";
-$rust .= "//! Regenerate with:\n";
-$rust .= "//!\n";
-$rust .= "//! ```text\n";
-$rust .= "//! php scripts/gen_stub_constants.php " . $REF . " \\\n";
-$rust .= "//!     > " . ($argv[2] ?? 'crates/php-engine/src/builtins/stub_consts.rs') . "\n";
-$rust .= "//! ```\n";
-$rust .= "//!\n";
+$rust .= "//! See CLAUDE.md for platform-specific regeneration instructions.\n";
 $rust .= "//! Do not edit by hand.\n\n";
 $rust .= "/// Value of a stub constant resolved from the reference PHP build.\n";
 $rust .= "#[derive(Clone, Copy)]\n";

@@ -39,7 +39,7 @@ flowchart TD
 
 ### 1. 二进制文件布局（`.phprs-idx` v2）
 
-实现位于 [crates/php-engine/src/symbol_index.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/symbol_index.rs)。所有字段为小端定宽整型，分区 8 字节对齐，构建输出完全确定性（同输入产出字节完全一致）：
+实现位于 [crates/php-engine/src/symbol_index.rs](../crates/php-engine/src/symbol_index.rs)。所有字段为小端定宽整型，分区 8 字节对齐，构建输出完全确定性（同输入产出字节完全一致）：
 
 ```text
 +---------------------------------------------------------------+ 0x0000
@@ -86,9 +86,9 @@ flowchart TD
 
 ### 3. 零 PHP 栈帧声明执行（`ExecMode`）
 
-在 [compiled_cache.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/compiled_cache.rs) 中，编译器为每个冻结模板标注顶层 `main` 的执行形态：
+在 [compiled_cache.rs](../crates/php-engine/src/compiled_cache.rs) 中，编译器为每个冻结模板标注顶层 `main` 的执行形态：
 - **`PureHoisted`**：所有声明已在编译期提升到 `hoisted_functions`/`hoisted_classes`，`main` 仅含隐式 `Return(1)` → 直接注册，**0 PHP 栈帧**。
-- **`DeclOnly`**：`main` 仅包含 `DeclareClass` / `DeclareFunction` / `DeclareConst` 和末尾 `Return`（覆盖几乎所有带 `extends`/`implements`/`use trait`/`enum`/`const` 的类文件）→ 由 [vm/include.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/vm/include.rs) 的 `exec_decl_only()` 在 Rust 内直接分发，**0 PHP 栈帧**（并精确维护 `const_expr_loc` 以保持报错行号一致）。
+- **`DeclOnly`**：`main` 仅包含 `DeclareClass` / `DeclareFunction` / `DeclareConst` 和末尾 `Return`（覆盖几乎所有带 `extends`/`implements`/`use trait`/`enum`/`const` 的类文件）→ 由 [vm/include.rs](../crates/php-engine/src/vm/include.rs) 的 `exec_decl_only()` 在 Rust 内直接分发，**0 PHP 栈帧**（并精确维护 `const_expr_loc` 以保持报错行号一致）。
 - **`NeedsFrame`**：含条件声明（如 `if (!function_exists(...))`）、`define()` 或其他顶层语句 → 走轻量 `exec_isolated_file()`，仅绑定使用到的超全局 `auto_globals`，彻底省去常规 `include` 对调用者局部变量的 `attach_slots`/`unref_frame_vars` 引用包装。
 
 ### 4. 无锁进程级模板缓存与 AOT 预编译
@@ -102,7 +102,7 @@ flowchart TD
   - 编译器在 `compile/class.rs` 中调用 `CompileEnv::class_exists` 仅用于决定早绑定提升（hoisting）或延迟 `DeclareClass`。
   - 对于 `ExecMode::DeclOnly && !template.has_hoisted()` 的文件（绝大多数单类 PSR-4 子类文件），不存在先于类声明执行的顶层语句，因此父类是否已提前加载不影响执行语义。松弛 `Read::Class(_, false)` 校验后，共享同一父类的兄弟子类（`ChildA`、`ChildB`…）无论以何种顺序加载都能 100% 命中 AOT 模板。
 - **编译期 ABI 防漂移（`PHPRS_INDEX_ABI_HASH`）**：
-  - [crates/php-engine/build.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/build.rs) 在编译期对 `opcode.rs`、`constexpr.rs`、`compile/template.rs`、`compiled_cache.rs`、`php-ast/{expr,stmt}.rs` 与目标平台计算 64 位 FNV-1a 指纹并写入 Header。
+  - [crates/php-engine/build.rs](../crates/php-engine/build.rs) 在编译期对 `opcode.rs`、`constexpr.rs`、`compile/template.rs`、`compiled_cache.rs`、`php-ast/{expr,stmt}.rs` 与目标平台计算 64 位 FNV-1a 指纹并写入 Header。
   - 若升级 `php-rs` 后运行旧版 `.phprs-idx`，引擎检测到 `abi_hash` 不匹配会自动忽略内嵌字节码段并透明回退到源码编译，符号表依然有效，绝不会崩溃或产生 UB。
 
 ### 5. 生态兼容与回退
@@ -218,13 +218,13 @@ PHPRS_SYMBOL_INDEX=/srv/my-app/app.idx php-fpm -y php-fpm.conf -F
 1. **热池吞吐提升 7.10×**（对比 Composer `-o -a` 的 233.8 QPS 达到 **1,660.8 QPS**，平均 **0.60 ms/req**）；对比 PSR-4 提升 **4.73×**。
 2. **冷启动超越官方 PHP 8.5.14 达 1.83×**（22.43 ms vs 41.00 ms），且其中约 19~20 ms 为进程动态库加载与扩展表注册基线，66 个文件的实际加载与执行仅耗时 **~2~3 ms**。
 3. **峰值 PHP 堆内存降低 85%**（4,141 KiB → **625 KiB**），加载文件数从 115 降至 **66**。
-4. **零源码运行已验证**：删除全部 `src/` 与 `helpers/` 目录后，仅凭 `app_aot.idx` + 入口脚本即可完整跑通并输出完全一致的结果（详见集成测试 [crates/php-cli/tests/symbol_index.rs](file:///Users/eagle/workspace/php-rs/crates/php-cli/tests/symbol_index.rs)）。
+4. **零源码运行已验证**：删除全部 `src/` 与 `helpers/` 目录后，仅凭 `app_aot.idx` + 入口脚本即可完整跑通并输出完全一致的结果（详见集成测试 [crates/php-cli/tests/symbol_index.rs](../crates/php-cli/tests/symbol_index.rs)）。
 
 ---
 
 ## 六、后续演进方向
 
 基于 `.phprs-idx` v2 的冻结模板与符号索引地基，已继续演进出：
-1. **单文件自包含可执行程序（`php-rs build --bundle`）**：**已实现**，详见 [docs/bundle.md](file:///Users/eagle/workspace/php-rs/docs/bundle.md)——将 AOT 入口脚本 + 静态资产 + `.phprs-idx` v2 零拷贝封装为独立 `.prx` 归档或单文件原生可执行程序，配合 `ExtensionRegistry::select_builtins` 与 `prx://` 只读虚拟文件系统实现零源码分发。
-2. **包级能力安全沙箱（`--policy`）**：**已实现**，详见 [docs/sandbox.md](file:///Users/eagle/workspace/php-rs/docs/sandbox.md)——按 `root` / `vendor/<org>/<pkg>` 与全调用栈交集强制校验 `exec`/`eval`/`ffi`/`net`/`fs`/`env` 权限，并支持固化进 `.prx` 单文件可执行程序。
+1. **单文件自包含可执行程序（`php-rs build --bundle`）**：**已实现**，详见 [docs/bundle.md](bundle.md)——将 AOT 入口脚本 + 静态资产 + `.phprs-idx` v2 零拷贝封装为独立 `.prx` 归档或单文件原生可执行程序，配合 `ExtensionRegistry::select_builtins` 与 `prx://` 只读虚拟文件系统实现零源码分发。
+2. **包级能力安全沙箱（`--policy`）**：**已实现**，详见 [docs/sandbox.md](sandbox.md)——按 `root` / `vendor/<org>/<pkg>` 与全调用栈交集强制校验 `exec`/`eval`/`ffi`/`net`/`fs`/`env` 权限，并支持固化进 `.prx` 单文件可执行程序。
 3. **包级符号隔离（多版本共存）、预链接类元数据快照与 Cranelift 渐进式 JIT**：进一步支持同进程多版本同名类无痛共存、消除每请求 `link_class()` 与数值热循环开销。

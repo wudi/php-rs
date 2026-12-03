@@ -9,15 +9,23 @@ first differing (ours, ref) token-name pair.
 """
 import collections, os, re, subprocess, sys, tempfile, pathlib
 
+root = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(root / "scripts"))
+import phpt
+
 args = [a for a in sys.argv[1:] if a != "-v"]
 verbose = "-v" in sys.argv
-src_root = pathlib.Path(args[0] if args else "/Users/eagle/Sourcecode/php-src")
-ref_php = args[1] if len(args) > 1 else "/opt/homebrew/bin/php"
-root = pathlib.Path(__file__).resolve().parent.parent
-ours = root / "target" / "release" / "php-rs"
+src_root = pathlib.Path(args[0] if args else os.environ.get(
+    "PHP_SRC", root / "target/php-reference-8.5.14-dev",
+))
+ref_php = args[1] if len(args) > 1 else phpt.REF
+ours = phpt.BIN
+if not src_root.is_dir():
+    sys.exit(f"php-src directory not found: {src_root}")
 dump = root / "scripts" / "dump_tokens.php"
 
-scratch = pathlib.Path(tempfile.mkdtemp(prefix="lexcorpus-"))
+scratch_dir = tempfile.TemporaryDirectory(prefix="lexcorpus-")
+scratch = pathlib.Path(scratch_dir.name)
 (scratch / "in").mkdir()
 (scratch / "ref").mkdir()
 files = []  # (original path, scratch input path)
@@ -43,7 +51,7 @@ for i in range(0, len(inputs), 500):
 groups = collections.defaultdict(list)
 bad = 0
 for orig, f in files:
-    a = subprocess.run([str(ours), "--tokens", str(f)], capture_output=True).stdout
+    a = subprocess.run([ours, "--tokens", str(f)], capture_output=True).stdout
     b = (scratch / "ref" / (f.name + ".ref")).read_bytes()
     if a == b:
         continue

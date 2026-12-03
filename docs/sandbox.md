@@ -19,7 +19,7 @@
 
 ## 二、核心设计原理
 
-实现位于 [crates/php-engine/src/sandbox.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/sandbox.rs)。
+实现位于 [crates/php-engine/src/sandbox.rs](../crates/php-engine/src/sandbox.rs)。
 
 ### 1. 零成本默认路径（`php -n` 零开销）
 - `Vm` 仅增加一个 `pub sandbox: Option<Arc<SandboxPolicy>>` 字段，未启用沙箱时每处检查都是一条可预测的 `if vm.sandbox.is_some()` 分支，**对普通运行模式零性能回退、零内存增长、零行为差异**。
@@ -45,12 +45,12 @@ Error: Sandbox violation [package=evil/stealer]: filesystem read of '/app/.env' 
 
 | 能力维度 | JSON 键 | 拦截位置（`crates/php-engine`） | 防绕过机制 |
 |---|---|---|---|
-| **进程执行** | `exec` (`bool`) | `Vm::do_call` ([vm/calls.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/vm/calls.rs)) | 统一收口 `exec`、`shell_exec`（含反引号）、`system`、`passthru`、`proc_open`、`popen`、`pcntl_exec` |
-| **动态求值** | `eval` (`bool`) | `op_include_or_eval` ([vm/include.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/vm/include.rs)) | 在 `kind == 5` 解析编译代码前直接拦截 |
-| **FFI 调用** | `ffi` (`bool`) | `Vm::do_call` ([vm/calls.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/vm/calls.rs)) | 拦截 `FFI::*` 全部静态/实例方法 |
-| **文件系统读写** | `fs_read`, `fs_write` (`bool` / 路径前缀列表) + `deny_paths` | `open_wrapper_ex` ([streams.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/builtins/streams.rs))、`mkdir`/`rmdir`/`unlink` ([fs.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/builtins/fs.rs))、`curl_exec` (`file://`) | 校验前先经 `fs::expand_filepath()` 规范化路径与符号链接，彻底封堵 `logs/../.env` 路径穿越及 macOS `/tmp` ↔ `/private/tmp` 别名绕过；`deny_paths` 始终优先于白名单；单文件内嵌只读 `prx://` 资产默认允许读取 |
-| **网络访问** | `net` (`bool` / 域名或 IP 列表，支持 `*.example.com`) | `http://`/`https://` ([streams.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/builtins/streams.rs))、`stream_socket_client`/`fsockopen`/`pfsockopen` ([sockets.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/builtins/sockets.rs))、`socket_connect` ([sockext.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/builtins/sockext.rs))、`curl_exec` ([curl.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/builtins/curl.rs))、DNS/Socket 建连函数 (`do_call`) | 同时封堵直连 libcurl 的 `curl_exec`（含 `CURLOPT_URL` 的 `file://` 旁路）与直调 libc 的 `gethostbyname` |
-| **环境变量** | `env_read` (`bool` / 键前缀列表)、`env_write` (`bool`) | `getenv` ([errfuncs.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/builtins/errfuncs.rs))、`putenv` (`do_call`) | 当 `env_read` 为前缀白名单（如 `["LOG_"]`）时，禁止无参 `getenv()` 枚举全量环境变量 |
+| **进程执行** | `exec` (`bool`) | `Vm::do_call` ([vm/calls.rs](../crates/php-engine/src/vm/calls.rs)) | 统一收口 `exec`、`shell_exec`（含反引号）、`system`、`passthru`、`proc_open`、`popen`、`pcntl_exec` |
+| **动态求值** | `eval` (`bool`) | `op_include_or_eval` ([vm/include.rs](../crates/php-engine/src/vm/include.rs)) | 在 `kind == 5` 解析编译代码前直接拦截 |
+| **FFI 调用** | `ffi` (`bool`) | `Vm::do_call` ([vm/calls.rs](../crates/php-engine/src/vm/calls.rs)) | 拦截 `FFI::*` 全部静态/实例方法 |
+| **文件系统读写** | `fs_read`, `fs_write` (`bool` / 路径前缀列表) + `deny_paths` | `open_wrapper_ex` ([streams.rs](../crates/php-engine/src/builtins/streams.rs))、`mkdir`/`rmdir`/`unlink` ([fs.rs](../crates/php-engine/src/builtins/fs.rs))、`curl_exec` (`file://`) | 校验前先经 `fs::expand_filepath()` 规范化路径与符号链接，彻底封堵 `logs/../.env` 路径穿越及 macOS `/tmp` ↔ `/private/tmp` 别名绕过；`deny_paths` 始终优先于白名单；单文件内嵌只读 `prx://` 资产默认允许读取 |
+| **网络访问** | `net` (`bool` / 域名或 IP 列表，支持 `*.example.com`) | `http://`/`https://` ([streams.rs](../crates/php-engine/src/builtins/streams.rs))、`stream_socket_client`/`fsockopen`/`pfsockopen` ([sockets.rs](../crates/php-engine/src/builtins/sockets.rs))、`socket_connect` ([sockext.rs](../crates/php-engine/src/builtins/sockext.rs))、`curl_exec` ([curl.rs](../crates/php-engine/src/builtins/curl.rs))、DNS/Socket 建连函数 (`do_call`) | 同时封堵直连 libcurl 的 `curl_exec`（含 `CURLOPT_URL` 的 `file://` 旁路）与直调 libc 的 `gethostbyname` |
+| **环境变量** | `env_read` (`bool` / 键前缀列表)、`env_write` (`bool`) | `getenv` ([errfuncs.rs](../crates/php-engine/src/builtins/errfuncs.rs))、`putenv` (`do_call`) | 当 `env_read` 为前缀白名单（如 `["LOG_"]`）时，禁止无参 `getenv()` 枚举全量环境变量 |
 
 ---
 
@@ -124,7 +124,7 @@ php-rs bundle info dist/myapp
 
 ## 四、端到端验证覆盖
 
-集成测试 [crates/php-cli/tests/sandbox.rs](file:///Users/eagle/workspace/php-rs/crates/php-cli/tests/sandbox.rs) 在真实多包项目（`root` + `vendor/monolog/monolog` + `vendor/evil/stealer`）下分别验证了 **CLI `--index --policy`** 与 **固化策略的单文件二进制（删除 `vendor/` 与 `sandbox.json` 后运行）**：
+集成测试 [crates/php-cli/tests/sandbox.rs](../crates/php-cli/tests/sandbox.rs) 在真实多包项目（`root` + `vendor/monolog/monolog` + `vendor/evil/stealer`）下分别验证了 **CLI `--index --policy`** 与 **固化策略的单文件二进制（删除 `vendor/` 与 `sandbox.json` 后运行）**：
 - `root` 正常读取 `.env`、读取 `getenv('DB_PASSWORD')`、执行 `shell_exec`；
 - `monolog/monolog` 正常写入白名单日志目录与读取 `LOG_LEVEL`，尝试写白名单外文件被拦截；
 - `evil/stealer` 发起的 9 类攻击全部被阻断：直读 `.env`、`logs/../.env` 路径穿越、`getenv('DB_PASSWORD')`、`shell_exec`、`eval`、`file_get_contents('http://...')`、`fsockopen`、`curl_exec`，以及调用 `root_read_helper()` 的**混淆代理人提权攻击**。

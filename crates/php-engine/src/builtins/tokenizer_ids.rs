@@ -4,7 +4,7 @@
 //! Regenerate with:
 //!
 //! ```text
-//! php scripts/gen_tokenizer_ids.php /opt/homebrew/bin/php \
+//! php scripts/gen_tokenizer_ids.php /path/to/reference/php \
 //!     > crates/php-engine/src/builtins/tokenizer_ids.rs
 //! ```
 //!

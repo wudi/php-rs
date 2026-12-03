@@ -2,22 +2,32 @@
 
 A PHP 8.5 interpreter written in Rust.
 
-## Status
-
-A work in progress
+php-rs is a work in progress. Compatibility testing targets PHP 8.5.14-dev
+at php-src commit `50207d1f5ad`.
 
 ## Build
 
+The default interpreter build is developed and tested on Apple Silicon macOS.
+Install a current stable Rust toolchain, the Xcode Command Line Tools, and the
+native dependencies from Homebrew:
+
 ```bash
-cargo build --release        # produces target/release/php-rs
-cargo test
+brew install pkgconf argon2 curl freetds gd gettext icu4c@79 libpq libsodium \
+  libzip mysql-client net-snmp openldap openssl@4 pcre2 sqlite tidy-html5 unixodbc
+cargo build --release --locked -p php-cli
 ```
 
-Requires a stable Rust toolchain (edition 2024).
+The binaries are `target/release/php-rs` and `target/release/php-fpm`.
+See [Linux testing](docs/linux-testing.md) for the container build and the
+limits of its native library shims. The language server and its frontend
+dependencies run in Linux CI. Build it with
+`cargo build --release --locked -p php-ls` and see [its guide](docs/php-ls.md)
+for editor setup.
 
 ## Use
 
 ```bash
+export PATH="$PWD/target/release:$PATH"
 php-rs script.php            # run a file; extra args become $argv
 php-rs -r 'echo "hi\n";'     # run code without tags
 php-rs -l script.php         # lint
@@ -28,8 +38,8 @@ php-rs --tokens script.php   # token dump
 
 ## Architecture
 
-The pipeline follows PHP's own: lexer → parser → AST → compiler → bytecode →
-VM, with each stage in its own crate.
+The pipeline runs from lexer to parser and AST, then compiles to bytecode
+for the VM.
 
 | crate | role |
 |---|---|
@@ -37,7 +47,9 @@ VM, with each stage in its own crate.
 | `php-parser` | LR parser driven by PHP's own grammar |
 | `php-ast` | AST node types |
 | `php-engine` | compiler, VM, and builtin functions/classes/extensions |
-| `php-cli` | the `php-rs` binary and SAPI modes |
+| `php-cli` | the `php-rs` and `php-fpm` binaries |
+| `php-ls` | the PHP language server |
+| `php-runtime` | the standalone [bundle](docs/bundle.md) runtime |
 
 See [CLAUDE.md](CLAUDE.md) for the deeper design notes.
 
@@ -60,12 +72,18 @@ binaries require adaptation to the php-rs API.
 
 ## Testing
 
-Parity is measured against a reference PHP 8.5 build:
+Build the [pinned reference CLI](docs/php-8.5.14-upgrade.md), then run
+the local differential cases and upstream PHPTs:
 
 ```bash
-target/release/php-rs path/to/php-src/run-tests.php path/to/php-src/tests
+cargo test --locked
+tests/run.sh
+python3 -I scripts/phpt.py -v /path/to/php-src/tests/lang
 ```
+
+See [the development workflow](AGENTS.md) for test verdicts and known limits.
 
 ## License
 
-MIT
+The project's original code is [MIT-licensed](LICENSE). See
+[third-party notices](THIRD-PARTY.md) for bundled source and data.

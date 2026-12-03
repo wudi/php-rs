@@ -12,7 +12,7 @@ $out = iptcembed($tags, $file);
 var_dump(strlen($out) > 60, strpos($out, "\xff\xed") !== false, substr($out, -4) !== '');
 unlink($file);
 
-$dir = '/Users/eagle/Sourcecode/php-src/ext/standard/tests/image/';
+$dir = __DIR__ . '/fixtures/image/';
 foreach (['200x100.swf', 'test13pix.swf', '200x100.tiff', '32x256.ico'] as $f) {
     $r = getimagesize($dir . $f);
     echo $f, ': ', is_array($r) ? "{$r[0]}x{$r[1]} type {$r[2]} {$r['mime']}" : 'false', "\n";

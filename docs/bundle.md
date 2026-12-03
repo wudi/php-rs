@@ -4,7 +4,7 @@
 1. **单文件原生可执行程序**（`php-rs build --bundle entry.php -o myapp`）：类似 Bun/Deno `compile`，无需目标机器安装 PHP、无需携带源码目录或 `vendor/`，直接 `./myapp [args...]` 运行；
 2. **独立 `.prx` 预编译归档**（`php-rs build --bundle entry.php --prx-only -o app.prx`）：仅含 ~1 MiB 级字节码与资源载荷，通过 `php-rs run app.prx [args...]` 执行，适合多微服务共用同一份 `php-rs` 运行时二进制。
 
-本文档与 [docs/symbol-index.md](file:///Users/eagle/workspace/php-rs/docs/symbol-index.md) 互补：`.prx` 直接复用 `.phprs-idx` v2 作为其内嵌符号索引与 AOT 字节码引擎。
+本文档与 [docs/symbol-index.md](symbol-index.md) 互补：`.prx` 直接复用 `.phprs-idx` v2 作为其内嵌符号索引与 AOT 字节码引擎。
 
 ---
 
@@ -12,7 +12,7 @@
 
 ### 1. 单文件可执行程序尾部追加布局（Trailer / Footer）
 
-实现位于 [crates/php-engine/src/bundle.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/bundle.rs) 与 [crates/php-cli/src/bundle.rs](file:///Users/eagle/workspace/php-rs/crates/php-cli/src/bundle.rs)。为了免去重链接 ELF/Mach-O 的工具链依赖，单文件二进制采用**页对齐尾部追加 + 32 字节定长 Trailer** 方案：
+实现位于 [crates/php-engine/src/bundle.rs](../crates/php-engine/src/bundle.rs) 与 [crates/php-cli/src/bundle.rs](../crates/php-cli/src/bundle.rs)。为了免去重链接 ELF/Mach-O 的工具链依赖，单文件二进制采用**页对齐尾部追加 + 32 字节定长 Trailer** 方案：
 
 ```text
 +----------------------------------------------------------------------+ 0x0000
@@ -50,12 +50,12 @@
 - 构建期所有 AOT 预编译文件（含入口脚本与全部依赖类）均以 `prx://app/<rel_path>` 作为编译文件名传入，彻底杜绝构建机本地绝对路径（如 `/Users/ci/work/...`）泄漏进产物。
 - 运行期 `__FILE__` 为 `prx://app/entry.php`，`__DIR__` 为 `prx://app`，因此业务代码里常见的 `__DIR__ . '/config/app.json'`、`require __DIR__ . '/extra.php'` 自动解析为 `prx://app/...`。
 - 当且仅当 `vm.prx_bundle.is_some()` 时，引擎在以下 4 处拦截 `prx://`（**普通 `php -n` 模式完全不可见，`stream_get_wrappers()` 零污染**）：
-  - [builtins/streams.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/builtins/streams.rs)：`open_wrapper_ex` 直接返回只读 `StreamData::Memory`（支持 `file_get_contents`、`fopen`/`fread`、`file()` 以及 `require`/`include`，无需开启 `allow_url_include`）；
-  - [builtins/fs.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/builtins/fs.rs)：`stat_for`、`opendir` 与 `scandir_entries` 直接响应 `is_file`/`is_dir`/`file_exists`/`filesize`/`stat`/`scandir`；
-  - [vm/include.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/src/vm/include.rs)：`url_stat_ok` 与 `load_indexed_file` 冷路径回退直接读取 bundle 内嵌源码（因此即使某个类文件含匿名类未能 AOT 预编译，构建器也会自动把它的原始字节打包进 fallback assets，保证 **100% 离线无源码运行**）。
+  - [builtins/streams.rs](../crates/php-engine/src/builtins/streams.rs)：`open_wrapper_ex` 直接返回只读 `StreamData::Memory`（支持 `file_get_contents`、`fopen`/`fread`、`file()` 以及 `require`/`include`，无需开启 `allow_url_include`）；
+  - [builtins/fs.rs](../crates/php-engine/src/builtins/fs.rs)：`stat_for`、`opendir` 与 `scandir_entries` 直接响应 `is_file`/`is_dir`/`file_exists`/`filesize`/`stat`/`scandir`；
+  - [vm/include.rs](../crates/php-engine/src/vm/include.rs)：`url_stat_ok` 与 `load_indexed_file` 冷路径回退直接读取 bundle 内嵌源码（因此即使某个类文件含匿名类未能 AOT 预编译，构建器也会自动把它的原始字节打包进 fallback assets，保证 **100% 离线无源码运行**）。
 
 #### (3) 先于 `clap` 的 32 字节自检测与 `$argv` 透传
-在 [crates/php-cli/src/main.rs](file:///Users/eagle/workspace/php-rs/crates/php-cli/src/main.rs#L48-L55) 中，`php_cli::bundle::maybe_run_embedded()` 紧跟 `save_ps_args()`、**位于 `cli::parse()` 之前**：
+在 [crates/php-cli/src/main.rs](../crates/php-cli/src/main.rs) 中，`php_cli::bundle::maybe_run_embedded()` 紧跟 `save_ps_args()`、**位于 `cli::parse()` 之前**：
 - 普通 `php-rs` 启动时仅 `seek(EOF - 32)` 读 32 字节检查 `PRXFOOT1` 魔数，未命中立即返回 `None`（微秒级开销，零行为变化）。
 - 打包后的独立程序 `./myapp` 命中 `PRXFOOT1` 后直接接管执行，**跳过 `php-rs` 自己的 `clap` 参数解析**，将用户传入的 `--help`、`-v`、`-f` 等所有参数原样交给 PHP 的 `$argv`。
 
@@ -65,7 +65,7 @@
   - 运行期只注册白名单及其必需传递依赖的扩展（未启用的扩展如 `gd`/`curl`/`pdo_mysql` 不可见、`extension_loaded()` 返回 `false`，降低请求启动开销与攻击面）。
 - **极简独立底座 `crates/php-runtime`（`php-rs-runtime`）**：
   - 默认 `php-rs` 产物为 `~47 MiB` 并动态链接 `28 个 dylib`（其中 17 个为 Homebrew 第三方库），因为它包含了全量 28 个扩展、内置 Composer、`clap`、FPM 与内置 HTTP Server。
-  - 独立底座 [crates/php-runtime](file:///Users/eagle/workspace/php-rs/crates/php-runtime/Cargo.toml) 以 `php-engine = { default-features = false }` + 专用 `[profile.runtime]`（`opt-level = "z"` + fat LTO + `strip = "symbols"` + `panic = "abort"`）构建，同时在 [crates/php-engine/build.rs](file:///Users/eagle/workspace/php-rs/crates/php-engine/build.rs) 中按 `CARGO_FEATURE_EXT_*` 裁剪掉未启用扩展的 `.rodata` stub 文本，并将 `libargon2` 改为可选 `password-argon2` feature：
+  - 独立底座 [crates/php-runtime](../crates/php-runtime/Cargo.toml) 以 `php-engine = { default-features = false }` + 专用 `[profile.runtime]`（`opt-level = "z"` + fat LTO + `strip = "symbols"` + `panic = "abort"`）构建，同时在 [crates/php-engine/build.rs](../crates/php-engine/build.rs) 中按 `CARGO_FEATURE_EXT_*` 裁剪掉未启用扩展的 `.rodata` stub 文本，并将 `libargon2` 改为可选 `password-argon2` feature：
     - 底座体积从 **47 MiB → 18 MiB（-62%）**；
     - 动态库依赖从 **28 个（17 个 Homebrew 库）→ 仅 4 个（3 个系统库 + 1 个 `libpcre2-8`）**；
     - 省去 `dyld` 加载 24 个无关动态库后，单文件冷启动直接再降 **~10 ms**！
@@ -135,7 +135,7 @@ php-rs bundle info dist/app.prx
 | `--composer` / `--no-dev` | 自动解析 `composer.json` 与 `vendor/composer/installed.json`（含 `autoload.files` 懒/急切分类） |
 | `--asset <path>` | 嵌入静态文件或整个目录至 `prx://app/...`（可重复，支持 JSON/模板/非索引 PHP 脚本） |
 | `--ext <a,b,c>` | 逗号分隔的内置扩展白名单（经 `ExtensionRegistry::select_builtins` 裁剪，自动补齐必需依赖与 `Core`） |
-| `--policy <sandbox.json>` | 将包级能力安全沙箱策略固化进 `.prx` Manifest（详见 [docs/sandbox.md](file:///Users/eagle/workspace/php-rs/docs/sandbox.md)） |
+| `--policy <sandbox.json>` | 将包级能力安全沙箱策略固化进 `.prx` Manifest（详见 [docs/sandbox.md](sandbox.md)） |
 | `-d, --ini <key=val>` | 固化默认 INI 配置进 Manifest（可重复） |
 | `--eager <file>` | 显式标记启动期急切执行的纯副作用脚本（可重复） |
 | `-j, --jobs <N>` | 并行 AOT 预编译线程数 |
@@ -147,7 +147,7 @@ php-rs bundle info dist/app.prx
 
 ## 三、实测数据（3,000 类 + 50 helper 文件，删光全部源码验证）
 
-测试语料与 [docs/symbol-index.md](file:///Users/eagle/workspace/php-rs/docs/symbol-index.md) 完全一致：3,000 个 PSR-4 类 + 50 个 `autoload.files` helper（300 函数 + 100 常量），单次执行激活 60 个类文件 + 5 个函数 + 3 个常量。打包完成后**彻底删除 `src/`、`helpers/` 和入口 `.php` 源码**再执行压测，所有模式输出校验和完全一致（`106508`）：
+测试语料与 [docs/symbol-index.md](symbol-index.md) 完全一致：3,000 个 PSR-4 类 + 50 个 `autoload.files` helper（300 函数 + 100 常量），单次执行激活 60 个类文件 + 5 个函数 + 3 个常量。打包完成后**彻底删除 `src/`、`helpers/` 和入口 `.php` 源码**再执行压测，所有模式输出校验和完全一致（`106508`）：
 
 | 模式 | 打包耗时 | 产物体积 | 动态库数 | 冷启动中位数 | 实际加载文件数 | PHP 峰值内存 |
 |---|---:|---:|---:|---:|---:|---:|

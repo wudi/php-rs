@@ -3,8 +3,8 @@
  * Regenerate crates/php-engine/src/builtins/tokenizer_ids.rs.
  *
  * Usage:
- *   php scripts/gen_tokenizer_ids.php /opt/homebrew/bin/php > /tmp/tokenizer_ids.rs
- *   php scripts/gen_tokenizer_ids.php /opt/homebrew/bin/php \
+ *   php scripts/gen_tokenizer_ids.php /path/to/reference/php > /tmp/tokenizer_ids.rs
+ *   php scripts/gen_tokenizer_ids.php /path/to/reference/php \
  *       crates/php-engine/src/builtins/tokenizer_ids.rs
  *
  * The `T_*` values are the reference build's: ext/tokenizer hands them out from
@@ -13,7 +13,8 @@
  * php-src's `ext/tokenizer/tokenizer_data.stub.php` (each `@cvalue T_...`)
  * and asks the reference PHP for each value, exactly like
  * gen_stub_constants.php, so no numbers are copied into the script. Run it
- * with the same `/opt/homebrew/bin/php` the differential suite uses.
+ * with the same reference binary the differential suite uses. Set PHP_SRC
+ * to use a source checkout outside the default reference worktree.
  *
  * The table holds both directions: `id` for token_get_all()'s `[id, text,
  * line]` elements and `name` for token_name()/PhpToken::getTokenName().
@@ -50,12 +51,8 @@ if (realpath(PHP_BINARY) !== realpath($REF)) {
     exit($status);
 }
 
-$src = dirname(__DIR__, 2) . '/ext/tokenizer/tokenizer_data.stub.php';
-if (!is_file($src)) {
-    // fall back to the php-src checkout this repo is developed against
-    $src = getenv('PHP_SRC') ?: '/Users/eagle/Sourcecode/php-src';
-    $src .= '/ext/tokenizer/tokenizer_data.stub.php';
-}
+$phpSrc = getenv('PHP_SRC') ?: dirname(__DIR__) . '/target/php-reference-8.5.14-dev';
+$src = $phpSrc . '/ext/tokenizer/tokenizer_data.stub.php';
 if (!is_file($src)) {
     fwrite(STDERR, "error: tokenizer_data.stub.php not found\n");
     exit(1);
@@ -106,7 +103,7 @@ $out = "//! Generated token ids and names for ext/tokenizer (see\n";
 $out .= "//! scripts/gen_tokenizer_ids.php).\n//!\n";
 $out .= "//! Regenerate with:\n//!\n";
 $out .= "//! ```text\n";
-$out .= "//! php scripts/gen_tokenizer_ids.php /opt/homebrew/bin/php \\\n";
+$out .= "//! php scripts/gen_tokenizer_ids.php /path/to/reference/php \\\n";
 $out .= "//!     > crates/php-engine/src/builtins/tokenizer_ids.rs\n";
 $out .= "//! ```\n//!\n";
 $out .= "//! Do not edit by hand.\n\n";

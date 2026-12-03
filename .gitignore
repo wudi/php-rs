@@ -11,6 +11,10 @@ __pycache__/
 .scratchdir
 
 connect.inc
+/php_rs_ftok_case/
+/php_rs_ob_inc/
+/php_rs_ob_case/
+/php_rs_ob_paths/
 
 # local WordPress parity rig (macOS/OrbStack only, kept out of the repo)
 /docker/wordpress/

@@ -381,8 +381,6 @@ pub fn register(vm: &mut Vm) {
         ("PHP_SHLIB_SUFFIX", "so"),
         ("PHP_SAPI", vm.sapi_name),
         ("PHP_BINARY", php_binary()),
-        // The reference build's install paths and build date. The generated
-        // table is per platform; see scripts/gen_build_identity.php.
         ("DEFAULT_INCLUDE_PATH", ".:"),
         // PCRE_* is live-queried from the linked pcre2 in pcre::register, which
         // runs after this table (constants are first-wins). ICONV_IMPL and

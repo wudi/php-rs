@@ -1,16 +1,16 @@
 #!/bin/bash
-# Test databases for the PDO drivers (TODO P0.3).
+# Test databases for the PDO drivers.
 #
-# `up` starts MySQL, PostgreSQL and SQL Server on non-default ports so they
-# never collide with a developer's own servers, then exports the variables
-# php-src's pdo_* tests read. Source it to get them into the current shell:
+# `up` starts MySQL, PostgreSQL and SQL Server on non-default loopback ports
+# and exports the variables php-src's pdo_* tests read. Source it to set
+# them in the current shell:
 #
 #   . scripts/test_servers.sh up
-#   REF_PHP=/opt/homebrew/bin/php python3 -I scripts/phpt.py -j 8 -t 60 \
-#       /Users/eagle/Sourcecode/php-src/ext/pdo_pgsql/tests
+#   python3 -I scripts/phpt.py -j 1 \
+#       /path/to/php-src/ext/pdo_pgsql/tests
 #
 # `down` removes the containers; `status` prints what is reachable.
-# Ports: pg 55432, mysql 53306, mssql 51433 (1433/UDP is often taken on macOS).
+# Local ports: pg 55432, mysql 53306, mssql 51433.
 set -u
 
 PG_PORT=55432
@@ -36,15 +36,15 @@ up() {
     docker rm -f php-rs-pg php-rs-mysql php-rs-mssql >/dev/null 2>&1
     docker run -d --name php-rs-pg -e POSTGRES_PASSWORD=$PG_PASS \
         -e POSTGRES_USER=postgres -e POSTGRES_DB=test \
-        -p $PG_PORT:5432 postgres:16-alpine >/dev/null
+        -p "127.0.0.1:$PG_PORT:5432" postgres:16-alpine >/dev/null
     docker run -d --name php-rs-mysql -e MYSQL_ALLOW_EMPTY_PASSWORD=yes \
-        -e MYSQL_DATABASE=test -p $MYSQL_PORT:3306 mysql:latest >/dev/null
+        -e MYSQL_DATABASE=test -p "127.0.0.1:$MYSQL_PORT:3306" mysql:latest >/dev/null
     # azure-sql-edge is the only SQL Server build with an arm64 manifest;
     # the 2022 image is amd64-only. FreeTDS (libsybdb, what pdo_dblib links)
     # is used as the client rather than sqlcmd, which the image no longer ships.
     docker run -d --name php-rs-mssql -e ACCEPT_EULA=Y \
         -e SA_PASSWORD="$MSSQL_PASS" -e MSSQL_PID=Developer \
-        -p $MSSQL_PORT:1433 mcr.microsoft.com/azure-sql-edge:latest >/dev/null
+        -p "127.0.0.1:$MSSQL_PORT:1433" mcr.microsoft.com/azure-sql-edge:latest >/dev/null
 
     wait_for postgres "docker exec php-rs-pg pg_isready -U postgres" || return 1
     wait_for mysql "docker exec php-rs-mysql mysqladmin ping -uroot" || return 1

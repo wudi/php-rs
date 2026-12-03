@@ -556,10 +556,10 @@ vendor-like directory.
 
 The server is also checked end to end with scripted JSON-RPC sessions over
 stdio. `.github/workflows/php-ls.yml` runs formatting, a `-Dwarnings` release
-build and these tests on every push and pull request; the job covers `php-ls`
-and the front-end crates only, because `php-engine` links macOS-only native
-libraries. The wider repository gates (`REF_PHP=/opt/homebrew/bin/php tests/run.sh`,
-`scripts/diff_parser.py`) apply when the shared lexer, parser or AST changes.
+build and these tests on every push and pull request. The job covers `php-ls`
+and the frontend crates. When the shared lexer, parser or AST changes, also run
+`tests/run.sh` and `scripts/diff_parser.py` with the
+[pinned PHP reference](php-8.5.14-upgrade.md).
 
 ### Builtin definitions
 

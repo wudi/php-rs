@@ -1,0 +1,20 @@
+# Third-party notices
+
+- **php-src and Zend Engine** provide the adapted PHP grammar, extension
+  declarations and test fixtures, including the SWF, TIFF and ICO files from
+  `ext/standard/tests/image/` at the pinned reference revision. This
+  distribution uses the upstream
+  [Modified BSD License](LICENSE-PHP-BSD) for code covered by the legacy
+  PHP and Zend Engine licenses, under their later-version provisions.
+  The pinned sources shipped with the [PHP License 3.01](LICENSE-PHP)
+  and [Zend Engine License 2.00](LICENSE-ZEND).
+  See [PHP's licensing notes](https://www.php.net/license/).
+- **timelib** is vendored from php-src's `ext/date/lib` and includes its
+  [MIT license](crates/php-engine/third_party/timelib/LICENSE.rst).
+- **Lexbor** includes its [license](crates/php-engine/third_party/lexbor/LICENSE)
+  and [notice](crates/php-engine/third_party/lexbor/NOTICE).
+- **file/libmagic** includes its
+  [license](crates/php-engine/third_party/fileinfo/LICENSE).
+- **Composer** and the bundled SPDX library include their
+  [Composer license](crates/php-cli/src/composer/runtime/LICENSE) and
+  [SPDX library license](crates/php-cli/src/composer/runtime/spdx/LICENSE).

@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Per-suite PHPT verdicts for TODO.md's baseline tables.
+"""Record and summarize PHPT verdicts by suite.
 
-`phpt.py -o failures.txt` writes failing paths only. The tables in TODO.md
-quote pass/skip/stale per suite too, so this runs the same `phpt.check()` over
-a whole corpus and writes `verdict<TAB>relative/path` for every test, which
-`--table` aggregates the way the tables are grouped.
+Run `phpt.check()` over a corpus and write `verdict<TAB>relative/path` for
+every test. Use `--table` to aggregate the saved results by suite.
 
-  scripts/phpt_suites.py /Users/eagle/Sourcecode/php-src verdicts.tsv -j 4
+  scripts/phpt_suites.py /path/to/php-src verdicts.tsv -j 4
   scripts/phpt_suites.py --table verdicts.tsv
   scripts/phpt_suites.py --table verdicts.tsv --dir ext/dom   # one suite
 
@@ -27,7 +25,7 @@ VERDICTS = ("pass", "fail", "skip", "stale")
 
 
 def suite_of(rel):
-    """The grouping TODO.md uses: ext/<name>, Zend/tests, tests/<dir>, sapi/<sapi>.
+    """Group by ext/<name>, Zend/tests, tests/<dir>, or sapi/<sapi>.
 
     Only paths at least three components deep get the second-level key, so a
     per-suite run (root `ext/calendar`, paths `tests/x.phpt`) collapses to one

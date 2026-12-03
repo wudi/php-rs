@@ -1,12 +1,20 @@
 # Test corpus
 
-Differential cases: each `.php` file is run through `php-rs --run` and the
-reference PHP, and outputs must match byte-for-byte.
+From the repository root, build the interpreter and run the differential cases:
 
-Regenerate expected outputs (requires the reference php):
+```sh
+cargo build --release --locked
+tests/run.sh
+```
 
-    ./run.sh update
+The runner compares merged stdout and stderr plus exit status with the
+[reference PHP CLI](../docs/php-8.5.14-upgrade.md) under `-n`. Tests that declare
+`// requires: extension` are skipped if the reference lacks that extension.
 
-Run the suite:
+To compare upstream PHPTs, pass files or directories to the PHPT runner:
 
-    ./run.sh
+```sh
+python3 -I scripts/phpt.py -v /path/to/php-src/tests/lang
+```
+
+See [the development workflow](../AGENTS.md) for verdicts and known limits.
