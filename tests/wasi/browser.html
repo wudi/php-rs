@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>php-rs WASM test</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+  body { width: min(48rem, calc(100% - 2rem)); margin: 2.5rem auto; }
+  h1 { margin: 0 0 1.5rem; letter-spacing: -.04em; }
+  h2 { margin: 0; font-size: 1rem; }
+  section { margin-bottom: 1rem; padding: 1.25rem; border: 1px solid GrayText; border-radius: .75rem; }
+  header, .result { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem; }
+  header { justify-content: space-between; }
+  button { padding: .35rem .75rem; border-radius: .4rem; font: inherit; cursor: pointer; }
+  ul { margin: .75rem 0 0; padding-left: 1.25rem; }
+  textarea, pre { font: .9rem/1.5 ui-monospace, monospace; }
+  textarea { display: block; box-sizing: border-box; width: 100%; min-height: 8rem; margin: .75rem 0; padding: .75rem; resize: vertical; }
+  pre { min-height: 1.5em; padding: .65rem; margin: .25rem 0 .75rem; background: Field; border: 1px solid GrayText; border-radius: .35rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .result { margin-bottom: .75rem; }
+  #smoke-status { margin-top: .75rem; }
+</style>
+<main>
+  <h1>php-rs WASM test</h1>
+  <section aria-labelledby="smoke-heading">
+    <header>
+      <h2 id="smoke-heading">Browser smoke tests</h2>
+      <button id="smoke">Run smoke tests</button>
+    </header>
+    <div id="smoke-status" role="status"></div>
+    <ul id="cases" hidden></ul>
+  </section>
+  <section aria-labelledby="source-label">
+    <h2 id="source-label"><label for="source">PHP source</label></h2>
+    <textarea id="source" spellcheck="false">&lt;?php
+echo json_encode(["sum" => array_sum([1, 2, 3])]), PHP_EOL;</textarea>
+    <div class="result">
+      <button id="run">Run PHP</button>
+      <span id="run-status" role="status"></span>
+    </div>
+    <h2>stdout</h2>
+    <pre id="stdout"></pre>
+    <h2>stderr</h2>
+    <pre id="stderr"></pre>
+  </section>
+</main>
+<script type="module">
+  const smokeCases = [
+    {
+      name: "PHP source on stdin",
+      stdin: '<?php echo json_encode(["sum" => array_sum([1, 2, 3])]), PHP_EOL;',
+      expected: { exitCode: 0, stdout: '{"sum":6}\n', stderr: "" },
+    },
+    {
+      name: "Separate stdout and stderr with exit 7",
+      args: ["-r", 'fwrite(STDOUT, "输出"); fwrite(STDERR, "err"); exit(7);'],
+      expected: { exitCode: 7, stdout: "输出", stderr: "err" },
+    },
+  ];
+
+  const byId = id => document.getElementById(id);
+  const smokeButton = byId("smoke");
+  const runButton = byId("run");
+  const smokeStatus = byId("smoke-status");
+  const runStatus = byId("run-status");
+  const cases = byId("cases");
+
+  async function run(commands, status, showResults) {
+    smokeButton.disabled = runButton.disabled = true;
+    status.textContent = "Running…";
+    let worker;
+    let timeout;
+    try {
+      worker = new Worker("./browser-worker.js", { type: "module" });
+      const results = await new Promise((resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error("WASM run timed out after 15 seconds.")), 15_000);
+        worker.onmessage = ({ data }) => {
+          if (data.error) reject(new Error(data.error));
+          else resolve(data.results);
+        };
+        worker.onerror = event => reject(new Error(event.message || "Cannot start the WASM worker. Serve the repository over HTTP."));
+        worker.postMessage(commands);
+      });
+      showResults(results);
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      clearTimeout(timeout);
+      worker?.terminate();
+      smokeButton.disabled = runButton.disabled = false;
+    }
+  }
+
+  function runSmokeTests() {
+    cases.replaceChildren();
+    cases.hidden = true;
+    const commands = smokeCases.map(({ args, stdin }) => ({ args, stdin }));
+    return run(commands, smokeStatus, results => {
+      let passed = 0;
+      for (const [i, { name, expected }] of smokeCases.entries()) {
+        const actual = results[i];
+        const matches = Object.keys(expected).every(key => actual[key] === expected[key]);
+        const item = document.createElement("li");
+        item.textContent = `${name} · ${matches ? "PASS" : "FAIL"}`;
+        if (matches) {
+          passed++;
+        } else {
+          const details = document.createElement("pre");
+          details.textContent = `Expected ${JSON.stringify(expected)}\nActual   ${JSON.stringify(actual)}`;
+          item.append(details);
+        }
+        cases.append(item);
+      }
+      cases.hidden = false;
+      smokeStatus.textContent = `${passed} of ${smokeCases.length} tests passed`;
+    });
+  }
+
+  smokeButton.addEventListener("click", runSmokeTests);
+  runButton.addEventListener("click", () => {
+    byId("stdout").textContent = byId("stderr").textContent = "";
+    run([{ stdin: byId("source").value }], runStatus, ([result]) => {
+      byId("stdout").textContent = result.stdout;
+      byId("stderr").textContent = result.stderr;
+      runStatus.textContent = `Exit code ${result.exitCode}`;
+    });
+  });
+  runSmokeTests();
+</script>
+</html>

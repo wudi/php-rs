@@ -72,6 +72,18 @@ calls can delay timeout reporting until the VM resumes.
 python3 tests/wasi/smoke.py target/wasm32-wasip1/release/php-rs-wasi.wasm
 ```
 
+After building the WASI command, install the browser WASI shim and serve the
+workspace from its root.
+
+```sh
+npm install --prefix target/wasi-browser --no-save --no-package-lock @bjorn3/browser_wasi_shim@0.4.2
+python3 -m http.server --bind 127.0.0.1 8000
+```
+
+Open [the browser smoke test](http://127.0.0.1:8000/tests/wasi/browser.html).
+It runs two checks on load and lets you run your own PHP source, with the
+exit code and both output streams displayed in the page.
+
 ### Build outputs
 
 The binaries are `target/release/php-rs` and `target/release/php-fpm`.
