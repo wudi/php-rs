@@ -44,7 +44,7 @@ flowchart LR
    - Configured `max_entries` (default `65,536`) and `max_bytes` (default `64 MiB`) are enforced atomically across shards, lazily sweeping expired TTL entries before rejecting writes.
 3. **100% `php -n` Differential Parity**:
    - The `phprs_shared_*` functions are resolved lazily in `Vm::find_function` *only* when `vm.shared_store.is_some()`.
-   - Default CLI execution (`php-rs -n ...`) leaves `shared_store = None`, keeping `get_loaded_extensions()`, `get_defined_functions()`, and `function_exists()` 100% byte-identical to reference PHP 8.5.
+   - Default CLI execution leaves `shared_store = None`. The shared-store API stays hidden from extension and function introspection.
 
 ## Enabling the Shared Store
 

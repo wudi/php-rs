@@ -2,7 +2,8 @@
 
 php-rs targets PHP 8.5.14-dev, php-src commit `50207d1f5ad`. The differential
 runners invoke both interpreters with `-n` and compare merged output and exit
-status.
+status. Use differences to investigate PHP behavior and account for php-rs
+product identity and build metadata when interpreting the results.
 
 ## Build the reference
 
@@ -29,9 +30,8 @@ container and its matching reference.
 
 The default build reports php-rs metadata and conventional `/usr/local`
 install paths. Set `extension_dir` explicitly if modules are installed
-elsewhere. For a differential run that compares `phpinfo()`, `php -v`, or
-the reference's install paths, generate a local table and pass its absolute
-path to Cargo:
+elsewhere. To investigate reference-specific `phpinfo()` build fields or
+install paths, generate a local table and pass its absolute path to Cargo.
 
 ```sh
 ref="$PWD/target/php-reference-8.5.14-dev/sapi/cli/php"
@@ -42,4 +42,4 @@ PHPRS_BUILD_IDENTITY="$identity" cargo build --release --locked
 
 The generated table contains the reference's build system and configuration
 paths. Keep it under `target/` and use a default build for distribution.
-Linked library versions and platform data can still affect the comparison.
+Version banners always report the php-rs build identity.

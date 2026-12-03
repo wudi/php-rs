@@ -8,7 +8,8 @@ tests/run.sh
 ```
 
 The runner compares merged stdout and stderr plus exit status with the
-[reference PHP CLI](../docs/php-8.5.14-upgrade.md) under `-n`. Tests that declare
+[reference PHP CLI](../docs/php-8.5.14-upgrade.md) under `-n`. Use reported
+differences to diagnose behavior differences. Tests that declare
 `// requires: extension` are skipped if the reference lacks that extension.
 
 To compare upstream PHPTs, pass files or directories to the PHPT runner:

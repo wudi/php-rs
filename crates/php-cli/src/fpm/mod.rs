@@ -253,16 +253,8 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-/// The whole `php-fpm` run. Returns the process exit status.
-/// `php_print_version` for this SAPI. The date is the pinned reference FPM's
-/// build stamp: the differential compares `php-fpm -v` byte for byte, and
-/// `build_identity.rs` is the CLI binary's date, not this one.
 fn print_version() {
-    println!("PHP 8.5.14-dev (fpm-fcgi) (built: Nov 28 2026 09:46:24) (NTS)");
-    println!("Copyright (c) The PHP Group");
-    println!("Built by php-rs reference");
-    println!("Zend Engine v4.5.14-dev, Copyright (c) Zend Technologies");
-    println!("    with Zend OPcache v8.5.14-dev, Copyright (c), by Zend Technologies");
+    print!("{}", crate::version_banner("fpm-fcgi"));
 }
 
 /// `php_cgi_usage` (`fpm_main.c`). Invalid options and extra arguments print

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Differential test runner: php-rs vs reference php, byte-identical output.
+# Compare php-rs with reference PHP to flag output and exit-status differences.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/target/release/php-rs"

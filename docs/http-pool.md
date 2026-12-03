@@ -41,7 +41,7 @@ flowchart LR
 3. **Sandbox, Memory Accounting & 100% `php -n` Parity**:
    - Every outbound host is validated through `sandbox::check_net()` on the active PHP call stack *before* spawning Tokio tasks (preserving confused-deputy protection under `--policy`).
    - Tokio/pool allocations run inside `crate::mem::pause()`, while returned PHP arrays allocate normally on the calling request's heap.
-   - `phprs_http_*` is resolved lazily in `Vm::find_function` *only* when `vm.http_pool.is_some()` — default `php -n` CLI runs stay 100% byte-identical to reference PHP 8.5.
+   - `Vm::find_function` resolves `phprs_http_*` only when a pool is attached. The default CLI leaves the pool API hidden.
 
 ## Enabling the Async HTTP Pool
 

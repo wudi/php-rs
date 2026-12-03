@@ -21,5 +21,5 @@ fresh corpus results.
 - **Performance.** Track the current benchmark commands, measurements and
   optimization work in the [interpreter roadmap](docs/performance-roadmap.md).
 
-See [AGENTS.md](AGENTS.md#known-differential-limits) for the scope of byte-exact
-comparison.
+See [AGENTS.md](AGENTS.md#known-differential-limits) for known differences to
+consider when reviewing the results.

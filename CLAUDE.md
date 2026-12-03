@@ -2,10 +2,11 @@
 
 ## What this is
 
-`php-rs`: a PHP 8.5 interpreter in Rust that closely follows php-src (Zend). Success means
-**output identical to the reference `php` byte for byte**. When behavior is unclear, check how
-Zend does it (`zend_language_scanner.l`, `zend_language_parser.y`, `zend_compile.c`,
-`zend_vm_def.h`) and match it, including warning text and evaluation order.
+`php-rs` is a PHP 8.5 interpreter written in Rust. It targets behavior
+compatible with php-src, including values, error semantics and evaluation
+order. Check the upstream source when behavior is unclear. See
+[AGENTS.md](AGENTS.md#compatibility-and-branding) for the compatibility and
+product identity rules.
 
 The compatibility target is PHP **8.5.14-dev**, pinned to php-src `50207d1f5ad`.
 Build the reference CLI using `python3 scripts/build_reference_php.py /path/to/php-src`.

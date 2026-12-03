@@ -1548,15 +1548,16 @@ fn call_str(vm: &mut Vm, name: &str, what: &str) -> String {
 fn print_general(p: &mut Printer) {
     let uname = php_uname_a();
     if p.text {
-        p.row(&row(&["PHP Version", PHP_VERSION]));
+        p.row(&row(&["php-rs Version", env!("CARGO_PKG_VERSION")]));
     } else {
         p.box_start(true);
-        p.put("<h1 class=\"p\">PHP Version ");
-        p.put(PHP_VERSION);
+        p.put("<h1 class=\"p\">php-rs ");
+        p.put(env!("CARGO_PKG_VERSION"));
         p.put("</h1>\n");
     }
     p.box_end();
     p.table_start();
+    p.row(&row(&["PHP Version", PHP_VERSION]));
     p.row(&row(&["System", &uname]));
     p.row(&row(&["Build Date", super::build_identity::BUILD_DATE]));
     p.row(&row(&["Build System", super::build_identity::BUILD_SYSTEM]));
@@ -1587,8 +1588,6 @@ fn print_general(p: &mut Printer) {
     p.row(&row(&["Additional .ini files parsed", "(none)"]));
     p.row(&row(&["PHP API", "20250925"]));
     p.row(&row(&["PHP Extension", "20250925"]));
-    p.row(&row(&["Zend Extension", "420250925"]));
-    p.row(&row(&["Zend Extension Build", "API420250925,NTS"]));
     p.row(&row(&["PHP Extension Build", "API20250925,NTS"]));
     p.row(&row(&["PHP Integer Size", "64 bits"]));
     p.row(&row(&[
@@ -1596,10 +1595,6 @@ fn print_general(p: &mut Printer) {
         if cfg!(debug_assertions) { "yes" } else { "no" },
     ]));
     p.row(&row(&["Thread Safety", "disabled"]));
-    p.row(&row(&["Zend Signal Handling", "enabled"]));
-    p.row(&row(&["Zend Memory Manager", "enabled"]));
-    p.row(&row(&["Zend Multibyte Support", "provided by mbstring"]));
-    p.row(&row(&["Zend Max Execution Timers", "disabled"]));
     p.row(&row(&["IPv6 Support", "enabled"]));
     p.row(&row(&[
         "DTrace Support",
@@ -1613,39 +1608,6 @@ fn print_general(p: &mut Printer) {
     let filters = stream_list(p.vm, "stream_get_filters");
     stream_hash(p, "Stream Filters", &filters);
     p.table_end();
-
-    p.box_start(false);
-    p.put("This program makes use of the Zend Scripting Language Engine:");
-    p.put(if p.text { "\n" } else { "<br />" });
-    let zend = ZEND_CORE_VERSION_INFO;
-    if p.text {
-        p.put(zend);
-    } else {
-        let mut escaped = Vec::new();
-        zend_html_puts(&mut escaped, zend.as_bytes());
-        p.put_bytes(&escaped);
-    }
-    p.box_end();
-}
-
-/// `ZEND_CORE_VERSION_INFO` (Zend/zend.c:79) plus the `with` line
-/// `zend_extensions` appends. The reference build's Zend version and OPcache
-/// extension are compile-time constants; php-rs reports the same strings so
-/// the box is byte-identical (its own `zend_version()` is unchanged).
-const ZEND_CORE_VERSION_INFO: &str = "Zend Engine v4.5.14-dev, Copyright (c) Zend Technologies\n    with Zend OPcache v8.5.14-dev, Copyright (c), by Zend Technologies\n";
-
-/// `zend_html_puts` (Zend/zend_highlight.c:50): only `<`, `>`, `&` and a tab
-/// are escaped; runs of spaces are kept.
-fn zend_html_puts(out: &mut Vec<u8>, s: &[u8]) {
-    for &c in s {
-        match c {
-            b'<' => out.extend_from_slice(b"&lt;"),
-            b'>' => out.extend_from_slice(b"&gt;"),
-            b'&' => out.extend_from_slice(b"&amp;"),
-            b'\t' => out.extend_from_slice(b"    "),
-            _ => out.push(c),
-        }
-    }
 }
 
 /// The values a `stream_get_*` builtin returns, in registration order.
@@ -2229,34 +2191,16 @@ fn print_credits(p: &mut Printer, flag: i64) {
 }
 
 fn print_license(p: &mut Printer) {
+    const NOTICE: &str = "php-rs project code is distributed under the MIT License. See LICENSE for the project license and THIRD-PARTY.md for bundled code and data.";
     if p.text {
-        p.put("\nPHP License\n");
-        p.put("This program is free software; you can redistribute it and/or modify\n");
-        p.put("it under the terms of the PHP License as published by the PHP Group\n");
-        p.put("and included in the distribution in the file:  LICENSE\n");
+        p.put("\nphp-rs License\n");
+        p.put(NOTICE);
         p.put("\n");
-        p.put("This program is distributed in the hope that it will be useful,\n");
-        p.put("but WITHOUT ANY WARRANTY; without even the implied warranty of\n");
-        p.put("MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\n");
-        p.put("\n");
-        p.put("If you did not receive a copy of the PHP license, or have any\n");
-        p.put("questions about PHP licensing, please contact license@php.net.\n");
     } else {
-        p.section("PHP License");
+        p.section("php-rs License");
         p.box_start(false);
-        p.put("<p>\n");
-        p.put("This program is free software; you can redistribute it and/or modify ");
-        p.put("it under the terms of the PHP License as published by the PHP Group ");
-        p.put("and included in the distribution in the file:  LICENSE\n");
-        p.put("</p>\n");
         p.put("<p>");
-        p.put("This program is distributed in the hope that it will be useful, ");
-        p.put("but WITHOUT ANY WARRANTY; without even the implied warranty of ");
-        p.put("MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\n");
-        p.put("</p>\n");
-        p.put("<p>");
-        p.put("If you did not receive a copy of the PHP license, or have any questions about ");
-        p.put("PHP licensing, please contact license@php.net.\n");
+        p.put(NOTICE);
         p.put("</p>\n");
         p.box_end();
     }
@@ -2348,8 +2292,8 @@ fn print_html_head(out: &mut Vec<u8>) {
           <style type=\"text/css\">\n",
     );
     out.extend_from_slice(CSS.as_bytes());
-    out.extend_from_slice(b"</style>\n<title>PHP ");
-    out.extend_from_slice(PHP_VERSION.as_bytes());
+    out.extend_from_slice(b"</style>\n<title>php-rs ");
+    out.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
     out.extend_from_slice(
         b" - phpinfo()</title><meta name=\"ROBOTS\" content=\"NOINDEX,NOFOLLOW,NOARCHIVE\" />\
           </head>\n<body><div class=\"center\">\n",
@@ -2394,7 +2338,7 @@ hr {width: 934px; background-color: #ccc; border: 0; height: 1px;}
 
 static CREDITS_GENERAL: &[(&str, &str)] = &[
     (
-        "Zend Scripting Language Engine",
+        "Reference interpreter",
         "Andi Gutmans, Zeev Suraski, Stanislav Malyshev, Marcus Boerger, Dmitry Stogov, Xinchen Hui, Nikita Popov",
     ),
     (
@@ -2725,13 +2669,5 @@ mod tests {
         let n = seen.len();
         seen.dedup();
         assert_eq!(seen.len(), n);
-    }
-
-    /// `zend_html_puts` escapes only `<`, `>`, `&` and a tab.
-    #[test]
-    fn zend_html_puts_escapes() {
-        let mut out = Vec::new();
-        zend_html_puts(&mut out, b"a <b> & c\td  e");
-        assert_eq!(out, b"a &lt;b&gt; &amp; c    d  e");
     }
 }

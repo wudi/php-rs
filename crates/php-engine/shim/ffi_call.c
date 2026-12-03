@@ -193,12 +193,8 @@ static size_t php_rs_zend_printf_impl(const char *format, ...) {
 
 size_t (*zend_printf)(const char *, ...) = php_rs_zend_printf_impl;
 
-static const char php_rs_zend_version[] =
-    "Zend Engine v4.5.14-dev, Copyright (c) Zend Technologies\n"
-    "    with Zend OPcache v8.5.14-dev, Copyright (c), by Zend Technologies\n";
-
 const char *get_zend_version(void) {
-    return php_rs_zend_version;
+    return "php-rs " PHPRS_VERSION "\n";
 }
 
 /* zend_inline_hash_func, including the high bit that keeps the hash non-zero. */

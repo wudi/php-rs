@@ -2,8 +2,8 @@
 
 A PHP 8.5 interpreter written in Rust.
 
-php-rs is a work in progress. Compatibility testing targets PHP 8.5.14-dev
-at php-src commit `50207d1f5ad`.
+php-rs is a work in progress. It targets behavior compatible with PHP
+8.5.14-dev at php-src commit `50207d1f5ad`.
 
 ## Build
 
@@ -55,6 +55,7 @@ for editor setup.
 
 ```bash
 export PATH="$PWD/target/release:$PATH"
+php-rs -v                     # product version and build information
 php-rs script.php            # run a file; extra args become $argv
 php-rs -r 'echo "hi\n";'     # run code without tags
 php-rs -l script.php         # lint
@@ -62,6 +63,10 @@ php-rs --run script.php      # explicit run form
 php-rs --ast script.php      # dump the AST
 php-rs --tokens script.php   # token dump
 ```
+
+Version output includes the Rust compiler, UTC build time, and short Git
+commit ID when the checkout is available. Set `SOURCE_DATE_EPOCH` to fix the
+reported build time for reproducible builds.
 
 ## Architecture
 
@@ -108,7 +113,8 @@ tests/run.sh
 python3 -I scripts/phpt.py -v /path/to/php-src/tests/lang
 ```
 
-See [the development workflow](AGENTS.md) for test verdicts and known limits.
+Exact output differences help diagnose behavior differences. See
+[the development workflow](AGENTS.md) for test verdicts and known limits.
 
 ## License
 

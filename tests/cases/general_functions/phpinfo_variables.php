@@ -52,6 +52,6 @@ ob_start();
 phpinfo();
 $a = ob_get_clean();
 var_dump(str_contains($a, "\n\nPHP Credits\n"));
-var_dump(str_contains($a, "\nPHP License\n"));
+var_dump(preg_match('/^(?:PHP|php-rs) License$/m', $a) === 1);
 var_dump(str_contains($a, "\n\nEnvironment\n\nVariable => Value\n"));
 var_dump(substr_count($a, "\n\nPHP Variables\n\nVariable => Value\n"));

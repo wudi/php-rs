@@ -3,6 +3,17 @@
 See [README.md](README.md) for build commands and [CLAUDE.md](CLAUDE.md)
 for architecture and generated-source maintenance.
 
+## Compatibility and branding
+
+- Match PHP's observable behavior, including return values, errors, side
+  effects, and evaluation order. Exact output comparisons help diagnose
+  differences. Product banners, build metadata, and diagnostic wording can
+  differ when the behavior is equivalent.
+- Use **php-rs** as the product identity in version banners, runtime
+  information, and project documentation. Use PHP and Zend names for
+  compatibility references, existing PHP API identifiers, and upstream
+  attribution.
+
 ## Compatibility workflow
 
 - Compare merged stdout/stderr and exit status against PHP 8.5.14-dev
@@ -17,7 +28,7 @@ for architecture and generated-source maintenance.
 - Run `cargo fmt --all --check`, build release with zero warnings, run the
   applicable Rust and differential tests, and rebase onto `master` before
   starting and reporting. If the rebase changes the source, repeat the affected
-  checks. Check the exact behavior with a small direct comparison as well.
+  checks. Confirm the relevant behavior with a small direct comparison.
 - Add a focused case under `tests/cases/<area>/` when fixing PHP behavior. For
   php-src language regressions, put the extracted case in
   `tests/cases/php_src_lang/` and run the original PHPT too.
@@ -35,8 +46,8 @@ for architecture and generated-source maintenance.
 The PHPT runner locks each source test, reruns fixture setup for php-rs after
 the reference cleanup, and cleans up timed-out children. It reports `stale`
 when the two outputs differ and the reference also disagrees with the PHPT
-expectation. Timeouts fail. Compare suite counts from the same runner, reference
-and configuration.
+expectation. Timeouts fail. Review differences for their effect on program
+behavior. Compare suite counts from the same runner, reference and configuration.
 
 ## Known differential limits
 

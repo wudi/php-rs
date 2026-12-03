@@ -365,25 +365,8 @@ fn run_file(path: &str, rest: &[String], ini: &[(String, String)]) -> ExitCode {
     ExitCode::from(vm.run_main(path) as u8)
 }
 
-/// `-v`: `php_print_version` (`php_get_version` for the CLI SAPI).
 fn version() -> ExitCode {
-    let version = php_engine::builtins::constants::PHP_VERSION;
-    let date = php_engine::builtins::build_identity::BUILD_DATE;
-    out!("PHP {version} (cli) (built: {date}) (NTS)\nCopyright (c) The PHP Group\n");
-    if let Some(provider) = php_engine::builtins::build_identity::BUILD_PROVIDER {
-        out!("Built by {provider}\n");
-    }
-    out!("Zend Engine v4.5.14-dev, Copyright (c) Zend Technologies\n");
-    let registry = php_cli::native::registry();
-    for module in registry.definitions() {
-        if module.is_zend_extension {
-            out!(
-                "    with {} v{}, Copyright (c), by Zend Technologies\n",
-                module.name,
-                module.version()
-            );
-        }
-    }
+    out!("{}", php_cli::version_banner("cli"));
     ExitCode::SUCCESS
 }
 

@@ -18,8 +18,8 @@ the comparison at ~line 2584, and TestFile::readFile for sections):
     placeholder inside `%r` is translated too;
   * an unbalanced `%r` is literal text, not a tag.
 
-Verdicts: `pass` (byte-identical output), `fail` (they differ and the reference
-agrees with the test, so it is a php-rs bug -- or either side timed out), `skip`
+Verdicts: `pass` (matching output and exit status), `fail` (a difference
+to investigate when the reference agrees with the test, or a timeout), `skip`
 (unsupported section, reference lacks a required extension, reference SKIPIF
 says skip), `stale` (they differ and the reference *also* disagrees with the
 test's own expectation, so the test is wrong). `--XFAIL--` needs no special
@@ -501,8 +501,8 @@ def _check_locked(secs, path, d, timeout, verbose):
 def check(path, timeout=DEFAULT_TIMEOUT, verbose=False):
     """Verdict for one test.
 
-    pass  our output == reference output
-    fail  they differ and the reference agrees with the test (a php-rs bug);
+    pass  output and exit status match the reference
+    fail  output or exit status differs and the reference agrees with the test;
           also a timeout on either side
     skip  unsupported section, reference lacks a required extension, or the
           reference SKIPIF says skip

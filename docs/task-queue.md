@@ -8,7 +8,7 @@
   - **Callable target** (e.g. `'App\\Jobs\\Mailer::send'`, `'compute_report'`): invokes a preloaded or `.phprs-idx`-indexed PHP function/static method directly with `$payload` as its first argument.
   - **Script file target** (e.g. `__DIR__ . '/jobs/report.php'`): runs a PHP script file where `phprs_task_payload()` reads the payload and `return $val;` becomes the task result.
 - **Zero-Serialization Cross-Thread Transfer**: Payloads and return values cross threads via `SharedVal` (zero `serialize()` / JSON overhead, zero `Rc` sharing, strict `mem::pause()` isolation).
-- **Zero `php -n` Drift**: `phprs_task_*` functions are lazily resolved in `Vm::find_function` *only* when a `TaskQueue` is attached (`php-rs serve` by default, or CLI `--tasks` / `--task-workers N`). Standard `php-rs script.php` stays 100% byte-identical to `php 8.5.14-dev -n`.
+- **Task API availability**. `Vm::find_function` resolves `phprs_task_*` only when a `TaskQueue` is attached by `php-rs serve` or by the CLI flags `--tasks` and `--task-workers N`.
 
 ---
 

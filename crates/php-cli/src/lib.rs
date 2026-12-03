@@ -12,6 +12,17 @@ pub mod server;
 pub mod tasks;
 pub mod worker;
 
+pub fn version_banner(sapi: &str) -> String {
+    format!(
+        "php-rs {} ({sapi})\nPHP compatibility target {}\nRust compiler {}\nBuild time {}\nGit commit {}\n",
+        env!("CARGO_PKG_VERSION"),
+        php_engine::builtins::constants::PHP_VERSION,
+        env!("PHPRS_RUSTC_VERSION"),
+        env!("PHPRS_BUILD_TIME"),
+        env!("PHPRS_GIT_COMMIT"),
+    )
+}
+
 // Selected once by the CLI, shared read-only by worker VMs.
 static INI_FILES: std::sync::OnceLock<(Option<std::path::PathBuf>, Vec<std::path::PathBuf>)> =
     std::sync::OnceLock::new();

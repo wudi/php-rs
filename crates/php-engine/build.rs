@@ -529,6 +529,10 @@ fn main() {
     println!("cargo:rerun-if-changed=shim/ffi_call.c");
     cc::Build::new()
         .file("shim/ffi_call.c")
+        .define(
+            "PHPRS_VERSION",
+            Some(concat!("\"", env!("CARGO_PKG_VERSION"), "\"")),
+        )
         .compile("php_rs_ffi_call");
     println!("cargo:rustc-link-lib=ffi");
     build_timelib();
