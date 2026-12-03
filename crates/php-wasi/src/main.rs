@@ -36,9 +36,9 @@ fn main() -> std::process::ExitCode {
     vm.argv
         .extend(args.map(|arg| ZStr::from_slice(arg.as_bytes())));
     let status = if let Some(script) = script {
-        vm.run_main(&script.to_string_lossy())
+        vm.run_main_path(std::path::Path::new(&script))
     } else if let Some(code) = code {
-        vm.run_direct(&code.to_string_lossy())
+        vm.run_direct_bytes(code.as_bytes())
     } else {
         let mut source = Vec::new();
         if let Err(err) = std::io::stdin().read_to_end(&mut source) {

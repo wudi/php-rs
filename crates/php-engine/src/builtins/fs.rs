@@ -1318,7 +1318,7 @@ pub struct StatBuf {
 }
 
 #[cfg(not(target_os = "wasi"))]
-pub(crate) fn stat_of(md: &std::fs::Metadata) -> StatBuf {
+fn stat_of(md: &std::fs::Metadata) -> StatBuf {
     StatBuf {
         dev: md.dev() as i64,
         ino: md.ino() as i64,
@@ -1336,26 +1336,67 @@ pub(crate) fn stat_of(md: &std::fs::Metadata) -> StatBuf {
     }
 }
 
-#[cfg(target_os = "wasi")]
-pub(crate) fn stat_of(md: &std::fs::Metadata) -> StatBuf {
-    let seconds = |time: std::io::Result<std::time::SystemTime>| {
-        time.ok()
-            .map_or(0, |time| crate::platform::unix_time(time).0)
+#[cfg(not(target_os = "wasi"))]
+fn stat_local(path: &[u8], follow: bool) -> std::io::Result<StatBuf> {
+    let metadata = if follow {
+        std::fs::metadata(os_path(path))
+    } else {
+        std::fs::symlink_metadata(os_path(path))
     };
+    metadata.map(|md| stat_of(&md))
+}
+
+#[cfg(not(target_os = "wasi"))]
+fn stat_file(file: &std::fs::File) -> std::io::Result<StatBuf> {
+    file.metadata().map(|md| stat_of(&md))
+}
+
+#[cfg(target_os = "wasi")]
+fn stat_local(path: &[u8], follow: bool) -> std::io::Result<StatBuf> {
+    let path = std::ffi::CString::new(path)?;
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // The C library implements both operations through WASI preopens.
+    let result = unsafe {
+        if follow {
+            libc::stat(path.as_ptr(), stat.as_mut_ptr())
+        } else {
+            libc::lstat(path.as_ptr(), stat.as_mut_ptr())
+        }
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // A successful stat call initializes the output structure.
+    Ok(stat_of(&unsafe { stat.assume_init() }))
+}
+
+#[cfg(target_os = "wasi")]
+fn stat_file(file: &std::fs::File) -> std::io::Result<StatBuf> {
+    use std::os::fd::AsRawFd;
+    let mut stat = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::fstat(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // A successful fstat call initializes the output structure.
+    Ok(stat_of(&unsafe { stat.assume_init() }))
+}
+
+#[cfg(target_os = "wasi")]
+fn stat_of(stat: &libc::stat) -> StatBuf {
     StatBuf {
-        dev: 0,
-        ino: 0,
-        mode: crate::platform::metadata_mode(md) as i64,
-        nlink: 1,
-        uid: 0,
-        gid: 0,
-        rdev: 0,
-        size: md.len() as i64,
-        atime: seconds(md.accessed()),
-        mtime: seconds(md.modified()),
-        ctime: 0,
-        blksize: -1,
-        blocks: -1,
+        dev: stat.st_dev as i64,
+        ino: stat.st_ino as i64,
+        mode: i64::from(stat.st_mode),
+        nlink: stat.st_nlink as i64,
+        uid: i64::from(stat.st_uid),
+        gid: i64::from(stat.st_gid),
+        rdev: stat.st_rdev as i64,
+        size: stat.st_size,
+        atime: stat.st_atim.tv_sec,
+        mtime: stat.st_mtim.tv_sec,
+        ctime: stat.st_ctim.tv_sec,
+        blksize: i64::from(stat.st_blksize),
+        blocks: stat.st_blocks,
     }
 }
 
@@ -1432,12 +1473,7 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
         fields_to_stat(&fields)
     } else {
         let full = absolute_path(&vm.cwd, path);
-        let metadata = if follow {
-            std::fs::metadata(os_path(&full))
-        } else {
-            std::fs::symlink_metadata(os_path(&full))
-        };
-        stat_of(&metadata.ok()?)
+        stat_local(&full, follow).ok()?
     };
     if cacheable && !follow {
         vm.ext.stat_cache.store(false, path, stat);
@@ -1569,9 +1605,9 @@ fn zip_ops_stat(s: &Stream) -> Option<super::zip::ZipStat> {
 /// memory.c's synthetic stat (TEMP forwards to its inner stream).
 pub(crate) fn stream_stat(s: &Stream) -> Option<StatBuf> {
     match &s.data {
-        StreamData::File(f) => f.metadata().ok().map(|m| stat_of(&m)),
+        StreamData::File(f) => stat_file(f).ok(),
         StreamData::Memory { buf, spill, .. } => match spill {
-            Some(f) => f.metadata().ok().map(|m| stat_of(&m)),
+            Some(f) => stat_file(f).ok(),
             None => Some(StatBuf {
                 dev: 0xC,
                 ino: 0,
@@ -2311,6 +2347,22 @@ fn copy_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     {
         return Zval::Bool(false);
     }
+    // Some WASI hosts report no inode identity. Resolve both plain paths
+    // before opening the destination so aliases still cannot truncate input.
+    #[cfg(target_os = "wasi")]
+    if let [a, b] = stats[..]
+        && (a.ino == 0 || b.ino == 0)
+        && plain
+        && super::streams::path_scheme(&to).is_none_or(|s| s.eq_ignore_ascii_case(b"file"))
+        && super::streams::user_wrapper_class(vm, &from).is_none()
+        && super::streams::user_wrapper_class(vm, &to).is_none()
+        && std::fs::canonicalize(os_path(&abs_path(vm, &from)))
+            .ok()
+            .zip(std::fs::canonicalize(os_path(&abs_path(vm, &to))).ok())
+            .is_some_and(|(from, to)| from == to)
+    {
+        return Zval::Bool(false);
+    }
     let Some(mut src) = crate::builtins::streams::open_read(vm, &from, "copy", &Some(ctx.clone()))
     else {
         return Zval::Bool(false);
@@ -2426,9 +2478,7 @@ pub(crate) fn stat_path_quiet(
     {
         return None;
     }
-    std::fs::metadata(os_path(&abs_path(vm, bare)))
-        .ok()
-        .map(|md| stat_of(&md))
+    stat_local(&abs_path(vm, bare), true).ok()
 }
 
 /// filestat.c:575: a non-plain wrapper's `stream_metadata` call, or None when
@@ -2927,8 +2977,8 @@ fn linkinfo(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Long(-1);
     }
     // link.c:100 is a bare VCWD_LSTAT: no wrapper is consulted
-    match std::fs::symlink_metadata(os_path(&abs_path(vm, &path))) {
-        Ok(md) => Zval::Long(stat_of(&md).dev),
+    match stat_local(&abs_path(vm, &path), false) {
+        Ok(stat) => Zval::Long(stat.dev),
         Err(e) => {
             let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
             vm.warn(format!("linkinfo(): {text}"));

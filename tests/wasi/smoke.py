@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Exercise the WASI command through Wasmtime."""
+"""Exercise the WASI command through Wasmtime and test raw WASI arguments."""
 
 import argparse
+import errno
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +13,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("module", type=Path)
     parser.add_argument("--wasmtime", default="wasmtime")
+    parser.add_argument("--node", default="node")
     parser.add_argument("--reference", type=Path)
     args = parser.parse_args()
     module = args.module.resolve()
@@ -23,6 +25,11 @@ def main():
         app = root / "app"
         app.mkdir()
         (root / "outside.txt").write_text("host data")
+        (app / "source.txt").write_bytes(b"keep")
+        (app / "destination.txt").write_bytes(b"replace")
+        (app / "alias.txt").symlink_to("source.txt")
+        os.link(app / "source.txt", app / "hardlink.txt")
+        (app / "outside-link.txt").symlink_to("../outside.txt")
         (app / "lib.php").write_text(
             "<?php class Library { public static function join($items) { "
             "return implode(':', $items); } }"
@@ -68,6 +75,59 @@ def main():
         expect(["-r", "exit(126);"], (1, b"", b""), compare=False)
         expect(["-r", 'var_dump(@file_get_contents("../outside.txt"));'],
                (0, b"bool(false)\n", b""), compare=False)
+        expect(["-r", 'var_dump(@file_get_contents("outside-link.txt"));'],
+               (0, b"bool(false)\n", b""), compare=False)
+        expect(
+            ["-r", 'foreach (["source.txt", "alias.txt", "hardlink.txt"] as $alias) { '
+             'var_dump(copy("source.txt", $alias)); } echo file_get_contents("source.txt");'],
+            (0, b"bool(false)\n" * 3 + b"keep", b""),
+        )
+        expect(
+            ["-r", 'var_dump(copy("source.txt", "destination.txt")); '
+             'echo file_get_contents("destination.txt");'],
+            (0, b"bool(true)\nkeep", b""),
+        )
+        expect(
+            ["-r", '$a = stat("source.txt"); $b = stat("destination.txt"); '
+             '$f = fstat(fopen("source.txt", "rb")); '
+             'var_dump($a["ino"] !== 0 && $a["ino"] !== $b["ino"], '
+             '$a["ino"] === $f["ino"] && $a["dev"] === $f["dev"], '
+             '$a["nlink"] === 2 && $a["size"] === $f["size"] && $a["size"] === 4); '
+             '$link = lstat("alias.txt"); $target = stat("alias.txt"); '
+             'var_dump(($link["mode"] & 0170000) === 0120000, '
+             '$link["ino"] !== $target["ino"] && $target["ino"] === $a["ino"]); '
+             'clearstatcache(); $target = stat("alias.txt"); $link = lstat("alias.txt"); '
+             'var_dump($link["ino"] !== $target["ino"]);'],
+            (0, b"bool(true)\n" * 6, b""),
+        )
+
+        # Wasmtime's CLI rejects non-UTF-8 argv. Inject the same byte arguments
+        # through the WASI imports and compare with the native PHP CLI.
+        node = os.path.abspath(args.node) if os.sep in args.node else args.node
+        byte_args = Path(__file__).with_name("byte_args.mjs").resolve()
+        raw_wasm = [node, "--no-warnings", str(byte_args), str(module)]
+        def expect_raw(php_args, output):
+            result = invoke(raw_wasm, [arg.hex() for arg in php_args])
+            assert (result.returncode, result.stdout, result.stderr) == (0, output, b""), result
+            if reference:
+                baseline = invoke([str(reference), "-n"], php_args)
+                assert (baseline.returncode, baseline.stdout, baseline.stderr) == (0, output, b""), baseline
+
+        expect_raw([b"-r", b'echo "\xff";'], b"\xff")
+        raw_name = b"script-\xff.php"
+        try:
+            with open(os.fsencode(app) + b"/" + raw_name, "wb") as file:
+                file.write(
+                    b"<?php echo basename(__FILE__), PHP_EOL, $argv[0], PHP_EOL, "
+                    b"basename(get_included_files()[0]), PHP_EOL;"
+                )
+        except OSError as error:
+            if error.errno != errno.EILSEQ:
+                raise
+            print("Skipped non-UTF-8 filename on a filesystem that rejects it")
+        else:
+            expect_raw([raw_name], (raw_name + b"\n") * 3)
+
         expect(
             ["-r", 'var_dump(extension_loaded("FFI"), class_exists("Fiber"), '
              'function_exists("exec"), in_array("http", stream_get_wrappers()), '

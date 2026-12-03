@@ -48,7 +48,7 @@ default-feature builds with native library shims.
 
 Build the WebAssembly command with [WASI SDK](https://github.com/WebAssembly/wasi-sdk/releases)
 and run it with [Wasmtime](https://docs.wasmtime.dev/cli-install.html).
-The smoke tests use WASI SDK 27 and Wasmtime 39.
+The smoke tests use WASI SDK 27, Wasmtime 39, and Node.js 24 or later for raw argument tests.
 
 ```sh
 rustup target add wasm32-wasip1

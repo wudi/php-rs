@@ -1926,7 +1926,13 @@ impl Vm<'_> {
 
     /// Compile and run the main script.
     pub fn run_main(&mut self, path: &str) -> i32 {
-        self.run_script(path, false);
+        self.run_main_path(std::path::Path::new(path))
+    }
+
+    /// Compile and run a main script at an OS path.
+    pub fn run_main_path(&mut self, path: &std::path::Path) -> i32 {
+        self.run_script_in_request(path, false);
+        self.shutdown();
         self.exit_status
     }
 
@@ -2072,17 +2078,22 @@ impl Vm<'_> {
     /// (sapi/cli/php_cli.c:990). The code is scanned as if it followed an open
     /// tag, so a leading `<?php` is a syntax error and `?>` still works.
     pub fn run_direct(&mut self, code: &str) -> i32 {
+        self.run_direct_bytes(code.as_bytes())
+    }
+
+    /// Execute command-line PHP source, preserving the supplied bytes.
+    pub fn run_direct_bytes(&mut self, code: &[u8]) -> i32 {
         let mut src = b"<?php ".to_vec();
-        src.extend_from_slice(code.as_bytes());
+        src.extend_from_slice(code);
         self.direct_mode = true;
-        self.execute_source(&src, "Command line code", false, true);
+        self.execute_source(&src, b"Command line code", false, true);
         self.shutdown();
         self.exit_status
     }
 
     pub fn run_stdin_source(&mut self, source: &[u8]) -> i32 {
         self.script_filename = Some(ZStr::empty());
-        self.execute_source(source, "Standard input code", false, true);
+        self.execute_source(source, b"Standard input code", false, true);
         self.shutdown();
         self.exit_status
     }
@@ -2091,19 +2102,19 @@ impl Vm<'_> {
     /// (`php_cli_server_dispatch_router`). The request stays open: the caller
     /// runs the target script next and calls `shutdown` once at the end.
     pub fn run_router_main(&mut self, path: &str) -> bool {
-        let v = self.run_script_in_request(path, true);
+        let v = self.run_script_in_request(std::path::Path::new(path), true);
         matches!(v, Some(Zval::Bool(false)))
     }
 
     /// The cli-server's target script, executed in the router's request.
     pub fn run_main_in_request(&mut self, path: &str) -> i32 {
-        self.run_script_in_request(path, false);
+        self.run_script_in_request(std::path::Path::new(path), false);
         self.exit_status
     }
 
     /// Execute a PHP script file for a background task and capture its `return` value.
     pub fn run_task_script(&mut self, path: &str) -> Option<Zval> {
-        self.run_script_in_request(path, true)
+        self.run_script_in_request(std::path::Path::new(path), true)
     }
 
     /// Initialize one request before compiling or executing PHP. A temporary
@@ -2282,32 +2293,24 @@ impl Vm<'_> {
         self.exit_status
     }
 
-    fn run_script(&mut self, path: &str, want_retval: bool) -> Option<Zval> {
-        let ret = self.run_script_in_request(path, want_retval);
-        self.shutdown();
-        ret
-    }
+    fn run_script_in_request(&mut self, path: &std::path::Path, want_retval: bool) -> Option<Zval> {
+        use crate::platform::OsStrExt;
 
-    fn run_script_in_request(&mut self, path: &str, want_retval: bool) -> Option<Zval> {
-        let abs = std::fs::canonicalize(path)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| path.to_string());
+        let absolute = std::fs::canonicalize(path).ok();
+        let filename = absolute.as_deref().unwrap_or(path).as_os_str().as_bytes();
         let src = match std::fs::read(path) {
             Ok(s) => s,
             Err(_) => {
-                self.stderr_write(format!("Could not open input file: {path}\n").as_bytes());
+                let mut message = b"Could not open input file: ".to_vec();
+                message.extend_from_slice(path.as_os_str().as_bytes());
+                message.push(b'\n');
+                self.stderr_write(&message);
                 // php_execute_script fails, so the CLI exits 1
                 self.exit_status = 1;
                 return None;
             }
         };
-        self.execute_main_source(&src, &abs, want_retval)
-    }
-
-    /// Request startup + execute + (no shutdown) for one main script. Returns
-    /// the script's return value when `want_retval`.
-    fn execute_main_source(&mut self, src: &[u8], abs: &str, want_retval: bool) -> Option<Zval> {
-        self.execute_source(src, abs, want_retval, false)
+        self.execute_source(&src, filename, want_retval, false)
     }
 
     /// `direct` is `php -r`'s eval body: not a file, so it is absent from
@@ -2315,7 +2318,7 @@ impl Vm<'_> {
     fn execute_source(
         &mut self,
         src: &[u8],
-        abs: &str,
+        filename: &[u8],
         want_retval: bool,
         direct: bool,
     ) -> Option<Zval> {
@@ -2323,22 +2326,21 @@ impl Vm<'_> {
         // native object is freed mid-script, when no builtin guard is active.
         #[cfg(feature = "ext-libxml")]
         let _vm_guard = crate::builtins::xmlrw::VmGuard::enter(self);
-        self.main_file = ZStr::from(abs.to_string());
+        self.main_file = ZStr::from_slice(filename);
         // the main script is opened through VCWD_REALPATH, so its absolute
         // name and every directory above it enter BG(realpath_cache)
         if !direct {
-            let absb = abs.as_bytes();
-            for prefix in crate::builtins::fs::realpath_prefixes(absb) {
+            for prefix in crate::builtins::fs::realpath_prefixes(filename) {
                 crate::builtins::fs::realpath_cache_add(self, prefix, prefix, true);
             }
-            crate::builtins::fs::realpath_cache_add(self, absb, absb, false);
+            crate::builtins::fs::realpath_cache_add(self, filename, filename, false);
         }
         if !self.start_request() {
             return None;
         }
         if !direct {
-            self.included.insert(ZStr::from(abs.to_string()));
-            self.included_order.push(ZStr::from(abs.to_string()));
+            self.included.insert(ZStr::from_slice(filename));
+            self.included_order.push(ZStr::from_slice(filename));
         }
         // php_execute_script_ex (main.c:2668): the ini files run before and
         // after the primary script, all in the same request
@@ -2353,10 +2355,10 @@ impl Vm<'_> {
         let embedded_stub = if direct {
             None
         } else {
-            crate::builtins::phar::stream::embedded_stub(self, abs.as_bytes(), src)
+            crate::builtins::phar::stream::embedded_stub(self, filename, src)
         };
         let source = embedded_stub.as_deref().unwrap_or(src);
-        match self.compile_source(source, abs.as_bytes(), direct) {
+        match self.compile_source(source, filename, direct) {
             Some(oa) => {
                 // Preserve the startup/router global table while replacing its
                 // frame with the compiled script's CV layout.

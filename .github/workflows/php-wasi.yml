@@ -31,6 +31,9 @@ jobs:
             target
           key: ${{ env.CACHE_PREFIX }}-${{ github.sha }}
           restore-keys: ${{ env.CACHE_PREFIX }}-
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
       - name: Install WASI SDK and Wasmtime
         run: |
           curl --fail --location --silent --show-error \
