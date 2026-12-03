@@ -555,9 +555,10 @@ project with traits, inheritance, enums, closures, promoted properties and a
 vendor-like directory.
 
 The server is also checked end to end with scripted JSON-RPC sessions over
-stdio. `.github/workflows/php-ls.yml` runs formatting, a `-Dwarnings` release
-build and these tests on every push and pull request. The job covers `php-ls`
-and the frontend crates. When the shared lexer, parser or AST changes, also run
+stdio. The [CI workflow](../.github/workflows/ci.yml) checks formatting and runs
+a `-Dwarnings` release build and the language server tests on branch pushes,
+version tag pushes, and pull requests. The job covers `php-ls` and the frontend
+crates. When the shared lexer, parser or AST changes, also run
 `tests/run.sh` and `scripts/diff_parser.py` with the
 [pinned PHP reference](php-8.5.14-upgrade.md).
 

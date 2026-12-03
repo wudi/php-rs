@@ -6,7 +6,6 @@ cargo_config=(--config 'build.rustflags = ["-Dwarnings"]')
 
 case "${1:-}" in
     lint)
-        cargo fmt --all --check
         cargo "${cargo_config[@]}" clippy --workspace --all-targets --locked -- -D warnings
         cargo "${cargo_config[@]}" clippy --workspace --all-targets --all-features --locked -- -D warnings
         cargo "${cargo_config[@]}" clippy --workspace --all-targets --no-default-features --locked -- -D warnings

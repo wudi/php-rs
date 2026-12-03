@@ -81,12 +81,17 @@ for editor setup.
 
 ### GitHub Actions releases
 
-The [interpreter workflow](.github/workflows/ci.yml) runs formatting checks,
-Clippy in all three feature configurations, a warning-free release build, and
-lexer, parser, and CLI HTTP server tests on macOS ARM64 and Linux ARM64/x86_64.
-It runs on pull requests, pushes to `master`, and version tag pushes such as
-`v0.1.0`.
-It caches Cargo dependencies and build outputs for each target and toolchain.
+The [CI workflow](.github/workflows/ci.yml) checks formatting once and runs the
+`php-ls` protocol tests and WASI smoke tests in separate jobs. Pull requests,
+pushes to `master`, version tags such as `v0.1.0`, and manual runs also check
+Clippy in all three feature configurations, build the native release with
+warnings denied, and run lexer, parser, and CLI HTTP server tests on macOS
+ARM64 and Linux ARM64/x86_64. Manual runs build the native and WASI packages.
+
+One preparation job fetches the locked Cargo dependencies into a shared cache
+of package archives and registry metadata. Each job caches its compiled output
+separately for its target and toolchain. Native builds also key their cache on
+native build dependencies.
 
 Run the workflow manually to download the release packages as Actions artifacts.
 Push a version tag to publish the three native archives and
