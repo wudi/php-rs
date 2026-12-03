@@ -13,9 +13,7 @@
 # exist only to let the test binary link.
 FROM rust:1-slim-bookworm
 
-# The slim image omits rustfmt, which `cargo fmt` and
-# scripts/gen_stub_constants.php need.
-RUN rustup component add rustfmt
+RUN rustup component add clippy rustfmt
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential pkg-config cmake perl clang python3 \
@@ -24,7 +22,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libcurl4-openssl-dev libzip-dev libtidy-dev libsqlite3-dev \
     libsodium-dev libargon2-dev libgd-dev \
     freetds-dev libpq-dev libldap2-dev libsasl2-dev \
-    default-libmysqlclient-dev libonig-dev libedit-dev \
+    default-libmysqlclient-dev libonig-dev libedit-dev libsnmp-dev unixodbc-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # libbz2-dev ships no bzip2.pc, so bzip2-sys would compile its vendored

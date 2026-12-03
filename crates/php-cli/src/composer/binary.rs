@@ -12,17 +12,12 @@ use serde_json::Value;
 use super::{Result, install::Package, relative_path};
 
 fn is_windows_or_wsl() -> bool {
-    if cfg!(windows) {
-        return true;
-    }
     #[cfg(target_os = "linux")]
     if let Ok(version) = fs::read_to_string("/proc/version") {
         let lower = version.to_ascii_lowercase();
-        if lower.contains("microsoft") || lower.contains("wsl") {
-            return true;
-        }
+        return lower.contains("microsoft") || lower.contains("wsl");
     }
-    false
+    cfg!(windows)
 }
 
 pub(super) fn full_compatibility(manifest: &Value) -> Result<bool> {
