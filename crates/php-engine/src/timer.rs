@@ -20,11 +20,19 @@
 //! still ends the process from the timer thread, using the last location the
 //! loop published. Upgrade if a test needs the soft message to land
 //! mid-builtin.
+//!
+//! WASI Preview 1 checks a monotonic soft deadline at these same polling
+//! points. The hard timeout requires the native background thread.
 
 #![deny(unsafe_code)]
 
+#[cfg(target_os = "wasi")]
+use std::cell::Cell;
+#[cfg(not(target_os = "wasi"))]
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+#[cfg(not(target_os = "wasi"))]
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(not(target_os = "wasi"))]
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -37,6 +45,7 @@ pub const POLL_INTERVAL: u32 = 1024;
 const MAX_SECONDS: i64 = 999_999_999;
 
 /// What the timer thread needs from the VM.
+#[cfg(not(target_os = "wasi"))]
 struct Shared {
     /// `EG(timeout_seconds)`, the value the message prints.
     soft: AtomicI64,
@@ -55,11 +64,20 @@ struct Shared {
     timed_out: AtomicBool,
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub struct ExecutionTimer {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     /// set by this thread only: the dispatch loop checks it per opcode
     armed: bool,
+}
+
+#[cfg(target_os = "wasi")]
+pub struct ExecutionTimer {
+    soft: Cell<i64>,
+    hard: Cell<i64>,
+    deadline: Option<Instant>,
+    started: bool,
 }
 
 #[cfg(feature = "jit")]
@@ -98,6 +116,29 @@ impl Default for ExecutionTimer {
 }
 
 impl ExecutionTimer {
+    /// `OnUpdateTimeout` (main.c:491): any change to `max_execution_time`
+    /// disarms and re-arms from now, so `set_time_limit()` resets the clock
+    /// and `set_time_limit(0)` stops it. The startup stage only records it.
+    pub fn on_update_soft(&mut self, secs: i64, runtime: bool) {
+        if !runtime {
+            self.set_soft(secs);
+            return;
+        }
+        self.set_timeout(secs);
+    }
+
+    /// `zend_set_timeout`: record the new limit and arm it from now.
+    pub fn set_timeout(&mut self, secs: i64) {
+        self.set_soft(secs);
+        self.clear();
+        if secs > 0 {
+            self.arm(secs);
+        }
+    }
+}
+
+#[cfg(not(target_os = "wasi"))]
+impl ExecutionTimer {
     pub fn new() -> ExecutionTimer {
         ExecutionTimer {
             shared: Arc::new(Shared {
@@ -131,17 +172,6 @@ impl ExecutionTimer {
         self.shared.soft.store(secs, Ordering::Relaxed);
     }
 
-    /// `OnUpdateTimeout` (main.c:491): any change to `max_execution_time`
-    /// disarms and re-arms from now, so `set_time_limit()` resets the clock
-    /// and `set_time_limit(0)` stops it. The startup stage only records it.
-    pub fn on_update_soft(&mut self, secs: i64, runtime: bool) {
-        if !runtime {
-            self.set_soft(secs);
-            return;
-        }
-        self.set_timeout(secs);
-    }
-
     pub fn set_hard(&self, secs: i64) {
         self.shared.hard.store(secs, Ordering::Relaxed);
     }
@@ -149,15 +179,6 @@ impl ExecutionTimer {
     /// True once a request armed a limit (`zend_set_timeout` ran).
     pub fn started(&self) -> bool {
         self.thread.is_some()
-    }
-
-    /// `zend_set_timeout`: record the new limit and arm it from now.
-    pub fn set_timeout(&mut self, secs: i64) {
-        self.set_soft(secs);
-        self.clear();
-        if secs > 0 {
-            self.arm(secs);
-        }
     }
 
     /// Disarm (`zend_unset_timeout`): no deadline, and a firing nobody has
@@ -262,12 +283,75 @@ impl ExecutionTimer {
     }
 }
 
+#[cfg(target_os = "wasi")]
+impl ExecutionTimer {
+    pub fn new() -> Self {
+        Self {
+            soft: Cell::new(0),
+            hard: Cell::new(0),
+            deadline: None,
+            started: false,
+        }
+    }
+
+    pub fn soft_seconds(&self) -> i64 {
+        self.soft.get()
+    }
+
+    pub fn hard_seconds(&self) -> i64 {
+        self.hard.get()
+    }
+
+    pub fn set_soft(&self, secs: i64) {
+        self.soft.set(secs);
+    }
+
+    pub fn set_hard(&self, secs: i64) {
+        self.hard.set(secs);
+    }
+
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
+    fn clear(&mut self) {
+        self.deadline = None;
+    }
+
+    fn arm(&mut self, secs: i64) {
+        self.deadline =
+            Some(Instant::now() + Duration::from_secs(secs.clamp(1, MAX_SECONDS) as u64));
+        self.started = true;
+    }
+
+    #[inline]
+    pub fn armed(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    #[inline]
+    pub fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    pub fn answered(&mut self) {
+        self.clear();
+    }
+
+    pub fn shutdown(&mut self) {
+        self.clear();
+        self.started = false;
+    }
+}
+
 impl Drop for ExecutionTimer {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn run(shared: Arc<Shared>) {
     let mut deadline = shared.deadline.lock().unwrap();
     loop {
@@ -310,6 +394,7 @@ fn directive(vm: &crate::vm::Vm, name: &[u8]) -> i64 {
 
 /// `zend_timeout_handler`'s hard branch (zend_execute_API.c:1518): report on
 /// fd 2 and `_exit(124)`, skipping every buffer.
+#[cfg(not(target_os = "wasi"))]
 #[allow(
     unsafe_code,
     reason = "hard timeout writes to the OS descriptor and skips buffered shutdown"
@@ -364,8 +449,11 @@ impl crate::vm::Vm<'_> {
             }
             return false;
         }
-        let (file, line) = self.next_location();
-        self.timer.publish(&file, line);
+        #[cfg(not(target_os = "wasi"))]
+        {
+            let (file, line) = self.next_location();
+            self.timer.publish(&file, line);
+        }
         true
     }
 

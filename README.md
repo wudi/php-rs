@@ -63,7 +63,10 @@ and local files in directories granted by the host. This build ships a reduced
 set of extensions. Networking, process creation, advisory file locking, FFI,
 stackful fibers, and native-code JIT are unavailable. Exit codes from 0 to
 125 pass through. Higher PHP exit codes, including fatal error code 255,
-return 1 for compatibility with WASI Preview 1 hosts.
+return 1 for compatibility with WASI Preview 1 hosts. PHP execution time limits
+use a monotonic deadline checked by the VM and sleeping builtins. The
+`hard_timeout` setting requires the native timer thread. On WASI, blocked host
+calls can delay timeout reporting until the VM resumes.
 
 ```sh
 python3 tests/wasi/smoke.py target/wasm32-wasip1/release/php-rs-wasi.wasm

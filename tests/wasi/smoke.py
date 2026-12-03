@@ -135,6 +135,25 @@ def main():
             (0, b"bool(false)\n" * 6, b""), compare=False,
         )
 
+        timeout_message = (
+            b"\nFatal error: Maximum execution time of 1 second exceeded "
+            b"in Command line code on line 1\n"
+        )
+        # Each sleep is longer than the host test timeout so a check only
+        # after the builtin returns would fail this test.
+        for body in ["while (true) {}", "sleep(60);", "usleep(60_000_000);"]:
+            result = invoke(wasm, ["-r", f'set_time_limit(1); {body} echo "completed";'])
+            assert result.returncode == 1 and not result.stderr, result
+            assert result.stdout.startswith(timeout_message) and b"completed" not in result.stdout, result
+
+        execution_cases = Path(__file__).resolve().parents[1] / "cases" / "exec"
+        for filename, expected in [
+            ("timeout_reset.php", b"3 seconds\n"),
+            ("timeout_disabled.php", b'string(1) "0"\nsurvived\n'),
+        ]:
+            (app / filename).write_bytes((execution_cases / filename).read_bytes())
+            expect([filename], (0, expected, b""))
+
         for code, diagnostic in [
             ("echo ;", b"Parse error"),
             ('throw new Exception("wasi error");', b"Uncaught Exception: wasi error"),
