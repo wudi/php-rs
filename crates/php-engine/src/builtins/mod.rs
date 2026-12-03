@@ -181,6 +181,8 @@ pub mod xmlrw;
 pub mod xmlwriter;
 #[cfg(feature = "ext-xsl")]
 pub mod xsl;
+#[cfg(feature = "ext-yaml")]
+mod yaml;
 #[cfg(feature = "ext-zip")]
 pub mod zip;
 #[cfg(feature = "ext-zlib")]

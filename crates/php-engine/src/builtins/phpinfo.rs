@@ -1765,6 +1765,12 @@ fn print_module_section(p: &mut Printer, s: &Section, sort_ini: bool) {
 
 fn custom_extension_section(module: &super::extensions::ExtensionDefinition) -> Section {
     let rows = match module.name {
+        #[cfg(feature = "ext-yaml")]
+        "yaml" => vec![
+            row(&["LibYAML Support", "enabled"]),
+            row(&["Module Version", module.version()]),
+            row(&["LibYAML Version", "0.2.5"]),
+        ],
         #[cfg(feature = "ext-parallel")]
         "parallel" => vec![
             row(&["parallel support", "enabled"]),

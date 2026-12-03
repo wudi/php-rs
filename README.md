@@ -43,6 +43,11 @@ See [CLAUDE.md](CLAUDE.md) for the deeper design notes.
 
 ## Extensions
 
+Build the optional builtin YAML extension with
+`cargo build --release -p php-cli --features ext-yaml`. It implements the
+[PECL YAML 2.3 API](https://www.php.net/manual/en/book.yaml.php) and uses the
+Rust crate [libyaml-rs](https://github.com/yaml/libyaml-rs).
+
 Embedded hosts can select builtin modules and register Rust extensions through
 `php_engine::extension`. Native libraries use the versioned C API in
 [`include/php-rs/extension.h`](include/php-rs/extension.h) and load at startup with

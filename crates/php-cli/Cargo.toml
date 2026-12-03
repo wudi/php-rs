@@ -21,6 +21,7 @@ name = "php_cli"
 path = "src/lib.rs"
 
 [features]
+ext-yaml = ["php-engine/ext-yaml"]
 ext-parallel = ["php-engine/ext-parallel"]
 default = [
     "ext-openssl",

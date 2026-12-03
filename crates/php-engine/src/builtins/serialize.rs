@@ -2259,6 +2259,31 @@ pub fn unserialize_with_options(
     result.unref()
 }
 
+/// Decode an embedded PHP value without the public unserialize() diagnostics.
+#[cfg(feature = "ext-yaml")]
+pub(super) fn unserialize_embedded(vm: &mut Vm, buf: &[u8]) -> Option<Zval> {
+    let st = unser_init(vm);
+    let orig_len = st.borrow().entries.len();
+    let parser = Parser {
+        buf,
+        max: buf.len(),
+        st: st.clone(),
+    };
+    let root = parser.new_cell(Zval::Null);
+    let result = if parser.unser(vm, &mut 0, &root) {
+        let mut result = Zval::Ref(root);
+        Fixup::new(&st).fix(&mut result);
+        Some(result)
+    } else {
+        for entry in &mut st.borrow_mut().entries[orig_len..] {
+            *entry = None;
+        }
+        None
+    };
+    unser_destroy(vm, &st);
+    result.map(Zval::unref)
+}
+
 fn unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let data = match arg(args, 0) {
         Zval::Str(s) => s,

@@ -442,7 +442,7 @@ impl<B: std::ops::Deref<Target = [u8]>> AsRef<[u8]> for StreamContents<B> {
 
 /// `php_stream_open_wrapper_ex` as `file_get_contents` and friends use it.
 pub fn open_for_read(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
-    read_all(vm, path, fname, false, false).map(|(c, _)| c.into_vec())
+    read_all(vm, path, fname, ReadPurpose::Contents).map(|(c, _)| c.into_vec())
 }
 
 /// Collect a complete stream into an explicitly owned buffer when its
@@ -453,7 +453,7 @@ pub(crate) fn open_for_read_owned(
     path: &[u8],
     fname: &str,
 ) -> Option<StreamContents<ByteBuffer>> {
-    read_all(vm, path, fname, false, false).map(|(contents, _)| contents)
+    read_all(vm, path, fname, ReadPurpose::Contents).map(|(contents, _)| contents)
 }
 
 /// `open_for_read` plus the opened stream's `wrapperdata`, which the HTML
@@ -464,14 +464,14 @@ pub(crate) fn open_for_read_meta(
     path: &[u8],
     fname: &str,
 ) -> Option<(Vec<u8>, Option<WrapperData>)> {
-    read_all(vm, path, fname, false, false).map(|(c, w)| (c.into_vec(), w))
+    read_all(vm, path, fname, ReadPurpose::Contents).map(|(c, w)| (c.into_vec(), w))
 }
 
 /// `sha1_file`/`md5_file` fail when the read stops before EOF (a wrapper's
 /// `stream_read` returning "" with `stream_eof` false), which the copy
 /// helpers below do not care about.
 pub(crate) fn open_for_hash(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
-    read_all(vm, path, fname, false, true).map(|(c, _)| c.into_vec())
+    read_all(vm, path, fname, ReadPurpose::Hash).map(|(c, _)| c.into_vec())
 }
 
 /// The same open with `STREAM_OPEN_FOR_INCLUDE` set, which is what makes a
@@ -481,16 +481,34 @@ pub(crate) fn open_for_read_include(
     path: &[u8],
     fname: &str,
 ) -> Option<StreamContents<ByteBuffer>> {
-    read_all(vm, path, fname, true, false).map(|(c, _)| c)
+    read_all(vm, path, fname, ReadPurpose::Include).map(|(c, _)| c)
+}
+
+/// `php_stream_copy_to_mem(PHP_STREAM_COPY_ALL)`, including the wrapper's
+/// stat call and distinguishing an empty stream from an empty PHP string.
+#[cfg(feature = "ext-yaml")]
+pub(super) fn yaml_read_url(vm: &mut Vm, path: &[u8], fname: &str) -> Option<Vec<u8>> {
+    let (contents, _) = read_all(vm, path, fname, ReadPurpose::CopyToMemory)?;
+    let bytes = contents.into_vec();
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+#[derive(Clone, Copy)]
+enum ReadPurpose {
+    Contents,
+    Hash,
+    Include,
+    #[cfg(feature = "ext-yaml")]
+    CopyToMemory,
 }
 
 fn read_all<B: ByteOutput + Default + From<Vec<u8>>>(
     vm: &mut Vm,
     path: &[u8],
     fname: &str,
-    for_include: bool,
-    require_eof: bool,
+    purpose: ReadPurpose,
 ) -> Option<(StreamContents<B>, Option<WrapperData>)> {
+    let for_include = matches!(purpose, ReadPurpose::Include);
     let o = open_wrapper_ex(
         vm,
         path,
@@ -560,27 +578,10 @@ fn read_all<B: ByteOutput + Default + From<Vec<u8>>>(
             // a read that bails leaves it for the executor's resource list
             vm.include_streams.push(resource.clone());
         }
-        let mut out = B::default();
-        let mut ok = true;
-        {
+        let out = {
             let mut s = stream_of_resource(vm, &resource)?;
-            loop {
-                match s.read_exact_up_to(8192, vm) {
-                    Some(b) if b.is_empty() => {
-                        // sha1_file(): `n < 0 || !php_stream_eof(stream)`
-                        if require_eof && !s.eof(vm) {
-                            ok = false;
-                        }
-                        break;
-                    }
-                    Some(b) => out.extend_from_slice(&b),
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-        }
+            collect_stream(vm, &mut s, purpose)
+        };
         // the bailout path keeps the stream open: zend_close_rsrc_list runs
         // its stream_close at shutdown instead
         if !vm.bailout && vm.exception.is_none() {
@@ -593,22 +594,59 @@ fn read_all<B: ByteOutput + Default + From<Vec<u8>>>(
             vm.include_streams.retain(|r| !Rc::ptr_eq(r, &resource));
             *resource.kind.borrow_mut() = ResourceKind::Closed;
         }
-        return ok.then_some((StreamContents::Owned(out), wrapper_data));
+        return out.map(|out| (StreamContents::Owned(out), wrapper_data));
     }
+    let out = collect_stream(vm, &mut s, purpose)?;
+    Some((StreamContents::Owned(out), wrapper_data))
+}
+
+fn collect_stream<B: ByteOutput + Default>(
+    vm: &mut Vm,
+    stream: &mut Stream,
+    purpose: ReadPurpose,
+) -> Option<B> {
     let mut out = B::default();
-    loop {
-        match s.read_exact_up_to(8192, vm) {
-            Some(b) if b.is_empty() => {
-                if require_eof && !s.eof(vm) {
-                    return None;
-                }
+    #[cfg(feature = "ext-yaml")]
+    if matches!(purpose, ReadPurpose::CopyToMemory) {
+        let size = match &mut stream.data {
+            StreamData::File(file) => file.metadata().ok().map(|stat| stat.len() as usize),
+            StreamData::User(user) => user.stat(vm).and_then(|stat| {
+                stat.iter()
+                    .find(|(name, _)| name == "size")
+                    .and_then(|(_, size)| usize::try_from(*size).ok())
+            }),
+            _ => None,
+        };
+        let mut capacity = size
+            .unwrap_or(0)
+            .saturating_add(crate::resource::CHUNK_SIZE);
+        let mut used = 0;
+        while vm.exception.is_none() && !vm.bailout {
+            let Some(bytes) = stream.read_some(capacity - used, vm) else {
+                break;
+            };
+            if bytes.is_empty() {
                 break;
             }
-            Some(b) => out.extend_from_slice(&b),
+            used += bytes.len();
+            out.extend_from_slice(&bytes);
+            if capacity - used <= crate::resource::CHUNK_SIZE / 4 {
+                capacity = capacity.saturating_add(crate::resource::CHUNK_SIZE);
+            }
+        }
+        return Some(out);
+    }
+
+    loop {
+        match stream.read_exact_up_to(8192, vm) {
+            Some(bytes) if bytes.is_empty() => {
+                // sha1_file(): `n < 0 || !php_stream_eof(stream)`
+                return (!matches!(purpose, ReadPurpose::Hash) || stream.eof(vm)).then_some(out);
+            }
+            Some(bytes) => out.extend_from_slice(&bytes),
             None => return None,
         }
     }
-    Some((StreamContents::Owned(out), wrapper_data))
 }
 
 /// `zend_stream_fixup` -> `php_stream_open_wrapper_ex` as the highlight and
@@ -1039,6 +1077,50 @@ pub(crate) fn open_wrapper_ex(
     report_errors: bool,
     for_include: bool,
 ) -> Option<Opened> {
+    open_wrapper_with_options(
+        vm,
+        path,
+        mode,
+        readable,
+        writable,
+        fname,
+        ctx,
+        report_errors,
+        for_include,
+        false,
+    )
+}
+
+#[cfg(feature = "ext-yaml")]
+pub(super) fn yaml_open_file(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    fname: &str,
+) -> Option<std::fs::File> {
+    let read = mode == b"rb";
+    let opened =
+        open_wrapper_with_options(vm, path, mode, read, !read, fname, &None, true, false, true)?;
+    let StreamData::File(file) = opened.data else {
+        return None;
+    };
+    crate::resource::burn_resource_id(vm);
+    Some(file)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_wrapper_with_options(
+    vm: &mut Vm,
+    path: &[u8],
+    mode: &[u8],
+    readable: bool,
+    writable: bool,
+    fname: &str,
+    ctx: &Option<Zval>,
+    report_errors: bool,
+    for_include: bool,
+    ignore_url: bool,
+) -> Option<Opened> {
     // streams.c:2247: an empty path is a ValueError, before any wrapper runs
     if path.is_empty() {
         vm.throw_error("ValueError", "Path must not be empty");
@@ -1051,13 +1133,16 @@ pub(crate) fn open_wrapper_ex(
             vm.warn(msg);
         }
     };
-    let registered = path_scheme(path).is_none_or(|scheme| {
-        vm.ext
-            .wrappers
-            .iter()
-            .any(|wrapper| wrapper.as_bytes().eq_ignore_ascii_case(scheme))
-            && user_wrapper_entry(vm, scheme).is_none()
-    });
+    // IGNORE_URL selects the plain files wrapper before scheme dispatch.
+    let scheme = path_scheme(path);
+    let registered = !ignore_url
+        && scheme.is_none_or(|scheme| {
+            vm.ext
+                .wrappers
+                .iter()
+                .any(|wrapper| wrapper.as_bytes().eq_ignore_ascii_case(scheme))
+                && user_wrapper_entry(vm, scheme).is_none()
+        });
     if registered && lower.starts_with(b"php://") {
         return open_php(
             vm,
@@ -1225,7 +1310,8 @@ pub(crate) fn open_wrapper_ex(
         });
     }
     // Embedded `.prx` read-only virtual bundle wrapper (active only when a bundle is mounted)
-    if lower.starts_with(b"prx://")
+    if !ignore_url
+        && lower.starts_with(b"prx://")
         && let Some(bundle) = vm.prx_bundle.clone()
     {
         if writable {
@@ -1282,7 +1368,7 @@ pub(crate) fn open_wrapper_ex(
             None
         });
     }
-    let file_path = if lower.starts_with(b"file://") {
+    let file_path = if !ignore_url && lower.starts_with(b"file://") {
         // streams.c:2043, 2108: an unregistered (or disabled) file wrapper
         if !super::fs::wrapper_known(vm, path) {
             log(
@@ -1323,8 +1409,9 @@ pub(crate) fn open_wrapper_ex(
     } else {
         None
     };
-    if file_path.is_none()
-        && let Some(scheme) = path_scheme(path)
+    if !ignore_url
+        && file_path.is_none()
+        && let Some(scheme) = scheme
     {
         // stream_wrapper_register()'s class: userspace.c:user_wrapper_opener.
         // A URL wrapper is gated like http/ftp: allow_url_fopen, and
@@ -1370,7 +1457,7 @@ pub(crate) fn open_wrapper_ex(
             );
         }
     }
-    if file_path.is_none() && lower.windows(3).any(|w| w == b"://") {
+    if !ignore_url && file_path.is_none() && lower.windows(3).any(|w| w == b"://") {
         // streams.c:2043: warns, then falls through to the plain files
         // wrapper, which expands the whole URL against the cwd (bug76857)
         super::fs::warn_unknown_wrapper(vm, fname, path);

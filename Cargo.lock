@@ -1394,6 +1394,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "libyaml-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
+
+[[package]]
 name = "libz-sys"
 version = "1.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1996,6 +2002,7 @@ dependencies = [
  "itoa",
  "libc",
  "libsqlite3-sys",
+ "libyaml-rs",
  "libz-sys",
  "md-5 0.11.0",
  "md2 0.11.0",
