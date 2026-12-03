@@ -136,7 +136,7 @@ fn iptcembed(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     }
     let read = {
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::OsStrExt;
         std::fs::read(std::ffi::OsStr::from_bytes(&jpeg_file))
     };
     let Ok(data) = read else {
@@ -151,7 +151,7 @@ fn iptcembed(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     // `iptcdata_len + sizeof(psheader) + 1024 + 1 + st_size` bytes, and a
     // write past its end is an error (iptc.c:222).
     let st_size = {
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::OsStrExt;
         std::fs::metadata(std::ffi::OsStr::from_bytes(&jpeg_file))
             .map(|m| m.len() as usize)
             .unwrap_or(0)

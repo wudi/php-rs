@@ -18,17 +18,20 @@ pub mod extension;
 pub mod func;
 mod glob;
 mod heap_allocation;
+#[cfg(not(target_os = "wasi"))]
 pub mod http_pool;
 mod identity_set;
 mod include_stat;
 #[cfg(feature = "jit")]
 pub mod jit;
 pub mod mem;
+#[cfg(not(target_os = "wasi"))]
 pub mod net;
 pub mod object;
 pub mod opcode;
 mod owned_vec;
 pub mod pdo_pool;
+mod platform;
 pub mod preload;
 pub mod ps_title;
 mod read_pin;
@@ -40,6 +43,7 @@ pub mod shared_store;
 mod slot;
 mod source_cache;
 pub mod symbol_index;
+#[cfg(not(target_os = "wasi"))]
 pub mod task_queue;
 pub mod timer;
 pub mod types;

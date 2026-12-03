@@ -554,6 +554,7 @@ fn frame_children(graph: &Graph, f: &crate::vm::Frame, out: &mut Vec<Key>) {
                     zval_key(graph, v, out);
                 }
             }
+            #[cfg(not(target_os = "wasi"))]
             crate::vm::iter::FeIter::CData { obj, current, .. } => {
                 out.push(graph.object(obj.rc()));
                 if let Some(value) = current {
@@ -1320,6 +1321,7 @@ impl Vm<'_> {
                 // GC_DELREF: kept (possibly at refcount zero) for the rerun
                 next.push(o);
             }
+            #[cfg(not(target_os = "wasi"))]
             if !dtor_list.is_empty() {
                 crate::builtins::fiber::gc_call_destructors_in_fiber(self, dtor_list);
             }

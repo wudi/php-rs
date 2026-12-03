@@ -437,6 +437,7 @@ pub struct IntoIter<T> {
     _lease: Lease,
 }
 impl<T> IntoIter<T> {
+    #[cfg(any(test, not(target_os = "wasi")))]
     pub(crate) fn take_prefix(&mut self, len: usize) -> OwnedVec<T> {
         let source = self.values.as_mut().expect("live consuming iterator");
         let mut prefix = OwnedVec::new();

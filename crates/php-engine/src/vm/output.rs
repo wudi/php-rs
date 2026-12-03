@@ -180,6 +180,7 @@ impl Vm<'_> {
         // The CLI server writes headers to the client here. A reset peer
         // makes that send fail, so the flag stays clear and the script
         // continues only when `ignore_user_abort` is on.
+        #[cfg(not(target_os = "wasi"))]
         if self.cli_client.is_some_and(super::output_fd::client_reset) {
             self.abort_stdout();
             return;
@@ -254,6 +255,12 @@ impl Vm<'_> {
 
     /// `pclose(pager_pipe)`: run `cli.pager` under the shell, hand it what the
     /// snippet wrote, and wait for it.
+    #[cfg(target_os = "wasi")]
+    pub fn sapi_pager_flush(&mut self) {
+        self.sapi_pager = None;
+    }
+
+    #[cfg(not(target_os = "wasi"))]
     pub fn sapi_pager_flush(&mut self) {
         let Some(buf) = self.sapi_pager.take() else {
             return;

@@ -360,6 +360,7 @@ fn sections(vm: &mut Vm) -> Vec<Section> {
         module: "date",
         tables: vec![Table::Rows(date_rows(vm))],
     });
+    #[cfg(not(target_os = "wasi"))]
     section!(
         "dba",
         [
@@ -1645,6 +1646,12 @@ fn stream_hash(p: &mut Printer, name: &str, items: &[String]) {
     }
 }
 
+#[cfg(target_os = "wasi")]
+fn php_uname_a() -> String {
+    "WASI wasm32".into()
+}
+
+#[cfg(not(target_os = "wasi"))]
 fn php_uname_a() -> String {
     let f = |x: &[libc::c_char]| {
         unsafe { CStr::from_ptr(x.as_ptr()) }
@@ -1996,7 +2003,7 @@ fn print_environment(p: &mut Printer) {
     p.header(&["Variable", "Value"]);
     let _env = super::errfuncs::env_lock();
     for (k, v) in std::env::vars_os() {
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::OsStrExt;
         p.row_raw(&[k.as_bytes(), v.as_bytes()]);
     }
     p.table_end();

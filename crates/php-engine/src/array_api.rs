@@ -63,6 +63,7 @@ impl ArrayStorage {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<ArrayStorage>() == 160);
 
 /// An immutable payload version, borrowing its existing containing owner.

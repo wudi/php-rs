@@ -4547,6 +4547,7 @@ fn mktime_impl(vm: &mut Vm, args: &mut CallArgs, gmt: bool) -> Zval {
 
 /// `strptime` (ext/standard/datetime.c:33): libc's strptime, with the tm
 /// fields and the unparsed tail.
+#[cfg(not(target_os = "wasi"))]
 fn strptime_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ts = vm
         .to_zstr(&arg(args, 0))
@@ -5637,6 +5638,7 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mktime", mktime_fn),
     ("gmmktime", gmmktime_fn),
     ("checkdate", checkdate_fn),
+    #[cfg(not(target_os = "wasi"))]
     ("strptime", strptime_fn),
     ("date_default_timezone_set", date_default_timezone_set_fn),
     ("date_default_timezone_get", date_default_timezone_get_fn),

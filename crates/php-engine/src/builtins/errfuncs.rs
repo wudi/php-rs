@@ -654,7 +654,10 @@ static INI_DEFAULTS: &[(&str, &str)] = &[
     ("default_socket_timeout", "60"),
     ("pcre.backtrack_limit", "1000000"),
     ("pcre.recursion_limit", "100000"),
+    #[cfg(not(target_os = "wasi"))]
     ("pcre.jit", "1"),
+    #[cfg(target_os = "wasi")]
+    ("pcre.jit", "0"),
     ("session.save_handler", "files"),
     ("allow_url_fopen", "1"),
     ("zlib.output_compression", "0"),
@@ -1548,6 +1551,7 @@ pub(crate) fn ini_set_impl(vm: &mut Vm, a: &mut CallArgs, startup: bool) -> Zval
     {
         return Zval::Bool(false);
     }
+    #[cfg(not(target_os = "wasi"))]
     if n.as_slice() == b"dba.default_handler"
         && !crate::builtins::dba::set_default_handler(vm, vs.as_bytes())
     {
@@ -2282,7 +2286,7 @@ fn dl(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         vm.warn("dl(): Dynamically loaded extensions aren't enabled");
         return Zval::Bool(false);
     }
-    let maxpathlen = libc::PATH_MAX as usize;
+    let maxpathlen = crate::platform::PATH_MAX as usize;
     if f.len() >= maxpathlen {
         vm.warn(format!(
             "dl(): Filename exceeds the maximum allowed length of {maxpathlen} characters"
@@ -2304,7 +2308,7 @@ fn dl(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 
 /// Look up the request working directory and report any filesystem error.
 pub(crate) fn current_working_directory(vm: &Vm) -> std::io::Result<ZStr> {
-    use std::os::unix::ffi::OsStrExt;
+    use crate::platform::OsStrExt;
     // A deleted working directory makes VCWD_GETCWD fail.
     std::fs::metadata(std::ffi::OsStr::from_bytes(vm.cwd.as_bytes()))?;
     Ok(vm.cwd.clone())
@@ -2318,7 +2322,7 @@ fn getcwd(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
 }
 
 fn chdir(vm: &mut Vm, a: &mut CallArgs) -> Zval {
-    use std::os::unix::ffi::OsStrExt;
+    use crate::platform::OsStrExt;
 
     let raw = vm.zval_to_bytes_silent(&arg(a, 0));
     // dir.c:357: open_basedir runs on the path as written
@@ -2351,6 +2355,7 @@ fn chdir_error(vm: &mut Vm, errno: libc::c_int) -> Zval {
 /// `chroot()` (ext/standard/dir.c:316). The pinned macOS reference is built
 /// with `HAVE_CHROOT` (macOS has the syscall); an unprivileged call warns and
 /// returns false, the same as on Linux.
+#[cfg(not(target_os = "wasi"))]
 fn chroot(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let raw = vm.zval_to_bytes_silent(&arg(a, 0));
     if raw.contains(&0) {
@@ -2371,6 +2376,7 @@ fn chroot(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     Zval::Bool(true)
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn chroot_error(vm: &mut Vm) -> Zval {
     let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     let msg = crate::builtins::streams::os_error_text(errno);
@@ -2658,6 +2664,7 @@ fn zend_version(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::from("4.5.14-dev")
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn php_uname(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mode = if has_arg(a, 0) {
         _vm.zval_to_bytes_silent(&arg(a, 0))
@@ -2809,12 +2816,22 @@ fn time(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
 fn hrtime(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    let nanoseconds: i64 = {
+        #[cfg(target_os = "wasi")]
+        {
+            i64::from(ts.tv_nsec)
+        }
+        #[cfg(not(target_os = "wasi"))]
+        {
+            ts.tv_nsec
+        }
+    };
     if has_arg(a, 0) && crate::vm::ops::truthy(&arg(a, 0)) {
-        return Zval::Long(ts.tv_sec * 1_000_000_000 + ts.tv_nsec);
+        return Zval::Long(ts.tv_sec * 1_000_000_000 + nanoseconds);
     }
     Zval::arr(ZArray::from_list(vec![
         Zval::Long(ts.tv_sec),
-        Zval::Long(ts.tv_nsec),
+        Zval::Long(nanoseconds),
     ]))
 }
 
@@ -3205,6 +3222,7 @@ fn get_loaded_extensions(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     )
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn getmypid(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     Zval::Long(std::process::id() as i64)
 }
@@ -3225,8 +3243,8 @@ fn statpage(vm: &mut Vm) -> crate::builtins::fs::PageStat {
             mtime: s.mtime,
         },
         None => crate::builtins::fs::PageStat {
-            uid: unsafe { libc::getuid() } as i64,
-            gid: unsafe { libc::getgid() } as i64,
+            uid: crate::platform::uid() as i64,
+            gid: crate::platform::gid() as i64,
             inode: -1,
             mtime: -1,
         },
@@ -3273,6 +3291,7 @@ fn getlastmod(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
 
 /// `php_get_current_user()` (pageinfo.c:21): the passwd name of the
 /// effective uid, then $USER/$LOGNAME, then "".
+#[cfg(not(target_os = "wasi"))]
 fn get_current_user(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let pw = unsafe { libc::getpwuid(libc::geteuid()) };
     if !pw.is_null() {
@@ -3325,6 +3344,7 @@ fn sys_get_temp_dir(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
 
 /// `getrusage()` (ext/standard/basic_functions.c): RUSAGE_SELF unless mode is
 /// 1 (children); the fields come straight from libc.
+#[cfg(not(target_os = "wasi"))]
 fn getrusage(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let mode = to_long(&arg(a, 0));
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
@@ -3365,6 +3385,7 @@ fn getrusage(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 }
 
 /// `sys_getloadavg()`: getloadavg(3), three doubles.
+#[cfg(not(target_os = "wasi"))]
 fn sys_getloadavg(_vm: &mut Vm, _a: &mut CallArgs) -> Zval {
     let mut load = [0f64; 3];
     if unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } == -1 {
@@ -3728,6 +3749,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("php_sapi_name", php_sapi_name),
     ("phpversion", phpversion),
     ("zend_version", zend_version),
+    #[cfg(not(target_os = "wasi"))]
     ("php_uname", php_uname),
     ("getenv", getenv),
     ("putenv", putenv),
@@ -3742,19 +3764,24 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("set_time_limit", set_time_limit),
     ("extension_loaded", extension_loaded),
     ("get_loaded_extensions", get_loaded_extensions),
+    #[cfg(not(target_os = "wasi"))]
     ("getmypid", getmypid),
     ("getmyuid", getmyuid),
     ("getmygid", getmygid),
     ("getmyinode", getmyinode),
     ("getlastmod", getlastmod),
+    #[cfg(not(target_os = "wasi"))]
     ("get_current_user", get_current_user),
+    #[cfg(not(target_os = "wasi"))]
     ("getrusage", getrusage),
+    #[cfg(not(target_os = "wasi"))]
     ("sys_getloadavg", sys_getloadavg),
     ("connection_aborted", connection_aborted),
     ("get_extension_funcs", get_extension_funcs),
     ("get_cfg_var", get_cfg_var),
     ("getcwd", getcwd),
     ("chdir", chdir),
+    #[cfg(not(target_os = "wasi"))]
     ("chroot", chroot),
     ("sys_get_temp_dir", sys_get_temp_dir),
     ("headers_sent", headers_sent),

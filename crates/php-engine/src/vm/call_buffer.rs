@@ -116,6 +116,7 @@ impl<T> FrameControlBuffer<T> {
         }
     }
 
+    #[cfg(not(target_os = "wasi"))]
     pub(crate) fn take_payload(&mut self) -> OwnedVec<T> {
         self.values
             .as_deref_mut()

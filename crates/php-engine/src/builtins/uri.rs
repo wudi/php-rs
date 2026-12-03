@@ -1290,6 +1290,7 @@ fn rfc_finish(vm: &mut Vm, parsed: RfcUri) -> Zval {
 
 /// Which parser the http wrapper uses for `uri_parser_class`.
 #[derive(Clone, Copy, PartialEq)]
+#[cfg(not(target_os = "wasi"))]
 pub(crate) enum HttpParser {
     ParseUrl,
     Rfc3986,
@@ -1299,6 +1300,7 @@ pub(crate) enum HttpParser {
 
 /// Does the configured parser accept `path`? `php_uri_parse_to_struct` with
 /// `silent` returns NULL when the parser rejects the URL.
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn http_parser_accepts(vm: &mut Vm, path: &[u8], parser: HttpParser) -> bool {
     match parser {
         HttpParser::ParseUrl => super::string::url_parse(path).is_some(),

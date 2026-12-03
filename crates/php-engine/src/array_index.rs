@@ -91,6 +91,7 @@ impl Deref for HashIndex {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<HashIndex>() == size_of::<Option<HashTable<u32>>>());
     assert!(size_of::<Option<HashIndex>>() == size_of::<Option<HashTable<u32>>>());

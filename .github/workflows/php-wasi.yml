@@ -1,0 +1,32 @@
+name: php-rs WASI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - name: Install WASI SDK and Wasmtime
+        run: |
+          curl --fail --location --silent --show-error \
+            https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-27/wasi-sdk-27.0-x86_64-linux.tar.gz \
+            | tar -xz -C "$RUNNER_TEMP"
+          curl --fail --location --silent --show-error \
+            https://github.com/bytecodealliance/wasmtime/releases/download/v39.0.1/wasmtime-v39.0.1-x86_64-linux.tar.xz \
+            | tar -xJ -C "$RUNNER_TEMP"
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk-27.0-x86_64-linux" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/wasmtime-v39.0.1-x86_64-linux" >> "$GITHUB_PATH"
+      - name: Build the release command
+        run: scripts/build_wasi.sh
+      - run: python3 tests/wasi/smoke.py target/wasm32-wasip1/release/php-rs-wasi.wasm

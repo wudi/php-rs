@@ -36,11 +36,13 @@ pub enum StreamData {
     },
     /// popen(): our dup of the pipe fd plus the libc FILE*. Closing drops the
     /// dup first (so the child sees EOF) and then pcloses the child.
+    #[cfg(not(target_os = "wasi"))]
     Popen {
         file: std::fs::File,
         fp: PopenFp,
     },
     /// A tokio-owned socket (`net.rs`): tcp/udp/unix/udg, or TLS over TCP.
+    #[cfg(not(target_os = "wasi"))]
     Net(crate::net::NetSocket),
     /// A `stream_wrapper_register()` class instance (main/streams/userspace.c).
     User(Box<crate::builtins::userstream::UserStream>),
@@ -76,8 +78,10 @@ pub enum StreamData {
 
 /// popen()'s libc FILE*, whose close has to go through pclose() so the child
 /// is reaped (plain_wrapper.c:535 is_process_pipe).
+#[cfg(not(target_os = "wasi"))]
 pub struct PopenFp(Option<std::ptr::NonNull<libc::FILE>>);
 
+#[cfg(not(target_os = "wasi"))]
 impl PopenFp {
     pub(crate) fn open(command: &std::ffi::CStr, mode: &std::ffi::CStr) -> std::io::Result<Self> {
         #[allow(unsafe_code)] // Both byte strings are NUL-terminated for libc.
@@ -119,6 +123,7 @@ impl PopenFp {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl Drop for PopenFp {
     fn drop(&mut self) {
         self.close();
@@ -137,6 +142,28 @@ impl std::fmt::Display for StreamSeekError {
 impl std::error::Error for StreamSeekError {}
 
 impl StreamData {
+    pub(crate) fn is_popen(&self) -> bool {
+        #[cfg(not(target_os = "wasi"))]
+        {
+            matches!(self, Self::Popen { .. })
+        }
+        #[cfg(target_os = "wasi")]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn is_network(&self) -> bool {
+        #[cfg(not(target_os = "wasi"))]
+        {
+            matches!(self, Self::Net(_))
+        }
+        #[cfg(target_os = "wasi")]
+        {
+            false
+        }
+    }
+
     pub(crate) fn is_gzip(&self) -> bool {
         match self {
             #[cfg(feature = "ext-zlib")]
@@ -336,6 +363,7 @@ impl Stream {
     /// the notice with the byte count the C layer would have printed.
     fn ops_read(&mut self, n: usize, vm: &mut Vm) -> std::io::Result<usize> {
         let n = n.max(1);
+        #[cfg(not(target_os = "wasi"))]
         if let StreamData::Net(sock) = &mut self.data {
             // Nonblocking sockets can return no bytes without reaching EOF.
             // Feed user filters through the common path, including HTTP's
@@ -397,7 +425,9 @@ impl Stream {
             StreamData::Stdin => std::io::stdin().read(&mut buf),
             StreamData::PipeRead(p) => p.read(&mut buf),
             StreamData::Duplex(f) => f.read(&mut buf),
+            #[cfg(not(target_os = "wasi"))]
             StreamData::Popen { file, .. } => file.read(&mut buf),
+            #[cfg(not(target_os = "wasi"))]
             StreamData::Net(_) => unreachable!(),
             StreamData::Memory {
                 buf: m, pos, spill, ..
@@ -614,6 +644,7 @@ impl Stream {
     fn fill_read_buffer(&mut self, size: usize, vm: &mut Vm) -> std::io::Result<usize> {
         // streams.c:747: a read that turns `eof` on reports STREAM_NOTIFY_COMPLETED
         let old_eof = self.eof;
+        #[cfg(not(target_os = "wasi"))]
         if let StreamData::Net(s) = &mut self.data
             && self.read_filters.is_empty()
         {
@@ -837,7 +868,7 @@ impl Stream {
         // php_sockop_read reports every byte it recv'd (xp_socket.c:205);
         // a filter chain's output is not a socket read and reports nothing
         if got > 0
-            && matches!(self.data, StreamData::Net(_))
+            && self.data.is_network()
             && let Some(c) = &self.context
         {
             let c = Some(c.clone());
@@ -865,6 +896,7 @@ impl Stream {
             return false;
         }
         if !self.eof {
+            #[cfg(not(target_os = "wasi"))]
             if let StreamData::Net(socket) = &mut self.data {
                 self.eof = socket.check_eof();
             }
@@ -1265,9 +1297,11 @@ impl Stream {
             }
             StreamData::PipeWrite(p) => os_write(p.write_all(data), vm),
             StreamData::Duplex(f) => os_write(f.write_all(data), vm),
+            #[cfg(not(target_os = "wasi"))]
             StreamData::Popen { file, .. } => os_write(file.write_all(data), vm),
             // streams.c:1209 loops until the op has taken everything; a
             // failed op with nothing written makes fwrite return false
+            #[cfg(not(target_os = "wasi"))]
             StreamData::Net(s) => {
                 let mut done = 0;
                 let mut failed = false;
@@ -1490,7 +1524,7 @@ impl Stream {
         }
         // the socket and BZip2 op sets have no seek (xp_socket.c, bz2.c); a
         // forward SEEK_CUR is emulated with reads (streams.c:1460)
-        if (matches!(self.data, StreamData::Net(_)) || self.data.is_bzip2()) {
+        if self.data.is_network() || self.data.is_bzip2() {
             if orig_whence == 1 && offset >= 0 {
                 let mut left = offset;
                 while left > 0 {
@@ -1596,10 +1630,11 @@ impl Stream {
     /// The OS descriptor behind a stream, when it has one (proc_open's
     /// `php_stream_cast(PHP_STREAM_AS_FD)`).
     pub fn as_raw_fd(&self) -> Option<std::os::fd::RawFd> {
-        use std::os::unix::io::AsRawFd;
+        use std::os::fd::AsRawFd;
         match &self.data {
             StreamData::File(f) | StreamData::Duplex(f) => Some(f.as_raw_fd()),
             StreamData::PipeRead(f) | StreamData::PipeWrite(f) => Some(f.as_raw_fd()),
+            #[cfg(not(target_os = "wasi"))]
             StreamData::Popen { file, .. } => Some(file.as_raw_fd()),
             #[cfg(feature = "ext-zlib")]
             StreamData::Gz(g) => g.inner.as_raw_fd(),
@@ -1611,6 +1646,7 @@ impl Stream {
             StreamData::Stderr => Some(2),
             // xp_socket.c stream cast: proc_open dups the listening socket
             // onto the child's descriptor (sapi/cli 022.phpt).
+            #[cfg(not(target_os = "wasi"))]
             StreamData::Net(s) => Some(s.raw_fd()),
             // php_pgsql_fd_cast: the connection's socket, for stream_select
             #[cfg(feature = "ext-pgsql")]
@@ -1632,7 +1668,7 @@ impl Stream {
     /// turns its memory backing into a tmpfile so it has a descriptor
     /// (memory.c:460).  php://memory's own cast always fails.
     pub fn spill_for_select(&mut self) -> Option<std::os::fd::RawFd> {
-        use std::os::unix::io::AsRawFd;
+        use std::os::fd::AsRawFd;
         let StreamData::Memory {
             buf, pos, spill, ..
         } = &mut self.data
@@ -1674,7 +1710,9 @@ impl Stream {
             StreamData::PipeWrite(p) => p.flush().is_ok(),
             StreamData::Duplex(f) => f.flush().is_ok(),
             // php_sockop_flush: a socket is unbuffered, so it always succeeds
+            #[cfg(not(target_os = "wasi"))]
             StreamData::Net(_) => true,
+            #[cfg(not(target_os = "wasi"))]
             StreamData::Popen { file, .. } => file.flush().is_ok(),
             StreamData::Stdout | StreamData::Stderr => true,
             StreamData::Memory { spill, .. } => match spill {
@@ -1783,7 +1821,7 @@ fn suppress_write_notice(d: &StreamData) -> bool {
 pub(crate) fn tempfile_in() -> Option<std::fs::File> {
     let mut n = 0u32;
     loop {
-        let name = std::env::temp_dir().join(format!("php{}", std::process::id() ^ n));
+        let name = std::env::temp_dir().join(format!("php{}", crate::platform::process_id() ^ n));
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).create_new(true);
         match opts.open(&name) {

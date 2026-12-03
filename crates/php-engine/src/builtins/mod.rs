@@ -18,23 +18,34 @@ pub mod csv;
 #[cfg(feature = "ext-curl")]
 pub mod curl;
 pub mod datetime;
+#[cfg(not(target_os = "wasi"))]
 pub mod dba;
 #[cfg(feature = "ext-libxml")]
 pub mod dom;
 pub mod enums;
 pub mod errfuncs;
 pub mod exceptions;
+#[cfg(not(target_os = "wasi"))]
 pub mod exec;
 pub mod exif;
 mod extension_metadata;
 pub mod extensions;
+#[cfg(not(target_os = "wasi"))]
 pub mod ffi;
+#[cfg(target_os = "wasi")]
+mod ffi {
+    pub const BIGGEST_ALIGNMENT: usize = align_of::<libc::max_align_t>();
+}
+#[cfg(not(target_os = "wasi"))]
 pub mod fiber;
+#[cfg(not(target_os = "wasi"))]
 pub mod fileinfo;
 pub mod filter;
 pub mod filters;
 pub mod fs;
+#[cfg(not(target_os = "wasi"))]
 pub mod ftp;
+#[cfg(not(target_os = "wasi"))]
 pub mod ftp_wrapper;
 pub mod funcs;
 #[cfg(feature = "ext-gd")]
@@ -61,6 +72,7 @@ pub(crate) mod lexbor_alloc;
 #[cfg(any(feature = "ext-pgsql", feature = "ext-pdo-pgsql"))]
 pub mod libpq;
 pub mod locale;
+#[cfg(not(target_os = "wasi"))]
 pub mod mail;
 pub mod math;
 pub mod mb_tables;
@@ -70,6 +82,7 @@ pub mod mbstring;
 #[cfg(any(feature = "ext-mysqli", feature = "ext-pdo-mysql"))]
 pub mod mysqli;
 mod native_callback_context;
+#[cfg(not(target_os = "wasi"))]
 pub mod netfuncs;
 #[cfg(feature = "ext-odbc")]
 pub mod odbc;
@@ -82,7 +95,11 @@ pub mod pack;
 pub mod parent_hook;
 pub mod parse_error;
 pub mod password;
+#[cfg(not(target_os = "wasi"))]
 pub mod pcntl;
+#[cfg(target_os = "wasi")]
+#[path = "wasi_signals.rs"]
+pub(crate) mod pcntl;
 pub mod pcre;
 pub mod pdo;
 #[cfg(feature = "ext-pdo-dblib")]
@@ -100,6 +117,7 @@ pub mod pgsql;
 pub mod phar;
 pub mod phonetic;
 pub mod phpinfo;
+#[cfg(not(target_os = "wasi"))]
 pub mod posix;
 pub mod random;
 #[cfg(feature = "ext-readline")]
@@ -108,6 +126,7 @@ pub mod reflection;
 pub mod scanf;
 pub mod serialize;
 pub mod session;
+#[cfg(not(target_os = "wasi"))]
 pub mod shmop;
 pub mod signature;
 #[cfg(feature = "ext-libxml")]
@@ -116,7 +135,9 @@ pub mod simplexml;
 pub mod snmp;
 #[cfg(feature = "ext-soap")]
 pub mod soap;
+#[cfg(not(target_os = "wasi"))]
 pub mod sockets;
+#[cfg(not(target_os = "wasi"))]
 pub mod sockext;
 #[cfg(feature = "ext-sodium")]
 pub mod sodium;
@@ -132,8 +153,11 @@ pub mod spl_storage;
 pub mod sqlite3;
 pub mod streams;
 pub mod string;
+#[cfg(not(target_os = "wasi"))]
 pub mod sysvmsg;
+#[cfg(not(target_os = "wasi"))]
 pub mod sysvsem;
+#[cfg(not(target_os = "wasi"))]
 pub mod sysvshm;
 #[cfg(any(feature = "ext-odbc", feature = "ext-pdo-odbc"))]
 pub mod unixodbc;
@@ -233,6 +257,7 @@ impl BuiltinClass {
 
 /// Per-extension mutable state.
 pub struct ExtState {
+    #[cfg(not(target_os = "wasi"))]
     pub(crate) ffi: ffi::State,
     #[cfg(feature = "ext-soap")]
     pub soap_error_handler: bool,
@@ -334,6 +359,7 @@ pub struct ExtState {
     /// `PCNTL_G(...)` (ext/pcntl/pcntl.c): the signal table plus the
     /// request-scoped flags. The pending-signal ring itself is process-global
     /// in `pcntl.rs` because the C handler must reach it.
+    #[cfg(not(target_os = "wasi"))]
     pub pcntl: pcntl::PcntlState,
     /// the volatile wrapper hash (`FG(stream_wrappers)`), in registration order
     pub wrappers: Vec<ZStr>,
@@ -424,6 +450,7 @@ pub struct ExtState {
 impl Default for ExtState {
     fn default() -> Self {
         ExtState {
+            #[cfg(not(target_os = "wasi"))]
             ffi: Default::default(),
             #[cfg(feature = "ext-soap")]
             soap_error_handler: false,
@@ -469,11 +496,14 @@ impl Default for ExtState {
             fiber_switch_blocking: 0,
             ini_error_reporting: None,
             // the process umask php inherits (umask(2) round-trip to read it)
+            #[cfg(not(target_os = "wasi"))]
             umask: {
                 let old = unsafe { libc::umask(0) };
                 unsafe { libc::umask(old) };
                 old as u32
             },
+            #[cfg(target_os = "wasi")]
+            umask: 0,
             stat_cache: Default::default(),
             mb_http_output: None,
             mb_http_output_set: false,
@@ -486,6 +516,7 @@ impl Default for ExtState {
             net_persistent: Vec::new(),
             sockets_last_error: 0,
             posix_last_error: 0,
+            #[cfg(not(target_os = "wasi"))]
             pcntl: Default::default(),
             // Populated by `ExtensionRegistry::install` (from StartupTemplate on cache hit).
             wrappers: Vec::new(),

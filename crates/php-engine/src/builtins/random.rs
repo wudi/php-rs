@@ -47,7 +47,7 @@ pub fn cspng(buf: &mut [u8]) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(1)
-        ^ ((std::process::id() as u64) << 32);
+        ^ ((crate::platform::process_id() as u64) << 32);
     let mut h = t | 1;
     for b in buf.iter_mut() {
         h ^= h << 13;

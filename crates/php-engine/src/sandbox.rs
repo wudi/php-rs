@@ -347,6 +347,7 @@ pub(crate) fn check_eval(vm: &mut Vm) -> bool {
 
 /// Gate outbound network connections (`http://`, `https://`, `ftp://`, `curl_exec`,
 /// `fsockopen`, `stream_socket_client`, `socket_connect`) with optional host allowlist.
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn check_net(vm: &mut Vm, host: &[u8]) -> bool {
     let Some(policy) = vm.sandbox.clone() else {
         return true;
@@ -379,6 +380,7 @@ pub(crate) fn check_net(vm: &mut Vm, host: &[u8]) -> bool {
 }
 
 /// Extract host from a URL string (`scheme://[user@]host[:port]/...`).
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn extract_url_host(url: &[u8]) -> Vec<u8> {
     let rest = match url.windows(3).position(|w| w == b"://") {
         Some(p) => &url[p + 3..],

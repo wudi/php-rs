@@ -2860,9 +2860,11 @@ impl Vm<'_> {
 
     /// Echo raw bytes to the output layer.
     pub fn echo_bytes(&mut self, b: &[u8]) {
-        if !crate::builtins::ffi::write_through_hook(self, b) {
-            self.output_write(b);
+        #[cfg(not(target_os = "wasi"))]
+        if crate::builtins::ffi::write_through_hook(self, b) {
+            return;
         }
+        self.output_write(b);
     }
 }
 
@@ -3322,6 +3324,7 @@ fn string_length(value: &Zval) -> Option<i64> {
 /// handle to Countable::count(); the opcode retains any TMP/VAR separately.
 /// The normal count() builtin keeps its own argument/frame lifetime policy.
 fn count_value(vm: &mut Vm, value: Zval, name: &str) -> Option<i64> {
+    #[cfg(not(target_os = "wasi"))]
     if let Zval::Obj(object) = &value
         && let Some(count) = crate::builtins::ffi::count(vm, object)
     {

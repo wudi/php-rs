@@ -62,7 +62,7 @@ pub fn parse_mode(mode: &[u8]) -> Option<(bool, bool, u32)> {
 
 /// Open a plain path with the flags `php_stream_parse_fopen_modes` produced.
 pub fn open_flags(path: &[u8], flags: u32) -> std::io::Result<std::fs::File> {
-    use std::os::unix::io::FromRawFd;
+    use std::os::fd::FromRawFd;
     let c = std::ffi::CString::new(path)
         .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
     // fopen's 0666, filtered by umask
@@ -867,6 +867,7 @@ pub(crate) fn open_gz(
                 let _ = s.spill_for_select();
             }
             // a network stream reads to the end into an unlinked temp file
+            #[cfg(not(target_os = "wasi"))]
             StreamData::Net(_) => {
                 let mut tmp = crate::resource::tempfile_in()?;
                 loop {
@@ -981,7 +982,7 @@ fn resolve_include_path(vm: &mut Vm, path: &[u8]) -> Option<Vec<u8>> {
     // Prefer the VM resolver: it understands `phar://` include_path entries
     // and the running phar entry directory (util.c:phar_find_in_include_path).
     if let Some(found) = vm.resolve_include_path(vm.caller_frame_idx(), path) {
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::OsStrExt;
         return Some(found.as_os_str().as_bytes().to_vec());
     }
     let list = vm.include_path.clone();
@@ -1027,6 +1028,7 @@ fn resolve_include_path(vm: &mut Vm, path: &[u8]) -> Option<Vec<u8>> {
 
 /// `php_strip_url_passwd` (fopen_wrappers.c:742): mask up to three userinfo
 /// characters in the path a warning names.
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn strip_url_passwd(url: &str) -> String {
     let Some(i) = url.find("://") else {
         return url.to_string();
@@ -1184,6 +1186,7 @@ fn open_wrapper_with_options(
     }
     // streams.c:2119: a URL wrapper needs allow_url_fopen (or, for an include,
     // allow_url_include)
+    #[cfg(not(target_os = "wasi"))]
     if registered && (lower.starts_with(b"http://") || lower.starts_with(b"https://")) && readable {
         if vm.sandbox.is_some() {
             let host = crate::sandbox::extract_url_host(path);
@@ -1234,6 +1237,7 @@ fn open_wrapper_with_options(
     }
     // the ftp:// and ftps:// wrappers (ext/standard/ftp_fopen_wrapper.c);
     // they read only, so the write modes carry no branch
+    #[cfg(not(target_os = "wasi"))]
     if registered && (lower.starts_with(b"ftp://") || lower.starts_with(b"ftps://")) {
         if readable && !vm.ini_on(b"allow_url_fopen") {
             log(
@@ -1492,7 +1496,7 @@ fn open_wrapper_with_options(
     // virtual cwd expansion and its error handling.
     let direct = if mode == b"rb"
         && given.starts_with(b"/")
-        && given.len() < libc::PATH_MAX as usize - 1
+        && given.len() < crate::platform::PATH_MAX as usize - 1
         && vm.open_basedir_expanded.is_none()
         && vm
             .ini
@@ -1525,7 +1529,7 @@ fn open_wrapper_with_options(
             ))
         }
         Err(e) => {
-            let text = if given.len() >= libc::PATH_MAX as usize - 1 {
+            let text = if given.len() >= crate::platform::PATH_MAX as usize - 1 {
                 // virtual_file_ex rejects MAXPATHLEN-1 with EINVAL (zend_virtual_cwd.c:1018);
                 // shorter over-long paths reach open(2) and report its errno
                 os_error_text(libc::EINVAL)
@@ -1891,6 +1895,16 @@ fn open_php(
         // their write is write(2) on the fd, and php_stream_write only gates
         // on `ops->write == NULL` -- not on the fopen mode string
         // (php_fopen_wrapper.c:408 php_stream_fopen_from_fd)
+        #[cfg(target_os = "wasi")]
+        b"stdin" | b"fd/0" | b"stdout" | b"fd/1" | b"stderr" | b"fd/2" => {
+            let data = match lower {
+                b"stderr" | b"fd/2" => StreamData::Stderr,
+                b"stdout" | b"fd/1" => StreamData::Stdout,
+                _ => StreamData::Stdin,
+            };
+            return Some(Opened::new(data, Some("PHP"), "STDIO", mode).mode_ignored());
+        }
+        #[cfg(not(target_os = "wasi"))]
         b"stdin" | b"fd/0" | b"stdout" | b"fd/1" | b"stderr" | b"fd/2" => {
             // Under FPM the child's stdout/stderr are the pipes its master
             // reads and decorates (`fpm_stdio_child_use_pipes`), so the
@@ -1901,7 +1915,7 @@ fn open_php(
                     b"stderr" | b"fd/2" => StreamData::Stderr,
                     b"stdout" | b"fd/1" => StreamData::Stdout,
                     _ => StreamData::File(unsafe {
-                        use std::os::unix::io::FromRawFd;
+                        use std::os::fd::FromRawFd;
                         std::fs::File::from_raw_fd(libc::dup(0))
                     }),
                 };
@@ -1939,7 +1953,7 @@ fn open_php(
                     );
                 }
                 Err(dup) if dup >= 0 => {
-                    use std::os::unix::io::FromRawFd;
+                    use std::os::fd::FromRawFd;
                     // SAFETY: dup is a fresh descriptor we now own
                     return Some(
                         Opened::new(
@@ -1990,6 +2004,7 @@ fn open_php(
         // rejects the write itself, which streams.c:1339 never sees
         _ => {}
     }
+    #[cfg(not(target_os = "wasi"))]
     if lower.starts_with(b"fd/") {
         let rest = &orig[3..];
         // ZEND_STRTOL(start, &end, 10) with *end == '\0': the number has to
@@ -2020,7 +2035,7 @@ fn open_php(
             ));
             return None;
         }
-        use std::os::unix::io::FromRawFd;
+        use std::os::fd::FromRawFd;
         // SAFETY: fd is a fresh dup() we now own.
         let file = unsafe { std::fs::File::from_raw_fd(fd) };
         #[cfg(feature = "ext-parallel")]
@@ -2461,6 +2476,7 @@ pub(crate) fn close_stream(
         // descriptors: fclose() really closes them (gh8827). The resource-list
         // destructor does not: the CLI marks them PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE
         // so extensions can still write during module shutdown (php_cli.c:542).
+        #[cfg(not(target_os = "wasi"))]
         if !from_list {
             match s.data {
                 StreamData::Stdin => {
@@ -2492,6 +2508,7 @@ pub(crate) fn close_stream(
         super::filters::close_chain(vm, &read);
         match &mut s.data {
             // xp_ssl.c's close op sends close_notify on an active session
+            #[cfg(not(target_os = "wasi"))]
             StreamData::Net(n) => n.close_tls(),
             StreamData::Phar(phar) => phar.flush(vm),
             StreamData::User(us) => us.close(vm),
@@ -2595,6 +2612,7 @@ pub(crate) fn no_seek(s: &crate::resource::Stream) -> bool {
         };
     }
     match s.data {
+        #[cfg(not(target_os = "wasi"))]
         StreamData::Net(_) => true,
         #[cfg(feature = "ext-bz2")]
         StreamData::Bz(_) => true,
@@ -2659,7 +2677,7 @@ fn ftruncate(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Bool(us.set_truncation(vm, size));
     }
     // only the plain and userspace wrappers implement TRUNCATE_API
-    if matches!(s.data, StreamData::Net(_)) || s.data.is_gzip() || s.data.is_bzip2() {
+    if s.data.is_network() || s.data.is_gzip() || s.data.is_bzip2() {
         drop(s);
         vm.warn("ftruncate(): Can't truncate this stream!");
         return Zval::Bool(false);
@@ -2690,7 +2708,9 @@ fn select_fd(s: &mut Stream) -> Option<i32> {
         // an ssl stream casts to its socket (xp_ssl.c's
         // PHP_STREAM_AS_FD_FOR_SELECT); a placeholder has no descriptor and
         // is skipped silently like Sock::None
+        #[cfg(not(target_os = "wasi"))]
         StreamData::Net(n) if n.raw_fd() < 0 => Some(-1),
+        #[cfg(not(target_os = "wasi"))]
         StreamData::Net(n) => Some(n.raw_fd()),
         _ => s.as_raw_fd(),
     }
@@ -2983,6 +3003,7 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let ssl_meta: Option<ZArray> = None;
     #[cfg(feature = "native-openssl")]
     let mut ssl_meta = ssl_meta;
+    #[cfg(not(target_os = "wasi"))]
     if let StreamData::Net(n) = &s.data {
         // xp_socket.c's META_DATA_API says the 3 defaults are present, and the
         // ssl ops' own META_DATA_API adds the capture/crypto entries first.
@@ -3060,6 +3081,7 @@ fn stream_get_meta_data(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn is_seekable(s: &Stream) -> bool {
     match &s.data {
         // the socket ops have no seek at all (xp_socket.c: `NULL, /* seek */`)
+        #[cfg(not(target_os = "wasi"))]
         StreamData::Net(_) => false,
         // userspace.c: the ops always have a seek, but a wrapper without
         // stream_seek clears PHP_STREAM_FLAG_NO_SEEK on first use
@@ -3074,10 +3096,9 @@ fn is_seekable(s: &Stream) -> bool {
         // the BZip2 op set has no seek (bz2.c)
         #[cfg(feature = "ext-bz2")]
         StreamData::Bz(_) => false,
-        StreamData::PipeRead(_)
-        | StreamData::PipeWrite(_)
-        | StreamData::Duplex(_)
-        | StreamData::Popen { .. } => false,
+        StreamData::PipeRead(_) | StreamData::PipeWrite(_) | StreamData::Duplex(_) => false,
+        #[cfg(not(target_os = "wasi"))]
+        StreamData::Popen { .. } => false,
         // php_fopen_wrapper.c's Output ops have no seek
         StreamData::Output => false,
         // php://stdin|stdout|stderr and php://fd/N: whatever descriptor the
@@ -3682,7 +3703,9 @@ pub fn register_stdio(vm: &mut Vm) {
 
 /// The global wrapper hash in registration order (`url_stream_wrappers_hash`).
 pub const BUILTIN_WRAPPERS: &[&str] = &[
+    #[cfg(not(target_os = "wasi"))]
     "https",
+    #[cfg(not(target_os = "wasi"))]
     "ftps",
     "compress.zlib",
     "compress.bzip2",
@@ -3690,7 +3713,9 @@ pub const BUILTIN_WRAPPERS: &[&str] = &[
     "file",
     "glob",
     "data",
+    #[cfg(not(target_os = "wasi"))]
     "http",
+    #[cfg(not(target_os = "wasi"))]
     "ftp",
     "phar",
     "zip",
@@ -3760,7 +3785,7 @@ fn stream_isatty(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let fd = match &s.data {
         StreamData::File(f) => {
-            use std::os::unix::io::AsRawFd;
+            use std::os::fd::AsRawFd;
             f.as_raw_fd()
         }
         StreamData::Stdin => 0,

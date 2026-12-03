@@ -2,8 +2,12 @@
 
 use crate::args::{Argument, Arguments as CallArgs};
 use std::borrow::Cow;
+#[cfg(not(target_os = "wasi"))]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(not(target_os = "wasi"))]
 use std::os::unix::fs::MetadataExt;
+#[cfg(target_os = "wasi")]
+use std::os::wasi::ffi::{OsStrExt, OsStringExt};
 
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
@@ -114,7 +118,7 @@ pub(crate) fn open_basedir_detail(vm: &Vm, path: &[u8]) -> Option<String> {
         .filter(|value| !value.is_empty())
         .or_else(|| vm.ini.get(b"open_basedir".as_slice()).map(ZStr::as_bytes))
         .filter(|value| !value.is_empty())?;
-    let maxpathlen = libc::PATH_MAX as usize;
+    let maxpathlen = crate::platform::PATH_MAX as usize;
     if path.len() > maxpathlen - 1 {
         return Some(format!(
             "File name is longer than the maximum allowed path length on this platform ({maxpathlen}): {}",
@@ -747,6 +751,11 @@ fn file_put_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     }
     let from_stream = matches!(data_arg.deref(), Zval::Resource(_));
+    #[cfg(target_os = "wasi")]
+    if flags & 2 != 0 {
+        vm.warn("file_put_contents(): Exclusive locks are unavailable on WASI");
+        return Zval::Bool(false);
+    }
     let append = flags & 8 != 0;
     let shown = String::from_utf8_lossy(&path);
     let ctx = super::context::resolve(vm, args, 3, false);
@@ -758,8 +767,9 @@ fn file_put_contents(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     let result = (|| {
         // LOCK_EX (2): best-effort exclusive lock around the write (file.c)
+        #[cfg(not(target_os = "wasi"))]
         if flags & 2 != 0 {
-            use std::os::unix::io::AsRawFd;
+            use std::os::fd::AsRawFd;
             if let StreamData::File(f) = &s.data {
                 let _ = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
             }
@@ -1307,6 +1317,7 @@ pub struct StatBuf {
     pub(crate) blocks: i64,
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn stat_of(md: &std::fs::Metadata) -> StatBuf {
     StatBuf {
         dev: md.dev() as i64,
@@ -1322,6 +1333,29 @@ pub(crate) fn stat_of(md: &std::fs::Metadata) -> StatBuf {
         ctime: md.ctime(),
         blksize: md.blksize() as i64,
         blocks: md.blocks() as i64,
+    }
+}
+
+#[cfg(target_os = "wasi")]
+pub(crate) fn stat_of(md: &std::fs::Metadata) -> StatBuf {
+    let seconds = |time: std::io::Result<std::time::SystemTime>| {
+        time.ok()
+            .map_or(0, |time| crate::platform::unix_time(time).0)
+    };
+    StatBuf {
+        dev: 0,
+        ino: 0,
+        mode: crate::platform::metadata_mode(md) as i64,
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        size: md.len() as i64,
+        atime: seconds(md.accessed()),
+        mtime: seconds(md.modified()),
+        ctime: 0,
+        blksize: -1,
+        blocks: -1,
     }
 }
 
@@ -1384,7 +1418,14 @@ pub(crate) fn do_stat(vm: &mut Vm, path: &[u8], flags: i64) -> Option<StatBuf> {
     } else if crate::builtins::streams::path_scheme(path).is_some_and(|scheme| {
         scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps")
     }) {
-        super::ftp_wrapper::url_stat(vm, path, &None)?
+        #[cfg(not(target_os = "wasi"))]
+        {
+            super::ftp_wrapper::url_stat(vm, path, &None)?
+        }
+        #[cfg(target_os = "wasi")]
+        {
+            return None;
+        }
     } else if let Some(class) = crate::builtins::streams::user_wrapper_class(vm, path) {
         let mut us = super::userstream::new_wrapper(vm, &class, &None)?;
         let fields = us.url_stat(vm, path, flags)?;
@@ -1812,13 +1853,13 @@ pub(crate) fn able_check(vm: &mut Vm, path: &[u8], which: i32) -> bool {
 }
 
 fn stat_allows(b: &StatBuf, which: i32) -> bool {
-    let mask = if b.uid as u32 == unsafe { libc::getuid() } {
+    let mask = if b.uid as u32 == crate::platform::uid() {
         match which {
             libc::R_OK => 0o400,
             libc::W_OK => 0o200,
             _ => 0o100,
         }
-    } else if b.gid as u32 == unsafe { libc::getgid() } {
+    } else if b.gid as u32 == crate::platform::gid() {
         match which {
             libc::R_OK => 0o040,
             libc::W_OK => 0o020,
@@ -1976,6 +2017,7 @@ fn mkdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Bool(ok);
     }
     // the ftp wrapper's stream_mkdir (ftp_fopen_wrapper.c:1056)
+    #[cfg(not(target_os = "wasi"))]
     if let Some(scheme) = crate::builtins::streams::path_scheme(&path)
         && (scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps"))
     {
@@ -1985,6 +2027,7 @@ fn mkdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let full = abs_path(vm, &path);
     let shown = String::from_utf8_lossy(&path);
     // umask applies to the created directory (php mkdir -> mkdir(2))
+    #[cfg(not(target_os = "wasi"))]
     let eff = mode & !vm.ext.umask;
     let res = if recursive {
         std::fs::create_dir_all(os_path(&full))
@@ -1993,6 +2036,7 @@ fn mkdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     };
     match res {
         Ok(()) => {
+            #[cfg(not(target_os = "wasi"))]
             let _ = std::fs::set_permissions(os_path(&full), std::fs::Permissions::from_mode(eff));
             // plain_wrapper.c:1653 clears the stat cache only: mkdir does not
             // drop realpath buckets (unlike unlink/rename/rmdir)
@@ -2427,6 +2471,7 @@ fn chmod(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn chown_common(vm: &mut Vm, args: &mut CallArgs, name: &str, link: bool) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     // filestat.c:482: a string argument is OWNER_NAME, a long one OWNER
@@ -2475,6 +2520,7 @@ fn chown_common(vm: &mut Vm, args: &mut CallArgs, name: &str, link: bool) -> Zva
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn chgrp_common(vm: &mut Vm, args: &mut CallArgs, name: &str, link: bool) -> Zval {
     let path = path_bytes(vm, &arg(args, 0));
     // filestat.c:341: a string argument is GROUP_NAME, a long one GROUP
@@ -2523,15 +2569,19 @@ fn chgrp_common(vm: &mut Vm, args: &mut CallArgs, name: &str, link: bool) -> Zva
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn chown(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     chown_common(vm, args, "chown", false)
 }
+#[cfg(not(target_os = "wasi"))]
 fn chgrp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     chgrp_common(vm, args, "chgrp", false)
 }
+#[cfg(not(target_os = "wasi"))]
 fn lchown(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     chown_common(vm, args, "lchown", true)
 }
+#[cfg(not(target_os = "wasi"))]
 fn lchgrp(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     chgrp_common(vm, args, "lchgrp", true)
 }
@@ -2593,6 +2643,7 @@ fn touch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             .open(os_path(&full))
         {
             Ok(_) => {
+                #[cfg(not(target_os = "wasi"))]
                 let _ = std::fs::set_permissions(
                     os_path(&full),
                     std::fs::Permissions::from_mode(0o666 & !vm.ext.umask),
@@ -2619,28 +2670,19 @@ fn touch(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         Zval::Null => mtime,
         v => crate::vm::ops::to_long(&v),
     };
-    let c = cstring(&full);
-    let times = [
-        libc::timeval {
-            tv_sec: atime,
-            tv_usec: 0,
-        },
-        libc::timeval {
-            tv_sec: mtime,
-            tv_usec: 0,
-        },
-    ];
-    if unsafe { libc::utimes(c.as_ptr(), times.as_ptr()) } == 0 {
-        // php_clear_stat_cache: the file the next stat must not be stale
-        vm.ext.stat_cache.clear();
-        Zval::Bool(true)
-    } else {
-        let err = std::io::Error::last_os_error();
-        vm.warn(format!(
-            "touch(): Utime failed: {}",
-            os_error_text(err.raw_os_error().unwrap_or(0))
-        ));
-        Zval::Bool(false)
+    match crate::platform::set_file_times(os_path(&full), atime, mtime) {
+        Ok(()) => {
+            // php_clear_stat_cache: the file the next stat must not be stale
+            vm.ext.stat_cache.clear();
+            Zval::Bool(true)
+        }
+        Err(err) => {
+            vm.warn(format!(
+                "touch(): Utime failed: {}",
+                os_error_text(err.raw_os_error().unwrap_or(0))
+            ));
+            Zval::Bool(false)
+        }
     }
 }
 
@@ -2648,6 +2690,7 @@ fn now_secs() -> i64 {
     unsafe { libc::time(std::ptr::null_mut()) }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn umask(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let old = vm.ext.umask;
     // file.c:1492 tests ZEND_NUM_ARGS(), so a filled-in default mask is ignored
@@ -2687,11 +2730,11 @@ pub(crate) fn expand_filepath(vm: &Vm, path: &[u8], relative_to: Option<&[u8]>) 
         None => abs_path(vm, path),
     };
     // zend_virtual_cwd rejects results that do not fit MAXPATHLEN (bug77396).
-    if full.len() >= libc::PATH_MAX as usize {
+    if full.len() >= crate::platform::PATH_MAX as usize {
         return None;
     }
     let out = expand_kept_tail(&full, 0)?;
-    if out.len() >= libc::PATH_MAX as usize {
+    if out.len() >= crate::platform::PATH_MAX as usize {
         return None;
     }
     Some(out)
@@ -2839,7 +2882,7 @@ fn symlink_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     }
     // symlink stores the target verbatim; the link path is the expanded one
-    match std::os::unix::fs::symlink(os_path(&target), os_path(&source)) {
+    match crate::platform::symlink(os_path(&target), os_path(&source)) {
         Ok(()) => Zval::Bool(true),
         Err(e) => {
             let text = e.raw_os_error().map(os_error_text).unwrap_or(e.to_string());
@@ -2969,12 +3012,9 @@ fn do_open_temporary_file(vm: &Vm, dir: &[u8], pfx: &[u8]) -> Option<Vec<u8>> {
         for c in r {
             name.push(ALNUM[(c % 62) as usize]);
         }
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(os_path(&name))
-        {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        match crate::platform::open_with_mode(&mut options, os_path(&name), 0o600) {
             Ok(_) => return Some(name),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return None,
@@ -2986,7 +3026,7 @@ fn do_open_temporary_file(vm: &Vm, dir: &[u8], pfx: &[u8]) -> Option<Vec<u8>> {
 fn tmpfile(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     let mut n = 0u32;
     loop {
-        let name = std::env::temp_dir().join(format!("php{}", std::process::id() ^ n));
+        let name = std::env::temp_dir().join(format!("php{}", crate::platform::process_id() ^ n));
         match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -3306,6 +3346,7 @@ fn dir_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 
 /// A directory handle is a stream resource (resource.rs has no dir variant on
 /// this branch); its entries live in `dir_table`, keyed by the resource id.
+#[cfg(not(target_os = "wasi"))]
 fn dir_resource(vm: &mut Vm, names: Vec<Vec<u8>>) -> Zval {
     dir_resource_ex(vm, names, false)
 }
@@ -3390,6 +3431,7 @@ fn opendir(vm: &mut Vm, args: &mut CallArgs, fname: &str) -> Zval {
         return Zval::Bool(false);
     }
     // php_stream_context_from_zval(zcontext, 0): creates the default context
+    #[cfg(not(target_os = "wasi"))]
     let ctx = Some(if has_arg(args, 1) && !arg(args, 1).is_null() {
         let c = super::context::resolve(vm, args, 1, false);
         if vm.exception.is_some() {
@@ -3408,6 +3450,7 @@ fn opendir(vm: &mut Vm, args: &mut CallArgs, fname: &str) -> Zval {
         return z;
     }
     // the ftp wrapper's dir_opener (ftp_fopen_wrapper.c:701)
+    #[cfg(not(target_os = "wasi"))]
     if let Some(scheme) = crate::builtins::streams::path_scheme(&path)
         && (scheme.eq_ignore_ascii_case(b"ftp") || scheme.eq_ignore_ascii_case(b"ftps"))
     {
@@ -3531,7 +3574,7 @@ fn readdir(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         d.pos += 1;
         // php_stream_dirent.d_name is MAXPATHLEN bytes; phar_dir_read returns 0
         // (readdir false) when the name does not fit, after advancing (GHSA-jqcx).
-        if name.len() >= libc::PATH_MAX as usize {
+        if name.len() >= crate::platform::PATH_MAX as usize {
             return Zval::Bool(false);
         }
         Zval::Str(ZStr::new(name))
@@ -3681,10 +3724,10 @@ fn glob_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     } else {
         0
     };
-    if pattern.len() >= libc::PATH_MAX as usize {
+    if pattern.len() >= crate::platform::PATH_MAX as usize {
         vm.warn(format!(
             "glob(): Pattern exceeds the maximum allowed length of {} characters",
-            libc::PATH_MAX
+            crate::platform::PATH_MAX
         ));
         return Zval::Bool(false);
     }
@@ -3727,6 +3770,7 @@ fn glob_expand(vm: &mut Vm, pattern: &[u8], flags: i64) -> Result<Vec<Vec<u8>>, 
     Ok(names)
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn fnmatch_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let pat = path_bytes(vm, &arg(args, 0));
     let name = path_bytes(vm, &arg(args, 1));
@@ -3739,7 +3783,7 @@ fn fnmatch_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     }
     // file.c:2254: both are checked against MAXPATHLEN, filename first
-    let maxpathlen = libc::PATH_MAX as usize;
+    let maxpathlen = crate::platform::PATH_MAX as usize;
     if name.len() >= maxpathlen {
         vm.warn(format!(
             "fnmatch(): Filename exceeds the maximum allowed length of {maxpathlen} characters"
@@ -3764,6 +3808,7 @@ fn fnmatch_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     Zval::Bool(unsafe { libc::fnmatch(pc.as_ptr(), nc.as_ptr(), flags as i32) } == 0)
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn flock_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let v = arg(args, 0);
     let Some(mut s) = stream_of(vm, &v) else {
@@ -3808,7 +3853,7 @@ fn flock_fn(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             f
         }
     };
-    use std::os::unix::io::AsRawFd;
+    use std::os::fd::AsRawFd;
     let fd = f.as_raw_fd();
     let mut lop = 0;
     if op & 1 != 0 {
@@ -3850,7 +3895,7 @@ fn fsync_common(vm: &mut Vm, args: &mut CallArgs, data: bool) -> Zval {
         vm.warn(format!("{fname}(): Can't fsync this stream!"));
         return Zval::Bool(false);
     };
-    use std::os::unix::io::AsRawFd;
+    use std::os::fd::AsRawFd;
     let fd = f.as_raw_fd();
     let rc = unsafe {
         if data {
@@ -3893,7 +3938,7 @@ fn set_buffer(vm: &mut Vm, args: &mut CallArgs, option: i64) -> Zval {
         let size = crate::vm::ops::to_long(&arg(args, 1));
         // BUFFER_NONE still passes BUFSIZ as ptrparam (userspace.c:1006)
         let (value, arg2) = if size == 0 {
-            (0, Some(libc::BUFSIZ as i64))
+            (0, Some(crate::platform::STDIO_BUFFER_SIZE))
         } else {
             (2, Some(size))
         };
@@ -3909,14 +3954,13 @@ fn set_buffer(vm: &mut Vm, args: &mut CallArgs, option: i64) -> Zval {
     } else {
         matches!(
             s.data,
-            crate::resource::StreamData::Stdout
-                | crate::resource::StreamData::Stderr
-                | crate::resource::StreamData::Popen { .. }
-        )
+            crate::resource::StreamData::Stdout | crate::resource::StreamData::Stderr
+        ) || s.data.is_popen()
     };
     Zval::Long(if ok { 0 } else { -1 })
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn disk_space(vm: &mut Vm, args: &mut CallArgs, free: bool) -> Zval {
     // Z_PARAM_PATH (filestat.c:246) rejects null bytes before anything else
     let name = vm.current_function_name();
@@ -3951,9 +3995,11 @@ fn disk_space(vm: &mut Vm, args: &mut CallArgs, free: bool) -> Zval {
     Zval::Double(blocks as f64 * unit as f64)
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn disk_free_space(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     disk_space(vm, args, true)
 }
+#[cfg(not(target_os = "wasi"))]
 fn disk_total_space(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     disk_space(vm, args, false)
 }
@@ -3999,11 +4045,13 @@ fn fscanf(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     super::scanf::scan_internal(vm, &line, &fmt, vars)
 }
 
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(not(target_os = "wasi"))]
+use std::os::unix::fs::PermissionsExt;
 
 /// Path `libc::ftok` should stat. PHP's `chdir` updates the process cwd;
 /// this engine keeps that directory in `vm.cwd`, so a relative pathname is
 /// joined first. The key depends only on device and inode.
+#[cfg(not(target_os = "wasi"))]
 fn ftok_syscall_path(vm: &Vm, path: &[u8]) -> Vec<u8> {
     if path.starts_with(b"/") {
         return path.to_vec();
@@ -4017,6 +4065,7 @@ fn ftok_syscall_path(vm: &Vm, path: &[u8]) -> Vec<u8> {
 }
 
 /// `ext/standard/ftok.c` — pathname + project id → System V IPC key.
+#[cfg(not(target_os = "wasi"))]
 fn ftok(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Zval::Str(pathname) = arg(args, 0) else {
         return Zval::Null;
@@ -4059,6 +4108,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("dirname", dirname),
     ("pathinfo", pathinfo),
     ("realpath", realpath),
+    #[cfg(not(target_os = "wasi"))]
     ("ftok", ftok),
     ("realpath_cache_get", realpath_cache_get),
     ("realpath_cache_size", realpath_cache_size),
@@ -4095,11 +4145,16 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("rename", rename_fn),
     ("copy", copy_fn),
     ("chmod", chmod),
+    #[cfg(not(target_os = "wasi"))]
     ("chown", chown),
+    #[cfg(not(target_os = "wasi"))]
     ("chgrp", chgrp),
+    #[cfg(not(target_os = "wasi"))]
     ("lchown", lchown),
+    #[cfg(not(target_os = "wasi"))]
     ("lchgrp", lchgrp),
     ("touch", touch),
+    #[cfg(not(target_os = "wasi"))]
     ("umask", umask),
     ("link", link_fn),
     ("symlink", symlink_fn),
@@ -4114,15 +4169,20 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
     ("closedir", closedir),
     ("scandir", scandir),
     ("glob", glob_fn),
+    #[cfg(not(target_os = "wasi"))]
     ("fnmatch", fnmatch_fn),
+    #[cfg(not(target_os = "wasi"))]
     ("flock", flock_fn),
     ("fsync", fsync),
     ("fdatasync", fdatasync),
     ("stream_set_write_buffer", stream_set_write_buffer),
     ("set_file_buffer", stream_set_write_buffer),
     ("stream_set_read_buffer", stream_set_read_buffer),
+    #[cfg(not(target_os = "wasi"))]
     ("disk_free_space", disk_free_space),
+    #[cfg(not(target_os = "wasi"))]
     ("diskfreespace", disk_free_space),
+    #[cfg(not(target_os = "wasi"))]
     ("disk_total_space", disk_total_space),
     ("fgetss", deprecated_false),
     ("is_uploaded_file", deprecated_false),

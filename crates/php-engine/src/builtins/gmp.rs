@@ -424,7 +424,7 @@ impl Default for RandState {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(0);
-                t ^ ((std::process::id() as u64) << 32)
+                t ^ ((crate::platform::process_id() as u64) << 32)
             }
         };
         RandState::from_seed(&BigInt::from(seed))

@@ -19,6 +19,8 @@ const OS_NAME: &str = if cfg!(target_os = "macos") {
     "Darwin"
 } else if cfg!(target_os = "linux") {
     "Linux"
+} else if cfg!(target_os = "wasi") {
+    "WASI"
 } else if cfg!(windows) {
     "Windows NT"
 } else {
@@ -28,6 +30,8 @@ const OS_FAMILY: &str = if cfg!(target_os = "macos") {
     "Darwin"
 } else if cfg!(target_os = "linux") {
     "Linux"
+} else if cfg!(target_os = "wasi") {
+    "WASI"
 } else if cfg!(windows) {
     "Windows"
 } else {
@@ -64,7 +68,7 @@ pub fn register(vm: &mut Vm) {
         ("PHP_INT_MIN", i64::MIN),
         ("PHP_INT_SIZE", 8),
         ("PHP_FLOAT_DIG", 15),
-        ("PHP_MAXPATHLEN", libc::PATH_MAX as i64),
+        ("PHP_MAXPATHLEN", crate::platform::PATH_MAX as i64),
         ("PHP_FD_SETSIZE", 1024),
         ("E_ERROR", 1),
         ("E_WARNING", 2),
@@ -393,7 +397,11 @@ pub fn register(vm: &mut Vm) {
     for (n, v) in super::build_identity::STRINGS {
         def(vm, n, Zval::from(*v));
     }
-    def(vm, "PCRE_JIT_SUPPORT", Zval::Bool(true));
+    def(
+        vm,
+        "PCRE_JIT_SUPPORT",
+        Zval::Bool(!cfg!(target_os = "wasi")),
+    );
     def(vm, "ICONV_MIME_DECODE_STRICT", Zval::Long(1));
     def(vm, "ICONV_MIME_DECODE_CONTINUE_ON_ERROR", Zval::Long(2));
     // php_cli.c:935 / php_cli_server.c:php_cli_server_startup: whether

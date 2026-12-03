@@ -9,7 +9,7 @@
 //! the same fields the C code does.
 
 use crate::args::Arguments as CallArgs;
-use std::os::unix::ffi::OsStrExt;
+use crate::platform::OsStrExt;
 use std::rc::Rc;
 
 use super::fs;
@@ -886,9 +886,7 @@ fn get_link_target(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     }
     let full = fs::abs_path(vm, name.as_bytes());
     match std::fs::read_link(std::ffi::OsStr::from_bytes(&full)) {
-        Ok(t) => Zval::Str(ZStr::new(
-            std::os::unix::ffi::OsStrExt::as_bytes(t.as_os_str()).to_vec(),
-        )),
+        Ok(t) => Zval::Str(ZStr::new(t.as_os_str().as_encoded_bytes().to_vec())),
         Err(e) => {
             let code = e.raw_os_error().unwrap_or(0);
             vm.throw_error(
@@ -929,9 +927,7 @@ fn get_real_path(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
         false => fs::abs_path(vm, name.as_bytes()),
     };
     match std::fs::canonicalize(std::ffi::OsStr::from_bytes(&full)) {
-        Ok(p) => Zval::Str(ZStr::new(
-            std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str()).to_vec(),
-        )),
+        Ok(p) => Zval::Str(ZStr::new(p.as_os_str().as_encoded_bytes().to_vec())),
         Err(_) => Zval::Bool(false),
     }
 }
@@ -1846,7 +1842,7 @@ fn open_stream(
     // opens that path, which is also what `orig_path` reports
     let mut resolved = None;
     if use_include_path {
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::OsStrExt;
         if let Some(p) = vm.resolve_include_path(vm.caller_frame_idx(), path) {
             resolved = Some(p.as_os_str().as_bytes().to_vec());
         }
@@ -2333,6 +2329,7 @@ fn file_get_csv_control(vm: &mut Vm, _args: &mut CallArgs) -> Zval {
     .unwrap_or(Zval::Null)
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn file_flock(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let Some(o) = this_fs(vm) else {
         return Zval::Null;
@@ -2366,7 +2363,7 @@ fn file_flock(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let StreamData::File(f) = &s.data else {
             return Some(-1);
         };
-        use std::os::unix::io::AsRawFd;
+        use std::os::fd::AsRawFd;
         Some(unsafe { libc::flock(f.as_raw_fd(), mode) })
     })
     .flatten();
@@ -2761,6 +2758,7 @@ const FILE_METHODS: &[(&str, crate::func::BuiltinFn)] = &[
     ("fputcsv", file_fputcsv),
     ("setcsvcontrol", file_set_csv_control),
     ("getcsvcontrol", file_get_csv_control),
+    #[cfg(not(target_os = "wasi"))]
     ("flock", file_flock),
     ("fflush", file_fflush),
     ("ftell", file_ftell),

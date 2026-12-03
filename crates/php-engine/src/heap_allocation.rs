@@ -274,7 +274,9 @@ pub(crate) const fn legacy_rc_request_without_metadata(
     payload: std::alloc::Layout,
     metadata_bytes: usize,
 ) -> usize {
-    assert!(metadata_bytes.is_multiple_of(payload.align()));
+    // A pointer-sized lease can be narrower than the payload alignment.
+    // Only complete alignment units reduce the original padded allocation.
+    let metadata_bytes = metadata_bytes / payload.align() * payload.align();
     let Ok(legacy) =
         std::alloc::Layout::from_size_align(payload.size() - metadata_bytes, payload.align())
     else {

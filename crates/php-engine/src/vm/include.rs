@@ -1123,7 +1123,7 @@ impl Vm<'_> {
         fi: usize,
         path: &[u8],
     ) -> Option<std::path::PathBuf> {
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::OsStrExt;
         let realpath_buf = |p: &std::path::Path| -> Option<std::path::PathBuf> {
             let bytes = crate::builtins::fs::tsrm_realpath(p.as_os_str().as_bytes())?;
             Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
@@ -1219,7 +1219,7 @@ impl Vm<'_> {
     /// a user wrapper's `url_stat` decides, the plain-files wrapper stats the
     /// path, and anything else cannot be stated.
     fn url_stat_ok(&mut self, url: &[u8], _fi: usize) -> bool {
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::OsStrExt;
         let Some(class) = crate::builtins::streams::user_wrapper_class(self, url) else {
             if url.len() >= 6
                 && url[..6].eq_ignore_ascii_case(b"prx://")
@@ -1337,7 +1337,7 @@ impl Vm<'_> {
                 }
             };
             // a wrapper URL names itself; only a plain path has a realpath
-            use std::os::unix::ffi::OsStrExt;
+            use crate::platform::OsStrExt;
             let path_bytes = path.as_os_str().as_bytes();
             let is_url = crate::builtins::streams::path_scheme(path_bytes)
                 .is_some_and(|s| !s.eq_ignore_ascii_case(b"file"));
@@ -1447,7 +1447,7 @@ impl Vm<'_> {
             let _ = crate::builtins::fs::check_open_basedir(self, path);
             return false;
         };
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::OsStrExt;
         if crate::builtins::fs::check_open_basedir(self, p.as_os_str().as_bytes()) {
             return false;
         }
@@ -1496,7 +1496,7 @@ impl Vm<'_> {
 
         #[cfg(unix)]
         let path_os = {
-            use std::os::unix::ffi::OsStrExt;
+            use crate::platform::OsStrExt;
             std::path::Path::new(std::ffi::OsStr::from_bytes(path_bytes))
         };
         #[cfg(not(unix))]

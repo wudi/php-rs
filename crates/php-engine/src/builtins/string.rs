@@ -2292,13 +2292,13 @@ fn find_blank_line(b: &[u8]) -> Option<(usize, usize)> {
 
 /// `php_open_temporary_file`: a `phpXXXXXX` file under upload_tmp_dir.
 fn write_upload(_filename: &[u8], data: &[u8]) -> Option<Vec<u8>> {
-    use std::os::unix::ffi::OsStrExt;
+    use crate::platform::OsStrExt;
     let dir = std::env::temp_dir();
     let mut n = 0u32;
     loop {
         let name = dir.join(format!(
             "php{:06X}",
-            std::process::id().wrapping_mul(31) ^ n
+            crate::platform::process_id().wrapping_mul(31) ^ n
         ));
         match std::fs::OpenOptions::new()
             .write(true)

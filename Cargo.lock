@@ -2065,6 +2065,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "php-rs-wasi"
+version = "0.1.0"
+dependencies = [
+ "php-engine",
+]
+
+[[package]]
 name = "php-runtime"
 version = "0.1.0"
 dependencies = [

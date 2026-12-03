@@ -526,15 +526,18 @@ fn main() {
         )
     });
 
-    println!("cargo:rerun-if-changed=shim/ffi_call.c");
-    cc::Build::new()
-        .file("shim/ffi_call.c")
-        .define(
-            "PHPRS_VERSION",
-            Some(concat!("\"", env!("CARGO_PKG_VERSION"), "\"")),
-        )
-        .compile("php_rs_ffi_call");
-    println!("cargo:rustc-link-lib=ffi");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo sets target OS");
+    if target_os != "wasi" {
+        println!("cargo:rerun-if-changed=shim/ffi_call.c");
+        cc::Build::new()
+            .file("shim/ffi_call.c")
+            .define(
+                "PHPRS_VERSION",
+                Some(concat!("\"", env!("CARGO_PKG_VERSION"), "\"")),
+            )
+            .compile("php_rs_ffi_call");
+        println!("cargo:rustc-link-lib=ffi");
+    }
     build_timelib();
     if std::env::var_os("CARGO_FEATURE_EXT_LIBXML").is_some() {
         build_xml();
@@ -555,7 +558,7 @@ fn main() {
         build_snmp();
     }
     // dns_get_record/dns_get_mx use libresolv's res_search, like dns.c
-    if cfg!(target_os = "macos") || cfg!(target_os = "linux") {
+    if matches!(target_os.as_str(), "macos" | "linux") {
         println!("cargo:rustc-link-lib=resolv");
     }
     // ext/gettext is libintl itself, the same dylib the reference PHP links

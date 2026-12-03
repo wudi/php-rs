@@ -1,4 +1,9 @@
 //! Versioned native module ABI. Libraries are resident for the host lifetime.
+
+// The dispatcher shares types with the native loader. WASI compiles the
+// dispatcher for the common engine API but cannot load a native library.
+#![cfg_attr(target_os = "wasi", allow(dead_code))]
+
 mod abi;
 mod context;
 mod runtime;
@@ -14,6 +19,7 @@ pub struct NativeBinding {
     pub(crate) callback: Callback,
 }
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -101,7 +107,7 @@ unsafe fn load_library(
 ) -> Result<&'static NativeModule, LoadError> {
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::OsStrExt;
         let name = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| LoadError("NUL in library path".into()))?;
         let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };

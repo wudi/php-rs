@@ -211,11 +211,13 @@ pub fn demand_add(add_size: usize) -> bool {
     with_model(|model| model.demand_add_model(add_size))
 }
 /// Page-aligned huge real_size without a physical mapping.
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn note_huge_bytes(bytes: usize) -> bool {
     #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(|model| model.note_huge_bytes_model(bytes));
     with_model(|model| model.note_huge_bytes_model(bytes))
 }
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn release_huge_bytes(bytes: usize) {
     #[cfg(all(test, feature = "heap-accounting-shadow"))]
     heap_shadow::run(|model| model.release_huge_bytes_model(bytes));

@@ -112,6 +112,7 @@ pub enum FeIter {
         first: bool,
         h: IterHandle,
     },
+    #[cfg(not(target_os = "wasi"))]
     CData {
         obj: ZObj,
         current: Option<Zval>,
@@ -250,11 +251,13 @@ impl Vm<'_> {
                 }
             }
             Zval::Obj(o) => {
+                #[cfg(not(target_os = "wasi"))]
                 if o.ce().lcname.as_bytes() == b"ffi\\cdata" {
                     if let Some(len) = crate::builtins::ffi::iteration_len(self, &o) {
                         self.set_iter(
                             fi,
                             slot,
+                            #[cfg(not(target_os = "wasi"))]
                             FeIter::CData {
                                 obj: o,
                                 current: None,
@@ -817,6 +820,7 @@ impl Vm<'_> {
     /// Advance an iterator: Some((key, value)) or None at the end.
     fn fe_next(&mut self, fi: usize, it: &mut FeIter, _no_key: bool) -> Option<(Zval, Zval)> {
         match it {
+            #[cfg(not(target_os = "wasi"))]
             FeIter::CData {
                 obj,
                 current,

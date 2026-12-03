@@ -39,8 +39,11 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::classobj::OVERRIDE,
     &super::classobj::DEPRECATED,
     &super::classobj::NODISCARD,
+    #[cfg(not(target_os = "wasi"))]
     &super::dba::CONNECTION,
+    #[cfg(not(target_os = "wasi"))]
     &super::fiber::FIBER,
+    #[cfg(not(target_os = "wasi"))]
     &super::fiber::FIBER_ERROR,
     &super::spl_array::ARRAY_OBJECT,
     &super::spl_array::ARRAY_ITERATOR,
@@ -101,6 +104,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::reflection::REFLECTION,
     &super::reflection::REFLECTION_EXTENSION,
     &super::reflection::REFLECTION_GENERATOR,
+    #[cfg(not(target_os = "wasi"))]
     &super::reflection::REFLECTION_FIBER,
     &super::reflection::REFLECTION_CONSTANT,
     &super::reflection::REFLECTION_ENUM,
@@ -109,7 +113,9 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::reflection::REFLECTION_REFERENCE,
     &super::reflection::REFLECTION_ZEND_EXTENSION,
     &super::hashext::HASH_CONTEXT,
+    #[cfg(not(target_os = "wasi"))]
     &super::sockext::SOCKET,
+    #[cfg(not(target_os = "wasi"))]
     &super::sockext::ADDRESS_INFO,
     #[cfg(feature = "ext-curl")]
     &super::curl::CURL_HANDLE,
@@ -132,7 +138,9 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::zlib::DEFLATE_CONTEXT,
     &super::bcmath::NUMBER,
     &super::gmp::GMP,
+    #[cfg(not(target_os = "wasi"))]
     &super::ffi::FFI,
+    #[cfg(not(target_os = "wasi"))]
     &super::ffi::CTYPE,
     #[cfg(feature = "ext-soap")]
     &super::soap::SOAP_FAULT,
@@ -151,12 +159,17 @@ static REGISTRY: &[&BuiltinClass] = &[
     #[cfg(feature = "ext-tidy")]
     &super::tidy::NODE,
     &super::session::SESSION_HANDLER,
+    #[cfg(not(target_os = "wasi"))]
     &super::shmop::SHMOP,
+    #[cfg(not(target_os = "wasi"))]
     &super::sysvmsg::QUEUE,
+    #[cfg(not(target_os = "wasi"))]
     &super::sysvsem::SEMAPHORE,
+    #[cfg(not(target_os = "wasi"))]
     &super::sysvshm::SHARED_MEMORY,
     #[cfg(feature = "ext-zip")]
     &super::zip::ZIP_ARCHIVE,
+    #[cfg(not(target_os = "wasi"))]
     &super::ftp::CONNECTION,
     &super::phar::objects::PHAR,
     &super::phar::objects::PHAR_DATA,
@@ -204,6 +217,7 @@ static REGISTRY: &[&BuiltinClass] = &[
     &super::openssl::CERT_CLASS,
     #[cfg(feature = "ext-openssl")]
     &super::openssl::CSR_CLASS,
+    #[cfg(not(target_os = "wasi"))]
     &super::fileinfo::FINFO,
     #[cfg(feature = "ext-gd")]
     &super::gd::GD_IMAGE,
@@ -649,13 +663,15 @@ pub fn load_builtin_class(vm: &mut Vm, lc: &[u8]) -> Option<Rc<ClassEntry>> {
             }
             // a variadic by-reference parameter is always ZPP's `*`/`+`
             // packing, which does not warn about a literal
-            for (index, p) in f.params.iter_mut().enumerate() {
+            for (_index, p) in f.params.iter_mut().enumerate() {
+                #[cfg(not(target_os = "wasi"))]
                 if lc == b"ffi"
-                    && super::ffi::prefers_reference(f.name.to_ascii_lowercase().as_bytes(), index)
+                    && super::ffi::prefers_reference(f.name.to_ascii_lowercase().as_bytes(), _index)
                 {
                     p.by_ref = true;
                     p.prefer_ref = true;
-                } else if p.variadic && p.by_ref {
+                }
+                if p.variadic && p.by_ref {
                     p.prefer_ref = true;
                 }
             }
@@ -713,6 +729,7 @@ fn is_reflection_class(ce: &crate::class::ClassEntry) -> bool {
 /// `zend_closure_get_method`: a closure object answers `__invoke` from its
 /// own function, which the class table does not contain.
 pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<FuncRef> {
+    #[cfg(not(target_os = "wasi"))]
     if o.ce().lcname.as_bytes() == b"ffi" {
         return super::ffi::get_method(vm, o, name);
     }
@@ -724,6 +741,7 @@ pub fn get_method_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<FuncRef> {
 }
 
 pub fn read_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _is: bool) -> Option<Zval> {
+    #[cfg(not(target_os = "wasi"))]
     if let Some(value) = super::ffi::read_property(vm, o, _name) {
         return Some(value);
     }
@@ -790,7 +808,9 @@ pub(crate) fn property_location_hook(
     _name: &ZStr,
     _mode: crate::vm::paths::FetchMode,
 ) -> Option<crate::vm::paths::Loc> {
+    #[cfg(not(target_os = "wasi"))]
     use crate::vm::paths::{FetchMode, Loc};
+    #[cfg(not(target_os = "wasi"))]
     if o.ce().lcname.as_bytes() == b"ffi"
         && matches!(_mode, FetchMode::W | FetchMode::Rw | FetchMode::IncDec)
     {
@@ -867,6 +887,7 @@ pub fn property_ptr_hook(vm: &mut Vm, o: &ZObj, name: &ZStr) -> Option<()> {
 }
 
 pub fn write_property_hook(vm: &mut Vm, o: &ZObj, _name: &ZStr, _v: &Zval) -> Option<Option<Zval>> {
+    #[cfg(not(target_os = "wasi"))]
     if let Some(value) = super::ffi::write_property(vm, o, _name, _v) {
         return Some(value);
     }
@@ -1167,6 +1188,7 @@ pub fn object_do_operation(
     a: &Zval,
     b: &Zval,
 ) -> Option<Zval> {
+    #[cfg(not(target_os = "wasi"))]
     if let Some(v) = super::ffi::operation(vm, code, a, b) {
         return Some(v);
     }
@@ -1241,6 +1263,7 @@ fn closure_compare(x: &ZObj, y: &ZObj) -> i32 {
 }
 
 pub fn object_compare(vm: &mut Vm, a: &Zval, b: &Zval) -> Option<i32> {
+    #[cfg(not(target_os = "wasi"))]
     if let Some(result) = super::ffi::compare(vm, a, b) {
         return Some(result);
     }
@@ -1345,6 +1368,7 @@ pub fn c_unserialize(vm: &mut Vm, o: &ZObj, buf: &[u8]) -> Option<bool> {
 }
 
 pub fn object_cast_string(_vm: &mut Vm, _o: &ZObj) -> Option<Option<ZStr>> {
+    #[cfg(not(target_os = "wasi"))]
     if let Some(value) = super::ffi::object_cast_string(_vm, _o) {
         return Some(value);
     }
@@ -1624,6 +1648,7 @@ pub fn dim_read_hook(vm: &mut Vm, o: &ZObj, d: &Zval, is: bool) -> Option<Zval> 
     if super::parallel::deny_access(vm, o, "dimensions") {
         return Some(Zval::Undef);
     }
+    #[cfg(not(target_os = "wasi"))]
     if let Some(v) = super::ffi::dim_read(vm, o, d) {
         return Some(v);
     }
@@ -1691,11 +1716,13 @@ pub fn dim_write_fetch_hook(
     d: Option<&Zval>,
     mode: crate::vm::paths::FetchMode,
 ) -> Option<Zval> {
+    #[cfg(not(target_os = "wasi"))]
     if mode == crate::vm::paths::FetchMode::Ref
         && let Some(value) = super::ffi::dim_lvalue(vm, o, d)
     {
         return Some(value);
     }
+    #[cfg(not(target_os = "wasi"))]
     if let Some(d) = d
         && let Some(value) = super::ffi::dim_read(vm, o, d)
     {
@@ -1807,6 +1834,7 @@ pub fn dim_write_hook(vm: &mut Vm, o: &ZObj, d: Option<&Zval>, v: &Zval) -> bool
     if super::parallel::deny_access(vm, o, "dimensions") {
         return true;
     }
+    #[cfg(not(target_os = "wasi"))]
     if super::ffi::dim_write(vm, o, d, v) {
         return true;
     }
@@ -1975,6 +2003,7 @@ pub fn dim_unset_hook(vm: &mut Vm, o: &ZObj, d: &Zval) -> bool {
 }
 
 pub fn clone_extra(vm: &mut Vm, o: &ZObj) -> Option<Extra> {
+    #[cfg(not(target_os = "wasi"))]
     if o.ce().lcname.as_bytes() == b"ffi\\cdata" {
         return super::ffi::clone_cdata(vm, o);
     }

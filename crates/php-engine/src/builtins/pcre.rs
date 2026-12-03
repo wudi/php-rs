@@ -151,6 +151,9 @@ pub(super) fn ini_long(vm: &Vm, name: &[u8], def: i64) -> i64 {
 }
 
 fn ini_jit(vm: &Vm) -> bool {
+    if cfg!(target_os = "wasi") {
+        return false;
+    }
     match vm.ini.get(b"pcre.jit".as_slice()) {
         Some(v) => {
             let b = v.as_bytes();
@@ -1796,7 +1799,11 @@ pub fn register(vm: &mut Vm) {
         true,
     );
     vm.define_constant(ZStr::from("PCRE_VERSION"), Zval::from(ver), true);
-    vm.define_constant(ZStr::from("PCRE_JIT_SUPPORT"), Zval::Bool(true), true);
+    vm.define_constant(
+        ZStr::from("PCRE_JIT_SUPPORT"),
+        Zval::Bool(!cfg!(target_os = "wasi")),
+        true,
+    );
 }
 
 // ---- spl RegexIterator entry points ---------------------------------------------------------

@@ -9,7 +9,7 @@ pub mod closure;
 pub mod consteval;
 pub mod errors;
 pub mod execute;
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "wasi")))]
 mod fiber_activation_prototype;
 pub mod fmt;
 pub mod frame_owner;
@@ -28,7 +28,9 @@ pub mod paths;
 pub mod typecheck;
 
 use crate::array::{ArrayHandle, ArraySnapshot, BoxArray};
-use std::cell::{Cell, RefCell};
+#[cfg(not(target_os = "wasi"))]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -382,14 +384,19 @@ pub type FrameStack = crate::owned_vec::OwnedVec<Frame>;
 /// The active execution wrapper for a PHP request.
 pub struct Vm<'stack> {
     state: Option<Box<VmState>>,
+    #[cfg(target_os = "wasi")]
+    fiber: std::marker::PhantomData<&'stack ()>,
+    #[cfg(not(target_os = "wasi"))]
     fiber: Option<FiberActivation<'stack>>,
 }
 
+#[cfg(not(target_os = "wasi"))]
 struct FiberActivation<'stack> {
     recovery: Rc<RequestRecovery>,
     yielder: &'stack crate::builtins::fiber::FiberYielder,
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub(crate) type RequestRecovery = Cell<Option<Box<VmState>>>;
 
 /// Request-owned data. Its address does not depend on the execution wrapper.
@@ -476,7 +483,7 @@ pub struct VmState {
     pub headers_sent: bool,
     /// CLI server client socket. A failed header send leaves `headers_sent`
     /// false (`sapi_cli_server_send_headers`, GH-23425).
-    pub cli_client: Option<std::os::unix::io::RawFd>,
+    pub cli_client: Option<std::os::fd::RawFd>,
     /// `fastcgi_finish_request()` ran: the response is over, and this is the
     /// body it sent
     pub sapi_finished: bool,
@@ -589,8 +596,10 @@ pub struct VmState {
     /// Optional process-shared cross-worker native memory store (`phprs_shared_*`).
     pub shared_store: Option<std::sync::Arc<crate::shared_store::SharedStore>>,
     /// Optional process-shared Tokio async HTTP/1.1 Keep-Alive client pool (`phprs_http_*`).
+    #[cfg(not(target_os = "wasi"))]
     pub http_pool: Option<std::sync::Arc<crate::http_pool::HttpPool>>,
     /// Optional process-shared asynchronous background task queue (`phprs_task_*`).
+    #[cfg(not(target_os = "wasi"))]
     pub task_queue: Option<std::sync::Arc<crate::task_queue::TaskQueue>>,
     /// Active background task `(id, payload)` when this VM is running inside a task worker.
     pub current_task: Option<(u64, crate::shared_store::SharedVal)>,
@@ -711,6 +720,7 @@ impl<'stack> Vm<'stack> {
         self.state.as_deref()
     }
 
+    #[cfg(not(target_os = "wasi"))]
     pub(crate) fn for_fiber(
         state: Box<VmState>,
         recovery: Rc<RequestRecovery>,
@@ -722,19 +732,23 @@ impl<'stack> Vm<'stack> {
         }
     }
 
+    #[cfg(not(target_os = "wasi"))]
     pub(crate) fn fiber_yielder(&self) -> Option<&'stack crate::builtins::fiber::FiberYielder> {
         self.fiber.as_ref().map(|fiber| fiber.yielder)
     }
 
+    #[cfg(not(target_os = "wasi"))]
     pub(crate) fn take_state(&mut self) -> Box<VmState> {
         self.state.take().expect("request is on this stack")
     }
 
+    #[cfg(not(target_os = "wasi"))]
     pub(crate) fn restore_state(&mut self, state: Box<VmState>) {
         assert!(self.state.is_none());
         self.state = Some(state);
     }
 
+    #[cfg(not(target_os = "wasi"))]
     pub(crate) fn resume_with_state<T>(
         &mut self,
         recovery: &RequestRecovery,
@@ -785,8 +799,7 @@ impl crate::compile::CompileEnv for Env<'_> {
         self.vm.functions.contains_key(lcname)
             || self.vm.builtin_fns.contains_key(lcname)
             || (self.vm.shared_store.is_some() && crate::shared_store::is_shared_fn(lcname))
-            || (self.vm.http_pool.is_some() && crate::http_pool::is_http_pool_fn(lcname))
-            || (self.vm.task_queue.is_some() && crate::task_queue::is_task_fn(lcname))
+            || self.vm.has_host_builtin(lcname)
             || (self.vm.pdo_pool_enabled && crate::pdo_pool::is_pdo_pool_fn(lcname))
     }
     fn function_is_builtin(&self, lcname: &[u8]) -> bool {
@@ -809,8 +822,7 @@ impl crate::compile::CompileEnv for Env<'_> {
             None => {
                 self.vm.builtin_fns.contains_key(lcname)
                     || (self.vm.shared_store.is_some() && crate::shared_store::is_shared_fn(lcname))
-                    || (self.vm.http_pool.is_some() && crate::http_pool::is_http_pool_fn(lcname))
-                    || (self.vm.task_queue.is_some() && crate::task_queue::is_task_fn(lcname))
+                    || self.vm.has_host_builtin(lcname)
                     || (self.vm.pdo_pool_enabled && crate::pdo_pool::is_pdo_pool_fn(lcname))
             }
         }
@@ -892,6 +904,7 @@ impl crate::compile::CompileEnv for StubEnv {
 
 impl Drop for Vm<'_> {
     fn drop(&mut self) {
+        #[cfg(not(target_os = "wasi"))]
         if let Some(fiber) = &self.fiber {
             // On normal return or suspension the packet already owns the state.
             // Unwinding an active stack returns it through the recovery slot.
@@ -919,6 +932,7 @@ impl Drop for Vm<'_> {
         self.delayed_oom = None;
         let _ = crate::mem::take_overflow();
         self.timer.shutdown();
+        #[cfg(not(target_os = "wasi"))]
         crate::builtins::fiber::abandon_suspended(self);
         self.extension_states.close();
         drop(self.preload_request.take());
@@ -926,6 +940,18 @@ impl Drop for Vm<'_> {
 }
 
 impl Vm<'_> {
+    fn has_host_builtin(&self, _name: &[u8]) -> bool {
+        #[cfg(not(target_os = "wasi"))]
+        {
+            (self.http_pool.is_some() && crate::http_pool::is_http_pool_fn(_name))
+                || (self.task_queue.is_some() && crate::task_queue::is_task_fn(_name))
+        }
+        #[cfg(target_os = "wasi")]
+        {
+            false
+        }
+    }
+
     pub fn new() -> Vm<'static> {
         Vm::new_for("cli")
     }
@@ -1069,7 +1095,9 @@ impl Vm<'_> {
             prx_bundle: None,
             sandbox: None,
             shared_store: None,
+            #[cfg(not(target_os = "wasi"))]
             http_pool: None,
+            #[cfg(not(target_os = "wasi"))]
             task_queue: None,
             current_task: None,
             pdo_pool_enabled: false,
@@ -1130,6 +1158,9 @@ impl Vm<'_> {
             let _metadata = crate::mem::pause();
             Vm {
                 state: Some(Box::new(state)),
+                #[cfg(target_os = "wasi")]
+                fiber: std::marker::PhantomData,
+                #[cfg(not(target_os = "wasi"))]
                 fiber: None,
             }
         };
@@ -1183,10 +1214,12 @@ impl Vm<'_> {
         self.shared_store = Some(store);
     }
 
+    #[cfg(not(target_os = "wasi"))]
     pub fn set_http_pool(&mut self, pool: std::sync::Arc<crate::http_pool::HttpPool>) {
         self.http_pool = Some(pool);
     }
 
+    #[cfg(not(target_os = "wasi"))]
     pub fn set_task_queue(&mut self, queue: std::sync::Arc<crate::task_queue::TaskQueue>) {
         self.task_queue = Some(queue);
     }
@@ -1253,6 +1286,7 @@ impl Vm<'_> {
             self.functions.insert(ZStr::new(key.to_vec()), f.clone());
             return Some(f);
         }
+        #[cfg(not(target_os = "wasi"))]
         if self.http_pool.is_some()
             && let Some(f) = crate::http_pool::make_http_pool_func(key)
         {
@@ -1260,6 +1294,7 @@ impl Vm<'_> {
             self.functions.insert(ZStr::new(key.to_vec()), f.clone());
             return Some(f);
         }
+        #[cfg(not(target_os = "wasi"))]
         if self.task_queue.is_some()
             && let Some(f) = crate::task_queue::make_task_func(key)
         {
@@ -2443,7 +2478,7 @@ impl Vm<'_> {
             );
             return;
         };
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::OsStrExt;
         let resolved_bytes = p.as_os_str().as_bytes().to_vec();
         if crate::builtins::fs::open_basedir_detail(self, &resolved_bytes).is_some() {
             self.startup_basedir_fail(path, &resolved_bytes);
@@ -2499,7 +2534,7 @@ impl Vm<'_> {
 
     #[cfg(feature = "ext-parallel")]
     pub(crate) fn parallel_bootstrap_file(&mut self, path: &[u8]) -> bool {
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::OsStrExt;
 
         let Some(path) = self.resolve_include_path(0, path) else {
             self.error_at(
@@ -2649,7 +2684,7 @@ impl Vm<'_> {
             // same lock as getenv/putenv: `set_var` may not race `vars_os`
             let _env = crate::builtins::errfuncs::env_lock();
             for (k, v) in std::env::vars_os() {
-                use std::os::unix::ffi::OsStrExt;
+                use crate::platform::OsStrExt;
                 env.set(
                     Key::from_bytes(k.as_bytes()),
                     Zval::Str(ZStr::from_slice(v.as_bytes())),
@@ -2769,7 +2804,7 @@ impl Vm<'_> {
                     if has {
                         let _env = crate::builtins::errfuncs::env_lock();
                         for (k, v) in std::env::vars_os() {
-                            use std::os::unix::ffi::OsStrExt;
+                            use crate::platform::OsStrExt;
                             env.set(
                                 crate::array::Key::from_bytes(k.as_bytes()),
                                 Zval::Str(ZStr::from_slice(v.as_bytes())),
@@ -3129,6 +3164,7 @@ impl Vm<'_> {
             // FFI callbacks keep callable objects alive until request shutdown,
             // so their destructors run after the script prints and before the
             // output buffers are discarded.
+            #[cfg(not(target_os = "wasi"))]
             self.ext.ffi.release_callbacks();
             if crate::object::dtors_pending() {
                 self.run_dtors();
@@ -3420,6 +3456,7 @@ impl Vm<'_> {
         let streams = crate::resource::take_stream_dtors();
         let had = !streams.is_empty();
         for (id, kind) in streams {
+            #[cfg(not(target_os = "wasi"))]
             if let crate::resource::ResourceKind::Process(p) = kind {
                 crate::builtins::exec::close_process(self, p);
                 continue;
@@ -3740,6 +3777,9 @@ mod request_state_tests {
         let identity = first.request_identity;
         let mut next = Vm {
             state: first.state.take(),
+            #[cfg(target_os = "wasi")]
+            fiber: std::marker::PhantomData,
+            #[cfg(not(target_os = "wasi"))]
             fiber: None,
         };
         assert!(first.active_state().is_none());

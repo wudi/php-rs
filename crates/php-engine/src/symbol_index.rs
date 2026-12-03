@@ -406,7 +406,7 @@ impl SymbolIndex {
     pub fn root(&self) -> PathBuf {
         #[cfg(unix)]
         {
-            use std::os::unix::ffi::OsStrExt;
+            use crate::platform::OsStrExt;
             PathBuf::from(std::ffi::OsStr::from_bytes(&self.root))
         }
         #[cfg(not(unix))]

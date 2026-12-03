@@ -12,7 +12,8 @@ pub(super) fn stdout_is_closed() -> bool {
 /// A CLI server client that reset (`SO_LINGER` 0) reports `POLLERR`/`POLLHUP`,
 /// or a zero-length peek. The header send then leaves `headers_sent` clear.
 #[allow(unsafe_code)] // poll/recv on the server's client descriptor only.
-pub(super) fn client_reset(fd: std::os::unix::io::RawFd) -> bool {
+#[cfg(not(target_os = "wasi"))]
+pub(super) fn client_reset(fd: std::os::fd::RawFd) -> bool {
     let mut pfd = libc::pollfd {
         fd,
         events: libc::POLLIN | libc::POLLERR | libc::POLLHUP,

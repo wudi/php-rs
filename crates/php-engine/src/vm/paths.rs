@@ -1359,6 +1359,7 @@ impl Vm<'_> {
         };
         match v {
             Zval::Obj(o) => {
+                #[cfg(not(target_os = "wasi"))]
                 if mode == FetchMode::Ref
                     && let Some(value) = crate::builtins::ffi::property_lvalue(self, &o, &name)
                 {

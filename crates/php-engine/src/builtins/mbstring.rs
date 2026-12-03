@@ -7838,6 +7838,7 @@ fn mb_language(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 /// `mb_send_mail`: encode the subject and body per the mbstring language,
 /// add the MIME headers php-src's implementation always writes, then hand the
 /// lot to `mail()`. ZPP's `Z_PARAM_PATH` rejects null bytes first.
+#[cfg(not(target_os = "wasi"))]
 fn mb_send_mail(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     for i in 0..5 {
         if !has_arg(a, i) {
@@ -7984,6 +7985,7 @@ fn mb_send_mail(vm: &mut Vm, a: &mut CallArgs) -> Zval {
 
 /// `mbfl_language`'s mail parameters: `(transfer charset, header encoding,
 /// body encoding)`.
+#[cfg(not(target_os = "wasi"))]
 fn mail_language_encodings(vm: &Vm) -> (Enc, Enc, Enc) {
     let lang = vm
         .ini
@@ -8008,6 +8010,7 @@ fn mail_language_encodings(vm: &Vm) -> (Enc, Enc, Enc) {
 }
 
 /// `_php_mbstr_parse_mail_headers`: lowercased field name to value.
+#[cfg(not(target_os = "wasi"))]
 fn parse_mail_headers(s: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
     for line in s.split(|&c| c == b'\n') {
@@ -8033,6 +8036,7 @@ fn parse_mail_headers(s: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     out
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn find_header<'a>(fields: &'a [(Vec<u8>, Vec<u8>)], name: &[u8]) -> Option<&'a [u8]> {
     fields
         .iter()
@@ -12661,6 +12665,7 @@ pub const FUNCS: &[(&str, BuiltinFn)] = &[
     ("mb_http_output", mb_http_output),
     ("mb_http_input", mb_http_input),
     ("mb_parse_str", mb_parse_str),
+    #[cfg(not(target_os = "wasi"))]
     ("mb_send_mail", mb_send_mail),
     ("mb_list_encodings", mb_list_encodings),
     ("mb_encoding_aliases", mb_encoding_aliases),

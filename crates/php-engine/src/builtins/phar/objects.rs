@@ -487,7 +487,7 @@ fn intercept_file_funcs(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
 
 fn mount(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     use crate::builtins::{fs, streams};
-    use std::os::unix::ffi::OsStringExt;
+    use crate::platform::OsStringExt;
 
     let path = bytes(vm, args, 0);
     let target = bytes(vm, args, 1);
@@ -897,10 +897,7 @@ fn is_writable(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
         return Zval::Bool(false);
     }
     match std::fs::metadata(std::ffi::OsStr::new(&sval(&ar.fname))) {
-        Ok(md) => {
-            use std::os::unix::fs::PermissionsExt;
-            Zval::Bool(md.permissions().mode() & 0o222 != 0)
-        }
+        Ok(md) => Zval::Bool(crate::platform::metadata_mode(&md) & 0o222 != 0),
         Err(_) => Zval::Bool(ar.is_brandnew),
     }
 }
@@ -2718,7 +2715,7 @@ fn extract_to(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     }
     // phar_object.c:4448 — reject before mkdir when the destination is too long.
-    let max_path = libc::PATH_MAX as usize;
+    let max_path = crate::platform::PATH_MAX as usize;
     if dest.len() >= max_path {
         let shown = e(&dest[..dest.len().min(50)]);
         vm.throw_error(
@@ -2867,8 +2864,12 @@ fn extract_entry(
 ) -> Result<(), String> {
     use crate::builtins::fs;
     use std::io::Write;
+    #[cfg(not(target_os = "wasi"))]
     use std::os::unix::ffi::OsStrExt;
+    #[cfg(not(target_os = "wasi"))]
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    #[cfg(target_os = "wasi")]
+    use std::os::wasi::ffi::OsStrExt;
     use std::path::{Component, Path};
 
     let name = &entry.filename;
@@ -2877,7 +2878,7 @@ fn extract_entry(
     }
     // virtual_file_ex from cwd="/" collapses ".." and rejects overlong results
     // (phar_object.c:4228). A leading "../" therefore lands inside `dest`.
-    let max_path = libc::PATH_MAX as usize;
+    let max_path = crate::platform::PATH_MAX as usize;
     let relative = {
         let mut parts: Vec<&[u8]> = Vec::new();
         for part in name.split(|&b| b == b'/') {
@@ -2962,10 +2963,14 @@ fn extract_entry(
         return Err(exists());
     }
     let parent = target.parent().unwrap_or(root);
+    #[cfg(not(target_os = "wasi"))]
     let mode = entry.flags & super::PHAR_ENT_PERM_MASK;
+    #[cfg(not(target_os = "wasi"))]
     let dir_mode = if entry.is_dir { mode } else { 0o777 };
     let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true).mode(dir_mode);
+    builder.recursive(true);
+    #[cfg(not(target_os = "wasi"))]
+    builder.mode(dir_mode);
     builder.create(parent).map_err(|_| {
         let directory = name
             .iter()
@@ -3014,6 +3019,7 @@ fn extract_entry(
             e(name)
         )
     })?;
+    #[cfg(not(target_os = "wasi"))]
     file.set_permissions(std::fs::Permissions::from_mode(mode))
         .map_err(|_| {
             format!(

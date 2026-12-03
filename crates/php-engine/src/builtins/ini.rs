@@ -971,7 +971,7 @@ fn get_var(vm: &mut Vm, name: &[u8], fallback: Option<V>) -> V {
         return V::str(bytes);
     }
     if let Some(v) = std::env::var_os(String::from_utf8_lossy(name).as_ref()) {
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::OsStrExt;
         return V::str(v.as_bytes().to_vec());
     }
     match fallback {
@@ -1593,7 +1593,7 @@ fn parse_ini_file(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let shown = String::from_utf8_lossy(&super::fs::abs_path(vm, &path)).into_owned();
     // php_fopen_wrapper_for_zend opens with USE_PATH (main.c:1651)
     let path = {
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::OsStrExt;
         vm.resolve_include_path(vm.caller_frame_idx(), &path)
             .map(|p| p.as_os_str().as_bytes().to_vec())
             .unwrap_or(path)

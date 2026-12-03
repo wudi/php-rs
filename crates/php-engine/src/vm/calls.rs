@@ -367,9 +367,10 @@ impl Vm<'_> {
                 if let Some(c) = self.closure_call(o) {
                     return Some(c);
                 }
-                match crate::builtins::ffi::pointer_invoke_method(o)
-                    .or_else(|| o.ce().magic.invoke.clone())
-                {
+                let invoke = o.ce().magic.invoke.clone();
+                #[cfg(not(target_os = "wasi"))]
+                let invoke = crate::builtins::ffi::pointer_invoke_method(o).or(invoke);
+                match invoke {
                     Some(f) => {
                         let mut c = Call::new(f);
                         c.this = Some(o.clone());
@@ -466,6 +467,14 @@ impl Vm<'_> {
         c
     }
 
+    fn method_wants_this(f: &FuncRef) -> bool {
+        #[cfg(not(target_os = "wasi"))]
+        if crate::builtins::ffi::wants_this(f) {
+            return true;
+        }
+        !f.is_static()
+    }
+
     fn resolve_instance_call(
         &mut self,
         fi: usize,
@@ -475,6 +484,7 @@ impl Vm<'_> {
     ) -> Option<Call> {
         let ce = o.ce().clone();
         // FFI resolves C symbols before its builtin methods (for example, memset).
+        #[cfg(not(target_os = "wasi"))]
         if ce.lcname.as_bytes() == b"ffi"
             && let Some(function) =
                 crate::builtins::ffi::declared_method(o, &ZStr::from_slice(name))
@@ -488,7 +498,7 @@ impl Vm<'_> {
             MethodLookup::Found(f) => {
                 // XMLReader::open()/XML() get a non-static override
                 // (`xmlreader_get_method`), so `$reader->open()` reloads in place
-                let wants_this = !f.is_static() || crate::builtins::ffi::wants_this(&f);
+                let wants_this = Self::method_wants_this(&f);
                 #[cfg(feature = "ext-libxml")]
                 let wants_this = wants_this || crate::builtins::xmlreader::wants_this(&f);
                 Some(Self::instance_call(f, o, ce, wants_this))
@@ -2971,7 +2981,7 @@ impl Vm<'_> {
     ) -> Option<Zval> {
         let mut call = Call::new(f.clone());
         call.called_scope = Some(o.ce().clone());
-        if !f.is_static() || crate::builtins::ffi::wants_this(&f) {
+        if Self::method_wants_this(&f) {
             call.this = Some(o);
         }
         self.invoke_call_args(call, args)
@@ -2981,7 +2991,7 @@ impl Vm<'_> {
     pub fn call_method_func_named(&mut self, o: ZObj, f: FuncRef, args: &ZArray) -> Option<Zval> {
         let mut call = Call::new(f.clone());
         call.called_scope = Some(o.ce().clone());
-        if !f.is_static() || crate::builtins::ffi::wants_this(&f) {
+        if Self::method_wants_this(&f) {
             call.this = Some(o);
         }
         self.invoke_call_named(call, args)
@@ -3112,9 +3122,16 @@ impl Vm<'_> {
                 }
             }
             Zval::Obj(o) => {
-                o.ce().lcname.as_bytes() == b"closure"
-                    || o.ce().magic.invoke.is_some()
-                    || crate::builtins::ffi::is_callable_pointer(o)
+                o.ce().lcname.as_bytes() == b"closure" || o.ce().magic.invoke.is_some() || {
+                    #[cfg(not(target_os = "wasi"))]
+                    {
+                        crate::builtins::ffi::is_callable_pointer(o)
+                    }
+                    #[cfg(target_os = "wasi")]
+                    {
+                        false
+                    }
+                }
             }
             Zval::Ref(r) => {
                 let v = r.get();

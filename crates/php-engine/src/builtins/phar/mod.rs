@@ -15,6 +15,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(not(target_os = "wasi"))]
 use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
 
@@ -435,11 +436,25 @@ struct ImageVersion {
 impl ImageVersion {
     fn of(metadata: &std::fs::Metadata) -> Option<Self> {
         metadata.is_file().then(|| Self {
+            #[cfg(not(target_os = "wasi"))]
             device: metadata.dev(),
+            #[cfg(target_os = "wasi")]
+            device: 0,
+            #[cfg(not(target_os = "wasi"))]
             inode: metadata.ino(),
+            #[cfg(target_os = "wasi")]
+            inode: 0,
             size: metadata.len(),
+            #[cfg(not(target_os = "wasi"))]
             modified: (metadata.mtime(), metadata.mtime_nsec()),
+            #[cfg(target_os = "wasi")]
+            modified: crate::platform::unix_time(
+                metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
+            ),
+            #[cfg(not(target_os = "wasi"))]
             changed: (metadata.ctime(), metadata.ctime_nsec()),
+            #[cfg(target_os = "wasi")]
+            changed: (0, 0),
         })
     }
 }
@@ -601,7 +616,7 @@ impl PharState {
         // `expand_filepath` resolves symlinks (`/tmp` on macOS is
         // `/private/tmp`), which is how a phar found by one name answers to
         // the other
-        use std::os::unix::ffi::OsStrExt;
+        use crate::platform::OsStrExt;
         let canon = std::fs::canonicalize(std::ffi::OsStr::from_bytes(&full)).ok()?;
         self.lookup_fname(canon.as_os_str().as_bytes())
     }

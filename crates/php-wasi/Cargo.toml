@@ -1,0 +1,9 @@
+[package]
+name = "php-rs-wasi"
+description = "WASI command runtime for php-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+php-engine = { path = "../php-engine", default-features = false }

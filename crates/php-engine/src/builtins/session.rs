@@ -31,7 +31,7 @@ const PS_BIN_MAX: usize = 127;
 /// `hexconvtab` (session.c) — base64's `/` and `+` are unusable in URLs.
 const HEXCONV: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ,-";
 /// `MAXPATHLEN` as the path-length checks of mod_files.c see it.
-const MAXPATHLEN: usize = libc::PATH_MAX as usize;
+const MAXPATHLEN: usize = crate::platform::PATH_MAX as usize;
 
 /// `php_session_status`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,10 +62,12 @@ pub enum Serializer {
 /// `ps_files` (mod_files.c).
 pub struct FilesData {
     /// the last opened key, so a regenerate reopens only when it changed
+    #[cfg(not(target_os = "wasi"))]
     last_key: Option<ZStr>,
     basedir: Vec<u8>,
     dirdepth: usize,
     st_size: usize,
+    #[cfg(not(target_os = "wasi"))]
     filemode: u32,
     fd: i32,
 }
@@ -1503,6 +1505,12 @@ fn files_close(data: &mut FilesData) {
 }
 
 /// `ps_files_open`.
+#[cfg(target_os = "wasi")]
+fn files_open_fd(vm: &mut Vm, _: &[u8]) {
+    warn_str(vm, "File-backed sessions require advisory locking");
+}
+
+#[cfg(not(target_os = "wasi"))]
 fn files_open_fd(vm: &mut Vm, key: &[u8]) {
     let reopen = match &vm.ext.session.mod_data {
         Some(d) => d.fd < 0 || d.last_key.as_ref().is_none_or(|k| k.as_bytes() != key),
@@ -1632,6 +1640,12 @@ fn files_read(vm: &mut Vm, key: &[u8]) -> Option<ZStr> {
     Some(ZStr::new(buf))
 }
 
+#[cfg(target_os = "wasi")]
+fn files_update_timestamp(_: &mut Vm, _: &[u8], _: &[u8]) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "wasi"))]
 fn files_update_timestamp(vm: &mut Vm, key: &[u8], val: &[u8]) -> bool {
     let Some(d) = vm.ext.session.mod_data.as_ref() else {
         return false;
@@ -1762,6 +1776,7 @@ fn files_open(vm: &mut Vm, save_path: &[u8], _name: &[u8]) -> bool {
     }
     parts.push(save_path[last..].to_vec());
     let mut dirdepth = 0usize;
+    #[cfg(not(target_os = "wasi"))]
     let mut filemode = 0o600u32;
     if parts.len() > 1 {
         // ZEND_STRTOL: a partial parse is accepted, only ERANGE fails
@@ -1786,7 +1801,10 @@ fn files_open(vm: &mut Vm, save_path: &[u8], _name: &[u8]) -> bool {
             );
             return false;
         }
-        filemode = v as u32;
+        #[cfg(not(target_os = "wasi"))]
+        {
+            filemode = v as u32;
+        }
     }
     let basedir = parts.last().cloned().unwrap_or_default();
     // PS_OPEN_FUNC(files) closes the previous module data first; leaving the
@@ -1795,10 +1813,12 @@ fn files_open(vm: &mut Vm, save_path: &[u8], _name: &[u8]) -> bool {
         files_close(d);
     }
     vm.ext.session.mod_data = Some(FilesData {
+        #[cfg(not(target_os = "wasi"))]
         last_key: None,
         basedir,
         dirdepth,
         st_size: 0,
+        #[cfg(not(target_os = "wasi"))]
         filemode,
         fd: -1,
     });

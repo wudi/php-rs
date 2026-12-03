@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Exercise the WASI command through Wasmtime."""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("module", type=Path)
+    parser.add_argument("--wasmtime", default="wasmtime")
+    parser.add_argument("--reference", type=Path)
+    args = parser.parse_args()
+    module = args.module.resolve()
+    reference = args.reference.resolve() if args.reference else None
+    wasmtime = os.path.abspath(args.wasmtime) if os.sep in args.wasmtime else args.wasmtime
+
+    with tempfile.TemporaryDirectory(prefix="php-rs-wasi-") as directory:
+        root = Path(directory)
+        app = root / "app"
+        app.mkdir()
+        (root / "outside.txt").write_text("host data")
+        (app / "lib.php").write_text(
+            "<?php class Library { public static function join($items) { "
+            "return implode(':', $items); } }"
+        )
+        (app / "main.php").write_text(
+            "<?php require __DIR__ . '/lib.php'; "
+            "$value = Library::join([$argv[1], trim(fgets(STDIN))]); "
+            "file_put_contents('result.txt', $value); "
+            "echo file_get_contents('result.txt'), PHP_EOL;"
+        )
+
+        def invoke(command, php_args, stdin=b""):
+            return subprocess.run(
+                [*command, *php_args], input=stdin, capture_output=True,
+                cwd=app, timeout=30, check=False,
+            )
+
+        wasm = [wasmtime, "run", "--dir=.", str(module)]
+
+        def expect(php_args, expected, stdin=b"", compare=True):
+            result = invoke(wasm, php_args, stdin)
+            actual = (result.returncode, result.stdout, result.stderr)
+            assert actual == expected, (php_args, actual, expected)
+            if reference and compare:
+                baseline = invoke([str(reference), "-n"], php_args, stdin)
+                assert actual == (baseline.returncode, baseline.stdout, baseline.stderr), (
+                    php_args, actual, baseline,
+                )
+
+        expect(["main.php", "hello"], (0, b"hello:WASI\n", b""), b"WASI\n")
+        assert (app / "result.txt").read_bytes() == b"hello:WASI"
+        expect([], (0, b"Standard input code\n", b""),
+               b"<?php echo $argv[0], PHP_EOL;")
+        expect(["-r", 'fwrite(STDOUT, "a\\0b"); fwrite(STDERR, "err"); exit(7);'],
+               (7, b"a\0b", b"err"))
+        expect(["-r", 'echo $argv[1], PHP_EOL;', "--", "-arg"],
+               (0, b"-arg\n", b""))
+        expect(
+            ["-r", 'echo strtotime("2100-01-01 UTC"), ":", preg_match("/hello/", "hello"), PHP_EOL;'],
+            (0, b"4102444800:1\n", b""),
+        )
+        expect(["-r", "exit(125);"], (125, b"", b""))
+        expect(["-r", "exit(126);"], (1, b"", b""), compare=False)
+        expect(["-r", 'var_dump(@file_get_contents("../outside.txt"));'],
+               (0, b"bool(false)\n", b""), compare=False)
+        expect(
+            ["-r", 'var_dump(extension_loaded("FFI"), class_exists("Fiber"), '
+             'function_exists("exec"), in_array("http", stream_get_wrappers()), '
+             'in_array("exec", get_extension_funcs("standard")), PCRE_JIT_SUPPORT);'],
+            (0, b"bool(false)\n" * 6, b""), compare=False,
+        )
+
+        for code, diagnostic in [
+            ("echo ;", b"Parse error"),
+            ('throw new Exception("wasi error");', b"Uncaught Exception: wasi error"),
+        ]:
+            result = invoke(wasm, ["-r", code])
+            assert result.returncode == 1 and diagnostic in result.stdout, result
+            assert not result.stderr, result
+            if reference:
+                baseline = invoke([str(reference), "-n"], ["-r", code])
+                assert baseline.returncode == 255 and diagnostic in baseline.stdout, baseline
+                assert result.stdout == baseline.stdout and result.stderr == baseline.stderr, (
+                    result, baseline,
+                )
+
+    print("WASI smoke tests passed")
+
+
+if __name__ == "__main__":
+    main()

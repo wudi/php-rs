@@ -4,40 +4,61 @@ use crate::args::Arguments as CallArgs;
 use crate::array::ArrayHandle;
 use std::rc::Rc;
 
+#[cfg(not(target_os = "wasi"))]
 use super::context::{get_option, notify, notify_progress_increment, notify_progress_init};
+#[cfg(not(target_os = "wasi"))]
 use super::streams::Opened;
+#[cfg(not(target_os = "wasi"))]
 use super::uri::HttpParser;
 use super::{arg, has_arg};
 use crate::array::{Key, ZArray};
 use crate::builtins::string::url_encode;
+#[cfg(not(target_os = "wasi"))]
 use crate::byte_buffer::ByteBuffer;
 use crate::func::BuiltinFn;
+#[cfg(not(target_os = "wasi"))]
 use crate::net;
 use crate::object::ZObj;
+#[cfg(not(target_os = "wasi"))]
 use crate::resource::StreamData;
 use crate::vm::Vm;
 use crate::vm::objects::check_protected;
 use crate::zval::{ZStr, Zval};
 
+#[cfg(not(target_os = "wasi"))]
 const REDIRECT_MAX: i64 = 20;
+#[cfg(not(target_os = "wasi"))]
 const MAX_LOCATION: usize = 8182;
 /// `sizeof(tmp_line) - 1` is the get_line maxlen (127); php_stream_get_line
 /// then keeps at most `maxlen - 1` bytes, so a status line is 126 bytes.
+#[cfg(not(target_os = "wasi"))]
 const STATUS_MAX: usize = 126;
 /// `(double) PHP_TIMEOUT_ULL_MAX / 1000000.0`
+#[cfg(not(target_os = "wasi"))]
 const TIMEOUT_MAX: f64 = u64::MAX as f64 / 1000000.0;
 
+#[cfg(not(target_os = "wasi"))]
 const HEADER_INIT: u32 = 1;
+#[cfg(not(target_os = "wasi"))]
 const REDIRECTED: u32 = 2;
+#[cfg(not(target_os = "wasi"))]
 const KEEP_METHOD: u32 = 4;
+#[cfg(not(target_os = "wasi"))]
 const STRIP_AUTH: u32 = 8;
 
+#[cfg(not(target_os = "wasi"))]
 const H_USER_AGENT: u32 = 1;
+#[cfg(not(target_os = "wasi"))]
 const H_HOST: u32 = 2;
+#[cfg(not(target_os = "wasi"))]
 const H_AUTH: u32 = 4;
+#[cfg(not(target_os = "wasi"))]
 const H_FROM: u32 = 8;
+#[cfg(not(target_os = "wasi"))]
 const H_CONTENT_LENGTH: u32 = 16;
+#[cfg(not(target_os = "wasi"))]
 const H_TYPE: u32 = 32;
+#[cfg(not(target_os = "wasi"))]
 const H_CONNECTION: u32 = 64;
 
 /// The `dechunk` read filter's state machine (ext/standard/filters.c:1699).
@@ -198,6 +219,7 @@ impl Dechunk {
 }
 
 /// A connected http response before it is wrapped in a `Stream`.
+#[cfg(not(target_os = "wasi"))]
 struct HttpStream {
     sock: net::NetSocket,
     /// the response body that arrived together with the headers
@@ -207,6 +229,7 @@ struct HttpStream {
 }
 
 #[derive(PartialEq, Eq)]
+#[cfg(not(target_os = "wasi"))]
 pub(super) struct SoapOrigin {
     scheme: Vec<u8>,
     host: Vec<u8>,
@@ -216,6 +239,7 @@ pub(super) struct SoapOrigin {
     tls: Option<Box<net::TlsOptions>>,
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub(crate) struct SoapConnection {
     origin: SoapOrigin,
     socket: net::NetSocket,
@@ -224,6 +248,7 @@ pub(crate) struct SoapConnection {
 /// SOAP owns its traces and response cookies. It uses the HTTP transport
 /// without publishing the wrapper's response headers as PHP globals.
 #[derive(Default)]
+#[cfg(not(target_os = "wasi"))]
 pub(crate) struct SoapExchange<'a> {
     pub trace: bool,
     pub keep_alive: bool,
@@ -249,10 +274,12 @@ pub(crate) struct SoapExchange<'a> {
     pub(super) remaining_redirects: i64,
 }
 
+#[cfg(not(target_os = "wasi"))]
 type SoapRedirectHeaders<'a> = dyn Fn(&[u8], &[u8], &[u8]) -> Vec<u8> + 'a;
 #[cfg(feature = "ext-soap")]
 type SoapChallenge<'a> = dyn Fn(&[u8], &[u8]) -> bool + 'a;
 
+#[cfg(not(target_os = "wasi"))]
 pub(super) enum SoapBody {
     Length(u64),
     Chunked,
@@ -260,6 +287,7 @@ pub(super) enum SoapBody {
 }
 
 #[cfg(feature = "ext-soap")]
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn soap_request(
     vm: &mut Vm,
     path: &[u8],
@@ -323,6 +351,7 @@ pub(crate) fn soap_request(
     Some(body)
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn read_soap_response(
     vm: &mut Vm,
     path: &[u8],
@@ -362,6 +391,7 @@ fn read_soap_response(
 }
 
 /// `get_http_body` Content-Length branch: `zend_string_falloc(len, fallible)`.
+#[cfg(not(target_os = "wasi"))]
 fn read_soap_length(
     vm: &mut Vm,
     stream: &mut crate::resource::Stream,
@@ -386,6 +416,7 @@ fn read_soap_length(
     Some(body)
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn read_soap_chunks(vm: &mut Vm, stream: &mut crate::resource::Stream) -> Option<ByteBuffer> {
     let mut body = ByteBuffer::new();
     loop {
@@ -424,14 +455,17 @@ fn read_soap_chunks(vm: &mut Vm, stream: &mut crate::resource::Stream) -> Option
 }
 
 /// `ZEND_MM_ALIGNED_SIZE(_ZSTR_STRUCT_SIZE(0))` overhead on a growing string.
+#[cfg(not(target_os = "wasi"))]
 const SOAP_ZSTR_OVERHEAD: usize = 25;
 
+#[cfg(not(target_os = "wasi"))]
 fn soap_align_page(n: usize) -> usize {
     let page = crate::mem::real_page();
     n.saturating_add(page - 1) & !(page - 1)
 }
 
 /// Page-aligned frealloc delta for a SOAP smart_str / zend_string buffer.
+#[cfg(not(target_os = "wasi"))]
 fn soap_string_grow_delta(charged: usize, new_cap: usize) -> usize {
     if new_cap <= charged {
         return 0;
@@ -449,6 +483,7 @@ fn soap_string_grow_delta(charged: usize, new_cap: usize) -> usize {
 }
 
 /// Preflight only (`zend_mm_check_limit`); does not charge.
+#[cfg(not(target_os = "wasi"))]
 fn soap_string_grow_ok(charged: usize, new_cap: usize) -> bool {
     if crate::mem::overflow_pending() {
         return false;
@@ -462,6 +497,7 @@ fn soap_string_grow_ok(charged: usize, new_cap: usize) -> bool {
 /// Physical `Vec` realloc can lose Zend's in-place large-run identity and open
 /// a fresh 2 MiB chunk (wrong `tried to allocate`). Charge page-aligned huge
 /// deltas explicitly and keep the Rust buffer paused.
+#[cfg(not(target_os = "wasi"))]
 fn soap_string_charge_to(charged: &mut usize, new_cap: usize) -> bool {
     if new_cap <= *charged {
         return true;
@@ -477,6 +513,7 @@ fn soap_string_charge_to(charged: &mut usize, new_cap: usize) -> bool {
     !crate::mem::overflow_pending()
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn soap_string_release(charged: usize) {
     if charged == 0 {
         return;
@@ -486,6 +523,7 @@ fn soap_string_release(charged: usize) {
 }
 
 /// Grow a paused SOAP string buffer; charges like fallible zend_string frealloc.
+#[cfg(not(target_os = "wasi"))]
 fn soap_buf_reserve(bytes: &mut Vec<u8>, charged: &mut usize, need: usize) -> bool {
     if need >= isize::MAX as usize {
         return false;
@@ -501,6 +539,7 @@ fn soap_buf_reserve(bytes: &mut Vec<u8>, charged: &mut usize, need: usize) -> bo
 }
 
 /// `get_http_body` Connection: close branch — grow by 4096 with fallible frealloc.
+#[cfg(not(target_os = "wasi"))]
 fn read_soap_until_close(vm: &mut Vm, stream: &mut crate::resource::Stream) -> Option<ByteBuffer> {
     let mut bytes = Vec::new();
     let mut charged = 0usize;
@@ -535,6 +574,7 @@ fn read_soap_until_close(vm: &mut Vm, stream: &mut crate::resource::Stream) -> O
 }
 
 /// `php_stream_url_wrap_http` (http_fopen_wrapper.c:1279).
+#[cfg(not(target_os = "wasi"))]
 pub(crate) fn open_http(
     vm: &mut Vm,
     path: &[u8],
@@ -587,6 +627,7 @@ pub(crate) fn open_http(
 
 /// `zend_set_local_var_str(name, ..., value, 0)`: write the variable only if
 /// the nearest user frame already has a slot for it.
+#[cfg(not(target_os = "wasi"))]
 fn set_local_var(vm: &mut Vm, name: &[u8], v: Zval) {
     let Some(fi) = vm.user_frame_idx() else {
         return;
@@ -605,6 +646,7 @@ fn set_local_var(vm: &mut Vm, name: &[u8], v: Zval) {
 type ProxyAddress = (Vec<u8>, u16, Option<Vec<u8>>);
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(target_os = "wasi"))]
 fn connect(
     vm: &mut Vm,
     host: &[u8],
@@ -706,6 +748,7 @@ fn connect(
 
 /// `php_stream_url_wrap_http_ex`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(target_os = "wasi"))]
 fn wrap(
     vm: &mut Vm,
     path: &[u8],
@@ -1485,6 +1528,7 @@ fn wrap(
 }
 
 /// State carried across the header lines of one response.
+#[cfg(not(target_os = "wasi"))]
 struct HState {
     follow_location: bool,
     location: Option<Vec<u8>>,
@@ -1498,6 +1542,7 @@ struct HState {
     connection_keep_alive: bool,
 }
 
+#[cfg(not(target_os = "wasi"))]
 enum Parsed {
     Done,
     Fold(Vec<u8>),
@@ -1506,6 +1551,7 @@ enum Parsed {
 
 /// `php_stream_http_response_headers_parse` (http_fopen_wrapper.c:240).
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(target_os = "wasi"))]
 fn parse_header(
     pending: &[u8],
     next: Option<(&[u8], bool)>,
@@ -1591,6 +1637,7 @@ fn parse_header(
     Parsed::Done
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn header_has_token(value: &[u8], token: &[u8]) -> bool {
     value
         .split(|&b| b == b',')
@@ -1598,6 +1645,7 @@ fn header_has_token(value: &[u8], token: &[u8]) -> bool {
 }
 
 /// Resolve a SOAP Location using php_http.c's relative-path rules.
+#[cfg(not(target_os = "wasi"))]
 fn soap_redirect_path(u: &super::string::UrlParts<'_>, port: u16, loc: &[u8]) -> Option<Vec<u8>> {
     let target = fluent_uri::UriRef::parse(std::str::from_utf8(loc).ok()?).ok()?;
     if target.scheme().is_some() || target.path().as_str().is_empty() {
@@ -1626,6 +1674,7 @@ fn soap_redirect_path(u: &super::string::UrlParts<'_>, port: u16, loc: &[u8]) ->
 }
 
 /// The redirect target for a `Location` header (http_fopen_wrapper.c:1120).
+#[cfg(not(target_os = "wasi"))]
 fn redirect_path(u: &super::string::UrlParts<'_>, use_ssl: bool, port: u16, loc: &[u8]) -> Vec<u8> {
     let absolute = loc.len() >= 8
         && [b"http://".as_slice(), b"https://", b"ftp://", b"ftps://"]
@@ -1662,6 +1711,7 @@ fn redirect_path(u: &super::string::UrlParts<'_>, use_ssl: bool, port: u16, loc:
 }
 
 /// The response reader: `php_stream_get_line` over the socket's 8K buffer.
+#[cfg(not(target_os = "wasi"))]
 struct Rd {
     sock: net::NetSocket,
     buf: Vec<u8>,
@@ -1669,7 +1719,9 @@ struct Rd {
     eof: bool,
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl Rd {
+    #[cfg(not(target_os = "wasi"))]
     fn fill(&mut self) -> bool {
         match self.sock.read(crate::resource::CHUNK_SIZE) {
             Ok(b) if b.is_empty() => {
@@ -1689,6 +1741,7 @@ impl Rd {
 
     /// `_php_stream_get_line`: `max` is the grow-mode NULL buffer vs a fixed
     /// `maxlen`; a trailing partial line is returned at EOF.
+    #[cfg(not(target_os = "wasi"))]
     fn line(&mut self, max: Option<usize>) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         loop {
@@ -1721,6 +1774,7 @@ impl Rd {
 }
 
 /// An ini value, falling back to the registered default (the map is sparse).
+#[cfg(not(target_os = "wasi"))]
 fn ini_str(vm: &Vm, name: &str) -> String {
     match vm.ini.get(name.as_bytes()) {
         Some(v) => String::from_utf8_lossy(v.as_bytes()).into_owned(),
@@ -1730,12 +1784,14 @@ fn ini_str(vm: &Vm, name: &str) -> String {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn opt(vm: &Vm, ctx: &Option<Zval>, name: &str) -> Option<Zval> {
     ctx.as_ref().and_then(|c| get_option(vm, c, "http", name))
 }
 
 /// "tcp://host:port" (or a bare "host:port") as php_stream_xport_create reads
 /// the proxy transport. `None` when it has no usable host and port.
+#[cfg(not(target_os = "wasi"))]
 fn parse_proxy(addr: &[u8]) -> Option<(Vec<u8>, u16)> {
     let rest = addr
         .windows(3)
@@ -1747,6 +1803,7 @@ fn parse_proxy(addr: &[u8]) -> Option<(Vec<u8>, u16)> {
 /// `php_stream_handle_proxy_authorization_header`: the first
 /// `Proxy-Authorization` line of the `http`/`header` option, without its
 /// trailing line break, or `None`.
+#[cfg(not(target_os = "wasi"))]
 fn proxy_authorization(vm: &Vm, ctx: &Option<Zval>) -> Option<Vec<u8>> {
     let blocks: Vec<Vec<u8>> = match opt(vm, ctx, "header")? {
         Zval::Arr(a) => a
@@ -1762,6 +1819,7 @@ fn proxy_authorization(vm: &Vm, ctx: &Option<Zval>) -> Option<Vec<u8>> {
     blocks.iter().find_map(|b| find_proxy_auth(b))
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn find_proxy_auth(raw: &[u8]) -> Option<Vec<u8>> {
     let mut s = 0;
     while s < raw.len() {
@@ -1793,6 +1851,7 @@ fn find_proxy_auth(raw: &[u8]) -> Option<Vec<u8>> {
 /// proxy authorization, then a blank line. `false` when the write is short —
 /// the response status is not examined, matching the C.
 #[cfg(feature = "ext-openssl")]
+#[cfg(not(target_os = "wasi"))]
 fn proxy_connect(ns: &mut net::NetSocket, host: &[u8], port: u16, auth: Option<&[u8]>) -> bool {
     let mut req = Vec::new();
     req.extend_from_slice(b"CONNECT ");
@@ -1822,6 +1881,7 @@ fn proxy_connect(ns: &mut net::NetSocket, host: &[u8], port: u16, auth: Option<&
 
 /// The proxy's response ends at the first blank line (php_stream_gets loop).
 #[cfg(feature = "ext-openssl")]
+#[cfg(not(target_os = "wasi"))]
 fn proxy_headers_done(buf: &[u8]) -> bool {
     buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
 }
@@ -1829,6 +1889,7 @@ fn proxy_headers_done(buf: &[u8]) -> bool {
 /// A failed handshake on a proxied connection is the wrapper's "Cannot connect
 /// to HTTPS server through proxy"; a direct one is "Failed to enable crypto".
 #[cfg(feature = "ext-openssl")]
+#[cfg(not(target_os = "wasi"))]
 fn proxy_crypto_failed(fname: &str, vm: &mut Vm, proxied: bool, errors: &mut Vec<String>) {
     if proxied {
         errors.push("Cannot connect to HTTPS server through proxy".into());
@@ -1837,11 +1898,13 @@ fn proxy_crypto_failed(fname: &str, vm: &mut Vm, proxied: bool, errors: &mut Vec
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn truthy(v: &Zval) -> bool {
     crate::vm::ops::truthy(v)
 }
 
 /// `atoi(tmp_line + 9)`
+#[cfg(not(target_os = "wasi"))]
 fn atoi9(line: &[u8]) -> i32 {
     if line.len() <= 9 {
         return 0;
@@ -1866,6 +1929,7 @@ fn atoi9(line: &[u8]) -> i32 {
 
 /// The status line as the header array stores it: one trailing `\n` and an
 /// optional `\r` removed.
+#[cfg(not(target_os = "wasi"))]
 fn trim_status(line: &[u8]) -> Vec<u8> {
     let mut l = line;
     if l.last() == Some(&b'\n') {
@@ -1879,6 +1943,7 @@ fn trim_status(line: &[u8]) -> Vec<u8> {
 
 /// `php_stream_http_response_header_trim`: drop trailing CR/LF then trailing
 /// blanks; true when blanks were removed.
+#[cfg(not(target_os = "wasi"))]
 fn trim_trailing(line: &mut Vec<u8>) -> bool {
     while line.last().is_some_and(|&c| c == b'\n' || c == b'\r') {
         line.pop();
@@ -1891,15 +1956,18 @@ fn trim_trailing(line: &mut Vec<u8>) -> bool {
     space
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn starts_ci(s: &[u8], prefix: &[u8]) -> bool {
     s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn eq_ci(a: &[u8], b: &[u8]) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
 /// `check_has_header` (http_fopen_wrapper.c:152): the name must start a line.
+#[cfg(not(target_os = "wasi"))]
 fn check_has_header(lc: &[u8], name: &[u8]) -> bool {
     let mut i = 0;
     while let Some(p) = find(&lc[i..], name) {
@@ -1912,6 +1980,7 @@ fn check_has_header(lc: &[u8], name: &[u8]) -> bool {
     false
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
@@ -1919,6 +1988,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     (0..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn next_header_line(s: &[u8], mut i: usize) -> usize {
     while i < s.len() && s[i] != b'\r' && s[i] != b'\n' {
         i += 1;
@@ -1934,6 +2004,7 @@ fn next_header_line(s: &[u8], mut i: usize) -> usize {
 
 /// `strip_header` (http_fopen_wrapper.c:108): drop a header and its folded
 /// continuations from both the original and the lowercased bag.
+#[cfg(not(target_os = "wasi"))]
 fn strip_header(bag: &mut Vec<u8>, lc: &mut Vec<u8>, name: &[u8]) {
     let mut lc_line = 0;
     while lc_line < lc.len() {
@@ -1964,6 +2035,7 @@ fn strip_header(bag: &mut Vec<u8>, lc: &mut Vec<u8>, name: &[u8]) {
 }
 
 /// `php_trim(s, NULL, 0, 3)`
+#[cfg(not(target_os = "wasi"))]
 fn php_trim(s: &mut Vec<u8>) {
     let ws = |c: u8| matches!(c, b' ' | b'\n' | b'\r' | b'\t' | 0x0b | 0);
     while s.first().is_some_and(|&c| ws(c)) {
@@ -1974,6 +2046,7 @@ fn php_trim(s: &mut Vec<u8>) {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn b64(data: &[u8]) -> Vec<u8> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD
@@ -2218,6 +2291,7 @@ fn clear_last_response_headers(vm: &mut Vm, _a: &mut CallArgs) -> Zval {
 }
 
 /// `get_headers` (ext/standard/url.c:690): the http wrapper's data set.
+#[cfg(not(target_os = "wasi"))]
 fn get_headers(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     let url = vm.zval_to_bytes_silent(&arg(a, 0));
     if url.contains(&0) {
@@ -2440,6 +2514,7 @@ pub static FUNCS: &[(&str, BuiltinFn)] = &[
         "http_clear_last_response_headers",
         clear_last_response_headers,
     ),
+    #[cfg(not(target_os = "wasi"))]
     ("get_headers", get_headers),
     ("request_parse_body", request_parse_body),
 ];

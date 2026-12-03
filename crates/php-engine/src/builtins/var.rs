@@ -34,6 +34,7 @@ pub(crate) fn debug_props(vm: &mut Vm, o: &ZObj) -> (Vec<DumpEntry>, Option<usiz
         let count = props.len();
         return (props, Some(count));
     }
+    #[cfg(not(target_os = "wasi"))]
     if let Some(props) = super::ffi::debug_props(vm, o) {
         let count = props.len();
         return (props, Some(count));
@@ -272,6 +273,7 @@ fn var_dump_into(
             let prefix = super::lazy::var_dump_prefix(o);
             out.extend_from_slice(prefix.as_bytes());
             out.extend_from_slice(b"object(");
+            #[cfg(not(target_os = "wasi"))]
             if let Some(name) = super::ffi::debug_name(o) {
                 out.extend_from_slice(name.as_bytes());
             } else {
@@ -823,6 +825,7 @@ fn debug_zval_dump_into(
             // php_var_dump_object_prefix: debug_zval_dump shows it too
             out.extend_from_slice(super::lazy::var_dump_prefix(o).as_bytes());
             out.extend_from_slice(b"object(");
+            #[cfg(not(target_os = "wasi"))]
             if let Some(name) = super::ffi::debug_name(o) {
                 out.extend_from_slice(name.as_bytes());
             } else {
@@ -1123,7 +1126,13 @@ fn is_iterable(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
 fn is_countable(_vm: &mut Vm, a: &mut CallArgs) -> Zval {
     is_type(a, |v| match v {
         Zval::Arr(_) => true,
-        Zval::Obj(o) => super::ffi::is_countable(o) || o.ce().is_subclass_of_name(b"countable"),
+        Zval::Obj(o) => {
+            #[cfg(not(target_os = "wasi"))]
+            if super::ffi::is_countable(o) {
+                return true;
+            }
+            o.ce().is_subclass_of_name(b"countable")
+        }
         _ => false,
     })
 }

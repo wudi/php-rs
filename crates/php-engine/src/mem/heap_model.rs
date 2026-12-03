@@ -312,6 +312,7 @@ impl Model {
 
     /// Charge page-aligned huge bytes without a physical mapping (convert-time
     /// real_size that tracks Zend's private_data / mraw geometry).
+    #[cfg(not(target_os = "wasi"))]
     pub(super) fn note_huge_bytes_model(&mut self, bytes: usize) -> bool {
         let mapped = align(bytes.max(1), real_page());
         if mapped > self.values[LIMIT_I].saturating_sub(self.real_usage()) {
@@ -323,6 +324,7 @@ impl Model {
         false
     }
 
+    #[cfg(not(target_os = "wasi"))]
     pub(super) fn release_huge_bytes_model(&mut self, bytes: usize) {
         let mapped = align(bytes.max(1), real_page());
         self.sub(HUGE_BYTES_I, mapped);

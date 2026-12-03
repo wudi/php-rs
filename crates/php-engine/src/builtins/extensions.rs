@@ -326,6 +326,7 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     ExtensionDefinition::builtin("ctype"),
     #[cfg(feature = "ext-curl")]
     ExtensionDefinition::builtin("curl").with_tables(&[super::curl::FUNCS]),
+    #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("dba").with_tables(&[super::dba::FUNCS]),
     ExtensionDefinition::builtin("uri"),
     ExtensionDefinition::builtin("json").with_tables(&[super::json::FUNCS]),
@@ -334,9 +335,12 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
         .with_install(4, super::mbregex::register)
         .with_tables(&[super::mbstring::FUNCS, super::mbregex::FUNCS]),
     ExtensionDefinition::builtin("SPL"),
+    #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("FFI").with_request_hooks(Some(super::ffi::rinit), None),
+    #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("fileinfo").with_tables(&[super::fileinfo::FUNCS]),
     ExtensionDefinition::builtin("filter").with_tables(&[super::filter::FUNCS]),
+    #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("ftp")
         .with_install(19, super::ftp::register)
         .with_tables(&[super::ftp::FUNCS]),
@@ -367,6 +371,7 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
             super::intl::transliterator::FUNCS,
             super::intl::resourcebundle::FUNCS,
         ]),
+    #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("session")
         .with_request_hooks(Some(super::session::rinit), Some(super::session::rshutdown))
         .with_install(6, super::session::register)
@@ -391,10 +396,13 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
             super::locale::FUNCS,
             super::output::FUNCS,
             super::browscap::FUNCS,
+            #[cfg(not(target_os = "wasi"))]
             super::exec::FUNCS,
             super::context::FUNCS,
             super::streams::FUNCS,
+            #[cfg(not(target_os = "wasi"))]
             super::netfuncs::FUNCS,
+            #[cfg(not(target_os = "wasi"))]
             super::mail::FUNCS,
             super::csv::FUNCS,
             super::fs::FUNCS,
@@ -415,6 +423,7 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     #[cfg(feature = "ext-odbc")]
     ExtensionDefinition::builtin("odbc").with_tables(&[super::odbc::FUNCS]),
     ExtensionDefinition::builtin("Zend OPcache").with_zend_extension(),
+    #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("pcntl")
         .with_request_hooks(None, Some(super::pcntl::rshutdown))
         .with_tables(&[super::pcntl::FUNCS]),
@@ -431,9 +440,11 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     ExtensionDefinition::builtin("pdo_sqlite"),
     #[cfg(feature = "ext-pgsql")]
     ExtensionDefinition::builtin("pgsql").with_tables(&[super::pgsql::FUNCS]),
+    #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("Phar")
         .with_install(17, super::phar::register)
         .with_tables(&[super::phar::objects::FUNCS]),
+    #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("posix").with_tables(&[super::posix::FUNCS]),
     ExtensionDefinition::builtin("random").with_tables(&[super::random::FUNCS]),
     #[cfg(feature = "ext-readline")]
@@ -442,6 +453,7 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     ExtensionDefinition::builtin("exif")
         .with_install(7, super::exif::register)
         .with_tables(&[super::exif::FUNCS]),
+    #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("shmop").with_tables(&[super::shmop::FUNCS]),
     #[cfg(feature = "ext-simplexml")]
     ExtensionDefinition::builtin("SimpleXML").with_tables(&[super::simplexml::FUNCS]),
@@ -451,14 +463,18 @@ pub static DEFINITIONS: &[ExtensionDefinition] = &[
     ExtensionDefinition::builtin("snmp"),
     #[cfg(feature = "ext-soap")]
     ExtensionDefinition::builtin("soap").with_tables(&[super::soap::FUNCS]),
+    #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("sockets")
         .with_tables(&[super::sockets::FUNCS, super::sockext::FUNCS]),
     #[cfg(feature = "ext-sodium")]
     ExtensionDefinition::builtin("sodium")
         .with_install(12, super::sodium::register)
         .with_tables(&[super::sodium::FUNCS]),
+    #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("sysvmsg").with_tables(&[super::sysvmsg::FUNCS]),
+    #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("sysvsem").with_tables(&[super::sysvsem::FUNCS]),
+    #[cfg(not(target_os = "wasi"))]
     ExtensionDefinition::builtin("sysvshm").with_tables(&[super::sysvshm::FUNCS]),
     #[cfg(feature = "ext-tidy")]
     ExtensionDefinition::builtin("tidy").with_tables(&[super::tidy::FUNCS]),
@@ -1036,6 +1052,13 @@ impl ExtensionRegistry {
 
     /// Native stub metadata is available only for an enabled builtin module.
     pub fn symbol_available(&self, name: &[u8]) -> bool {
+        #[cfg(target_os = "wasi")]
+        if [b"fiber".as_slice(), b"fibererror", b"reflectionfiber"]
+            .iter()
+            .any(|class| name.eq_ignore_ascii_case(class))
+        {
+            return false;
+        }
         if self.all_builtins {
             return true;
         }
@@ -1217,6 +1240,17 @@ impl ExtensionRegistry {
                 // implemented modules. FTP's independently optional TLS
                 // entry is absent when that build capability is disabled.
                 .filter(|name| *name != "ftp_ssl_connect" || cfg!(feature = "ftp-tls"))
+                .filter(|name| {
+                    #[cfg(target_os = "wasi")]
+                    {
+                        self.function_owner(name.to_ascii_lowercase().as_bytes()) == Some(module)
+                    }
+                    #[cfg(not(target_os = "wasi"))]
+                    {
+                        let _ = name;
+                        true
+                    }
+                })
                 .collect()
         } else {
             self.functions

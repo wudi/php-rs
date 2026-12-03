@@ -10,7 +10,7 @@ use std::path::Path;
 /// stream open + isatty errno Zend leaves for the "Failed to open stream"
 /// caption.
 pub(crate) fn reject_non_regular(path: &Path) -> Result<(), String> {
-    use std::os::unix::ffi::OsStrExt;
+    use crate::platform::OsStrExt;
     let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         // NULs are rejected earlier; treat as missing
         return Err(crate::builtins::streams::os_error_text(libc::ENOENT));

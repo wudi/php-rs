@@ -101,7 +101,6 @@ xmlparser = "0.13.6"
 indexmap = "2"
 itoa = "1"
 memchr = "2"
-corosensei = "0.3"
 pcre2-sys = "0.2"
 regex = "1"
 serde_json = "1"
@@ -119,7 +118,6 @@ xxhash-rust = { version = "0.8.19", features = ["xxh32", "xxh64", "xxh3"] }
 onig_sys = { version = "69.9.3", default-features = false, features = ["generate"], optional = true }
 # UTC calendar arithmetic for the recurring task scheduler.
 time = { version = "0.3.55", default-features = false }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib"], optional = true }
 libz-sys = { version = "1.1.30", optional = true }
 getrandom = "0.4"
@@ -135,6 +133,10 @@ openssl-sys = { version = "0.9.117", optional = true }
 # library itself is the system one — build.rs points the linker at Homebrew's
 # so SQLite3::version() reports what the reference PHP links
 libsqlite3-sys = { version = "0.28", features = ["bundled_bindings"], optional = true }
+
+[target.'cfg(not(target_os = "wasi"))'.dependencies]
+corosensei = "0.3"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
 
 [dev-dependencies]
 # Creates compressed fixtures even when the engine codec is compiled out.

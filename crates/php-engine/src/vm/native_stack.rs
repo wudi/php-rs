@@ -77,7 +77,21 @@ fn stack_limit() -> Option<usize> {
     usize::try_from(limit).ok()
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// The Wasm linker exports the linear-memory stack layout through these
+/// symbols. Their addresses are the bounds, so the symbols are never read.
+#[cfg(target_os = "wasi")]
+#[allow(unsafe_code)] // Linker-provided addresses describe the linear stack.
+pub(super) fn bounds() -> Option<(usize, usize)> {
+    unsafe extern "C" {
+        static __stack_low: u8;
+        static __stack_high: u8;
+    }
+    let low = &raw const __stack_low as usize;
+    let high = &raw const __stack_high as usize;
+    Some((high, high.checked_sub(low)?))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "wasi")))]
 pub(super) fn bounds() -> Option<(usize, usize)> {
     None
 }

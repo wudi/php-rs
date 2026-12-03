@@ -44,6 +44,31 @@ libraries and leaves the default optional extensions and JIT disabled.
 See [Linux testing](docs/linux-testing.md) for the Docker setup used to test
 default-feature builds with native library shims.
 
+### WASI
+
+Build the WebAssembly command with [WASI SDK](https://github.com/WebAssembly/wasi-sdk/releases)
+and run it with [Wasmtime](https://docs.wasmtime.dev/cli-install.html).
+The smoke tests use WASI SDK 27 and Wasmtime 39.
+
+```sh
+rustup target add wasm32-wasip1
+WASI_SDK_PATH=/path/to/wasi-sdk scripts/build_wasi.sh
+wasmtime run --dir=. target/wasm32-wasip1/release/php-rs-wasi.wasm main.php hello
+wasmtime run target/wasm32-wasip1/release/php-rs-wasi.wasm -r 'echo 42, PHP_EOL;'
+```
+
+The command accepts a script path, source after `-r`, or PHP source on
+standard input. It uses the existing php-rs VM and supports standard streams
+and local files in directories granted by the host. This build ships a reduced
+set of extensions. Networking, process creation, advisory file locking, FFI,
+stackful fibers, and native-code JIT are unavailable. Exit codes from 0 to
+125 pass through. Higher PHP exit codes, including fatal error code 255,
+return 1 for compatibility with WASI Preview 1 hosts.
+
+```sh
+python3 tests/wasi/smoke.py target/wasm32-wasip1/release/php-rs-wasi.wasm
+```
+
 ### Build outputs
 
 The binaries are `target/release/php-rs` and `target/release/php-fpm`.

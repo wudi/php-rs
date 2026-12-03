@@ -6817,6 +6817,7 @@ fn ren_get_backing_value(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn rfib_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     match arg(args, 0) {
         Zval::Obj(o) if o.ce().lcname.as_bytes() == b"fiber" => {
@@ -6827,12 +6828,14 @@ fn rfib_construct(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     }
     Zval::Null
 }
+#[cfg(not(target_os = "wasi"))]
 fn rfib_get_fiber(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     data(&this(vm), |d| d.obj.clone())
         .map(Zval::Obj)
         .unwrap_or(Zval::Null)
 }
 /// `REFLECTION_CHECK_VALID_FIBER`.
+#[cfg(not(target_os = "wasi"))]
 fn rfib_open(vm: &mut Vm) -> Option<ZObj> {
     use crate::builtins::fiber::Status;
     let f = data(&this(vm), |d| d.obj.clone())?;
@@ -6848,6 +6851,7 @@ fn rfib_open(vm: &mut Vm) -> Option<ZObj> {
     }
     Some(f)
 }
+#[cfg(not(target_os = "wasi"))]
 fn rfib_get_trace(vm: &mut Vm, args: &mut CallArgs) -> Zval {
     let opts = if has_arg(args, 0) {
         crate::vm::ops::to_long(&arg(args, 0))
@@ -6862,10 +6866,12 @@ fn rfib_get_trace(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 }
 /// `fiber->execute_data->prev_execute_data`, skipping non-user frames: the
 /// frame below the innermost one that runs user code.
+#[cfg(not(target_os = "wasi"))]
 fn rfib_prev_user(vm: &Vm, f: &ZObj) -> Option<crate::vm::Frame> {
     let stack = crate::builtins::fiber::fiber_frames(vm, f);
     stack.iter().rev().skip(1).find(|fr| fr.is_user()).cloned()
 }
+#[cfg(not(target_os = "wasi"))]
 fn rfib_get_executing_line(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = rfib_open(vm) else {
         return Zval::Null;
@@ -6875,6 +6881,7 @@ fn rfib_get_executing_line(vm: &mut Vm, _: &mut CallArgs) -> Zval {
         None => Zval::Null,
     }
 }
+#[cfg(not(target_os = "wasi"))]
 fn rfib_get_executing_file(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     let Some(f) = rfib_open(vm) else {
         return Zval::Null;
@@ -6884,6 +6891,7 @@ fn rfib_get_executing_file(vm: &mut Vm, _: &mut CallArgs) -> Zval {
         None => Zval::Null,
     }
 }
+#[cfg(not(target_os = "wasi"))]
 fn rfib_get_callable(vm: &mut Vm, _: &mut CallArgs) -> Zval {
     use crate::builtins::fiber::Status;
     let Some(f) = data(&this(vm), |d| d.obj.clone()) else {
@@ -7420,6 +7428,7 @@ pub static REFLECTION_GENERATOR: BuiltinClass = BuiltinClass {
     on_inherit: None,
     ctor_error: None,
 };
+#[cfg(not(target_os = "wasi"))]
 pub static REFLECTION_FIBER: BuiltinClass = BuiltinClass {
     name: "reflectionfiber",
     methods: &[

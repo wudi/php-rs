@@ -7,7 +7,6 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
 
 use super::{
@@ -927,9 +926,13 @@ pub(super) fn mounted_stat(
             }
             let metadata = std::fs::metadata(fs::os_path(path)).ok()?;
             if metadata.is_dir() {
-                (0o040000, metadata.mode(), 0)
+                (0o040000, crate::platform::metadata_mode(&metadata), 0)
             } else if metadata.is_file() {
-                (0o100000, metadata.mode(), metadata.len() as i64)
+                (
+                    0o100000,
+                    crate::platform::metadata_mode(&metadata),
+                    metadata.len() as i64,
+                )
             } else {
                 return None;
             }
@@ -1671,7 +1674,7 @@ pub(crate) fn intercepted_file(
         }
     }
     drop(archive);
-    use std::os::unix::ffi::OsStrExt;
+    use crate::platform::OsStrExt;
     vm.resolve_include_path(vm.caller_frame_idx(), path)
         .map(|found| found.as_os_str().as_bytes().to_vec())
 }

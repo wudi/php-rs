@@ -97,6 +97,7 @@ fn count(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             };
         }
         Zval::Obj(o) => {
+            #[cfg(not(target_os = "wasi"))]
             if let Some(value) = super::ffi::count(vm, o) {
                 return value.map_or(Zval::Null, Zval::Long);
             }

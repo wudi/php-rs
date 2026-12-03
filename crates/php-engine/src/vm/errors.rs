@@ -474,14 +474,13 @@ impl Vm<'_> {
                 if !(1..=0o777).contains(&mode) {
                     mode = 0o644;
                 }
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut f = match std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .mode(mode as u32)
-                    .open(std::path::Path::new(
-                        &String::from_utf8_lossy(&p).into_owned(),
-                    )) {
+                let mut options = std::fs::OpenOptions::new();
+                options.create(true).append(true);
+                let mut f = match crate::platform::open_with_mode(
+                    &mut options,
+                    crate::builtins::fs::os_path(&p),
+                    mode as u32,
+                ) {
                     Ok(f) => f,
                     Err(_) => return,
                 };
@@ -704,8 +703,10 @@ impl Vm<'_> {
         provide_object: bool,
         ignore_args: bool,
     ) -> ZArray {
+        #[cfg(not(target_os = "wasi"))]
         let lens = crate::builtins::fiber::splice_frames(self);
         let out = self.debug_backtrace_inner(skip, provide_object, ignore_args);
+        #[cfg(not(target_os = "wasi"))]
         crate::builtins::fiber::unsplice_frames(self, lens);
         out
     }
@@ -1439,6 +1440,7 @@ fn build_trace_arg(vm: &Vm, s: &mut Vec<u8>, v: &Zval) {
                 s.extend_from_slice(b", ");
             } else {
                 s.extend_from_slice(b"Object(");
+                #[cfg(not(target_os = "wasi"))]
                 if let Some(name) = crate::builtins::ffi::debug_name(o) {
                     s.extend_from_slice(name.as_bytes());
                 } else {

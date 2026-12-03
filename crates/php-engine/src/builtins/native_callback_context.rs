@@ -49,6 +49,7 @@ mod guard {
 
 /// Keep an activation's foreign callback routes off TLS while its stack is
 /// parked. Each native callback scope resumes on the stack that installed it.
+#[cfg(not(target_os = "wasi"))]
 pub(super) fn without_callbacks<T>(switch: impl FnOnce() -> T) -> T {
     #[cfg(any(feature = "ext-sqlite3", feature = "ext-pdo-sqlite"))]
     let _sqlite = Restore::replace(&super::pdo_sqlite::CB_VM, std::ptr::null_mut());

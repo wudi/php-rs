@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::platform::OsStrExt;
 use std::ffi::{CStr, OsStr};
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use ::glob::Pattern;
@@ -19,7 +19,7 @@ pub const ONLYDIR: i64 = 1 << 30;
 pub const AVAILABLE: i64 = (ERR | MARK | NOCHECK | NOSORT | BRACE | NOESCAPE) as i64 | ONLYDIR;
 
 const PROTECTED: u16 = 0x100;
-const PATH_MAX: usize = libc::PATH_MAX as usize;
+const PATH_MAX: usize = crate::platform::PATH_MAX as usize;
 
 fn protected_pattern(pattern: &[u8], flags: i32) -> Vec<u16> {
     let mut bytes = pattern.iter().copied();
