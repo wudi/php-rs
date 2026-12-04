@@ -2694,6 +2694,9 @@ pub fn doc_register_node_class(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             vm.arg_value_error(2, "must not be an abstract class");
             return Zval::Null;
         }
+        if !vm.ensure_class_constants(&ce) || !vm.init_statics(&ce) {
+            return Zval::Null;
+        }
         let mut map = d.classmap.borrow_mut();
         map.retain(|(b, _)| b.as_slice() != base.as_slice());
         map.push((base, name.clone()));

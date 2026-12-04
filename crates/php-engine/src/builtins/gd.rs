@@ -2173,6 +2173,10 @@ fn imagecreatefromstring(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return Zval::Null;
     };
     let data = s.as_bytes();
+    if data.len() > std::os::raw::c_int::MAX as usize {
+        vm.arg_value_error(1, "is too long");
+        return Zval::Null;
+    }
     if data.len() < 12 {
         vm.warn("imagecreatefromstring(): Data is not in a recognized format");
         return Zval::Bool(false);
