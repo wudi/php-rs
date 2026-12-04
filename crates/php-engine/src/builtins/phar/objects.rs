@@ -780,19 +780,27 @@ fn apply_stub_ex(
             super::flush_phar_stub(&mut ar, &raw, stub)
         }
     };
-    let out = match out.and_then(|image| super::encode_archive_image(image, compression)) {
+    let out = match out {
         Ok(o) => o,
         Err(m) => {
             throw_phar(vm, m);
             return;
         }
     };
-    // phar_flush: when buffering, keep the rebuilt image and skip the disk write.
+    // phar_flush: when buffering, keep the uncompressed rebuilt image and skip
+    // the disk write.
     if a.borrow().donotflush {
         a.borrow_mut().deferred_image = Some(std::rc::Rc::new(out));
         a.borrow_mut().is_brandnew = false;
         return;
     }
+    let out = match super::encode_archive_image(out, compression) {
+        Ok(o) => o,
+        Err(m) => {
+            throw_phar(vm, m);
+            return;
+        }
+    };
     a.borrow_mut().deferred_image = None;
     if let Err(err) = super::write_file(&fname, &out) {
         throw_phar(vm, format!("unable to open new phar for writing: {err}"));

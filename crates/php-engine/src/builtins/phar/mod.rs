@@ -2638,14 +2638,14 @@ pub fn flush(vm: &mut Vm, a: &Rc<RefCell<Archive>>) -> Result<(), String> {
         arch.purge_removable_deleted();
         built
     };
-    let out = encode_archive_image(out, compression)?;
     if a.borrow().donotflush {
-        // Defer the disk write but keep the rebuilt image for later reads /
-        // includes (zip.c:1513-1515).
+        // Defer the disk write and keep the uncompressed rebuilt image for
+        // later reads / includes (zip.c:1513-1515).
         a.borrow_mut().deferred_image = Some(Rc::new(out));
         a.borrow_mut().is_brandnew = false;
         return Ok(());
     }
+    let out = encode_archive_image(out, compression)?;
     a.borrow_mut().deferred_image = None;
     // `phar->is_modified` is never cleared by `phar_flush`, so `getModified()`
     // keeps reporting true for the rest of the request

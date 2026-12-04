@@ -1840,6 +1840,9 @@ fn file_exists(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         let c = cstring(&full);
         return Zval::Bool(unsafe { libc::access(c.as_ptr(), libc::F_OK) } == 0);
     }
+    if let Some(stat) = super::phar::stream::intercepted_stat(vm, &path, false) {
+        return Zval::Bool(stat.is_some());
+    }
     // filestat.c:764: a plain file's FS_EXISTS is access(F_OK) and returns
     // before the stat cache. A path removed after an earlier stat() is gone.
     if !is_stream_path(&path) {
