@@ -71,6 +71,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          submodules: true
       - name: Restore shared Cargo dependency sources
         uses: actions/cache/restore@v6
         with: *cargo-sources-cache
@@ -192,6 +193,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          submodules: true
       - name: Restore shared Cargo dependency sources
         uses: actions/cache/restore@v6
         with: *cargo-sources-cache

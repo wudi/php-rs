@@ -251,10 +251,20 @@ pub(crate) fn escape_entities_ex(
 
 /// `php_escape_html_entities_ex`.
 fn escape(st: &[u8], flags: i64, double_encode: bool, all: bool, cs: Charset) -> Vec<u8> {
+    if crate::mem::demand_string_bytes(st.len()) {
+        return Vec::new();
+    }
     let enc = encode_table(flags);
     let mut out = Vec::with_capacity(st.len());
+    let mut next_check = 65536usize;
     let mut i = 0;
     while i < st.len() {
+        if out.len() >= next_check {
+            if crate::mem::demand_string_bytes(out.len()) {
+                return Vec::new();
+            }
+            next_check = out.len().saturating_add(65536);
+        }
         // one character in the source charset
         let (cp, len) = match cs {
             Charset::Utf8 => match utf8_char(st, i) {

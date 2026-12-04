@@ -12,16 +12,18 @@ The crate lives at `crates/php-ls`; the binary is `target/release/php-ls`.
 ## Build and run
 
 ```bash
-cargo build --release        # target/release/php-ls
+git submodule update --init
+cargo build --release --locked -p php-ls
 target/release/php-ls        # LSP over stdin/stdout
 target/release/php-ls --stdio  # same; accepted for editor configs that pass it
 ```
 
-The build reads `crates/php-engine/stubs/*.stub.php` at compile time and emits
-a static table of builtin functions, classes, constants and their signatures.
-Building the crate from a published package alone will not work; build it
-inside this workspace. The generated table is cached and only regenerated when
-the stubs or the parser change.
+The build reads the [JetBrains/phpstorm-stubs](https://github.com/JetBrains/phpstorm-stubs)
+submodule in `crates/php-ls/third_party/phpstorm-stubs` and generates builtin
+functions, classes, constants and signatures. It selects PHP 8.5 signatures
+using the upstream `PhpStormStubsElementAvailable` and `LanguageLevelTypeAware`
+attributes. To update the stubs, check out the desired upstream revision in the
+submodule and stage the submodule path in the parent repository.
 
 Protocol logs and error output go to stderr. Nothing is written to stdout
 except framed LSP messages.
@@ -518,7 +520,7 @@ analysis/
   builtins.rs generated builtin table access
   docblock.rs @param/@return/@var scanning
 features/     one module per LSP method family
-build.rs      builtin symbol table from ../php-engine/stubs
+build.rs      builtin symbol table from JetBrains/phpstorm-stubs
 tests/        in-memory protocol tests and a fixture project
 ```
 

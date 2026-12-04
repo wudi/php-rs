@@ -8,14 +8,14 @@ binary.
 ## Build
 
 ```bash
-cargo build --release        # target/release/php-ls
+git submodule update --init
+cargo build --release --locked -p php-ls
 ```
 
-The build reads `../php-engine/stubs/*.stub.php` at compile time to generate
-the builtin symbol table (functions, classes, constants and their signatures).
-Building the crate outside this workspace therefore requires those stubs; the
-generated table is cached and regenerated only when the stubs or the parser
-change.
+Run these commands from the workspace root. The build generates builtin
+functions, classes, constants and signatures from the pinned
+[JetBrains/phpstorm-stubs](https://github.com/JetBrains/phpstorm-stubs) submodule.
+The resulting `target/release/php-ls` embeds the stubs for definition lookup.
 
 ## Features
 

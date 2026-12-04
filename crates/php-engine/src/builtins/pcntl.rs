@@ -203,7 +203,7 @@ fn clear_ring() {
 // ---- php_signal / php_signal4 ------------------------------------------------
 
 /// `php_signal4`. `php_signal` is the same call with `mask_all` false.
-fn install(signo: libc::c_int, handler: libc::sighandler_t, restart: bool, mask_all: bool) {
+fn install(signo: libc::c_int, handler: libc::sighandler_t, restart: bool, mask_all: bool) -> bool {
     // SAFETY: sigaction with a zeroed struct and a valid handler value.
     unsafe {
         let mut act: libc::sigaction = std::mem::zeroed();
@@ -217,12 +217,15 @@ fn install(signo: libc::c_int, handler: libc::sighandler_t, restart: bool, mask_
         if restart {
             act.sa_flags |= libc::SA_RESTART;
         }
-        libc::sigaction(signo, &act, std::ptr::null_mut());
+        if libc::sigaction(signo, &act, std::ptr::null_mut()) != 0 {
+            return false;
+        }
         // zend_sigaction unblocks the signal after installing: "unsure this signal is not blocked".
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, signo);
         libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        true
     }
 }
 
@@ -825,12 +828,16 @@ fn signal(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             );
             return Zval::Null;
         }
-        install(
+        if !install(
             signo as libc::c_int,
             code as libc::sighandler_t,
             restart,
             false,
-        );
+        ) {
+            set_last_error(vm, errno());
+            vm.warn("pcntl_signal(): Error assigning signal");
+            return Zval::Bool(false);
+        }
         set_handler(vm, signo, Zval::Long(code));
         return Zval::Bool(true);
     }
@@ -848,12 +855,16 @@ fn signal(vm: &mut Vm, a: &mut CallArgs) -> Zval {
     }
     // register with the OS first, so a failure does not record a handler that
     // was never installed
-    install(
+    if !install(
         signo as libc::c_int,
         signal_handler as *const () as libc::sighandler_t,
         restart,
         true,
-    );
+    ) {
+        set_last_error(vm, errno());
+        vm.warn("pcntl_signal(): Error assigning signal");
+        return Zval::Bool(false);
+    }
     set_handler(vm, signo, handler);
     Zval::Bool(true)
 }

@@ -229,6 +229,9 @@ fn zlib_decode(input: &[u8], encoding: i64, max_len: usize) -> Result<Vec<u8>, &
             if (max_len != 0 && max_len <= used) || size == 0 {
                 status = z::Z_MEM_ERROR;
             } else {
+                if crate::mem::demand_string_bytes(size) {
+                    return Err(z_error(z::Z_MEM_ERROR));
+                }
                 data.resize(size, 0);
                 st.z.avail_out = (size - used) as u32;
                 st.z.next_out = unsafe { data.as_mut_ptr().add(used) };
@@ -351,6 +354,7 @@ fn decode_func(vm: &mut Vm, args: &mut CallArgs, encoding: i64) -> Zval {
     }
     match zlib_decode(&data, encoding, max_len as usize) {
         Ok(v) => zs(v),
+        Err(_) if crate::mem::overflow_pending() => Zval::Null,
         Err(e) => {
             let fname = vm.current_function_name();
             vm.warn(format!("{fname}(): {e}"));
@@ -626,7 +630,11 @@ fn inflate_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         return zs(Vec::new());
     }
     const CHUNK: usize = 8192;
-    let mut out = vec![0u8; input.len().max(CHUNK)];
+    let initial = input.len().max(CHUNK);
+    if crate::mem::demand_string_bytes(initial) {
+        return Zval::Null;
+    }
+    let mut out = vec![0u8; initial];
     let mut used = 0usize;
     with_ctx(&o, |c| {
         c.st.z.next_in = input.as_ptr() as *mut u8;
@@ -648,7 +656,11 @@ fn inflate_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         match status {
             z::Z_OK => {
                 if avail_out == 0 {
-                    out.resize(out.len() + CHUNK, 0);
+                    let next = out.len().saturating_add(CHUNK);
+                    if crate::mem::demand_string_bytes(next) {
+                        return Zval::Null;
+                    }
+                    out.resize(next, 0);
                 } else {
                     break;
                 }
@@ -656,7 +668,11 @@ fn inflate_add(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             z::Z_STREAM_END => break,
             z::Z_BUF_ERROR => {
                 if flush == z::Z_FINISH && avail_out == 0 {
-                    out.resize(out.len() + CHUNK, 0);
+                    let next = out.len().saturating_add(CHUNK);
+                    if crate::mem::demand_string_bytes(next) {
+                        return Zval::Null;
+                    }
+                    out.resize(next, 0);
                 } else {
                     break;
                 }

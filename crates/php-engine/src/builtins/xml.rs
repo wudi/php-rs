@@ -412,7 +412,7 @@ fn decode_tag(d: &XmlData, tag: &[u8]) -> ZStr {
     if d.case_folding {
         ascii_upper(&mut b);
     }
-    ZStr::new(b)
+    ZStr::from_slice(&b)
 }
 
 /// `xml_stripped_tag()`.
@@ -506,8 +506,11 @@ unsafe extern "C" fn on_start(user: *mut c_void, name: *const u8, attributes: *c
         let mut attrs = ZArray::new();
         let mut p = attributes;
         while !p.is_null() && !(*p).is_null() {
+            if crate::mem::overflow_pending() {
+                return;
+            }
             let att = decode_tag(d, cstr_bytes(*p));
-            let val = ZStr::new(utf8_decode(cstr_bytes(*p.add(1)), d.target));
+            let val = ZStr::from_slice(&utf8_decode(cstr_bytes(*p.add(1)), d.target));
             attrs.set(Key::from_zstr(&att), Zval::Str(val));
             p = p.add(2);
         }
@@ -539,8 +542,11 @@ unsafe extern "C" fn on_start(user: *mut c_void, name: *const u8, attributes: *c
             let mut p = attributes;
             let mut atcnt = 0;
             while !p.is_null() && !(*p).is_null() {
+                if crate::mem::overflow_pending() {
+                    return;
+                }
                 let att = decode_tag(d, cstr_bytes(*p));
-                let val = ZStr::new(utf8_decode(cstr_bytes(*p.add(1)), d.target));
+                let val = ZStr::from_slice(&utf8_decode(cstr_bytes(*p.add(1)), d.target));
                 atr.set(Key::from_zstr(&att), Zval::Str(val));
                 atcnt += 1;
                 p = p.add(2);

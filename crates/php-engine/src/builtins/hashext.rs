@@ -463,6 +463,10 @@ fn hash_pbkdf2(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             digest_size as i64 * 2
         };
     }
+    let length = length as usize;
+    if crate::mem::demand_infallible(length.saturating_add(32)) {
+        return Zval::Null;
+    }
     let v = pbkdf2(
         algo,
         digest_size,
@@ -470,7 +474,7 @@ fn hash_pbkdf2(vm: &mut Vm, args: &mut CallArgs) -> Zval {
         &pass,
         &salt,
         iterations,
-        length as usize,
+        length,
         raw,
     );
     Zval::Str(ZStr::new(v))

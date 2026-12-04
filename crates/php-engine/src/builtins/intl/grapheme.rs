@@ -47,6 +47,10 @@ fn utf16_of(b: &[u8]) -> Option<Vec<u16>> {
         }
         return None;
     }
+    let bytes = (len as usize).saturating_add(1).saturating_mul(2);
+    if crate::mem::demand_raw(bytes) {
+        return Some(Vec::new());
+    }
     let mut out = vec![0u16; len as usize + 1];
     status = U_ZERO_ERROR;
     let mut got = 0i32;
@@ -1140,6 +1144,17 @@ fn levenshtein(vm: &mut Vm, a: &mut CallArgs) -> Zval {
             icu::ubrk_close(bi2);
         }
         return Zval::Long(len1 as i64 * cost_del);
+    }
+    let row_bytes = (len2 as usize)
+        .saturating_add(1)
+        .saturating_mul(std::mem::size_of::<i64>());
+    if crate::mem::demand_raw(row_bytes.saturating_mul(2)) {
+        unsafe {
+            icu::ucol_close(coll);
+            icu::ubrk_close(bi1);
+            icu::ubrk_close(bi2);
+        }
+        return Zval::Null;
     }
     let mut p1: Vec<i64> = (0..=len2 as i64).map(|i| i * cost_ins).collect();
     let mut p2: Vec<i64> = vec![0; len2 as usize + 1];

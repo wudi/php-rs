@@ -2003,7 +2003,13 @@ return ['Library\\Failure' => $vendorDir . '/library/exceptions.php'];
     #[test]
     fn queued_request_runs_before_a_prepared_index_update() {
         let (connection, client) = Connection::memory();
-        let server = Server::new(connection, Config::default());
+        let server = Server::new(
+            connection,
+            Config {
+                builtins: false,
+                ..Config::default()
+            },
+        );
         let file = PreparedFile::new(
             "/virtual/dependency.php".into(),
             false,

@@ -532,7 +532,17 @@ fn array_splice(vm: &mut Vm, args: &mut CallArgs) -> Zval {
             Some(l) if l < 0 => (n + l).max(off),
             Some(l) => (off + l).min(n),
         };
-        let map = a.splice_cursor_map(off, end - off, repl.len(), ret_used);
+        let has_iter = r.refcount() > 3
+            || vm.frames.iter().any(|frame| {
+                frame.iters.iter().any(|(_, iter)| {
+                    matches!(iter, crate::vm::iter::FeIter::ArrRef { r: iter_r, .. } if ZRef::ptr_eq(iter_r, &r))
+                })
+            });
+        let map = if has_iter {
+            a.splice_cursor_map(off, end - off, repl.len(), ret_used)
+        } else {
+            CursorPositions::new()
+        };
         let mut tmp = (**a).clone();
         (tmp.take_entries(), map)
     };

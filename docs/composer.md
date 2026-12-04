@@ -12,8 +12,9 @@ Composer metadata and extension points.
   require, remove, reinstall, lock refresh, and create-project. The resolver
   handles platform requirements, inline branch aliases (`dev-main as 1.0.0`),
   `extra.branch-alias`, `#reference` pins, virtual providers and replacements,
-  path and Composer repositories, security advisories, cooldown and filter
-  policies, and structured `Problem 1` solver diagnostics. `composer.lock`
+  path and Composer repositories (including Asset Packagist's SHA-256 provider
+  indexes), security advisories, cooldown and filter policies, and structured
+  `Problem 1` solver diagnostics. `composer.lock`
   updates emit canonical Composer 4-space JSON matching Composer 2.11.2 key
   ordering. `COMPOSER` selects the manifest and its paired lock file.
 - **Install, distributions, and cache.** Native extraction supports `zip`,

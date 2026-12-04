@@ -522,6 +522,18 @@ pub fn transform_to_doc(vm: &mut Vm, a: &mut CallArgs) -> Zval {
         );
         return Zval::Null;
     }
+    if ce.is_abstract() {
+        unsafe { domffi::xmlFreeDoc(newdoc) };
+        vm.plain_error(format!(
+            "Cannot instantiate abstract class {}",
+            ce.name.c_str()
+        ));
+        return Zval::Null;
+    }
+    if !vm.update_class_constants(&ce) {
+        unsafe { domffi::xmlFreeDoc(newdoc) };
+        return Zval::Null;
+    }
     // object_init_ex(ret_class) over the document node: SimpleXML's handlers
     // read it like any other node (getName() on it is "")
     if root_class(&input_ce).lcname.as_bytes() == b"simplexmlelement" {

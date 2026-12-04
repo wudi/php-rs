@@ -359,25 +359,29 @@ pub fn wrap_doc(
 use crate::builtins::arg;
 
 fn arg_class(vm: &mut Vm, a: &CallArgs) -> Option<Rc<crate::class::ClassEntry>> {
-    match arg(a, 1) {
-        Zval::Null => vm.find_class(b"SimpleXMLElement"),
-        Zval::Obj(o) => Some(o.ce().clone()),
+    let ce = match arg(a, 1) {
+        Zval::Null => vm.find_class(b"SimpleXMLElement")?,
+        Zval::Obj(o) => o.ce().clone(),
         Zval::Str(s) => {
             let name = s.as_bytes().to_vec();
             match vm.find_class(&name) {
-                Some(c) => Some(c),
+                Some(c) => c,
                 None => {
                     let n = String::from_utf8_lossy(&name).into_owned();
                     vm.plain_error(format!("Class \"{n}\" not found"));
-                    None
+                    return None;
                 }
             }
         }
         _ => {
             vm.arg_type_error(2, "must be of type ?string");
-            None
+            return None;
         }
+    };
+    if !vm.update_class_constants(&ce) {
+        return None;
     }
+    Some(ce)
 }
 
 pub fn load_string(vm: &mut Vm, a: &mut CallArgs) -> Zval {

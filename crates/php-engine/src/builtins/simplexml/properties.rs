@@ -1008,21 +1008,19 @@ fn base_node_value(o: &ZObj, vm: &mut Vm, node: *mut ffi::xmlNode) -> Zval {
 /// `sxe_properties_add`.
 fn properties_add(arr: &mut crate::array::ZArray, key: &[u8], value: Zval) {
     let k = crate::array::Key::from_bytes(key);
-    match arr.query(&k, Zval::clone) {
-        None => {
-            arr.set(k, value);
+    let mut value = Some(value);
+    let updated = arr.update(&k, |slot| match slot {
+        Zval::Arr(rc) => {
+            ArrayHandle::make_mut(rc).push(value.take().unwrap());
         }
-        Some(cur) => match cur {
-            Zval::Arr(rc) => {
-                let mut m = rc;
-                ArrayHandle::make_mut(&mut m).push(value);
-                arr.set(k, Zval::Arr(m));
-            }
-            other => {
-                let a = crate::array::ZArray::from_list(vec![other, value]);
-                arr.set(k, Zval::arr(a));
-            }
-        },
+        other => {
+            let prev = std::mem::replace(other, Zval::Undef);
+            let a = crate::array::ZArray::from_list(vec![prev, value.take().unwrap()]);
+            *other = Zval::arr(a);
+        }
+    });
+    if updated.is_none() {
+        arr.set(k, value.unwrap());
     }
 }
 
