@@ -159,7 +159,7 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then members+=(LICENSE-libsodium); fi
           bash .github/scripts/package-release.sh "$TARGET" target/release "${members[@]}"
 
-      - name: Test the packaged Linux runtime with WordPress and Laravel
+      - name: Smoke-test frameworks in the packaged Linux runtime
         if: runner.os == 'Linux'
         env:
           TARGET: ${{ matrix.target }}

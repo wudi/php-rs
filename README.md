@@ -24,11 +24,10 @@ cargo build --release --locked -p php-cli
 The native release archives for Linux amd64 and arm64 target Ubuntu 26.04.
 They ship `php-rs` and `php-fpm` with all php-cli Cargo features enabled,
 including the real MySQL and SQLite PDO drivers, MySQLi, Mbstring and Composer.
-On Ubuntu 26.04, install the [runtime libraries](docker/linux-release/runtime-packages.txt)
+On Ubuntu 26.04, install the [runtime packages](docker/linux-release/runtime-packages.txt)
 before running an unpacked archive. On other hosts, use the GHCR image to
-avoid managing native library versions. The image includes those libraries; a
-WordPress or Laravel installation still needs application files, configuration
-and a database.
+avoid managing native library versions. The image includes those packages.
+WordPress and Laravel also need application files, configuration and a database.
 
 For a source build that matches the archives, build the
 [release toolchain image](docker/linux-release/Dockerfile) and build inside it:
@@ -39,10 +38,12 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src \
   php-rs-release cargo build --release --locked -p php-cli --all-features
 ```
 
-The release workflow checks the packaged Linux image by installing stock
-WordPress against MySQL, then installing a Laravel application with the
-[built-in Composer](docs/composer.md), running its MySQL migrations and fetching
-both homepages. The checks run on both Linux architectures.
+The release workflow smoke-tests the packaged image on Linux amd64 and arm64.
+It installs WordPress against MySQL, runs Laravel's MySQL migrations, and checks
+both homepages. It fetches the Symfony Demo blog feed backed by SQLite. It also
+starts the CodeIgniter, Yii2, and Webman starter apps and checks their HTTP responses.
+Laravel, Symfony, CodeIgniter, and Webman are installed with the
+[built-in Composer](docs/composer.md). Yii2 uses the official Basic release archive.
 
 ### Linux (minimal source build on Debian 12)
 
