@@ -629,19 +629,23 @@ fn php_unserialize(vm: &mut Vm, args: &mut CallArgs) -> Zval {
 fn load_members(o: &ZObj, members: &ArrayHandle) {
     let ce = o.ce().clone();
     for (k, v) in members.iter() {
-        let Key::Str(s) = &*k else { continue };
-        let (_, plain) = crate::vm::objects::unmangle(s.as_bytes());
-        match ce.slots.iter().find(|p| {
-            crate::vm::objects::mangle_prop_name(p).as_bytes() == s.as_bytes()
-                || (p.flags & crate::func::acc::PUBLIC != 0 && p.name.as_bytes() == plain)
-        }) {
-            Some(info) => o.props.borrow_mut()[info.slot as usize] = v.clone(),
-            None => {
-                let mut d = o.dyn_props.borrow_mut();
-                d.get_or_insert_with(|| BoxArray::new(ZArray::new()))
-                    .set(Key::Str(s.clone()), v.clone());
+        let key = match &*k {
+            Key::Str(s) => {
+                let (_, plain) = crate::vm::objects::unmangle(s.as_bytes());
+                if let Some(info) = ce.slots.iter().find(|p| {
+                    crate::vm::objects::mangle_prop_name(p).as_bytes() == s.as_bytes()
+                        || (p.flags & crate::func::acc::PUBLIC != 0 && p.name.as_bytes() == plain)
+                }) {
+                    o.props.borrow_mut()[info.slot as usize] = v.clone();
+                    continue;
+                }
+                Key::Str(s.clone())
             }
-        }
+            Key::Int(i) => Key::Str(ZStr::from(i.to_string().as_str())),
+        };
+        let mut d = o.dyn_props.borrow_mut();
+        d.get_or_insert_with(|| BoxArray::new(ZArray::new()))
+            .set(key, v.clone());
     }
 }
 
