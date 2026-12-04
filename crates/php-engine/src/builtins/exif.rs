@@ -1168,6 +1168,23 @@ struct IData {
     val: IVal,
 }
 
+impl IData {
+    fn byte_size(&self) -> usize {
+        let val_bytes = match &self.val {
+            IVal::S(v) => v.len(),
+            IVal::U(v) => v.len().saturating_mul(4),
+            IVal::I(v) => v.len().saturating_mul(4),
+            IVal::UR(v) => v.len().saturating_mul(8),
+            IVal::SR(v) => v.len().saturating_mul(8),
+            IVal::F(v) => v.len().saturating_mul(4),
+            IVal::D(v) => v.len().saturating_mul(8),
+        };
+        64usize
+            .saturating_add(self.name.len())
+            .saturating_add(val_bytes)
+    }
+}
+
 #[derive(Default)]
 struct Thumbnail {
     filetype: i32,
@@ -1251,6 +1268,7 @@ struct ImageInfo<'a> {
     info_list: Vec<Vec<IData>>,
     /// the JPEG sections read so far (marker, bytes)
     file_sections: Vec<(u32, Vec<u8>)>,
+    retained_bytes: usize,
 
     read_thumbnail: bool,
     read_all: bool,
@@ -1301,6 +1319,7 @@ impl<'a> ImageInfo<'a> {
             sections_found: 0,
             info_list: (0..SECTION_COUNT).map(|_| Vec::new()).collect(),
             file_sections: Vec::new(),
+            retained_bytes: 0,
             read_thumbnail: false,
             read_all: false,
             ifd_nesting_level: 0,
@@ -1314,6 +1333,10 @@ impl<'a> ImageInfo<'a> {
     // ---------------------------------------------------------------------------------
 
     fn push_data(&mut self, section: usize, d: IData) {
+        self.retained_bytes = self.retained_bytes.saturating_add(d.byte_size());
+        if self.retained_bytes > 65536 && crate::mem::demand_raw(self.retained_bytes) {
+            return;
+        }
         self.info_list[section].push(d);
         self.sections_found |= 1 << section;
     }
@@ -2054,9 +2077,13 @@ fn read_looped(s: &mut Stream, n: usize, vm: &mut Vm) -> Vec<u8> {
     s.read_exact_up_to(n, vm).unwrap_or_default()
 }
 
-fn file_sections_add(info: &mut ImageInfo, marker: u32, size: usize) -> usize {
+fn file_sections_add(info: &mut ImageInfo, marker: u32, size: usize) -> Option<usize> {
+    info.retained_bytes = info.retained_bytes.saturating_add(size.saturating_add(32));
+    if info.retained_bytes > 65536 && crate::mem::demand_raw(info.retained_bytes) {
+        return None;
+    }
     info.file_sections.push((marker, vec![0u8; size]));
-    info.file_sections.len() - 1
+    Some(info.file_sections.len() - 1)
 }
 
 impl<'a> ImageInfo<'a> {
@@ -2361,7 +2388,9 @@ impl ImageInfo<'_> {
                 self.err(vm, E::WARNING, ERROR_CORRUPT);
                 return false;
             }
-            let sn = file_sections_add(self, marker, itemlen);
+            let Some(sn) = file_sections_add(self, marker, itemlen) else {
+                return false;
+            };
             self.file_sections[sn].1[0] = lh;
             self.file_sections[sn].1[1] = ll;
             let rest = {
@@ -2387,7 +2416,9 @@ impl ImageInfo<'_> {
                     if self.read_all {
                         let fpos = self.out().tell().unwrap_or(0) as usize;
                         let size = (self.file_size as usize).saturating_sub(fpos);
-                        file_sections_add(self, MARKER_PSEUDO, size);
+                        if file_sections_add(self, MARKER_PSEUDO, size).is_none() {
+                            return false;
+                        }
                         let rest = {
                             let s = self.infile.as_mut().unwrap();
                             read_looped(s, size, vm)
@@ -2662,6 +2693,9 @@ impl ImageInfo<'_> {
         if crate::mem::overflow_pending() {
             return false;
         }
+        if crate::mem::overflow_pending() {
+            return false;
+        }
         self.ifd_count += 1;
         if self.ifd_count > MAX_IFD_TAGS {
             return false;
@@ -2697,7 +2731,9 @@ impl ImageInfo<'_> {
             );
             return false;
         }
-        let sn = file_sections_add(self, MARKER_PSEUDO, 2);
+        let Some(sn) = file_sections_add(self, MARKER_PSEUDO, 2) else {
+            return false;
+        };
         self.out().seek(dir_offset as i64, 0, vm);
         let head = {
             let s = self.infile.as_mut().unwrap();
@@ -2953,6 +2989,9 @@ impl ImageInfo<'_> {
         read_next_ifd: i32,
         tag_table: &'static [(u16, &'static str)],
     ) -> bool {
+        if crate::mem::overflow_pending() {
+            return false;
+        }
         if crate::mem::overflow_pending() {
             return false;
         }
