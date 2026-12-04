@@ -599,12 +599,15 @@ impl Stream {
                 }
                 Err(e) => Err(e),
             },
-            // phar_stream_read: stop at the entry's end and set eof there
-            StreamData::Phar(p) => {
-                let (k, at_end) = p.read_into(&mut buf);
-                self.eof |= k == 0 || at_end;
-                Ok(k)
-            }
+            // phar_stream_read: stop at the entry's end and set eof there;
+            // a deleted entry fails the read so fread() returns false
+            StreamData::Phar(p) => match p.read_into(&mut buf) {
+                Some((k, at_end)) => {
+                    self.eof |= k == 0 || at_end;
+                    Ok(k)
+                }
+                None => Err(std::io::Error::other("phar entry deleted")),
+            },
             // the stdio ops read through a real read(2): a plain file opened
             // "w" gives EBADF
             _ => Err(std::io::Error::from_raw_os_error(libc::EBADF)),
