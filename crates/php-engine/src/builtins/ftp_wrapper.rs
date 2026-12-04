@@ -190,7 +190,10 @@ fn tls_control(vm: &mut Vm, c: &mut Conn, ctx: &Option<Zval>, host: &[u8]) -> bo
         let Sock::Tcp(s) = sock else {
             return false;
         };
-        let o = crate::builtins::sockets::tls_options(vm, ctx, false);
+        let mut o = crate::builtins::sockets::tls_options(vm, ctx, false);
+        if o.verify_peer && !crate::builtins::sockets::resolve_cafile(vm, &mut o) {
+            return false;
+        }
         match net::tls_handshake(s, host, &o, default_timeout()) {
             Ok(t) => {
                 c.net.sock = Sock::Tls(Box::new(t));
@@ -371,7 +374,10 @@ fn tls_data(vm: &mut Vm, ctx: &Option<Zval>, host: &[u8], net: NetSocket) -> Opt
         let Sock::Tcp(s) = net.sock else {
             return None;
         };
-        let o = crate::builtins::sockets::tls_options(vm, ctx, false);
+        let mut o = crate::builtins::sockets::tls_options(vm, ctx, false);
+        if o.verify_peer && !crate::builtins::sockets::resolve_cafile(vm, &mut o) {
+            return None;
+        }
         match net::tls_handshake(s, host, &o, default_timeout()) {
             Ok(t) => {
                 let mut out = NetSocket::new(Sock::Tls(Box::new(t)));
