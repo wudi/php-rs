@@ -1582,7 +1582,14 @@ impl Vm<'_> {
         // stack. An internal call checks after its handler instead, so its
         // output (e.g. a trigger_error warning) is still produced.
         if self.delayed_oom.is_some() && matches!(call.func.body, FuncBody::User(_)) {
-            let mut f = Frame::new(call.func.clone(), None);
+            let func = if let Some(name) = &call.magic_name {
+                let mut f = (*call.func).clone();
+                f.name = name.clone();
+                FuncRef::new(f)
+            } else {
+                call.func.clone()
+            };
+            let mut f = Frame::new(func, None);
             f.args = call.args.clone().into();
             f.num_args = f.args.len() as u32;
             f.this = call.this.clone();
