@@ -96,7 +96,7 @@ jobs:
         id: rust-cache
         env:
           TARGET: ${{ matrix.target }}
-          CARGO_INPUTS: ${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', '.github/scripts/ci.sh', 'docker/linux-release/Dockerfile', 'docker/linux-test/**') }}
+          CARGO_INPUTS: ${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', '.github/scripts/ci.sh', 'docker/linux-release/**', 'docker/linux-test/**') }}
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
             toolchain=$(for image in php-rs-release php-rs-test; do
@@ -125,7 +125,7 @@ jobs:
 
       - name: Build and test on macOS
         if: runner.os == 'macOS'
-        run: bash .github/scripts/ci.sh build
+        run: bash .github/scripts/ci.sh build --all-features
 
       - name: Lint on Linux
         if: runner.os == 'Linux'
@@ -143,13 +143,34 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src \
             -v "$CARGO_HOME/registry:/usr/local/cargo/registry" \
             -v "$CARGO_HOME/git:/usr/local/cargo/git" \
-            php-rs-release bash .github/scripts/ci.sh build --no-default-features
+            php-rs-release bash .github/scripts/ci.sh build --all-features
+
+      - name: Include license for statically linked libsodium
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm php-rs-release cat /opt/php-rs-sodium/LICENSE > target/release/LICENSE-libsodium
 
       - name: Package release binaries
-        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        if: runner.os == 'Linux' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         env:
           TARGET: ${{ matrix.target }}
-        run: bash .github/scripts/package-release.sh "$TARGET" target/release php-rs php-fpm
+        run: |
+          members=(php-rs php-fpm)
+          if [[ "$RUNNER_OS" == Linux ]]; then members+=(LICENSE-libsodium); fi
+          bash .github/scripts/package-release.sh "$TARGET" target/release "${members[@]}"
+
+      - name: Test the packaged Linux runtime with WordPress and Laravel
+        if: runner.os == 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          arch=amd64
+          if [[ "$TARGET" == aarch64-* ]]; then arch=arm64; fi
+          context=$(mktemp -d)
+          trap 'rm -rf "$context"' EXIT
+          bash .github/scripts/prepare-linux-image.sh dist "$context" "$TARGET:$arch"
+          docker build -t php-rs-release-smoke -f docker/linux-release/runtime.Dockerfile "$context"
+          bash .github/scripts/release-framework-smoke.sh php-rs-release-smoke
 
       - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
@@ -301,16 +322,9 @@ jobs:
           path: dist
 
       - name: Prepare the container build context
-        working-directory: dist
         run: |
-          for platform in x86_64-unknown-linux-gnu:amd64 aarch64-unknown-linux-gnu:arm64; do
-            archive="php-rs-${platform%:*}.tar.gz"
-            directory="image/${platform#*:}"
-            sha256sum --check "$archive.sha256"
-            mkdir -p "$directory/bin" "$directory/licenses"
-            tar -xzf "$archive" -C "$directory/licenses"
-            mv "$directory/licenses/php-rs" "$directory/licenses/php-fpm" "$directory/bin/"
-          done
+          bash .github/scripts/prepare-linux-image.sh dist dist/image \
+            x86_64-unknown-linux-gnu:amd64 aarch64-unknown-linux-gnu:arm64
 
       - uses: docker/setup-qemu-action@v4
         with:
