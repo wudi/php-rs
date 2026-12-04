@@ -116,8 +116,8 @@ pub(super) fn encode(
         } else {
             data
         };
-        // SOAP_ENC_ARRAY must not fall through guess_array_map → apache Map
-        // for string-keyed Traversable results (gh22895 ArrayIterator).
+        // SOAP_ENC_ARRAY and SOAP_ENC_OBJECT must not fall through
+        // guess_array_map -> apache Map (gh22895 ArrayIterator, SoapVar object).
         let array_context = EncodeContext {
             guess_map: false,
             ..context
@@ -126,7 +126,11 @@ pub(super) fn encode(
             vm,
             &data,
             depth,
-            if code == 300 { array_context } else { context },
+            if matches!(code, 8 | 300 | 301) {
+                array_context
+            } else {
+                context
+            },
             objects,
         )?;
         match code {
