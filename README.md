@@ -19,7 +19,32 @@ brew install pkgconf argon2 curl freetds gd gettext icu4c@79 libpq libsodium \
 cargo build --release --locked -p php-cli
 ```
 
-### Linux (Debian 12)
+### Linux (full release)
+
+The native release archives for Linux amd64 and arm64 target Ubuntu 26.04.
+They ship `php-rs` and `php-fpm` with all php-cli Cargo features enabled,
+including the real MySQL and SQLite PDO drivers, MySQLi, Mbstring and Composer.
+On Ubuntu 26.04, install the [runtime libraries](docker/linux-release/runtime-packages.txt)
+before running an unpacked archive. On other hosts, use the GHCR image to
+avoid managing native library versions. The image includes those libraries; a
+WordPress or Laravel installation still needs application files, configuration
+and a database.
+
+For a source build that matches the archives, build the
+[release toolchain image](docker/linux-release/Dockerfile) and build inside it:
+
+```bash
+docker build -t php-rs-release docker/linux-release
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src \
+  php-rs-release cargo build --release --locked -p php-cli --all-features
+```
+
+The release workflow checks the packaged Linux image by installing stock
+WordPress against MySQL, then installing a Laravel application with the
+[built-in Composer](docs/composer.md), running its MySQL migrations and fetching
+both homepages. The checks run on both Linux architectures.
+
+### Linux (minimal source build on Debian 12)
 
 Install the system dependencies as root.
 
@@ -111,18 +136,20 @@ Push a version tag to publish the three native archives and
 such as `v0.1.0-exp.1`, publish as GitHub prereleases. Each archive has a SHA-256
 checksum and includes the license notices. Native archives contain `php-rs`
 and `php-fpm`. The WASI archive contains `php-rs-wasi.wasm`, tested with
-Wasmtime. macOS packages use the default features and link to the Homebrew
-libraries listed above. Linux packages use the reduced Debian 12 build from
-[`docker/linux-release`](docker/linux-release/Dockerfile) and link to Debian
-system libraries. Linux Clippy runs in the [Linux test container](docs/linux-testing.md).
+Wasmtime. The native builds enable all php-cli Cargo features. Apple Silicon builds link
+to the Homebrew libraries above; Linux builds use the Ubuntu 26.04 release
+toolchain with real native libraries. The WASI artifact stays a separate reduced
+command and is not a WordPress or Laravel server. Linux Clippy runs in the
+[Linux test container](docs/linux-testing.md), whose stubs are not shipped.
 
 Version tags also publish a Linux ARM64 and x86_64 image to GitHub Container
-Registry. The image uses the tested Debian 12 release binaries and defaults
-to the `php-rs` CLI. Pass a script path relative to `/app` or use `-r`.
+Registry. The image uses the same full Linux release binaries and defaults to the
+`php-rs` CLI. Pass a script path relative to `/app` or use `-r`.
 
 ```sh
-docker run --rm -v "$PWD:/app" ghcr.io/wudi/php-rs:v0.1.0-exp.1 script.php
-docker run --rm --entrypoint php-fpm ghcr.io/wudi/php-rs:v0.1.0-exp.1 -v
+IMAGE=ghcr.io/wudi/php-rs:YOUR_FULL_RELEASE_TAG
+docker run --rm -v "$PWD:/app" "$IMAGE" script.php
+docker run --rm --entrypoint php-fpm "$IMAGE" -v
 ```
 
 ## Use
