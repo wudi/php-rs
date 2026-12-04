@@ -751,8 +751,9 @@ impl PharStream {
         StreamContents::Owned(self.bytes(&archive).into_owned())
     }
 
-    pub fn read_into(&mut self, out: &mut [u8]) -> (usize, bool) {
+    pub fn read_into(&mut self, out: &mut [u8]) -> Option<(usize, bool)> {
         let archive = self.archive.borrow();
+        archive.find(&self.name)?;
         let all = self.bytes(&archive);
         let start = self.pos.min(all.len());
         let count = out.len().min(all.len() - start);
@@ -761,7 +762,7 @@ impl PharStream {
         let at_end = end == all.len();
         drop(all);
         self.pos = end;
-        (count, at_end)
+        Some((count, at_end))
     }
 
     pub fn write(&mut self, data: &[u8]) -> Option<usize> {
