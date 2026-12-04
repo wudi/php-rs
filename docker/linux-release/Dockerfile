@@ -8,7 +8,7 @@ COPY --from=rust /usr/local/rustup/ /usr/local/rustup/
 COPY --from=rust /usr/local/cargo/ /usr/local/cargo/
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    build-essential ca-certificates curl git pkg-config libcurl4-openssl-dev \
+    build-essential ca-certificates curl git pkg-config libclang-dev libcurl4-openssl-dev \
     libffi-dev libpcre2-dev libssl-dev zlib1g-dev libbz2-dev libxml2-dev \
     libxslt1-dev libicu-dev libzip-dev libtidy-dev libsqlite3-dev libargon2-dev \
     libgd-dev freetds-dev libpq-dev libldap-dev libsasl2-dev libmysqlclient-dev \
@@ -24,13 +24,16 @@ RUN set -eu; \
 
 # Ubuntu's libsodium 1.0.18 predates the AEGIS API used by the engine.
 # Link the real implementation statically so the archives need no extra .so.
+# GCC on arm64 needs lax conversions for sodium 1.0.21 ipcrypt NEON vectors.
 RUN set -eu; \
     curl -fsSL https://download.libsodium.org/libsodium/releases/libsodium-1.0.21.tar.gz -o /tmp/libsodium.tar.gz; \
     echo '9e4285c7a419e82dedb0be63a72eea357d6943bc3e28e6735bf600dd4883feaf  /tmp/libsodium.tar.gz' | sha256sum -c -; \
     tar -xzf /tmp/libsodium.tar.gz -C /tmp; \
     cd /tmp/libsodium-1.0.21; \
+    if [ "$(uname -m)" = aarch64 ]; then export CFLAGS="-O2 -flax-vector-conversions"; fi; \
     ./configure --prefix=/opt/php-rs-sodium --disable-shared --enable-static --with-pic; \
-    make -j"$(nproc)" && make install; \
+    make -j"$(nproc)"; \
+    make install; \
     install -D -m 644 LICENSE /opt/php-rs-sodium/LICENSE; \
     rm -rf /tmp/libsodium*
 ENV SODIUM_STATIC_LIB_DIR=/opt/php-rs-sodium/lib
